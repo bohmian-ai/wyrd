@@ -81,9 +81,32 @@ async fn send(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    send_in(
+        server,
+        server.pg_fixture().tenant_slug(),
+        jwt,
+        method,
+        uri,
+        body,
+    )
+    .await
+}
+
+/// Exercise the resource inside the selected workspace, including foreign fixtures.
+///
+/// # Panics
+/// Panics on an invalid request or unreadable response.
+async fn send_in(
+    server: &WyrdTestServer,
+    tenant: &str,
+    jwt: &str,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(method)
-        .uri(uri)
+        .uri(format!("/v1/tenants/{tenant}{uri}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
         .expect("request builds");
@@ -186,7 +209,7 @@ async fn create(
         server,
         jwt,
         Method::POST,
-        "/v1/analytics/assets",
+        "/analytics/assets",
         Some(json!({"title": title, "definition": definition})),
     )
     .await
@@ -226,7 +249,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
     let (status, invalid) = create(&server, &alice, "range", range).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
     assert_eq!(invalid["code"], "WYRD_ANALYTICS_400_INVALID_DEFINITION");
-    let (_, listed) = send(&server, &alice, Method::GET, "/v1/analytics/assets", None).await;
+    let (_, listed) = send(&server, &alice, Method::GET, "/analytics/assets", None).await;
     assert_eq!(
         listed["assets"],
         json!([]),
@@ -248,7 +271,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
         &server,
         &alice,
         Method::PUT,
-        &format!("/v1/analytics/assets/{q}"),
+        &format!("/analytics/assets/{q}"),
         Some(update(1)),
     )
     .await;
@@ -258,7 +281,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
         &server,
         &alice,
         Method::PUT,
-        &format!("/v1/analytics/assets/{q}"),
+        &format!("/analytics/assets/{q}"),
         Some(update(1)),
     )
     .await;
@@ -274,7 +297,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
         &replica,
         &alice,
         Method::GET,
-        &format!("/v1/analytics/assets/{q}/revisions/1"),
+        &format!("/analytics/assets/{q}/revisions/1"),
         None,
     )
     .await;
@@ -285,7 +308,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
         &replica,
         &alice,
         Method::GET,
-        &format!("/v1/analytics/assets/{q}/revisions"),
+        &format!("/analytics/assets/{q}/revisions"),
         None,
     )
     .await;
@@ -295,7 +318,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
         &replica,
         &alice,
         Method::GET,
-        &format!("/v1/analytics/assets/{c}"),
+        &format!("/analytics/assets/{c}"),
         None,
     )
     .await;
@@ -307,7 +330,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
         &replica,
         &alice,
         Method::GET,
-        &format!("/v1/analytics/assets/{d}"),
+        &format!("/analytics/assets/{d}"),
         None,
     )
     .await;
@@ -316,7 +339,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
         &replica,
         &alice,
         Method::GET,
-        &format!("/v1/analytics/assets/{q}/references"),
+        &format!("/analytics/assets/{q}/references"),
         None,
     )
     .await;
@@ -327,7 +350,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
         &server,
         &alice,
         Method::GET,
-        "/v1/analytics/assets?kind=query",
+        "/analytics/assets?kind=query",
         None,
     )
     .await;
@@ -342,7 +365,7 @@ async fn saved_assets_persist_as_pinned_immutable_revisions() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/assets/{c}/copy"),
+        &format!("/analytics/assets/{c}/copy"),
         Some(json!({"title": "mine"})),
     )
     .await;
@@ -378,13 +401,13 @@ async fn sharing_never_publishes_a_private_dependency() {
         &server,
         &bob_jwt,
         Method::GET,
-        &format!("/v1/analytics/assets/{d}"),
+        &format!("/analytics/assets/{d}"),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let grant = |include: bool| json!({"subject": {"principal": {"id": bob, "kind": "user"}}, "level": "read", "include_dependencies": include});
-    let access = format!("/v1/analytics/assets/{d}/access");
+    let access = format!("/analytics/assets/{d}/access");
     let (status, refused) = send(&server, &alice, Method::POST, &access, Some(grant(false))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["code"], "WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY");
@@ -393,7 +416,7 @@ async fn sharing_never_publishes_a_private_dependency() {
         &server,
         &bob_jwt,
         Method::GET,
-        &format!("/v1/analytics/assets/{d}"),
+        &format!("/analytics/assets/{d}"),
         None,
     )
     .await;
@@ -409,7 +432,7 @@ async fn sharing_never_publishes_a_private_dependency() {
         &server,
         &bob_jwt,
         Method::GET,
-        &format!("/v1/analytics/assets/{d}"),
+        &format!("/analytics/assets/{d}"),
         None,
     )
     .await;
@@ -422,7 +445,7 @@ async fn sharing_never_publishes_a_private_dependency() {
         &server,
         &bob_jwt,
         Method::PUT,
-        &format!("/v1/analytics/assets/{d}"),
+        &format!("/analytics/assets/{d}"),
         Some(json!({"base_revision": 1, "title": "mine", "definition": dashboard(&[(&c, 1)])})),
     )
     .await;
@@ -432,7 +455,7 @@ async fn sharing_never_publishes_a_private_dependency() {
         &server,
         &bob_jwt,
         Method::POST,
-        &format!("/v1/analytics/dashboards/{d}/execute"),
+        &format!("/analytics/dashboards/{d}/execute"),
         Some(json!({})),
     )
     .await;
@@ -443,7 +466,7 @@ async fn sharing_never_publishes_a_private_dependency() {
         &server,
         &eve,
         Method::GET,
-        &format!("/v1/analytics/assets/{d}"),
+        &format!("/analytics/assets/{d}"),
         None,
     )
     .await;
@@ -467,7 +490,7 @@ async fn sharing_never_publishes_a_private_dependency() {
         &server,
         &bob_jwt,
         Method::GET,
-        &format!("/v1/analytics/assets/{d}"),
+        &format!("/analytics/assets/{d}"),
         None,
     )
     .await;
@@ -493,7 +516,7 @@ async fn sharing_never_publishes_a_private_dependency() {
         &server,
         &alice,
         Method::PUT,
-        &format!("/v1/analytics/assets/{c2}"),
+        &format!("/analytics/assets/{c2}"),
         Some(json!({"base_revision": 1, "title": "c2", "definition": chart(json!({"saved": {"id": q2, "revision": 1}}), "n")})),
     )
     .await;
@@ -503,14 +526,14 @@ async fn sharing_never_publishes_a_private_dependency() {
             &server,
             &alice,
             Method::POST,
-            &format!("/v1/analytics/assets/{asset}/access"),
+            &format!("/analytics/assets/{asset}/access"),
             Some(grant(false)),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     let d2 = created(&server, &alice, "d2", dashboard(&[(&c2, 1), (&c2, 2)])).await;
-    let access = format!("/v1/analytics/assets/{d2}/access");
+    let access = format!("/analytics/assets/{d2}/access");
     let (status, refused) = send(&server, &alice, Method::POST, &access, Some(grant(false))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["details"]["dependencies"], json!([q1]));
@@ -520,7 +543,7 @@ async fn sharing_never_publishes_a_private_dependency() {
         &server,
         &bob_jwt,
         Method::GET,
-        &format!("/v1/analytics/assets/{q1}"),
+        &format!("/analytics/assets/{q1}"),
         None,
     )
     .await;
@@ -556,7 +579,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/assets/{q}/archive"),
+        &format!("/analytics/assets/{q}/archive"),
         None,
     )
     .await;
@@ -575,7 +598,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/execute",
+        "/analytics/execute",
         Some(json!({"target": {"asset": {"id": c, "revision": 1}}})),
     )
     .await;
@@ -586,7 +609,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/assets/{c}/access"),
+        &format!("/analytics/assets/{c}/access"),
         Some(json!({"subject": {"principal": {"id": bob, "kind": "user"}}, "level": "read", "include_dependencies": true})),
     )
     .await;
@@ -596,7 +619,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &admin,
         Method::POST,
-        &format!("/v1/principals/{alice_id}/revoke"),
+        &format!("/principals/{alice_id}/revoke"),
         Some(json!({"principal_kind": "user", "reason": "left the team"})),
     )
     .await;
@@ -605,7 +628,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &bob_jwt,
         Method::POST,
-        "/v1/analytics/execute",
+        "/analytics/execute",
         Some(json!({"target": {"asset": {"id": c, "revision": 1}}})),
     )
     .await;
@@ -618,7 +641,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &bob_jwt,
         Method::GET,
-        &format!("/v1/analytics/assets/{c}"),
+        &format!("/analytics/assets/{c}"),
         None,
     )
     .await;
@@ -628,7 +651,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &dave,
         Method::GET,
-        &format!("/v1/analytics/assets/{c}"),
+        &format!("/analytics/assets/{c}"),
         None,
     )
     .await;
@@ -638,7 +661,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &carol_jwt,
         Method::PUT,
-        &format!("/v1/analytics/assets/{c}/maintainer"),
+        &format!("/analytics/assets/{c}/maintainer"),
         Some(json!({"maintainer": carol})),
     )
     .await;
@@ -648,7 +671,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &carol_jwt,
         Method::POST,
-        "/v1/analytics/execute",
+        "/analytics/execute",
         Some(json!({"target": {"asset": {"id": c, "revision": 1}}})),
     )
     .await;
@@ -662,7 +685,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &carol_jwt,
         Method::PUT,
-        &format!("/v1/analytics/assets/{c}"),
+        &format!("/analytics/assets/{c}"),
         Some(json!({"base_revision": 1, "title": "renamed", "definition": chart(json!({"saved": {"id": q, "revision": 1}}), "n")})),
     )
     .await;
@@ -671,7 +694,7 @@ async fn archive_blocks_new_placements_and_recovery_grants_no_data() {
         &server,
         &bob_jwt,
         Method::GET,
-        &format!("/v1/analytics/assets/{c}"),
+        &format!("/analytics/assets/{c}"),
         None,
     )
     .await;
@@ -700,7 +723,7 @@ async fn an_update_keeps_archived_placements_but_adds_none() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/assets/{c}/archive"),
+        &format!("/analytics/assets/{c}/archive"),
         None,
     )
     .await;
@@ -708,7 +731,7 @@ async fn an_update_keeps_archived_placements_but_adds_none() {
     let put = |base: u64, definition: Value| {
         Some(json!({"base_revision": base, "title": "d", "definition": definition}))
     };
-    let path = format!("/v1/analytics/assets/{d}");
+    let path = format!("/analytics/assets/{d}");
     let mut moved = dashboard(&[(&c, 1)]);
     moved["spec"]["panels"][0]["layout"] = json!({"x": 6, "y": 0, "w": 6, "h": 4});
     let (status, kept) = send(&server, &alice, Method::PUT, &path, put(1, moved)).await;
@@ -780,7 +803,7 @@ async fn dashboard_panels_run_independently_as_the_viewer() {
     board["spec"]["variables"] = json!([{"name": "n", "value_type": "integer", "default": 3}]);
     let d = created(&server, &alice, "board", board).await;
 
-    let execute = format!("/v1/analytics/dashboards/{d}/execute");
+    let execute = format!("/analytics/dashboards/{d}/execute");
     let tenant = server.data_tenant_id();
     let loads = || server.retained_audit_operation_count(tenant, "analytics.dashboard.execute");
     let loads_before = loads().await.expect("loads count");
@@ -840,7 +863,7 @@ async fn dashboard_panels_run_independently_as_the_viewer() {
         &server,
         &alice,
         Method::GET,
-        &format!("/v1/analytics/assets/{drifted}"),
+        &format!("/analytics/assets/{drifted}"),
         None,
     )
     .await;
@@ -852,7 +875,7 @@ async fn dashboard_panels_run_independently_as_the_viewer() {
         &server,
         &alice,
         Method::GET,
-        &format!("/v1/analytics/assets/{d}"),
+        &format!("/analytics/assets/{d}"),
         None,
     )
     .await;
@@ -907,7 +930,7 @@ async fn unsaved_definitions_run_in_one_request() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/dashboards/execute",
+        "/analytics/dashboards/execute",
         Some(json!({
             "definition": {"default_range": {"last": "6h"}, "panels": [inline("a", "n"), inline("b", "n"), inline("c", "p95")]},
             "selections": {"range": {"last": "1h"}}
@@ -929,7 +952,7 @@ async fn unsaved_definitions_run_in_one_request() {
         .expect("reads count")
         - reads_before;
     assert_eq!(reads, 1, "identical panel reads run once");
-    let (_, listed) = send(&server, &alice, Method::GET, "/v1/analytics/assets", None).await;
+    let (_, listed) = send(&server, &alice, Method::GET, "/analytics/assets", None).await;
     assert_eq!(listed["assets"], json!([]), "nothing is stored");
 
     // Column types and stat cardinality conform like the browser's chart
@@ -947,7 +970,7 @@ async fn unsaved_definitions_run_in_one_request() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/dashboards/execute",
+        "/analytics/dashboards/execute",
         Some(
             json!({"definition": {"default_range": {"last": "6h"}, "panels": [
                 shaped("int-x", json!({"type": "timeseries", "x": "n", "y": ["n"]}), SPANS),
@@ -987,7 +1010,7 @@ async fn unsaved_definitions_run_in_one_request() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/assets",
+        "/analytics/assets",
         Some(family(
             "SELECT value AS t, CAST($1 AS BIGINT) AS n FROM generate_series(1, 3)",
         )),
@@ -998,7 +1021,7 @@ async fn unsaved_definitions_run_in_one_request() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/assets",
+        "/analytics/assets",
         Some(family(SPANS)),
     )
     .await;
@@ -1070,7 +1093,7 @@ async fn dashboard_pins_cost_constant_statements_whatever_the_panel_count() {
             &server,
             &alice,
             Method::POST,
-            &format!("/v1/analytics/dashboards/{id}/execute"),
+            &format!("/analytics/dashboards/{id}/execute"),
             Some(json!({})),
         ))
         .await;
@@ -1094,7 +1117,7 @@ async fn dashboard_pins_cost_constant_statements_whatever_the_panel_count() {
             &server,
             &alice,
             Method::PUT,
-            &format!("/v1/analytics/assets/{id}"),
+            &format!("/analytics/assets/{id}"),
             Some(json!({"base_revision": 1, "title": "moved", "definition": dashboard(&panels)})),
         ))
         .await;
@@ -1109,7 +1132,7 @@ async fn dashboard_pins_cost_constant_statements_whatever_the_panel_count() {
             &server,
             &alice,
             Method::POST,
-            &format!("/v1/analytics/assets/{id}/copy"),
+            &format!("/analytics/assets/{id}/copy"),
             Some(json!({"title": "copy"})),
         ))
         .await;
@@ -1118,7 +1141,7 @@ async fn dashboard_pins_cost_constant_statements_whatever_the_panel_count() {
             &server,
             &alice,
             Method::POST,
-            &format!("/v1/analytics/assets/{id}/archive"),
+            &format!("/analytics/assets/{id}/archive"),
             None,
         ))
         .await;
@@ -1147,7 +1170,7 @@ async fn dashboard_pins_cost_constant_statements_whatever_the_panel_count() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/dashboards/{empty}/execute"),
+        &format!("/analytics/dashboards/{empty}/execute"),
         Some(json!({})),
     ))
     .await;
@@ -1180,7 +1203,7 @@ async fn a_list_page_reaches_readable_assets_past_unreadable_ones() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/assets/{shared}/access"),
+        &format!("/analytics/assets/{shared}/access"),
         Some(json!({"subject": {"principal": {"id": bob, "kind": "user"}}, "level": "read"})),
     )
     .await;
@@ -1190,7 +1213,7 @@ async fn a_list_page_reaches_readable_assets_past_unreadable_ones() {
         &server,
         &bob_jwt,
         Method::GET,
-        "/v1/analytics/assets",
+        "/analytics/assets",
         None,
     ))
     .await;
@@ -1200,7 +1223,7 @@ async fn a_list_page_reaches_readable_assets_past_unreadable_ones() {
     assert!(page.get("next_cursor").is_none(), "{page}");
     assert_eq!(listed.count("analytics_"), 1, "one listing statement");
 
-    let (_, first) = send(&server, &alice, Method::GET, "/v1/analytics/assets", None).await;
+    let (_, first) = send(&server, &alice, Method::GET, "/analytics/assets", None).await;
     assert_eq!(first["assets"].as_array().map(Vec::len), Some(100));
     assert_eq!(
         first["assets"][0]["title"], "private 2000",
@@ -1223,7 +1246,7 @@ async fn a_list_page_reaches_readable_assets_past_unreadable_ones() {
             &server,
             &alice,
             Method::GET,
-            &format!("/v1/analytics/assets?after={cursor}"),
+            &format!("/analytics/assets?after={cursor}"),
             None,
         )
         .await;
@@ -1236,7 +1259,7 @@ async fn a_list_page_reaches_readable_assets_past_unreadable_ones() {
         &server,
         &alice,
         Method::GET,
-        "/v1/analytics/assets?after=nope",
+        "/analytics/assets?after=nope",
         None,
     )
     .await;
@@ -1259,7 +1282,7 @@ async fn the_access_list_costs_the_same_however_many_accounts_it_names() {
     let server = start().await;
     let (_, alice) = user(&server, "al-alice", &["editor"]).await;
     let asset = created(&server, &alice, "shared", query(SPANS)).await;
-    let access = format!("/v1/analytics/assets/{asset}/access");
+    let access = format!("/analytics/assets/{asset}/access");
     let grant = |id: &str| json!({"subject": {"principal": {"id": id, "kind": "service"}}, "level": "read"});
     let mut accounts = Vec::new();
     let mut costs = Vec::new();
@@ -1360,7 +1383,7 @@ async fn the_access_list_costs_the_same_however_many_accounts_it_names() {
         chart(json!({"saved": {"id": asset, "revision": 1}}), "n"),
     )
     .await;
-    let chart_access = format!("/v1/analytics/assets/{pinned}/access");
+    let chart_access = format!("/analytics/assets/{pinned}/access");
     let ((status, shared), shared_cost) = StatementLog::capture(send(
         &server,
         &alice,
@@ -1452,14 +1475,7 @@ async fn saved(
     if let Some(name) = family {
         body["association"] = json!({"service_family": {"name": name}});
     }
-    let (status, body) = send(
-        server,
-        jwt,
-        Method::POST,
-        "/v1/analytics/assets",
-        Some(body),
-    )
-    .await;
+    let (status, body) = send(server, jwt, Method::POST, "/analytics/assets", Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["summary"]["id"].as_str().expect("id").to_owned()
 }
@@ -1473,7 +1489,7 @@ async fn share(server: &WyrdTestServer, jwt: &str, id: &str, user: impl std::fmt
         server,
         jwt,
         Method::POST,
-        &format!("/v1/analytics/assets/{id}/access"),
+        &format!("/analytics/assets/{id}/access"),
         Some(json!({"subject": {"principal": {"id": user.to_string(), "kind": "user"}}, "level": "read"})),
     )
     .await;
@@ -1585,7 +1601,7 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
             &server,
             &alice,
             Method::PUT,
-            &format!("/v1/analytics/assets/{target}"),
+            &format!("/analytics/assets/{target}"),
             Some(json!({"base_revision": base, "title": format!("target {}", base + 1), "definition": pin(1)})),
         )
         .await;
@@ -1632,7 +1648,7 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/assets/{archived}/archive"),
+        &format!("/analytics/assets/{archived}/archive"),
         None,
     )
     .await;
@@ -1642,7 +1658,7 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
         &server,
         &alice,
         Method::PUT,
-        &format!("/v1/analytics/assets/{dropped}"),
+        &format!("/analytics/assets/{dropped}"),
         Some(json!({"base_revision": 1, "title": "dropped", "definition": dashboard(&[])})),
     )
     .await;
@@ -1650,7 +1666,7 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
     let mine = saved(&server, &carol_jwt, "carol's", one(1), None).await;
 
     // Revisions: newest first, 50 then 2, summaries only.
-    let revisions = format!("/v1/analytics/assets/{target}/revisions");
+    let revisions = format!("/analytics/assets/{target}/revisions");
     let walked = pages(&server, &alice, &revisions).await;
     let numbers: Vec<u64> = walked
         .iter()
@@ -1675,7 +1691,7 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
     );
 
     // References: each viewer's exact visibility, by id then revision.
-    let references = format!("/v1/analytics/assets/{target}/references");
+    let references = format!("/analytics/assets/{target}/references");
     let expect = |ids: &[&Vec<String>], extra: &[(&String, u64)]| {
         let mut all: Vec<(String, u64)> = ids
             .iter()
@@ -1749,15 +1765,11 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
             (log.count(""), log.count("analytics_"))
         }
     };
-    let single_revision = cost(alice.clone(), format!("/v1/analytics/assets/{q}/revisions")).await;
+    let single_revision = cost(alice.clone(), format!("/analytics/assets/{q}/revisions")).await;
     let full_revisions = cost(alice.clone(), revisions.clone()).await;
     assert_eq!(single_revision, full_revisions);
     assert_eq!(full_revisions.1, 2, "the target read and one revision page");
-    let single_reference = cost(
-        alice.clone(),
-        format!("/v1/analytics/assets/{q}/references"),
-    )
-    .await;
+    let single_reference = cost(alice.clone(), format!("/analytics/assets/{q}/references")).await;
     let full_references = cost(carol_jwt.clone(), references.clone()).await;
     assert_eq!(single_reference, full_references);
     assert_eq!(
@@ -1772,7 +1784,7 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
     for uri in [
         format!("{revisions}?after={cursor}"),
         format!("{references}?after={revision_cursor}"),
-        format!("/v1/analytics/assets/{q}/references?after={cursor}"),
+        format!("/analytics/assets/{q}/references?after={cursor}"),
         format!("{references}?after=nope"),
         format!("{references}?limit=5"),
     ] {
@@ -1800,10 +1812,15 @@ async fn revision_and_reference_pages_hold_exactly_what_the_viewer_reads() {
         (&frank, format!("{revisions}?after={revision_cursor}")),
         (&stranger, references.clone()),
         (&stranger, revisions.clone()),
-        (&alice, format!("/v1/analytics/assets/{absent}/references")),
-        (&alice, format!("/v1/analytics/assets/{absent}/revisions")),
+        (&alice, format!("/analytics/assets/{absent}/references")),
+        (&alice, format!("/analytics/assets/{absent}/revisions")),
     ] {
-        let (status, refused) = send(&server, jwt, Method::GET, &uri, None).await;
+        let tenant = if jwt == &stranger {
+            "rp-elsewhere"
+        } else {
+            server.pg_fixture().tenant_slug()
+        };
+        let (status, refused) = send_in(&server, tenant, jwt, Method::GET, &uri, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {refused}");
         assert_eq!(
             refused["code"], "WYRD_ANALYTICS_404_ASSET_NOT_FOUND",
@@ -1836,7 +1853,7 @@ async fn a_family_chart_is_placed_on_its_family_dashboard_in_one_request() {
             &server,
             &alice,
             Method::POST,
-            "/v1/analytics/assets",
+            "/analytics/assets",
             Some(place(title)),
         )
         .await;
@@ -1845,7 +1862,7 @@ async fn a_family_chart_is_placed_on_its_family_dashboard_in_one_request() {
             &server,
             &alice,
             Method::GET,
-            "/v1/analytics/assets?kind=dashboard&service_family=checkout",
+            "/analytics/assets?kind=dashboard&service_family=checkout",
             None,
         )
         .await;
@@ -1857,7 +1874,7 @@ async fn a_family_chart_is_placed_on_its_family_dashboard_in_one_request() {
             &alice,
             Method::GET,
             &format!(
-                "/v1/analytics/assets/{}",
+                "/analytics/assets/{}",
                 boards[0]["id"].as_str().expect("id")
             ),
             None,
@@ -1876,7 +1893,7 @@ async fn a_family_chart_is_placed_on_its_family_dashboard_in_one_request() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/assets",
+        "/analytics/assets",
         Some(json!({"title": "q", "definition": query(SPANS), "place_on_family_dashboard": true})),
     )
     .await;
@@ -1898,7 +1915,10 @@ async fn declare_checkout(server: &WyrdTestServer, jwt: &str) -> Value {
 async fn declare_service(server: &WyrdTestServer, jwt: &str, name: &str, version: &str) -> Value {
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/v1/cards")
+        .uri(format!(
+            "/v1/tenants/{}/cards",
+            server.pg_fixture().tenant_slug()
+        ))
         .header(header::CONTENT_TYPE, "application/json")
         .header("Idempotency-Key", format!("{name}-{version}"))
         .body(Body::from(
@@ -1960,7 +1980,7 @@ async fn place_family_chart(server: &WyrdTestServer, jwt: &str, title: &str) {
         server,
         jwt,
         Method::POST,
-        "/v1/analytics/assets",
+        "/analytics/assets",
         Some(json!({
             "title": title,
             "definition": chart(json!({"inline": query(SPANS)["spec"]}), "n"),
@@ -1996,7 +2016,7 @@ async fn service_charts_and_their_family_dashboard_run_in_one_request() {
             &server,
             &alice,
             Method::POST,
-            "/v1/analytics/dashboards/execute",
+            "/analytics/dashboards/execute",
             Some(body.clone()),
         ))
         .await;
@@ -2161,7 +2181,7 @@ async fn a_dashboard_range_reaches_a_chart_only_through_its_range_bindings() {
                 &server,
                 &alice,
                 Method::POST,
-                &format!("/v1/analytics/dashboards/{board}/execute"),
+                &format!("/analytics/dashboards/{board}/execute"),
                 Some(json!({"selections": {"range": {"last": last}}})),
             )
             .await;
@@ -2216,7 +2236,7 @@ async fn an_associated_save_plans_each_distinct_query_once() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/assets",
+        "/analytics/assets",
         Some(json!({
             "title": "checkout board",
             "definition": {"kind": "dashboard", "spec": {"default_range": {"last": "6h"}, "panels": [
@@ -2253,7 +2273,7 @@ async fn sharing_dependencies_costs_the_same_however_many_there_are() {
             &server,
             &alice,
             Method::POST,
-            &format!("/v1/analytics/assets/{board}/access"),
+            &format!("/analytics/assets/{board}/access"),
             Some(json!({"subject": {"principal": {"id": bob, "kind": "user"}}, "level": "read", "include_dependencies": true})),
         ))
         .await;
@@ -2262,8 +2282,7 @@ async fn sharing_dependencies_costs_the_same_however_many_there_are() {
             grant.count(""),
             grant.count("INSERT INTO wyrd.auth_role_bindings"),
         ]);
-        let (_, readable) =
-            send(&server, &bob_jwt, Method::GET, "/v1/analytics/assets", None).await;
+        let (_, readable) = send(&server, &bob_jwt, Method::GET, "/analytics/assets", None).await;
         assert_eq!(
             readable["assets"].as_array().map(Vec::len),
             Some(1 + 2 * count),
@@ -2310,7 +2329,7 @@ async fn reopening_resolves_the_query_an_asset_runs_in_one_read() {
         &server,
         &alice,
         Method::PUT,
-        &format!("/v1/analytics/assets/{q}"),
+        &format!("/analytics/assets/{q}"),
         Some(json!({"base_revision": 1, "title": "q2", "definition": query(&format!("{SPANS} + 1"))})),
     )
     .await;
@@ -2322,7 +2341,7 @@ async fn reopening_resolves_the_query_an_asset_runs_in_one_read() {
                 server,
                 &jwt,
                 Method::GET,
-                &format!("/v1/analytics/assets/{id}/query"),
+                &format!("/analytics/assets/{id}/query"),
                 None,
             )
             .await
@@ -2375,11 +2394,40 @@ async fn reopening_resolves_the_query_an_asset_runs_in_one_read() {
         Bootstrap::Machine { .. } => panic!("user bootstrap returned a machine principal"),
     };
     let foreign_sql = "SELECT CAST($1 AS BIGINT) AS foreign_n";
-    let foreign = created(&server, &carol, "foreign", query(foreign_sql)).await;
-    let (status, own_tenant) = open(carol.clone(), foreign.clone()).await;
+    let (status, asset) = send_in(
+        &server,
+        "rq-other",
+        &carol,
+        Method::POST,
+        "/analytics/assets",
+        Some(json!({"title":"foreign","definition":query(foreign_sql)})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{asset}");
+    let foreign = asset["summary"]["id"].as_str().expect("foreign asset id");
+    let (status, own_tenant) = send_in(
+        &server,
+        "rq-other",
+        &carol,
+        Method::GET,
+        &format!("/analytics/assets/{foreign}/query"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{own_tenant}");
-    for (jwt, id) in [(alice.clone(), foreign.clone()), (carol, pinned.clone())] {
-        let (status, refused) = open(jwt, id.clone()).await;
+    for (tenant, jwt, id) in [
+        (server.pg_fixture().tenant_slug(), &alice, foreign),
+        ("rq-other", &carol, pinned.as_str()),
+    ] {
+        let (status, refused) = send_in(
+            &server,
+            tenant,
+            jwt,
+            Method::GET,
+            &format!("/analytics/assets/{id}/query"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
         assert_eq!(refused["code"], "WYRD_ANALYTICS_404_ASSET_NOT_FOUND");
         // The refusal names only the id asked for: no revision, title or SQL.
@@ -2399,7 +2447,7 @@ async fn reopening_resolves_the_query_an_asset_runs_in_one_read() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/assets/{pinned}/access"),
+        &format!("/analytics/assets/{pinned}/access"),
         Some(grant),
     )
     .await;
@@ -2412,7 +2460,7 @@ async fn reopening_resolves_the_query_an_asset_runs_in_one_read() {
         &server,
         &alice,
         Method::GET,
-        &format!("/v1/analytics/assets/{q}/access"),
+        &format!("/analytics/assets/{q}/access"),
         None,
     )
     .await;
@@ -2429,7 +2477,7 @@ async fn reopening_resolves_the_query_an_asset_runs_in_one_read() {
         &server,
         &alice,
         Method::DELETE,
-        &format!("/v1/analytics/assets/{q}/access/{binding}"),
+        &format!("/analytics/assets/{q}/access/{binding}"),
         None,
     )
     .await;
@@ -2474,20 +2522,30 @@ async fn home_points_each_user_at_an_ordinary_dashboard_of_their_own() {
         Bootstrap::User { jwt, .. } => jwt,
         Bootstrap::Machine { .. } => panic!("user bootstrap returned a machine principal"),
     };
+    let workspace = |jwt: &str| {
+        if jwt == carol {
+            "home-elsewhere"
+        } else {
+            server.pg_fixture().tenant_slug()
+        }
+    };
     let home = |jwt: &str| {
         let jwt = jwt.to_owned();
         let server = &server;
-        async move { send(server, &jwt, Method::GET, "/v1/analytics/home", None).await }
+        let tenant = workspace(&jwt);
+        async move { send_in(server, tenant, &jwt, Method::GET, "/analytics/home", None).await }
     };
     let select = |jwt: &str, id: &str| {
         let (jwt, id) = (jwt.to_owned(), id.to_owned());
         let server = &server;
+        let tenant = workspace(&jwt);
         async move {
-            send(
+            send_in(
                 server,
+                tenant,
                 &jwt,
                 Method::PUT,
-                "/v1/analytics/home",
+                "/analytics/home",
                 Some(json!({"dashboard_id": id})),
             )
             .await
@@ -2542,7 +2600,7 @@ async fn home_points_each_user_at_an_ordinary_dashboard_of_their_own() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/assets",
+        "/analytics/assets",
         Some(json!({
             "title": "checkout board",
             "definition": empty_dashboard(),
@@ -2598,7 +2656,7 @@ async fn home_points_each_user_at_an_ordinary_dashboard_of_their_own() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/assets/{shared}/access"),
+        &format!("/analytics/assets/{shared}/access"),
         Some(json!({"subject": {"principal": {"id": bob_id, "kind": "user"}}, "level": "read"})),
     )
     .await;
@@ -2611,7 +2669,7 @@ async fn home_points_each_user_at_an_ordinary_dashboard_of_their_own() {
         &server,
         &alice,
         Method::DELETE,
-        &format!("/v1/analytics/assets/{shared}/access/{binding}"),
+        &format!("/analytics/assets/{shared}/access/{binding}"),
         None,
     )
     .await;
@@ -2626,7 +2684,7 @@ async fn home_points_each_user_at_an_ordinary_dashboard_of_their_own() {
         "{denied}"
     );
     for _ in 0..2 {
-        let (status, body) = send(&server, &bob, Method::DELETE, "/v1/analytics/home", None).await;
+        let (status, body) = send(&server, &bob, Method::DELETE, "/analytics/home", None).await;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     }
     assert_eq!(home(&bob).await.1, json!({"dashboard": null}));
@@ -2634,7 +2692,7 @@ async fn home_points_each_user_at_an_ordinary_dashboard_of_their_own() {
         &server,
         &alice,
         Method::GET,
-        &format!("/v1/analytics/assets/{shared}"),
+        &format!("/analytics/assets/{shared}"),
         None,
     )
     .await;
@@ -2645,7 +2703,7 @@ async fn home_points_each_user_at_an_ordinary_dashboard_of_their_own() {
         &server,
         &alice,
         Method::POST,
-        &format!("/v1/analytics/assets/{layout}/archive"),
+        &format!("/analytics/assets/{layout}/archive"),
         None,
     )
     .await;
@@ -2785,7 +2843,7 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/execute",
+        "/analytics/execute",
         Some(json!({
             "target": {"definition": {"kind": "query", "spec": {"sql": "SELECT service_name, service_version, count(*) AS n FROM bifrost.traces.spans GROUP BY 1, 2 ORDER BY 1, 2", "parameters": []}}},
             "selections": {"range": {"last": "1h"}}
@@ -2806,7 +2864,7 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/dashboards/execute",
+        "/analytics/dashboards/execute",
         Some(family_run(selected.clone())),
     )
     .await;
@@ -2828,7 +2886,7 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/execute",
+        "/analytics/execute",
         Some(json!({
             "target": {"definition": {"kind": "query", "spec": {"sql": count, "parameters": []}}},
             "selections": selected,
@@ -2848,7 +2906,7 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/assets",
+        "/analytics/assets",
         Some(json!({
             "title": "checkout charts",
             "definition": empty_dashboard(),
@@ -2861,7 +2919,7 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/dashboards/execute",
+        "/analytics/dashboards/execute",
         Some(family_run(selected.clone())),
     )
     .await;
@@ -2880,7 +2938,7 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/dashboards/execute",
+        "/analytics/dashboards/execute",
         Some(family_run(json!({"range": {"last": "1h"}}))),
     )
     .await;
@@ -2893,7 +2951,7 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/dashboards/execute",
+        "/analytics/dashboards/execute",
         Some(family_run(json!({
             "range": {"last": "1h"},
             "service": "checkout",
@@ -2945,7 +3003,7 @@ async fn family_mode_aggregates_one_service_name_across_versions() {
         &server,
         &reader,
         Method::POST,
-        "/v1/analytics/dashboards/execute",
+        "/analytics/dashboards/execute",
         Some(family_run(selected)),
     )
     .await;
@@ -2988,7 +3046,7 @@ async fn an_abandoned_or_overdue_family_run_stops_on_the_server() {
         "family": true
     });
     let running = || async {
-        let (status, listed) = send(&server, &alice, Method::GET, "/v1/query/running", None).await;
+        let (status, listed) = send(&server, &alice, Method::GET, "/query/running", None).await;
         assert_eq!(status, StatusCode::OK, "{listed}");
         listed["queries"].as_array().expect("queries").len()
     };
@@ -2999,7 +3057,7 @@ async fn an_abandoned_or_overdue_family_run_stops_on_the_server() {
         &server,
         &alice,
         Method::POST,
-        "/v1/analytics/execute",
+        "/analytics/execute",
         Some(run.clone()),
     );
     tokio::select! {
@@ -3028,7 +3086,7 @@ async fn an_abandoned_or_overdue_family_run_stops_on_the_server() {
             &server,
             &alice,
             Method::POST,
-            "/v1/analytics/execute",
+            "/analytics/execute",
             Some(run),
         ),
     )

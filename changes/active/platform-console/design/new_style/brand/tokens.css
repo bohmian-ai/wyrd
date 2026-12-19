@@ -1,0 +1,88 @@
+/* Bohmian marketing • load beside fonts/. Plum + citrus.
+   Color values live here. Use semantic properties in components. */
+@font-face{font-family:Caprasimo;src:url("fonts/Caprasimo-Regular.ttf");font-weight:400;font-display:swap}
+@font-face{font-family:Fraunces;src:url("fonts/Fraunces_700Bold.ttf");font-weight:700;font-display:swap}
+@font-face{font-family:Inter;src:url("fonts/Inter_400Regular.ttf");font-weight:400;font-display:swap}
+@font-face{font-family:Inter;src:url("fonts/Inter_700Bold.ttf");font-weight:700;font-display:swap}
+@font-face{font-family:"IBM Plex Mono";src:url("fonts/IBMPlexMono-Regular.woff2");font-weight:400;font-display:swap}
+:root {
+  --ground:#faf4ea;
+  --ink:#131014;
+  --paper:#fffcf8;
+  --card:#ffffff;
+  --night:#311832;
+  --code:#151219;
+  --plum:#642d66;
+  --deep:#4a204e;
+  --wash:#f2e3ef;
+  --orange:#ef801d;
+  --citrus:#c5e557;
+  --action:var(--citrus);
+  --red:#a32630;
+  --red-light:#ff968d;
+  --pass:#14603c;
+  --pass-light:#a9dfb6;
+  --violet-light:#e1affb;
+  --font-display:Caprasimo,Georgia,serif;
+  --font-editorial:Fraunces,Georgia,serif;
+  --font-reading:Inter,system-ui,sans-serif;
+  --font-mono:"IBM Plex Mono",ui-monospace,monospace;
+  --outline:2px;
+  --button-drop:0px;
+  --radius-button:9px;
+  --radius-card:12px;
+  --radius-code:12px;
+  --radius-pill:99px;
+  --gutter:clamp(20px,5vw,88px);
+  --measure:1440px;
+}
+
+:root {
+  --link:var(--deep);
+  --focus:var(--plum);
+  --line:color-mix(in srgb,var(--ink) 32%,transparent);
+  /* Compatibility only. Replace hard-coded white button text with --ink. */
+  --blue:var(--link);
+  --lime:var(--citrus);
+  --violet:var(--plum);
+  --robe:var(--deep);
+  --yellow:var(--action);
+}
+.bm{margin:0;background:var(--ground);color:var(--ink);font:400 1rem/1.55 var(--font-reading)}
+.bm *,.bm *::before,.bm *::after{box-sizing:border-box}
+.bm :where(p,h1,h2,h3,figure,pre){margin:0}
+.bm :where(p){max-width:65ch}
+.bm :where(img){display:block;width:100%;height:auto}
+.bm :where(a){color:var(--link);text-underline-offset:.22em}
+.bm :where(button,select,input,textarea){font:inherit;color:inherit}
+.bm :where(a,button,select,input,textarea,summary):focus-visible{outline:3px solid var(--focus);outline-offset:4px}
+.bm-wrap{width:min(var(--measure),calc(100% - 2 * var(--gutter)));margin-inline:auto}
+.bm-header,.bm-actions{display:flex;align-items:center;flex-wrap:wrap;gap:1rem}
+.bm-header{padding-block:1rem;justify-content:space-between;border-bottom:1.5px solid currentColor}
+.bm-mark{font:400 clamp(26px,3vw,44px)/1 var(--font-display);letter-spacing:-.035em;color:inherit;text-decoration:none}
+.bm-hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.08fr);align-items:center;gap:4vw;padding-block:clamp(44px,6vw,96px)}
+.bm-display{font:400 clamp(38px,5.2vw,84px)/.98 var(--font-display);letter-spacing:-.035em}
+.bm-editorial{font:700 clamp(42px,6vw,100px)/1.01 var(--font-editorial);letter-spacing:-.055em}
+.bm-title{font:700 clamp(38px,5vw,82px)/1.04 var(--font-reading);letter-spacing:-.055em}
+.bm-label{font:700 .9375rem/1.4 var(--font-reading);letter-spacing:.09em;text-transform:uppercase;color:var(--link)}
+.bm-lead{font-size:clamp(18px,1.65vw,26px);line-height:1.4;max-width:44ch}
+.bm-paper{background:var(--paper)}
+.bm-night{background:var(--night);color:var(--ground);--link:var(--ground);--focus:var(--action);--line:color-mix(in srgb,var(--ground) 40%,transparent)}
+.bm-night .bm-label{font-family:var(--font-mono);font-weight:400;color:var(--action)}
+.bm-button{display:inline-flex;justify-content:center;align-items:center;gap:.5rem;min-height:46px;padding:.7rem 1.2rem;border:var(--outline) solid var(--ink);border-radius:var(--radius-button);background:var(--action);color:var(--ink);font:700 1rem/1.3 var(--font-reading);text-decoration:none;cursor:pointer;transition:background-color .16s}
+.bm-button:hover{background:color-mix(in srgb,var(--action) 82%,white)}
+.bm-button.secondary{background:transparent;color:inherit;border-color:currentColor}
+.bm-button.secondary:hover{text-decoration:underline}
+.bm-button:disabled{opacity:.55;cursor:default}
+.bm-panel{background:var(--wash);color:var(--ink);border:1px solid var(--plum);border-radius:var(--radius-card);padding:clamp(20px,3vw,44px)}
+.bm-field{display:block;width:100%;background:var(--card);border:1px solid var(--deep);border-radius:8px;min-height:46px;padding:.75rem;color:var(--ink)}
+.bm-option{display:flex;align-items:center;gap:1rem;padding:1rem;border-bottom:1px solid var(--line);accent-color:var(--plum);cursor:pointer}
+.bm-option:has(:checked){background:var(--wash);color:var(--deep)}
+.bm-code{background:var(--code);color:var(--ground);padding:1.5rem;border:1px solid var(--violet-light);border-radius:var(--radius-code);font:400 clamp(14px,1.25vw,19px)/1.65 var(--font-mono);overflow:auto}
+.bm-code .key{color:var(--violet-light)}
+.bm-code .value{color:var(--action)}
+.bm-fail{color:var(--red)}.bm-pass{color:var(--pass)}
+:is(.bm-code,.bm-night) .bm-fail{color:var(--red-light)}
+:is(.bm-code,.bm-night) .bm-pass{color:var(--pass-light)}
+@media(max-width:850px){.bm-hero{grid-template-columns:minmax(0,1fr);gap:32px}.bm-display{font-size:clamp(32px,10vw,76px)}}
+@media(prefers-reduced-motion:reduce){.bm *{animation:none!important;transition:none!important;scroll-behavior:auto!important}}

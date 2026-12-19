@@ -23,14 +23,14 @@ drift, not permission for code and documentation to diverge.
 - [Doctrine](#doctrine) — 21 design principles
 - [Recording and eventual consistency](#recording-and-eventual-consistency) — asynchronous recording and explicit durability boundaries
 - [Client model](#client-model) — language-agnostic protocol and first-class SDKs
-- [Kind catalog](#kind-catalog) — 13 registrable kinds + External discriminator
+- [Kind catalog](#kind-catalog) — 10 registrable kinds + External discriminator
 - [Per-kind specs](#per-kind-specs) — field shapes per kind
   - [Data](#data) · [Model](#model) · [Artifact](#artifact) · [Experiment](#experiment)
   - [Prompt](#prompt) · [Agent](#agent) · [Mcp](#mcp)
-  - [Service](#service) · [Audit](#audit)
+  - [Service](#service) · [Lineage](#lineage)
   - [Verifier](#verifier) · [Bifrost](#bifrost) · [Browser RUM](#browser-rum) ·
     [Saved analytics](#saved-analytics)
-  - [Trigger](#trigger) · [Operator](#operator)
+  - [Binding activation](#binding-activation) · [Delivery](#delivery)
 - [Registry lifecycle](#registry-lifecycle) — composite declaration, card blob, idempotency
 - [Bifrost design](./bifrost-design.md) — OLAP warehouse: tables, Scribe ingest, Oracle admission, Forge, public surface
 - [Spec-file authoring](#spec-file-authoring) — `ref` / `path` / `inline`, pre-declaration matrix
@@ -66,7 +66,7 @@ Cards and Specs declare the system
   -> Runs and Observations record measured behavior
   -> Verifiers produce judgments
   -> Bifrost, lineage, and audit preserve the evidence
-  -> Operators react
+  -> bindings dispatch reactions
 ```
 
 | Term | Meaning |
@@ -94,12 +94,10 @@ services.
    `verified_by` on a Service component, Service, or standalone Agent binds a
    reusable Verifier Card to that exact owner version and subject occurrence.
    Runtime observations supply subject identity; the binding supplies the
-   Verifier, Trigger activation, and optional failure Operators.
-4. **Reactions are Operators; activation is Triggers.** Verifiers never
-   inline reaction logic.
-5. **Service composes deployment and subscription wiring, not monitor
-   definitions.** Verifier/Trigger/Operator/Audit are peer cards, not
-   Service components; component verification bindings point to those peers.
+   Verifier, optional inline activation and reactions.
+4. **Bindings decide when to run and where to deliver.** Verifiers judge.
+5. **Service composes deployment and subscription wiring.** A binding
+   references an exact Verifier version outside the component inventory.
 6. **Lineage is server-derived.** Derived from `*_refs`. Never authored. Never edited.
 7. **Status is server-managed.** Authors never write `status:`.
 8. **Every cross-card pointer is a `CardRef`.** No string-typed parents or
@@ -123,14 +121,11 @@ services.
     sandboxes, isolation, effort, and per-CLI compatibility are properties of
     the host that runs the Agent, not of the Agent contract.
 13. **Verifiers are pure judgment producers.** A Verifier declares its evidence,
-    preparation, and requirements. It does not carry
-    scheduling and they do not carry dispatch. Scheduling lives on
-    `Trigger.schedule`. Dispatch lives on `Operator`. There is no `Alert`
-    kind — alerting is an Operator with a notification adapter.
+    preparation and requirements. The binding owns scheduling and dispatch.
 14. **Heavy cards anchor lineage; light cards are spec-only.** Model, Data, and
     Experiment carry durable artifact bytes and MUST be pre-declared before
     anything else can point at them — they're the lineage anchors. Every other
-    kind (Prompt, Agent, Verifier, Trigger, Operator, Mcp, Audit, Service)
+    kind (Prompt, Agent, Verifier, Mcp, Service, Repository)
     is spec-only: `wyrd declare file.yaml` reads
     and declares in one move. No separate storage step, no programmatic
     declaration prerequisite.
@@ -156,8 +151,7 @@ services.
     enters the scope only if its kind is an observation target — a kind a client
     (`wyrd.observer`, Bifrost, drift samples) attributes records to: `Data`,
     `Model`, `Experiment`, `Prompt`, `Agent`, `Service`, `Mcp`, `Artifact`.
-    `Verifier` and control-plane kinds (`Audit`, `Operator`, `Trigger`)
-    may be referenced for governance or
+    Verifier and Repository may be referenced for governance or
     verification but never enter the emit scope. A Service root therefore
     includes declared `Service.components` and their reachable observation targets.
     Workload roots are Services only; Agents remain component subjects. Every token mint — including the re-exchange a machine performs
@@ -237,7 +231,7 @@ services.
     identity is verified. `wyrd declare service.yaml` (or an Agent card)
     writes Card versions only; it creates no principal and returns no secret.
     An administrator creates the stable Service account and its first
-    credential explicitly at `POST /v1/principals`. The caller uploads the key to the deploy
+    credential explicitly at `POST /v1/tenants/{tenantKey}/principals`. The caller uploads the key to the deploy
     environment's secret store (Vault, AWS Secrets Manager, GCP Secret
     Manager); deploy-time secret injection puts it into the pod as
     `WYRD_API_KEY`, optionally with `WYRD_WORKLOAD_UID` naming the exact
@@ -307,7 +301,7 @@ services.
 21. **`verified_by` is the versioned verification subscription contract.**
     A Service component, Service, or standalone Agent declares typed
     `VerificationBinding` values. Each binding resolves one exact Verifier,
-    optional Trigger activation, and zero or more failure Operators. The binding is
+    optional activation and zero or more reactions. The binding is
     static declaration and never a per-request routing table; changing it
     changes the containing Card spec. There is no separate publication or
     monitor-routing field, and clients never select a Verifier per
@@ -407,7 +401,7 @@ Gate is the server dispatcher, not a deployment role or client type. Language
 bindings wrap `wyrd_client::Bifrost`; they do not assemble independent query
 and ingest clients or implement their own HTTP or gRPC transports.
 
-Tenant usage follows the same rule. `GET /v1/usage`, the MCP read tool
+Tenant usage follows the same rule. `GET /v1/tenants/{tenantKey}/usage`, the MCP read tool
 `usage.read`, `wyrd_client::Usage` and its Python (`wyrd.usage.Usage`) and
 TypeScript (`Usage`) projections, and Settings → Workspace → Usage all read one
 server-owned `UsageReport`: exact accepted-ingress totals by UTC hour or day and
@@ -422,7 +416,7 @@ regroups sources, infers compression, or owns a billing cap; mechanics are in
 
 ## Kind catalog
 
-Wyrd registers 13 native Card kinds. `CardKind::External` is a non-registrable
+Wyrd registers 10 native Card kinds. `CardKind::External` is a non-registrable
 discriminator used when reading foreign or unknown kind metadata. The foreign
 payload remains opaque and source-specific; it is not a Wyrd Card. There is no
 `ExternalSpec` and no External Card declaration path.
@@ -432,9 +426,7 @@ payload remains opaque and source-specific; it is not a Wyrd Card. There is no
 | Data plane    | Data, Model, Artifact, Experiment |
 | Agent plane   | Prompt, Agent, Mcp |
 | Composition   | Service |
-| Governance    | Audit |
 | Observability | Verifier |
-| Reaction      | Trigger, Operator |
 | Source control| Repository |
 
 `Tool` (a Skald runtime registry name), `SubAgent` (an Agent-to-Agent
@@ -611,12 +603,25 @@ sequence/ordinal ties. get_run supplies enabled state/limitations; charts use
 existing authenticated Bifrost queries with optional name/observation bounds,
 bounded pages and deterministic observed_at/sequence/ordinal ordering. Native
 outputs use that same query machinery; no hardware-only endpoint or UI-owned
-tracking stream is added. The Experiment UI uses existing bounded pagination,
-loaded-data reuse, lazy previews, cancellation and refresh, without a mandatory
-SQL-count/scan-audit project. The named thorrester/wyrd-ui-react integration
-and agreed Experiment remediation are performed together in TASK-005A; new
-Experiment pages use the merged React host and shared package in TASK-006. The
-Svelte change mock is presentation reference, not a second production host.
+tracking stream is added. The console uses paged typed reads, loaded-data
+reuse, lazy previews, cancellation and targeted refresh.
+
+### Console reads
+
+Rust serves the embedded React SPA. TanStack Router owns URL state and code
+splitting. TanStack Query owns remote state, deduplication, expiry and
+cancellation. Tenant product HTTP lives under `/v1/tenants/{tenantKey}/`.
+Bootstrap, public protocols, OTLP and platform operations keep their own
+namespaces. Resolve the slug from grant or refresh, coalescing one authorized
+identity lookup per origin and bare credential when absent. Reject conflicts.
+
+Define typed projections in `wyrd-spec`. Rust domain owners implement Verify,
+Observe, Execution, Trace, Home, Registry and Gateway reads over authorized
+sources, following Browser RUM. Console exploration ships through HTTP and UI.
+Preserve headless discovery, `verification.get_execution` and `bifrost.query`.
+Only Workbench and explicitly authored dashboard panels accept full SQL.
+Bounded predicates are validated and compiled on the server during the read.
+Reusable views stay internal. MCP serves tools and discovery without an App.
 
 ### Prompt
 A Prompt is authored once, in exactly one of two forms, and is stored,
@@ -686,7 +691,7 @@ serialize other JSON context as JSON text. Jev state remains a string. Google De
 Content and Content-array inputs, including media. These fixed-contract calls
 execute once without streaming or a tool loop; unsupported generation settings
 and incompatible providers are refused before invocation. The gateway's
-`decisions` operation/capability serves `/v1/decisions` and forwards through
+`decisions` operation/capability serves `/v1/tenants/{tenantKey}/decisions` and forwards through
 Google's existing auth and transport owners to `/v1beta/decisions`.
 
 ### Agent
@@ -804,8 +809,7 @@ security posture. This registration does not spawn local stdio processes.
 
 ### Service
 Runtime composition for deployment. **Components are runtime-aliased only.**
-Verifier/Trigger/Operator/Audit are peer cards in the deployment
-directory, not Service components.
+Bindings reference Verifiers outside the component list.
 ```yaml
 spec:
   description?: string
@@ -852,19 +856,13 @@ is a server-internal write holding no token, role, or grant; Scribe stamps
 each captured row with the verified pair the call ran under. Each `wyrd-server` process stages captures on its one
 Scribe outbox, which submits in-process when Scribe runs in the pod
 (`WYRD_TARGET`) and otherwise over the peer plane to a live, ready Scribe,
-retrying Scribe backpressure. Every terminal call, including one policy refuses
-after authentication, stages one non-content `bifrost.gateway.calls` row whatever the
-capture policy says. A call recording metadata alone reserves no slot and never
-waits: its row is staged unreserved and, when the outbox is full, shed and
-counted lost under the tenant, and `GET /admin/gateway/status` reports the
-replica's staged and lost counts. A standalone call that captures payload content reserves its outbox slot during
-admission, before it is charged or dispatched; while the outbox is full,
-admission backs off and retries until the call's deadline, and then refuses the
-call with the retryable `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`. A reserved
-capture is never shed. A verification-originated call does not wait for a
-capture slot: its capture is staged unreserved and, when the outbox is full,
-shed and counted lost. Provider/model admission, quota accounting and per-call
-deadlines, including model response time, apply to both. Payload, storage, or deadline failures while the
+retrying Scribe backpressure. Every terminal call, including one refused by policy
+after authentication, attempts to stage one non-content `bifrost.gateway.calls` row whatever the
+capture policy says. Gateway status reports staged and lost counts per replica. All calls stage every capture mode without
+waiting or reserving space. On saturation drop only the recording and count
+the loss for that workspace. Capture never refuses a call or changes
+settlement. Provider/model admission, quota accounting and per-call
+deadlines, including model response time, apply to all calls. Payload, storage, or deadline failures while the
 capture is projected drop it with a counted reason without changing the
 answered call. The same outbox submits Verifier results to the
 three result tables, attributed to the pair the result was produced under —
@@ -905,9 +903,9 @@ identity.
 
 | Operation | Surface | What it does |
 |---|---|---|
-| Create account | `POST /v1/principals`, `wyrd principal credential create-principal` | Atomically creates the account, its scoped role bindings, optional restriction, and first credential, returned once. |
-| Replace restriction | `PUT /v1/principals/{principal_id}/workload-restriction`, `wyrd principal credential set-restriction` | Service only; idempotent for an unchanged value; atomically releases and acquires the family association. Id, roles, and credentials are unchanged. |
-| Rotate credentials | `POST`/`GET`/`DELETE /v1/principals/{principal_id}/credentials[/{credential_id}]` | Issue, verify, deploy, then revoke the old key; overlap is allowed and releases never require rotation. |
+| Create account | `POST /v1/tenants/{tenantKey}/principals`, `wyrd principal credential create-principal` | Atomically creates the account, its scoped role bindings, optional restriction, and first credential, returned once. |
+| Replace restriction | `PUT /v1/tenants/{tenantKey}/principals/{principal_id}/workload-restriction`, `wyrd principal credential set-restriction` | Service only; idempotent for an unchanged value; atomically releases and acquires the family association. Id, roles, and credentials are unchanged. |
+| Rotate credentials | `POST`/`GET`/`DELETE /v1/tenants/{tenantKey}/principals/{principal_id}/credentials[/{credential_id}]` | Issue, verify, deploy, then revoke the old key; overlap is allowed and releases never require rotation. |
 | Register a release | `wyrd declare service.yaml` | Writes Card versions; no principal and no secret. |
 
 #### Configured Service context
@@ -1071,12 +1069,12 @@ Env vars in deployed services:
 | `WYRD_WORKLOAD_UID` | OPTIONAL | Deployment config or the loaded WyrdState bundle | Exact Service root the client runs as, sent as the exchange's `workload_uid` and the `x-wyrd-workload-uid` request header. Selects context only. |
 | `WYRD_DEPLOYMENT_ENVIRONMENT` | OPTIONAL | Deployment configuration | Default configured workload environment; explicit configure wins, absence remains null. Never authority. |
 | `WYRD_SERVER_URL` | REQUIRED | Static config | Wyrd server HTTP base URL (default `http://localhost:8080`). Read by `ClientConfig::from_env`. |
-| `WYRD_GRPC_URL` | OPTIONAL | Static config | Wyrd server gRPC endpoint (default `http://localhost:50051`). Read by `ClientConfig::from_env`. |
+| `WYRD_GRPC_URL` | Optional | Client configuration | Constructor override, saved `[client].grpc_url`, then this variable precede derivation. HTTPS uses the server host and explicit port or 443. HTTP uses port 50051. Strip path, query and fragment. Never probe alternatives. |
 
 #### Human sign-in
 
 Company SSO is optional per tenant. A tenant has at most one active OIDC
-connection, administered through `/v1/identity/oidc/*`; Wyrd is an OpenID
+connection, administered through `/v1/tenants/{tenantKey}/identity/oidc/*`; Wyrd is an OpenID
 Connect relying party of that provider (`openidconnect`) and the OAuth 2.0
 authorization server for its own clients. The provider authenticates the
 person; Wyrd resolves the tenant `User` by verified `(issuer, subject)`, maps
@@ -1093,7 +1091,7 @@ and application-mail safeguards.
 
 | Client | OAuth client | Grant | Session holder |
 |---|---|---|---|
-| Web app | First-party browser session, not a separate OAuth client | Rust-owned company OIDC/social login, local password login or API-key recovery under `/auth/browser` | Opaque HttpOnly session cookie; only its digest and bound authority persist in Postgres; fixed 12-hour absolute lifetime |
+| Web app | First-party browser session, not a separate OAuth client | Rust-owned company OIDC/social login, local password login under `/auth/browser` | Opaque HttpOnly session cookie; only its digest and bound authority persist in Postgres; fixed 12-hour absolute lifetime |
 | CLI and SDKs | `wyrd-cli`, public | Device authorization (RFC 8628) | `credentials.toml`, owned by `wyrd-client`; refresh token rotates on every use |
 
 CLI device approval accepts a human signed in through an allowed password, company
@@ -1107,9 +1105,8 @@ no synthetic provider connection. Unapproved device records carry no principal
 or anchor; expiry, one-use, replay, polling and browser-origin controls remain.
 
 Rust owns browser login transactions, callbacks, session creation, validation,
-expiry and revocation. Node renders the UI and forwards its selected tenant
-cookie to Rust; the platform console uses a separately scoped platform cookie.
-It does not redeem an OAuth code, retain a refresh token/API key,
+expiry and revocation. Rust selects the matching tenant cookie separately
+from the platform cookie. The SPA does not redeem an OAuth code, retain a refresh token/API key,
 or encrypt a credential cookie. No UI-specific client secret, encryption key,
 environment variable, secret provisioning step, session service or sticky
 routing is required. Replicas resolve sessions through the existing Postgres.
@@ -1122,14 +1119,13 @@ problem+json; their successes keep their own standard shapes (RFC 6749 §5.1
 tokens, the RFC 8628 §3.2 device response, an empty RFC 7009 revocation
 `200`). First-party browser-session operations are not OAuth token endpoints:
 `POST /auth/browser/login` begins a bound tenant provider login;
-`POST /auth/browser/api-key` verifies a recovery key and establishes a session;
 `GET /auth/browser/session` returns only live browser-safe session metadata,
 optionally filtered by tenant route key; and `POST /auth/browser/logout`
 revokes the selected session. They use typed Rust contracts and Wyrd errors.
 The shared `GET /auth/callback` completes a bound company-provider login; browser
 completion creates the session and redirects to the fixed tenant page, while
 device and provider-test completions retain their own behavior. There is no
-separate Node `/login/callback` OAuth-code exchange or UI refresh-token flow.
+separate browser `/login/callback` OAuth-code exchange or UI refresh-token flow.
 Operator social providers use provider-specific Rust callbacks and the same
 transaction/session ownership.
 Deployed Services and Agents keep their own API keys or workload assertions;
@@ -1137,13 +1133,13 @@ human SSO never replaces or disables them.
 
 Local password sign-in is the provider-free human path. An administrator
 holding User management and tenant administration creates a User directly
-(`POST /v1/principals/users`: username, password and explicit role/scope
+(`POST /v1/tenants/{tenantKey}/principals/users`: username, password and explicit role/scope
 assignments; `wyrd principal user create`), provisions recipient-addressed
 invitations with explicit role/scope
 assignments (`POST
-/v1/principals/users/invitations`, one 24-hour single-use link per recipient,
+/v1/tenants/{tenantKey}/principals/users/invitations`, one 24-hour single-use link per recipient,
 returned once for copying; `wyrd principal user invite`) and, for recovery, a reset code (`POST
-/v1/principals/users/{principal_id}/password-reset`, 15 minutes). Reset codes
+/v1/tenants/{tenantKey}/principals/users/{principal_id}/password-reset`, 15 minutes). Reset codes
 are delivered out of band and never appear in URLs. When the operator configures SMTP, Wyrd
 also emails each link after the invitation commits and reports per-recipient
 relay acceptance/failure; pending/resend/revoke handling follows the security
@@ -1198,32 +1194,31 @@ completion/discovery-read cookies five minutes. The security posture owns replay
 contact/projection RLS, enumeration resistance and bounded transient mail sends. Shared provider and SMTP setup is
 operator administration; tenant admins manage company SSO and tenant login policy.
 
-`GET /v1/principals/me` returns the calling User's safe profile: principal,
+`GET /v1/tenants/{tenantKey}/principals/me` returns the calling User's safe profile: principal,
 tenant, username, display name, the User's own email, authentication method and
 effective permissions. It never returns another principal's email. Users
 list, create and revoke their own keys through the existing
-`/v1/principals/{principal_id}/credentials` routes under
+`/v1/tenants/{tenantKey}/principals/{principal_id}/credentials` routes under
 `personal_credentials:read|write`; creation requires a human login in the last
 five minutes, a name, a nonempty permission ceiling and an explicit expiry of
-at most 365 days. The UI page `/t/{tenant}/settings/account` and the SDK
+at most 365 days. The UI page `/t/{tenantKey}/settings/account` and the SDK
 `Principals.me` / `list_credentials_page` projections use these routes; MCP
 exposes own-key metadata and revoke but never issues a secret.
 
 Browser session cookies contain only random identifiers. Records store their
 digests, tenant/principal, absolute expiry/revocation and exactly one anchor,
 not recoverable credentials: the exact company-connection revision of an SSO
-session, social provider ID/revision and linked identity, the recovery-credential
-reference of a recovery session, or the local User's password revision of a password session. Recovery logout revokes
+session, social provider ID/revision and linked identity, or the password
+revision of a local User. Logout revokes
 only its browser session. Rust checks current authority on browser requests
 against that anchor and current allowed-method policy. Social sessions require
 an enabled exact provider revision and live identity; company SSO requires the
 exact Active connection. Requiring company SSO also refuses password/social
-browser sessions and CLI renewal; existing API-key and recovery policy remains.
+browser sessions and CLI renewal; headless key policy remains independent.
 Current grant and token-ceiling semantics remain unchanged. Login transactions
 expire in five minutes and tenant sessions in twelve hours, with no sliding renewal. Protected tenant `/v1`
 HTTP APIs accept exactly one selected browser cookie through the existing
-principal/permission/audit boundary; ambiguous multiple session cookies are
-refused. Only metadata enumeration accepts multiple tenant sessions. Other
+principal/permission/audit boundary; multiple matching cookies are refused. Ignore cookies for other workspaces. Only metadata enumeration accepts multiple tenant sessions. Other
 protocol surfaces do not inherit cookie auth.
 An explicit access-token header always takes the bearer path and never falls
 back to a cookie after refusal. Cookie-authenticated mutations require exact
@@ -1250,22 +1245,19 @@ platform MFA belongs to the IdP. Detailed anchors, invalidation, persistence and
 freshness are owned by the
 [security posture](wyrd-security-posture.md#platform-console-browser-sessions).
 The global/bootstrap administrative key remains CLI/API break-glass and never
-enters the browser or Node.
+enters the browser.
 
 Same-origin hosting reserves exact `/platform` and `/platform/ui` plus its subtree
-for SvelteKit console pages/actions. Other `/platform/*` paths remain Rust HTTP
-APIs, including browser operations under `/platform/browser/*`. Nginx exact matches for `/platform` and `/platform/ui` and a `^~` prefix
-for `/platform/ui/` take precedence over the existing API regex; no API is renamed, no
-`admin` alias is introduced and no Accept-header routing is used. The Node BFF
-forwards the platform cookie to Rust, which owns login/callback exchange,
-re-authentication, session resolution and management authorization.
+for SPA pages. Rust routes all other `/platform/*` paths to platform APIs,
+including `/platform/browser/*`. Rust owns callback exchange, re-authentication,
+session resolution and management authorization.
 
 #### GitHub App association
 
 A tenant connects to GitHub.com through its documented App installation and
 OAuth flow, associating one installation of the deployment's GitHub App with the tenant; it creates no principal, Card or
 binding. The association is the tenant's single
-`wyrd.github_installations` slot, served at `/v1/integrations/github`
+`wyrd.github_installations` slot, served at `/v1/tenants/{tenantKey}/integrations/github`
 (read, connect, disconnect) with the browser `setup` and `callback`
 redirects and the unauthenticated, signature-verified `webhook`. Association
 happens only at the callback, after GitHub confirms the installation belongs
@@ -1280,8 +1272,7 @@ answer. Security controls are in
 
 #### Cross-service delegation
 
-The API key is exchanged at `/auth/token`, or once at
-`/auth/browser/api-key` for a revocable first-party browser recovery session.
+Headless API keys exchange at `/auth/token`. Keys never create browser sessions.
 Other API requests use their scoped access token or explicit browser-session
 boundary, with one exception: public gateway ingress (the OpenAI-compatible,
 Anthropic Messages,
@@ -1327,6 +1318,10 @@ Content-Type: application/json
 
 #### Gateway quota enforcement
 
+Spending budgets cover the workspace, role, Service account or User by
+typed identity. Invocation permission remains independent. Default to report
+only. Reject repeated subject, target and UTC period combinations.
+
 Gateway request, token, concurrency and spending-budget checks use a per-server
 cache of tenant policy, refreshed shared usage and pending local reservations.
 Each server reserves atomically against its local view before provider dispatch.
@@ -1357,7 +1352,7 @@ under the existing Gateway lifecycle, and normal shutdown drains accepted work;
 an expired shutdown deadline may lose unflushed usage.
 
 These approximate quota rules never relax permission checks, tenant isolation,
-credential handling, or the capture-slot reservation required before dispatch.
+credential handling or settlement. Capture capacity never gates admission.
 
 #### Gateway pricing and status
 
@@ -1507,7 +1502,7 @@ enterprise billing owns agreements, invoices and payments.
   `object_storage` (`StoragePricing`: `included_gib_month` and
   `overage_per_gib_month`). Zero amounts are valid. An absent category has no
   configured charge, and no pricing means no estimate. Included amounts never
-  refuse work; only budgets do. One pricing revision applies to a whole UTC
+  refuse work; only budgets do. For calendar estimates, one pricing revision applies to a whole UTC
   calendar month, and a change takes effect the next month without
   repricing or proration. A usage report of exactly one UTC calendar month
   carries a `UsageEstimate` under that month's revision: base, ingress,
@@ -1529,9 +1524,9 @@ owner validates each retention table name with the Bifrost table-name owner
 `resources.retention[i].table`.
 
 Administration keeps each section with its existing owner. Tenant
-administrators read the effective policy at `GET /v1/tenant/policy`
+administrators read the effective policy at `GET /v1/tenants/{tenantKey}/tenant/policy`
 (`policy:read`) and replace their own budgets and member limit at
-`PUT /v1/tenant/policy/resources` (`policy:write`) at an expected revision;
+`PUT /v1/tenants/{tenantKey}/tenant/policy/resources` (`policy:write`) at an expected revision;
 retention is written through the table expiration routes and Gateway
 governance through the Gateway routes, each advancing the revision in the
 same transaction that stores its section. Platform operators read and replace
@@ -1564,7 +1559,29 @@ and within its per-resource staleness TTL (5 minutes for `bifrost_ingress`, 2
 hours for `object_storage`), after which an expired slot becomes unmeasured and
 emits a staleness metric rather than enforcing stale values indefinitely.
 
-#### Request correlator — `Wyrd-Request-Id`
+
+### Hosted subscriptions
+
+Usage reports and operator quota overrides work in every deployment. Pricing
+alone never enables checkout. Only configured hosted authority and live
+workspace administration allow commercial actions. Keep plan defaults,
+absolute revision-checked platform overrides and tenant restrictions distinct.
+Preserve counters across changes. An override changes neither price nor history.
+
+Wyrd owns entitlements and pre-tax charges. Reserve a unique pending operation
+per workspace with actor, request identity, expected revision and quoted
+terms before external calls. Apply confirmed changes atomically once across
+retries and restarts. Browser returns only reconcile. The hosted adapter owns
+provider authentication, payments, billing details, invoice documents and tax.
+
+First payment starts a full term on the UTC anniversary, clamped in short
+months. Prorate subsequent upgrades and incremental grants prospectively by
+remaining time. Preserve accrued excess. No rollover. Apply downgrades and
+cancellations at renewal. Preserve current access during provider outages.
+Aggregate exact usage by rate before rounding invoice lines half up. Reconcile
+for 24 hours without delaying grants. Deduplicate corrections to issued
+invoices, credit or refund excess and carry only eligible notified shortfalls
+to the next invoice. Free excess never creates a charge.
 
 A Wyrd-owned, request-scoped opaque ID that joins every hop of a logical
 request for audit and replay. It identifies one logical request; W3C trace
@@ -1738,11 +1755,11 @@ alias. `run.observe.verify(verifier, inputs)` and
 `run.observe.submit(verifier, inputs)` judge the view's subject: the client
 resolves the named Verifier among those bound in `verified_by` to that subject
 in the hydrated graph, validates named inputs against its slots, hashes
-files, obtains plans for missing ones from `POST /v1/verification/evidence`
+files, obtains plans for missing ones from `POST /v1/tenants/{tenantKey}/verification/evidence`
 sends each missing body to its plan's target and completes it through
-`POST /v1/cards/upload/{upload_id}/complete`, and calls
-`POST /v1/verification/execute` (once, without replay, returning the typed
-`VerificationResult`) or `POST /v1/verification/enqueue` (returning a
+`POST /v1/tenants/{tenantKey}/cards/upload/{upload_id}/complete`, and calls
+`POST /v1/tenants/{tenantKey}/verification/execute` (once, without replay, returning the typed
+`VerificationResult`) or `POST /v1/tenants/{tenantKey}/verification/enqueue` (returning a
 `VerificationExecution` handle). `submit` on a Window Verifier records its
 samples through the drift observation path and returns `Recorded`. An unbound
 name (`WYRD_SDK_404_UNKNOWN_VERIFIER`) or an input its slots refuse
@@ -1806,8 +1823,7 @@ Consequences, stated so they stop drifting:
   **observation-target** cards reachable through the transitive card-ref graph
   declared in that root's spec. A card is in scope only if its kind is an
   observation target (`Data`, `Model`, `Experiment`, `Prompt`, `Agent`,
-  `Service`, `Mcp`, `Artifact`); `Verifier` and
-  control-plane kinds (`Audit`, `Operator`, `Trigger`) never enter the
+  `Service`, `Mcp`, `Artifact`). Verifier and Repository never enter the
   emit scope. Service cards contribute `Service.components`; other reachable
   specs contribute their declared card refs according to the shared card-ref
   extraction rules. A `card_uid` outside that set is rejected: a principal may
@@ -1847,121 +1863,11 @@ Consequences, stated so they stop drifting:
   routing is resolved later from that subject's `verified_by` bindings;
   authorization still reduces to the one subject `card_uid` on the row.
 
-### Audit
-Immutable case file. Records the result of an investigation against the
-provenance graph; never user-declared scope.
+### Lineage
 
-**Creation.** Audit cards are created on-demand only. An investigator —
-human or agent — runs a provenance query, decides what is worth pinning,
-and snapshots the result. Wyrd does not auto-create Audit cards in v1.
-
-**Storage.** Light-card pattern (doctrine #16). The case file lives inline
-on the Audit card itself — no separate `Artifact`, no separate chain
-table. The card carries the investigation metadata, the query that
-produced the chain, the lineage subgraph at snapshot time (cards + edges
-by `card_ref`), and the criteria for re-fetching the relevant observations
-from vala. Size is bounded by lineage depth, not by observation count.
-
-**Replay.** The Audit Card's `spec` is the source of truth. The lineage
-half is read inline from the card; the observation half is re-fetched by
-running the inline criteria against vala's observation store.
-`card_ref`s are version-locked (doctrine #8), so lineage anchors stay
-valid as long as the registry retains the cited cards. Observation
-retention policy must cover the requested replay window; creation fails with a
-typed retention error when it cannot.
-
-```yaml
-spec:
-  # Why this investigation exists
-  purpose: AuditPurpose              # Incident | Compliance | Review | Adhoc
-  description?: string               # free-form investigator notes
-
-  # What is under investigation (indexed for search/listing)
-  subject_refs: [CardRef]            # the cards this audit centers on
-
-  # What was asked
-  query: ProvenanceQuery             # structured, replayable
-
-  # What was found, frozen at snapshot time
-  lineage: LineageSubgraph           # cards + edges by card_ref (version-locked)
-  observation_criteria: ObservationCriteria  # how to re-fetch from vala
-
-  # What the investigator decided
-  status?: AuditStatus               # Open | Mitigated | Resolved | FalsePositive | Suppressed
-  findings?: string                  # narrative conclusion
-
-  # Provenance of the audit itself — server-authored, not user-asserted
-  investigator: Investigator         # Human(sub) | Agent(card_ref → Agent)
-  snapshot_at: Timestamp             # server-stamped
-  digest: string                     # canonical-form integrity hash
-
-  details: { string: NonSecretValue }
-```
-
-`AuditPurpose` is a closed enum:
-
-| Variant      | Use |
-|--------------|-----|
-| `Incident`   | Post-incident investigation. Why did the system behave this way? |
-| `Compliance` | Evidence pin for a regulatory regime (SOC 2, SR 11-7, AI Act, etc.). |
-| `Review`     | Routine review — quarterly, model-risk, change-board. |
-| `Adhoc`      | Investigator-initiated; no formal frame. |
-
-`AuditStatus` is a closed enum capturing disposition **at `snapshot_at`**,
-not forever. When disposition changes (Open → Mitigated → Resolved), the
-investigator writes a new Audit; the chain of Audits is the remediation
-timeline.
-
-| Variant         | Use |
-|-----------------|-----|
-| `Open`          | Confirmed concern, action pending. |
-| `Mitigated`     | Compensating control in place; root cause not fixed. |
-| `Resolved`      | Addressed — fixed, or review confirmed no issue. |
-| `FalsePositive` | Investigation showed no real concern. |
-| `Suppressed`    | Real concern; risk explicitly accepted. |
-
-`Investigator` is a closed enum identifying who ran the investigation. The
-server fills this from the calling principal; callers cannot self-assert
-identity (the same posture as every server-derived `Principal`, doctrine #15).
-
-| Variant   | Carries                           |
-|-----------|-----------------------------------|
-| `Human`   | `sub: string` (verified subject claim) |
-| `Agent`   | `card_ref: CardRef` (→ Agent)     |
-
-`ProvenanceQuery` is the structured, replayable question that produced the
-lineage. Parametric, not a DSL — Wyrd has no graph DB and no query engine
-to drive a DSL through, and the query is stored on every Audit card so it
-must replay verbatim forever.
-
-```yaml
-ProvenanceQuery:
-  roots: [CardRef]              # 1+ subjects, version-locked (doctrine #8)
-  direction: TraversalDirection # Upstream | Downstream | Both
-  depth?: u32                   # default 8, server-capped (e.g. 32)
-```
-
-`TraversalDirection` walks the `card_edges` derived index:
-
-| Variant      | Walks                                  | Means |
-|--------------|----------------------------------------|-------|
-| `Upstream`   | `card_edges WHERE source ∈ frontier`   | What produced X / what X consumes. |
-| `Downstream` | `card_edges WHERE target ∈ frontier`   | What consumes X / what depends on X. |
-| `Both`       | union                                  | Full neighborhood. |
-
-The query carries no `kinds` filter, by design:
-
-- **No `kinds`.** Filtering would silently narrow the pinned subgraph,
-  giving later readers a forensic false signal that the investigator
-  considered only those kinds. Display filtering is a UI concern; the
-  audit pins the whole neighborhood.
-
-`roots` is a list because multi-version subjects are the common case for
-incident windows: a Service that bumped from `1.0.0` to `1.1.0` mid-window
-has two distinct version-locked roots, and an investigator pinning the
-window needs both in one Audit.
-
-`LineageSubgraph` is the frozen graph that `ProvenanceQuery` produces.
+Keep historical evidence and permission audit independently of registration.
+Executions, audit records, activations and destinations are never Card kinds.
+The frozen lineage graph retains exact version references.
 Nodes are cards (by reference, not inlined); edges are the typed
 `card_ref` fields inside each card's spec that point at other cards. The
 subgraph is the explicit topology at `snapshot_at` — readers don't
@@ -1995,17 +1901,13 @@ typed refs is a versioned breaking change that adds variants.
 | `Artifact`        | `Data.card_refs[]`, `Model.card_refs[]`                                     |
 | `Prompt`          | `Agent.prompt`                                                              |
 | `Baseline`        | `Verifier.requirements[].check.signal.baseline_ref` and step requirements (drift) |
-| `Trigger`         | `*.verified_by[].runs_on`                                                   |
-| `Operator`        | `*.verified_by[].on_failure[]`                                              |
-| `Hook`      | `Operator.pre_invoke`, `Operator.post_invoke`                     |
 
 For `Service.components[].verified_by`, derived edges retain the exact
-Verifier, Trigger, and Operator references and `Relationship.via` preserves
+Verifier reference and `Relationship.via` preserves
 the component field path. The reusable component Card remains the observation
 subject at runtime.
 
-**Integrity.** Both `LineageNode.attributes_digest` and the Audit card's
-own `digest` use the same recipe: **JCS canonicalization (RFC 8785) +
+**Integrity.** Compute `LineageNode.attributes_digest` with **JCS canonicalization (RFC 8785) +
 SHA-256**. JCS pins key ordering, number formatting, and whitespace so
 two valid JSON serializations of the same record hash identically.
 SHA-256 is FIPS 140-3 approved — the boring, auditor-friendly choice
@@ -2029,53 +1931,6 @@ the graph; that ties replay to live spec-parsing logic that drifts
 across API versions. The edge list is the connectivity finding itself,
 recorded once at snapshot time.
 
-`ObservationCriteria` is the structured, replayable filter that the audit
-hands to vala on creation **and on every replay** to re-materialize the
-runtime evidence behind the lineage. Parametric, not a DSL — same posture
-as `ProvenanceQuery`. Two required fields fix the floor (what + when);
-four optional fields narrow.
-
-```yaml
-ObservationCriteria:
-  subject_refs: [CardRef]                      # what observations are about (version-locked, doctrine #8)
-  time_range: TimeRange                        # closed [from, to] — bounds the case file
-
-  signals?: [Signal]                           # closed-enum filter; absent = all signals
-  actors?: [ActorRef]                          # filter on verified emitting principal; absent = all
-  request_ids?: [WyrdRequestId]                # pin to specific runtime hops; absent = no pin
-  labels?: { string: string }                  # attribute equality filter (tenant, region, etc.)
-```
-
-The required pair gives every audit a deterministic minimum: **the
-lifecycle axis** (`subject_refs`, doctrine #8) and **the time axis**
-(`time_range`). Everything else narrows.
-
-| Field         | Why it's optional                                                  |
-|---------------|--------------------------------------------------------------------|
-| `signals`     | Lets the audit pin to e.g. `Drift` only, or `Verification` only.   |
-| `actors`      | Lets the audit pin to one service identity's emissions.            |
-| `request_ids` | Lets the audit pin to specific runtime hops (doctrine #15) when the investigator already knows them. |
-| `labels`      | Open-shape narrowing the registry doesn't model — tenant, region, deployment slice. |
-
-Excluded fields, with reasoning matching `ProvenanceQuery`:
-
-- **No `kinds`.** Implied by `subject_refs[i].kind`; an explicit filter
-  would silently narrow replay and give later readers a forensic false
-  signal.
-- **No `limit` / `cursor`.** Replay must return the deterministic full
-  set; pagination is a render-side concern at the API boundary.
-
-**Replay determinism.** The same `ObservationCriteria` against the same
-vala store at the same logical time returns the same observation set —
-the property the audit's `digest` depends on. The deployment's qualified
-retention policy must cover the window. If a referenced subject
-is purged from the registry, the criteria still validates structurally
-and vala returns whatever observations remain; the audit's `digest`
-captures what *was* materialized at `snapshot_at`.
-
-Multi-party attestations are not part of the v1 Audit wire contract. Values in
-`details` are descriptive and never acquire approval or authorization meaning.
-
 ### Verifier
 
 A subject-less, declarative verification: named evidence `inputs`, optional
@@ -2083,7 +1938,7 @@ preparation `steps`, `requirements` that each produce one verdict, and a
 `decide` rule that combines them. `Verifier` is the only verification kind and
 has no authored implementation discriminator; drift and agent judging are
 check kinds, not Verifier kinds. Scheduling and failure reaction remain on the
-binding's Trigger and Operators.
+binding.
 ```yaml
 spec:
   description?: string
@@ -2112,10 +1967,10 @@ form is derived here at registration; execution never re-infers it.
 A `json` or `media` slot may declare `deferred: true` (default `false`; other
 kinds refuse it): its value is not supplied when the execution starts but
 published later for one connected repository's commit with
-`POST /v1/verification/evidence/publish` (`repository` as `owner/name`,
+`POST /v1/tenants/{tenantKey}/verification/evidence/publish` (`repository` as `owner/name`,
 `tags.commit`, `input`, `value`). References alone make a step or check a
 consumer of the slot, so a consumer and its dependents wait while independent
-steps run; there is no wait action, Trigger, or `depends_on` for it. Execution
+steps run; there is no wait action, activation, or `depends_on` for it. Execution
 inspection reports each direct pending consumer immediately in `input_waits`:
 `{task_id, slots}`, with one entry per declared step or whole-Verifier requirement,
 ordered by task ID and nonempty sorted unique missing-slot names. Attached checks
@@ -2244,7 +2099,7 @@ repeat iteration, the server records one pending occurrence with its own
 per-approval deadline: the occurrence parks the execution the way a deferred
 slot does, and the execution's original deadline, supersession, or
 cancellation expires it. `POST
-/v1/verification/executions/{execution_id}/approvals/{approval_id}` with
+/v1/tenants/{tenantKey}/verification/executions/{execution_id}/approvals/{approval_id}` with
 `{decision: approved | rejected, reason?}` returns the receipt `{approval_id,
 status, actor_id, decided_at, reason}` only after the decision is durable. The
 first decision is final: the same actor, decision, and reason replay the
@@ -2256,7 +2111,7 @@ continues after the decision. A rejection is data: the step succeeds with the re
 rejected`) as `steps.<id>.output`, and a requirement over it fails the verdict.
 
 Actions read and compute; they never mutate external systems, declare Cards,
-or dispatch Operators. References use `inputs.<slot>`, `steps.<id>.output`,
+or dispatch reactions. References use `inputs.<slot>`, `steps.<id>.output`,
 `steps.<id>.status`, `steps.<id>.requirements.<rid>.outcome|reason`, and
 `requirement.id|statement`, with dotted fields and zero-based indexes; `[*]`
 appears only in `each`. Step and requirement IDs are unique across the whole
@@ -2461,15 +2316,15 @@ bound subject:
 ```yaml
 verified_by:
   - verifier: Ref                            # → Verifier (exact version)
-    runs_on?: InlineableRef<TriggerSpec>     # schedule or group_end; absent means caller-driven only
-    on_failure: [InlineableRef<OperatorSpec>] # zero or more reactions; not on group_end
-    on_verdict_change: [InlineableRef<OperatorSpec>] # group_end only
+    runs_on?: TriggerSpec             # inline schedule, group_end or pull_request
+    on_failure: [Reaction]            # except group_end
+    on_verdict_change: [Reaction]     # group_end only
 ```
 
 One binding is one subscription. Its subject is the containing Service,
-standalone Agent, or Service component occurrence; the same Verifier, Trigger,
-and Operator Cards may be reused by any number of bindings. Declaration
-UID-pins every referenced Verifier, Trigger, and Operator, and rejects
+standalone Agent, Repository or Service component occurrence. Bindings can
+share Verifiers and workspace destinations. Declaration pins the Verifier UID,
+includes activation and overrides in the owner digest and rejects
 unresolved, wrong-kind, unauthorized, and cross-tenant references, duplicate
 bindings to the same Verifier version for one subject, `workflow` in
 `on_failure`, and a schedule binding to a Verifier without `samples` slots.
@@ -2483,8 +2338,8 @@ submit / schedule ─► queued execution ─► VerificationResult
   -> zero or more on_failure dispatches (failed verdict only)
 ```
 
-Trigger decides when; the Verifier decides the verdict; the generic runner
-creates dispatches; each Operator owns its own delivery. Only a `failed`
+Activation selects when to run. The Verifier judges and the runner dispatches
+each reaction independently. Only a `failed`
 verdict of a queued execution dispatches; `inconclusive`, execution errors,
 and `verify` never do, and a replayed submission creates no duplicate
 dispatch.
@@ -2497,8 +2352,8 @@ occurrence (`verifiers.<name>.inputs.<slot>` or
 `verifiers.<name>.requirements.<id>.outcome`). Declaration pins exact source
 identities; tenant, owner, subject and Verifier identity scope every read.
 
-A `group_end` Trigger declares one positive duration, `after`, at most 365 fixed
-days. Standalone and inline Trigger writes reject larger durations before
+A `group_end` activation declares one positive duration, `after`, at most 365 fixed
+days. Binding writes reject larger durations before
 declaration persists them; accepted durations are used exactly, with no silent
 SQL shortening. After Scribe
 acknowledges a matching source input or result, the existing background writer
@@ -2543,7 +2398,7 @@ or owner-activity rejection, including an inactive/retired owner, records one
 terminal errored group execution and consumes pending atomically. Recording
 failure rolls back and preserves pending. This pre-admission error runs no
 Verifier/provider, asserts no accepted owner authority or snapshot, has no verdict/
-result pointer and dispatches no Operator; actual identity and SYSTEM reporting
+result pointer and dispatches no reaction; actual identity and SYSTEM reporting
 actor remain attributable. Every runnable execution keeps its accepted-authority
 and input invariants. Missing issuer/SYSTEM/attribution infrastructure is retryable
 Wyrd failure, not proof of rejected owner authority. Existing latest binding
@@ -2564,7 +2419,7 @@ selection records nothing and the pending row remains for retry. More than five 
 PostgreSQL's `statement_timestamp()`, the scheduler instead records one terminal
 `WYRD_VERIFICATION_409_SNAPSHOT_INCOMPLETE` group execution through the refusal
 path and consumes the pending row in the same transaction: no accepted
-authority, inputs, snapshot, evaluation, verdict, result or Operator dispatch.
+authority, inputs, snapshot, evaluation, verdict, result or reaction dispatch.
 The stored error message names the missing execution IDs; no persisted details
 object exists. New matching source activity schedules the group again normally.
 Physical identity duplicates count once; distinct executions remain distinct.
@@ -2597,7 +2452,7 @@ are explicit; no visibility barrier, activity ledger, quota service or new WAL
 is added.
 
 Group bindings use `on_verdict_change` only. The first settled verdict is a
-baseline; each subsequent different settled verdict creates existing Operator
+baseline; each subsequent different settled verdict creates delivery
 dispatches transactionally. Comparison follows settlement order, including when
 an older snapshot finishes later; there is no newest-revision adoption or
 outstanding-execution gate. A short lock on the existing binding row covers only
@@ -2610,25 +2465,25 @@ execution; scheduled executions have no `run_id`.
 
 | Route | Contract |
 |---|---|
-| `POST /v1/verification/evidence` | Declare files by digest and length; receive an `upload_id` and shared upload plan for each one with no completed File record, under the tenant's `evidence/sha256/<digest>` namespace |
-| `POST /v1/verification/execute` | Exact Verifier and subject, optional Run and `group_id`, named input declarations, optional route overrides → `200 VerificationResult` |
-| `POST /v1/verification/enqueue` | The same Run evidence with `Idempotency-Key` → `202 { execution_id }` after durable admission |
-| `GET /v1/verification/executions/{execution_id}` | Status, terminal error, result when visible, and a group execution's `group_id`, owner, and source selection once its input record is visible; a direct execution's completed status once its records are visible |
-| `GET /v1/verification/executions/{execution_id}/invocations` | One page of a queued execution's invocation attempts; a direct execution has no history and is not found in insertion order — producer, progress, reason, speculation — with its status and history projection counts |
-| `GET /v1/verification/executions/{execution_id}/publications` | One page of its publications' names, kinds, and producers, without content |
-| `GET /v1/verification/executions/{execution_id}/publications/{step_id}/{name}` | One publication of the exact producer attempt with its JSON value or manifest |
-| `POST /v1/verification/executions/{execution_id}/publications/{step_id}/{name}/download` | The shared download plan of a file publication's file or a directory publication's listed `path`. A cloud backend's plan is presigned; the local backend's points at `.../content` |
-| `GET /v1/verification/executions/{execution_id}/publications/{step_id}/{name}/content` | The local backend's bytes of that same file, selected and authorized as its download plan is |
-| `POST /v1/verification/executions/{execution_id}/cancel` | `{ execution_id, status }` after the cancellation fence commits; settled work keeps its status |
-| `GET /v1/verification/executions/{execution_id}/details` | `200 VerificationDetails` once the execution's complete records are visible; otherwise `404 WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND`, including unknown, not-yet-recorded, and no-longer-readable executions; read on the retained execution parent with sensitive-content checks, audited as its own read |
-| `GET /v1/verification/bindings/{binding_id}` | Readiness, cadence, `last_execution_id`, and a `group_end` binding's frozen settings and source bindings |
+| `POST /v1/tenants/{tenantKey}/verification/evidence` | Declare files by digest and length; receive an `upload_id` and shared upload plan for each one with no completed File record, under the tenant's `evidence/sha256/<digest>` namespace |
+| `POST /v1/tenants/{tenantKey}/verification/execute` | Exact Verifier and subject, optional Run and `group_id`, named input declarations, optional route overrides → `200 VerificationResult` |
+| `POST /v1/tenants/{tenantKey}/verification/enqueue` | The same Run evidence with `Idempotency-Key` → `202 { execution_id }` after durable admission |
+| `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}` | Status, terminal error, result when visible, and a group execution's `group_id`, owner, and source selection once its input record is visible; a direct execution's completed status once its records are visible |
+| `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations` | One page of a queued execution's invocation attempts; a direct execution has no history and is not found in insertion order — producer, progress, reason, speculation — with its status and history projection counts |
+| `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications` | One page of its publications' names, kinds, and producers, without content |
+| `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}` | One publication of the exact producer attempt with its JSON value or manifest |
+| `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}/download` | The shared download plan of a file publication's file or a directory publication's listed `path`. A cloud backend's plan is presigned; the local backend's points at `.../content` |
+| `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}/content` | The local backend's bytes of that same file, selected and authorized as its download plan is |
+| `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/cancel` | `{ execution_id, status }` after the cancellation fence commits; settled work keeps its status |
+| `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/details` | `200 VerificationDetails` once the execution's complete records are visible; otherwise `404 WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND`, including unknown, not-yet-recorded, and no-longer-readable executions; read on the retained execution parent with sensitive-content checks, audited as its own read |
+| `GET /v1/tenants/{tenantKey}/verification/bindings/{binding_id}` | Readiness, cadence, `last_execution_id`, and a `group_end` binding's frozen settings and source bindings |
 
 File contents never pass through Postgres or a verification request body; an
 uploaded file does not become a Card. A File upload is a Card-less record in
 the shared storage upload lifecycle: it plans with the same planner policy as
 a Card file (single PUT, multipart, Azure block blob, or the local upload
 capability), transfers through the same client, and is ready only once
-`POST /v1/cards/upload/{upload_id}/complete` verifies its stored digest and
+`POST /v1/tenants/{tenantKey}/cards/upload/{upload_id}/complete` verifies its stored digest and
 length and records a `file_upload` fact in `bifrost.storage.objects`. Each
 upload session owns its own object, `evidence/sha256/<digest>/<upload_id>`,
 so concurrent uploads of one File never revoke one another, and an abandoned
@@ -2720,11 +2575,11 @@ not-found and delayed results within its deadline, and returns only a real
 result, the terminal error, `WYRD_SDK_409_VERIFICATION_CANCELLED` for a cancelled
 execution, or `WYRD_SDK_504_VERIFICATION_WAIT_TIMEOUT`.
 
-Execution status includes the existing Operator `dispatches` projection:
-dispatch ID, exact Operator, delivery status, and optional error. Delivery
+Execution status includes the existing `dispatches` projection:
+dispatch ID, recorded target, delivery status, and optional error. Delivery
 statuses are `pending`, `running`, `retrying`, `delivered`, or `failed`;
 delivery completion is independent of execution completion and never changes
-the verdict. Reuse the existing Operator queue/worker and tenant-authorized
+the verdict. Reuse the existing delivery queue/worker and tenant-authorized
 status assembly rather than a separate dispatch resource. Binding inspection
 uses `last_execution_id` for its latest admitted execution, not an application
 Run or an unaccepted staged submission.
@@ -2855,7 +2710,7 @@ a new resume API. Settled failures in accepted state remain settled.
 Dedicated reads preserve existing wire/permission/cursor contracts using accepted
 execution identities and exact File references. They do not switch from a PostgreSQL
 payload owner to an archive. Group comparisons/dedup, binding summaries and
-independent Operator/provider delivery retain their behavior while old execution-row
+independent provider delivery retain their behavior while old execution-row
 dependencies are removed. Existing storage/session and evidence retention owners
 remain; no new cleanup protocol, tombstones or whole-group serialization is added.
 
@@ -3237,8 +3092,8 @@ problem document, and SDKs project it without replaying a direct call. A
 queued execution refused capacity returns to the queue without spending an
 attempt. Cancellation removes a waiter and stops mediated work; a cancelled
 operation's worker usage stays counted until its killed worker is gone.
-`POST /v1/verification/execute` and `POST /v1/verification/enqueue`, like
-`POST /v1/query`, bypass the protected edge's in-flight limit
+`POST /v1/tenants/{tenantKey}/verification/execute` and `POST /v1/tenants/{tenantKey}/verification/enqueue`, like
+`POST /v1/tenants/{tenantKey}/query`, bypass the protected edge's in-flight limit
 (`WYRD_HTTP_CONCURRENCY_LIMIT`, default 1,024) and pass their bodies
 unbuffered, because hosted admission bounds them by bytes. Every other route
 keeps that limit, and a buffered body is charged to process memory before it
@@ -3276,8 +3131,7 @@ waits for, including approval periods; waiting never resets it.
 
 #### Drift checks
 A `drift` check flattens the existing `DriftSpec` next to `on:
-inputs.<samples slot>`. No scheduling, no dispatch: scheduling is a
-`Trigger`; dispatch is an `Operator`.
+inputs.<samples slot>`. The binding owns scheduling and dispatch.
 ```yaml
 check:
   kind: drift
@@ -3378,7 +3232,7 @@ browser ingestion.
 
 ```text
 browser (wyrd-ai/browser) -> application's same-origin relay
-  -> POST /v1/rum/applications/{name}/batches as the application's Service
+  -> POST /v1/tenants/{tenantKey}/rum/applications/{name}/batches as the application's Service
   -> Postgres event claims + Scribe outbox -> bifrost.rum.events
   -> sessions, errors, performance reads -> HTTP and the Observe Browser view
 ```
@@ -3422,7 +3276,7 @@ browser (wyrd-ai/browser) -> application's same-origin relay
   sections read events, and a failed application or permission check reads
   none. The lowest and highest session sampling rates are reported, since
   sampled data is not total traffic.
-- **Surfaces.** HTTP under `/v1/rum` and the Observe Browser view own
+- **Surfaces.** HTTP under `/v1/tenants/{tenantKey}/rum` and the Observe Browser view own
   exploration reads; the `Rum` handle in `wyrd-client`, with Rust, Python and
   TypeScript projections, covers applications, ingest and source maps only.
   The CLI has the source-map commands. RUM has no MCP tools.
@@ -3442,7 +3296,7 @@ holds SQL, typed parameter declarations, visualization settings and layout;
 it never holds results, credentials or rendered output. `wyrd-spec::analytics`
 owns the contract and its pure structural validation; the server
 `Analytics` owner in `wyrd-server` owns persistence, authorization and
-execution; HTTP `/v1/analytics/*`, `wyrd_client::Analytics` (Rust, Python,
+execution; HTTP `/v1/tenants/{tenantKey}/analytics/*`, `wyrd_client::Analytics` (Rust, Python,
 TypeScript), the `wyrd analytics` CLI and the `analytics.*` MCP tools are its
 projections.
 
@@ -3462,7 +3316,7 @@ projections.
   `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`; the check plans the query and
   runs nothing. Listing with `service_uid` reads a family's assets as viewed
   in that exact version, so a reader of the version alone sees them.
-- **Access.** `GET /v1/analytics/assets/{id}/access` answers the maintainer,
+- **Access.** `GET /v1/tenants/{tenantKey}/analytics/assets/{id}/access` answers the maintainer,
   association and one page of at most 100 explicit grants in grant order;
   `next_cursor` passed as `after` reads the next page. A grant or revoke
   answers the first page after the change. Dependency checks read the
@@ -3488,14 +3342,14 @@ projections.
   one request; nothing is cached across requests or viewers. Each panel carries its own outcome, so a
   refusal or failure never hides another panel. An unsaved definition
   (built-in or declared charts) runs the same way through
-  `POST /v1/analytics/dashboards/execute`, so one page load is one request;
+  `POST /v1/tenants/{tenantKey}/analytics/dashboards/execute`, so one page load is one request;
   further `batches` of 24 and, with `family: true`, the Service family's
   latest dashboard run in that same request under the same limit.
-- **Reopen.** `GET /v1/analytics/assets/{id}/query` returns a query or chart
+- **Reopen.** `GET /v1/tenants/{tenantKey}/analytics/assets/{id}/query` returns a query or chart
   with the query it runs, a saved reference resolved to its pinned revision in
   the same read; the pinned target is authorized and audited like a direct
   get, and a dashboard is `WYRD_ANALYTICS_400_INVALID_DEFINITION`.
-- **History and references.** `GET /v1/analytics/assets/{id}/revisions` and
+- **History and references.** `GET /v1/tenants/{tenantKey}/analytics/assets/{id}/revisions` and
   `/references` answer pages of `COLLECTION_PAGE_SIZE = 50`, reading 51;
   `next_cursor` passed as `after` continues only that collection of that
   asset, and every page reauthorizes. Revisions are summaries, newest first,
@@ -3503,7 +3357,7 @@ projections.
   target, ordered by referencing asset id and pinned revision, with visibility
   applied before `LIMIT`; `hidden` counts the unreadable entries of the whole
   collection, whatever the page.
-- **Home.** `GET|PUT|DELETE /v1/analytics/home`, projected by the Rust,
+- **Home.** `GET|PUT|DELETE /v1/tenants/{tenantKey}/analytics/home`, projected by the Rust,
   Python and TypeScript `Analytics` clients only, read, set and clear one
   pointer per tenant and principal (`wyrd.analytics_home_selections`) to an
   ordinary dashboard. GET never writes and answers `dashboard: null` when
@@ -3536,15 +3390,13 @@ no clock abstraction, skew tolerance, synchronization setting, safety margin,
 or permanent source checker for this rule; each shared coordination write path
 is protected by a behavioral regression test.
 
-### Trigger
-Decides when a bound Verifier runs. A Trigger is one flattened, closed
-activation; it names no Verifier, Operator, subject, threshold, pass-rate
-criterion, or other verdict matcher. A verification binding's `runs_on`
-supplies it inline or by reference; the same Trigger Card may serve any number
-of bindings.
+### Binding activation
+
+Optional inline `runs_on` is one closed `TriggerSpec` on a binding. Omission
+means explicit execution only. Changing a binding creates a new owner version.
+Only Repository bindings accept pull requests.
 ```yaml
-spec:
-  description?: string
+runs_on:
   kind: schedule | group_end | pull_request  # closed activation discriminator
   cron: string                            # schedule only
   tz?: string                             # schedule only — IANA tz name, default UTC
@@ -3566,10 +3418,8 @@ the subject when it prepares the occurrence and records them, with the
 window, as the execution's `schedule` input record; every requirement and
 retry reads exactly that population, an empty window is a real empty
 selector, and later observations never change a prepared run. Missed
-occurrences are skipped, not backfilled. A Trigger never
-fires on its own: nothing runs merely because a Trigger Card is declared,
-and one schedule occurrence shared by two subjects creates two subject-scoped
-executions, never one mixed-subject execution.
+occurrences are skipped. Two subjects on the same schedule produce two
+independent executions.
 
 Queued-execution creation follows Scribe's acknowledgement and never delays
 it. After the ack, the server puts one request per submission into an
@@ -3592,8 +3442,7 @@ For `pull_request`, the server admits from a signature-verified GitHub
 reopened, ready-for-review, synchronize and base-changing edits are observed
 and can admit; converted-to-draft and closed are observed and deactivate;
 other edits, and every admitting event while the pull request is a draft, are
-not. A binding activates on pull requests through an inline or a referenced
-`pull_request` Trigger alike. The
+not. An inline `pull_request` activation selects eligible bindings. The
 server mints a narrowed installation token for the installation that routed
 the delivery, takes a per-pull-request lock, then takes a PostgreSQL
 observation time and reads the pull request's current state from GitHub
@@ -3607,7 +3456,7 @@ older than the newest accepted one or the last deactivation is obsolete and
 owes no work. Otherwise the
 current base ref, head commit and head repository identify a generation, and
 the selected Repository version's `pull_request` bindings, its declaring
-principal and the Verifier and Trigger versions are frozen into one reserved
+principal, pinned Verifier and inline activation are frozen into one reserved
 execution per binding before any hand-off. A newer generation cancels every
 unfinished execution of the older one with `pull_request_superseded` and
 fences its running leases, and a newer source the selected policy binds no
@@ -3704,23 +3553,22 @@ the next restart recovery.
 
 Other external pushes are deliberately not an activation.
 
-### Operator
-A failure reaction. Performs exactly one action — a typed notification or a
-generic HTTP call. Operator is a pure side-effect
-template with no `pre_invoke` / `post_invoke` hooks and no subscription of its
-own: it runs only as an `on_failure` or `on_verdict_change` entry of a
-verification binding. A
-referenced Operator Card and an inline `on_failure` mapping use the same
-flattened `OperatorSpec` shape.
-```yaml
-spec:
-  description?: string
-  kind: notify | http             # flattened OperatorAction discriminator
-  # ...variant fields below
-  budget?: { max_wall_seconds?: u32, max_tool_calls?: u32 }
-```
+### Delivery
 
-`OperatorAction` is a closed tagged union (snake_case `kind` discriminator):
+A reaction invokes a workspace destination or uses the existing HTTP action.
+A destination selects a connection, non-secret routing and default template.
+Bindings can override the message with the same template language. Reject
+deletion while referenced. Freeze the effective non-secret target, template
+and provenance per dispatch. Edits never reroute retries. Recheck authority,
+enabled state, provider compatibility and origin on every attempt.
+
+Authorized, rate-limited tests use a confirmed draft or saved target and a
+marked synthetic message without customer data. Warn before paging. Timeout
+is unknown and never automatically resent. Do not save a draft or start a
+verification. Record test and delivery outcomes distinctly in Bifrost.
+Page authorized history and batch latest outcomes for visible destinations.
+
+The resolved action determines the delivery adapter.
 
 | Variant    | Variant-specific carries                                                              | Server does                                                                   |
 |------------|---------------------------------------------------------------------------------------|-------------------------------------------------------------------------------|
@@ -3728,15 +3576,14 @@ spec:
 | `Http`     | `method`, `url`, `headers?`, `body?`, `auth?`, `timeout_seconds?`, `expect_status?` | Builds and sends the HTTP request.                                            |
 
 **Dispatch.** Only a completed, binding-created Verifier run with a `failed`
-verdict creates Operator work: one durable dispatch per configured
-`on_failure` Operator. Passed, inconclusive, cancelled, timed-out, errored,
+verdict creates delivery work: one durable dispatch per configured
+`on_failure` reaction. Passed, inconclusive, cancelled, timed-out, errored,
 and direct analysis-only runs create none. A `group_end` binding instead
-dispatches each `on_verdict_change` Operator once when a completed group
+dispatches each `on_verdict_change` reaction once when a completed group
 execution's verdict differs from the group's previous one, carrying the group and
 the result it changed from. Each dispatch has its own status,
 bounded retry, and terminal error; one failure never blocks siblings or
-rewrites the result. There is no `Alert` resource, table, or alert router — a
-Notify Operator *is* the alert.
+rewrites the result.
 
 `NotifyChannel` (v1 set; closed tagged union; additional channels are
 protocol-versioned additions):
@@ -3753,15 +3600,14 @@ protocol-versioned additions):
 - `Basic { connection }`
 - `Header { name, connection }` (covers `X-API-Key`)
 
-**Operator connections.** Cards never carry secret material; they name a
-tenant connection by provider and name. Tenant administrators manage
-connections through `/v1/operator-connections` (`operators:read` /
-`operators:write`) and every SDK, CLI, and MCP projection. Wyrd stores each
+**Connections.** Workspace administrators manage connections separately
+from destination references. Preserve headless connection management.
+Only the delivery owner resolves credentials. Wyrd stores each
 secret itself in Postgres as one common `WyrdKms` envelope in
 `secret_ciphertext`: a fresh data key per secret version, authenticated with
 tenant, connection, provider, name, and secret version, wrapped by the
 deployment's configured stored-secret backend (file, development memory, GCP
-KMS, AWS KMS, or Vault Transit). The Operator owner keeps connection
+KMS, AWS KMS, or Vault Transit). The delivery owner keeps connection
 authorization, persistence, reversible disable, and delivery checks; it owns no
 key source, cipher, or provider client of its own. When the wrapping backend
 cannot serve, connection create/update refuses; other surfaces keep working
@@ -3774,7 +3620,7 @@ for HTTP, auth scheme, header name, and origin of every effective URL —
 match; a mismatch fails closed with one indistinguishable error. Rotation
 takes effect on the next attempt with no Card revision.
 
-**Delivery.** A generic Operator worker takes a global (16) and per-tenant (4)
+**Delivery.** A delivery worker takes a global (16) and per-tenant (4)
 permit, claims a due dispatch, re-checks authority, decrypts the latest
 credential for that attempt only, and screens and pins every destination
 address before a credential is attached; HTTP follows only same-origin
@@ -3813,20 +3659,10 @@ joins, and deduplication to execution identity alongside this projection.
 Counts render as base-10 digits and come from the same result as `summary`.
 Multiple drift checks must not silently introduce an aggregate count meaning;
 an ambiguous count projection requires an explicit semantic decision.
-A binding refuses an attached Operator (inline or referenced) that uses
+A binding refuses an reaction that uses
 `drift.*` fields for a Verifier without a drift check, naming the binding
 field path.
 
-```yaml
-# on_failure of a Verifier with a drift check
-kind: notify
-channel: { kind: slack, connection: ops-slack, channel_id: C0123456789,
-           text: "{{drift.drifted_features}}/{{drift.total_features}} features drifted on {{subject_ref}} ({{verifier_ref}})" }
-# on_failure of any Verifier
-kind: notify
-channel: { kind: slack, connection: ops-slack, channel_id: C0123456789,
-           text: "{{verifier_ref}} failed on {{subject_ref}}: {{summary}}" }
-```
 
 ### Repository
 A connected source repository and its complete review policy. Identity is the
@@ -3886,7 +3722,7 @@ workflow and do not override this contract.
 
 ### Composite declaration
 
-`POST /v1/cards` is a **composite** endpoint. One request may declare
+`POST /v1/tenants/{tenantKey}/cards` is a **composite** endpoint. One request may declare
 one card or many, and the server derives the root from the DAG of
 submissions.
 
@@ -3977,7 +3813,7 @@ continues only the order that issued it
 
 ### Card inventory
 
-`GET /v1/cards/inventory` returns `CardInventoryResponse`: one count per
+`GET /v1/tenants/{tenantKey}/cards/inventory` returns `CardInventoryResponse`: one count per
 kind holding a readable version, and the newest registrations, newest
 first. Counts come in a fixed display order: Verifier, Service, Agent,
 Prompt, Model, Data, then any other kind by kind name; clients render that
@@ -3990,7 +3826,7 @@ the caller's tenant and are authorized and audited as
 
 ### Card lookup
 
-`POST /v1/cards/lookup` takes `CardLookupRequest`: exact `refs` (kind,
+`POST /v1/tenants/{tenantKey}/cards/lookup` takes `CardLookupRequest`: exact `refs` (kind,
 name, version) and `uids`, at most 1000 together, with optional
 `include_spec` and `include_inbound`. It returns `CardLookupResponse`:
 each live Card the caller may read once, as a summary ordered by kind,
@@ -4007,7 +3843,7 @@ authorized and audited as `card.read.lookup`. The MCP tool
 
 ### Related Cards
 
-`POST /v1/cards/related` takes `RelatedCardsRequest`: one exact
+`POST /v1/tenants/{tenantKey}/cards/related` takes `RelatedCardsRequest`: one exact
 `card_ref`, a `direction` (`inbound`, the Cards referencing it, or
 `outbound`, the Cards it references), optional `kinds`, `include_spec`,
 `include_inbound` and an opaque `cursor`. It returns
@@ -4029,7 +3865,7 @@ whatever the number of referencing Cards.
 
 ### Repository listing
 
-`GET /v1/cards/repositories` takes `ListRepositoriesRequest` query
+`GET /v1/tenants/{tenantKey}/cards/repositories` takes `ListRepositoriesRequest` query
 parameters (`query`, `show`, `repository_id`, `reachable`, `limit` up to
 200, default 50, and an opaque `cursor`). It returns
 `ListRepositoriesResponse`: one row per Repository Card family, with its
@@ -4056,7 +3892,7 @@ single-artifact, and expire after 3600s.
 PostgreSQL owns Card registry/declaration and upload coordination. Completed
 object metadata is authoritative in `bifrost.storage.objects` (see the Bifrost
 authority), including completion and deletion facts. A standalone completed File
-bound to no Card is deleted through `DELETE /v1/storage/files/{upload_id}` under
+bound to no Card is deleted through `DELETE /v1/tenants/{tenantKey}/storage/files/{upload_id}` under
 an explicit `storage:delete` grant; a Card's files are deleted only with the
 Card. Card file listing, hydration, previews and downloads, including workspace
 Artifact files and baseline file reads, use that shared inventory after existing
@@ -4072,7 +3908,7 @@ kind carries none.
 ### Idempotency
 
 Idempotency is a client responsibility. The `Idempotency-Key` header is
-required on `POST /v1/cards`. Missing header →
+required on `POST /v1/tenants/{tenantKey}/cards`. Missing header →
 `WYRD_REGISTRY_400_IDEMPOTENCY_KEY_REQUIRED`.
 
 Key derivation (client-side):
@@ -4230,7 +4066,7 @@ versionless parents new versions through the existing version selection.
 | `Artifact`     | **Yes** (typically derived from heavy cards) | Pointer to durable bytes. |
 | `Prompt`       | Optional | Light. Inlineable as `InlineableRef<Prompt>` inside `Agent.prompt`; declaration materializes it as `<agent-name>-prompt`. |
 | `Agent`        | Optional | Light. Spec-only; `wyrd declare` declares it. Verifier `agent` actions and checks take `InlineableRef<AgentSpec>`. |
-| `Verifier`, `Trigger`, `Operator`, `Mcp`, `Audit`, `Service`, `Repository` | Optional | Light. Spec-only; `wyrd declare` declares each card as it's read. |
+| `Verifier`, `Mcp`, `Service`, `Repository` | Optional | Light. Spec-only; `wyrd declare` declares each card as it's read. |
 
 A single YAML file may contain many `---`-separated card documents — `wyrd
 declare verification-suite.yaml` declares all of them in dependency order. The Agent
@@ -4490,11 +4326,8 @@ foreign-card content pinning are not supported workflows.
 | Agent   | `prompt`, `tool_names`, `tool_sources`, `verified_by` | `Service.components.ref`, Agent prompts (sub-agent calls), Verifier `agent` actions and checks |
 | Mcp     | `url`, `transport`, `scopes` | `Service.components.ref` |
 | Verifier| `agent` actions and checks, `code` Artifact sources, drift `signal.baseline_ref` | `*.verified_by[].verifier` |
-| Audit   | `subject_refs`, `query` (roots), `lineage` (nodes), `investigator` (Agent variant) | — |
 | Service | `components[].ref`, `components[].verified_by`, `verified_by` | — |
-| Trigger | `schedule`, `group_end`, or `pull_request` activation | `*.verified_by[].runs_on` |
 | Repository | `verified_by` | — |
-| Operator| `action` (typed `channel` shape \| tenant connection) | `*.verified_by[].on_failure` |
 
 `Service.components` accepts: Agent, Prompt, Model, Mcp. No
 other kinds are runtime-aliased into a Service.

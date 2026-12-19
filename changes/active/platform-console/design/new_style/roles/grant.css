@@ -1,0 +1,13 @@
+#modalP.previewGrant{width:660px;padding:23px}
+#modalP.previewGrant .fieldsP{grid-template-columns:1fr 1.45fr}
+#modalP.previewGrant #scopeHint{margin-top:-8px}
+#resultGrant h3{margin:0;background:var(--sub);padding:9px 12px;font-size:12px;font-weight:600;color:var(--fg)}
+#resultGrant{border:1px solid var(--edge);border-radius:6px;overflow:hidden}
+.grantRow{display:flex;align-items:center;gap:10px;padding:13px 12px;border-top:1px solid var(--edge)}
+.grantRow svg{color:var(--good)}
+#resultGrant h3:nth-of-type(2)~.grantRow svg,.grantRow code{color:var(--muted)}
+.grantRow code{font:12px var(--font-mono)}
+#modalP .noneGrant{color:var(--warning);padding:14px}
+#modalP :disabled{opacity:.5;cursor:default}
+#modalP a{color:var(--accent)}
+@media(max-width:620px){.grantRow{flex-wrap:wrap}#modalP.previewGrant .fieldsP{grid-template-columns:1fr}}

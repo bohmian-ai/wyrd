@@ -269,18 +269,26 @@ fn execution_id(accepted: &Value) -> ExecutionId {
 /// # Panics
 /// Panics when the request cannot be built or the route fails to respond.
 async fn get(server: &WyrdTestServer, jwt: &str, uri: &str) -> (StatusCode, Value) {
-    let response = server
+    decoded(read_response(server, jwt, uri).await).await
+}
+
+/// Keep binary content intact until the caller checks the status.
+///
+/// # Panics
+/// Panics if the request cannot be built or the server fails to respond.
+async fn read_response(server: &WyrdTestServer, jwt: &str, uri: &str) -> Response<Body> {
+    server
         .oneshot_authenticated(
             jwt,
             Request::builder()
                 .method(Method::GET)
                 .uri(uri)
+                .header(header::ACCEPT, "text/html")
                 .body(Body::empty())
                 .expect("read request builds"),
         )
         .await
-        .expect("read request responds");
-    decoded(response).await
+        .expect("read request responds")
 }
 
 /// Read `execution` as `jwt` once the queue writer has accepted it.
@@ -2865,59 +2873,94 @@ async fn local_publication_downloads_redeem_under_verifier_read() {
     .await;
     let (cards_id, cards) = user(&server, "lp-cards", &[]).await;
     bind_at(&server, &as_user(cards_id, &cards), "lp_cards", &other).await;
+    let (reader_id, reader) = user(&server, "lp-definition", &[]).await;
+    bind_at(&server, &as_user(reader_id, &reader), "lp_cards", &subject).await;
 
+    let (both_id, both) = user(&server, "lp-both", &[]).await;
+    for role in ["lp_cards", "lp_executions"] {
+        bind_at(&server, &as_user(both_id, &both), role, &subject).await;
+    }
+    let (_, neither) = user(&server, "lp-neither", &[]).await;
+    let mut leaks = Vec::new();
     for (name, selector, bytes) in [
         ("report", "attempt=1", b"# Report\n".as_slice()),
         ("tree", "attempt=1&path=nested%2Fb.md", b"beta".as_slice()),
     ] {
         let publication = format!("/v1/verification/executions/{id}/publications/draft/{name}");
-        let (status, plan) = post(
-            &server,
-            &exact,
-            &format!("{publication}/download?{selector}"),
-            String::new(),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{plan}");
-        let url = plan["plan"]["get_url"]
-            .as_str()
-            .expect("the plan has a URL");
-        assert_eq!(url, format!("{publication}/content?{selector}"));
-        let response = server
-            .oneshot_authenticated(
-                &exact,
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(url)
-                    .body(Body::empty())
-                    .expect("content request builds"),
+        for allowed in [&exact, &both] {
+            let (status, plan) = post(
+                &server,
+                allowed,
+                &format!("{publication}/download?{selector}"),
+                String::new(),
+                None,
             )
-            .await
-            .expect("content request responds");
-        let status = response.status();
-        let fetched = to_bytes(response.into_body(), 1 << 20)
-            .await
-            .expect("content body reads");
-        assert_eq!(
-            (status, fetched.as_ref()),
-            (StatusCode::OK, bytes),
-            "{}",
-            String::from_utf8_lossy(&fetched)
-        );
-        // Without the parent the execution's content reads as unknown.
-        for refused in [&elsewhere, &cards] {
-            let (status, problem) = get(&server, refused, url).await;
+            .await;
+            assert_eq!(status, StatusCode::OK, "{plan}");
+            let url = plan["plan"]["get_url"]
+                .as_str()
+                .expect("the plan has a URL");
+            assert_eq!(url, format!("{publication}/content?{selector}"));
+            let response = server
+                .oneshot_authenticated(
+                    allowed,
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(url)
+                        .body(Body::empty())
+                        .expect("content request builds"),
+                )
+                .await
+                .expect("content request responds");
+            let status = response.status();
+            let fetched = to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("content body reads");
             assert_eq!(
-                (status, problem["code"].as_str()),
-                (
-                    StatusCode::NOT_FOUND,
-                    Some("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND")
-                ),
-                "{name}"
+                (status, fetched.as_ref()),
+                (StatusCode::OK, bytes),
+                "{}",
+                String::from_utf8_lossy(&fetched)
             );
         }
+        for (actor, refused) in [
+            ("sibling", &elsewhere),
+            ("other card", &cards),
+            ("definition", &reader),
+            ("neither", &neither),
+        ] {
+            let (expected, code) = if actor == "neither" {
+                (StatusCode::FORBIDDEN, "WYRD_PERMISSION_403_DENIED_RBAC")
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND",
+                )
+            };
+            let (status, problem) = post(
+                &server,
+                refused,
+                &format!("{publication}/download?{selector}"),
+                String::new(),
+                None,
+            )
+            .await;
+            if status != expected || problem["code"] != code {
+                leaks.push((name, actor, "plan", status));
+            }
+            let response = read_response(
+                &server,
+                refused,
+                &format!("{publication}/content?{selector}"),
+            )
+            .await;
+            let status = response.status();
+            if status != expected || decoded(response).await.1["code"] != code {
+                leaks.push((name, actor, "content", status));
+            }
+        }
     }
+    assert!(leaks.is_empty(), "unexpected publication access: {leaks:?}");
 }
 
 /// A Verifier whose `tally` code step counts the answer's words, judged by
@@ -3689,7 +3732,8 @@ async fn input_file_downloads_enforce_parent_authority_and_return_exact_bytes() 
     bind_at(&server, &as_user(cards_id, &cards), "id_cards", &document).await;
     let (_, operators_only) = user(&server, "id-operators", &["id_operators"]).await;
 
-    let url = format!("/v1/verification/executions/{doc_exec_id}/inputs/doc/download");
+    let root = format!("/v1/tenants/{}", server.pg_fixture().tenant_slug());
+    let url = format!("{root}/verification/executions/{doc_exec_id}/inputs/doc/download");
 
     // 1. Authorized parent reader receives exact bytes and headers.
     let response = server
@@ -3698,12 +3742,14 @@ async fn input_file_downloads_enforce_parent_authority_and_return_exact_bytes() 
             Request::builder()
                 .method(Method::GET)
                 .uri(&url)
+                .header(header::ACCEPT, "text/html")
                 .body(Body::empty())
                 .expect("download request builds"),
         )
         .await
         .expect("download request responds");
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert_eq!(
         response.headers().get(axum::http::header::CONTENT_TYPE),
         Some(&axum::http::HeaderValue::from_static(
@@ -3724,7 +3770,13 @@ async fn input_file_downloads_enforce_parent_authority_and_return_exact_bytes() 
 
     // 2. Wrong-parent readers see 404 (hidden); caller without executions:read sees 403.
     for refused in [&elsewhere, &cards] {
-        let (status, problem) = get(&server, refused, &url).await;
+        let response = read_response(&server, refused, &url).await;
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        let (status, problem) = decoded(response).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
         assert_eq!(problem["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
     }
@@ -3737,7 +3789,7 @@ async fn input_file_downloads_enforce_parent_authority_and_return_exact_bytes() 
     let (status, problem) = get(
         &server,
         &exact,
-        &format!("/v1/verification/executions/{doc_exec_id}/inputs/missing/download"),
+        &format!("{root}/verification/executions/{doc_exec_id}/inputs/missing/download"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
@@ -3746,7 +3798,7 @@ async fn input_file_downloads_enforce_parent_authority_and_return_exact_bytes() 
     let (status, problem) = get(
         &server,
         &exact,
-        &format!("/v1/verification/executions/{json_exec_id}/inputs/answer/download"),
+        &format!("{root}/verification/executions/{json_exec_id}/inputs/answer/download"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
@@ -3757,7 +3809,7 @@ async fn input_file_downloads_enforce_parent_authority_and_return_exact_bytes() 
     let (status, problem) = get(
         &server,
         &exact,
-        &format!("/v1/verification/executions/{unknown}/inputs/document/download"),
+        &format!("{root}/verification/executions/{unknown}/inputs/document/download"),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");

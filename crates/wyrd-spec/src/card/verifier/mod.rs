@@ -1190,6 +1190,31 @@ mod tests {
 
     use super::{InputSlot, VerifierSpec};
 
+    /// A binding accepts an inline schedule and rejects a standalone Trigger reference.
+    ///
+    /// # Panics
+    /// Panics if activation is lost or a retired declaration is accepted.
+    #[test]
+    fn console_binding_activation() {
+        let mut value = json!({
+            "verifier": {"kind": "Verifier", "name": "quality", "version": "1.0.0"}
+        });
+        let decode =
+            |input: &Value| serde_json::from_value::<super::VerificationBinding>(input.clone());
+        assert!(decode(&value).expect("explicit binding").runs_on.is_none());
+        value["runs_on"] = json!({"kind": "schedule", "cron": "0 * * * *", "tz": "UTC"});
+        let binding = decode(&value).expect("inline schedule");
+        assert_eq!(
+            serde_json::to_value(binding).expect("wire")["runs_on"],
+            value["runs_on"]
+        );
+        value["runs_on"] = json!({"kind": "Trigger", "name": "hourly", "version": "1.0.0"});
+        assert!(
+            decode(&value).is_err(),
+            "retired Trigger reference accepted"
+        );
+    }
+
     /// The wire declaration preserves the authored policy and binds one typed slot.
     ///
     /// # Panics

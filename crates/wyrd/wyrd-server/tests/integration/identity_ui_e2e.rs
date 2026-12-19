@@ -1242,7 +1242,13 @@ async fn board_ui_journey() {
     let mut vitest = Command::new("pnpm");
     vitest
         .current_dir(ui_dir())
-        .args(["exec", "vitest", "run", "app/lib/board.integration.test.ts"])
+        .args([
+            "exec",
+            "vitest",
+            "run",
+            "app/lib/board.integration.test.ts",
+            "app/lib/account.integration.test.ts",
+        ])
         .env("WYRD_UI_INTEGRATION", "1")
         .env("WYRD_UI_BOARD", fixture.to_string());
     if let Some(filter) = std::env::var("WYRD_UI_BOARD_FILTER")

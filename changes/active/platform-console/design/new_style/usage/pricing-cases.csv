@@ -1,0 +1,21 @@
+case,fixture,accepted_bytes,base_usd,ingress_usd,storage_usd,total_usd,expectation
+free-empty,Free,0,0,0,0,0,Fresh month
+free-limit,Free,5368709120,0,0,0,0,At included capacity
+free-overshoot,Free,5368709121,0,0,0,0,Delayed enforcement never creates a paid overage
+developer-empty,Individual,0,15,0,0,15,Base fee once
+developer-below,Individual,26843545599,15,0,0,15,One byte below allowance
+developer-limit,Individual,26843545600,15,0,0,15,Exactly 25 GiB
+developer-one-byte,Individual,26843545601,15,0.000000000931,0,15.000000000931,Truncated to 12 fractional digits
+developer-half,Individual,27380416512,15,0.5,0,15.5,25.5 GiB
+developer-over,Individual,32212254720,15,5,0,20,30 GiB
+developer-unknown,Individual,unknown,15,unknown,0,unknown,Partial ingress history
+team-limit,Team,107374182400,49,0,0,49,Exactly 100 GiB
+team-over,Team,120795955200,49,12.5,0,61.5,112.5 GiB
+team-decimal,Team,100000000000,49,0,0,49,100 decimal GB is below 100 GiB
+storage-minute,StorageTest,0,0,0,0.01,0.01,30 day month at USD 7.20 per GiB-month with 60 GiB for 1 minute
+storage-after,StorageTest,0,0,0,0,0,Object created after the measured month
+storage-gap,StorageTest,0,0,0,unknown,unknown,Unprovable storage interval
+growth-limit,Growth,536870912000,249,0,0,249,Exactly 500 GiB
+growth-over,Growth,539018395648,249,1.5,0,250.5,502 GiB
+upgrade-midpoint,Team,34359738368,32,5,0,37,Individual $15 plus $17 prorated base and $5 accrued before upgrade at 30 GiB
+upgrade-renewal,Team,32212254720,49,0,0,49,30 GiB in the next anniversary cycle

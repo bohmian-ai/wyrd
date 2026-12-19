@@ -231,9 +231,9 @@ async fn superuser(server: &WyrdTestServer, sql: &'static str, bind: Uuid) {
         .expect("superuser statement runs");
 }
 
-/// Recovery creates an opaque, digest-only, absolutely expiring session with
-/// exactly the key's tenant; every invalid authority refuses; logout is
-/// immediate and session-specific and leaves the key usable; and a store
+/// Password login creates an opaque, digest-only, absolutely expiring session with
+/// exactly the user's tenant; every invalid authority refuses; logout is
+/// immediate and session-specific and leaves other sessions usable; and a store
 /// outage is unavailable.
 ///
 /// # Panics
@@ -245,28 +245,38 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
         .expect("test server starts");
     let acme = server.pg_fixture().tenant_slug().to_owned();
     let beta_id = server.seed_tenant("beta").await.expect("tenant seeds");
-    let (principal, key) = service(&server, server.data_tenant_id(), "bs-recovery").await;
-    let (_, beta_key) = service(&server, beta_id, "bs-beta").await;
-    let key_text = key.expose_secret();
-
-    // Cookie-only mutations require the exact origin.
+    let admin = admin_bearer(&server, server.data_tenant_id()).await;
+    let secret = strong(1);
+    let signed_up = enroll(&server, &admin, "viewer", "sessionuser", &secret).await;
+    assert_eq!(signed_up.status, StatusCode::CREATED);
+    let principal =
+        Uuid::parse_str(signed_up.body["principal_id"].as_str().expect("principal")).expect("uuid");
     for origin in [None, Some("http://evil.test"), Some("null")] {
-        let refused = recover(&server, &acme, key_text, origin).await;
-        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
-        assert_eq!(refused.body["code"], json!("WYRD_AUTH_403_ORIGIN_REFUSED"));
+        let refused = send(
+            &server,
+            BrowserRequest {
+                method: Method::POST,
+                uri: "/auth/browser/password/login",
+                origin,
+                cookies: Vec::new(),
+                body: Some(json!({"tenant":acme,"username":"sessionuser","password":secret})),
+            },
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert_eq!(refused.body["code"], "WYRD_AUTH_403_ORIGIN_REFUSED");
     }
-    // The key establishes the tenant; another route key is refused.
-    let mismatched = recover(&server, "beta", key_text, Some(ORIGIN)).await;
-    assert_eq!(mismatched.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        mismatched.body["code"],
-        json!("WYRD_AUTH_401_API_KEY_INVALID")
-    );
-    let unknown = recover(&server, "nowhere", key_text, Some(ORIGIN)).await;
-    assert_eq!(unknown.status, StatusCode::UNAUTHORIZED);
-
-    // A recovered session: safe metadata, a hardened cookie, no stored secret.
-    let created = recover(&server, &acme, key_text, Some(ORIGIN)).await;
+    for tenant in ["beta", "nowhere"] {
+        let refused = password(
+            &server,
+            "login",
+            json!({"tenant":tenant,"username":"sessionuser","password":secret}),
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert!(!refused.headers.contains_key(header::SET_COOKIE));
+    }
+    let created = login(&server, "sessionuser", &secret).await;
     assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     assert_eq!(
         created
@@ -277,8 +287,8 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
     );
     assert_eq!(created.body["tenant"], json!(acme));
     assert_eq!(created.body["principal_id"], json!(principal.to_string()));
-    assert_eq!(created.body["credential"], json!("api_key"));
-    assert!(!created.body.to_string().contains(key_text));
+    assert_eq!(created.body["credential"], json!("password"));
+    assert!(!created.body.to_string().contains(&secret));
     let set = created.set_cookie(&cookie_name(&acme)).expect("cookie set");
     for attribute in [
         "Path=/",
@@ -291,7 +301,7 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
     }
     assert!(!set.contains("Domain="), "{set} is host-only");
     let session = created.cookie_value(&cookie_name(&acme));
-    assert!(!session.contains(key_text));
+    assert!(!session.contains(&secret));
     let digest = Sha256::digest(session.as_bytes()).to_vec();
     let pool = server
         .pg_fixture()
@@ -299,9 +309,10 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
         .expect("superuser pool opens");
     let (hash, lifetime, api_key_id): (Vec<u8>, f64, Option<Uuid>) = sqlx::query_as(
         "SELECT session_hash, extract(epoch FROM expires_at - created_at)::float8, api_key_id \
-           FROM wyrd.auth_browser_sessions WHERE principal_id = $1",
+           FROM wyrd.auth_browser_sessions WHERE principal_id = $1 AND session_hash = $2",
     )
     .bind(principal)
+    .bind(&digest)
     .fetch_one(&pool)
     .await
     .expect("one stored session");
@@ -310,7 +321,7 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
         (lifetime - 43_200.0).abs() < 1.0,
         "absolute 12h, got {lifetime}"
     );
-    assert!(api_key_id.is_some(), "bound to the originating key");
+    assert!(api_key_id.is_none(), "password session has no key");
 
     // The live session resolves, alone, filtered, and among dead cookies.
     let acme_cookie = |value: &str| vec![(cookie_name(&acme), value.to_owned())];
@@ -321,11 +332,7 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
         live.body["sessions"][0]["tenant_id"],
         created.body["tenant_id"]
     );
-    assert_eq!(
-        live.body["sessions"][0]["username"],
-        json!(null),
-        "a Service has no username"
-    );
+    assert_eq!(live.body["sessions"][0]["username"], json!("sessionuser"));
     let filtered = read(&server, &format!("?tenant={acme}"), acme_cookie(&session)).await;
     assert_eq!(filtered.status, StatusCode::OK);
     let other = read(&server, "?tenant=beta", acme_cookie(&session)).await;
@@ -371,7 +378,7 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
     }
 
     // Expiry is server-enforced from Postgres time.
-    let expiring = recover(&server, &acme, key_text, Some(ORIGIN))
+    let expiring = login(&server, "sessionuser", &strong(1))
         .await
         .cookie_value(&cookie_name(&acme));
     sqlx::query(
@@ -392,7 +399,7 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
     // An inactive principal or tenant refuses while inactive.
     superuser(
         &server,
-        "UPDATE wyrd.auth_service_accounts SET status = 'suspended' WHERE id = $1",
+        "UPDATE wyrd.auth_users SET status = 'suspended' WHERE id = $1",
         principal,
     )
     .await;
@@ -402,12 +409,26 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
     );
     superuser(
         &server,
-        "UPDATE wyrd.auth_service_accounts SET status = 'active' WHERE id = $1",
+        "UPDATE wyrd.auth_users SET status = 'active' WHERE id = $1",
         principal,
     )
     .await;
-    let beta_session = recover(&server, "beta", beta_key.expose_secret(), Some(ORIGIN)).await;
-    assert_eq!(beta_session.status, StatusCode::OK, "{}", beta_session.body);
+    let beta_admin = admin_bearer(&server, beta_id).await;
+    let beta_session = enroll_in(
+        &server,
+        &beta_admin,
+        "beta",
+        "viewer",
+        "betauser",
+        &strong(2),
+    )
+    .await;
+    assert_eq!(
+        beta_session.status,
+        StatusCode::CREATED,
+        "{}",
+        beta_session.body
+    );
     let beta_cookie = vec![(
         cookie_name("beta"),
         beta_session.cookie_value(&cookie_name("beta")),
@@ -452,9 +473,13 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
     );
     let beta_control = vec![(
         cookie_name("beta"),
-        recover(&server, "beta", beta_key.expose_secret(), Some(ORIGIN))
-            .await
-            .cookie_value(&cookie_name("beta")),
+        password(
+            &server,
+            "login",
+            json!({"tenant":"beta","username":"betauser","password":strong(2)}),
+        )
+        .await
+        .cookie_value(&cookie_name("beta")),
     )];
     superuser(
         &server,
@@ -503,8 +528,8 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
         "a session logged out while suspended stays revoked after resume"
     );
 
-    // Logout ends only its own session, immediately, and keeps the key.
-    let second = recover(&server, &acme, key_text, Some(ORIGIN))
+    // Logout ends only its own session, immediately.
+    let second = login(&server, "sessionuser", &strong(1))
         .await
         .cookie_value(&cookie_name(&acme));
     let logout = |origin| BrowserRequest {
@@ -541,16 +566,11 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
         StatusCode::OK,
         "other sessions survive logout"
     );
-    server
-        .exchange_api_key(&key)
-        .await
-        .expect("the API key survives logout");
-
-    // A revoked originating key ends the sessions it created.
+    // A password revision ends sessions issued under the previous revision.
     superuser(
         &server,
-        "UPDATE wyrd.auth_api_keys SET revoked_at = now() WHERE id = $1",
-        api_key_id.expect("bound to a key"),
+        "UPDATE wyrd.auth_users SET password_revision = password_revision + 1 WHERE id = $1",
+        principal,
     )
     .await;
     assert_eq!(
@@ -558,7 +578,7 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
         StatusCode::UNAUTHORIZED
     );
 
-    // Recovery is audited as a login of the key's principal.
+    // Signup and the three password logins belong to this principal.
     server
         .await_audit_retained()
         .await
@@ -575,7 +595,7 @@ async fn browser_session_authority_is_tenant_bound_and_revocable() {
         logins
             .iter()
             .all(|row| row[0].as_deref() == Some("allowed"))
-            && logins.len() == 3,
+            && logins.len() == 4,
         "{logins:?}"
     );
 
@@ -622,19 +642,18 @@ async fn api(
     .await
 }
 
-/// The stored expiry of a session and its recovery key's last use.
+/// Stored expiry and creation time of a password session.
 ///
 /// # Panics
 /// Panics when the read fails.
-async fn session_state(server: &WyrdTestServer, cookie: &str) -> (String, Option<String>) {
+async fn session_state(server: &WyrdTestServer, cookie: &str) -> (String, String) {
     let pool = server
         .pg_fixture()
         .superuser_pool()
         .expect("superuser pool opens");
     sqlx::query_as(
-        "SELECT s.expires_at::text, k.last_used_at::text \
+        "SELECT s.expires_at::text, s.created_at::text \
            FROM wyrd.auth_browser_sessions s \
-           JOIN wyrd.auth_api_keys k ON k.id = s.api_key_id \
           WHERE s.session_hash = $1",
     )
     .bind(Sha256::digest(cookie.as_bytes()).to_vec())
@@ -658,25 +677,19 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
         .expect("test server starts");
     let acme = server.pg_fixture().tenant_slug().to_owned();
     let beta_id = server.seed_tenant("beta").await.expect("tenant seeds");
-    let (admin, admin_key) = service(&server, server.data_tenant_id(), "bs-admin").await;
-    let (_, viewer_key) =
-        service_with(&server, server.data_tenant_id(), "bs-viewer", &["viewer"]).await;
+    let bearer = admin_bearer(&server, server.data_tenant_id()).await;
+    let beta = admin_bearer(&server, beta_id).await;
     let (target, _) = service_with(&server, server.data_tenant_id(), "bs-target", &[]).await;
-    let (_, beta_key) = service(&server, beta_id, "bs-beta").await;
-    let session_for = |tenant: String, key: SecretString| {
-        let server = &server;
-        async move {
-            let created = recover(server, &tenant, key.expose_secret(), Some(ORIGIN)).await;
-            assert_eq!(created.status, StatusCode::OK, "{}", created.body);
-            vec![(
-                cookie_name(&tenant),
-                created.cookie_value(&cookie_name(&tenant)),
-            )]
-        }
+    let owner = enroll(&server, &bearer, "admin", "browseradmin", &strong(1)).await;
+    let admin = owner.body["principal_id"].as_str().expect("human admin");
+    let viewer = enroll(&server, &bearer, "viewer", "browserreader", &strong(2)).await;
+    let foreign = enroll_in(&server, &beta, "beta", "admin", "browserbeta", &strong(3)).await;
+    let cookies = |slug: &str, response: &BrowserResponse| {
+        vec![(cookie_name(slug), response.cookie_value(&cookie_name(slug)))]
     };
-    let admin_cookie = session_for(acme.clone(), admin_key).await;
-    let viewer_cookie = session_for(acme.clone(), viewer_key).await;
-    let beta_cookie = session_for("beta".to_owned(), beta_key).await;
+    let admin_cookie = cookies(&acme, &owner);
+    let viewer_cookie = cookies(&acme, &viewer);
+    let beta_cookie = cookies("beta", &foreign);
     let grant = json!({
         "subject": { "principal": { "id": target, "kind": "service" } },
         "role": "editor",
@@ -778,7 +791,7 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
     .await;
     assert_eq!(none.status, StatusCode::UNAUTHORIZED);
 
-    // The session's tenant and the key's least privilege still bind.
+    // The session's tenant and the user's least privilege still bind.
     let foreign = api(
         &server,
         Method::GET,
@@ -964,13 +977,36 @@ async fn enroll(
     username: &str,
     secret: &str,
 ) -> BrowserResponse {
+    enroll_in(
+        server,
+        bearer,
+        server.pg_fixture().tenant_slug(),
+        role,
+        username,
+        secret,
+    )
+    .await
+}
+
+/// Accept an invitation at its own tenant, including the second tenant in cookie tests.
+///
+/// # Panics
+/// Panics when issuance fails.
+async fn enroll_in(
+    server: &WyrdTestServer,
+    bearer: &str,
+    tenant: &str,
+    role: &str,
+    username: &str,
+    secret: &str,
+) -> BrowserResponse {
     let issued = invite(server, bearer, role).await;
     assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
     password(
         server,
         "signup",
         json!({
-            "tenant": server.pg_fixture().tenant_slug(),
+            "tenant": tenant,
             "invitation_code": json!(link_code(&issued.body["invitations"][0])),
             "username": username,
             "password": secret,
@@ -1900,21 +1936,8 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
         json!(["cards:read", "personal_credentials:read"])
     );
 
-    // Recovery with the key and a stale session are not recent proof.
     let recovered = recover(&server, &acme, key.expose_secret(), Some(ORIGIN)).await;
-    assert_eq!(recovered.status, StatusCode::OK, "{}", recovered.body);
-    let recovered = recovered.cookie_value(&cookie_name(&acme));
     let body = Some(key_body(json!(["cards:read"])));
-    let refused = as_browser(
-        &server,
-        Method::POST,
-        &keys,
-        &acme,
-        &recovered,
-        body.clone(),
-    )
-    .await;
-    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
     sqlx::query(
         "UPDATE wyrd.auth_browser_sessions SET created_at = created_at - interval '6 minutes', \
                 expires_at = expires_at - interval '6 minutes' WHERE session_hash = $1",
@@ -2116,6 +2139,11 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
     let refused = as_bearer(&server, Method::POST, &account_keys, &admin, None).await;
     assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
     assert_eq!(refused.body["code"], "WYRD_SPEC_409_CONFLICT");
+    assert!(
+        recovered.status.is_client_error() && !recovered.headers.contains_key(header::SET_COOKIE),
+        "personal key issued browser access ({})",
+        recovered.status
+    );
 }
 
 /// The one-time code a returned invitation link carries in its fragment.
@@ -2500,4 +2528,36 @@ async fn every_password_path_holds_the_fifteen_character_minimum() {
             "{case}: the reset password signs in"
         );
     }
+}
+
+/// A working machine credential authenticates a client but cannot establish browser authority.
+///
+/// # Panics
+/// Panics when the credential is unusable or the removed recovery operation issues a session.
+#[tokio::test]
+async fn console_service_key_is_headless_only() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let (_, key) = service(&server, server.data_tenant_id(), "console-client").await;
+    server
+        .exchange_api_key(&key)
+        .await
+        .expect("headless exchange succeeds");
+    let response = recover(
+        &server,
+        server.pg_fixture().tenant_slug(),
+        key.expose_secret(),
+        Some(ORIGIN),
+    )
+    .await;
+    assert!(
+        !response.headers.contains_key(header::SET_COOKIE),
+        "machine key minted a browser cookie"
+    );
+    assert!(
+        response.status.is_client_error(),
+        "machine key accepted at browser entry"
+    );
+    server.shutdown().await.expect("server shuts down");
 }

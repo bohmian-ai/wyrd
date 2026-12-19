@@ -128,8 +128,8 @@ The execution record may append or correct:
 - progress, failures, and evidence.
 
 Update the existing acceptance entries with proof references and results.
-Include actual assertion locations, focused commands, observed RED failures,
-GREEN results, and material limitations. Record shared commands once.
+Include actual assertion locations, focused commands, results, any observed
+pre-fix failure, and material limitations. Record shared commands once.
 Add a short note for a material failure, bounded
 correction or deviation: affected criterion, repository evidence, action and
 verification result. Do not narrate routine implementation or repeat the

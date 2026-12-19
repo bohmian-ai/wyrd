@@ -10,6 +10,7 @@
     "declare": [
       "--declare",
       "--declare-soft",
+      "--declare-fill",
       "--declare-ink"
     ],
     "observe": [
@@ -20,7 +21,7 @@
       "--evidence",
       "--evidence-ink"
     ],
-    "rule": "Indigo (--declare) is Declaration, links, selection, focus, and the primary action. Green (--observe) is observed fact. Lime (--evidence) is reserved for retained Evidence, the Wyrd mark spine, and evidence-capture feedback — never a secondary action, hover, or wash. Lime is a fill carrying --evidence-ink, never text on a light surface.",
+    "rule": "Use --declare for plum links and focus, --declare-soft for selection, and --declare-fill with --declare-ink for primary actions. Use --observe for observed facts and --evidence for the mark spine and retained evidence.",
     "redundancy": "Status carries a glyph, thresholds carry a tick, chart series carry a dash and a marker. Colour is never the sole carrier of a meaning."
   },
   "components": {
@@ -1468,7 +1469,7 @@
       ],
       "rules": [
         "primary = --declare fill and border with --declare-ink label, the one strong action on a surface",
-        "default = --surface fill with --text label; lime is reserved for retained Evidence and never marks an action",
+        "default = --surface fill with --text label; primary actions use --declare-fill and --declare-ink",
         "1px --border rule, 2px radius, 32px tall, 13px --font-sans; the compact form is 30px and 12px",
         "hover moves to --surface-hover; disabled drops to 0.6 opacity with a not-allowed cursor",
         "no lift, sink, or offset motion: state is carried by fill and rule",
@@ -1558,7 +1559,7 @@
       ],
       "rules": [
         "header is plain surface (not gray) relying on a 1px --border bottom rule",
-        "selection wash uses --declare-soft plus a 3px --declare inset left marker, never lime — selection is positional as well as tinted",
+        "selection wash uses --declare-soft plus a 3px --declare inset left marker, never citrus — selection is positional as well as tinted",
         "1px --border-soft row dividers, last row borderless",
         "an irreducibly wide table scrolls rather than dropping columns; the scroller is role=region with an aria-label and tabindex=0 so a keyboard-only reader can focus and pan it",
         "a row is interactive only when it carries a link: tbody tr:has(a) takes a --surface-hover wash and an inset --declare marker on focus-visible, and the linked cell underlines. A static readout row gets no hover, so the treatment never promises a click that is not there."
@@ -1604,7 +1605,7 @@
         "copy"
       ],
       "rules": [
-        "--code-bg block with --code-text in --font-mono (Fragment Mono), 2px radius, horizontally scrollable, dark in both modes",
+        "--code-bg block with --code-text in --font-mono (IBM Plex Mono), 2px radius, horizontally scrollable in both modes",
         "optional copy button via navigator.clipboard; copied feedback is a written word plus glyph, and may take the --evidence fill because it confirms capture",
         "renders text, never markup: the code prop is escaped content, not HTML"
       ]

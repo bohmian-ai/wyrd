@@ -20,7 +20,9 @@ test("on behalf of an unknown audience is refused locally", async () => {
   });
 });
 
-test("grpc endpoint derives from the server url unless overridden", () => {
+test("grpc endpoint derives from the server url unless overridden", ({ onTestFinished }) => {
+  onTestFinished(() => vi.unstubAllEnvs());
+  vi.stubEnv("WYRD_GRPC_URL", undefined);
   const derived = WyrdClient.connect({ serverUrl: "https://wyrd.example.com/", credential: CREDENTIAL });
   const overridden = WyrdClient.connect({
     serverUrl: "https://wyrd.example.com",
@@ -28,7 +30,12 @@ test("grpc endpoint derives from the server url unless overridden", () => {
     grpcUrl: "https://grpc.example.com:443",
   });
 
-  expect([derived.serverUrl, derived.grpcUrl]).toEqual(["https://wyrd.example.com", "https://wyrd.example.com:50051"]);
+  const custom = WyrdClient.connect({ serverUrl: "https://wyrd.example.com:8443", credential: CREDENTIAL });
+  expect([derived.serverUrl, derived.grpcUrl, custom.grpcUrl]).toEqual([
+    "https://wyrd.example.com",
+    "https://wyrd.example.com:443",
+    "https://wyrd.example.com:8443",
+  ]);
   expect(overridden.grpcUrl).toBe("https://grpc.example.com:443");
 });
 

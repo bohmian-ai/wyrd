@@ -72,8 +72,8 @@ export function Button({
 export function WyrdLogo({ size = 22 }: { size?: number }) {
   return (
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width={size} height={size} role="img" aria-label="Wyrd">
-      <path d="M42 92 L30 92 L6 8 L22 8 Z" className="fill-[var(--declare-fill)] stroke-[var(--evidence-ink)]" strokeWidth="2" />
-      <path d="M58 92 L70 92 L94 8 L78 8 Z" className="fill-[var(--declare-fill)] stroke-[var(--evidence-ink)]" strokeWidth="2" />
+      <path d="M42 92 L30 92 L6 8 L22 8 Z" className="fill-[var(--declare)] stroke-[var(--evidence-ink)]" strokeWidth="2" />
+      <path d="M58 92 L70 92 L94 8 L78 8 Z" className="fill-[var(--declare)] stroke-[var(--evidence-ink)]" strokeWidth="2" />
       <path d="M44 8 h12 v84 h-12 z" className="fill-[var(--evidence)] stroke-[var(--evidence-ink)]" strokeWidth="2" />
     </svg>
   );

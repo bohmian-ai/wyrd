@@ -1,0 +1,89 @@
+.traceList {
+  padding: 0;
+  overflow: auto;
+  min-width: 0;
+}
+.traceList h2 {
+  display: flex;
+  align-items: center;
+  padding: 14px 16px 1px;
+  gap: 9px;
+}
+.traceList h2 small {
+  margin: 0;
+}
+.traceList p {
+  font-size: 12px;
+  margin: 4px 16px 13px;
+}
+.traceList td,
+.traceList th {
+  text-align: left;
+  height: 38px;
+}
+.traceList td:last-child,
+.traceList th:last-child {
+  text-align: right;
+}
+.traceList .open {
+  color: var(--accent);
+  cursor: pointer;
+  font-weight: 600;
+}
+.traceList .open:hover {
+  background: var(--soft);
+}
+.traceList td:nth-child(5) {
+  font-weight: 600;
+}
+.traceList code {
+  font-size: 12px;
+}
+.traceList .good {
+  color: var(--good);
+}
+.traceList .bad {
+  color: var(--bad);
+}
+.traceList .good,
+.traceList .bad {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.traceList .time {
+  width: 78px;
+  background: var(--soft);
+  border-radius: 3px;
+  margin-right: 12px;
+  display: inline-block;
+  height: 6px;
+  overflow: hidden;
+}
+.traceList .time i {
+  display: block;
+  height: 100%;
+  background: var(--bar);
+}
+.traceList button {
+  color: var(--accent);
+}
+iframe {
+  border: 0;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+}
+main header button.back {
+  color: var(--accent);
+  font-weight: 600;
+}
+.traceView main {
+  overflow: hidden;
+}
+.traceView header code {
+  color: var(--muted);
+}
+.traceView footer {
+  gap: 12px;
+}

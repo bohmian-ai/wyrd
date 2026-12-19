@@ -3431,3 +3431,123 @@ test('graph keeps directed parents orphans and cycles', async () => {
     await context.close();
   }
 }, 2 * timeout);
+
+test('Rust deep link boots an interactive sign-in page without the Node host', async () => {
+  const context = await chrome.newContext(browserContext);
+  try {
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    const document = await page.goto(new URL(verify(A), fixture.server).href);
+    expect(document?.status()).toBe(200);
+    await page.getByLabel('Username').fill(`${A.service}-human`);
+    await page.getByLabel('Password').fill(fixture.humanPassword);
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await eventually(() => page.locator('main').innerText()).toContain('alpha-prompt');
+    expect(new URL(page.url()).pathname).toBe(verify(A));
+    expect(errors).toEqual([]);
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
+test('Verify loads the seeded first page through three tenant searches', async () => {
+  const context = await chrome.newContext(browserContext);
+  try {
+    const page = await context.newPage();
+    await s5SignIn(page, A, `${A.service}-human`, `/t/${A.key}`);
+    await page.waitForLoadState('networkidle');
+    const seeded = await s5Rows(context, A,
+      'SELECT execution_id FROM bifrost.verification.execution_inputs WHERE subject_card_uid = $1 AND origin = $2 ORDER BY recorded_at DESC, execution_id DESC',
+      [A.prompt, 'direct']);
+    expect(seeded).toHaveLength(A.records);
+    const expected = seeded.slice(0, 50).map((row) => String(row.execution_id));
+    expect(new Set(expected).size).toBe(50);
+    const held: Route[] = [];
+    const observed: Request[] = [];
+    await page.route(
+      (url) => url.origin === fixture.origin && (url.pathname.startsWith('/v1/') || url.pathname === '/auth/browser/session'),
+      (route) => {
+        const request = route.request();
+        observed.push(request);
+        if (request.method() === 'POST') held.push(route);
+        else return route.continue();
+      },
+    );
+    const from = new Date(Number(BigInt(fixture.seededAt) / 1_000_000n) - 3_600_000);
+    const to = new Date(Date.now() + 300_000);
+    const params = new URLSearchParams({ from: from.toISOString(), to: to.toISOString(), where_sql: "origin = 'direct'" });
+    const mark = proxy.seen.length;
+    await page.goto(fixture.origin + verify(A, '?' + params), { waitUntil: 'domcontentloaded' });
+    await eventually(() => held.length || proxy.seen.slice(mark).some((entry) => entry.sql)).toBeTruthy();
+    expect(proxy.seen.slice(mark).filter((entry) => entry.sql)).toEqual([]);
+    await eventually(() => held.length).toBe(3);
+    expect(observed.map((request) => request.method())).toEqual(['GET', 'POST', 'POST', 'POST']);
+    const session = new URL(observed[0].url());
+    expect(session.pathname).toBe('/auth/browser/session');
+    expect(session.searchParams.get('tenant')).toBe(A.key);
+    expect((await observed[0].response())?.ok()).toBe(true);
+    const reads = held.map((route) => route.request());
+    expect(new Set(reads.map((request) => new URL(request.url()).pathname)).size).toBe(3);
+    for (const request of reads) {
+      expect(new URL(request.url()).pathname.startsWith(`/v1/tenants/${A.key}/`)).toBe(true);
+      expect(request.postDataJSON()).toMatchObject({ where_sql: params.get('where_sql') });
+    }
+    // Fetch the real responses without releasing any to the application.
+    const replies = await Promise.all(held.map(async (route) => {
+      const response = await route.fetch();
+      expect(response.ok()).toBe(true);
+      return { route, response, body: await response.json() };
+    }));
+    const rows = replies.find(({ body }) => Array.isArray(body.items) && body.items[0]?.execution_id);
+    expect(rows).toBeDefined();
+    expect(rows!.body.items.map((item: { execution_id: string }) => item.execution_id)).toEqual(expected);
+    expect(rows!.body.next_cursor).toBeTruthy();
+    await rows!.route.fulfill({ response: rows!.response });
+    const shown = page.getByRole('row').filter({ hasText: 'alpha-prompt' });
+    await eventually(() => shown.count()).toBe(50);
+    const paths = await shown.evaluateAll((elements) => elements.map((row) =>
+      row.querySelector<HTMLAnchorElement>('a[href*="/verify/executions/"]')?.pathname));
+    expect(paths).toEqual(expected.map((id) => `/t/${A.key}/verify/executions/${id}`));
+    const support = replies.filter((reply) => reply !== rows);
+    const values = support.find(({ route }) => {
+      const fields = route.request().postDataJSON().fields;
+      return Array.isArray(fields) && fields.includes('status') && fields.includes('verdict');
+    });
+    expect(values).toBeDefined();
+    const summary = support.find((reply) => reply !== values)!;
+    await summary.route.fulfill({ response: summary.response });
+    await eventually(() => page.locator('main').innerText()).toContain(`${A.records} in range`);
+    await values!.route.fulfill({ response: values!.response });
+    await eventually(() => s5Headlines(page)).toEqual([String(A.records), String(A.records)]);
+    await page.waitForLoadState('networkidle');
+    expect(observed).toHaveLength(4);
+    expect(proxy.seen.slice(mark).filter((entry) => entry.sql)).toEqual([]);
+    expect(await page.locator('main').innerText()).not.toContain('beta-prompt');
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
+test('Verify opens the one execution selected by its exact WHERE value', async () => {
+  const context = await chrome.newContext(browserContext);
+  try {
+    const page = await context.newPage();
+    await s5SignIn(page, A, `${A.service}-human`, `/t/${A.key}`);
+    const rows = await s5Rows(context, A, 'SELECT execution_id FROM bifrost.verification.execution_inputs WHERE subject_card_uid = $1 AND origin = $2', [A.prompt, 'direct']);
+    expect(rows).toHaveLength(A.records);
+    const id = String(rows.at(-1)!.execution_id);
+    const params = new URLSearchParams({
+      from: new Date(Number(BigInt(fixture.seededAt) / 1_000_000n) - 3_600_000).toISOString(),
+      to: new Date(Date.now() + 300_000).toISOString(),
+      where_sql: `execution_id = '${id}'`,
+    });
+    await page.goto(fixture.origin + verify(A, '?' + params), { waitUntil: 'networkidle' });
+    const match = page.getByRole('row').filter({ hasText: 'alpha-prompt' });
+    await eventually(() => match.count()).toBe(1);
+    await match.getByRole('cell').first().click();
+    await eventually(() => new URL(page.url()).pathname).toBe(`/t/${A.key}/verify/executions/${id}`);
+  } finally {
+    await context.close();
+  }
+}, timeout);

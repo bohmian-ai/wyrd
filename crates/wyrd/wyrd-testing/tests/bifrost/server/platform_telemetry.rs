@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use arrow::array::AsArray as _;
 use chrono::{TimeDelta, Utc};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -244,7 +244,8 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
             .await?;
     }
 
-    let platform = platform_admin(&server).await?;
+    let root = server.initialize_platform_root().await?;
+    let platform = Platform::connect_with(&client_for(&server, &root)?).await?;
     let status = platform.telemetry_status().await?;
     assert_eq!(status.traces.state, SourceState::Available);
     assert_eq!(status.metrics, SourceState::Unconfigured);
@@ -474,6 +475,52 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         for span in &detail.spans {
             assert!(OPERATIONS.iter().any(|op| op.name == span.operation));
             assert!(!span.replica.is_empty() && !span.version.is_empty());
+        }
+    }
+    // Inspect the unprojected bodies too. SDK decoding may discard extra fields.
+    let grant: Value = http
+        .post(format!("{base}/auth/platform/token"))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", root.expose_secret()),
+            ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let token = grant["access_token"].as_str().ok_or("platform session")?;
+    let trace = caller.trace_id.to_hex();
+    for request in [
+        http.post(format!("{base}/platform/telemetry/traces/search"))
+            .json(&window),
+        http.get(format!("{base}/platform/telemetry/traces/{trace}")),
+    ] {
+        let raw = request
+            .header("x-wyrd-access-token", format!("Bearer {token}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        assert!(
+            raw.contains(&trace),
+            "operational trace missing from raw response"
+        );
+        for private in [
+            TENANT_SECRET,
+            "customer-app",
+            tenant_token.as_str(),
+            key.expose_secret(),
+        ] {
+            assert!(
+                !raw.contains(private),
+                "platform response contains customer data"
+            );
         }
     }
     let responses = serde_json::to_string(&(&status, &recent, &caller, &gate_query))?;

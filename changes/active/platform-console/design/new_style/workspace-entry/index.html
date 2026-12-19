@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Wyrd · Workspace entry</title>
+  <link rel="stylesheet" href="../brand/tokens.css" />
+  <link rel="stylesheet" href="../entry.css" />
+  <style>
+    section {
+      border-top: 1px solid var(--line);
+    }
+    .row {
+      width: 100%;
+      text-align: left;
+      padding: 13px 2px;
+      gap: 12px;
+      border-radius: 0;
+    }
+    .row + .row {
+      border-top: 1px solid var(--line);
+    }
+    .row span {
+      flex: 1;
+      font-weight: 600;
+      color: var(--fg);
+    }
+    .row svg:last-child {
+      color: var(--muted);
+    }
+  </style>
+  <nav></nav>
+  <main><article></article></main>
+  <script src="../icons.js"></script>
+  <script>
+    const q = new URLSearchParams(location.search)
+    let state = q.get('s') || 'home',
+      options = q.get('o') || 'Both',
+      key = 'northstar',
+      provider = ''
+    document.body.classList.toggle('dark', q.has('dark'))
+    const icon = (n) =>
+      '<svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
+      ICONS[n] +
+      '</svg>'
+    const link = (l, s, c = '') =>
+      '<button type="button" class="' + c + '" onclick="go(\'' + s + '\')">' + l + '</button>'
+    const row = (i, l, d, s) =>
+      link(
+        icon(i) + '<span>' + l + '<small>' + d + '</small></span>' + icon('chevron-right'),
+        s,
+        'row',
+      )
+    const heading = (h, p = '') =>
+      '<div><h1>' + h + '</h1>' + (p ? '<p>' + p + '</p>' : '') + '</div>'
+    const field = (l, p, t = 'text') =>
+      '<label>' +
+      l +
+      '<input autocomplete="off" required type="' +
+      t +
+      '" placeholder="' +
+      p +
+      '"></label>'
+    const form = (f, l, s) =>
+      '<form onsubmit="event.preventDefault();advance(this,\'' +
+      s +
+      '\')">' +
+      f +
+      '<button class="primary">' +
+      l +
+      icon('arrow-right') +
+      '</button></form>'
+    function advance(el, s) {
+      if (s === 'login') {
+        let value = el.querySelector('input').value.trim()
+        let v = value.match(/(?:^|\/)t\/([a-z0-9_-]+)(?:[/?#]|$)/)?.[1] || value
+        if (!/^[a-z0-9][a-z0-9_-]{0,62}$/.test(v)) {
+          el.querySelector('small').hidden = false
+          el.querySelector('small').innerText =
+            'Enter a workspace key or a link containing /t/your-key.'
+          return
+        }
+        key = v
+      }
+      if (s === 'sent') provider = ''
+      go(s)
+    }
+    function go(s) {
+      state = s
+      render()
+    }
+    function render() {
+      let find = options === 'Both' || options === 'Discovery',
+        create = options === 'Both' || options === 'Signup'
+      const nav = document.querySelector('nav')
+      nav.hidden = q.has('clean')
+      nav.innerHTML =
+        '<b>Workspace entry</b>' +
+        '<select aria-label="Available features" onchange="options=this.value;go(\'home\')">' +
+        Object.entries({
+          Both: 'Discovery + signup',
+          Discovery: 'Discovery only',
+          Signup: 'Signup only',
+          Neither: 'Direct only',
+        })
+          .map(
+            ([v, l]) =>
+              '<option value="' +
+              v +
+              '" ' +
+              (options === v ? 'selected' : '') +
+              '>' +
+              l +
+              '</option>',
+          )
+          .join('') +
+        '</select><button onclick="document.body.classList.toggle(\'dark\')">Light / dark</button>' +
+        link('Reset', 'home') +
+        '<b>Local simulation · Use sample data</b>'
+      const open = form(
+        field('Workspace key or URL', 'northstar or https://wyrd.example/t/northstar') +
+          '<small aria-live="polite" hidden></small>',
+        'Continue',
+        'login',
+      )
+      const choices =
+        (find ? row('search', 'Find my workspaces', 'Get a private link by email.', 'find') : '') +
+        (create
+          ? row('plus', 'Create a workspace', 'Start a new workspace for your team.', 'signup')
+          : '')
+      const back = link(icon('arrow-left') + ' Back to workspace entry', 'home')
+      let content = ''
+      switch (state) {
+        case 'home':
+          content = heading('Open a workspace') + open
+          if (!choices) break
+          content += '<section>' + choices + '</section>'
+          break
+        case 'find':
+          content =
+            heading('Find my workspaces', 'Use the email address you use for Wyrd.') +
+            form(field('Email address', 'you@example.com', 'email'), 'Send link', 'check')
+          break
+        case 'check':
+          content =
+            heading(
+              'Check your email',
+              'If this address matches a workspace, you’ll receive a link. Open it in this browser.',
+            ) +
+            link('Preview verified link', 'choose') +
+            link('Preview expired link', 'expired')
+          break
+        case 'expired':
+          content =
+            heading('Link expired', 'Request another link and open it in this browser.') +
+            link('Request a new link', 'find', 'primary')
+          break
+        case 'choose':
+          content =
+            heading('Choose a workspace', 'Sign in to the workspace you want to open.') +
+            '<section>' +
+            row('arrow-right', 'Northstar', 'northstar', 'northstar') +
+            row('arrow-right', 'Northstar Labs', 'northstar-labs', 'northstar-labs') +
+            '</section>'
+          break
+        case 'northstar':
+        case 'northstar-labs':
+          key = state
+          go('login')
+          return
+        case 'login':
+          content =
+            heading(
+              'Sign in to ' + key,
+              'Continue with the sign-in methods configured for this workspace.',
+            ) +
+            '<code>/t/' +
+            key +
+            '/login</code>'
+          break
+        case 'signup':
+          content =
+            heading('Create a workspace') +
+            form(field('Work email', 'you@example.com', 'email'), 'Continue with email', 'sent') +
+            '<section>' +
+            ['Google', 'GitHub'].map((x) => link('Continue with ' + x, x, 'row')).join('') +
+            '</section>'
+          break
+        case 'sent':
+          content =
+            heading('Check your email', 'Open the verification link in this browser to continue.') +
+            link('Preview verified link', 'setup')
+          break
+        case 'Google':
+        case 'GitHub':
+          provider = state
+          go('setup')
+          return
+        case 'setup':
+          content =
+            heading(
+              'Set up your workspace',
+              provider
+                ? 'Signed in with ' + provider + '.'
+                : 'Email verified. Finish setup within five minutes.',
+            ) +
+            field('Workspace name', 'Northstar') +
+            field('Workspace key', 'northstar') +
+            (provider
+              ? ''
+              : field('Your username', 'alex') +
+                field('Your password', '15 to 128 characters', 'password')) +
+            '<button disabled class="primary">Create workspace</button><small>Preview ends here. No workspace will be created.</small>'
+          break
+      }
+      document.querySelector('article').innerHTML =
+        '<header><svg viewBox="0 0 100 100" aria-hidden="true"><path d="M42 92 L30 92 L6 8 L22 8 Z" fill="var(--accent)"/><path d="M58 92 L70 92 L94 8 L78 8 Z" fill="var(--accent)"/><path d="M44 8 h12 v84 h-12 z" fill="var(--citrus)"/></svg> Wyrd</header>' +
+        content +
+        (state === 'home' ? '' : back)
+    }
+    render()
+  </script>
+</html>

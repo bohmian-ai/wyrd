@@ -54,7 +54,7 @@ export function recordingProxy(server: string) {
     const sent = proxy.rewrite?.(path) ?? path;
     if (sent !== path) entry.forwarded = sent;
     const body = new Promise<void>((resolve) => {
-      if (!path.startsWith('/v1/query')) return resolve();
+      if (!/^\/v1\/(?:tenants\/[^/]+\/)?query(?:[/?]|$)/.test(path)) return resolve();
       const chunks: Buffer[] = [];
       incoming.on('data', (chunk: Buffer) => chunks.push(chunk));
       incoming.on('end', () => {

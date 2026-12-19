@@ -11,7 +11,7 @@
   top: -60px;
   z-index: 100;
   padding: 10px 14px;
-  background: var(--declare);
+  background: var(--declare-fill);
   color: var(--declare-ink);
   font-weight: var(--weight-strong);
   border-radius: var(--r);
@@ -69,7 +69,7 @@
 }
 .button.primary {
   border-color: var(--declare);
-  background: var(--declare);
+  background: var(--declare-fill);
   color: var(--declare-ink);
 }
 .button.primary:hover {
@@ -469,7 +469,7 @@ table.ref .ty {
   border-color: var(--declare);
 }
 .wd button.wd-play {
-  background: var(--declare);
+  background: var(--declare-fill);
   color: var(--declare-ink);
   border-color: var(--declare);
 }

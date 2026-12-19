@@ -1308,7 +1308,7 @@ The persistence CPU lane meters each frozen generation before encoding: meter
 version 1 counts logical bytes of accepted values (declared widths, content
 lengths, expanded encodings, compact canonical Variant JSON of the
 reconstructed value, shredded or not) by UTC
-`wyrd_ingested_at` hour and closed source. Platform bookkeeping and the usage
+`wyrd_ingested_at` hour and closed source. Preserve acceptance time per distinct delivery for intra-hour price and grant changes. Count replay once and identical new deliveries independently. Platform bookkeeping and the usage
 table itself are excluded, and so are `bifrost.storage.objects` and the
 standalone object content it records: object content is retained storage,
 never ingress. A retained Gateway capture object is a `gateway_capture`
@@ -1337,15 +1337,26 @@ durable commit and syncs its absolute `server_id` totals every 5–10s to
 
 `bifrost.storage.objects` records confirmed standalone physical effects
 (`<tenant_uuid>/{cards,evidence,rum}/...`) for Card/File lookups and physical
-audit; Bifrost internal files (`bifrost_data`, `bifrost_metadata`) are not
-recorded there, and neither usage reports nor budgets scan
-`bifrost.storage.objects`. Instead, an hourly storage metering and
-reconciliation pass reconciles each tenant's standalone prefix directly against
-object storage (healing any crash-lost create or delete within one hour), sums
-operational Bifrost physical bytes from `vala.file_list` / Iceberg metadata,
-writes daily-partitioned `bifrost.system.storage_hourly` (13-calendar-month
-default and minimum retention), and is the sole writer of
-`wyrd.tenant_storage_summary`.
+audit. The same inventory records Bifrost data and metadata effects under
+separate origins excluded from standalone charges. Neither reports nor budgets scan
+`bifrost.storage.objects`. The background inventory pass verifies current
+capacity against physical listings and operational Bifrost bytes against
+file metadata. Only that owner updates `wyrd.tenant_storage_summary`.
+A later inventory proves current capacity, never a missing lifetime.
+
+For standalone storage, integrate confirmed sizes over half-open lifetimes
+by tenant, backend and physical key. Replacement ends the old size. Only
+physical deletion closes the last interval. Unfinished uploads and shared
+references add nothing. Intersect each lifetime with each UTC hour using
+checked integer byte-microseconds. Retain original acceptance times across
+intra-hour pricing changes. Bifrost files incur no separate storage charge.
+
+Register producer incarnations before effects. Prove ordered coverage through
+each closed hour, including idle time. A stale heartbeat proves no progress.
+Publish all origins including zero together in one tenant/hour revision of
+daily-partitioned `bifrost.system.storage_hourly`. Retry with the same delivery
+identity. Corrections supersede whole revisions. Never sum revisions or
+extrapolate an hour from an end snapshot. Do this work off the request path.
 
 `UsageReports::read` authorizes `usage:read`, reads `accounting_start`, the
 Scribe ingress watermark, `retained_from`, `wyrd.tenant_storage_summary`, and
@@ -1356,7 +1367,11 @@ aggregates in parallel over `[max(from, retained_from), to)`: grouped ingress
 sums from `usage_hourly` and reconciled standalone storage-time from
 `storage_hourly`. `storage` is read in O(1) from `wyrd.tenant_storage_summary`.
 A range `[from, to)` is final (`provisional: false`) only when `to <= now`, the
-ingress watermark `>= to`, and `reconciled_through >= to`. A range of exactly
+ingress watermark `>= to`, and `reconciled_through >= to` with continuous proven coverage.
+Ambiguous, conflicting or missing priced facts withhold that category and
+the total. Calendar estimates use actual calendar duration. Hosted
+[subscription settlement](wyrd-design.md#hosted-subscriptions) uses its own
+anniversary boundaries. A range of exactly
 one UTC calendar month with a pricing revision in effect at its start also
 carries `estimate`: the base fee, ingress overage above `included_bytes` at its
 `ByteRate`, and standalone storage-time overage in GiB-months of the full
@@ -2445,13 +2460,13 @@ batch as a counted loss.
 
 The surface includes:
 
-- table creation/registration and describe under `/v1/bifrost/tables`, returning
+- table creation/registration and describe under `/v1/tenants/{tenantKey}/bifrost/tables`, returning
   resolved schema/layout, immutable table identity and `table_version`. Describe
   classifies columns: `user_fields` are the table's own, `correlation_fields`
   the writer's `subject_card_uid`/`run_id` inputs, and `envelope_fields` all
   eight managed columns in stored order, so a reader groups the envelope from
   the answer rather than a client-side list;
-- authorized `PATCH /v1/bifrost/tables/{namespace}/{name}` with
+- authorized `PATCH /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}` with
   `expected_table_version`, optional partial layout, nullable custom-column
   additions and stable-ID custom renames. Validate the complete result; omitted
   lists preserve values and supplied lists replace them. Supplied lists name
@@ -2463,9 +2478,14 @@ The surface includes:
 - `AppendReceipt { batch_id, accepted_rows, durability }`, where `durability`
   is the closed `AppendDurability::Acknowledged` value; the synchronous append
   response never reports staged, published, promoted, or rewritten state;
-- terminal-safe query streaming at `POST /v1/query`, with ordered typed bind
+- terminal-safe query streaming at `POST /v1/tenants/{tenantKey}/query`, with ordered typed bind
   values (`params`) for the `$1..$n` placeholders in its SQL;
-- canonical SQL observation reads through the ordinary Bifrost query contract;
+- canonical SQL observation reads through the ordinary Bifrost query contract.
+  Typed Rust [console projections](wyrd-design.md#console-reads) use the same
+  authorization, admission, Oracle planning, pruning and cancellation. Apply
+  recorded-parent visibility before expressions, ranking, counts and paging.
+  Full user SQL stays in Workbench and authored dashboard panels in the UI.
+  Preserve headless SQL. PostgreSQL holds coordination and metadata only.
 - gRPC ingestion through `wyrd.v1.BifrostIngestService`;
 - gRPC query projection through `wyrd.v1.BifrostQueryService`;
 - the `wyrd.bifrost` Python projection and matching TypeScript SDK;
@@ -2538,7 +2558,7 @@ multipart completion records once, a bulk delete records only the members the
 backend confirmed, and a replay keeps its confirmed-effect `recorded_at`. Rows
 are keyed by `storage_path` and bound to a Card through `subject_card_uid`
 and `relative_path`; a Card deletion also stages one Card-wide deletion row
-that dominates every completion of that Card, earlier or later. A Card file's intake row carries the principals of
+that hides every completion of that Card from Card lookups. It never closes a physical billing interval. A Card file's intake row carries the principals of
 the user who declared the Card and started its upload, whichever path
 completes it (the completion request or Card activation), so a second
 completion is the same row and Scribe absorbs it as a replay; the completing
@@ -2586,7 +2606,7 @@ checks do no catalog or permission SQL and never re-expand roles or groups.
 
 A `bifrost_query:read` grant carries All, schema `{ catalog, schema }`, or exact
 `{ catalog, schema, table_uid }` scope. Ordinary user tables and unattributed
-telemetry retain this table boundary. `POST /v1/query` initially admits on coarse
+telemetry retain this table boundary. `POST /v1/tenants/{tenantKey}/query` initially admits on coarse
 operation capability; Oracle resolves all source identities in the pinned cut
 before provider registration, physical planning, charging, read-audit acceptance,
 peer dispatch or source IO. Every source in a mixed query needs applicable

@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Wyrd · Workspace sign-in</title
+  ><link rel="stylesheet" href="../brand/tokens.css" /><link rel="stylesheet" href="../entry.css" />
+  <script src="../icons.js"></script>
+  <link rel="stylesheet" href="../auth.css" />
+  <script src="../auth.js"></script>
+  <nav></nav>
+  <main><article></article></main>
+  <script>
+    const q = new URLSearchParams(location.search)
+    let state = q.get('s') || 'Mixed'
+    const states = [
+      'Mixed',
+      'Password only',
+      'SSO only',
+      'Social only',
+      'Signing in',
+      'Password reset',
+      'Rejected',
+      'Unavailable',
+    ]
+    function preview(text) {
+      const box = document.querySelector('#preview')
+      box.hidden = false
+      box.innerHTML = notice(text + ' · Preview only. No request sent.')
+      box.scrollIntoView({ block: 'nearest' })
+    }
+    const link = (text, cls = '') =>
+      '<button class="' +
+      cls +
+      '" type="button" onclick="preview(this.innerText)">' +
+      text +
+      '</button>'
+    function provider(name, short = false, primary = false) {
+      const n = name === 'Google' ? 18 : 16
+      const mark =
+        name === 'SSO'
+          ? icon('building-2')
+          : '<svg viewBox="0 0 ' +
+            n +
+            ' ' +
+            n +
+            '" fill="currentColor"><path d="' +
+            marks[name] +
+            '"/></svg>'
+      const text = name === 'SSO' ? 'Sign in with SSO' : short ? name : 'Continue with ' + name
+      return (
+        '<button class="' +
+        (primary ? 'primary' : 'method') +
+        '" onclick="preview(this.innerText)">' +
+        mark +
+        text +
+        '</button>'
+      )
+    }
+    function togglePassword(button) {
+      const field = document.querySelector('#password')
+      field.type = field.type === 'password' ? 'text' : 'password'
+      button.setAttribute(
+        'aria-label',
+        field.type === 'password' ? 'Show password' : 'Hide password',
+      )
+    }
+    function render() {
+      const nav = document.querySelector('nav')
+      nav.hidden = q.has('clean')
+      nav.innerHTML =
+        '<b>Workspace sign-in</b>' +
+        '<select aria-label="Sign-in state" onchange="state=this.value;render()">' +
+        states
+          .map((x) => '<option ' + (state === x ? 'selected' : '') + '>' + x + '</option>')
+          .join('') +
+        '</select><button onclick="document.body.classList.toggle(\'dark\')">Light / dark</button><b>Local preview · Sample data only</b>'
+      const pass = !['SSO only', 'Social only'].includes(state)
+      const sso = !['Password only', 'Social only', 'Password reset'].includes(state)
+      const social = !['Password only', 'SSO only', 'Password reset'].includes(state)
+      const busy = state === 'Signing in'
+      let html = brand + '<h1>Sign in to <strong>northstar</strong></h1>'
+      if (state === 'Unavailable')
+        html += notice('Sign-in is unavailable. Please try again later.', 'bad')
+      else {
+        if (state === 'Password reset')
+          html += notice('Password set. Sign in with your new password.', 'ok')
+        if (state === 'Rejected')
+          html += notice(
+            'Sign-in failed. Check your workspace, username and password and try again.',
+            'bad',
+          )
+        const form = pass
+          ? '<form onsubmit="event.preventDefault();preview(\'Password sign-in\')"><label>Username<input autocomplete="off" value="' +
+            (busy || state === 'Rejected' ? 'jdoe' : '') +
+            '"></label><div class="field"><div class="line"><label for="password">Password</label>' +
+            link('Forgot password?', 'forgot') +
+            '</div><input id="password" type="password" autocomplete="off" value="' +
+            (busy ? 'sample-only' : '') +
+            '"><button type="button" aria-label="Show password" onclick="togglePassword(this)">' +
+            icon('eye') +
+            '</button></div><button class="primary">' +
+            (busy ? 'Signing in…' : 'Sign in') +
+            '</button></form>'
+          : ''
+
+        const group =
+          (sso ? provider('SSO', false, !pass) : '') +
+          (social
+            ? '<div class="pair">' + provider('Google', true) + provider('GitHub', true) + '</div>'
+            : '')
+        const methods = group ? '<div class="methods">' + group + '</div>' : ''
+        const rule = form && methods ? '<div class="rule">or</div>' : ''
+        html += form + rule + methods
+        html +=
+          '<footer class="split">' +
+          link('Use an invitation') +
+          '</footer>'
+      }
+      document.querySelector('article').innerHTML = html + '<div id="preview" hidden></div>'
+      if (busy)
+        document
+          .querySelectorAll('article input,article button')
+          .forEach((e) => (e.disabled = true))
+    }
+    document.body.classList.toggle('dark', q.has('dark'))
+    render()
+  </script>
+</html>

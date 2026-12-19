@@ -1496,6 +1496,27 @@ struct HoldState {
 
 #[cfg(test)]
 impl EncodingHold {
+    /// Park a real local writer with eight ordinary slots for a saturation test.
+    ///
+    /// # Panics
+    /// Panics outside the runtime that drives the writer.
+    pub(crate) fn stalled_outbox(self: &Arc<Self>, scribe: Arc<dyn Scribe>) -> Arc<ScribeOutbox> {
+        let mut sink = ScribeSink::new(
+            Some(ScribeRoute::Local(scribe, None)),
+            vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+            None,
+        );
+        sink.encoding_hold = Some(Arc::clone(self));
+        Outbox::new(
+            sink,
+            1,
+            OutboxLimits {
+                items: 32,
+                ..ScribeSink::DEFAULT_LIMITS
+            },
+        )
+    }
+
     /// Counts one started encoding, then blocks until released.
     ///
     /// The wait is bounded so a failed assertion cannot leave the runtime's

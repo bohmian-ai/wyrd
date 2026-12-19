@@ -8858,3 +8858,206 @@ async fn register_valid_policy(name: &str, source: &str) {
     assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
     server.shutdown().await.expect("server shuts down");
 }
+
+/// Two inline schedules retain their own Verifier, activation digest and zone.
+///
+/// # Panics
+/// Panics if declaration fails or either binding loses its activation.
+#[tokio::test]
+async fn console_schedule_belongs_to_binding() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("schedule-writer", &["admin"])
+        .await
+        .expect("admin bootstraps")
+    else {
+        panic!("expected user")
+    };
+    seed_dependency(&server, server.data_tenant_id(), "binding-prompt", "active").await;
+    let schedule = json!({"kind": "schedule", "cron": "0 * * * *", "tz": "UTC"});
+    let agent = seeded_agent_spec(json!([{
+        "verifier": omitted_sibling("Verifier", "hourly-drift"),
+        "runs_on": schedule,
+    }, {
+        "verifier": omitted_sibling("Verifier", "daily-drift"),
+        "runs_on": {"kind":"schedule","cron":"15 3 * * *","tz":"America/New_York"},
+    }]));
+    let (status, receipt) = declare_json(
+        &server,
+        &jwt,
+        "inline-schedule",
+        json!([
+            submission_body("Verifier", "hourly-drift", None, latency_drift_spec()),
+            submission_body("Verifier", "daily-drift", None, latency_drift_spec()),
+            submission_body("Agent", "scheduled-agent", None, agent),
+        ]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant");
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT v.name, b.schedule_cron, b.schedule_tz, b.trigger_digest
+         FROM wyrd.verification_bindings b
+         JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
+         JOIN wyrd.cards owner ON owner.card_uid = b.owner_card_uid
+         WHERE owner.name = 'scheduled-agent' AND b.activation = 'schedule'
+         ORDER BY v.name",
+    )
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .expect("persisted schedules");
+    conn.commit().await.expect("commit");
+    assert_eq!(rows.len(), 2);
+    for ((name, cron, zone, digest), expected) in rows.iter().zip([
+        ("daily-drift", "15 3 * * *", "America/New_York"),
+        ("hourly-drift", "0 * * * *", "UTC"),
+    ]) {
+        assert_eq!((name.as_str(), cron.as_str(), zone.as_str()), expected);
+        assert!(!digest.is_empty());
+    }
+    assert_ne!(rows[0].3, rows[1].3);
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// A writer cannot persist a retired or external kind through declaration.
+///
+/// # Panics
+/// Panics if the server accepts a retired kind or leaves partial state.
+#[tokio::test]
+async fn console_retired_declarations() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("retired-writer", &["admin"])
+        .await
+        .expect("admin")
+    else {
+        panic!("user")
+    };
+    let mut accepted = Vec::new();
+    for (kind, spec) in [
+        (
+            "Trigger",
+            json!({"kind":"schedule","cron":"0 * * * *","tz":"UTC"}),
+        ),
+        (
+            "Operator",
+            json!({"kind":"http","method":"post","url":"https://hooks.example.com/post"}),
+        ),
+        ("Audit", json!({})),
+        ("External", json!({})),
+        ("Policy", json!({})),
+        ("Source", json!({})),
+    ] {
+        let name = format!("standalone-{}", kind.to_lowercase());
+        let key = format!("retired-{}", kind.to_lowercase());
+        let (status, _) = declare_json(
+            &server,
+            &jwt,
+            &key,
+            json!([submission_body(kind, &name, Some("1.0.0"), spec)]),
+        )
+        .await;
+        if status.is_client_error() {
+            assert_no_declaration_writes(&server, &key, &name).await;
+        } else {
+            accepted.push((kind, status));
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "unexpected declaration outcomes: {accepted:?}"
+    );
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Publish and fetch one exact version of every supported Card kind.
+///
+/// # Panics
+/// Panics if a valid declaration fails or its returned identity cannot be opened.
+#[tokio::test]
+async fn console_supported_declarations() {
+    let mock = GithubAppMock::start().expect("GitHub mock");
+    let server = WyrdTestServer::builder()
+        .with_github_app_for_test(&mock)
+        .start_bound()
+        .await
+        .expect("bound server");
+    connect_policy_repository(&server, &mock).await;
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("inventory-writer", &["admin"])
+        .await
+        .expect("writer")
+    else {
+        panic!("human")
+    };
+    let cases = [
+        (
+            "Prompt",
+            json!({"provider":"openai","model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}),
+        ),
+        (
+            "Agent",
+            json!({"prompt":{"kind":"Prompt","name":"inventory-prompt","version":"1.0.0"},"execution_route":{"kind":"native"}}),
+        ),
+        ("Verifier", latency_drift_spec()),
+        ("Service", json!({})),
+        ("Experiment", json!({"description":"Inventory experiment"})),
+        ("Artifact", json!({"artifact_kind":"document"})),
+        (
+            "Mcp",
+            json!({"transport":"http","url":"https://example.com/mcp"}),
+        ),
+        (
+            "Data",
+            json!({
+                "interface":{"kind":"Parquet","meta":{"compression":"Snappy"}},
+                "schema":{"columns":[{"name":"latency","dtype":"float64"}]},
+                "stats":{"row_count":1,"col_count":1,"byte_count":1,"sha256":"ab".repeat(32)}
+            }),
+        ),
+        (
+            "Model",
+            json!({
+                "interface":{"kind":"Custom","meta":{"framework_version":"0.1.0","loader_module":"fixture","loader_class":"TinyModel","extra":{}}},
+                "task_type":"Other","card_refs":[],
+                "signature":{"inputs":[{"name":"f0","dtype":"float64"}],"outputs":[{"name":"score","dtype":"float64"}]}
+            }),
+        ),
+        (
+            "Repository",
+            repository_body("inventory-repository", "1.0.0", "4242")["submissions"][0]["spec"]
+                .clone(),
+        ),
+    ];
+    for (kind, spec) in cases {
+        let name = format!("inventory-{}", kind.to_lowercase());
+        let (status, receipt) = declare_json(
+            &server,
+            &jwt,
+            &format!("publish-{name}"),
+            json!([submission_body(kind, &name, Some("1.0.0"), spec)]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{kind}: {receipt}");
+        let reference = &outcome_for(&receipt, kind)["card_ref"];
+        assert_eq!(reference["name"], name);
+        assert_eq!(reference["version"], "1.0.0");
+        let response =
+            read_card(&server, &jwt, kind, reference["uid"].as_str().expect("uid")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{kind}");
+        let body = response_json(response).await;
+        let card = &body["card"];
+        assert_eq!(card["kind"], kind);
+        assert_eq!(card["metadata"]["uid"], reference["uid"]);
+        assert_eq!(card["metadata"]["name"], name, "{card}");
+        assert_eq!(card["metadata"]["version"], "1.0.0");
+    }
+    server.shutdown().await.expect("shutdown");
+}

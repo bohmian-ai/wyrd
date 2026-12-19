@@ -3,9 +3,9 @@
  * Regenerate with `node brand/gen-theme.mjs` from crates/wyrd/wyrd-server/wyrd-ui. */
 
 @theme {
-  --font-sans: "DM Sans", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
-  --font-wordmark: "Caprasimo", "DM Sans", serif;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --font-wordmark: "Caprasimo", "Inter", serif;
   --radius-wy: 2px;
   /* mode-aware color utilities: bg-*, text-*, border-* resolve per [data-mode] */
   --color-bg: var(--bg);
@@ -54,73 +54,73 @@
 }
 
 :root {
-  --font-sans: "DM Sans", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, monospace;
-  --font-wordmark: "Caprasimo", "DM Sans", serif;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --font-wordmark: "Caprasimo", "Inter", serif;
 }
 
 :root,
 [data-mode="light"] {
   /* surface */
-  --bg: #f5f6f8;
+  --bg: #fffcf8;
   --surface: #ffffff;
-  --surface-2: #eef0f4;
-  --surface-hover: #e9ecf2;
+  --surface-2: #f7f1ed;
+  --surface-hover: #f1e6ef;
 
   /* ink */
-  --text: #1d1830;
-  --muted: #5e5769;
-  --border: #d9dde5;
-  --border-soft: #e8ebf0;
+  --text: #131014;
+  --muted: #6b6169;
+  --border: #e4dcd8;
+  --border-soft: #efe7e2;
 
   /* declare */
-  --declare: #2f5fc8;
-  --declare-fill: #2f5fc8;
-  --declare-soft: #e4e7f3;
-  --declare-ink: #ffffff;
+  --declare: #642d66;
+  --declare-fill: #c5e557;
+  --declare-soft: #f1e6ef;
+  --declare-ink: #131014;
 
   /* observe */
-  --observe: #b4d335;
-  --observe-soft: #eef0cf;
-  --observe-text: #4a6b00;
+  --observe: #c5e557;
+  --observe-soft: #e5f3ae;
+  --observe-text: #486000;
 
   /* evidence */
-  --evidence: #b4d335;
-  --evidence-ink: #1d1830;
+  --evidence: #c5e557;
+  --evidence-ink: #131014;
 
   /* status */
-  --ok: #3dbe5a;
-  --warn: #f08a24;
-  --danger: #e0402f;
-  --danger-soft: #fbe9ea;
-  --ok-soft: #e9f9ed;
-  --warn-soft: #fef5e7;
-  --ok-text: #1f6b35;
-  --warn-text: #9a4d06;
-  --danger-text: #b3291b;
+  --ok: #14603c;
+  --warn: #94500d;
+  --danger: #a32630;
+  --danger-soft: #ffefeb;
+  --ok-soft: #e7f6e9;
+  --warn-soft: #fff1de;
+  --ok-text: #14603c;
+  --warn-text: #94500d;
+  --danger-text: #a32630;
 
   /* code */
-  --code-bg: #ffffff;
-  --code-text: #1d1830;
-  --code-muted: #5e5769;
-  --code-keyword: #2f5fc8;
-  --code-string: #5c6f21;
-  --code-number: #a84b06;
-  --code-hit: #e4e7f3;
+  --code-bg: #f7f1ed;
+  --code-text: #131014;
+  --code-muted: #6b6169;
+  --code-keyword: #642d66;
+  --code-string: #14603c;
+  --code-number: #94500d;
+  --code-hit: #f1e6ef;
 
   /* severity */
-  --sev-critical: #b91c1c;
-  --sev-high: #c2410c;
-  --sev-medium: #a16207;
-  --sev-low: #475569;
+  --sev-critical: #a32630;
+  --sev-high: #9c440b;
+  --sev-medium: #805600;
+  --sev-low: #6b6169;
 
   /* observe-canvas */
-  --nav-surface: #eef0f4;
-  --selected-border: #2f5fc8;
-  --level-info: #2f5fc8;
-  --series-3: #7a55c7;
-  --series-4: #56399a;
-  --series-5: #8fae2a;
+  --nav-surface: #faf4ea;
+  --selected-border: #642d66;
+  --level-info: #926596;
+  --series-3: #926596;
+  --series-4: #642d66;
+  --series-5: #61751c;
 
   /* type */
   --weight-strong: 700;
@@ -135,65 +135,65 @@
 .dark,
 [data-mode="dark"] {
   /* surface */
-  --bg: #0b0c12;
-  --surface: #12141c;
-  --surface-2: #1a1d28;
-  --surface-hover: #1f2230;
+  --bg: #1c1820;
+  --surface: #251f29;
+  --surface-2: #251f29;
+  --surface-hover: #342838;
 
   /* ink */
-  --text: #edf0f7;
-  --muted: #8f92a5;
-  --border: #2b3044;
-  --border-soft: #212536;
+  --text: #faf5f6;
+  --muted: #bab0be;
+  --border: #423947;
+  --border-soft: #39323e;
 
   /* declare */
-  --declare: #7c9cf0;
-  --declare-fill: #2f5fc8;
-  --declare-soft: #1a2040;
-  --declare-ink: #ffffff;
+  --declare: #e1affb;
+  --declare-fill: #c5e557;
+  --declare-soft: #3b2941;
+  --declare-ink: #131014;
 
   /* observe */
-  --observe: #b4d335;
-  --observe-soft: #394523;
-  --observe-text: #b4d335;
+  --observe: #c5e557;
+  --observe-soft: #485329;
+  --observe-text: #c5e557;
 
   /* evidence */
-  --evidence: #b4d335;
-  --evidence-ink: #1d1830;
+  --evidence: #c5e557;
+  --evidence-ink: #131014;
 
   /* status */
-  --ok: #3dbe5a;
-  --warn: #f08a24;
-  --danger: #e0402f;
-  --danger-soft: #2b1a22;
-  --ok-soft: #152b1d;
-  --warn-soft: #2e2313;
-  --ok-text: #3dbe5a;
-  --warn-text: #f08a24;
-  --danger-text: #f0675a;
+  --ok: #a9dfb6;
+  --warn: #ffc07d;
+  --danger: #ff968d;
+  --danger-soft: #392528;
+  --ok-soft: #20372b;
+  --warn-soft: #392d22;
+  --ok-text: #a9dfb6;
+  --warn-text: #ffc07d;
+  --danger-text: #ff968d;
 
   /* code */
-  --code-bg: #12141c;
-  --code-text: #edf0f7;
-  --code-muted: #8f92a5;
-  --code-keyword: #7c9cf0;
-  --code-string: #b4d335;
-  --code-number: #f08a24;
-  --code-hit: #21253c;
+  --code-bg: #151219;
+  --code-text: #faf5f6;
+  --code-muted: #bab0be;
+  --code-keyword: #e1affb;
+  --code-string: #a9dfb6;
+  --code-number: #ffc07d;
+  --code-hit: #3b2941;
 
   /* severity */
-  --sev-critical: #f87171;
-  --sev-high: #fb923c;
-  --sev-medium: #f2c230;
-  --sev-low: #94a3b8;
+  --sev-critical: #ff968d;
+  --sev-high: #ffa66a;
+  --sev-medium: #ffd078;
+  --sev-low: #bab0be;
 
   /* observe-canvas */
-  --nav-surface: #0e1017;
-  --selected-border: #3a4170;
-  --level-info: #3a4170;
-  --series-3: #7a55c7;
-  --series-4: #a58be6;
-  --series-5: #8fae2a;
+  --nav-surface: #151219;
+  --selected-border: #e1affb;
+  --level-info: #b98cca;
+  --series-3: #b98cca;
+  --series-4: #e1affb;
+  --series-5: #c5e557;
 
   /* type */
   --weight-strong: 600;

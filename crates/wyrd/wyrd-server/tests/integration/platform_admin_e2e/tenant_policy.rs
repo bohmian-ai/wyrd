@@ -851,6 +851,31 @@ async fn either_source_rejects_new_ingress_whatever_the_other_reports() {
     );
     compose("allow_and_report", "reject").await;
     assert_eq!(refused_by(export().await), [json!("tenant")]);
+    // Raising the operator cap does not reset usage or override a tighter tenant rule.
+    compose("reject", "reject").await;
+    let (status, initial) = platform(&srv, &session, Method::GET, &operator_uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let change = |bytes: u64| {
+        json!({
+            "expected_revision":initial["revision"],
+            "resources":{"bifrost_ingress":{"period":"calendar_day_utc","bytes":bytes,"on_exhaustion":"reject"}}
+        })
+    };
+    let (status, raised) =
+        platform(&srv, &session, Method::PUT, &operator_uri, Some(change(16))).await;
+    assert_eq!(status, StatusCode::OK, "{raised}");
+    assert_ne!(initial["revision"], raised["revision"]);
+    let (status, stale) =
+        platform(&srv, &session, Method::PUT, &operator_uri, Some(change(20))).await;
+    assert_eq!(
+        (status, code(&stale)),
+        (StatusCode::CONFLICT, "WYRD_SPEC_409_CONFLICT")
+    );
+    let (status, effective) = platform(&srv, &session, Method::GET, &operator_uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(effective["revision"], raised["revision"]);
+    assert_eq!(effective["resources"]["bifrost_ingress"]["bytes"], 16);
+    assert_eq!(refused_by(export().await), [json!("tenant")]);
     compose("allow_and_report", "allow_and_report").await;
     let (status, body) = export().await;
     assert_eq!(status, StatusCode::OK, "neither source rejects: {body}");

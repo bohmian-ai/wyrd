@@ -1,0 +1,46 @@
+.pullList{display:flex;flex-direction:column;min-height:0;overflow:hidden;container-type:inline-size}
+aside a,.pullList a{text-decoration:none}
+.barM,.barM label,.pagingM,.pagingM span,.topicM,.byM,.triggerM,.reviewM code,.nameM,.nM,.timeM,.dateM,.factsM,.acceptM,.pinnedM a{display:flex;align-items:center;gap:8px}
+.barM,.pagingM,.dateM,.labelsM{color:var(--muted);font-size:13px}
+.barM{flex:none;height:49px;border-bottom:1px solid var(--edge);padding:0 20px 0 14px;font-size:14px}
+.barM b,.dateM b{color:var(--fg);font-weight:600}
+.barM label{border:1px solid var(--edge);border-radius:6px;padding:5px 8px;color:var(--fg)}
+.barM select{border:0;color:inherit;font:500 13px Inter;background:var(--bg)}
+.listM{flex:1;overflow:auto}
+.reviewM{display:grid;align-items:center;column-gap:10px;border-bottom:1px solid var(--edge);padding:0 22px;font-size:13px;height:58px;grid-template-columns:minmax(290px,1fr) 122px 154px 92px 92px 135px 16px}
+a.reviewM{color:inherit}
+a.reviewM:hover{background:var(--soft)}
+a.reviewM:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.dateM,.reviewM.labelsM{height:36px;background:var(--sub);position:sticky;top:0;z-index:1;font-size:12px;font-weight:500}
+.dateM{padding:0 22px;border-bottom:1px solid var(--edge)}
+.topicM{gap:13px}
+.topicM>svg,.numM,.pinnedM a{color:var(--accent)}
+.topicM>div,.topicM,.nameM,.repoM{min-width:0}
+.reviewM strong,.repoM{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.reviewM strong{font-size:14px;font-weight:550}
+.byM,.reviewM code,.triggerM,.reviewM time,.noM,.reviewM>svg{color:var(--muted)}
+.byM{font-size:12px;gap:5px;margin-top:2px}
+.byM i{margin:0 3px}
+.numM{font-weight:500}
+.reviewM code{font:12px var(--font-mono);gap:6px}
+.nM{justify-content:center;gap:5px}
+.warningM{color:var(--warning);font-weight:600}
+.timeM{justify-content:end;gap:4px}
+.reviewM time{text-align:right;white-space:nowrap}
+.acceptM{justify-content:space-between}
+.pagingM{padding:0 20px;border-top:1px solid var(--edge);height:50px;flex:none;font-size:12px}
+.pagingM button{font-size:13px;justify-content:center}
+.pagingM button:disabled{opacity:.5;cursor:default;background:none;color:inherit}
+.pinnedM{padding:24px;overflow:auto}
+.factsM{gap:24px;flex-wrap:wrap;padding:16px 0;border-block:1px solid var(--edge)}
+.factsM small{display:block;color:var(--muted);margin-bottom:5px}
+@container(max-width:845px){
+.list-c .listM .reviewM.labelsM,.pagingM>span:first-child{display:none}
+.list-c .listM a.reviewM:not(.labelsM){height:auto;grid-template-columns:105px 1fr auto auto;grid-template-rows:auto auto auto;padding:12px 16px;gap:6px 10px;min-width:440px}
+.list-c .topicM{grid-column:1/5;grid-row:1}
+.list-c .triggerM{grid-column:2/5}
+.list-c .nM{justify-content:start;font-size:12px}
+.list-c .nM::after{content:'admitted'}
+.list-c .nM+.nM::after{content:'refused'}
+.list-c time{font-size:12px}
+}

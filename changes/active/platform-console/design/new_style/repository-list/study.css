@@ -1,0 +1,40 @@
+.filtersR,.tabsR,.filtersR label,.identity,.state,.access,.declare,.amount,.barM button{display:flex;align-items:center;gap:8px}
+.filtersR{padding:12px 22px;gap:16px;border-bottom:1px solid var(--edge);flex-wrap:wrap;color:var(--muted);font-size:13px}
+.filtersR label{padding:0 10px;border:1px solid var(--edge);border-radius:6px;height:33px;width:min(340px,100%)}
+.filtersR input{width:100%;color:var(--fg)}
+.filtersR input::placeholder{color:var(--muted)}
+.tabsR{gap:3px}
+.tabsR button{padding:7px 11px;font-weight:500}
+.tabsR .chosen{background:var(--soft);color:var(--accent)}
+#repoRows{overflow:auto;flex:1}
+.repoRow{width:100%;display:grid;gap:14px;align-items:center;padding:0 22px;border-bottom:1px solid var(--edge);border-radius:0;font-size:13px;min-width:865px;height:60px;grid-template-columns:minmax(220px,1fr) 17% 16% 15% 9% 76px}
+.repoRow.headings{height:36px;position:sticky;top:0;background:var(--sub);color:var(--muted);font-size:12px;font-weight:500}
+.repoRow strong{font-weight:550;font-size:14px}
+.repoRow small{display:block;font-size:12px;color:var(--muted);margin-top:2px}
+.identity{gap:12px}
+.identity>svg,.declare,#routeR a{color:var(--accent)}
+.repoRow>svg,.declare{justify-self:end}
+.repoRow>svg,.dim,.explain small{color:var(--muted)}
+.amount{justify-content:center}
+.state,.declare{font-weight:500}
+.ok{color:var(--good)}
+.warn{color:var(--warning)}
+.access:not(.warn) svg{color:var(--muted)}
+.version code{font:12px var(--font-mono)}
+.emptyR{padding:40px;text-align:center}
+#routeR{width:min(440px,95%);background:var(--bg);color:var(--fg);padding:24px;border:1px solid var(--edge);border-radius:10px}
+#routeR form{margin-top:20px}
+#routeR::backdrop{background:#190d204d}
+@container(max-width:890px){
+.repo-c .headings{display:none}
+.repo-c button.repoRow{min-width:0;height:auto;grid-template-columns:1fr auto;gap:8px;padding:14px 20px}
+.repo-c .identity{grid-area:1/1}.repo-c .readiness{grid-area:1/2;justify-self:end}
+.repo-c .access{grid-area:2/1}.repo-c .access:before{content:'GitHub';color:var(--muted)}
+.repo-c .version,.repo-c button.repoRow>.dim:not(.state){grid-area:3/1;display:flex;align-items:center;gap:8px}
+.repo-c .version code:before{content:'Selected ';font:12px Inter;color:var(--muted)}
+.repo-c .amount{grid-area:2/2;justify-self:end}.repo-c .amount:after{content:'bindings';color:var(--muted)}
+.repo-c button.repoRow>:last-child{grid-area:3/2}
+.filtersR{gap:8px}.filtersR label{width:100%}
+}
+
+.filtersR{flex:none}.why{padding-left:23px}.repo-c .repoRow{height:62px}.repo-c .headings{height:36px}

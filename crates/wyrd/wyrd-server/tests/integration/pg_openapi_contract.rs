@@ -51,10 +51,9 @@ fn token_or_browser_session() -> Value {
 /// The OTLP export operations, which keep their own bearer-only layer inside `/v1`.
 const OTLP_PATHS: [&str; 3] = ["/v1/traces", "/v1/metrics", "/v1/logs"];
 
-/// Whether `path` may offer the browser session: only a `/v1` operation
-/// other than OTLP export.
+/// Only tenant-scoped product operations may accept a browser session.
 fn browser_session_surface(path: &str) -> bool {
-    path.starts_with("/v1/") && !OTLP_PATHS.contains(&path)
+    path.starts_with("/v1/tenants/{tenantKey}/")
 }
 
 /// The OAuth client endpoints: each identifies its client by the public
@@ -239,31 +238,31 @@ async fn the_served_document_describes_the_composed_surface() {
     let paths = document["paths"].as_object().expect("paths object");
 
     for path in [
-        "/v1/cards",
-        "/v1/cards/by-uid/{kind}/{card_uid}",
-        "/v1/cards/by-ref",
-        "/v1/cards/{kind}/{name}/latest",
-        "/v1/cards/{kind}/{name}/versions",
-        "/v1/cards/{card_uid}/artifacts",
-        "/v1/cards/{card_uid}/complete",
-        "/v1/cards/download/init",
-        "/v1/principals/{principal_id}/credentials/{credential_id}",
-        "/v1/principals",
-        "/v1/principals/{principal_id}/access",
-        "/v1/access/roles",
-        "/v1/access/roles/{role}",
-        "/v1/access/bindings",
-        "/v1/access/bindings/{binding_id}",
-        "/v1/access/groups",
-        "/v1/access/groups/{group_id}",
-        "/v1/access/groups/{group_id}/members/{principal_id}",
-        "/v1/verification/bindings/{binding_id}",
-        "/v1/verification/evidence",
-        "/v1/verification/execute",
-        "/v1/verification/enqueue",
-        "/v1/verification/executions/{execution_id}",
-        "/v1/bifrost/tables",
-        "/v1/bifrost/tables/{namespace}/{name}",
+        "/v1/tenants/{tenantKey}/cards",
+        "/v1/tenants/{tenantKey}/cards/by-uid/{kind}/{card_uid}",
+        "/v1/tenants/{tenantKey}/cards/by-ref",
+        "/v1/tenants/{tenantKey}/cards/{kind}/{name}/latest",
+        "/v1/tenants/{tenantKey}/cards/{kind}/{name}/versions",
+        "/v1/tenants/{tenantKey}/cards/{card_uid}/artifacts",
+        "/v1/tenants/{tenantKey}/cards/{card_uid}/complete",
+        "/v1/tenants/{tenantKey}/cards/download/init",
+        "/v1/tenants/{tenantKey}/principals/{principal_id}/credentials/{credential_id}",
+        "/v1/tenants/{tenantKey}/principals",
+        "/v1/tenants/{tenantKey}/principals/{principal_id}/access",
+        "/v1/tenants/{tenantKey}/access/roles",
+        "/v1/tenants/{tenantKey}/access/roles/{role}",
+        "/v1/tenants/{tenantKey}/access/bindings",
+        "/v1/tenants/{tenantKey}/access/bindings/{binding_id}",
+        "/v1/tenants/{tenantKey}/access/groups",
+        "/v1/tenants/{tenantKey}/access/groups/{group_id}",
+        "/v1/tenants/{tenantKey}/access/groups/{group_id}/members/{principal_id}",
+        "/v1/tenants/{tenantKey}/verification/bindings/{binding_id}",
+        "/v1/tenants/{tenantKey}/verification/evidence",
+        "/v1/tenants/{tenantKey}/verification/execute",
+        "/v1/tenants/{tenantKey}/verification/enqueue",
+        "/v1/tenants/{tenantKey}/verification/executions/{execution_id}",
+        "/v1/tenants/{tenantKey}/bifrost/tables",
+        "/v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}",
         "/auth/token",
         "/auth/device_authorization",
         "/auth/device",
@@ -274,15 +273,15 @@ async fn the_served_document_describes_the_composed_surface() {
         "/platform/telemetry/metrics/query",
         "/platform/telemetry/traces/search",
         "/platform/telemetry/traces/{trace_id}",
-        "/v1/admin/gateway/provider-credentials",
-        "/v1/admin/gateway/provider-credentials/{name}",
-        "/v1/admin/gateway/provider-credentials/{name}/revoke",
-        "/v1/admin/gateway/provider-deployments",
-        "/v1/admin/gateway/provider-deployments/{name}",
-        "/v1/admin/gateway/fallback-policy",
-        "/v1/admin/gateway/governance-policy",
-        "/v1/admin/gateway/capture-policy",
-        "/v1/gateway/payload-objects/{digest}",
+        "/v1/tenants/{tenantKey}/admin/gateway/provider-credentials",
+        "/v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}",
+        "/v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}/revoke",
+        "/v1/tenants/{tenantKey}/admin/gateway/provider-deployments",
+        "/v1/tenants/{tenantKey}/admin/gateway/provider-deployments/{name}",
+        "/v1/tenants/{tenantKey}/admin/gateway/fallback-policy",
+        "/v1/tenants/{tenantKey}/admin/gateway/governance-policy",
+        "/v1/tenants/{tenantKey}/admin/gateway/capture-policy",
+        "/v1/tenants/{tenantKey}/gateway/payload-objects/{digest}",
         "/v1/chat/completions",
         "/v1/messages",
         "/v1/systemone",
@@ -290,13 +289,19 @@ async fn the_served_document_describes_the_composed_surface() {
         "/v1beta/models/{deployment}/{target}",
     ] {
         assert!(paths.contains_key(path), "missing {path}");
+        if let Some(resource) = path.strip_prefix("/v1/tenants/{tenantKey}/") {
+            assert!(
+                !paths.contains_key(&format!("/v1/{resource}")),
+                "unscoped alias for {path}"
+            );
+        }
     }
     assert!(
-        !paths.contains_key("/v1/principals/{principal_id}/roles"),
+        !paths.contains_key("/v1/tenants/{tenantKey}/principals/{principal_id}/roles"),
         "superseded role-assignment routes are not documented"
     );
     assert!(
-        !paths.contains_key("/v1/cards/{card_uid}/abort"),
+        !paths.contains_key("/v1/tenants/{tenantKey}/cards/{card_uid}/abort"),
         "a route the server does not mount is not documented"
     );
     assert!(
@@ -334,11 +339,27 @@ async fn github_connection_operations_publish_their_contract() {
         .expect("test server starts");
     let document = served_document(&server).await;
     for (path, method, success) in [
-        ("/v1/integrations/github", "get", "200"),
-        ("/v1/integrations/github", "delete", "200"),
-        ("/v1/integrations/github/connect", "post", "201"),
-        ("/v1/integrations/github/setup", "get", "302"),
-        ("/v1/integrations/github/callback", "get", "200"),
+        ("/v1/tenants/{tenantKey}/integrations/github", "get", "200"),
+        (
+            "/v1/tenants/{tenantKey}/integrations/github",
+            "delete",
+            "200",
+        ),
+        (
+            "/v1/tenants/{tenantKey}/integrations/github/connect",
+            "post",
+            "201",
+        ),
+        (
+            "/v1/tenants/{tenantKey}/integrations/github/setup",
+            "get",
+            "302",
+        ),
+        (
+            "/v1/tenants/{tenantKey}/integrations/github/callback",
+            "get",
+            "200",
+        ),
     ] {
         let operation = &document["paths"][path][method];
         assert!(
@@ -357,9 +378,17 @@ async fn github_connection_operations_publish_their_contract() {
             .clone()
     };
     for (path, method, status) in [
-        ("/v1/integrations/github", "get", "200"),
-        ("/v1/integrations/github", "delete", "200"),
-        ("/v1/integrations/github/callback", "get", "200"),
+        ("/v1/tenants/{tenantKey}/integrations/github", "get", "200"),
+        (
+            "/v1/tenants/{tenantKey}/integrations/github",
+            "delete",
+            "200",
+        ),
+        (
+            "/v1/tenants/{tenantKey}/integrations/github/callback",
+            "get",
+            "200",
+        ),
     ] {
         assert_eq!(
             schema(path, method, status),
@@ -368,12 +397,16 @@ async fn github_connection_operations_publish_their_contract() {
         );
     }
     assert_eq!(
-        schema("/v1/integrations/github/connect", "post", "201"),
+        schema(
+            "/v1/tenants/{tenantKey}/integrations/github/connect",
+            "post",
+            "201"
+        ),
         json!("#/components/schemas/GithubConnectResponse")
     );
     assert_eq!(
-        document["paths"]["/v1/integrations/github/connect"]["post"]["requestBody"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        document["paths"]["/v1/tenants/{tenantKey}/integrations/github/connect"]["post"]["requestBody"]
+            ["content"]["application/json"]["schema"]["$ref"],
         json!("#/components/schemas/GithubConnectRequest")
     );
     let webhook = &document["paths"]["/v1/integrations/github/webhook"]["post"];
@@ -399,35 +432,43 @@ async fn identity_connection_operations_publish_their_contract() {
         .expect("test server starts");
     let document = served_document(&server).await;
     let operations: [(&str, &str, &[&str]); 8] = [
-        ("/v1/identity/oidc/connections", "get", &["403", "503"]),
         (
-            "/v1/identity/oidc/candidate",
+            "/v1/tenants/{tenantKey}/identity/oidc/connections",
+            "get",
+            &["403", "503"],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/identity/oidc/candidate",
             "put",
             &["400", "403", "409", "503"],
         ),
         (
-            "/v1/identity/oidc/candidate/test",
+            "/v1/tenants/{tenantKey}/identity/oidc/candidate/test",
             "post",
             &["400", "403", "409", "503"],
         ),
         (
-            "/v1/identity/oidc/candidate/activate",
+            "/v1/tenants/{tenantKey}/identity/oidc/candidate/activate",
             "post",
             &["403", "409", "503"],
         ),
         (
-            "/v1/identity/oidc/active/deactivate",
+            "/v1/tenants/{tenantKey}/identity/oidc/active/deactivate",
             "post",
             &["403", "404", "503"],
         ),
         (
-            "/v1/identity/oidc/connections/{id}",
+            "/v1/tenants/{tenantKey}/identity/oidc/connections/{id}",
             "delete",
             &["403", "404", "503"],
         ),
-        ("/v1/identity/login-policy", "get", &["403", "503"]),
         (
-            "/v1/identity/login-policy",
+            "/v1/tenants/{tenantKey}/identity/login-policy",
+            "get",
+            &["403", "503"],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/identity/login-policy",
             "put",
             &["400", "403", "409", "503"],
         ),
@@ -450,15 +491,15 @@ async fn identity_connection_operations_publish_their_contract() {
     }
 
     assert_eq!(
-        document["paths"]["/v1/identity/oidc/candidate"]["put"]["requestBody"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        document["paths"]["/v1/tenants/{tenantKey}/identity/oidc/candidate"]["put"]["requestBody"]
+            ["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/ConnectionInput",
         "the candidate PUT publishes its typed body although it reads raw bytes"
     );
 
     assert_eq!(
-        document["paths"]["/v1/identity/login-policy"]["put"]["requestBody"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        document["paths"]["/v1/tenants/{tenantKey}/identity/login-policy"]["put"]["requestBody"]["content"]
+            ["application/json"]["schema"]["$ref"],
         "#/components/schemas/LoginPolicyChange",
         "the policy PUT publishes its typed body although it reads raw bytes"
     );
@@ -716,7 +757,7 @@ async fn principal_read_projections_publish_their_contract() {
         serde_json::json!(["password", "google", "github", "sso"])
     );
     assert!(
-        document["paths"]["/v1/principals"]["get"]["parameters"]
+        document["paths"]["/v1/tenants/{tenantKey}/principals"]["get"]["parameters"]
             .as_array()
             .into_iter()
             .flatten()
@@ -724,8 +765,13 @@ async fn principal_read_projections_publish_their_contract() {
         "the directory takes the role filter"
     );
     assert!(
-        documented_description(&document, "/v1/access/roles/{role}", "put", 400)
-            .contains("200 characters"),
+        documented_description(
+            &document,
+            "/v1/tenants/{tenantKey}/access/roles/{role}",
+            "put",
+            400
+        )
+        .contains("200 characters"),
         "the Role PUT documents its description limit"
     );
 
@@ -749,7 +795,7 @@ async fn local_transfer_operations_publish_their_binary_contract() {
     let problem_ref = "#/components/schemas/WyrdProblem";
     let octets = "application/octet-stream";
 
-    let upload = &document["paths"]["/v1/cards/upload/local/{id}"]["put"];
+    let upload = &document["paths"]["/v1/tenants/{tenantKey}/cards/upload/local/{id}"]["put"];
     assert!(upload.is_object(), "the local upload is a documented PUT");
     let id = upload["parameters"]
         .as_array()
@@ -771,7 +817,7 @@ async fn local_transfer_operations_publish_their_binary_contract() {
         "#/components/schemas/LocalBlobUploadResponse"
     );
 
-    let download = &document["paths"]["/v1/cards/download/local"]["get"];
+    let download = &document["paths"]["/v1/tenants/{tenantKey}/cards/download/local"]["get"];
     assert!(
         download.is_object(),
         "the local download is a documented GET"
@@ -999,7 +1045,10 @@ async fn every_authenticated_path_declares_the_one_wyrd_scheme() {
         BTreeSet::from(PLATFORM_SESSION_PATHS),
         "each console session operation requires the platform session cookie"
     );
-    for path in ["/v1/identity/oidc/connections", "/v1/cards"] {
+    for path in [
+        "/v1/tenants/{tenantKey}/identity/oidc/connections",
+        "/v1/tenants/{tenantKey}/cards",
+    ] {
         assert!(
             cookie_paths.contains(path),
             "{path} accepts a browser session"
@@ -1120,27 +1169,35 @@ async fn bifrost_operations_publish_typed_problem_refusals() {
     let document = served_document(&server).await;
     let problem_ref = "#/components/schemas/WyrdProblem";
     let operations: [(&str, &str, &[&str]); 8] = [
-        ("/v1/bifrost/tables", "post", &["400", "409", "503"]),
-        ("/v1/bifrost/tables", "get", &["503"]),
         (
-            "/v1/bifrost/tables/{namespace}/{name}",
+            "/v1/tenants/{tenantKey}/bifrost/tables",
+            "post",
+            &["400", "409", "503"],
+        ),
+        ("/v1/tenants/{tenantKey}/bifrost/tables", "get", &["503"]),
+        (
+            "/v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}",
             "get",
             &["400", "404", "503"],
         ),
         (
-            "/v1/bifrost/tables/{namespace}/{name}",
+            "/v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}",
             "patch",
             &["400", "404", "409", "503"],
         ),
-        ("/v1/query", "post", &["400", "503"]),
-        ("/v1/query/running", "get", &["409", "503"]),
+        ("/v1/tenants/{tenantKey}/query", "post", &["400", "503"]),
         (
-            "/v1/query/{request_id}",
+            "/v1/tenants/{tenantKey}/query/running",
+            "get",
+            &["409", "503"],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/query/{request_id}",
             "get",
             &["400", "404", "409", "503"],
         ),
         (
-            "/v1/query/{request_id}",
+            "/v1/tenants/{tenantKey}/query/{request_id}",
             "delete",
             &["400", "404", "409", "503"],
         ),
@@ -1158,7 +1215,8 @@ async fn bifrost_operations_publish_typed_problem_refusals() {
             );
         }
     }
-    let alter = &document["paths"]["/v1/bifrost/tables/{namespace}/{name}"]["patch"];
+    let alter =
+        &document["paths"]["/v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}"]["patch"];
     assert_eq!(
         alter["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/AlterTableRequest",
@@ -1212,15 +1270,19 @@ async fn gateway_operations_publish_problem_json_refusals() {
         .await
         .expect("test server starts");
     let document = served_document(&server).await;
-    let credential = "/v1/admin/gateway/provider-credentials/{name}";
-    let deployment = "/v1/admin/gateway/provider-deployments/{name}";
-    let collection = "/v1/admin/gateway/provider-deployments";
+    let credential = "/v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}";
+    let deployment = "/v1/tenants/{tenantKey}/admin/gateway/provider-deployments/{name}";
+    let collection = "/v1/tenants/{tenantKey}/admin/gateway/provider-deployments";
     let operations: [(&str, &str, &[&str]); 18] = [
         (credential, "put", &["400", "409"]),
         (credential, "get", &["400", "404"]),
-        ("/v1/admin/gateway/provider-credentials", "get", &[]),
         (
-            "/v1/admin/gateway/provider-credentials/{name}/revoke",
+            "/v1/tenants/{tenantKey}/admin/gateway/provider-credentials",
+            "get",
+            &[],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}/revoke",
             "post",
             &["400", "404"],
         ),
@@ -1230,18 +1292,46 @@ async fn gateway_operations_publish_problem_json_refusals() {
         (collection, "get", &[]),
         (collection, "post", &["400", "409"]),
         (deployment, "delete", &["400"]),
-        ("/v1/admin/gateway/fallback-policy", "put", &["400"]),
-        ("/v1/admin/gateway/fallback-policy", "get", &[]),
-        ("/v1/admin/gateway/fallback-policy", "delete", &[]),
         (
-            "/v1/admin/gateway/governance-policy",
+            "/v1/tenants/{tenantKey}/admin/gateway/fallback-policy",
+            "put",
+            &["400"],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/admin/gateway/fallback-policy",
+            "get",
+            &[],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/admin/gateway/fallback-policy",
+            "delete",
+            &[],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/admin/gateway/governance-policy",
             "put",
             &["400", "409"],
         ),
-        ("/v1/admin/gateway/governance-policy", "get", &[]),
-        ("/v1/admin/gateway/governance-policy", "delete", &[]),
-        ("/v1/admin/gateway/capture-policy", "put", &["400"]),
-        ("/v1/admin/gateway/capture-policy", "get", &[]),
+        (
+            "/v1/tenants/{tenantKey}/admin/gateway/governance-policy",
+            "get",
+            &[],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/admin/gateway/governance-policy",
+            "delete",
+            &[],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/admin/gateway/capture-policy",
+            "put",
+            &["400"],
+        ),
+        (
+            "/v1/tenants/{tenantKey}/admin/gateway/capture-policy",
+            "get",
+            &[],
+        ),
     ];
     for (path, method, specific) in operations {
         let responses = &document["paths"][path][method]["responses"];
@@ -1458,8 +1548,8 @@ async fn gateway_ingress_publishes_typed_contracts() {
     assert_eq!(schemas["GatewayFormFile"]["type"], "string");
     assert_eq!(schemas["GatewayFormFile"]["format"], "binary");
     assert_eq!(
-        document["paths"]["/v1/gateway/payload-objects/{digest}"]["get"]["responses"]["200"]["content"]
-            ["application/octet-stream"]["schema"]["$ref"],
+        document["paths"]["/v1/tenants/{tenantKey}/gateway/payload-objects/{digest}"]["get"]["responses"]
+            ["200"]["content"]["application/octet-stream"]["schema"]["$ref"],
         reference("GatewayFormFile"),
         "payload object retrieval publishes a binary string"
     );
@@ -1698,7 +1788,7 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
     let document = served_document(&server).await;
     let paths = document["paths"].as_object().expect("paths object");
 
-    let parameters = paths["/v1/cards"]["get"]["parameters"]
+    let parameters = paths["/v1/tenants/{tenantKey}/cards"]["get"]["parameters"]
         .as_array()
         .expect("list parameters");
     let parameter_names: BTreeSet<&str> = parameters
@@ -1822,7 +1912,7 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
 
     let verification: BTreeSet<(&str, &str)> = paths
         .iter()
-        .filter(|(path, _)| path.starts_with("/v1/verification"))
+        .filter(|(path, _)| path.starts_with("/v1/tenants/{tenantKey}/verification"))
         .flat_map(|(path, item)| {
             item.as_object()
                 .expect("path item object")
@@ -1834,42 +1924,63 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
     assert_eq!(
         verification,
         BTreeSet::from([
-            ("/v1/verification/bindings/{binding_id}", "get"),
-            ("/v1/verification/enqueue", "post"),
-            ("/v1/verification/evidence", "post"),
-            ("/v1/verification/evidence/publish", "post"),
-            ("/v1/verification/execute", "post"),
-            ("/v1/verification/executions/{execution_id}", "get"),
             (
-                "/v1/verification/executions/{execution_id}/approvals/{approval_id}",
+                "/v1/tenants/{tenantKey}/verification/bindings/{binding_id}",
+                "get"
+            ),
+            ("/v1/tenants/{tenantKey}/verification/enqueue", "post"),
+            ("/v1/tenants/{tenantKey}/verification/evidence", "post"),
+            (
+                "/v1/tenants/{tenantKey}/verification/evidence/publish",
                 "post"
             ),
-            ("/v1/verification/executions/{execution_id}/cancel", "post"),
-            ("/v1/verification/executions/{execution_id}/details", "get"),
-            ("/v1/verification/executions/{execution_id}/feedback", "get"),
-            ("/v1/verification/executions/{execution_id}/feedback", "put"),
+            ("/v1/tenants/{tenantKey}/verification/execute", "post"),
             (
-                "/v1/verification/executions/{execution_id}/inputs/{slot}/download",
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}",
                 "get"
             ),
             (
-                "/v1/verification/executions/{execution_id}/invocations",
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/approvals/{approval_id}",
+                "post"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/cancel",
+                "post"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/details",
                 "get"
             ),
             (
-                "/v1/verification/executions/{execution_id}/publications",
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback",
                 "get"
             ),
             (
-                "/v1/verification/executions/{execution_id}/publications/{step_id}/{name}",
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback",
+                "put"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/inputs/{slot}/download",
                 "get"
             ),
             (
-                "/v1/verification/executions/{execution_id}/publications/{step_id}/{name}/content",
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations",
                 "get"
             ),
             (
-                "/v1/verification/executions/{execution_id}/publications/{step_id}/{name}/download",
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications",
+                "get"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}",
+                "get"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}/content",
+                "get"
+            ),
+            (
+                "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}/download",
                 "post"
             ),
         ])
@@ -1880,7 +1991,7 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
             .as_str()
             .map(str::to_owned)
     };
-    let enqueue = &paths["/v1/verification/enqueue"]["post"];
+    let enqueue = &paths["/v1/tenants/{tenantKey}/verification/enqueue"]["post"];
     assert_eq!(
         enqueue["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/VerificationRequest"
@@ -1890,12 +2001,12 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
         Some("#/components/schemas/EnqueueVerificationResponse")
     );
     assert_eq!(
-        paths["/v1/verification/executions/{execution_id}/feedback"]["put"]["requestBody"]["content"]
-            ["application/json"]["schema"]["$ref"],
+        paths["/v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback"]["put"]["requestBody"]
+            ["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/SaveFindingFeedbackRequest"
     );
-    let decide =
-        &paths["/v1/verification/executions/{execution_id}/approvals/{approval_id}"]["post"];
+    let decide = &paths["/v1/tenants/{tenantKey}/verification/executions/{execution_id}/approvals/{approval_id}"]
+        ["post"];
     assert_eq!(
         decide["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/DecideApprovalRequest"
@@ -1904,7 +2015,7 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
         schema_ref(decide, "200").as_deref(),
         Some("#/components/schemas/ApprovalReceipt")
     );
-    let evidence = &paths["/v1/verification/evidence"]["post"];
+    let evidence = &paths["/v1/tenants/{tenantKey}/verification/evidence"]["post"];
     assert_eq!(
         evidence["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/EvidencePlanRequest"
@@ -1915,7 +2026,7 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
     );
     assert_eq!(
         schema_ref(
-            &paths["/v1/verification/bindings/{binding_id}"]["get"],
+            &paths["/v1/tenants/{tenantKey}/verification/bindings/{binding_id}"]["get"],
             "200"
         )
         .as_deref(),
@@ -1923,13 +2034,13 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
     );
     assert_eq!(
         schema_ref(
-            &paths["/v1/verification/executions/{execution_id}"]["get"],
+            &paths["/v1/tenants/{tenantKey}/verification/executions/{execution_id}"]["get"],
             "200"
         )
         .as_deref(),
         Some("#/components/schemas/VerificationExecutionState")
     );
-    let publication = "/v1/verification/executions/{execution_id}/publications/{step_id}/{name}";
+    let publication = "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}";
     assert!(
         paths[format!("{publication}/content").as_str()]["get"]["responses"]["200"]["content"]
             ["application/octet-stream"]
@@ -1938,12 +2049,12 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
     );
     for (path, method, schema) in [
         (
-            "/v1/verification/executions/{execution_id}/invocations",
+            "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations",
             "get",
             "InvocationPage",
         ),
         (
-            "/v1/verification/executions/{execution_id}/publications",
+            "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications",
             "get",
             "PublicationPage",
         ),
@@ -1954,17 +2065,17 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
             "DownloadInitResponse",
         ),
         (
-            "/v1/verification/executions/{execution_id}/cancel",
+            "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/cancel",
             "post",
             "CancelExecutionResponse",
         ),
         (
-            "/v1/verification/executions/{execution_id}/feedback",
+            "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback",
             "get",
             "FindingFeedbackPage",
         ),
         (
-            "/v1/verification/executions/{execution_id}/feedback",
+            "/v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback",
             "put",
             "FindingFeedback",
         ),
@@ -1977,7 +2088,7 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
     }
     assert_eq!(
         schema_ref(
-            &paths["/v1/verification/executions/{execution_id}/details"]["get"],
+            &paths["/v1/tenants/{tenantKey}/verification/executions/{execution_id}/details"]["get"],
             "200"
         )
         .as_deref(),
@@ -2020,7 +2131,7 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
             && described.contains("provenance"),
         "{described:?}"
     );
-    let execute = &paths["/v1/verification/execute"]["post"];
+    let execute = &paths["/v1/tenants/{tenantKey}/verification/execute"]["post"];
     assert_eq!(
         execute["requestBody"]["content"]["application/json"]["schema"]["$ref"],
         "#/components/schemas/VerificationRequest"
@@ -2355,7 +2466,7 @@ async fn operator_connection_contract_publishes_six_typed_operations() {
     let paths = document["paths"].as_object().expect("paths object");
     let operations: BTreeSet<(&str, &str)> = paths
         .iter()
-        .filter(|(path, _)| path.starts_with("/v1/operator-connections"))
+        .filter(|(path, _)| path.starts_with("/v1/tenants/{tenantKey}/operator-connections"))
         .flat_map(|(path, item)| {
             item.as_object()
                 .expect("path item object")
@@ -2364,13 +2475,13 @@ async fn operator_connection_contract_publishes_six_typed_operations() {
                 .map(move |method| (path.as_str(), method.as_str()))
         })
         .collect();
-    let item = "/v1/operator-connections/{connection_id}";
-    let renew = "/v1/operator-connections/{connection_id}/renew-encryption";
+    let item = "/v1/tenants/{tenantKey}/operator-connections/{connection_id}";
+    let renew = "/v1/tenants/{tenantKey}/operator-connections/{connection_id}/renew-encryption";
     assert_eq!(
         operations,
         BTreeSet::from([
-            ("/v1/operator-connections", "get"),
-            ("/v1/operator-connections", "post"),
+            ("/v1/tenants/{tenantKey}/operator-connections", "get"),
+            ("/v1/tenants/{tenantKey}/operator-connections", "post"),
             (item, "delete"),
             (item, "get"),
             (item, "patch"),
@@ -2381,7 +2492,7 @@ async fn operator_connection_contract_publishes_six_typed_operations() {
         paths[path][method]["requestBody"]["content"]["application/json"]["schema"]["$ref"].clone()
     };
     assert_eq!(
-        body_ref("/v1/operator-connections", "post"),
+        body_ref("/v1/tenants/{tenantKey}/operator-connections", "post"),
         "#/components/schemas/CreateOperatorConnectionRequest"
     );
     assert_eq!(
@@ -2389,8 +2500,8 @@ async fn operator_connection_contract_publishes_six_typed_operations() {
         "#/components/schemas/UpdateOperatorConnectionRequest"
     );
     assert_eq!(
-        paths["/v1/operator-connections"]["post"]["responses"]["201"]["content"]["application/json"]
-            ["schema"]["$ref"],
+        paths["/v1/tenants/{tenantKey}/operator-connections"]["post"]["responses"]["201"]["content"]
+            ["application/json"]["schema"]["$ref"],
         "#/components/schemas/OperatorConnectionView"
     );
     assert!(
@@ -2431,8 +2542,8 @@ async fn trusted_issuer_secret_replacement_declares_both_unavailable_codes() {
         .await
         .expect("test server starts");
     let document = served_document(&server).await;
-    let unavailable =
-        &document["paths"]["/v1/admin/trusted-issuers/client-secret"]["put"]["responses"]["503"];
+    let unavailable = &document["paths"]["/v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret"]
+        ["put"]["responses"]["503"];
     assert_eq!(
         unavailable["content"][PROBLEM_MEDIA_TYPE]["schema"]["$ref"],
         "#/components/schemas/WyrdProblem",
@@ -2716,37 +2827,37 @@ async fn tracking_operations_document_their_closed_shape_refusal() {
         .await
         .expect("api key exchanges");
 
-    let run = "/v1/experiments/runs/01a1fc00-0000-7000-8000-000000000001";
+    let run = "/v1/tenants/{tenantKey}/experiments/runs/01a1fc00-0000-7000-8000-000000000001";
     let cases = [
         (
             "post",
-            "/v1/experiments/runs".to_owned(),
-            "/v1/experiments/runs",
+            "/v1/tenants/{tenantKey}/experiments/runs".to_owned(),
+            "/v1/tenants/{tenantKey}/experiments/runs",
         ),
         (
             "post",
-            "/v1/experiments/runs/search".to_owned(),
-            "/v1/experiments/runs/search",
+            "/v1/tenants/{tenantKey}/experiments/runs/search".to_owned(),
+            "/v1/tenants/{tenantKey}/experiments/runs/search",
         ),
         (
             "post",
             format!("{run}/records"),
-            "/v1/experiments/runs/{run_id}/records",
+            "/v1/tenants/{tenantKey}/experiments/runs/{run_id}/records",
         ),
         (
             "post",
             format!("{run}/end"),
-            "/v1/experiments/runs/{run_id}/end",
+            "/v1/tenants/{tenantKey}/experiments/runs/{run_id}/end",
         ),
         (
             "get",
             format!("{run}/metrics/auc?flush=true"),
-            "/v1/experiments/runs/{run_id}/metrics/{name}",
+            "/v1/tenants/{tenantKey}/experiments/runs/{run_id}/metrics/{name}",
         ),
         (
             "get",
             format!("{run}/artifacts?flush=true"),
-            "/v1/experiments/runs/{run_id}/artifacts",
+            "/v1/tenants/{tenantKey}/experiments/runs/{run_id}/artifacts",
         ),
     ];
     for (method, uri, path) in cases {
@@ -2760,7 +2871,7 @@ async fn tracking_operations_document_their_closed_shape_refusal() {
                 &token,
                 Request::builder()
                     .method(method.to_uppercase().as_str())
-                    .uri(&uri)
+                    .uri(uri.replace("{tenantKey}", server.pg_fixture().tenant_slug()))
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(body)
                     .expect("request builds"),
@@ -2806,7 +2917,8 @@ async fn an_unknown_upload_answers_with_a_code_the_operation_documents() {
             Request::builder()
                 .method("POST")
                 .uri(format!(
-                    "/v1/cards/upload/{}/part-url?part_number=1",
+                    "/v1/tenants/{}/cards/upload/{}/part-url?part_number=1",
+                    server.pg_fixture().tenant_slug(),
                     UploadId::new()
                 ))
                 .body(Body::empty())
@@ -2820,8 +2932,13 @@ async fn an_unknown_upload_answers_with_a_code_the_operation_documents() {
     let code = problem["code"].as_str().expect("problem carries a code");
     assert_eq!(code, "WYRD_STORAGE_404_UPLOAD_NOT_FOUND");
     assert!(
-        documented_description(&document, "/v1/cards/upload/{id}/part-url", "post", 404)
-            .contains(code),
+        documented_description(
+            &document,
+            "/v1/tenants/{tenantKey}/cards/upload/{id}/part-url",
+            "post",
+            404
+        )
+        .contains(code),
         "the owning operation names {code} on its 404"
     );
 
@@ -2857,22 +2974,22 @@ async fn an_unextractable_local_transfer_locator_answers_with_a_documented_probl
     let cases = [
         (
             "GET",
-            "/v1/cards/download/local",
-            "/v1/cards/download/local",
+            "/v1/tenants/{tenantKey}/cards/download/local",
+            "/v1/tenants/{tenantKey}/cards/download/local",
             "get",
             "WYRD_VALIDATION_400_MISSING_REQUIRED_FIELD",
         ),
         (
             "GET",
-            "/v1/cards/download/local?path=a&path=b",
-            "/v1/cards/download/local",
+            "/v1/tenants/{tenantKey}/cards/download/local?path=a&path=b",
+            "/v1/tenants/{tenantKey}/cards/download/local",
             "get",
             "WYRD_VALIDATION_400_MISSING_REQUIRED_FIELD",
         ),
         (
             "PUT",
-            "/v1/cards/upload/local/%FF",
-            "/v1/cards/upload/local/{id}",
+            "/v1/tenants/{tenantKey}/cards/upload/local/%FF",
+            "/v1/tenants/{tenantKey}/cards/upload/local/{id}",
             "put",
             "WYRD_STORAGE_400_INVALID_UPLOAD_ID",
         ),
@@ -2883,7 +3000,7 @@ async fn an_unextractable_local_transfer_locator_answers_with_a_documented_probl
                 &token,
                 Request::builder()
                     .method(method)
-                    .uri(uri)
+                    .uri(uri.replace("{tenantKey}", server.pg_fixture().tenant_slug()))
                     .body(Body::empty())
                     .expect("request builds"),
             )
@@ -2986,8 +3103,8 @@ async fn a_malformed_administrative_identifier_answers_with_a_documented_problem
     let cases = [
         (
             tenant_token.as_str(),
-            "/v1/principals/not-a-uuid/credentials",
-            "/v1/principals/{principal_id}/credentials",
+            "/v1/tenants/{tenantKey}/principals/not-a-uuid/credentials",
+            "/v1/tenants/{tenantKey}/principals/{principal_id}/credentials",
             "principal_id",
         ),
         (
@@ -3015,7 +3132,7 @@ async fn a_malformed_administrative_identifier_answers_with_a_documented_problem
                 token,
                 Request::builder()
                     .method("GET")
-                    .uri(uri)
+                    .uri(uri.replace("{tenantKey}", server.pg_fixture().tenant_slug()))
                     .body(Body::empty())
                     .expect("request builds"),
             )
@@ -3076,11 +3193,14 @@ async fn agent_contracts_replace_workflow() {
     };
     let http = reqwest::Client::new();
     let register = |idempotency_key: &str, submissions: Value| {
-        http.post(format!("{base_url}/v1/cards"))
-            .header("x-wyrd-access-token", format!("Bearer {jwt}"))
-            .header("Idempotency-Key", idempotency_key)
-            .json(&serde_json::json!({ "submissions": submissions }))
-            .send()
+        http.post(format!(
+            "{base_url}/v1/tenants/{}/cards",
+            server.pg_fixture().tenant_slug()
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {jwt}"))
+        .header("Idempotency-Key", idempotency_key)
+        .json(&serde_json::json!({ "submissions": submissions }))
+        .send()
     };
     let metadata = |name: &str| serde_json::json!({ "name": name, "version": "1.0.0" });
 
@@ -3114,7 +3234,7 @@ async fn agent_contracts_replace_workflow() {
         .expect("document is JSON");
     let paths = document["paths"].as_object().expect("paths object");
     assert!(
-        paths.contains_key("/v1/cards"),
+        paths.contains_key("/v1/tenants/{tenantKey}/cards"),
         "the Card surface is served"
     );
     let retired: Vec<&String> = paths
@@ -3190,4 +3310,118 @@ async fn agent_contracts_replace_workflow() {
     }
 
     server.shutdown().await.expect("server shuts down");
+}
+
+/// Pair the served contract with actual Axum route selection, including hidden aliases.
+/// A fallback returning the same status as a protected handler cannot pass this check.
+///
+/// # Panics
+/// Panics if a public namespace moved or an unscoped product route still matches.
+#[tokio::test]
+async fn console_live_route_inventory() {
+    use axum::extract::MatchedPath;
+    use axum::middleware::{Next, from_fn};
+    use tower::ServiceExt as _;
+
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let document = served_document(&server).await;
+    let paths = document["paths"].as_object().expect("paths");
+    let router = wyrd_server::build_router(server.state().clone()).layer(from_fn(
+        |request: Request<Body>, next: Next| async move {
+            let matched = request.extensions().get::<MatchedPath>().cloned();
+            let mut response = next.run(request).await;
+            if let Some(path) = matched {
+                response.extensions_mut().insert(path);
+            }
+            response
+        },
+    ));
+    let matched = |path: String, method: String| {
+        let router = router.clone();
+        async move {
+            let request = Request::builder()
+                .method(method.as_str())
+                .uri(template_to_uri(&path))
+                .body(Body::empty())
+                .expect("probe");
+            let response = router.oneshot(request).await.expect("route");
+            response
+                .extensions()
+                .get::<MatchedPath>()
+                .map(|p| p.as_str().to_owned())
+        }
+    };
+    let prefix = "/v1/tenants/{tenantKey}/";
+    let mut errors = Vec::new();
+    for required in [
+        "cards/inventory",
+        "analytics/assets",
+        "principals",
+        "query",
+        "verification/execute",
+    ] {
+        if !paths.contains_key(&format!("{prefix}{required}")) {
+            errors.push(format!("missing {required}"));
+        }
+    }
+    for path in OTLP_PATHS.into_iter().chain([
+        "/v1/integrations/github/webhook",
+        "/v1/chat/completions",
+        "/auth/token",
+        "/platform/tenants",
+    ]) {
+        assert!(paths.contains_key(path), "missing protocol route {path}");
+    }
+    for (path, item) in paths {
+        if !path.starts_with("/v1/")
+            && !path.starts_with("/platform/")
+            && !path.starts_with("/auth/")
+        {
+            continue;
+        }
+        let resource = path.strip_prefix(prefix);
+        if path.starts_with("/v1/")
+            && resource.is_none()
+            && !OTLP_PATHS.contains(&path.as_str())
+            && !matches!(
+                path.split('/').nth(2),
+                Some(
+                    "chat"
+                        | "models"
+                        | "messages"
+                        | "responses"
+                        | "embeddings"
+                        | "images"
+                        | "audio"
+                        | "files"
+                        | "batches"
+                        | "systemone"
+                        | "decisions"
+                )
+            )
+            && path != "/v1/integrations/github/webhook"
+        {
+            errors.push(format!("unscoped {path}"));
+        }
+        for method in METHODS.into_iter().filter(|m| item[*m].is_object()) {
+            let actual = matched(path.clone(), method.to_uppercase()).await;
+            if actual.as_deref() != Some(path.as_str()) {
+                errors.push(format!("{method} {path} matched {actual:?}"));
+            }
+            if let Some(resource) = resource {
+                let legacy = format!("/v1/{resource}");
+                let actual = matched(legacy.clone(), method.to_uppercase()).await;
+                if actual.is_some() {
+                    errors.push(format!("retired {method} {legacy} matched {actual:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "{} discrepancies, first {:?}",
+        errors.len(),
+        errors.first()
+    );
+    server.shutdown().await.expect("shutdown");
 }

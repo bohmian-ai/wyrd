@@ -1,0 +1,51 @@
+---
+id: TASK-007
+kind: implementation
+status: proposed
+spec: SPEC-platform-console
+spec_revision: 4
+requirements: [WF-1, WF-2, WF-3, REG-2, VIS-1, AC-4, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
+depends_on: [TASK-006]
+---
+
+# Configure notifications and review a pull request
+
+Use 005’s existing scheduler, dispatch and destination APIs, 006’s versioned Card views and 004’s investigation pages. Start from the selected binding. Follow the [multi-step review](../design/new_style/review-workflow/review.md). Register the notification and GitHub routes in the 003 shell. Do not require the later Settings overview.
+
+Follow the [task handoff](../acceptance.md#before-starting-a-task) and
+[approved requirements](../spec.md). Use the [study assignments](../design/delivery-sequence.md#study-coverage)
+and [command key](../acceptance.md#command-key). Record proof in each journey.
+
+## Acceptance in delivery order
+
+### 1. Configure and test a destination (WF-1/2)
+
+Extend `components/operators/{service.rs::OperatorConnectionControl,routes.rs,secrets.rs}` and workspace settings. Test `pg_operator_connection_routes.rs` and B with independent connection use, destination write and invoke grants. Reject wrong workspace, disabled, incompatible, disallowed origin, in-use deletion and rate excess.
+
+From draft and saved configurations confirm target and real-page warning. Observe synthetic Slack confirmation, PagerDuty acceptance, ambiguous timeout and separate authorized history. Inspect the outbound body and read back config, bindings and executions. No draft save, verification content, execution or automatic resend.
+
+Retain E’s `pg_operator_connection_routes.rs:414` proof of redacted connection lifecycle.
+
+From the selected Card, edit one binding and verify the new digest, unchanged sibling and prior version after reload. Reuse 005’s partial delivery fixture. Open history, page outcomes and inspect a retry after a destination change. Compare targets, current permissions, redaction, sibling visibility and provenance with the retained records. Count the directory batch and each selected read separately.
+
+### 2. Review a commit twice (WF-3)
+
+Use `wyrd-testing/src/github.rs::GithubAppMock` through `components/github/{service.rs::GithubConnections,pull_requests.rs,extraction.rs,delivery.rs}`. Drive `pg_github_{connection,pull_requests,pull_request_extraction,delivery}.rs` and B from installation and selection through local declaration, readiness and real extraction. In `app/routes/tenant-repositor*` and Review distinguish selected versus active version, preview across versions via 004, then open `/t/:tenantKey/pulls`.
+
+Verify 30-day, newest-first, 50-row paging and distinct generations for identical heads with multiple admitted and refused Verifiers. Count one list statement, one history and up to three dependent member statements, no empty fan-out. Compare pinned parallel loads with latest dependent loads, page one section, refresh, change scope, restore fresh history and close without fetches.
+
+Retain E’s `pg_github_pull_requests.rs:3300` checks of current and historical membership and denied counts. R checks distinct admissions on one head and follows three generations through six members. The pre-002 baseline leaked all three generations to table-only and sibling-family readers. Repeat 002’s denial checks on the new reads. The authorized reader sees all seeded generations. Neither restricted reader nor a foreign tenant can retrieve their identifiers, counts, members, reports or feedback.
+
+### 3. Explain the review (WF-3)
+
+Follow each selected member into 004’s exact graph, step, invocation and report. Compare extracted context and highlighted source lines to the fixture commit. Exercise incomplete reports, findings by file, severity and search, suggestions, selected feedback only, direct links, narrow navigation and return. Assert completed delivery of a review with findings, independently recorded judgment and zero-finding case.
+
+Compare advisory and authored enforcement policies. No inferred verdict, aggregate verdict or new merge switch. Repeat as Card-only, execution-only, unrelated tenant and platform operator. Verify denials in the HTTP response itself.
+
+Retain E’s `pg_github_pull_request_extraction.rs:612` proof of full and incremental extraction from mock commits.
+
+Move the mixed Verify → Card → review and review → execution cases in `board.integration.test.ts:638,1252` to 003’s Rust harness. Reassert exact selected identities and return state through all linked pages.
+
+## Completion
+
+An authorized reviewer follows a real mock commit from installation through distinct reviews, evidence and findings. Denied users cannot see the same history. Provide working GitHub state and notification links to Settings.

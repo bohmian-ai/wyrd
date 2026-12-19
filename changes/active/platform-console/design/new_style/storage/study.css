@@ -1,0 +1,37 @@
+#study select{font:inherit;color:inherit;border:1px solid var(--edge);border-radius:5px;padding:5px;background:var(--bg)}
+.storageX{font-variant-numeric:tabular-nums}
+.storageX a,.storageX .howX,.storageX .capX>div,.storageX .capX span,.storageX .infoX h2{display:flex;align-items:center;gap:6px}
+.storageX a,.howX{color:var(--accent);font-weight:500;font-size:12px;text-decoration:none}
+.storageX a:hover{text-decoration:underline}
+.storageX .topP h2{border-left:1px solid var(--edge);padding-left:13px;margin-left:5px}
+.capX{border:1px solid var(--edge);border-radius:7px;margin:4px 19px 14px;padding:14px 16px}
+.capX>div{font-size:12px;color:var(--muted)}
+.capX b,.capX strong{font-size:14px;color:var(--fg);font-weight:550}
+.meterX{background:var(--sub);height:7px;margin:11px 0;border-radius:4px;overflow:hidden}
+.meterX i,.bytesX i{display:block;height:100%;background:var(--accent);border-radius:inherit}
+.storageX .warnP{color:var(--warning)}
+.okX{color:var(--good)}
+.storageX .rowP{grid-template-columns:minmax(175px,1.7fr) 1fr .85fr 80px 82px;text-align:left;height:53px;padding:0 16px;font-size:12.5px}
+.storageX .labelP{height:32px;font-size:12px}
+.storageX .rowP strong{text-align:right;font-weight:500}
+.howX{justify-content:end}
+.bytesX{background:var(--sub);border-radius:4px;height:5px}
+.bytesX i{opacity:.68;min-width:2px}
+.storageX .personP svg,.storageX .rowP>span:nth-child(2){color:var(--muted)}
+.storageX .rowP.onP svg,.storageX .infoX svg{color:var(--accent)}
+.storageX summary{background:var(--sub);border-bottom:1px solid var(--edge);padding:8px 16px;font-weight:600;cursor:pointer}
+.storageX .infoX{padding:19px;border-bottom:1px solid var(--edge)}
+.infoX dl{display:grid;grid-template-columns:auto 1fr;gap:12px;margin:20px 0}
+.infoX dt{color:var(--muted)}
+.infoX dd{margin:0;text-align:right}
+.storageX code{font:12px var(--font-mono,monospace)}
+.storageX .idX{display:block;overflow-wrap:anywhere;margin-top:5px}
+.storageX .infoX p,.storageX #modalP p{margin:8px 0 14px;font-size:13px}
+.storageX .redX{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,var(--edge))}
+.targetX{background:var(--sub);padding:13px;border-radius:6px;margin:16px 0}
+.storageX #modalP .endP{margin-top:22px;justify-content:flex-end}
+.storageX #modalP .infoX,.storageX #modalP .secP{padding-left:0;padding-right:0}
+.storageX #modalP .infoX:last-child{border:none;padding-bottom:0}
+@container(max-width:745px){.storageX .rowP{grid-template-columns:1.7fr .75fr 75px 76px}.storageX .rowP>span:nth-child(2){display:none}}
+@container(max-width:510px){.storageX .rowP{grid-template-columns:1fr 70px 70px}.storageX .rowP>span:nth-child(3){display:none}.storageX .capX>div{flex-wrap:wrap}}
+.storageX .tabsP{gap:20px}.storageX .tabsP button{white-space:nowrap}

@@ -120,8 +120,8 @@ behavior or required proof, even inside private code. As applicable, explain:
 
 Identify conflicting test expectations and the decision needed to replace
 or retire each one. Preserve coverage of continuing guarantees. Leave
-equivalent private choices to implementation and executable acceptance
-test authorship to planning.
+scenario details to planning and executable tests and private choices to
+implementation.
 
 ## Keep complexity earned
 

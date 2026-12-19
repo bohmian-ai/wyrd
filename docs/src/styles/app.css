@@ -22,6 +22,12 @@
 @import './wyrd-tokens.css';
 @import './docs.css';
 
+:root {
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-wordmark: "Caprasimo", "DM Sans", serif;
+}
+
 /* Evidence Thread corners are 2px everywhere, including every Fumadocs
    surface that reads a Tailwind radius. */
 @theme {
@@ -49,7 +55,7 @@
   --color-fd-card-foreground: var(--text);
   --color-fd-border: var(--border);
   --color-fd-primary: var(--declare);
-  --color-fd-primary-foreground: var(--declare-ink);
+  --color-fd-primary-foreground: var(--bg);
   --color-fd-secondary: var(--surface-2);
   --color-fd-secondary-foreground: var(--text);
   --color-fd-accent: var(--surface-hover);

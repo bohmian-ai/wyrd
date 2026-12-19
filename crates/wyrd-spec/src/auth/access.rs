@@ -430,8 +430,46 @@ mod tests {
         ))
     }
 
+    /// Reading a definition must never reveal its executions through inheritance.
+    ///
+    /// # Panics
+    /// Panics if an explicit read is lost or the compiler grants an implicit read.
+    #[test]
+    fn console_independent_reads() {
+        let exact = PermissionScope::Card(CardPermissionScope::version(
+            CardKind::Repository,
+            CardName::new("payments").expect("name"),
+            crate::ids::CardUid::new("01890f28-7c4a-7cc3-98e7-4f4a3c2d1b00").expect("UUIDv7"),
+        ));
+        let mut mismatches = Vec::new();
+        for scope in [payments(), exact, PermissionScope::All] {
+            let cards = Permission::card_read();
+            let executions = Permission::executions_read_any();
+            for expected in [
+                vec![cards.clone()],
+                vec![executions.clone()],
+                vec![cards, executions],
+            ] {
+                let operations = expected.iter().map(Operation::of).collect::<Vec<_>>();
+                let wanted = expected
+                    .into_iter()
+                    .map(|p| p.at(scope.clone()))
+                    .collect::<Vec<_>>();
+                let actual = compile_binding(&operations, &scope).expect("read applies");
+                if actual != wanted {
+                    mismatches.push((wanted, actual));
+                }
+            }
+            assert_eq!(compile_binding(&[], &scope), Err(NoApplicableOperation));
+        }
+        assert!(
+            mismatches.is_empty(),
+            "expected and actual grants: {mismatches:#?}"
+        );
+    }
+
     /// Proves a binding applies only its applicable operations at its scope,
-    /// that Card read inherits execution read at the same parent, and that a
+    /// that explicit execution read stays at the same parent, and that a
     /// role with nothing applicable is refused rather than widened.
     ///
     /// # Panics
@@ -440,6 +478,7 @@ mod tests {
     fn compile_applies_operations_at_the_binding_scope() {
         let viewer = [
             op(Resource::Cards, Action::Read),
+            op(Resource::Executions, Action::Read),
             op(Resource::Operators, Action::Read),
             op(Resource::Gateway, Action::Read),
             op(Resource::BifrostQuery, Action::Read),

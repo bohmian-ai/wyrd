@@ -1,0 +1,75 @@
+.logpage{--logline:color-mix(in srgb,var(--edge) 74%,var(--bg))}
+.l0{--tone:var(--muted);--paint:#a69da7}.l1{--tone:var(--s1);--paint:var(--bar)}.l2{--tone:var(--warning);--paint:#dfa248}.l3{--tone:var(--bad);--paint:var(--failure)}
+.sev,.legend,.legend span,.dhead,.gothere{display:flex;align-items:center;gap:6px}
+.sev{color:var(--tone);font-weight:500;font-size:13px}
+.logchart{padding:12px 20px 9px;border-bottom:1px solid var(--edge);flex:none}
+.legend{gap:18px;font-size:12px;color:var(--muted)}
+.legend strong{font-size:14px;color:var(--fg);font-weight:600}
+.legend i{width:8px;height:8px;border-radius:2px;background:var(--paint)}
+.logchart .canvas{height:77px;gap:3px}
+.logchart .canvas>div:not(.selection){flex:1;display:flex;flex-direction:column-reverse;height:100%}
+.logchart .canvas i{flex:none;background:var(--paint);border-radius:0}
+.logchart .canvas>div:hover{background:var(--sub)}
+.logchart .plane{margin-top:10px}
+.logwork{flex:1;min-height:0;display:grid;grid-template-columns:100%;grid-template-rows:100%;container-type:inline-size}
+.logwork.dockb{grid-template-columns:minmax(0,1fr) 1px minmax(350px,var(--size,35%))}
+.logwork.dockc{grid-template-rows:minmax(0,1fr) 1px minmax(220px,var(--size,48%))}
+.dockc #splitter{cursor:row-resize}.dockc #splitter:after{inset:-4px 0}
+.logpage .resultbar{gap:15px}.logpage .resultbar strong{font-size:14px;font-weight:600}
+.logpage .resultbar button{font-size:13px}
+.logwork table{table-layout:fixed;min-width:600px}
+.logwork th.lt{width:144px}.logwork th.ll{width:90px}.logwork th.ls{width:146px}.logwork th.lid{width:62px;text-align:center;padding-left:0}
+.logwork .entry td{overflow:hidden;text-overflow:ellipsis;border-color:var(--logline)}
+.logwork .entry td:first-child{color:var(--muted)}
+.logwork .entry td:nth-last-child(2) button{display:block;max-width:100%;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;text-align:left;font:13px/1.5 var(--font-mono);letter-spacing:-.02em}
+.logwork .wrapped .entry td:nth-last-child(2) button{white-space:normal;overflow-wrap:anywhere;padding-block:6px}
+.logwork .entry.current{background:var(--soft)}
+.logwork .entry td:last-child{padding-left:0;text-align:center}
+.logwork .entry .mini{margin:auto;color:var(--accent)}
+.logwork .logdetail{overflow:auto;white-space:normal;color:var(--fg);font-size:14px;cursor:auto;border-top:1px solid var(--edge);background:var(--bg)}
+.logwork .expanded{padding:0!important;white-space:normal}
+.logdetail .dhead{padding:14px 19px 8px;gap:12px}.dhead b{font-weight:500}
+.dmsg{display:flex;flex-direction:column;gap:8px;padding:0 19px 7px}
+.dmsg code{font:14px/1.45 var(--font-mono);overflow-wrap:anywhere}
+.dmsg span,.context span{color:var(--muted);font-size:12px}
+.logdetail .spanTabs{padding-inline:19px;gap:18px}
+.logdetail .spanTabs button{font-size:13px}
+.dcontent{padding:0 19px 16px}
+.dcontent dl{display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:15px;row-gap:9px;font:12px/1.5 var(--font-mono);margin:16px 0}
+.dcontent dd,.dcontent dt{margin:0;overflow-wrap:anywhere}
+.dcontent dt{color:var(--muted)}
+.dcontent pre{font:12px/1.5 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.context{padding-top:14px;border-top:1px solid var(--edge)}
+.context h3{font:600 13px Inter;margin:0 0 9px}
+.gothere{color:var(--accent);width:100%;font-size:13px;font-weight:500;margin:0 0 6px}
+:is(.docka,.dockc) .logdetail{display:grid;grid-template-columns:310px minmax(0,1fr);grid-template-rows:46px 1fr;align-content:start}
+:is(.docka,.dockc) .dmsg{grid-area:2/1}
+:is(.docka,.dockc) .spanTabs{grid-area:1/2}
+:is(.docka,.dockc) .dcontent{grid-area:2/2;display:flex;gap:30px}
+:is(.docka,.dockc) .dcontent section:first-child{flex:1}
+:is(.docka,.dockc) .context{width:220px;border:0}
+:is(.docka,.dockc) .dcontent dl{row-gap:5px;margin:12px 0 0}
+.docka .logdetail{background:var(--sub)}
+@media(max-width:1300px){.logwork th.lt{width:127px}.logwork th.ll{width:78px}.logwork th.ls{width:123px}.logwork th.lid{width:56px}.logwork.dockb{grid-template-columns:minmax(0,1fr) 1px minmax(330px,var(--size,36%))}}
+@media(max-width:1000px){.logwork.dockb{grid-template-columns:100%;grid-template-rows:minmax(0,1fr) 1px minmax(220px,48%)}.logwork .logdetail{display:block}.logwork .logdetail .dcontent{display:block}.legend{gap:8px}.logchart .canvas{gap:1px}}
+@media(max-width:740px){.logwork{min-height:520px}.logchart{padding-inline:12px}.legend{flex-wrap:wrap}.legend strong{width:100%}.logchart .times span:nth-child(even){display:none}.logpage .resultbar{gap:10px}.logwork.none{min-height:350px}.logwork .resultTable{min-height:0}.logwork .logdetail .dcontent dl{grid-template-columns:1fr 1fr}.logpage .resultbar strong{display:none}}
+.logwork .entry small{display:none}
+.logwork .context span{display:flex;flex-wrap:wrap;gap:3px;align-items:center}
+.logwork .context code{font-size:11px}
+.logwork .entry td .sev{gap:5px}
+@media(max-width:740px){
+.logwork table{min-width:100%}
+.logwork .entry small{display:block;color:var(--muted);font:11px Inter;padding:3px 0}
+.logwork .entry td:nth-last-child(2) button{font-size:12px;padding-block:3px}
+.logwork .entry td:first-child,.logwork th.lt,.logwork th.ls,.logwork table:has(.ls) .entry td:nth-last-child(3){display:none}
+.logwork .entry td:nth-child(2),.logwork th.ll{padding-left:10px}
+.logwork .entry td:last-child,.logwork th.lid{width:43px;padding:0 5px}
+.logwork.dockb,.logwork.dockc{min-height:440px;grid-template-rows:185px 1px auto}
+.logwork .entry .sev{font-size:12px}
+.logchart .canvas{height:45px}
+.logpage .logchart{padding-block:6px}
+.logpage .legend{gap:5px}
+.logpage .legend strong{font-size:13px}
+.logwork .dhead{padding-block:5px}
+.logwork .dmsg code{font-size:13px}
+}

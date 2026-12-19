@@ -7,6 +7,7 @@
 //! starts with one of the capture's handler prefixes are kept; authentication
 //! middleware and background work run outside those spans.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use tracing::field::{Field, Visit};
@@ -21,6 +22,8 @@ static INSTALLED: OnceLock<&'static StatementCapture> = OnceLock::new();
 pub struct StatementCapture {
     /// Span-name prefixes whose statements are kept.
     handlers: &'static [&'static str],
+    /// Dispatches inside the selected request spans, before stream consumption.
+    submissions: AtomicUsize,
     /// Statements recorded since the last take.
     log: Mutex<Vec<(String, String)>>,
 }
@@ -37,12 +40,20 @@ impl StatementCapture {
         INSTALLED.get_or_init(|| {
             let capture: &'static Self = Box::leak(Box::new(Self {
                 handlers,
+                submissions: AtomicUsize::new(0),
                 log: Mutex::default(),
             }));
             tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture))
                 .expect("install the handler statement capture");
             capture
         })
+    }
+
+    /// Drain Gate dispatches made under the same handler selection as SQLx.
+    /// An abandoned response still counts once its query was submitted.
+    #[must_use]
+    pub fn take_submissions(&self) -> usize {
+        self.submissions.swap(0, Ordering::Relaxed)
     }
 
     /// Takes the statements recorded since the last call.
@@ -71,6 +82,26 @@ impl<S> tracing_subscriber::Layer<S> for &'static StatementCapture
 where
     S: tracing::Subscriber + for<'a> LookupSpan<'a>,
 {
+    /// Observe the dispatch span, before the first poll of the Oracle future.
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::Id,
+        ctx: Context<'_, S>,
+    ) {
+        if attrs.metadata().name() == "bifrost.gate.query"
+            && ctx.span_scope(id).is_some_and(|mut scope| {
+                scope.any(|span| {
+                    self.handlers
+                        .iter()
+                        .any(|prefix| span.name().starts_with(prefix))
+                })
+            })
+        {
+            self.submissions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
         /// The statement text of one sqlx event: the full SQL when sqlx
         /// abbreviated it, else its summary.

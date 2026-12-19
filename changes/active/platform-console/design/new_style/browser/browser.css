@@ -1,0 +1,83 @@
+.browser{--gap:20px;--sep:color-mix(in srgb,var(--edge) 75%,var(--bg))}
+.browser .toolbar .controls{padding-block:10px}
+.browser .top,.rtabs,.ranktitle,.dhead,.metarow,.eventrow,.readingValue,.browser .goto,.browser .bad,.frame{display:flex;align-items:center;gap:9px}
+.browser small,.browser .muted,.metarow,.footnote,.groupmsg,.rbody p,.ranktitle>span{color:var(--muted);font-size:12px;font-weight:400}
+.browser .window{padding-left:5px}
+.rtabs,.ranktitle,.dhead{height:44px;padding:0 var(--gap);border-bottom:1px solid var(--edge);flex:none}
+.rtabs{gap:24px}
+.rtabs button,.ranktitle button:not(.tag,.goto){height:100%;border-radius:0;border-bottom:2px solid transparent;color:var(--muted);font-weight:500}
+.rtabs button.chosen,.ranktitle button.chosen:not(.tag,.goto){border-color:currentColor;color:var(--accent)}
+.rtabs button:hover,.ranktitle button:hover{color:var(--accent)}
+.rtabs small{padding:3px 8px;background:var(--sub);border-radius:5px}
+.rumperf,.records{display:flex;flex:1;min-height:0;flex-direction:column;min-width:0}
+.vitals{position:relative;display:grid;padding:16px var(--gap) 10px;gap:14px;flex:none;border-bottom:1px solid var(--edge)}
+.vital{display:grid;grid-template-columns:205px minmax(0,1fr);gap:18px;align-items:start}
+.vitalhead{display:grid;gap:1px;line-height:1.34}
+.vitalhead b{font-size:13px;font-weight:600;cursor:help}
+.vitalhead span,.vticks,.vaxis{font-size:12px;color:var(--muted)}
+.vitalhead strong{font-size:20px;letter-spacing:-.025em;font-weight:600}
+.vgraph{position:relative;cursor:crosshair;height:60px;background:linear-gradient(var(--sep) 1px,transparent 1px) 0 0/100% 50%;border-bottom:1px solid var(--edge)}
+.vgraph svg{position:absolute;inset:0;width:100%;height:100%}
+.vgraph i{position:absolute;top:0;bottom:0;background:var(--muted);width:1px}
+.vaxis{position:absolute;right:calc(100% + 8px);top:-6px;bottom:-5px;white-space:nowrap;display:flex;flex-direction:column;justify-content:space-between;text-align:right}
+.vticks{display:flex;justify-content:space-between;margin-top:6px}
+#vtip{position:absolute;top:14px;width:198px;pointer-events:none;z-index:3;background:var(--fg);color:var(--bg);padding:10px 14px;border-radius:6px;font-size:13px;line-height:1.7}
+.studya .vitals{grid-template-columns:repeat(3,minmax(0,1fr));gap:0;padding:18px 0 16px}
+.studya .vital{display:block;padding:0 var(--gap);border-right:1px solid var(--edge)}
+.studya .vital:last-of-type{border:0}
+.studya .vitalhead{grid-template-columns:auto 1fr;align-items:center}
+.studya .vitalhead strong{grid-column:1/3;grid-row:2;font-size:25px}
+.studya .vitalhead small{grid-column:2;grid-row:1;text-align:right}
+.studya .vitalbody{margin:14px 0 0 54px}
+.studya .vgraph{height:124px}
+.dual{display:grid;grid-template-columns:1.08fr 1fr;min-height:0;flex:1}
+.dual section{min-width:0;display:flex;flex-direction:column}
+.dual section:first-child{border-right:1px solid var(--edge)}
+.ranktitle{gap:16px;font-size:13px}
+.ranktitle b,.dhead b{font-weight:600;font-size:14px}
+.browser .resultTable{font-variant-numeric:tabular-nums}
+.browser .resultTable :is(td,th):not(:first-child){text-align:right}
+.browser .resultTable td{font-size:13px;border-color:var(--sep)}
+.browser .resultTable th{border-top:none}
+.browser .resultTable td code{font-size:12px}
+.browser .resultTable .bad,.readingValue{justify-content:end;gap:5px}
+.browser .resultTable .goto,.browser .goto,.clickrow button{color:var(--accent);font-weight:500}
+.browser .goto:hover,.clickrow button:hover{text-decoration:underline}
+.browser .readingValue i{width:clamp(48px,8vw,125px);background:var(--sub);border-radius:2px;margin-right:6px}
+.browser .readingValue em{display:block;height:5px;border-radius:2px;background:var(--bar)}
+.browser .readingValue small{min-width:46px;text-align:right}
+.browser .dual .readingValue :is(i,small){display:none}
+.browser .dual :is(td,th){padding-inline:8px}
+.browser .dual :is(td,th):first-child{padding-left:var(--gap)}
+.browser .dual :is(td,th):last-child{padding-right:var(--gap)}
+.ranking tbody tr:not(:has(.goto)){cursor:default}
+.browser .ranktitle button:disabled{opacity:.4}
+.rwork{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:100%;flex:1;min-height:0}
+.rwork.show{grid-template-columns:minmax(0,1fr) 1px minmax(385px,var(--size,38%))}
+.browser.below .rwork.show{grid-template-columns:100%;grid-template-rows:minmax(0,1fr) 1px minmax(240px,var(--size,43%))}
+.browser .selectedRow{background:var(--soft)}
+.rdetail{min-width:0;overflow:auto}
+.dhead,.metarow{position:sticky;top:0;z-index:1;background:var(--bg)}
+.metarow{top:44px;padding:10px 18px;background:var(--sub);justify-content:space-between;gap:6px;flex-wrap:wrap}
+.eventlist{padding:7px 18px 18px}
+.eventrow{position:relative;min-height:44px;font-size:13px;border-bottom:1px solid var(--sep);gap:10px}
+.eventrow>code,.frame small{font-size:12px;color:var(--muted)}
+.eventrow>svg{color:var(--s1);flex:none}
+.eventrow b{font-weight:500;margin-right:4px}
+.eventrow .goto{font-size:12px;padding:3px 0}
+.eventrow:has(.goto){padding:8px 0}
+.problemEvent b,.problemEvent>svg,.errtable svg{color:var(--bad)}
+.rbody{padding:16px 20px}
+.rbody h2{font-size:17px;margin:0 0 7px;font-weight:600;color:var(--bad)}
+.rbody>code{font-size:13px;overflow-wrap:anywhere}
+.rbody .ranktitle{padding:0;margin-top:18px;border-top:1px solid var(--edge)}
+.rbody .resolved{color:var(--good)}.rbody .pending{color:var(--warning)}
+.frame{font-size:13px;padding-block:11px;flex-wrap:wrap;border-bottom:1px solid var(--edge)}
+.frame code{font-size:12px}.frame small{flex-basis:100%}
+.footnote,.groupmsg{padding:8px var(--gap);border-block:1px solid var(--edge)}
+.errtable button{color:var(--fg);font-weight:400}
+.errtable b{color:var(--accent);font-weight:500}
+.below .eventrow .goto{display:inline-flex;margin-left:12px}
+@media(max-width:1300px){.browser{--gap:14px}.browser .resultTable :is(td,th){padding-inline:7px}.browser .dual :is(td,th){padding-inline:5px}.vital{grid-template-columns:200px minmax(0,1fr)}.rwork.show{grid-template-columns:minmax(0,1fr) 1px minmax(350px,var(--size,39%))}.browser .dual .goto svg{display:none}}
+@media(max-width:1050px){.dual{grid-template-columns:100%;overflow:auto;display:block}.dual .resultTable{flex:none}.browser .window{display:none}.studya .vticks span:nth-child(even){display:none}.rwork.show{grid-template-columns:100%;grid-template-rows:minmax(0,1fr) 1px minmax(232px,49%)}}
+@media(max-width:740px){.browser{--gap:12px}.browser .rtabs{flex-wrap:wrap;gap:7px 16px;height:auto;padding-block:7px}.rtabs button{height:32px}.rtabs .grow{display:none}.browser .top{flex-wrap:nowrap}.browser .top .muted:last-child,.browser .ranktitle small{display:none}.browser .toolbar .controls{padding-block:7px}.rumperf{min-height:555px}.vital{grid-template-columns:136px 1fr;gap:12px}.vitalhead strong{font-size:17px}.vitalhead small{font-size:11px;max-width:98px}.vgraph{height:54px}.vticks span:nth-child(even){display:none}.vaxis,.vticks{font-size:11px}.browser .readingValue i{display:none}.studya .vitals{display:flex;overflow-x:auto}.studya .vital{min-width:85%}.rwork{min-height:540px}.browser .rwork.show{min-height:650px}.browser .records .resultTable{min-height:0}.browser .ranktitle{gap:9px}.browser .rtabs small{font-size:11px}.browser .dual .resultTable{min-height:0}.browser .resultTable :is(th,td):first-child{position:sticky;left:0;background:var(--bg);z-index:1}.browser .resultTable th:first-child{z-index:2;background:var(--sub)}.browser .errtable button{flex-wrap:wrap;white-space:normal;text-align:left;max-width:180px}}

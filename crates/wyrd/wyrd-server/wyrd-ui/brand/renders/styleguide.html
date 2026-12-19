@@ -6,10 +6,10 @@
 <title>Wyrd — Evidence Thread</title>
 <link rel="icon" href="../app-icon.svg">
 <!-- Local fonts from the workbench install (`pnpm install`); no font service is contacted. -->
-<link rel="stylesheet" href="../../node_modules/@fontsource/familjen-grotesk/400.css">
-<link rel="stylesheet" href="../../node_modules/@fontsource/familjen-grotesk/600.css">
-<link rel="stylesheet" href="../../node_modules/@fontsource/familjen-grotesk/700.css">
-<link rel="stylesheet" href="../../node_modules/@fontsource/fragment-mono/400.css">
+<link rel="stylesheet" href="../../node_modules/@fontsource/inter/400.css">
+<link rel="stylesheet" href="../../node_modules/@fontsource/inter/600.css">
+<link rel="stylesheet" href="../../node_modules/@fontsource/inter/700.css">
+<link rel="stylesheet" href="../../node_modules/@fontsource/ibm-plex-mono/400.css">
 <link rel="stylesheet" href="../theme.css">
 <style>
   /* Layout only. Every colour resolves from ../theme.css; this page restates no hex. */
@@ -37,7 +37,7 @@
   .btn { font: 600 14px var(--font-sans); min-height: 40px; padding: 0 16px; border-radius: var(--r); border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
   .btn:hover { background: var(--surface-hover); }
   .btn:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid var(--declare); outline-offset: 2px; }
-  .btn.primary { background: var(--declare); border-color: var(--declare); color: var(--declare-ink); }
+  .btn.primary { background: var(--declare-fill); border-color: var(--declare-fill); color: var(--declare-ink); }
   .btn.secondary { background: var(--surface-2); }
   .btn:disabled { color: var(--muted); background: var(--surface-2); cursor: not-allowed; }
   a { color: var(--declare); }
@@ -76,7 +76,7 @@
   .step.evidence .node i { background: var(--evidence); border-color: var(--evidence-ink); }
   .step .body { padding: 8px 0 12px; }
   .step .kind { font: 12px var(--font-mono); color: var(--muted); }
-  .kind .tag { color: var(--declare); } .observe .kind .tag { color: var(--observe); } .judgment .kind .tag { color: var(--danger); }
+  .kind .tag { color: var(--declare); } .observe .kind .tag { color: var(--observe-text); } .judgment .kind .tag { color: var(--danger); }
 </style>
 </head>
 <body>
@@ -94,8 +94,8 @@
     <h2>Type</h2>
     <div class="panel">
       <div style="font-size:30px;font-weight:700">Verify the exact version</div>
-      <p style="margin:6px 0">Familjen Grotesk carries interface, navigation, headings, and reading.</p>
-      <div class="mono">Fragment Mono · card_model_02 · v11 · 2026-09-24T15:20:18Z · 4.21s</div>
+      <p style="margin:6px 0">Inter carries interface, navigation, headings, and reading.</p>
+      <div class="mono">IBM Plex Mono · card_model_02 · v11 · 2026-09-24T15:20:18Z · 4.21s</div>
     </div>
 
     <h2>Actions and inputs</h2>

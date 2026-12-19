@@ -21,7 +21,7 @@ export function loadPalette() {
   return JSON.parse(readFileSync(join(here, 'palette.json'), 'utf8'));
 }
 
-// Evidence Thread faces: DM Sans for interface and reading, JetBrains Mono for
+// Evidence Thread faces: Inter for interface and reading, IBM Plex Mono for
 // machine-shaped values, and Caprasimo for the Wyrd wordmark only.
 const FONT_KEYS = ['sans', 'mono', 'wordmark'];
 const HEX = /^#[0-9A-Fa-f]{6}$/;
@@ -168,15 +168,14 @@ function workbenchCss({ modes, scale, tokens }) {
 
 /**
  * Docs: the same tokens under the docs site's [data-theme] selector. Light also
- * covers bare :root as the no-JS default. Fonts are mode-independent.
+ * covers bare :root as the no-JS default. The docs stylesheet owns its reading faces.
  */
-function docsCss({ modes, scale, tokens }) {
-  const fonts = `:root {\n  /* fonts */\n${fontLines(scale).join('\n')}\n}`;
+function docsCss({ modes, tokens }) {
   const modeBlocks = modes.map((mode) => {
     const selector = mode === 'light' ? ':root,\n:root[data-theme="light"]' : `:root[data-theme="${mode}"]`;
     return `${selector} {\n${tokenLines(tokens, mode).join('\n')}\n}`;
   });
-  return [BANNER, '', fonts, '', ...modeBlocks, ''].join('\n');
+  return [BANNER, '', ...modeBlocks, ''].join('\n');
 }
 
 /** wyrd-ai-ui: the workbench tokens without the Tailwind mapping, for any host page. */
@@ -199,11 +198,11 @@ const BANNER = [
 /**
  * One Wyrd mark SVG. `mode` is `light`, `dark`, or `adaptive`; adaptive follows
  * the viewer's color scheme and is used where the embedding page cannot pass a
- * mode (favicons, the README). Wings are the Declare fill, the spine is Retained Evidence,
+ * mode (favicons, the README). Wings are plum, the spine is Retained Evidence,
  * and the outline is Ink on light and Canvas on dark.
  */
 function markSvg({ tokens }, mode, size) {
-  const colors = (m) => ({ wing: tokens['--declare-fill'][m], line: m === 'light' ? tokens['--text'][m] : tokens['--bg'][m] });
+  const colors = (m) => ({ wing: tokens['--declare'][m], line: m === 'light' ? tokens['--text'][m] : tokens['--bg'][m] });
   const spine = tokens['--evidence'].light;
   const dims = size ? ` width="${size}" height="${size}"` : '';
   const lines = [`<svg xmlns="http://www.w3.org/2000/svg"${dims} viewBox="0 0 100 100" role="img" aria-label="Wyrd">`, '  <title>Wyrd</title>'];

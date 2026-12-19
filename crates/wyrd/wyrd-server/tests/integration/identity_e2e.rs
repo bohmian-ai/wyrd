@@ -188,7 +188,10 @@ async fn card_write_status(srv: &WyrdTestServer, jwt: &str, label: &str) -> Stat
         jwt,
         Request::builder()
             .method(Method::POST)
-            .uri("/v1/cards")
+            .uri(format!(
+                "/v1/tenants/{}/cards",
+                srv.pg_fixture().tenant_slug()
+            ))
             .header(header::CONTENT_TYPE, "application/json")
             .header("Idempotency-Key", name)
             .body(Body::from(body.to_string()))
@@ -1547,7 +1550,8 @@ async fn callback_reply_with(
     let mut request = Request::builder()
         .method(Method::GET)
         .uri(format!("/auth/callback?{query}"))
-        .header("x-forwarded-host", PUBLIC_HOST);
+        .header(header::ACCEPT, "text/html")
+        .header("x-forwarded-host", "untrusted.invalid");
     if let Some(binding) = binding {
         request = request.header(header::COOKIE, format!("{LOGIN_COOKIE}={binding}"));
     }
@@ -1560,6 +1564,15 @@ async fn callback_reply_with(
         .await
         .expect("auth call completes");
     let status = response.status();
+    if status.is_redirection() || status.is_client_error() {
+        assert!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .is_some_and(|v| v == "no-store"),
+            "callback {status} must prevent private response caching"
+        );
+    }
     let location = response
         .headers()
         .get(header::LOCATION)
@@ -2270,6 +2283,58 @@ async fn post_refresh(srv: &WyrdTestServer, refresh_token: &str) -> (StatusCode,
     .await
 }
 
+/// Device login and token renewal identify the same workspace before any product call.
+///
+/// # Panics
+/// Panics if either response omits the fixture workspace or changes its field.
+#[tokio::test]
+#[ignore = "requires the Keycloak and Dex identity lane"]
+async fn console_grant_and_refresh_workspace() {
+    let keycloak = OidcIssuerFixture::connect(&keycloak_issuer()).await;
+    let srv = Box::pin(human_server()).await;
+
+    let token_body = human_login(
+        &srv,
+        &keycloak,
+        PUBLIC_HUMAN_CLIENT,
+        "alice",
+        "alice-password",
+    )
+    .await;
+    let refresh = token_body["refresh_token"].as_str().expect("refresh token");
+    let (status, renewed) = post_refresh(&srv, refresh).await;
+    assert_eq!(status, StatusCode::OK);
+    let grants = [&token_body, &renewed].map(|reply| {
+        let grant: wyrd_spec::auth::TokenResponse =
+            serde_json::from_value(reply.clone()).expect("typed token");
+        serde_json::to_value(grant).expect("wire fields")
+    });
+    for reply in &grants {
+        assert_eq!(reply["tenant"], FIXTURE_TENANT_SLUG);
+    }
+    super::pg_principal_roles::assert_saved_workspace(
+        &srv,
+        serde_json::from_value(renewed.clone()).expect("renewed login"),
+    )
+    .await;
+    for reply in [&token_body, &renewed] {
+        let slug = reply["tenant"].as_str().expect("workspace key");
+        let token = reply["access_token"].as_str().expect("bearer");
+        let response = srv
+            .oneshot_authenticated(
+                token,
+                Request::builder()
+                    .uri(format!("/v1/tenants/{slug}/cards/inventory"))
+                    .body(Body::empty())
+                    .expect("inventory"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    srv.shutdown().await.expect("shutdown");
+}
+
 /// Revoking a human retires the session's refresh authority immediately.
 ///
 /// A human session holds a short-lived access token and a refresh token. This
@@ -2335,7 +2400,8 @@ async fn revoking_a_human_kills_the_session_refresh_authority() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!(
-                    "/v1/principals/{}/revoke",
+                    "/v1/tenants/{}/principals/{}/revoke",
+                    srv.pg_fixture().tenant_slug(),
                     principal_id_of(&access_token)
                 ))
                 .header(header::CONTENT_TYPE, "application/json")

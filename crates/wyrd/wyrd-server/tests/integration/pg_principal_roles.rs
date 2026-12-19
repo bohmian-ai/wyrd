@@ -618,6 +618,24 @@ async fn exact_card_grants_must_name_a_registered_version_of_their_family() {
             json!({ "card": { "family": { "kind": "Service", "name": "ex-unreleased" } } }),
         ),
     ] {
+        let name = format!("provision-{}", case.replace(' ', "-"));
+        let (status, created) = send(
+            &server,
+            &admin_jwt,
+            Method::POST,
+            "/v1/principals",
+            Some(json!({"name": name, "assignments":[{"role":"viewer","scope":scope}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{case}");
+        let id = created["principal_id"]
+            .as_str()
+            .expect("created principal")
+            .parse()
+            .expect("uuid");
+        let effective = access(&server, &admin_jwt, id).await;
+        assert_eq!(assignments(&effective), pairs(&[("viewer", "direct")]));
+        assert_eq!(effective["grants"][0]["scope"], scope, "{case}");
         let (status, body) = send(
             &server,
             &admin_jwt,
@@ -1816,4 +1834,1035 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
     let (_, viewer_jwt) = user(&server, "pc-viewer", &["viewer"]).await;
     let (status, _) = call(&server, &viewer_jwt, Method::GET, "/v1/principals/choices").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// Read the authenticated vocabulary without changing the caller's effective grants.
+///
+/// # Panics
+/// Panics if the catalog is public, incomplete, duplicated or changes authority.
+async fn permission_catalog() -> std::collections::BTreeSet<String> {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let (id, jwt) = user(&server, "catalog-admin", &["admin"]).await;
+    let path = format!(
+        "/v1/tenants/{}/principals/{id}/access",
+        server.pg_fixture().tenant_slug()
+    );
+    let (status, before) = call(&server, &jwt, Method::GET, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        before["grants"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    );
+    let response = server
+        .oneshot(
+            Request::builder()
+                .uri("/v1/access/permissions")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let (status, body) = call(&server, &jwt, Method::GET, "/v1/access/permissions").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, after) = call(&server, &jwt, Method::GET, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["grants"], after["grants"]);
+    let entries = body
+        .as_array()
+        .or_else(|| body.as_object()?.values().find_map(Value::as_array))
+        .expect("catalog entries");
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in entries {
+        let resource = entry["resource"].as_str().expect("operation resource");
+        let action = entry["action"].as_str().expect("operation action");
+        assert!(
+            seen.insert(format!("{resource}:{action}")),
+            "duplicate {entry}"
+        );
+        for field in ["label", "description"] {
+            assert!(
+                entry[field].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{entry}"
+            );
+        }
+        let fields = entry.as_object().expect("operation");
+        assert!(
+            fields.iter().any(|(key, value)| key.contains("scope")
+                && value
+                    .as_array()
+                    .is_some_and(|names| !names.is_empty() && names.iter().all(Value::is_string))),
+            "{entry}"
+        );
+        assert!(
+            fields
+                .iter()
+                .any(|(key, value)| key.contains("custom") && value.is_boolean()),
+            "{entry}"
+        );
+    }
+    server.shutdown().await.expect("server shuts down");
+    seen
+}
+
+/// Every concrete built-in operation can be discovered separately.
+///
+/// # Panics
+/// Panics if a named read or an operation used by a built-in role is missing.
+#[tokio::test]
+async fn console_permission_catalog() {
+    let seen = permission_catalog().await;
+    for key in ["cards:read", "executions:read", "audit:read"] {
+        assert!(seen.contains(key), "missing {key}");
+    }
+    for role in wyrd_runtime::builtin_roles::BUILTIN_ROLES {
+        for op in role.operations {
+            if op.resource == wyrd_spec::auth::Resource::Wildcard {
+                continue;
+            }
+            let resource = op.resource.as_str().expect("single resource");
+            let action = op.action.as_str().expect("single action");
+            assert!(
+                seen.contains(&format!("{resource}:{action}")),
+                "{} needs {resource}:{action}",
+                role.name
+            );
+        }
+    }
+}
+
+/// Delivery permissions replace standalone activation and operator operations.
+///
+/// # Panics
+/// Panics when a retired operation remains or a delivery grant is missing.
+#[tokio::test]
+async fn console_delivery_permissions() {
+    let seen = permission_catalog().await;
+    for key in &seen {
+        assert!(
+            !key.starts_with("operators:") && !key.starts_with("triggers:"),
+            "{key}"
+        );
+    }
+    for operation in [
+        "destinations:read",
+        "destinations:write",
+        "destinations:invoke",
+        "connections:read",
+        "connections:write",
+        "connections:use",
+    ] {
+        assert!(seen.contains(operation), "missing {operation}");
+    }
+}
+
+/// Measure the eight existing reads before composing the workspace overview.
+///
+/// # Panics
+/// Panics if a route refuses the administrator, loses its response, or the
+/// capture misses a known read or detects additional product statements.
+#[tokio::test]
+async fn console_overview_owner_costs() {
+    let operations = [
+        ("access/counts", 2),
+        ("principals/users/invitations", 2),
+        ("identity/oidc/connections", 1),
+        ("identity/login-policy", 3),
+        ("admin/gateway/views/deployments", 2),
+        ("admin/gateway/views/controls", 3),
+        ("bifrost/expiration", 1),
+        ("integrations/github", 1),
+    ];
+    let capture = wyrd_testing::StatementCapture::installed(&[
+        "read_access_counts",
+        "list_user_invitations",
+        "list_connections",
+        "read_login_policy",
+        "deployments_view",
+        "controls_view",
+        "bifrost.expiration.list",
+        "get_connection",
+    ]);
+    let github = wyrd_testing::github::GithubAppMock::start().expect("GitHub starts");
+    let server = WyrdTestServer::builder()
+        .with_github_app_for_test(&github)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let (_, jwt) = user(&server, "overview-admin", &["admin"]).await;
+    let mut names = Vec::new();
+    let mut recipients = Vec::new();
+    for count in [1, 50] {
+        for i in names.len()..count {
+            if i != 0 {
+                user(&server, &format!("overview-member-{i}"), &["viewer"]).await;
+            }
+            let name = format!("overview-{i:02}");
+            let (status, deployment) = send(&server,&jwt,Method::PUT,
+                &format!("/v1/admin/gateway/provider-deployments/{name}"),
+                Some(json!({"name": name,"adapter":"openai","auth":"none","capabilities":["chat_completions"]}))).await;
+            assert_eq!(status, StatusCode::OK, "{deployment}");
+            names.push(name);
+        }
+        let next: Vec<_> = (recipients.len()..count)
+            .map(|i| format!("person{i:02}@example.test"))
+            .collect();
+        for batch in next.chunks(10) {
+            let (status, _) = send(
+                &server,
+                &jwt,
+                Method::POST,
+                "http://localhost/v1/principals/users/invitations",
+                Some(json!({"recipients":batch,"assignments":[{"role":"viewer","scope":"all"}]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+        }
+        recipients.extend(next);
+        for (path, expected) in operations {
+            capture.take();
+            let uri = format!("http://localhost/v1/{path}");
+            let (status, body) = call(&server, &jwt, Method::GET, &uri).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert!(
+                body.as_object().is_some_and(|fields| !fields.is_empty()),
+                "{path}: {body}"
+            );
+            if path == "access/counts" {
+                assert_eq!(body["people"]["active"], count, "{body}");
+            }
+            if path == "principals/users/invitations" {
+                let mut returned: Vec<_> = body["invitations"]
+                    .as_array()
+                    .expect("pending invitations")
+                    .iter()
+                    .map(|invite| invite["recipient"].as_str().expect("recipient"))
+                    .collect();
+                returned.sort_unstable();
+                assert_eq!(returned, recipients);
+            }
+            if path.starts_with("admin/gateway/") {
+                let returned: Vec<_> = body["deployments"]
+                    .as_array()
+                    .expect("deployments")
+                    .iter()
+                    .map(|row| {
+                        if path.ends_with("controls") {
+                            &row["name"]
+                        } else {
+                            &row["deployment"]["name"]
+                        }
+                    })
+                    .map(|name| name.as_str().expect("deployment name"))
+                    .collect();
+                assert_eq!(returned, names, "{path}");
+            }
+            let statements = capture.take();
+            let reads = statements
+                .iter()
+                .filter(|(_, sql)| {
+                    let verb = sql
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_uppercase();
+                    !matches!(
+                        verb.trim_end_matches(';'),
+                        "BEGIN" | "COMMIT" | "ROLLBACK" | "SET"
+                    )
+                })
+                .count();
+            assert_eq!(reads, expected, "{path}: {statements:#?}");
+        }
+    }
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// The tenant route resolves one real subject and no legacy or foreign mount can return it.
+///
+/// # Panics
+/// Panics if the directory does not select the authenticated tenant exclusively.
+#[tokio::test]
+async fn console_tenant_directory_cutover() {
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let slug = server.pg_fixture().tenant_slug();
+    let (_, user_token) = user(&server, "directory-admin", &["admin"]).await;
+    let (id, service_token) = service(&server, "directory-subject", &["admin"]).await;
+    server
+        .seed_tenant("foreign-directory")
+        .await
+        .expect("tenant");
+    let (_, restricted) = service(&server, "directory-denied", &[]).await;
+    let mut mismatches = Vec::new();
+    let (status, denied) = call(
+        &server,
+        &restricted,
+        Method::GET,
+        &format!("/v1/tenants/{slug}/principals?name=directory-subject"),
+    )
+    .await;
+    if status != StatusCode::FORBIDDEN || denied.to_string().contains(&id.to_string()) {
+        mismatches.push(("restricted", "own", status));
+    }
+    for (audience, jwt) in [("human", user_token), ("service", service_token)] {
+        for (mount, prefix) in [
+            ("own", format!("/v1/tenants/{slug}")),
+            ("other", "/v1/tenants/foreign-directory".to_owned()),
+            ("legacy", "/v1".to_owned()),
+        ] {
+            let uri = format!("{prefix}/principals?name=directory-subject");
+            let (status, page) = call(&server, &jwt, Method::GET, &uri).await;
+            let expected = match mount {
+                "own" => {
+                    status == StatusCode::OK
+                        && page["principals"].as_array().is_some_and(|rows| {
+                            rows.len() == 1 && rows[0]["principal_id"] == id.to_string()
+                        })
+                }
+                "legacy" => status == StatusCode::NOT_FOUND,
+                _ => status.is_client_error() && !page.to_string().contains(&id.to_string()),
+            };
+            if !expected {
+                mismatches.push((audience, mount, status));
+            }
+        }
+    }
+    let (_, admin) = user(&server, "cards-route", &["admin"]).await;
+    for (actor, token, path, expected) in [
+        (
+            "owner",
+            &admin,
+            format!("/v1/tenants/{slug}/cards/inventory"),
+            StatusCode::OK,
+        ),
+        (
+            "denied",
+            &restricted,
+            format!("/v1/tenants/{slug}/cards/inventory"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "retired",
+            &admin,
+            "/v1/cards/inventory".to_owned(),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, body) = call(&server, token, Method::GET, &path).await;
+        if status != expected || body["counts"].is_array() != (expected == StatusCode::OK) {
+            mismatches.push((actor, "cards", status));
+        }
+    }
+    let (status, body) = call(
+        &server,
+        &admin,
+        Method::GET,
+        "/v1/tenants/foreign-directory/cards/inventory",
+    )
+    .await;
+    if !status.is_client_error() || body["counts"].is_array() {
+        mismatches.push(("foreign", "cards", status));
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Run the shared client's first two product reads against a real listener.
+/// The caller supplies no route key or preconstructed request path.
+///
+/// # Panics
+/// Panics if the authenticated inventory cannot be read or changes between calls.
+async fn concurrent_inventories(origin: &str, credential: &str) {
+    use wyrd_client::{WyrdClient, cards::Cards, config::ClientConfig, environment::Environment};
+    let mut config = ClientConfig::from_environment(
+        Environment::from([]),
+        &wyrd_client::GlobalConfig::default(),
+        Some(origin),
+        None,
+    );
+    config.credential = Some(SecretString::from(credential.to_owned()));
+    let client = WyrdClient::with_config(config).expect("client resolves the supplied credential");
+    let read = async || {
+        let cards = Cards::connect_with(&client).await.expect("authenticated");
+        cards.inventory().await.expect("inventory")
+    };
+    let (first, second) = tokio::join!(read(), read());
+    assert_eq!(first, second);
+    assert_eq!(read().await, first, "warm inventory changed");
+}
+
+/// Observe real production requests at ingress without changing their URI or body.
+struct TransportListener {
+    /// Loopback public origin.
+    origin: String,
+    /// Request paths in arrival order, without credentials or query strings.
+    paths: tokio::sync::mpsc::UnboundedReceiver<String>,
+    /// Completion of a non-product request, with no token or response body retained.
+    responses: tokio::sync::mpsc::UnboundedReceiver<(StatusCode, bool, bool)>,
+    /// Release a discovery reply after checking for premature product requests.
+    release: std::sync::Arc<tokio::sync::Notify>,
+    /// Signal graceful shutdown.
+    stop: tokio_util::sync::CancellationToken,
+    /// The actual HTTP server task.
+    serving: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl TransportListener {
+    /// Bind the application's complete router on a fresh origin.
+    ///
+    /// # Panics
+    /// Panics when loopback is unavailable.
+    async fn start(server: &WyrdTestServer) -> Self {
+        Self::observe(server, None).await
+    }
+
+    /// Hold a real authenticated response when a bearer and workspace are supplied.
+    ///
+    /// # Panics
+    /// Panics if the listener cannot bind.
+    async fn observe(server: &WyrdTestServer, expected: Option<(&str, &str)>) -> Self {
+        use axum::middleware::{Next, from_fn};
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+        use tracing::Instrument as _;
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (completed, responses) = tokio::sync::mpsc::unbounded_channel();
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let expected = expected.map(|(jwt, slug)| (format!("Bearer {jwt}"), slug.to_owned()));
+        let router = wyrd_server::build_router(server.state().clone()).layer(from_fn(
+            move |request: Request<Body>, next: Next| {
+                let tx = tx.clone();
+                let completed = completed.clone();
+                let gate = gate.clone();
+                let expected = expected.clone();
+                async move {
+                    let path = request.uri().path().to_owned();
+                    let span = if path == "/auth/token" {
+                        tracing::info_span!("transport.grant")
+                    } else if path.ends_with("/cards/inventory") {
+                        tracing::info_span!("transport.product")
+                    } else {
+                        tracing::info_span!("transport.lookup")
+                    };
+                    let check = expected.filter(|_| {
+                        !path.ends_with("/cards/inventory") && path != "/v1/transport-control"
+                    });
+                    let authenticated = check.as_ref().is_some_and(|(token, _)| {
+                        request
+                            .headers()
+                            .get("x-wyrd-access-token")
+                            .is_some_and(|v| v == token.as_str())
+                    });
+                    tx.send(path).expect("receiver is live");
+                    let response = next.run(request).instrument(span).await;
+                    let Some((_, slug)) = check else {
+                        return response;
+                    };
+                    let (parts, body) = response.into_parts();
+                    let bytes = to_bytes(body, 1 << 20)
+                        .await
+                        .expect("bounded identity response");
+                    let workspace = serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .is_some_and(|v| v["tenant"] == slug);
+                    completed
+                        .send((parts.status, authenticated, workspace))
+                        .expect("observer");
+                    gate.notified().await;
+                    axum::response::Response::from_parts(parts, Body::from(bytes))
+                }
+            },
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+        let origin = format!("http://{}", listener.local_addr().expect("address"));
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(wyrd_server::serve(router.clone(), listener, stop.clone()));
+        Self {
+            origin,
+            paths: rx,
+            responses,
+            release,
+            stop,
+            serving,
+        }
+    }
+
+    /// Stop accepting connections and wait for actual HTTP shutdown.
+    ///
+    /// # Panics
+    /// Panics on listener failure or a stuck drain.
+    async fn shutdown(self) {
+        self.stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(10), self.serving)
+            .await
+            .expect("drain deadline")
+            .expect("listener task")
+            .expect("clean shutdown");
+    }
+}
+
+/// Reopen a real CLI login with no explicit tenant and observe the first request.
+///
+/// # Panics
+/// Panics if a fresh client rediscovers or misroutes the saved workspace.
+pub(super) async fn assert_saved_workspace(
+    server: &WyrdTestServer,
+    grant: wyrd_spec::auth::TokenResponse,
+) {
+    use wyrd_client::{
+        WyrdClient, cards::Cards, environment::Environment, saved_login::SavedLogin,
+    };
+    let mut listener = TransportListener::start(server).await;
+    let home = wyrd_testing::human_login::private_config_home();
+    let slug = server.pg_fixture().tenant_slug();
+    let login = SavedLogin::from_token(
+        listener.origin.clone(),
+        wyrd_spec::ids::TenantSlug::new(slug).expect("tenant"),
+        grant,
+    )
+    .expect("human login");
+    wyrd_testing::human_login::saved_logins(home.path())
+        .save(login)
+        .expect("save login");
+    let client = WyrdClient::from_environment(Environment::from([
+        ("WYRD_SERVER_URL", listener.origin.as_str()),
+        (
+            "WYRD_CONFIG_HOME",
+            home.path().to_str().expect("config path"),
+        ),
+    ]))
+    .expect("reopen");
+    Cards::connect_with(&client)
+        .await
+        .expect("saved client")
+        .inventory()
+        .await
+        .expect("inventory");
+    assert_eq!(
+        listener.paths.try_recv().expect("first request"),
+        format!("/v1/tenants/{slug}/cards/inventory")
+    );
+    assert!(listener.paths.try_recv().is_err());
+    listener.shutdown().await;
+}
+
+/// A bare bearer resolves its own workspace once, even on simultaneous first use.
+/// The mounted product handler must succeed for both human and Service credentials.
+///
+/// # Panics
+/// Panics on a missing or duplicated discovery, wrong destination or extra work.
+#[tokio::test]
+async fn console_bearer_discovery() {
+    use wyrd_testing::StatementCapture;
+
+    let capture = StatementCapture::installed(&[
+        "transport.lookup",
+        "transport.product",
+        "card_inventory_http",
+    ]);
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let slug = server.pg_fixture().tenant_slug();
+    let product = format!("/v1/tenants/{slug}/cards/inventory");
+    let (_, human) = user(&server, "route-human", &["admin"]).await;
+    let (_, machine) = service(&server, "route-machine", &["admin"]).await;
+    let pool = server.pg_fixture().superuser_pool().expect("fixture pool");
+    for size in [1, 50] {
+        if size == 50 {
+            let ids: Vec<_> = (0..49).map(|_| Uuid::now_v7()).collect();
+            sqlx::query("INSERT INTO platform.tenants (data_tenant_id,slug,display_name,status)
+                SELECT id, 'directory-' || id, 'Directory fixture', 'active' FROM unnest($1::uuid[]) AS id")
+                .bind(&ids).execute(&pool).await.expect("populate directory");
+        }
+        for bearer in [&human, &machine] {
+            let mut listener = TransportListener::observe(&server, Some((bearer, slug))).await;
+            let auth = authentication_cost(&mut listener, bearer, capture).await;
+            let origin = listener.origin.clone();
+            let reads = concurrent_inventories(&origin, bearer);
+            tokio::pin!(reads);
+            tokio::select! {
+                () = &mut reads => panic!("product completed before discovery"),
+                reply = listener.responses.recv() => assert_eq!(reply, Some((StatusCode::OK,true,true))),
+                () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no identity response"),
+            }
+            let first = listener.paths.try_recv().expect("identity read");
+            assert_eq!(first, "/auth/tenant");
+            assert!(
+                listener.paths.try_recv().is_err(),
+                "duplicate lookup or early product"
+            );
+            let lookup = directory_statement(capture.take(), &auth)
+                .expect("one directory lookup beyond authentication");
+            listener.release.notify_one();
+            reads.await;
+            for _ in 0..3 {
+                assert_eq!(listener.paths.try_recv().expect("product"), product);
+            }
+            assert!(
+                listener.paths.try_recv().is_err(),
+                "unexpected extra request"
+            );
+            assert_product_work(capture, &auth, 3);
+            if size == 50 {
+                assert_directory_plan(&server, &lookup).await;
+            }
+            listener.shutdown().await;
+        }
+    }
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Warm authority first so a cold load cannot inflate the per-request allowance.
+///
+/// # Panics
+/// Panics if the control misses the protected fallback or submits analytical work.
+async fn authentication_cost(
+    listener: &mut TransportListener,
+    jwt: &str,
+    capture: &wyrd_testing::StatementCapture,
+) -> Vec<String> {
+    let client = reqwest::Client::new();
+    let control = async || {
+        let response = client
+            .get(format!("{}/v1/transport-control", listener.origin))
+            .header("x-wyrd-access-token", format!("Bearer {jwt}"))
+            .send()
+            .await
+            .expect("control");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(capture.take_submissions(), 0);
+        capture.take()
+    };
+    let cold = control().await;
+    tracing::debug!(statements = cold.len(), "initial authentication control");
+    let warm = control().await;
+    for _ in 0..2 {
+        assert_eq!(
+            listener.paths.try_recv().expect("control"),
+            "/v1/transport-control"
+        );
+    }
+    warm.into_iter().map(|(_, sql)| sql).collect()
+}
+
+/// Accept only the authentication prefix followed by one tenant directory read.
+fn directory_statement(events: Vec<(String, String)>, auth: &[String]) -> Option<String> {
+    let mut sql: Vec<_> = events.into_iter().map(|(_, sql)| sql).collect();
+    let lookup = sql.pop()?;
+    (sql == auth && lookup.contains("platform.tenants") && lookup.contains("data_tenant_id"))
+        .then_some(lookup)
+}
+
+/// Compare concurrent reads with the authenticated miss, excluding inventory work.
+fn product_work_matches(events: &[(String, String)], auth: &[String], count: usize) -> bool {
+    let mut outside = Vec::new();
+    let mut counts = 0;
+    let mut recent = 0;
+    for (scope, sql) in events {
+        if sql.contains("platform.tenants") || sql.contains("resolve_tenant_by_slug") {
+            return false;
+        }
+        if scope != "card_inventory_http" {
+            outside.push(sql);
+        } else if sql.contains("FROM wyrd.cards") {
+            if sql.contains("GROUP BY kind") {
+                counts += 1;
+            } else if sql.contains("LIMIT") {
+                recent += 1;
+            } else {
+                return false;
+            }
+        } else if !sql.starts_with("SELECT set_config('app.current_tenant'")
+            && !matches!(sql.trim_end_matches(';'), "BEGIN" | "COMMIT")
+        {
+            return false;
+        }
+    }
+    let mut expected = auth
+        .iter()
+        .cycle()
+        .take(auth.len() * count)
+        .collect::<Vec<_>>();
+    expected.sort();
+    outside.sort();
+    counts == count && recent == count && outside == expected
+}
+
+/// Check warm requests for hidden directory work and unexpected Bifrost reads.
+///
+/// # Panics
+/// Panics on extra work or missing inventory SQL.
+fn assert_product_work(capture: &wyrd_testing::StatementCapture, auth: &[String], count: usize) {
+    assert!(product_work_matches(&capture.take(), auth, count));
+    assert_eq!(capture.take_submissions(), 0);
+}
+
+/// Exercise missing and unrelated extra statements against real SQLx events at both sizes.
+///
+/// # Panics
+/// Panics when the observer misses or misclassifies an actual query.
+#[tokio::test]
+async fn console_directory_controls() {
+    use tracing::Instrument as _;
+    use wyrd_client::{WyrdClient, cards::Cards, environment::Environment};
+    let capture = wyrd_testing::StatementCapture::installed(&[
+        "transport.lookup",
+        "transport.product",
+        "card_inventory_http",
+    ]);
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let pool = server.pg_fixture().superuser_pool().expect("pool");
+    let (_, jwt) = user(&server, "directory-control", &["admin"]).await;
+    let mut listener = TransportListener::start(&server).await;
+    let client = WyrdClient::from_environment(Environment::from([
+        ("WYRD_SERVER_URL", listener.origin.as_str()),
+        ("WYRD_ACCESS_TOKEN", &jwt),
+    ]))
+    .expect("client");
+    let cards = Cards::connect_with(&client).await.expect("authenticated");
+    cards.inventory().await.expect("warm the client route");
+    capture.take();
+    while listener.paths.try_recv().is_ok() {}
+    for size in [1, 50] {
+        for n in 1..size {
+            server
+                .seed_tenant(&format!("control-{n}"))
+                .await
+                .expect("workspace");
+        }
+        assert!(directory_statement(capture.take(), &[]).is_none());
+        let span = tracing::info_span!("transport.lookup");
+        let slug: String =
+            sqlx::query_scalar("SELECT slug FROM platform.tenants WHERE data_tenant_id = $1")
+                .bind(server.data_tenant_id().as_uuid())
+                .fetch_one(&pool)
+                .instrument(span.clone())
+                .await
+                .expect("lookup");
+        assert_eq!(slug, server.pg_fixture().tenant_slug());
+        let mut observed = capture.take();
+        let lookup = directory_statement(observed.clone(), &[]).expect("one lookup");
+        sqlx::query("SELECT current_database()")
+            .execute(&pool)
+            .instrument(span)
+            .await
+            .expect("extra work");
+        observed.extend(capture.take());
+        assert!(directory_statement(observed, &[]).is_none());
+
+        let auth = authentication_cost(&mut listener, &jwt, capture).await;
+        cards.inventory().await.expect("warm inventory");
+        assert!(
+            listener
+                .paths
+                .try_recv()
+                .expect("inventory request")
+                .ends_with("/cards/inventory")
+        );
+        assert!(listener.paths.try_recv().is_err(), "extra warm request");
+        let mut events = capture.take();
+        assert_eq!(capture.take_submissions(), 0);
+        assert!(product_work_matches(&events, &auth, 1), "{events:?}");
+        events.push(("transport.product".into(), lookup.clone()));
+        assert!(!product_work_matches(&events, &auth, 1), "extra lookup");
+        events.pop();
+        events.retain(|(scope, _)| scope != "card_inventory_http");
+        assert!(!product_work_matches(&events, &auth, 1), "missing handler");
+        if size == 50 {
+            assert_directory_plan(&server, &lookup).await;
+        }
+    }
+    listener.shutdown().await;
+    server.shutdown().await.expect("shutdown");
+}
+
+/// Explain the captured directory lookup with selective data in a rolled-back transaction.
+///
+/// # Panics
+/// Panics on a scan, sort, or a plan unrelated to the authenticated tenant.
+async fn assert_directory_plan(server: &WyrdTestServer, lookup: &str) {
+    let pool = server.pg_fixture().superuser_pool().expect("fixture pool");
+    let mut tx = pool.begin().await.expect("plan transaction");
+    let ids: Vec<_> = (0..5000).map(|_| Uuid::now_v7()).collect();
+    sqlx::query(
+        "INSERT INTO platform.tenants (data_tenant_id,slug,display_name,status)
+        SELECT id, 'plan-' || id, 'Plan fixture', 'active' FROM unnest($1::uuid[]) AS id",
+    )
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await
+    .expect("seed directory");
+    sqlx::query("ANALYZE platform.tenants")
+        .execute(&mut *tx)
+        .await
+        .expect("statistics");
+    // The captured SQL is a server statement template. Its tenant remains a bound value.
+    let plan = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("EXPLAIN {lookup}")))
+        .bind(server.data_tenant_id().as_uuid())
+        .fetch_all(&mut *tx)
+        .await
+        .expect("plan")
+        .join("\n");
+    tx.rollback().await.expect("drop plan fixture");
+    assert!(
+        plan.lines().any(|line| line.contains("Index Cond:")
+            && line.contains("data_tenant_id")
+            && line.contains(&server.data_tenant_id().as_uuid().to_string()))
+            && !plan.contains("Seq Scan")
+            && !plan.contains("Sort"),
+        "{plan}"
+    );
+}
+
+/// Observe a real query at dispatch even if its consumer never drains the body.
+///
+/// # Panics
+/// Panics when the scoped observer misses a submission or double-counts it.
+#[tokio::test]
+async fn console_transport_controls() {
+    use wyrd_client::{Bifrost, WyrdClient, environment::Environment};
+    use wyrd_spec::vala::api::BifrostQueryRequest;
+
+    let capture = wyrd_testing::StatementCapture::installed(&[
+        "transport.lookup",
+        "transport.product",
+        "card_inventory_http",
+    ]);
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let listener = TransportListener::start(&server).await;
+    let (_, jwt) = user(&server, "transport-control", &["admin"]).await;
+    let client = WyrdClient::from_environment(Environment::from([
+        ("WYRD_SERVER_URL", listener.origin.as_str()),
+        ("WYRD_ACCESS_TOKEN", &jwt),
+    ]))
+    .expect("client");
+    let reader = Bifrost::query_only(&client);
+    let request = BifrostQueryRequest {
+        sql: "SELECT COUNT(*) AS n FROM bifrost.verification.results".to_owned(),
+        params: Vec::new(),
+        deadline_ms: Some(30000),
+        profile: false,
+        row_limit: None,
+    };
+    assert_eq!(capture.take_submissions(), 0);
+    let mut stream = reader.query(&request).await.expect("control query");
+    let rows = stream
+        .next_batch()
+        .await
+        .expect("batch")
+        .expect("control row");
+    let column = rows
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .expect("integer");
+    assert_eq!(column.values().as_ref(), &[0]);
+    assert!(stream.next_batch().await.expect("terminal").is_none());
+    assert_eq!(capture.take_submissions(), 1);
+    for _ in 0..2 {
+        drop(reader.query(&request).await.expect("query before drop"));
+    }
+    assert_eq!(capture.take_submissions(), 2);
+    assert_eq!(capture.take_submissions(), 0);
+    listener.shutdown().await;
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// An exchanged key supplies its own route without a separate identity read.
+///
+/// # Panics
+/// Panics if the credential exchange and product calls are not the only requests.
+#[tokio::test]
+async fn console_machine_grant() {
+    use secrecy::ExposeSecret as _;
+    let capture = wyrd_testing::StatementCapture::installed(&[
+        "transport.lookup",
+        "transport.product",
+        "card_inventory_http",
+    ]);
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let machine = server
+        .bootstrap_service("transport-grant", &["admin"])
+        .await
+        .expect("machine");
+    let mut listener = TransportListener::start(&server).await;
+    let key = machine.api_key().expect("key").expose_secret();
+    let response = reqwest::Client::new()
+        .post(format!("{}/auth/token", listener.origin))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", key),
+            ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+        ])
+        .send()
+        .await
+        .expect("key exchange");
+    assert_eq!(response.status(), StatusCode::OK);
+    let grant: wyrd_spec::auth::TokenResponse = response.json().await.expect("typed grant");
+    assert!(grant.refresh_token.is_none());
+    assert_eq!(
+        serde_json::to_value(&grant).expect("wire grant")["tenant"],
+        server.pg_fixture().tenant_slug()
+    );
+    assert_eq!(
+        listener.paths.try_recv().expect("control grant"),
+        "/auth/token"
+    );
+    let jwt = grant.access_token.expose();
+    let auth = authentication_cost(&mut listener, jwt, capture).await;
+    concurrent_inventories(
+        &listener.origin,
+        machine.api_key().expect("key").expose_secret(),
+    )
+    .await;
+    let product = format!(
+        "/v1/tenants/{}/cards/inventory",
+        server.pg_fixture().tenant_slug()
+    );
+    assert_eq!(listener.paths.try_recv().expect("exchange"), "/auth/token");
+    for _ in 0..3 {
+        assert_eq!(listener.paths.try_recv().expect("product"), product);
+    }
+    assert!(listener.paths.try_recv().is_err(), "unnecessary discovery");
+    assert_product_work(capture, &auth, 3);
+    listener.shutdown().await;
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Failed discovery cannot send a product request or try an alternative tenant.
+///
+/// # Panics
+/// Panics if the client tries a guessed path or a fallback after refusal.
+#[tokio::test]
+async fn console_rejects_undiscoverable_bearer() {
+    use wyrd_client::{WyrdClient, cards::Cards, environment::Environment};
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let mut listener = TransportListener::observe(
+        &server,
+        Some(("not-an-issued-token", server.pg_fixture().tenant_slug())),
+    )
+    .await;
+    listener.release.notify_one();
+    let client = WyrdClient::from_environment(Environment::from([
+        ("WYRD_SERVER_URL", listener.origin.as_str()),
+        ("WYRD_ACCESS_TOKEN", "not-an-issued-token"),
+    ]))
+    .expect("client");
+    if let Ok(cards) = Cards::connect_with(&client).await {
+        assert!(cards.inventory().await.is_err());
+    }
+    assert_eq!(
+        listener
+            .responses
+            .try_recv()
+            .expect("authentication refusal"),
+        (StatusCode::UNAUTHORIZED, true, false)
+    );
+    let first = listener
+        .paths
+        .try_recv()
+        .expect("authenticated identity request");
+    assert_eq!(first, "/auth/tenant");
+    assert!(listener.paths.try_recv().is_err(), "fallback after denial");
+    listener.shutdown().await;
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// A supplied route key is sufficient, and an incorrect key cannot select another workspace.
+///
+/// # Panics
+/// Panics on extra discovery, a successful conflicting request or a misrouted read.
+#[tokio::test]
+async fn console_known_workspace() {
+    use wyrd_client::{WyrdClient, cards::Cards, environment::Environment};
+    let capture = wyrd_testing::StatementCapture::installed(&[
+        "transport.lookup",
+        "transport.product",
+        "card_inventory_http",
+    ]);
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let slug = server.pg_fixture().tenant_slug();
+    let (_, jwt) = user(&server, "known", &["admin"]).await;
+    let mut listener = TransportListener::start(&server).await;
+    let auth = authentication_cost(&mut listener, &jwt, capture).await;
+    let read = async |key: &str| {
+        let client = WyrdClient::from_environment(Environment::from([
+            ("WYRD_SERVER_URL", listener.origin.as_str()),
+            ("WYRD_ACCESS_TOKEN", jwt.as_str()),
+            ("WYRD_TENANT", key),
+        ]))?;
+        Cards::connect_with(&client).await?.inventory().await
+    };
+    read(slug).await.expect("known route");
+    assert_eq!(
+        listener.paths.try_recv().expect("product"),
+        format!("/v1/tenants/{slug}/cards/inventory")
+    );
+    assert!(listener.paths.try_recv().is_err());
+    assert_product_work(capture, &auth, 1);
+    server.seed_tenant("other-route").await.expect("other");
+    assert!(read("other-route").await.is_err());
+    if let Ok(path) = listener.paths.try_recv() {
+        assert_eq!(path, "/v1/tenants/other-route/cards/inventory");
+        assert!(
+            listener.paths.try_recv().is_err(),
+            "fallback after mismatch"
+        );
+    }
+    listener.shutdown().await;
+    server.shutdown().await.expect("shutdown");
+}
+
+/// Distinct principals on the same host cannot inherit each other's resolution.
+/// The original credential on a second origin must resolve again.
+///
+/// # Panics
+/// Panics if the new credential or origin reuses a stale route.
+#[tokio::test]
+async fn console_changed_workspace() {
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let slug = server.pg_fixture().tenant_slug();
+    let (_, first) = user(&server, "initial", &["admin"]).await;
+    let other = format!("workspace-{}", Uuid::now_v7().simple());
+    let id = server.seed_tenant(&other).await.expect("second tenant");
+    let service = server
+        .bootstrap_service_in_tenant(id, "replacement", &["admin"])
+        .await
+        .expect("service");
+    let second = server
+        .exchange_api_key(service.api_key().expect("key"))
+        .await
+        .expect("token");
+    let mut one = TransportListener::start(&server).await;
+    let mut two = TransportListener::start(&server).await;
+    for (listener, token, workspace) in [(&mut one, &first, slug), (&mut two, &first, slug)] {
+        concurrent_inventories(&listener.origin, token).await;
+        let lookup = listener.paths.try_recv().expect("lookup at new origin");
+        assert_eq!(lookup, "/auth/tenant");
+        for _ in 0..3 {
+            assert_eq!(
+                listener.paths.try_recv().expect("first credential"),
+                format!("/v1/tenants/{workspace}/cards/inventory")
+            );
+        }
+        concurrent_inventories(&listener.origin, &second).await;
+        assert_eq!(listener.paths.try_recv().expect("new credential"), lookup);
+        for _ in 0..3 {
+            assert_eq!(
+                listener.paths.try_recv().expect("replacement"),
+                format!("/v1/tenants/{other}/cards/inventory")
+            );
+        }
+        assert!(listener.paths.try_recv().is_err());
+    }
+    one.shutdown().await;
+    two.shutdown().await;
+    server.shutdown().await.expect("shutdown");
 }

@@ -1,0 +1,235 @@
+---
+id: TASK-001
+kind: implementation
+status: ready
+spec: SPEC-platform-console
+spec_revision: 4
+requirements: [RT-1, RT-2, RT-3, STORE-2, AC-1, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
+depends_on: []
+---
+
+# Connect to one Rust server
+
+Begin with the existing API server, shared client, tenant directory and supported headless callers. Deliver [runtime and deployment](../design/ui-architecture.md#agreed-production-runtime) through the transport and HTTP serving boundary. The first acceptance path is a real SDK connecting with one URL. Browser application boot belongs to 003 and final image replacement to 011.
+
+Follow the [task handoff](../acceptance.md#before-starting-a-task) and
+[approved requirements](../spec.md). Use the [study assignments](../design/delivery-sequence.md#study-coverage)
+and [command key](../acceptance.md#command-key). Record proof in each journey.
+
+## Implementation path
+
+1. **Bind routing to verified identity.** Extend the tenant response in
+   `wyrd-spec/src/auth/token.rs` with the wire field `tenant` matching
+   `BrowserSessionView.tenant`. The existing `TokenResponse` also serves
+   `components/platform/routes.rs`. Use `Option<TenantSlug>` omitted when
+   absent, require it for tenant grants and renewals and omit it for
+   platform responses. Test both shapes. Trace `wyrd-auth/src/issuance.rs` through
+   `into_response`, `into_exchange_response` and `components/auth/routes.rs`.
+   Preserve platform token shapes and audiences. Resolve the slug from the
+   verified tenant ID using `WyrdPostgres::tenant_directory_entry`. Keep that
+   binding with the existing tenant authority in `wyrd-auth/src/authority.rs`,
+   using its existing invalidation and shared cold load. Preserve the
+   single-statement tenant grant load and operator-only directory access.
+   Reuse an already resolved binding on renewal. Never read platform tables
+   through a tenant connection. Never grant access
+   from a cached name. No per-product directory query, JWT decoding in clients,
+   separate routing cache, SQL migration or extra warm verification wait.
+   Measure cold authentication work separately. Before dispatch compare the
+   validated path key with the verified tenant binding, including downloads.
+   Missing or conflicting authority fails closed before product work.
+2. **Resolve the client route once.** Use a bearer-only `GET /auth/tenant`
+   returning only `{ "tenant": "<slug>" }` with no-store. Register beside
+   `/auth/token` outside the product mount. Verify both human and Service
+   tokens within their existing audience, including restricted Bifrost
+   callers. This operation grants no broader API access. Use the existing
+   directory read once beyond authentication. Require the exact field in the
+   grant, refresh and discovery tests instead of scanning arbitrary values.
+   Machine credentials re-exchange and never receive a CLI refresh token.
+   Extend the existing shared credential resolution in `wyrd-client/src/auth.rs`
+   and `saved_login.rs`. Publish token and route together, reuse
+   `SavedLogin.tenant_key`, share pending discovery across clones, discard
+   failed work and prevent late completion from overwriting a new identity.
+   Discovery itself must bypass product URL construction.
+3. **Switch the complete HTTP surface.** In `http/router.rs` nest tenant
+   and Bifrost product groups under the scoped mount, retaining their distinct
+   authentication layers. Update `browser_session_paths` and served OpenAPI
+   from the same registration. Check path extractors after adding a parent
+   parameter, including composite IDs. Keep webhook, OTLP, inference, MCP,
+   platform, health and auth routes outside. Preserve the protected miss.
+   In `HttpTransport` share construction across JSON, Arrow, raw, download,
+   stream and replay calls. Never rewrite signed external URLs, gRPC service
+   names or protocol paths. Update the current browser host's
+   `app/lib/server/{auth/browser-sessions,http,upstream}.ts` and direct
+   URLs, fixtures and examples. Keep existing human and headless flows
+   usable. Task 002 owns multi-cookie selection and key retirement.
+4. **Serve the transports.** Follow [deployment modes](../design/ui-architecture.md#agreed-tls-deployment-options)
+   and [origin rules](../design/ui-architecture.md#agreed-public-browser-origin).
+   In `WyrdServer::bind` and `BoundServer::run` retain local 8080/50051 and
+   private gateway upstreams. Native TLS uses the HTTP bind for the single
+   public listener. Use `WYRD_PUBLIC_URL` for origin only, never to infer bind addresses or
+   TLS termination. Use `WYRD_SERVER_BIND` for the listener and a separate
+   `WYRD_SERVER_TLS_DIR` containing `tls.crt` and `tls.key` for native TLS.
+   Load mounted PEM chain and key together at startup,
+   fail startup on invalid configuration and keep peer credentials separate.
+   Negotiate h2 and HTTP/1.1, route native HTTP/2 gRPC by content type to
+   the existing Tonic service, all ordinary HTTP to Axum. Preserve target
+   selection, connection info, backpressure, cancellation and shared drain.
+   Do not expose a second plaintext listener in native mode. Check the
+   authenticated gateway uplink at deployment, including the loopback-only
+   exception. Use one validated public origin for callbacks, metadata,
+   redirects and mutation checks even while the old UI is a caller.
+
+## Acceptance in delivery order
+
+### 1. Connect from one URL (RT-2/3)
+
+Start at `crates/shared/wyrd-client/src/{config.rs,transport/config.rs,global_config.rs}`, `ClientConfig::from_environment` and `grpc_endpoint_for`. Use `crates/wyrd-spec/src/auth/token.rs::TokenResponse` on issue and refresh, then `transport/{credential,http,grpc}.rs`. Carry the resolved slug through transport construction. Known slug costs zero discovery. Race two requests with only a human or service bearer and observe one authenticated lookup, one directory statement and no Oracle work. Change origin or credentials, try conflicting slug and check the next destination. Exercise constructor, saved, environment and derived precedence with no probe. Use C1 in `config.rs`, including `grpc_endpoint_derives_from_server_url_unless_overridden`.
+
+A custom HTTPS port currently becomes 50051. C1 checks HTTPS with and without a trailing slash. Keep both assertions, local defaults and override order. In R use the same human and Service tokens at the selected, conflicting and retired directory paths. A 404 everywhere must fail the selected subject check. In `http/{router,openapi}.rs` move the tenant product mount as a unit, inventory all callers in `mcp`, CLI, SDKs, examples and docs. Compare served paths, old-route refusal and real SDK append/query on local HTTP and HTTPS. Keep bootstrap, platform, OTLP and provider protocols separate. Exercise both retained MCP tools and discovery.
+
+Retain E’s `pg_openapi_contract.rs:234` proof of served route inventory.
+
+Exercise the actual shared client through the public listener. In `pg_principal_roles::console_tenant_directory_cutover` the fixture already knows the slug. Preserve that route control but start discovery with the token alone. Capture first destinations and responses for both audiences and failed discovery. No guessed slug or fallback. Use a scoped Oracle submission observation here and reuse it in 002 and 004. Count submissions before execution, including cancelled attempts. Confirm a known analytical request registers, then demonstrate missing and extra submissions fail the comparison. Separate authentication from StatementCapture for the single directory statement, one extra HTTP wave and zero submissions at 1 and 50 populated records. Verify the seeded indexed lookup with EXPLAIN. Known slugs add zero discovery work.
+
+Keep the revised Python and TypeScript expectations. Clear fixture overrides
+before derivation. For all three SDKs compare appended and returned rows over
+local HTTP and trusted HTTPS. Isolate HTTPS cases or observe individual
+requests. Confirm successful token exchange before measuring gRPC. Exercise
+a distinct explicit endpoint, then refuse it and assert no alternate dial.
+
+Check the typed machine grant and human renewal, then reopen a saved human login
+in a fresh client. Each known workspace must reach the correct product
+operation on its first request without discovery.
+
+Run `console_bearer_discovery` with human and Service credentials at
+1 and 50 directory entries. Observe one shared discovery for three concurrent
+reads. Compare the three successful inventory requests with the warm
+authenticated miss. Every warm route check adds **zero SQL** and zero
+Bifrost submissions. Run `console_directory_controls` independently at
+both sizes. It checks one grouped Card count and one recent Card page on
+the current mount. Adding a directory statement or removing handler events
+must fail the comparison. Only the scoped client journeys prove the cutover.
+
+For PERF-2 reuse `pg_verification_routes::direct_execution_judges_inline_without_enqueueing`
+and the query in `pg_principal_roles::console_transport_controls`. After
+warming the same target and table with the listener connected, capture the
+next scoped request through completion. Keep the verdict and returned row
+assertions. Measure authentication separately, include route selection and
+exclude fixture setup and post-response audit readback. Require zero added
+routing statements, zero PostgreSQL statements in warm direct execution
+and zero catalog statements in warm Oracle. Confirm the query submitted
+once. The inventory control alone cannot prove these limits.
+
+### 2. Cut over tenant callers together (RT-2)
+
+Mount tenant product routes under `/v1/tenants/{tenantKey}` in `http/router.rs::build_router`. Update the existing UI server callers as well as all headless consumers in the same change. Compare the generated inventory with live requests for permitted, denied and mismatched tenants. Keep bootstrap, platform and external protocols outside that prefix. The access catalog introduced in 002 uses the exact ADM-1 path. Require grant and refresh to return the resolved slug. Check constructor, file, environment, then derivation. HTTPS preserves authority, removes path, query and fragment and defaults to 443. HTTP uses 50051. No alternate-port retry or compatibility mount.
+
+Compare method and path pairs against the pre-cutover inventory from
+`72a548213`, applying only the approved mount change. Dropping an operation
+from both the served document and router must fail. Keep the scoped
+OpenAPI and startup checks. Check the actual served inventory and exercise the mounted operation with the right and wrong tenant. Prove retired requests cannot reach the product handler. The unscoped API miss alone cannot prove this.
+
+### 3. Reach the correct handler through ingress (RT-1/3)
+
+Follow `app/server.rs` into `app/serve.rs`, `config.rs`, HTTP middleware and `grpc/`. Exercise the real listeners with the existing `pg_grpc_smoke.rs` and `pg_grpc_ingest_smoke.rs` fixtures. A loopback peer RPC alone cannot prove public ingress. Apply `WYRD_PUBLIC_URL` with the local default, exact Origin and trusted ingress rules. Exercise direct TLS after certificate rotation and restart, gateway HTTP/2, authenticated encrypted upstream and the sole same-host loopback exception. Preserve peer mTLS. Check redirect destinations, spoofed forwarding, interrupted streams, disconnect and graceful shutdown through real requests.
+
+In `pg_router_smoke.rs` exercise resource misses, protected APIs, callbacks, downloads and streams. Preserve their actual status, body and cache policy without an HTML fallback. Use a valid request on each path as a control. Asset success and anonymous HTML require the real Vite build in 003. Observe a public stream deliver before completion. Disconnect and verify
+owner cleanup against a fully drained control. Synthetic streams and database
+listener shutdown cannot prove this. Check trusted and untrusted upstreams
+and deployed off-host encryption separately. Document installation and client precedence.
+
+## Completion
+
+Local and HTTPS clients append and query with the resolved workspace, explicit overrides work, and retired routes fail. Hand the mounted server, tenant-aware clients and ingress policy to 002. No browser page or future artifact is required to prove transport.
+
+## Acceptance baseline · review 03
+
+The following two reviews are historical. Use the latest affected selectors
+during implementation. C1 now combines the Rust derivation cases. The peer
+mTLS selector passed in [review 04](../review/acceptance-04/verdict.md).
+
+The starting tree is `6e50646c57e3845404eabefc0ffb3446842bf19c`. The eight-file test delta ends at `71fd2b580344314423e2317fdd16ed31834a6d32`. Its binary diff SHA-256 is `5410b262edaea01eee60b03a792dc2348bc3959c5178cbee6ea44ed5c1c6bc5d`. These are test-first results against unchanged product code. No implementation is released.
+
+| Journey | Assertions and observed result |
+| --- | --- |
+| Resolve the server address | [C1](../acceptance.md#command-key) ran five Rust cases. Three passed. Both HTTPS cases, Python `test_client.py:43,61` and TypeScript `wyrd-client.test.ts:34` caught port 50051. These checks inspect resolved addresses. |
+| Discover the workspace | In server integration `pg_principal_roles.rs:2171,2319,2350`, concurrent, exchanged and invalid credentials reached the old inventory path. The SQL count, second directory size and plan assertions are downstream of that failure. At 2268 the control observed 0 submissions, 1 drained query over an empty results table, 2 dropped responses and 0 after reset. |
+| Use the mounted route | At `pg_principal_roles.rs:2039` human and service requests returned 404 on the intended mount and 200 on the retired one. At `pg_openapi_contract.rs:292` the served document lacked tenant Cards. Startup script line 106 passed Bash syntax checking only. |
+| Sign in and renew | With Keycloak and Dex, `identity_e2e.rs:2302` found no slug in the grant after successful renewal. The separate revocation journey stopped at the first scoped Card write with 404. |
+| Reach the public listener | In `pg_router_smoke.rs:2663` forwarded host changed the issuer. At 2535 the missing chunk returned 401 instead of 404. Neither result proves the deployed TLS paths. |
+
+From the repository root run C1 and the following focused selections. The Python extension was rebuilt with `mise run py:setup`.
+
+```bash
+(cd sdks/wyrd-sdk-python && mise exec -- .venv/bin/python -m pytest tests/unit/client/test_client.py -k 'grpc_url or wyrd_server_url' -q)
+(cd sdks/wyrd-sdk-ts/wyrd && mise exec -- ../node_modules/.bin/vitest run tests/unit/wyrd-client.test.ts -t 'grpc endpoint')
+mise exec -- bash -n scripts/server/test-startup-prod.sh
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-fail-fast -E "test(=pg_principal_roles::console_bearer_discovery) | test(=pg_principal_roles::console_tenant_directory_cutover) | test(=pg_openapi_contract::the_served_document_describes_the_composed_surface) | test(=pg_principal_roles::console_transport_controls) | test(=pg_principal_roles::console_machine_grant) | test(=pg_principal_roles::console_rejects_undiscoverable_bearer) | test(=pg_router_smoke::console_public_origin) | test(=pg_router_smoke::console_resource_miss)"'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && scripts/identity/with-identity-providers.sh -- env WYRD_KEYCLOAK_ISSUER=http://localhost:8180/realms/wyrd-test WYRD_DEX_ISSUER=http://localhost:5556 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=only -E "test(=identity_e2e::console_grant_and_refresh_workspace) | test(=identity_e2e::revoking_a_human_kills_the_session_refresh_authority)"'
+```
+
+## Acceptance correction · review 04
+
+Start tree `c7eb4709c16d37b21534832db5cba1af296076b8` includes review 03. Test tree `5b12b79df66567bb3e5007720e6536ff386f3342` has binary delta SHA-256 `05ef405de5fc269cfcb93ec6436ef32972620c704a73f79e82ed431be66c782e`. Of the twelve files, the only edit under a runtime source directory is inside the existing Rust config test module.
+
+### 1. Address and discovery evidence
+
+- `scripts/server/test-sdk-transport.py` isolates each client process and its config home. The fixture supplies a real server, API key and observed TCP listeners. Python compares 73, TypeScript `tests/integration/transport.mjs` compares 91, and Rust reuses `startup_image_journey::kind_seed` for 1 through 4. Local HTTP passed all nine cases. Each client used 50051, then the distinct override, then failed against the refused override with no attempts on the other observed listener. The negative subprocess must fail and the designated listener must have observed activity.
+- `pg_principal_roles.rs` tests the known selector, an invalid credential, a credential replacement with a different randomly named workspace, separate origins, and concurrent reads blocked on a real identity response. Current clients either reject the known key or issue an unscoped inventory call first. The grant fixture returns no workspace through the typed token response (`identity_e2e.rs:2317`). The ability to route an actual grant and renewal remains unverified.
+- The two independent measurement controls passed. `console_directory_controls` rejected absent work and a second unrelated SQL statement at both sizes. Its 5,000-row seeded plan matched the indexed tenant UUID. `console_transport_controls` measured 0, 1, 2, 0 submissions. The client's own lookup budget and plan remain unreached. Do not substitute these controls for the client measurement.
+
+### 2. Route evidence
+
+The server selection below ran 22 tests. Five passed, including the two controls, peer authorization, trusted client address admission and served unauthenticated security. Seventeen failed. OpenAPI and matched route checks found the missing mounts. Authenticated old Cards and principals still succeed. Tenant analytics, scoped inventory, private query and real input download returned 404. Refusals lacked no-store. The three failing browser-session tests out of eleven include a captured unscoped Cards URL. The CLI Card lifecycle, MCP discovery and MCP enqueue with both execution and Bifrost readback passed. MCP upload completion returned 404 on the new path.
+
+At candidate review inspect the served contract alongside the generated error catalog and the documentation in `docs/src/content/docs/{api/errors.md,reference/mcp-tools.md,operate/add-people.mdx}`. Check named operations against the actual served paths and remove old URL guidance at source. Run `mise run codegen:check`, `mise run docs:check` and `mise run check:examples` on the candidate. Those gates alone cannot detect a URL shown in prose. No generated files were refreshed in acceptance authoring.
+
+### 3. Deployment evidence
+
+Configured-origin recovery returned 403 for the configured origin and 200 with a cookie for the spoofed one. Keycloak and Dex ran four cases. Device login reached the typed grant assertion, revocation stopped at the scoped write, and browser callback journeys caught missing private cache protection. Cancellation, stalled connection shutdown and shared shutdown with outstanding acknowledgements all passed in the server journey binary.
+
+The HTTPS variant uses OpenSSL and Caddy (tested with 2.11.4 on PATH) bound to loopback. It negotiated h2, confirmed the real health body directly and via a trusted encrypted upstream, and observed 502 via the untrusted upstream. The SDKs failed at HTTPS token exchange before a gRPC attempt. No successful HTTPS write, off-host plaintext policy enforcement or native certificate replacement has been demonstrated. Never disable certificate verification to pass the case. Against an isolated native deployment with its trusted public `WYRD_SERVER_URL` and fixture `WYRD_API_KEY`, run the same Python script with `before <temporary-leaf-path>`, rotate the externally managed certificate and restart, then run `after <temporary-leaf-path>`. The script compares peer certificates and runs all three SDK processes without gRPC overrides. An unchanged certificate must fail. Native serving is absent from the starting source.
+
+### Focused reproduction
+
+Run the commands separately. A red selection must not prevent the remaining controls from running. The Python and Node clients require the repository's test builds. The HTTPS selection needs Caddy and OpenSSL on PATH. The gateway selection checks TLS health only. Complete the HTTPS SDK cases in journey 1.
+
+```bash
+mise exec -- cargo nextest run --locked -p wyrd-client --lib -E 'test(=config::tests::tenant_selector_is_refused_beside_a_self_naming_credential)'
+(cd sdks/wyrd-sdk-python && mise exec -- .venv/bin/python -m pytest tests/unit/client/test_client.py -k 'tenant or explicit_workspace' -q)
+(cd crates/wyrd/wyrd-server/wyrd-ui && mise exec -- node_modules/.bin/vitest run app/lib/server/auth/browser-sessions.test.ts)
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && sdks/wyrd-sdk-python/.venv/bin/python scripts/server/test-sdk-transport.py'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && sdks/wyrd-sdk-python/.venv/bin/python scripts/server/test-sdk-transport.py gateway'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-fail-fast -E "test(=pg_principal_roles::console_bearer_discovery) | \
+    test(=pg_principal_roles::console_tenant_directory_cutover) | \
+    test(=pg_openapi_contract::the_served_document_describes_the_composed_surface) | \
+    test(=pg_principal_roles::console_transport_controls) | \
+    test(=pg_principal_roles::console_directory_controls) | \
+    test(=pg_principal_roles::console_known_workspace) | \
+    test(=pg_principal_roles::console_changed_workspace) | \
+    test(=pg_openapi_contract::console_live_route_inventory) | \
+    test(=platform_admin_e2e::signup::admission_keys_the_trusted_source) | \
+    test(=pg_openapi_contract::every_authenticated_path_declares_the_one_wyrd_scheme) | \
+    test(=pg_openapi_contract::unauthenticated_requests_match_each_operation_declared_security) | \
+    test(=pg_analytics::reopening_resolves_the_query_an_asset_runs_in_one_read) | \
+    test(=pg_analytics::home_points_each_user_at_an_ordinary_dashboard_of_their_own) | \
+    test(=pg_analytics::revision_and_reference_pages_hold_exactly_what_the_viewer_reads) | \
+    test(=pg_analytics::saved_assets_persist_as_pinned_immutable_revisions) | \
+    test(=pg_principal_roles::console_machine_grant) | \
+    test(=pg_principal_roles::console_rejects_undiscoverable_bearer) | \
+    test(=pg_router_smoke::console_public_origin) | \
+    test(=pg_router_smoke::console_private_responses) | \
+    test(=pg_verification_routes::input_file_downloads_enforce_parent_authority_and_return_exact_bytes) | \
+    test(=pg_grpc_ingest_smoke::scribe_tail_listing_trusts_the_peer_and_scopes_to_the_table) | \
+    test(=pg_router_smoke::console_resource_miss)"'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && WYRD_PUBLIC_URL=https://console.example.test:8443 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-fail-fast -E "test(=pg_router_smoke::console_configured_origin)"'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && scripts/identity/with-identity-providers.sh -- env WYRD_PUBLIC_URL=http://test-tenant-1.wyrd.test WYRD_KEYCLOAK_ISSUER=http://localhost:8180/realms/wyrd-test WYRD_DEX_ISSUER=http://localhost:5556 cargo nextest run --locked -p wyrd-server --test integration --test-threads=1 --no-fail-fast --run-ignored=only -E "test(=identity_e2e::console_grant_and_refresh_workspace) | \
+    test(=identity_e2e::tenant_callback_refusal_journey) | \
+    test(=identity_e2e::tenant_human_login_journey) | \
+    test(=identity_e2e::revoking_a_human_kills_the_session_refresh_authority)"'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all --no-fail-fast --test-threads=1 -E "test(=verification_runtime::shared_shutdown_drains_producers_workers_and_acknowledgements)"'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-cli --test cli --run-ignored=all -E "test(=card_lifecycle::pg_tests::card_lifecycle_cli_journey)"'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && cargo nextest run --locked -p wyrd-mcp --test mcp -P journey --run-ignored=all --no-fail-fast -E "test(=discovery::pg_tests::agent_discovers_and_reads_every_operation_on_demand) | \
+    test(=verification::pg_tests::an_agent_enqueues_a_verifier_and_reads_its_result) | \
+    test(=verification::pg_tests::stored_evidence_readback_uses_canonical_records)"'
+```

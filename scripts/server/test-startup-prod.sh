@@ -100,7 +100,12 @@ setup_acme | grep -q "already set up" \
   || fail "second setup was not a no-op"
 
 [[ "$(curl -fsS "$http/healthz")" == ok ]] || fail "healthz through nginx"
-curl -fsS "$http/openapi.json" | grep -q '"/v1/cards"' || fail "openapi through nginx"
+curl -fsS "$http/openapi.json" | python3 -c '
+import json, sys
+paths = json.load(sys.stdin)["paths"]
+if "/v1/tenants/{tenantKey}/cards" not in paths or "/v1/cards" in paths:
+    sys.exit("expected only the tenant-scoped Cards route")
+' || fail "served Cards inventory"
 curl -fsS "$http/openapi.json" | grep -q 'authz/check' && fail "authz check still in OpenAPI"
 curl -fsS "$http/.well-known/oauth-authorization-server" | grep -q '"issuer"' \
   || fail "OAuth metadata through nginx"

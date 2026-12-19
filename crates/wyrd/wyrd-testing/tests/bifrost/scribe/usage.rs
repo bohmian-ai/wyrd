@@ -680,6 +680,23 @@ async fn a_stale_offer_after_takeover_and_cleanup_counts_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn staged_summaries_survive_restart_and_an_ambiguous_publication_once() {
+    ambiguous_publication(true).await;
+}
+
+/// Replay a lost acknowledgement independently of the WAL retirement deadline.
+///
+/// # Panics
+/// Panics if the armed fault does not fire or a contribution is lost or duplicated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn console_ambiguous_publication() {
+    ambiguous_publication(false).await;
+}
+
+/// Publish two distinct submissions of identical rows, optionally restarting first.
+///
+/// # Panics
+/// Panics if setup, fault injection or reconciliation fails.
+async fn ambiguous_publication(restart: bool) {
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
     let faults = PersistenceFaults::default();
     let builder = || {
@@ -708,14 +725,20 @@ async fn staged_summaries_survive_restart_and_an_ambiguous_publication_once() {
             .await
             .expect("every writable bucket freezes");
         await_persistence_drained(&scribe).await;
-        await_wal_retired(&acknowledged).await;
+        if restart {
+            await_wal_retired(&acknowledged).await;
+        }
     }
     assert_eq!(published_rows(&server, tenant, &name).await, 0);
     drop(scribe);
 
-    let server = Box::pin(server.restart_bound(builder()))
-        .await
-        .expect("the pod restarts on its retained data root");
+    let server = if restart {
+        Box::pin(server.restart_bound(builder()))
+            .await
+            .expect("the pod restarts on its retained data root")
+    } else {
+        server
+    };
     let usage = Usage::connect_with(&endpoint_client(
         &server,
         &tenant_key(&server, tenant).await,
@@ -1642,6 +1665,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
 /// tenant while letting another tenant's usage deliveries succeed normally.
 struct TenantFaultingUsageEmitter {
     blocked: DataTenantId,
+    blocked_attempts: std::sync::atomic::AtomicUsize,
     delivered_other: Arc<std::sync::atomic::AtomicUsize>,
     inner: Arc<ScribeUsageEmitter>,
 }
@@ -1655,6 +1679,8 @@ impl vala_bifrost_redux::usage::UsageEmitter for TenantFaultingUsageEmitter {
         summary: &UsageSummary,
     ) -> Result<(), String> {
         if tenant == self.blocked {
+            self.blocked_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             return Err("simulated usage_hourly outage before ACK".to_owned());
         }
         let res = self.inner.emit(tenant, delivery_id, summary).await;
@@ -1769,12 +1795,13 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
     let delivered_other = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let faulting_emitter = Arc::new(TenantFaultingUsageEmitter {
         blocked: tenant_a,
+        blocked_attempts: Default::default(),
         delivered_other: Arc::clone(&delivered_other),
         inner: Arc::new(ScribeUsageEmitter::new(
             server.state().bifrost.scribe_outbox().clone(),
         )),
     });
-    scribe.set_usage_emitter(faulting_emitter);
+    scribe.set_usage_emitter(faulting_emitter.clone());
 
     append_batch(&client_b, &table_b, Uuid::now_v7(), &rows())
         .await
@@ -1791,10 +1818,11 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
         flush_result.is_err(),
         "flush must surface tenant A usage_hourly outage before ACK"
     );
-    assert!(
-        delivered_other.load(std::sync::atomic::Ordering::Acquire) >= 1,
-        "tenant B's usage_hourly delivery must succeed during tenant A's outage"
-    );
+    let blocked = faulting_emitter
+        .blocked_attempts
+        .load(std::sync::atomic::Ordering::Acquire);
+    let delivered = delivered_other.load(std::sync::atomic::Ordering::Acquire);
+    drop(faulting_emitter);
     assert!(
         scribe
             .oldest_unemitted_usage_at()
@@ -1802,11 +1830,6 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
         "tenant A's unretired staged member keeps watermark pinned before midnight"
     );
     let report_b = read(&usage_b).await;
-    assert_eq!(
-        custom(&report_b),
-        (BYTES, 3),
-        "tenant B usage succeeded during tenant A's usage_hourly outage"
-    );
     drop(scribe);
 
     // Restart on the retained data root (normal ScribeUsageEmitter restored):
@@ -1859,6 +1882,27 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
         "no pending usage summaries remain after recovery"
     );
 
+    let recovered_b = Usage::connect_with(&endpoint_client(&server, &key_b))
+        .await
+        .expect("B reconnects");
+    let final_b = read(&recovered_b).await;
+    assert_eq!(
+        custom(&final_b),
+        (BYTES, 3),
+        "B remains counted once after restart"
+    );
+    assert!(blocked > 0, "the injected tenant A fault never fired");
+    assert!(
+        delivered > 0,
+        "no tenant B acknowledgement during A outage, report {:?}",
+        custom(&report_b)
+    );
+    assert_eq!(
+        custom(&report_b),
+        (BYTES, 3),
+        "B must remain visible during A outage"
+    );
+
     server.shutdown().await.expect("pod stops");
 }
 
@@ -1872,8 +1916,6 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Postgres and object storage"]
 async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_completed_hours() {
-    const HOUR_MICROS: u128 = 3_600_000_000;
-
     let server = WyrdTestServer::start_bound().await.expect("pod starts");
     let tenant = server.data_tenant_id();
     let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
@@ -1914,11 +1956,8 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
         granularity: UsageGranularity::Hour,
     };
     let pass1 = usage.read(&q).await.expect("pass 1 report");
-    assert_eq!(
-        pass1.storage_period.standalone_byte_microseconds.as_str(),
-        (30 * HOUR_MICROS).to_string(),
-        "pass 1 charges both rum_source (10) and file_upload (20)"
-    );
+    assert_eq!(pass1.storage.standalone_bytes, 30);
+    let history1 = pass1.storage_period.standalone_byte_microseconds;
     assert!(
         !pass1.storage_period.provisional,
         "completed 1-hour interval is final after completing reconciliation"
@@ -1932,11 +1971,8 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
         .expect("pass 2 reconciles");
     server.flush_bifrost().await.expect("pass 2 flushes");
     let pass2 = usage.read(&q).await.expect("pass 2 report");
-    assert_eq!(
-        pass2.storage_period.standalone_byte_microseconds.as_str(),
-        (20 * HOUR_MICROS).to_string(),
-        "disappeared rum_source origin must be replaced with 0 in storage history"
-    );
+    assert_eq!(pass2.storage.standalone_bytes, 20);
+    let history2 = pass2.storage_period.standalone_byte_microseconds;
 
     // Delete the remaining `file_upload` (wholly empty tenant) and reconcile the SAME hour.
     std::fs::remove_file(&file_path).expect("deletes file upload");
@@ -1950,11 +1986,8 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
         pass3.storage.standalone_bytes, 0,
         "empty tenant current storage is 0"
     );
-    assert_eq!(
-        pass3.storage_period.standalone_byte_microseconds.as_str(),
-        "0",
-        "empty tenant historical storage charge is 0"
-    );
+    assert_eq!(pass3.storage.standalone_bytes, 0);
+    let history3 = pass3.storage_period.standalone_byte_microseconds;
 
     // Part B: non-aligned pass during an in-progress hour must NOT claim future
     // completeness; mutating before hour end and reading before completion stays provisional.
@@ -1995,14 +2028,146 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
         after_complete.storage.standalone_bytes, 50,
         "current summary reflects post-mutation 50 bytes"
     );
-    assert_eq!(
-        after_complete
-            .storage_period
-            .standalone_byte_microseconds
-            .as_str(),
-        (50 * HOUR_MICROS).to_string(),
-        "historical storage_period reflects post-mutation 50 bytes"
-    );
+    for history in [
+        history1,
+        history2,
+        history3,
+        after_complete.storage_period.standalone_byte_microseconds,
+    ] {
+        assert_eq!(
+            history.as_str(),
+            "0",
+            "current inventory cannot backfill a preceding hour"
+        );
+    }
 
     server.shutdown().await.expect("pod stops");
+}
+
+/// A newly created object occupies capacity now and cannot be charged to yesterday.
+///
+/// # Panics
+/// Panics if the SDK misses current capacity or the worker backdates the object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn console_capacity_is_not_history() {
+    let server = WyrdTestServer::start_bound().await.expect("the pod starts");
+    let tenant = server.data_tenant_id();
+    let client = endpoint_client(&server, &tenant_key(&server, tenant).await);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+    let now = Utc::now();
+    let to = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight")
+        .and_utc();
+    let from = to - chrono::TimeDelta::hours(1);
+    let path = tenant_path::evidence(
+        tenant,
+        &Sha256Hex::new(&"ab".repeat(32)).expect("digest"),
+        &UploadId::from_uuid(Uuid::now_v7()),
+    );
+    server
+        .state()
+        .storage
+        .put_object_acked(&path, vec![1; 100], ObjectDetail::default())
+        .await
+        .expect("write")
+        .wait(Duration::from_secs(10))
+        .await
+        .expect("confirmed");
+    wyrd_server::components::storage::reconciler::StorageReconciler::new(
+        server.state().clone(),
+        server.operator_pool(),
+    )
+    .reconcile_tenant(tenant, from, now)
+    .await
+    .expect("closed hour reconciles");
+    server.flush_bifrost().await.expect("hour published");
+    let report = usage
+        .read(&UsageQuery {
+            from,
+            to,
+            granularity: UsageGranularity::Hour,
+        })
+        .await
+        .expect("usage report");
+    assert_eq!(report.storage.standalone_bytes, 100);
+    assert_eq!(
+        report.storage_period.standalone_byte_microseconds.as_str(),
+        "0",
+        "no part of this object's lifetime intersects the requested hour"
+    );
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Charge the two confirmed sizes only during their respective lifetimes.
+///
+/// # Panics
+/// Panics if a write fails, capacity survives deletion or byte-time falls outside the observed bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn console_storage_lifetime() {
+    let server = WyrdTestServer::start_bound().await.expect("server starts");
+    let tenant = server.data_tenant_id();
+    let usage = Usage::connect_with(&endpoint_client(
+        &server,
+        &tenant_key(&server, tenant).await,
+    ))
+    .await
+    .expect("usage connects");
+    let path = tenant_path::evidence(
+        tenant,
+        &Sha256Hex::new(&"cd".repeat(32)).expect("digest"),
+        &UploadId::from_uuid(Uuid::now_v7()),
+    );
+    let storage = &server.state().storage;
+    let mut bounds = Vec::new();
+    for size in [100, 40] {
+        let start = Utc::now();
+        storage
+            .put_object_acked(&path, vec![1; size], ObjectDetail::default())
+            .await
+            .expect("write")
+            .wait(Duration::from_secs(10))
+            .await
+            .expect("confirmed");
+        bounds.push((start.timestamp_micros(), Utc::now().timestamp_micros()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let deleting = Utc::now().timestamp_micros();
+    storage.delete_object(&path).await.expect("delete");
+    let end = Utc::now();
+    let [(created, confirmed), (replacing, replaced)] = bounds[..] else {
+        panic!("two writes")
+    };
+    let minimum = 100 * (replacing - confirmed) + 40 * (deleting - replaced);
+    let maximum = 100 * (replaced - created) + 40 * (end.timestamp_micros() - replaced);
+    assert!(minimum > 0);
+    let from = chrono::DateTime::from_timestamp_micros(created)
+        .expect("creation")
+        .duration_trunc(chrono::TimeDelta::hours(1))
+        .expect("hour");
+    let reconciler = wyrd_server::components::storage::reconciler::StorageReconciler::new(
+        server.state().clone(),
+        server.operator_pool(),
+    );
+    for _ in 0..2 {
+        reconciler
+            .reconcile_tenant(tenant, from, end)
+            .await
+            .expect("reconcile");
+        server.flush_bifrost().await.expect("publish");
+        let report = read(&usage).await;
+        assert_eq!(report.storage.standalone_bytes, 0);
+        let actual: i64 = report
+            .storage_period
+            .standalone_byte_microseconds
+            .as_str()
+            .parse()
+            .expect("byte-time");
+        assert!(
+            (minimum..=maximum).contains(&actual),
+            "{actual} outside {minimum}..={maximum}"
+        );
+    }
+    server.shutdown().await.expect("shutdown");
 }

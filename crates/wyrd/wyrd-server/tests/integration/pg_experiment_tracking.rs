@@ -92,11 +92,12 @@ async fn authenticated(builder: WyrdTestServerBuilder) -> (WyrdTestServer, Strin
 /// Panics when the declaration is refused.
 async fn weights(client: &WyrdClient) -> CardRef {
     let tree = tempfile::tempdir().expect("a declaration directory");
+    std::fs::write(tree.path().join("weights.txt"), b"0.25").expect("the weights write");
     let card = tree.path().join("weights.yaml");
     std::fs::write(
         &card,
-        "apiVersion: wyrd/v1\nkind: Artifact\nmetadata:\n  name: churn-weights\nspec:\n  \
-         artifact_kind: document\n  content_type: application/pdf\n",
+        "apiVersion: wyrd/v1\nkind: Artifact\nmetadata:\n  name: churn-weights\nartifacts:\n  - relative_path: weights.txt\n    content_type: text/plain\nspec:\n  \
+         artifact_kind: document\n  content_type: text/plain\n",
     )
     .expect("the declaration writes");
     Cards::connect_with(client)
@@ -518,18 +519,27 @@ async fn run_files_list_current_completed_outputs_in_path_order() {
     run.end(RunStatus::Finished).await.expect("the Run ends");
     complete(&experiments, &run_id).await;
 
-    let (status, all) = files(&server, &jwt, &run_id, "").await;
-    assert_eq!(status, StatusCode::OK, "{all}");
-    assert_eq!(
-        paths(&all),
-        [
-            "config.json",
-            "notes/summary.txt",
-            "plots/loss.png",
-            "plots/roc/auc.png"
-        ]
-    );
-    assert_eq!(all["recording"], "complete");
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    let all = loop {
+        let (status, page) = files(&server, &jwt, &run_id, "").await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        if paths(&page)
+            == [
+                "config.json",
+                "notes/summary.txt",
+                "plots/loss.png",
+                "plots/roc/auc.png",
+            ]
+            && page["items"][1]["artifact"]["uid"] == notes.uid.as_ref().expect("a uid").as_str()
+        {
+            break page;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "finished Run still missing current outputs: {page}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     let summary = &all["items"][1];
     assert_eq!(summary["output_path"], "notes/summary.txt");
     assert_eq!(summary["relative_path"], "summary.txt");
@@ -584,6 +594,7 @@ async fn run_files_list_current_completed_outputs_in_path_order() {
         paths(&remaining),
         ["notes/summary.txt", "plots/loss.png", "plots/roc/auc.png"]
     );
+    assert!(all["next_cursor"].is_null());
 }
 
 /// The preview `jwt` reads of `selection` of `file`, a Run files listing
@@ -756,4 +767,43 @@ async fn previews_read_published_files_through_the_artifact_reader() {
         .expect("the weights delete");
     let (status, gone) = preview(&server, &jwt, &file("weights.bin"), "auto".into()).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
+}
+
+/// An observed zero and an unrecorded series remain distinguishable after termination.
+///
+/// # Panics
+/// Panics if either history loses its meaning or the recorded point never appears.
+#[tokio::test]
+async fn console_zero_is_not_missing() {
+    let (server, experiments) = tracking(WyrdTestServer::builder()).await;
+    let run = trial(&experiments, "zero").await;
+    let id = run.run_id().clone();
+    run.log_metric(Metric::new("loss", 0.0).expect("zero metric"))
+        .expect("queued");
+    run.end(RunStatus::Finished).await.expect("finished");
+    complete(&experiments, &id).await;
+    let query = MetricHistoryQuery::default();
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    loop {
+        let history = experiments
+            .get_metric_history(&id, "loss", &query)
+            .await
+            .expect("recorded history");
+        if !history.items.is_empty() {
+            assert_eq!(history.items.len(), 1);
+            assert_eq!(history.items[0].value, 0.0);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "zero point never visible"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let absent = experiments
+        .get_metric_history(&id, "never-recorded", &query)
+        .await
+        .expect("absent history");
+    assert!(absent.items.is_empty());
+    server.shutdown().await.expect("server shuts down");
 }

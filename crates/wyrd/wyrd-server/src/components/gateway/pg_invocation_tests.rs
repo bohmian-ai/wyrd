@@ -4592,6 +4592,18 @@ async fn gateway_batch_dispatch_reauthorizes_against_its_routing_snapshot() {
     drain_gateway(&state).await;
 }
 
+/// Wait for capture decisions while allowing the Scribe consumer to remain blocked.
+///
+/// # Panics
+/// Panics if the gateway does not settle its own work within ten seconds.
+async fn settle_gateway_tasks(state: &AppState) {
+    state.gateway.tasks().close();
+    tokio::time::timeout(Duration::from_secs(10), state.gateway.tasks().wait())
+        .await
+        .expect("gateway tasks drain");
+    state.gateway.tasks().reopen();
+}
+
 /// Waits for every spawned gateway task — accounting and post-answer
 /// capture — then reopens the tracker, persists the replica's quota usage,
 /// and settles the audit and Scribe outboxes.
@@ -4603,11 +4615,7 @@ async fn gateway_batch_dispatch_reauthorizes_against_its_routing_snapshot() {
 ///
 /// Panics when the tracked work does not settle within ten seconds.
 async fn drain_gateway(state: &AppState) {
-    state.gateway.tasks().close();
-    tokio::time::timeout(Duration::from_secs(10), state.gateway.tasks().wait())
-        .await
-        .expect("gateway tasks drain");
-    state.gateway.tasks().reopen();
+    settle_gateway_tasks(state).await;
     persist(state).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     assert_eq!(
@@ -4718,30 +4726,28 @@ async fn gateway_capture_records_metadata_under_every_policy_and_never_affects_t
     drain_gateway(&unavailable).await;
 }
 
-/// Proves a standalone payload-capturing call waits for a Scribe outbox
-/// capture slot during admission instead of having its capture shed, while a
-/// bound verification call, and any call recording metadata alone, never
-/// waits for one.
+/// Saturated capture cannot refuse a provider call or lose its budget charge.
+/// Bound and metadata-only calls still complete. A later payload is captured
+/// once capacity returns.
 ///
-/// While every reservable slot is held, a payload-capturing call with a
-/// short deadline is refused with `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`
-/// after waiting out that deadline, before any provider sees it. A call
-/// bound to its own deadline, as a verification lane's call is, is
-/// dispatched at once and answers well before that bound. A standalone call
-/// admitted while the slots are held waits, is admitted once they are
-/// released, answers, and its capture row is written. Under the `Metadata`
-/// policy a call with the same short deadline answers at once while every
-/// slot is held, and its row is still written.
+/// A 100 input and 50 output token answer costs USD 0.0006 at the seeded rates.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
+async fn console_capture_pressure_preserves_dispatch_and_spend() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
     let (state, scribe) = RecordingScribe::attach(replica(&fixture, dispatch.clone()).await);
-    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    configure(
+        &state,
+        tenant,
+        json!([]),
+        daily_budget("1"),
+        "allow_unpriced",
+    )
+    .await;
     GatewayAdministration::new(&state)
         .put_capture(
             &admin(tenant),
@@ -4761,25 +4767,20 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
         .reserve(reservable)
         .expect("every reservable slot is held");
 
-    let started = tokio::time::Instant::now();
-    let refused = GatewayInvocation::new(&state)
+    dispatch.push(Step::Return(completed(100, 50)));
+    let answer = GatewayInvocation::new(&state)
         .invoke(
             &caller,
-            request("dep-a/a", Some((1000, 500)), Duration::from_millis(200)),
+            request("dep-a/a", Some((1000, 500)), Duration::from_secs(2)),
         )
         .await
-        .expect_err("no capture slot frees before the deadline");
-    assert!(
-        matches!(refused, WyrdError::GatewayCaptureStagingFull { .. }),
-        "{refused:?}"
-    );
-    assert!(
-        started.elapsed() >= Duration::from_millis(200),
-        "the call waited for its deadline before refusing"
-    );
-    assert!(
-        dispatch.seen().is_empty(),
-        "a refused call reaches no provider"
+        .expect("capture pressure cannot refuse a provider call");
+    assert_eq!(answer.status, 200);
+    assert_eq!(dispatch.seen(), ["dep-a"]);
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.0006").expect("cost")
     );
 
     // A bound call never waits for a capture slot: it is dispatched while
@@ -4803,14 +4804,11 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
     );
     assert_eq!(
         dispatch.seen().len(),
-        1,
+        2,
         "the bound call reached its provider"
     );
 
-    let release = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        drop(held);
-    });
+    drop(held);
     dispatch.push(Step::Return(completed(100, 50)));
     let answered = GatewayInvocation::new(&state)
         .invoke(
@@ -4818,8 +4816,7 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
             request("dep-a/a", Some((1000, 500)), Duration::from_secs(10)),
         )
         .await
-        .expect("a call waiting for a freed slot is admitted");
-    release.await.expect("release task");
+        .expect("a call after capacity returns is admitted");
     assert_eq!(answered.status, 200);
     drain_gateway(&state).await;
     captured(&scribe, answered.call_id);
@@ -4848,6 +4845,110 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
     drain_gateway(&state).await;
     drop(held);
     captured(&scribe, metadata.call_id);
+}
+
+/// Ordinary staging loss affects only recording health, never admission or settlement.
+///
+/// # Panics
+/// Panics if the writer never stalls, a dropped call is recorded, or accounting changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_ordinary_capture_saturation() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let state = replica(&fixture, dispatch.clone()).await;
+    configure(
+        &state,
+        tenant,
+        json!([]),
+        daily_budget("0.02"),
+        "allow_unpriced",
+    )
+    .await;
+    capture_metadata(&state, tenant).await;
+    drain_gateway(&state).await;
+    let hold = Arc::new(crate::scribe_outbox::EncodingHold::default());
+    let scribe = Arc::new(RecordingScribe::default());
+    let mut owners = state.into_owners_for_test();
+    Arc::get_mut(&mut owners.bifrost)
+        .expect("unshared shell")
+        .replace_scribe_outbox_for_test(hold.stalled_outbox(scribe.clone()));
+    let state = AppState::from_owners_for_test(owners);
+    let caller = invoker(tenant, 1, [open_access()]);
+    let gateway = GatewayInvocation::new(&state);
+    let bounded = || request("dep-a/a", Some((1000, 500)), Duration::from_secs(2));
+    let other = DataTenantId::new_v7();
+    let recorder = state.gateway.recorder();
+    let unaffected = recorder.health(other);
+    let mut calls = 0;
+    while state.bifrost.scribe_outbox().pending() < 8 && calls < 8 {
+        dispatch.push(Step::Return(completed(100, 50)));
+        gateway
+            .invoke(&caller, bounded())
+            .await
+            .expect("fill staging");
+        settle_gateway_tasks(&state).await;
+        calls += 1;
+    }
+    let started = tokio::time::timeout(Duration::from_secs(5), async {
+        while hold.started() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if started.is_err() {
+        hold.release();
+        panic!("no encoding entered the blocked writer");
+    }
+    let before = recorder.health(tenant);
+    let pending = state.bifrost.scribe_outbox().pending();
+    dispatch.push(Step::Return(completed(100, 50)));
+    let answer = gateway.invoke(&caller, bounded()).await;
+    settle_gateway_tasks(&state).await;
+    let dispatched = recorder.health(tenant);
+    let over = gateway
+        .invoke(
+            &caller,
+            request("dep-a/a", Some((10000, 5000)), Duration::from_secs(2)),
+        )
+        .await;
+    settle_gateway_tasks(&state).await;
+    let started = hold.started();
+    hold.release();
+    let answer = answer.expect("pressure cannot refuse dispatch");
+    assert_eq!(answer.status, 200);
+    assert!(
+        started > 0 && pending == 8,
+        "started {started}, pending {pending}"
+    );
+    assert!(matches!(over, Err(WyrdError::GatewayBudgetExceeded { .. })));
+    assert_eq!(dispatch.seen().len(), calls + 1);
+    drain_gateway(&state).await;
+    let after = recorder.health(tenant);
+    assert_eq!(
+        dispatched.dropped,
+        before.dropped + 1,
+        "one lost successful call"
+    );
+    assert_eq!(after.dropped, dispatched.dropped + 1, "one lost refusal");
+    assert_eq!(after.staged, before.staged);
+    assert_eq!(after.last_drop_reason.as_deref(), Some("shed"));
+    assert_eq!(recorder.health(other), unaffected);
+    assert!(
+        scribe
+            .calls()
+            .iter()
+            .all(|row| row["call_id"] != answer.call_id.as_uuid().to_string())
+    );
+    let cost = format!("0.{:04}", 6 * (calls + 1));
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse(&cost).expect("cost")
+    );
+    dispatch.push(Step::Return(completed(100, 50)));
+    let resumed = gateway.invoke(&caller, bounded()).await.expect("recovered");
+    drain_gateway(&state).await;
+    captured(&scribe, resumed.call_id);
 }
 
 /// Proves a call's Run and Card UID attribution is authorized before

@@ -2504,3 +2504,289 @@ async fn boot_publishes_the_process_resource_plan() {
         assert!(value > 0.0, "{series}{value}");
     }
 }
+
+/// Missing chunks and failed API calls must never receive a successful shell.
+///
+/// # Panics
+/// Panics when the composed router serves a document for a resource miss.
+#[tokio::test]
+async fn console_resource_miss() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let mut misses = Vec::new();
+    for path in ["/assets/absent-chunk.js", "/v1/tenants/acme/missing"] {
+        let response = server
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("accept", "text/html")
+                    .body(axum::body::Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("router responds");
+        let html = response
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
+        misses.push((path, response.status(), html));
+    }
+    assert_eq!(
+        misses[0],
+        ("/assets/absent-chunk.js", StatusCode::NOT_FOUND, false),
+        "{misses:?}"
+    );
+    assert!(misses[1].1.is_client_error() && !misses[1].2, "{misses:?}");
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// A direct anonymous navigation returns revalidated HTML and the immutable application script.
+///
+/// # Panics
+/// Panics if the real document or its referenced script cannot load.
+#[tokio::test]
+async fn console_deep_link() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let response = server
+        .oneshot(
+            Request::builder()
+                .uri("/t/acme/settings/account")
+                .header("accept", "text/html")
+                .body(axum::body::Body::empty())
+                .expect("page request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("set-cookie"));
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .expect("type")
+            .starts_with("text/html")
+    );
+    let cache = response.headers()["cache-control"]
+        .to_str()
+        .expect("cache policy");
+    assert!(
+        cache.contains("no-cache") || cache.contains("max-age=0"),
+        "{cache}"
+    );
+    let html = to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("shell");
+    let script = std::str::from_utf8(&html)
+        .expect("HTML")
+        .split("<script ")
+        .skip(1)
+        .filter_map(|tag| {
+            tag.split_once('>')?
+                .0
+                .split_once("src=\"")?
+                .1
+                .split_once('"')
+                .map(|(url, _)| url)
+        })
+        .find(|url| url.starts_with('/') && url.ends_with(".js"))
+        .expect("local application script");
+    let (_, hash) = script
+        .trim_end_matches(".js")
+        .rsplit_once('-')
+        .expect("fingerprinted entry");
+    assert!(
+        !script.starts_with("//") && !hash.is_empty() && !hash.contains('/'),
+        "{script}"
+    );
+    let asset = server
+        .oneshot(
+            Request::builder()
+                .uri(script)
+                .body(axum::body::Body::empty())
+                .expect("script request"),
+        )
+        .await
+        .expect("asset response");
+    assert_eq!(asset.status(), StatusCode::OK);
+    let policy = asset.headers()["cache-control"]
+        .to_str()
+        .expect("asset cache policy");
+    for directive in ["public", "immutable", "max-age=31536000"] {
+        assert!(
+            policy.split(',').any(|item| item.trim() == directive),
+            "{policy}"
+        );
+    }
+    assert!(
+        asset.headers()["content-type"]
+            .to_str()
+            .expect("script type")
+            .contains("javascript")
+    );
+    assert!(
+        !to_bytes(asset.into_body(), usize::MAX)
+            .await
+            .expect("script body")
+            .is_empty()
+    );
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// An untrusted request cannot choose the issuer or redirect a CLI token exchange.
+///
+/// # Panics
+/// Panics if local development metadata reflects a supplied authority.
+#[tokio::test]
+async fn console_public_origin() {
+    let server = wyrd_testing::WyrdTestServer::start_bound()
+        .await
+        .expect("server");
+    let url = format!(
+        "{}/.well-known/oauth-authorization-server",
+        server.base_url().expect("origin")
+    );
+    let http = reqwest::Client::new();
+    for host in ["localhost:8080", "untrusted.invalid"] {
+        let response = http
+            .get(&url)
+            .header("host", host)
+            .header("forwarded", "host=untrusted.invalid;proto=https")
+            .header("x-forwarded-host", "untrusted.invalid")
+            .header("x-forwarded-proto", "https")
+            .send()
+            .await
+            .expect("metadata response");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = response.json().await.expect("metadata");
+        assert_eq!(body["issuer"], "http://localhost:8080");
+        assert_eq!(body["token_endpoint"], "http://localhost:8080/auth/token");
+        assert_eq!(
+            body["device_authorization_endpoint"],
+            "http://localhost:8080/auth/device_authorization"
+        );
+    }
+    server.shutdown().await.expect("shutdown");
+}
+
+/// A configured origin controls issuer metadata and browser admission independently
+/// of the private listener host. Run once per deployment origin in isolated processes.
+///
+/// # Panics
+/// Panics when forwarding changes a link or bypasses exact Origin verification.
+#[tokio::test]
+async fn console_configured_origin() {
+    use secrecy::ExposeSecret as _;
+    let public = std::env::var("WYRD_PUBLIC_URL").expect("set the test deployment origin");
+    assert_ne!(public, "http://localhost:8080");
+    let server = WyrdTestServer::start_bound().await.expect("server");
+    let base = server.base_url().expect("listener");
+    let (_, key) = server
+        .bootstrap_user_key("origin-reader", &["viewer"], &["cards:read"])
+        .await
+        .expect("human");
+    let http = reqwest::Client::new();
+    let mut results = Vec::new();
+    for origin in [&public, "https://untrusted.invalid", base] {
+        let response = http.post(format!("{base}/auth/browser/api-key"))
+            .header("origin",origin)
+            .header("x-forwarded-host","untrusted.invalid")
+            .header("x-forwarded-proto","https")
+            .json(&serde_json::json!({"tenant":server.pg_fixture().tenant_slug(),"api_key":key.expose_secret()}))
+            .send().await.expect("session response");
+        let cookie = response.headers().contains_key("set-cookie");
+        results.push((response.status(), cookie));
+    }
+    let metadata: serde_json::Value = http
+        .get(format!("{base}/.well-known/oauth-authorization-server"))
+        .header("x-forwarded-host", "untrusted.invalid")
+        .header("x-forwarded-proto", "https")
+        .send()
+        .await
+        .expect("response")
+        .json()
+        .await
+        .expect("metadata");
+    assert_eq!(
+        results,
+        [
+            (StatusCode::OK, true),
+            (StatusCode::FORBIDDEN, false),
+            (StatusCode::FORBIDDEN, false)
+        ]
+    );
+    assert_eq!(metadata["issuer"], public);
+    assert_eq!(metadata["token_endpoint"], format!("{public}/auth/token"));
+    server.shutdown().await.expect("shutdown");
+}
+
+/// HTML negotiation must preserve the protected API, binary query stream and their refusals.
+///
+/// # Panics
+/// Panics on a fallback page, missing cache protection or an incorrect result.
+#[tokio::test]
+async fn console_private_responses() {
+    let server = WyrdTestServer::start_bound().await.expect("server");
+    let user = server
+        .bootstrap_user("private-reader", &["admin"])
+        .await
+        .expect("user");
+    let base = server.base_url().expect("origin");
+    let root = format!("{base}/v1/tenants/{}", server.pg_fixture().tenant_slug());
+    let http = reqwest::Client::new();
+    let mut failures = Vec::new();
+    for resource in ["cards/inventory", "query"] {
+        for allowed in [true, false] {
+            let url = format!("{root}/{resource}");
+            let mut request = if resource == "query" {
+                http.post(url).json(&serde_json::json!({"sql":"SELECT COUNT(*) AS n FROM bifrost.verification.results","params":[],"profile":false}))
+            } else {
+                http.get(url)
+            };
+            if allowed {
+                request = request.header(
+                    "x-wyrd-access-token",
+                    format!("Bearer {}", user.jwt().expect("jwt")),
+                );
+            }
+            let response = request
+                .header("accept", "text/html")
+                .send()
+                .await
+                .expect("response");
+            let status = response.status();
+            let media = response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let private = response
+                .headers()
+                .get("cache-control")
+                .is_some_and(|v| v == "no-store");
+            let body = response.bytes().await.expect("response body");
+            let valid = if !allowed {
+                status == StatusCode::UNAUTHORIZED
+                    && media.starts_with("application/problem+json")
+                    && serde_json::from_slice::<serde_json::Value>(&body)
+                        .is_ok_and(|v| v["code"].is_string())
+            } else if resource == "query" {
+                status == StatusCode::OK
+                    && media == "application/vnd.wyrd.bifrost-query-stream"
+                    && !body.is_empty()
+            } else {
+                status == StatusCode::OK
+                    && media.starts_with("application/json")
+                    && serde_json::from_slice::<serde_json::Value>(&body)
+                        .is_ok_and(|v| v["counts"].is_array())
+            };
+            if !private || !valid {
+                failures.push((resource, allowed, status, media, private));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    server.shutdown().await.expect("shutdown");
+}

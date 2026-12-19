@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Task Review"
-  short_description: "Review Wyrd acceptance tests or implemented tasks"
-  default_prompt: "Use $wyrd-task-review to independently review the supplied scope in acceptance mode before production edits or candidate mode after implementation. Return the applicable verdict and any required corrections."
+  short_description: "Check Wyrd task readiness or review completed work"
+  default_prompt: "Use $wyrd-task-review. Check proposed tasks for readiness or independently verify a completed candidate against the approved spec. Return the applicable verdict and any required corrections."

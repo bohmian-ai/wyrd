@@ -173,6 +173,24 @@ successful backup job is not evidence of recoverability; scheduled restore
 qualification must recreate an isolated deployment and validate protocol,
 tenant, audit, catalog, and query invariants.
 
+## Workspace recovery and erasure
+
+On confirmed renewal failure notify admins immediately and on days 7 and 13.
+Allow normal service for 14 days from the original due time. Then stop
+renewals and new ingestion, uploads, execution starts and Gateway calls.
+Preserve reads, export, cleanup and recovery. Day 30 closes the subscription
+and restricts access to admin recovery, export, cleanup and payment. Re-entry
+requires a new subscription. Day 90 requires operator review. Never erase a
+workspace solely because of nonpayment or provider unavailability.
+
+An administrator's deletion request starts an independent 30-day recovery
+window. Stop activity and future renewals, preserve accrued charges and keep
+normal expiration running. Recovery neither resets usage nor resumes billing.
+Recheck cancellation, payment and holds before irreversible removal. Revoke
+access, fence writes, verify removal from Bifrost, object storage, identity and
+metadata and track protected copies through backup expiry. Restores must
+respect those removals and preserve confirmed billing and metering identities.
+
 ## Restore ordering
 
 Restore proceeds under write isolation:

@@ -1,0 +1,36 @@
+.rTitle strong{font-size:19px;font-weight:600;letter-spacing:-.5px}
+.mxWrap,.mxGallery{height:100%;display:flex;min-width:0}
+.mxWrap{--sidewidth:clamp(330px,33%,420px)}
+.mxList,.mxFiles,.mxFocus,.mxGallery,.mxSeries{display:flex;flex-direction:column;min-width:0;min-height:0;flex:1}
+.mxList:has(+div){flex:0 0 var(--sidewidth);border-right:1px solid var(--edge)}
+.mxBar,.mxTop,.mxRead,.mxFoot,.mxSeg,.mxCaption,.mxSearch,.mxAxis{display:flex;align-items:center;gap:9px}
+.mxBar,.mxFoot,.mxRead{min-height:54px;padding:10px 18px;border-bottom:1px solid var(--edge);flex-wrap:wrap}
+.mxBar strong{font-weight:600;font-size:14px}.mxCount,.mxSeg{background:var(--sub);border:1px solid var(--edge);border-radius:6px;color:var(--muted);font-size:12px;padding:2px 6px}.mxCount{font:11px var(--font-mono)}
+.mxSearch{flex:1;max-width:300px;min-width:116px;color:var(--muted);height:31px;border-radius:6px;border:1px solid var(--edge);padding:0 9px}.mxSearch input{min-width:0;width:100%;border:none;background:none;font:12px Inter;color:var(--fg);outline:none}.mxSearch:focus-within{border-color:var(--accent)}
+.mxRow{width:100%;display:grid;align-items:center;grid-template-columns:minmax(0,1fr) 18% 14% 15px;gap:8px;padding:0 16px;height:37px;border-bottom:1px solid var(--edge);border-radius:0;font-size:12px;font-variant-numeric:tabular-nums}
+.mxRow span{text-align:right}.mxRow span:first-child{text-align:left}.mxRow svg{color:var(--muted)}.mxRow code{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mxLabels{background:var(--sub);color:var(--muted);font-weight:500;height:32px;flex:none}.mxRows,.mxTree,.mxValues,.mxPreview,.mxImages,.mxTiles{overflow:auto;min-height:0}
+.mxRow.chosen,.mxTree .chosen{background:var(--soft);color:var(--accent);box-shadow:inset 3px 0 var(--accent)}
+.mxSeg{padding:2px;gap:2px}.mxSeg button{padding:5px 8px;border-radius:4px}.mxSeg .active{background:var(--bg);color:var(--fg);box-shadow:0 1px 3px #20102029;font-weight:550}
+.mxFoot,.mxRead,.mxCaption,.mxNone{color:var(--muted);font-size:12px}.mxRead{border:none;min-height:50px}.mxRead strong{font-size:19px;font-weight:600;color:var(--fg)}
+.mxFoot{margin-top:auto;border-top:1px solid var(--edge);border-bottom:none;min-height:44px;padding-block:6px}.mxFoot button,.mxWrap .btn{height:29px;font-size:12px}.mxNone{padding:22px}
+.mxGraph{position:relative;display:block;margin:18px 10px 26px 36px;color:var(--line);flex:none}.mxGraph svg{display:block;position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+.mxGrid{position:absolute;width:100%;border-top:1px solid var(--edge)}.mxGrid span,.mxAxis{font:11px var(--font-mono);color:var(--muted)}.mxGrid span{position:absolute;right:calc(100% + 8px);top:-8px}.mxAxis{position:absolute;top:calc(100% + 8px);justify-content:space-between;width:100%}
+.mxDot{position:absolute;width:9px;height:9px;border-radius:50%;transform:translate(-50%,-50%);background:currentColor;border:1.5px solid var(--bg)}
+.mxFocus>.mxGraph{margin:18px 30px 45px 64px}.mxTrack{position:absolute;inset:0;cursor:crosshair}.mxTrack b{position:absolute;top:5px;background:var(--night);color:var(--paper);padding:5px 8px;border-radius:5px;font-size:12px;pointer-events:none}
+.mxRecent{font-weight:550;border-block:1px solid var(--edge);min-height:40px}.mxLink{color:var(--accent);font-size:12px;gap:2px}
+.mxValues table{width:100%;border-spacing:0;text-align:right;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}.mxValues :is(td,th){height:34px;padding:0 18px;border-bottom:1px solid var(--edge)}.mxValues th{position:sticky;top:0;background:var(--sub);color:var(--muted);font-weight:500}.mxValues :is(td,th):first-child{text-align:left}
+.mxTiles,.mxImages{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:18px;gap:14px;align-content:start}
+.mxTile,.mxImages button{display:block;width:100%;padding:14px;border:1px solid var(--edge);background:var(--bg);border-radius:8px;white-space:normal}.mxTile:hover,.mxImages button:hover{border-color:var(--bar);background:var(--bg);color:var(--fg)}
+.mxTop i{height:9px;width:9px;flex:none;border-radius:3px}.mxTop strong{font-size:16px;font-weight:600}.mxCaption{margin-top:30px;font-size:11px}
+.mxOverview{grid-template-columns:repeat(2,minmax(0,1fr));padding:0}.rPage>.mxBar{padding:0 0 9px;min-height:32px;border:none}
+.mxImages{grid-template-columns:repeat(auto-fill,minmax(227px,1fr))}.mxImages button{padding:10px}.mxImages img{width:100%;display:block;border-radius:4px;margin-bottom:10px;aspect-ratio:2}.mxImages small{font-size:11px;margin-top:3px}
+.mxTree{padding:8px;flex:1}.mxTree summary{cursor:pointer;font-weight:550;padding:8px}.mxTree button{display:flex;width:100%;padding:8px 12px 8px 26px;gap:10px;font-size:12px}.mxTree button svg{color:var(--muted)}
+.mxPreview{flex:1}.mxPreview img{display:block;margin:24px auto;width:92%;border:1px solid var(--edge);border-radius:8px}.mxPreview pre{margin:22px;font:13px/1.6 var(--font-mono)}
+@container(max-width:1020px){.mxTiles{grid-template-columns:repeat(2,minmax(0,1fr))}.mxFocus .mxBar{padding-inline:10px;gap:6px}.mxSeg button{padding-inline:5px}}
+@container(max-width:760px){.mxWrap{display:block;height:auto}.mxList:has(+div){height:242px;border-right:none;border-bottom:1px solid var(--edge)}.mxBar{padding:9px 12px}.mxFocus>.mxGraph{margin-left:48px;margin-right:18px}.mxTiles{grid-template-columns:1fr}.mxValues{max-height:330px}.mxValues :is(td,th){padding-inline:7px}.mxBar .grow{display:none}.mxImages{grid-template-columns:repeat(2,minmax(0,1fr));padding:8px;gap:8px}.mxImages button{overflow-wrap:anywhere}.mxPreview{min-height:230px}.mxPreview img{margin:12px auto}.mxTree .chosen{scroll-margin-block:10px}}
+@media(max-width:680px){#study>span{display:none}}
+body{--mxTeal:#258778;--mxBlue:#526fc9;--mxGold:#b96624}.dark{--mxTeal:#62c5af;--mxBlue:#92aafa;--mxGold:#ef9e58}
+.mxList .mxBar .grow{display:none}.mxList .mxSearch{max-width:260px}.mxList .mxBar{justify-content:space-between}.mxTop code{overflow-wrap:anywhere}
+.mxList:has(+div) .mxRow{grid-template-columns:minmax(0,1fr) 16% 12% 14px;padding-inline:12px;gap:7px}
+.mxList:has(+div) .mxRow code{font-size:11.5px}

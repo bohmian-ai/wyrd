@@ -3391,6 +3391,11 @@ async fn retained_reads_resolve_current_and_history_membership() {
         .await
         .expect("history settles");
     let recorded = generations_of(reader.clone()).await;
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].id, first_generation);
+    assert_ne!(recorded[0].id, recorded[1].id);
+    assert!(recorded[0].members.iter().all(|id| !reserved.contains(id)));
+    assert_eq!(recorded[0].members.len(), 2);
     let delayed_generation = recorded
         .last()
         .expect("the completed generation is recorded")
@@ -3575,7 +3580,8 @@ async fn retained_reads_resolve_current_and_history_membership() {
         vec![wyrd_runtime::Permission::bifrost_query_read()],
     )
     .await;
-    assert!(generations_of(table_only).await.is_empty());
+    let table_generations = generations_of(table_only.clone()).await;
+    let table_counts = counted(table_only).await.expect("table-only count");
 
     // A reader of another Repository family sees no membership and counts none.
     let other_family =
@@ -3595,7 +3601,7 @@ async fn retained_reads_resolve_current_and_history_membership() {
             .expect("another family's history reads")
             .is_empty()
     );
-    assert!(generations_of(elsewhere.clone()).await.is_empty());
+    let sibling_generations = generations_of(elsewhere.clone()).await;
     assert_eq!(
         counted(elsewhere.clone())
             .await
@@ -3691,6 +3697,17 @@ async fn retained_reads_resolve_current_and_history_membership() {
         .await
         .expect("foreign count reads");
     assert_eq!(counted, [json!({ "members": 0 })]);
+    assert!(
+        sibling_generations.is_empty() && table_generations.is_empty(),
+        "sibling grant saw {} generations, table grant saw {}",
+        sibling_generations.len(),
+        table_generations.len()
+    );
+    assert!(
+        table_counts == [json!({"members":0})],
+        "table grant exposed {} generations and {table_counts:?}",
+        table_generations.len()
+    );
 }
 
 /// A review set whose handoff was lost to a restart, then superseded by a

@@ -1,0 +1,66 @@
+.accountA{max-width:1360px;margin:auto}
+.accountA :is(h1,h2,p){margin:0}
+.accountA h1{font-size:19px;letter-spacing:-.035em;font-weight:600}
+.accountA small,.accountA p,.accountA code,.stateA{font-size:12px;color:var(--muted);display:block}
+.accountA :is(.lineA,.idA,.methodA b,.endA,.tabsA,.stateA,.btn,.checksA label){display:flex;align-items:center;gap:9px}
+.accountA .btn{font-size:12px;height:30px;justify-content:center}
+.accountA .idA{gap:13px;padding:4px 2px 22px}
+.avatarA{display:grid;place-items:center;height:44px;width:44px;border-radius:50%;background:var(--soft);color:var(--accent);font-size:17px;font-weight:600}
+.methodA{text-align:right}
+.methodA b{justify-content:end;margin-top:4px}
+.lineA{padding:14px 16px;min-height:75px;border-bottom:1px solid var(--edge)}
+.lineA:last-child{border:0}
+.lineA small{margin-top:4px}
+.pairA,.fieldsA,.checksA{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.accountA section{min-width:0}
+.accountA .headingS{height:46px}
+.tableA{overflow:auto}
+.accountA table{width:100%;font-size:12.5px;text-align:left;border-collapse:collapse;white-space:nowrap}
+.accountA td,.accountA th{padding:10px 15px;border-bottom:1px solid var(--edge)}
+.accountA th{color:var(--muted);font-weight:500;font-size:12px}
+.accountA td{height:61px}
+.accountA tr:last-child td{border-bottom:0}
+.accountA td:last-child{text-align:right}
+.accountA code{font:12px/1.55 var(--font-mono)}
+.accountA .stateA{gap:5px}
+.accountA .Active{color:var(--good)}
+.accountA .revokeA{color:var(--bad);padding:5px}
+.accountA .tabsA{border-bottom:1px solid var(--edge);margin-bottom:18px;gap:20px}
+.tabsA button{border-bottom:2px solid transparent;border-radius:0;height:39px;color:var(--muted)}
+.tabsA .selectedA{border-color:var(--accent);color:var(--accent);font-weight:600}
+#dialogA{width:490px;max-width:94vw;background:var(--bg);border:1px solid var(--edge);border-radius:10px;color:var(--fg);padding:0}
+#dialogA::backdrop{background:#1c0e2061}
+#dialogA .lineA{min-height:48px;padding:12px 18px}
+#dialogA h2{font-size:15px}
+.bodyA{display:grid;gap:13px;padding:18px}
+.bodyA .lineA{padding-inline:0!important}
+.bodyA input:not([type=checkbox]),.demoA{display:block;margin-top:6px;width:100%;border:1px solid var(--edge);border-radius:5px;background:var(--sub);padding:8px}
+.fieldsA{grid-template-columns:2fr 1fr}
+.checksA{gap:9px}
+.checksA input{accent-color:var(--accent)}
+#issueA{color:var(--bad)}
+#issueA:empty{display:none}
+@container(max-width:980px){.pairA{display:block}.accountA td,.accountA th{padding-inline:10px}}
+@container(max-width:650px){.idA,.lineA{flex-wrap:wrap}.accountA .methodA{text-align:left}.accountA .methodA b{justify-content:start}.checksA{grid-template-columns:1fr}}
+#dialogA .checksA input{width:15px;height:15px;flex:none;padding:0;margin:0}
+#dialogA .checksA label{justify-content:flex-start;gap:8px}
+#dialogA h2{padding:0;border:0}
+
+#dialogA .addr {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 600;
+}
+#dialogA .addr svg, #dialogA .subtle {
+  color: var(--accent);
+}
+#dialogA .subtle {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+#dialogA .bodyA p {
+  line-height: 1.55;
+}

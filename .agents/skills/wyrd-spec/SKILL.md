@@ -97,8 +97,8 @@ authorize another requirement.
 
 ## Define falsifiable acceptance contracts
 
-Within the existing acceptance observations, give each runtime obligation an
-executable check. Connect its conditions and trigger to the actual production
+Within the existing acceptance observations, give each runtime obligation a
+testable expected outcome. Connect its conditions and trigger to the actual production
 entry point, expected result, positive evidence that the intended work ran,
 prohibited effects and a plausible incorrect implementation the check must
 detect. Name the measured operation, observation window, units, limit or
@@ -112,8 +112,8 @@ cached path ran and issue zero catalog statements. A known lookup must register
 on the same probe. An unavailable probe cannot prove zero.
 
 Only human-approved behavior and governing authority set thresholds. Return
-unsettled limits to design. Planning authors executable tests and controls,
-independent review assesses them, and implementation supplies passing evidence.
+unsettled limits to design. Planning defines scenarios and assertions. Implementation
+writes tests and records results. Independent review checks both against the spec.
 Keep fixture mechanics out of the spec unless they define the required boundary.
 
 ## Approve and hand off

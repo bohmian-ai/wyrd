@@ -1,0 +1,34 @@
+.lifeL .bodyL{display:grid;grid-template-columns:minmax(0,1fr) minmax(354px,36%);align-items:start;gap:22px}
+.lifeL .summaryV>div{padding:0 15px}
+.lifeL .summaryV{grid-template-columns:.9fr 1.28fr 1.22fr 1fr;margin:16px 0 22px}
+.lifeL .summaryV strong span{font-size:12px}
+.lifeL .summaryV strong{font-size:19px}
+.lifeL .backL{font-size:12px;color:var(--accent);font-weight:500}
+.lifeL .compareL{min-width:0}
+.lifeL .compareL p{margin:10px 0 18px}
+.lifeL .previewV{padding:18px 19px}
+.lifeL .previewV h2{font-size:15px;margin:0 0 18px}
+.lifeL .stepV{padding-bottom:16px}
+.lifeL .stepV p{font-size:12.5px}
+.lifeL .stepV:last-child{border-color:transparent}
+.lifeL .moneyV{display:grid;gap:1px}
+.lifeL .moneyV .lineV:last-child{font-size:14px;border-top:1px solid var(--edge);padding-top:10px}
+.lifeL .moneyV .lineV:last-child b{font-size:18px}
+.lifeL .previewV .btn,.lifeL .boxB>a{width:100%;margin-top:10px;height:34px}
+.lifeL .previewV .primary,.lifeL #modalP .primary,.lifeL .bodyL>.primary{color:var(--ink)}
+.lifeL .matrixV td{height:42px}
+.lifeL .ackL{display:flex;align-items:start;gap:7px;font-size:12.5px;padding:10px 0}
+.ackL input{accent-color:var(--accent)}
+.lifeL button.dangerL{color:var(--bad);border-color:var(--bad)}
+.lifeL button:disabled{opacity:.45}
+.lifeL .closeL{margin:30px auto;max-width:560px}
+.lifeL #modalP .lineV{min-height:0;border:0;padding:0;color:inherit}
+.lifeL #modalP .lineV:last-child{margin-top:12px}
+.lifeL #modalP .previewV{margin:0;padding:0;border:0}
+.lifeL #modalP h2{margin:8px 0 16px}
+@container(max-width:940px){.lifeL .summaryV{grid-template-columns:1fr 1fr}.lifeL .bodyL{display:block}.lifeL .matrixV td{height:34px}.lifeL .previewV{margin-top:16px}.lifeL .titleB{flex-wrap:wrap}}
+body:has(.closeL) :is(aside,nav,footer,.barM){visibility:hidden}
+body:has(.closeL) main{grid-column:1/-1}
+body:has(.closeL) .lifeL{max-width:660px;margin:10vh auto}
+.lifeL .closeL{max-width:none;padding:24px}
+.lifeL .closeL p{margin:16px 0;font-size:13px}

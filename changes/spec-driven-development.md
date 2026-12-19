@@ -397,6 +397,14 @@ Leave exact new test names, private mechanics and useful refactoring to
 implementation. Static or already-correct behavior needs appropriate proof,
 not manufactured tests.
 
+The planner fixes what must be observed independently of the implementation.
+Planning ends with testable scenarios. It does not require a test patch,
+baseline run, or approval of executable tests. The implementer writes or
+extends tests alongside the behavior. For a specific high-risk invariant
+such as tenant isolation or billing accuracy, the maintainer may assign an
+independent example or test with known expected results. Keep that assignment
+local to the invariant and review it with the completed task.
+
 Maintain one acceptance list through planning and implementation. Implementers
 add proof references and results to its existing entries, preserving required
 cases without repeating the contract in an obligations ledger or a second
@@ -463,11 +471,12 @@ exact selection. Run their focused selection when a package-wide lane also runs.
 
 `wyrd-implement` owns implementation increments and verification scheduling.
 Acceptance scenarios define required coverage, not a mandatory execution order.
-Choose cohesive changes and batch related tests. For bug fixes, reproduce the
-defect with a focused failing regression test before the fix where practical.
-For new behavior, prefer focused test-first work when useful; a separate
-RED/GREEN cycle per scenario is not required. Do not add temporary production
-scaffolding merely to obtain a runtime RED for new APIs or SDK projections.
+Choose the smallest useful increment. Reuse an existing test or write a
+focused one, observe the expected failure when practical, make it pass,
+then refactor and rerun affected checks. Repeat within the same task until
+all cases have evidence. Related cases can share one increment. Reproduce
+bugs before fixing them where practical. Avoid temporary production scaffolding
+merely to obtain a failing test for new APIs or SDK projections.
 
 Use focused affected tests during iteration and one final affected verification
 set without overlapping lanes. Reuse passing results while relevant inputs are
@@ -482,8 +491,13 @@ RED. Already-correct behavior may use existing proof; static obligations need
 appropriate non-runtime proof. Never manufacture RED history or production churn.
 Per-scenario TDD compliance is not a required verdict, and production preceding
 its failing test is not itself a violation under this workflow. Preserve prior
-execution records honestly. Older packet mandates for per-scenario RED/GREEN
-cycles are superseded mechanics, without changing required behavior or proof tiers.
+execution records honestly.
+
+This workflow supersedes older packet instructions requiring preapproved
+test patches, separate test-author handoffs or per-scenario RED/GREEN cycles.
+Keep existing tests and findings. Verify them against the approved contract
+and close applicable gaps during implementation. Preserve required behavior,
+proof tiers and any explicitly assigned independent checks.
 
 ## Review and remediation
 
@@ -494,8 +508,11 @@ neither automatically launches the next implementation or review phase.
 Pre-implementation task readiness and post-implementation task correctness are
 different reviews.
 
-Task readiness reviews one or more proposed tasks and returns `READY`,
-`REVISE_TASKS`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
+When requested, one independent reader checks one or more proposed tasks
+for coverage, dependency order, settled decisions and falsifiable scenarios.
+Return `READY`, `REVISE_TASKS`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
+A readiness review requires no executable candidate and grants no behavioral
+approval. Recheck only the corrected wording and affected dependencies.
 
 Task review inspects one immutable cumulative task candidate against the
 approved spec, original task, all remediation tasks, and available evidence. It

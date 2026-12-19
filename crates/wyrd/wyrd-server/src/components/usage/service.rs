@@ -879,6 +879,81 @@ mod tests {
         ]
     }
 
+    /// A minute of storage in April costs one cent and a coverage gap withholds the total.
+    ///
+    /// # Panics
+    /// Panics if the reported estimate confuses missing coverage and measured time.
+    #[test]
+    fn console_storage_minute() {
+        let pricing = priced(serde_json::json!({
+            "currency": "USD",
+            "base_fee": "0",
+            "object_storage": {"included_gib_month": "0", "overage_per_gib_month": "7.2"}
+        }));
+        let april = month_of("2026-04-30T23:59:00Z");
+        let minute = 60 * GIB * 60_000_000;
+        assert_eq!(
+            amounts(&estimate(&pricing, april, Some(0), Some(minute), true)),
+            [Some("0"), Some("0"), Some("0.01"), Some("0.01")]
+        );
+        assert_eq!(
+            amounts(&estimate(&pricing, april, Some(0), None, true)),
+            [Some("0"), Some("0"), None, None]
+        );
+    }
+
+    /// Independent invoice examples cover included usage, unknown history and exact overages.
+    ///
+    /// # Panics
+    /// Panics when the pricing owner loses precision or bills included traffic.
+    #[test]
+    fn console_ingress_prices() {
+        const G: u64 = 1_073_741_824;
+        let month = month_of("2026-04-17T00:00:00Z");
+        for (base, allowance, rate, bytes, overage, total) in [
+            ("0", 5, "0", 0, "0", "0"),
+            ("0", 5, "0", 5 * G, "0", "0"),
+            ("0", 5, "0", 5 * G + 1, "0", "0"),
+            ("15", 25, "1", 0, "0", "15"),
+            ("15", 25, "1", 25 * G - 1, "0", "15"),
+            ("15", 25, "1", 25 * G, "0", "15"),
+            (
+                "15",
+                25,
+                "1",
+                25 * G + 1,
+                "0.000000000931",
+                "15.000000000931",
+            ),
+            ("15", 25, "1", 25 * G + G / 2, "0.5", "15.5"),
+            ("15", 25, "1", 30 * G, "5", "20"),
+            ("49", 100, "1", 100 * G, "0", "49"),
+            ("49", 100, "1", 100_000_000_000, "0", "49"),
+            ("49", 100, "1", 112 * G + G / 2, "12.5", "61.5"),
+            ("249", 500, "0.75", 500 * G, "0", "249"),
+            ("249", 500, "0.75", 502 * G, "1.5", "250.5"),
+        ] {
+            let pricing = priced(serde_json::json!({
+                "currency": "USD", "base_fee": base,
+                "bifrost_ingress": {
+                    "included_bytes": allowance * G,
+                    "overage": {"amount": rate, "per_bytes": G}
+                }
+            }));
+            assert_eq!(
+                amounts(&estimate(&pricing, month, Some(bytes), Some(0), false)),
+                [Some(base), Some(overage), Some("0"), Some(total)],
+                "{allowance} GiB allowance with {bytes} bytes"
+            );
+            if bytes == 30 * G {
+                assert_eq!(
+                    amounts(&estimate(&pricing, month, None, Some(0), true)),
+                    [Some("15"), None, Some("0"), None]
+                );
+            }
+        }
+    }
+
     /// A priced month charges overage above its included ingress bytes and
     /// GiB-months exactly, in the revision's currency, and totals the base
     /// fee with both charges.

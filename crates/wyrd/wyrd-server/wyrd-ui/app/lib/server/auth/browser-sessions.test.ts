@@ -105,7 +105,7 @@ test('reading a session forwards only that tenant cookie and the trusted origin'
   expect(requests[0].headers.get('x-wyrd-access-token')).toBeNull();
 
   await session!.api('POST', '/cards', { name: 'c' });
-  expect(requests[1].url).toBe('http://127.0.0.1:8080/v1/cards');
+  expect(requests[1].url).toBe('http://127.0.0.1:8080/v1/tenants/acme/cards');
   expect(requests[1].headers.get('cookie')).toBe('wyrd_session_acme=a.1');
   expect(requests[1].headers.get('origin')).toBe('https://wyrd.example');
   expect(requests[1].headers.get('x-forwarded-host')).toBe('wyrd.example');
@@ -258,8 +258,8 @@ test('one Account document reads the selected session once and the profile once,
   const profile = { display_name: 'Ada Reyes', username: null, email: 'ada@acme.test', authentication: 'sso', principal_id: 'p-1', permissions: [] };
   const requests = server((request) => {
     const { pathname } = new URL(request.url);
-    if (pathname === '/v1/principals/me') return Response.json(profile);
-    if (pathname.startsWith('/v1/principals/')) return Response.json({ items: [], next_cursor: null });
+    if (pathname === '/v1/tenants/acme/principals/me') return Response.json(profile);
+    if (pathname.startsWith('/v1/tenants/acme/principals/')) return Response.json({ items: [], next_cursor: null });
     if (pathname === '/auth/browser/methods') return Response.json({ email_discovery: false });
     return Response.json({ sessions: [view] });
   });
@@ -271,7 +271,7 @@ test('one Account document reads the selected session once and the profile once,
   expect(page.profile.display_name).toBe('Ada Reyes');
   const read = paths(requests);
   expect(read.filter((path) => path === '/auth/browser/session?tenant=acme')).toHaveLength(1);
-  expect(read.filter((path) => path === '/v1/principals/me')).toHaveLength(1);
+  expect(read.filter((path) => path === '/v1/tenants/acme/principals/me')).toHaveLength(1);
   // Account's enumeration of every signed-in workspace stays its own read.
   expect(read.filter((path) => path === '/auth/browser/session')).toHaveLength(1);
 
@@ -282,7 +282,7 @@ test('one Account document reads the selected session once and the profile once,
 
 test('an API key session shows as an API key in the shell', async () => {
   server((request) =>
-    new URL(request.url).pathname === '/v1/principals/me'
+    new URL(request.url).pathname === '/v1/tenants/acme/principals/me'
       ? Response.json({ status: 403, code: 'WYRD_AUTH_403_DENIED', title: 'Denied' }, { status: 403 })
       : Response.json({ sessions: [view] })
   );
@@ -310,7 +310,7 @@ test('Account enumeration relays the clear Rust answers for a dead sibling sessi
       return Response.json({ sessions: [view] }, { headers: { 'set-cookie': 'wyrd_session_beta=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax' } });
     if (pathname === '/auth/browser/session') return Response.json({ sessions: [view] });
     if (pathname === '/auth/browser/methods') return Response.json({ email_discovery: false });
-    if (pathname === '/v1/principals/me') return Response.json({ display_name: 'Ada', email: null, authentication: 'sso' });
+    if (pathname === '/v1/tenants/acme/principals/me') return Response.json({ display_name: 'Ada', email: null, authentication: 'sso' });
     return Response.json({ items: [], next_cursor: null });
   });
   const response = await through(

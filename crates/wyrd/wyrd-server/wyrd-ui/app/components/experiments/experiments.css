@@ -1,7 +1,7 @@
 /*
  * Experiment workspace layout. Every colour and font is a theme token from
  * brand/theme.css; nothing here defines one. Text inherits the interface
- * font (DM Sans); only `.mono` and numeric cells use the machine font.
+ * font (Inter); only `.mono` and numeric cells use the machine font.
  * Scoped under `.wx` so no rule reaches the rest of the host.
  */
 .wx { display: flex; flex-direction: column; gap: 20px; min-width: 0; font-size: 14px; line-height: 1.5; color: var(--text); }

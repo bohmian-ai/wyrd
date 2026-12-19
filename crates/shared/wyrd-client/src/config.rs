@@ -333,6 +333,13 @@ mod tests {
             ..GlobalConfig::default()
         };
 
+        let explicit = ClientConfig::from_environment(
+            Environment::from([("WYRD_GRPC_URL", "environment-grpc")]),
+            &config,
+            Some("https://api.example.com"),
+            Some("https://ingest.example.com:8443"),
+        );
+        assert_eq!(explicit.grpc.endpoint, "https://ingest.example.com:8443");
         let resolved = ClientConfig::from_environment(environment, &config, None, None);
 
         assert_eq!(resolved.grpc.endpoint, "file-grpc");
@@ -364,11 +371,25 @@ mod tests {
         assert_eq!(cfg.grpc.endpoint, "https://grpc.example.com:443");
     }
 
-    /// A client given only `server_url` dials gRPC on the same scheme and host
-    /// at the public port; an explicit gRPC URL still wins.
+    /// Derive the local ingest port or hosted HTTPS authority unless explicitly overridden.
+    ///
+    /// # Panics
+    /// Panics if the client selects the wrong listener or changes the HTTP base URL.
     #[test]
     fn grpc_endpoint_derives_from_server_url_unless_overridden() {
         let global = GlobalConfig::default();
+        for (server, expected) in [
+            ("http://localhost:8080", "http://localhost:50051"),
+            (
+                "https://cloud.example.org:8443/api?q=1#part",
+                "https://cloud.example.org:8443",
+            ),
+            ("https://cloud.example.org", "https://cloud.example.org:443"),
+        ] {
+            let client =
+                ClientConfig::from_environment(Environment::from([]), &global, Some(server), None);
+            assert_eq!(client.grpc.endpoint, expected, "{server}");
+        }
 
         let derived = ClientConfig::from_environment(
             Environment::from([]),
@@ -384,12 +405,13 @@ mod tests {
         );
 
         assert_eq!(derived.http.base_url, "https://wyrd.example.com");
-        assert_eq!(derived.grpc.endpoint, "https://wyrd.example.com:50051");
+
         assert_eq!(overridden.grpc.endpoint, "https://grpc.example.com:443");
         assert_eq!(
             config_in(Environment::from([])).grpc.endpoint,
             GRPC_DEFAULT_ENDPOINT
         );
+        assert_eq!(derived.grpc.endpoint, "https://wyrd.example.com:443");
     }
 
     /// `WYRD_SERVER_URL` replaces the default HTTP base URL.
@@ -637,14 +659,11 @@ mod tests {
         );
     }
 
-    /// A tenant selector beside a credential that already names its tenant —
-    /// an explicit bearer or API key, `WYRD_ACCESS_TOKEN`, `WYRD_API_KEY`, or
-    /// the `credentials.toml` floor — is refused during resolution, before any
-    /// request, and never falls to another tier; the selector routes a
-    /// workload token ahead of an ambient `WYRD_TENANT`.
+    /// An explicit tenant supplies the route for a bearer. An API key still
+    /// identifies its own tenant, and a workload uses the configured selector.
     ///
     /// # Panics
-    /// Panics when a tier accepts a selector or the workload is misrouted.
+    /// Panics on wrong selector precedence or incompatible credential handling.
     #[cfg(unix)]
     #[test]
     fn tenant_selector_is_refused_beside_a_self_naming_credential() {
@@ -701,6 +720,10 @@ mod tests {
 
         for (tier, unselected, selected) in outcomes {
             unselected.unwrap_or_else(|error| panic!("{tier} resolves alone: {error}"));
+            if matches!(tier, "explicit bearer" | "WYRD_ACCESS_TOKEN") {
+                selected.unwrap_or_else(|error| panic!("{tier} accepts a known route: {error}"));
+                continue;
+            }
             let error = selected.expect_err("a selector beside a self-naming credential");
             assert_eq!(error.code(), "WYRD_CLIENT_400_CONFIG_INVALID", "{tier}");
             assert!(

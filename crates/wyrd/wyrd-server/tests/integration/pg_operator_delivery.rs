@@ -856,7 +856,18 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
                     "text": "{{drift.drifted_features}}/{{drift.total_features}} drifted" } }),
         )
         .await;
-    delivery.fail_binding("owner", &[&posted]).await;
+    Mock::given(method("POST"))
+        .and(path("/sibling"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&delivery.mock)
+        .await;
+    let sibling = delivery
+        .operator(
+            "sibling",
+            json!({"kind":"http","method":"post","url":format!("{}/sibling",delivery.mock.uri())}),
+        )
+        .await;
+    delivery.fail_binding("owner", &[&posted, &sibling]).await;
     let first = delivery.spawn(
         delivery.server.state(),
         &Delivery::limits(),
@@ -865,10 +876,15 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
     );
     let run = delivery.new_run(&[]).await;
     let rows = delivery
-        .wait_dispatches(run, 1, |row| row.status == "retrying")
+        .wait_dispatches(run, 2, |row| {
+            matches!(row.status.as_str(), "retrying" | "delivered")
+        })
         .await;
     first.stop().await;
+    let success = &rows[&sibling.as_uuid()];
+    assert_eq!(success.status, "delivered");
     let row = &rows[&posted.as_uuid()];
+    assert_eq!(row.status, "retrying");
     assert_eq!(
         (row.attempts, row.error_code.as_deref()),
         (1, Some("provider_transient"))
@@ -919,7 +935,7 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
         &CapabilityCrash::default(),
     );
     let rows = delivery
-        .wait_dispatches(run, 1, |row| row.status == "delivered")
+        .wait_dispatches(run, 2, |row| row.status == "delivered")
         .await;
     second.stop().await;
     let envelope = stored().await;
@@ -932,7 +948,17 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
         "the runner left the stored credential unchanged"
     );
     assert_eq!(rows[&posted.as_uuid()].attempts, 2);
+    assert_eq!(rows[&posted.as_uuid()].dispatch_id, row.dispatch_id);
+    assert_eq!(rows[&sibling.as_uuid()].dispatch_id, success.dispatch_id);
+    assert_eq!(rows[&sibling.as_uuid()].attempts, 1);
+    assert_eq!(delivery.requests("/sibling").await.len(), 1);
     let posts = delivery.requests("/slack").await;
+    for post in &posts {
+        assert_eq!(
+            post.body_json::<Value>().expect("slack body")["channel"],
+            "C0123456789"
+        );
+    }
     let texts: Vec<Value> = posts
         .iter()
         .map(|post| post.body_json::<Value>().expect("slack body")["text"].clone())

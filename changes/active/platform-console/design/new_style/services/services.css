@@ -1,0 +1,46 @@
+.servicePage{--pad:23px;--stroke:color-mix(in srgb,var(--bar) 65%,var(--edge));font-size:13px}
+.sSummary,.sSummary>span,.sJump,.sGraphTitle,.sRoot,.sGroupBtn,.sLeaf>span,.sToolbar,.sTabs,.sType,.sRef,.sBind,.sLink,.sContext{display:flex;align-items:center;gap:8px}
+.sSummary{min-height:45px;background:var(--sub);padding:9px var(--pad);font-size:12px;color:var(--muted);border-bottom:1px solid var(--edge);gap:17px;flex-wrap:wrap}
+.sSummary code{color:var(--fg)}.sJump{color:var(--accent);font-weight:550}.sJump:hover,.sLink:hover{text-decoration:underline}
+.sGraph{position:relative;padding:17px var(--pad) 20px;background:radial-gradient(circle,color-mix(in srgb,var(--muted) 16%,transparent) .85px,transparent 1px) 0 0/16px 16px,var(--bg);border-bottom:1px solid var(--edge)}
+.sGraphTitle{position:absolute;left:var(--pad);top:17px;color:var(--muted);background:var(--bg)}
+.sRoot{margin:auto;background:var(--night);color:var(--paper);padding:9px 23px;border-radius:8px;gap:12px;text-align:left;font-size:14px;font-weight:600;position:relative}
+.sRoot svg{color:var(--citrus)}.dark .sRoot{border:1px solid var(--bar);background:#432346}
+.sRoot small{display:block;color:#e7d7ea;font-size:11px;font-weight:450;margin-top:2px}
+.sRoot:after,.sGroup:before,.sGroups:before,.sLeaf:before,.sLeaves:before{content:'';position:absolute;pointer-events:none}
+.sRoot:after{top:100%;height:15px;left:50%;border-left:1px solid var(--stroke)}
+.sGroups{display:grid;grid-template-columns:repeat(var(--groups),minmax(0,1fr));max-width:1200px;margin:29px auto 0;position:relative}
+.sGroups:before{left:calc(50% / var(--groups));right:calc(50% / var(--groups));height:10px;top:-15px;border-top:1px solid var(--stroke)}
+.sGroup{margin:0 9px;position:relative;min-width:0}
+.sGroup:before{left:50%;top:-15px;height:15px;border-left:1px solid var(--stroke)}
+.sGroupBtn{background:var(--bg);border:1px solid var(--edge);border-radius:7px;padding:10px 12px;width:100%;text-align:left}
+.sGroupBtn strong{font-size:14px;font-weight:550}.sGroupBtn b,.sTabs b{background:var(--sub);padding:1px 6px;border-radius:4px;color:var(--muted);font:12px var(--font-mono)}
+.sGroupBtn:hover,.sGroupBtn.selected{border-color:var(--bar);background:var(--soft)}
+.sGroupBtn>svg{color:var(--muted)}.sGroupBtn .aIcon{width:30px;height:30px}
+.sLeaves{position:relative;padding:1px 0 0 18px}
+.sLeaves:before{left:6px;top:0;bottom:32px;border-left:1px solid var(--stroke)}
+.sLeaf{background:var(--bg);border:1px solid var(--edge);border-radius:6px;margin-top:9px;height:66px;display:grid;align-content:center;padding:6px 10px;position:relative;grid-template-columns:1fr auto;gap:5px}
+.sLeaf:before{top:50%;width:12px;right:100%;border-top:1px solid var(--stroke)}
+.sLeaf>span:first-child{grid-column:1/-1;font:12px var(--font-mono);color:var(--muted)}
+.sLeaf .sName,.sLeaf .sLink{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;display:block;font-size:12px;font-weight:500}
+.sLeaf .sLink svg{vertical-align:middle}.sLeaf>code{font-size:11px;color:var(--muted)}
+.sLeafCount{color:var(--accent);gap:3px;font:12px var(--font-mono)}
+.sToolbar{padding:0 var(--pad);min-height:61px;gap:12px;position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--edge)}
+.sTabs{align-self:stretch;gap:20px;margin-right:15px}.sTabs button{height:100%;border-radius:0;font-weight:500;color:var(--muted);border-bottom:2px solid transparent}.sTabs .on{color:var(--accent);border-color:var(--accent)}.sTabs .on b{background:var(--soft);color:var(--accent)}
+.sToolbar select{height:33px;min-width:125px;border:1px solid var(--edge);background:var(--bg);color:var(--fg);border-radius:6px;font:inherit;padding:0 8px}
+.sResults{overflow-x:auto}.sTable{width:100%;min-width:740px;border-spacing:0;text-align:left;white-space:nowrap;table-layout:fixed}
+.sTable :is(th,td){padding:0 12px;border-bottom:1px solid var(--edge);height:36px}
+.sTable th{height:33px;color:var(--muted);background:var(--sub);font-size:12px;font-weight:500}
+.sTable :is(th,td):first-child{width:21%;padding-left:var(--pad)}.sTable :is(th,td):nth-child(2){width:15%}.sTable :is(th,td):nth-child(3){width:31%}.sTable :is(th,td):nth-child(4){width:15%}
+.sTable :is(th,td):last-child{padding-right:var(--pad)}.sTable tbody tr:hover{background:var(--sub)}
+.sTable.sBound{min-width:865px}.sBound :is(th,td):first-child{width:32%}.sBound :is(th,td):nth-child(2){width:16%}.sBound :is(th,td):nth-child(3){width:27%}.sBound :is(th,td):last-child{width:25%}
+.sType svg{color:var(--tone,var(--accent))}.sBind{gap:7px;color:var(--accent);font-weight:550;padding:3px 6px;margin-left:-6px}.sBind:hover{background:var(--soft)}
+.sRef code{color:var(--muted);font-size:12px}.sLink{color:var(--accent);text-decoration:none;width:fit-content;font-weight:500}.sName{font-weight:500}
+.sContext{padding:10px var(--pad);border-bottom:1px solid var(--edge);font-size:13px}.sContext button,.sEmpty button{color:var(--accent)}
+.sEmpty{text-align:center;padding:30px;color:var(--muted)}
+.sMore details{padding:15px var(--pad);border-bottom:1px solid var(--edge)}.sMore summary{cursor:pointer;font-weight:550}
+@container(max-width:1000px){.servicePage{--pad:15px}.sGroup{margin-inline:5px}.sLeaf{grid-template-columns:1fr;height:84px;gap:3px}.sLeaves:before{bottom:42px}.sToolbar{gap:8px}.sTabs{gap:11px;margin-right:5px}}
+@container(max-width:790px){.sGraphTitle{position:static;justify-content:center;margin-bottom:12px;background:none}.sGraph{padding:13px 9px}.sGroups{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 0;margin-top:12px}.sRoot:after,.sGroups:before,.sGroup:before{display:none}.sGroupBtn{padding:8px 7px;gap:5px}.sGroupBtn strong{font-size:13px}.sGroupBtn .aIcon{width:24px;height:24px}.sGroupBtn>svg{display:none}.sToolbar{flex-wrap:wrap;padding-block:9px}.sTabs{width:100%;height:36px}.sSummary{gap:8px 16px}.sSummary>span:first-child{width:100%}.sSummary>.grow{display:none}.sToolbar select{min-width:100px}.sContext{flex-wrap:wrap}.sLeaves{padding-left:9px}.sLeaves:before{left:2px}.sLeaf:before{width:7px}.sLeaf{padding:6px;min-width:0;grid-template-columns:minmax(0,1fr)}.sLeaf>span:first-child{font-size:10px}.sLeaf .sName,.sLeaf .sLink{font-size:11px}.sLeaf .sLink{max-width:100%}.sLeaf .sLink svg{display:none}.sLeafCount{gap:2px}.sTable :is(th,td){padding-inline:8px}}
+@container(max-width:450px){.fullGraph .sGroups{grid-template-columns:1fr}.fullGraph .sLeaf{grid-template-columns:1fr auto;height:66px}.fullGraph .sLeaves:before{bottom:32px}.sSummary>span:first-child{font-size:11px;gap:4px}.sSummary code{font-size:11px}.sTabs{justify-content:space-between}}
+
+.sTable .sType{background:transparent;width:fit-content}

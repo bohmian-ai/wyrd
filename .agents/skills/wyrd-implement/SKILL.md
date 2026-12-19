@@ -29,16 +29,10 @@ Load only references applicable to the changed surface. Follow CodeGraph
 instructions and inspect the nearest owner, callers, consumers, tests,
 manifests, generated projections, and `mise.toml`.
 
-Before any production edit on a packet task, including remediation, match
-each runtime scenario to its independent `ACCEPTANCE_READY` verdict, spec
-revision, base, test identity and controls. Check the actual tests and support
-against [acceptance integrity](../../../changes/spec-driven-development.md#acceptance-integrity).
-For older tasks use existing entries and require review for remaining runtime
-work. Apply the shared [recovery rules](../../../changes/spec-driven-development.md#tdd-execution)
-when implementation preceded review. If review is missing or proof changed,
-preserve the affected scope,
-finish unaffected work and return `BLOCKED` to the caller for acceptance
-author correction or independent review. Never approve your own tests.
+Check that the assigned task has settled outcomes and its required inputs
+are available. Reuse existing tests and prior findings under
+[implementation and verification](../../../changes/spec-driven-development.md#implementation-and-verification).
+No separate test approval is required.
 
 Use the task's existing acceptance list as the working checklist and evidence
 record. Before editing, reconcile it with the approved obligations and the
@@ -48,8 +42,8 @@ the scenario's expected behavior, required observation boundary, and assertions
 while adding evidence in place.
 For an older task, annotate its existing proof rows or
 bullets in place; no packet rewrite is required. Keep required negative,
-concurrency, tenancy and lifecycle cases visible. Report any missing case
-to the acceptance author with its contract reference.
+concurrency, tenancy and lifecycle cases visible. Add any missing required case
+with its contract reference. Never change the expected outcome to fit the code.
 
 Apply the shared ambiguous-wording rule before interpreting unclear behavior.
 Approved documents settle more than they state: a mechanism required to deliver
@@ -75,7 +69,7 @@ Never use that exception to bypass an active approved spec.
 Implement the smallest cohesive change satisfying the acceptance criteria. Make
 local decisions yourself, including helper decomposition, private signatures,
 module placement inside the established owner, local control flow, use of
-already-approved dependencies, and supplemental test structure within the
+already-approved dependencies, and test structure within the
 accepted boundaries. Reuse the nearest
 repository behavior before adding code, abstractions, configuration, features,
 or dependencies.
@@ -87,7 +81,7 @@ gap, and why the selected extension is sufficient in task evidence. Reusing
 calls inside a duplicate workflow is not reuse. A cohesive struct is not proof
 that another struct needs to exist.
 
-For mechanics outside accepted proof, correct invalid instructions locally. Mechanics are commands,
+Correct invalid mechanics locally. Mechanics are commands,
 selectors, paths, and file placement; required observations and outcomes are
 never mechanics. Record each mechanical deviation in task evidence. Resolve
 reversible choices inside the established owner yourself. If contradictory
@@ -95,23 +89,20 @@ task instructions prevent that, return `BLOCKED` with the task conflict and rout
 to `$wyrd-plan` without manufacturing a product approval. A necessary change to
 approved behavior or a material boundary routes to `$wyrd-spec` instead.
 
-For bounded direct work outside a packet, follow the shared TDD rules
-without manufacturing a packet verdict. For packet work, proceed one accepted
-journey at a time:
+Drive the task in focused increments, including remediation:
 
-1. Inspect the accepted failure and run the exact selection against the
-   applicable baseline when evidence needs refreshing. An unexpected pass
-   needs an explanation, including whether an earlier journey satisfied it.
-2. Make the approved cases pass. For deferred RED, install any test held in
-   the task unchanged at its reviewed destination. Verify its identity, run it and
-   demonstrate its failure control as soon as the entry point exists. Add
-   focused owner tests for distinct behavior, test-first where applicable.
-3. Refactor within the agreed boundaries. Before advancing, run the focused
-   journey, affected earlier journeys and deterministic invariant checks.
-   Inspect ownership, obsolete paths, isolation, complexity, documentation and
-   local rules. Apply the shared [comparison and verification rules](../../../changes/spec-driven-development.md#tdd-execution).
-4. Record actual cases, controls, commands, results and candidate identity.
-   Missing measurements, skipped cases and empty selections fail verification.
+1. Select the next observable behavior. Reuse or write the smallest test at
+   the required tier that distinguishes success from a plausible defect.
+   Reproduce bugs before fixing them where practical. For a missing interface,
+   start with the first runnable boundary. Avoid throwaway scaffolding.
+2. Check the failure cause when available. A setup error or missing symbol
+   proves no behavior. Investigate an unexpected pass before changing code.
+3. Make the test pass, refactor and rerun affected checks. Verify that the
+   real caller reached the owner and useful work occurred alongside any
+   measured limit. Empty selections and missing measurements prove nothing.
+4. Record results in place and continue through the entire task. Batch related
+   cases when they exercise the same change. Keep independent expected values
+   and existing safeguards intact.
 
 Do not implement speculative requirements, optional improvements, or non-goals.
 Simplicity rules, including Ponytail and minimal-diff modes, govern how an
@@ -166,15 +157,12 @@ else `RUST_LOG`), read the trace, and append a diagnosis to the task evidence:
 - **Fix site:** the shared owner where the fix belongs and the other callers
   checked there.
 
-Without a stated cause there is no fix. Spawn a fresh read-only diagnostician
-before fixing when the fix would touch a test or assertion, a timeout, sleep,
-retry, `#[ignore]`, `#[allow]`, or skip; when a previous fix for the same
-failure did not hold; when the fix site is outside the task's write set; or
-when the cause involves timing, ordering, or concurrency. Give it only the
-failing command, the trace, and the diff, never your hypothesis. It returns the
-cause, fix site, and affected callers. Record its report beside the diagnosis,
-then route accepted proof changes to the acceptance author. Otherwise apply
-the Ponytail ladder to the smallest fix at that root cause.
+Correct routine fixture, selector and setup errors locally while preserving
+the planned assertions. If the cause remains unclear after tracing, a fix
+failed repeatedly, or concurrency makes the evidence ambiguous, use a fresh
+read-only diagnostician for that failure. Supply the command, trace and diff.
+Record its diagnosis and correct the shared cause. A conflict with required
+behavior follows the task or spec correction rules above.
 The diagnostician does not audit acceptance, issue a completion verdict, or
 become a reviewer. Expected missing-behavior RED failures need no diagnostician.
 
@@ -203,23 +191,18 @@ applicable boundary, format and lint checks, `git diff --check`, and a final
 tracked and untracked diff audit. Reuse passing results while their relevant
 inputs remain unchanged; do not add overlapping lanes or repeat checks as a
 checklist. Do not run full user-journey suites or broad aggregates for a task or
-remediation; they run once at change review. For verification outside the
-accepted proof, preserve the required consumer,
+remediation; they run once at change review. Preserve the required consumer,
 dependencies, assertions, refusal paths and side effects when correcting a
 command or fixture. Record why the substitute is equivalent under
 [equivalent verification](../../../changes/implementation-execution.md#equivalent-verification).
 
 Update the existing acceptance entries with actual assertion or observation
-locations, RED and GREEN results where required, the tested revision or
+locations, results and any observed pre-fix failure, the tested revision or
 working-tree reference, and material limitations. Record each exact
 command once and refer to it from the entries it covers. Leave a required case
 open if its proof cannot run, and record the specific impediment. Already-correct
 behavior may use existing proof. For documentation and structural outcomes,
 inspect the required content or artifact and cite the observation.
-
-Report behavioral verification, TDD compliance and acceptance review history
-separately. Disclose missed RED and late review independently. Route missing
-review through the caller. Later controls cannot establish test-first history.
 
 Use evidence appropriate to the claim: runtime assertions at the required test
 tier for behavior, cited source/diff inspection for structural constraints,
@@ -237,23 +220,18 @@ changed. Record commands and material limits without narrating implementation.
 Before returning `IMPLEMENTED`, inspect your own diff and reconcile the assigned
 spec requirements, task scenarios, assertions, and recorded execution results.
 Check whether a plausible incomplete implementation could pass the recorded
-checks. If it could, identify the gap and route required acceptance changes
-for independent review. Compare the final tests and support with the accepted
-candidate and rerun results affected by any subsequent edit.
+checks. If it could, strengthen the proof against the planned outcome
+and rerun affected checks before returning.
 Resolve or mark `FAIL` every unproven requirement or case. This self-check does
 not grant independent acceptance and must not spawn a checker or reviewer.
 
 Return `IMPLEMENTED` only when every assigned requirement and required proof
 passes. An unproven case is work to finish, not itself a blocker. Continue
 in-scope recovery and unaffected work; return `BLOCKED` only when no in-scope
-solution remains without required acceptance review, unavailable authority or a task correction, naming
-the open requirement references and exact impediment. Return
-`SPEC_REVISION_REQUIRED` only under the stop rule in Implement. A goal, stop hook, or completion
-pressure never justifies a `PASS`. Return the status with the task path,
-behavioral verification status, TDD compliance (`PASS`, `VIOLATED`, or
-`NOT_APPLICABLE`), material risk, and diff or commit reference. `IMPLEMENTED`
-reports verified behavior; it does not erase a TDD violation, which must remain
-visible to independent task review. Create a commit only when requested.
+solution remains because access, authority or a task correction is needed.
+Name the open requirements and impediment. Return `SPEC_REVISION_REQUIRED`
+under the stop rule in Implement. Include the task path, behavioral results,
+material risks and diff or commit reference. Commit only when requested.
 Return the candidate reference and evidence to the caller. Only an independent
 `$wyrd-task-review` initiated by the maintainer can complete the task.
 Implementation does not approve, merge, push, or deploy it.

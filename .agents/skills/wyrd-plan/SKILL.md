@@ -1,6 +1,6 @@
 ---
 name: wyrd-plan
-description: Turn an approved Wyrd spec and finalized design into bounded tasks and executable acceptance tests for independent review before production edits, without adding requirements.
+description: Turn an approved Wyrd spec and finalized design into bounded tasks with observable acceptance criteria, without adding requirements.
 ---
 
 # Wyrd Plan
@@ -13,9 +13,8 @@ coding choices to `$wyrd-implement`.
 Requirements stay defined once in the approved spec. This plan owns the
 scenarios that exercise them, not a second formulation of the promises.
 
-Review owns remediation tasks. For an existing finding, author or correct
-only the requested proof against the validated task. Never redesign the fix
-or amend approved behavior here.
+Review owns remediation tasks. Correct task wording when requested and
+leave implementation and regression tests to `$wyrd-implement`.
 
 ## Establish the contract
 
@@ -90,8 +89,7 @@ that actor observes, covering every agreed change the journey crosses. Write
 one scenario per distinct user outcome; a change with no user outcome of its
 own belongs to the journey it serves. Required variants, negative, tenancy,
 concurrency, restart and lifecycle cases are cases inside their journey, not
-separate scenarios. Order journeys so the first can drive implementation
-while later journeys remain RED.
+separate scenarios. Order journeys by real dependencies and identify the first usable input.
 
 Map every assigned obligation to proof in the existing acceptance list.
 For structural or documentation outcomes, name the artifact and property to
@@ -103,35 +101,16 @@ behavior, and the expected missing-behavior failure. Leave equivalent private
 mechanics open. For static or already-correct behavior, identify appropriate
 proof without manufacturing tests or production changes.
 
-Keep one acceptance list. The planner records tests and baseline evidence.
-The implementor appends GREEN results, tested revisions and limitations in
-place. Expectations stay fixed. At connected boundaries demonstrate that the
-downstream consumer uses the actual predecessor output through the agreed path.
+Keep one acceptance list. Define what must be true before code is written.
+For each material risk describe the incorrect result the assertion catches.
+For a read budget, for example, specify the expected rows as well as the
+statement ceiling and how to tell the counter was active. At a task boundary
+require the downstream consumer to use the actual predecessor output.
 
-## Author executable acceptance tests
-
-Apply [executable acceptance](../../../changes/spec-driven-development.md#executable-acceptance)
-and [TDD execution](../../../changes/spec-driven-development.md#tdd-execution).
-Pin the starting source before writing tests, especially on a dirty tree.
-As acceptance author, select existing proof or write the missing tests and
-test-only support in the owning harness. Do not edit production behavior.
-Prepare dependent scope against its actual predecessor once available.
-
-For each runtime scenario record the exact test path, name, assertion sites,
-selector, focused command and expected cases. Exercise the real caller and
-dependencies. Assert useful work alongside bounds. Trace measurements to
-their producers and reject missing samples, skipped tests and incomplete
-runs. Demonstrate a failure control per distinct measurement and bypass risk.
-Run the focused commands and record the actual RED cause, existing proof or
-permitted deferral, plus controls and limitations. Pin the base and test-only
-candidate under [acceptance integrity](../../../changes/spec-driven-development.md#acceptance-integrity).
-Keep production implementation and acceptance authorship separate.
-
-List the affected previously passing journeys, deterministic checks and
-structural checks to repeat per journey. For explicitly requested benchmarks,
-identify the frozen baseline, matching workload, comparison command and
-independent approved criteria. Include applicable owner, boundary, format and
-lint checks. Reserve full journey lanes and broad aggregates for change review.
+Follow [test command precision](../../../changes/spec-driven-development.md#test-command-precision).
+Identify the existing harness and required checks. Leave new test names,
+fixtures, commands and execution evidence to implementation. Do not write
+test patches, run baseline suites or request separate test approval in planning.
 
 ## Check and hand off
 
@@ -152,9 +131,8 @@ required boundary could still pass the scenario. If it could, tighten the
 scenario around the required observation.
 Repair explanations without expanding approved semantics. Planning never
 edits production code, merges or grants readiness.
-Return the pinned tests and evidence for maintainer-initiated
-`$wyrd-task-review` in acceptance mode. Only `ACCEPTANCE_READY` releases
-the corresponding runtime work.
+Hand the proposed tasks to the caller. If requested, `$wyrd-task-review`
+checks readiness against the approved spec and actual dependencies.
 
 Return `TASKS_PROPOSED`, `PLAN_BLOCKED`, or `SPEC_REVISION_REQUIRED`, followed by
 task paths and a short summary of the work, verification, and any material

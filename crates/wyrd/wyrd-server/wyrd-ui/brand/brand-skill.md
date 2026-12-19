@@ -1,20 +1,10 @@
-# Wyrd Brand — Evidence Thread
+# Wyrd console brand
 
-Scientific provenance, flat and ruled, in light and dark: a neutral mineral canvas, 1px
-rules, 2px corners, no elevation, no glow, no arcade.
-
-**Cobalt/periwinkle `--declare` is Declaration and the primary action. Lime `--observe` is observed
-fact. Lime `--evidence` is retained Evidence only** — never an accent, hover, or secondary
-action. Familjen Grotesk carries the interface and reading; Fragment Mono carries
-machine-shaped values. Both ship locally.
-
-**Never colour alone.** Status carries a glyph and a word, thresholds carry a tick, and
-chart series carry a dash. `palette.json`'s `pairs` block declares every
-foreground/background pairing and `gen-theme.mjs` fails the token gate on a contrast
-violation in either mode.
-
-The mark is the README Wyrd mark, recolored from the palette and never redrawn. The product
-name is always **Wyrd**.
+Use the [design system](DESIGN.md) for visual decisions and the approved
+page study for composition. Plum identifies links, selection and focus.
+Primary actions use citrus with dark ink. Pair status words with glyphs.
+Use Inter for the interface, IBM Plex Mono for machine values and Caprasimo
+for the wordmark. Keep the Wyrd mark geometry unchanged.
 
 The full doctrine, tokens, and component contracts live in this directory:
 

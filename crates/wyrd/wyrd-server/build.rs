@@ -1,0 +1,377 @@
+//! Build script that embeds the compiled Vite SPA bundle into `wyrd-server`.
+//!
+//! Reads `wyrd-ui/dist-spa` (or `WYRD_SPA_DIST_DIR` when overridden) and
+//! generates `$OUT_DIR/spa_assets.rs` containing compile-time `include_bytes!`
+//! slices and deterministic strong ETags for `index.html` and every built asset
+//! outside `.vite/`.
+//!
+//! When `dist-spa/index.html` exists, every tracked SPA source file is checked
+//! for staleness unless `WYRD_SKIP_SPA_FRESHNESS_CHECK=1` is set: a source file
+//! strictly newer than `dist-spa/index.html` fails the build so stale local
+//! assets are never embedded silently.
+//!
+//! When `dist-spa/index.html` is absent:
+//! - If `WYRD_REQUIRE_SPA=1`, the build fails so shipped binaries cannot omit
+//!   the SPA.
+//! - Otherwise, an empty placeholder module (`SPA_EMBEDDED = false`) is emitted
+//!   so clean server-only development and test builds continue to compile.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Input configuration for generating `$OUT_DIR/spa_assets.rs`.
+#[cfg_attr(test, derive(Debug))]
+pub struct SpaBuildConfig {
+    /// Directory containing the built Vite SPA (`index.html`, `assets/*`).
+    pub dist_dir: PathBuf,
+    /// Source files or directories whose modification times must not exceed
+    /// `dist_dir/index.html`.
+    pub source_paths: Vec<PathBuf>,
+    /// Output Rust source file path (normally `$OUT_DIR/spa_assets.rs`).
+    pub out_file: PathBuf,
+    /// Fail when `dist_dir/index.html` is absent (`WYRD_REQUIRE_SPA=1`).
+    pub require_spa: bool,
+    /// Skip source-vs-output mtime checking (`WYRD_SKIP_SPA_FRESHNESS_CHECK=1`).
+    pub skip_freshness_check: bool,
+}
+
+/// Summary returned by [`generate_spa_assets`].
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub struct SpaBuildSummary {
+    /// Whether compiled SPA assets were embedded into the generated file.
+    pub embedded: bool,
+    /// Sorted list of asset URL paths (excluding `index.html` and `.vite/*`).
+    pub asset_paths: Vec<String>,
+    /// All filesystem paths that Cargo should watch via `rerun-if-changed`.
+    pub watch_paths: Vec<PathBuf>,
+}
+
+/// Command used in diagnostics when the SPA bundle is missing or stale.
+const REBUILD_COMMAND: &str = "pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build:spa";
+
+/// Build the generated `spa_assets.rs` module and return its summary.
+///
+/// # Errors
+/// Returns a human-readable diagnostic when the bundle is required but missing,
+/// when any tracked SPA source is strictly newer than `dist_dir/index.html`,
+/// or when reading inputs / writing the generated file fails.
+pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, String> {
+    let mut watch_paths = Vec::new();
+    watch_paths.push(config.dist_dir.clone());
+    for source in &config.source_paths {
+        watch_paths.push(source.clone());
+        if source.is_dir() {
+            collect_files_sorted(source, &mut watch_paths)?;
+        }
+    }
+
+    let index_path = config.dist_dir.join("index.html");
+    if !index_path.is_file() {
+        if config.require_spa {
+            return Err(format!(
+                "missing SPA build at {}; run `{REBUILD_COMMAND}` before compiling wyrd-server with WYRD_REQUIRE_SPA=1",
+                index_path.display()
+            ));
+        }
+        write_empty_module(&config.out_file)?;
+        return Ok(SpaBuildSummary {
+            embedded: false,
+            asset_paths: Vec::new(),
+            watch_paths,
+        });
+    }
+
+    let mut dist_files = Vec::new();
+    collect_files_sorted(&config.dist_dir, &mut dist_files)?;
+    watch_paths.extend(dist_files.iter().cloned());
+
+    if !config.skip_freshness_check {
+        verify_freshness(&index_path, &config.source_paths)?;
+    }
+
+    let index_bytes = fs::read(&index_path)
+        .map_err(|err| format!("failed to read {}: {err}", index_path.display()))?;
+    let index_etag = strong_etag(&index_bytes);
+
+    let mut assets: BTreeMap<String, (PathBuf, &'static str, String)> = BTreeMap::new();
+    for file in &dist_files {
+        let relative = file.strip_prefix(&config.dist_dir).map_err(|err| {
+            format!(
+                "failed to make {} relative to {}: {err}",
+                file.display(),
+                config.dist_dir.display()
+            )
+        })?;
+        if should_skip_dist_entry(relative) {
+            continue;
+        }
+        let url_path = format_url_path(relative)?;
+        let bytes = fs::read(file)
+            .map_err(|err| format!("failed to read asset {}: {err}", file.display()))?;
+        let etag = strong_etag(&bytes);
+        let mime = mime_type_for(file);
+        assets.insert(url_path, (file.clone(), mime, etag));
+    }
+
+    let asset_paths: Vec<String> = assets.keys().cloned().collect();
+    let canonical_index = canonical_or_self(&index_path);
+    let mut generated = String::new();
+    generated.push_str("// @generated by crates/wyrd/wyrd-server/build.rs; do not edit.\n");
+    generated.push_str("/// Whether a compiled Vite SPA bundle is embedded in this binary.\n");
+    generated.push_str("pub const SPA_EMBEDDED: bool = true;\n");
+    generated.push_str("/// Anonymous SPA shell HTML (`index.html`).\n");
+    let _ = writeln!(
+        generated,
+        "pub const SPA_INDEX_HTML: &[u8] = include_bytes!({});",
+        rust_string_literal(&canonical_index)
+    );
+    generated.push_str("/// Strong ETag for [`SPA_INDEX_HTML`].\n");
+    let _ = writeln!(
+        generated,
+        "pub const SPA_INDEX_ETAG: &str = {};",
+        rust_string_literal(&index_etag)
+    );
+    generated.push_str("/// Embedded SPA assets as `(url_path, content_type, etag, bytes)`.\n");
+    generated.push_str("pub const SPA_ASSETS: &[(&str, &str, &str, &[u8])] = &[\n");
+    for (url_path, (file_path, mime, etag)) in &assets {
+        let canonical_file = canonical_or_self(file_path);
+        let _ = writeln!(
+            generated,
+            "    ({}, {}, {}, include_bytes!({})),",
+            rust_string_literal(url_path),
+            rust_string_literal(mime),
+            rust_string_literal(etag),
+            rust_string_literal(&canonical_file),
+        );
+    }
+    generated.push_str("];\n");
+
+    write_file(&config.out_file, generated.as_bytes())?;
+    Ok(SpaBuildSummary {
+        embedded: true,
+        asset_paths,
+        watch_paths,
+    })
+}
+
+/// Fail if any file inside `source_paths` is strictly newer than `index_path`.
+///
+/// # Errors
+/// Returns a diagnostic naming the stale source file and rebuild command.
+fn verify_freshness(index_path: &Path, source_paths: &[PathBuf]) -> Result<(), String> {
+    let index_mtime = file_mtime(index_path)?;
+    for source in source_paths {
+        if !source.exists() {
+            continue;
+        }
+        let mut files = Vec::new();
+        if source.is_dir() {
+            collect_files_sorted(source, &mut files)?;
+        } else {
+            files.push(source.clone());
+        }
+        for file in files {
+            let source_mtime = file_mtime(&file)?;
+            if source_mtime > index_mtime {
+                return Err(format!(
+                    "stale local SPA build in {} ({} is newer than {}); run `{REBUILD_COMMAND}`",
+                    index_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .display(),
+                    file.display(),
+                    index_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write an empty generated module when clean server-only builds omit the SPA.
+fn write_empty_module(out_file: &Path) -> Result<(), String> {
+    let contents = concat!(
+        "// @generated by crates/wyrd/wyrd-server/build.rs; do not edit.\n",
+        "/// Whether a compiled Vite SPA bundle is embedded in this binary.\n",
+        "pub const SPA_EMBEDDED: bool = false;\n",
+        "/// Anonymous SPA shell HTML (`index.html`), empty when not embedded.\n",
+        "pub const SPA_INDEX_HTML: &[u8] = &[];\n",
+        "/// Strong ETag for [`SPA_INDEX_HTML`], empty when not embedded.\n",
+        "pub const SPA_INDEX_ETAG: &str = \"\";\n",
+        "/// Embedded SPA assets as `(url_path, content_type, etag, bytes)`.\n",
+        "pub const SPA_ASSETS: &[(&str, &str, &str, &[u8])] = &[];\n",
+    );
+    write_file(out_file, contents.as_bytes())
+}
+
+/// Write `bytes` to `path`, creating parent directories when needed.
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    fs::write(path, bytes).map_err(|err| format!("failed to write {}: {err}", path.display()))
+}
+
+/// Read a file's modification timestamp.
+fn file_mtime(path: &Path) -> Result<SystemTime, String> {
+    let metadata =
+        fs::metadata(path).map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
+    metadata
+        .modified()
+        .map_err(|err| format!("failed to read mtime for {}: {err}", path.display()))
+}
+
+/// Recursively collect all regular files under `dir` in deterministic sorted order.
+fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?;
+    let mut children = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("failed to read entry in {}: {err}", dir.display()))?;
+        children.push(entry.path());
+    }
+    children.sort();
+    for child in children {
+        if child.is_dir() {
+            collect_files_sorted(&child, out)?;
+        } else if child.is_file() {
+            out.push(child);
+        }
+    }
+    Ok(())
+}
+
+/// Return whether a path relative to `dist-spa` should not be exposed as an asset.
+fn should_skip_dist_entry(relative: &Path) -> bool {
+    if relative == Path::new("index.html") {
+        return true;
+    }
+    relative.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| name.starts_with('.'))
+    })
+}
+
+/// Convert a relative filesystem path to a leading-slash URL path.
+fn format_url_path(relative: &Path) -> Result<String, String> {
+    let mut segments = Vec::new();
+    for component in relative.components() {
+        let segment = component
+            .as_os_str()
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 asset path: {}", relative.display()))?;
+        segments.push(segment);
+    }
+    Ok(format!("/{}", segments.join("/")))
+}
+
+/// Return a quoted 128-bit FNV-1a strong ETag for `bytes`.
+fn strong_etag(bytes: &[u8]) -> String {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u128::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("\"{hash:032x}\"")
+}
+
+/// Map an asset file extension to its HTTP `Content-Type`.
+fn mime_type_for(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("html") => "text/html; charset=utf-8",
+        Some("json" | "map") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Canonicalize `path` when possible so `include_bytes!` resolves cleanly.
+fn canonical_or_self(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Format `value` as a safely escaped Rust string literal.
+fn rust_string_literal(value: &str) -> String {
+    format!("{value:?}")
+}
+
+/// Return whether an environment variable is set to `"1"`.
+#[cfg(not(test))]
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value.trim() == "1")
+}
+
+/// Run the Cargo build script and emit `rerun-if-*` directives.
+#[cfg(not(test))]
+fn main() {
+    println!("cargo:rerun-if-env-changed=WYRD_REQUIRE_SPA");
+    println!("cargo:rerun-if-env-changed=WYRD_SPA_DIST_DIR");
+    println!("cargo:rerun-if-env-changed=WYRD_SKIP_SPA_FRESHNESS_CHECK");
+
+    let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from) else {
+        eprintln!("error: CARGO_MANIFEST_DIR is not set");
+        std::process::exit(1);
+    };
+    let Some(out_dir) = std::env::var_os("OUT_DIR").map(PathBuf::from) else {
+        eprintln!("error: OUT_DIR is not set");
+        std::process::exit(1);
+    };
+
+    let ui_dir = manifest_dir.join("wyrd-ui");
+    let dist_dir = std::env::var_os("WYRD_SPA_DIST_DIR")
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| ui_dir.join("dist-spa"), PathBuf::from);
+    let source_paths = vec![
+        ui_dir.join("spa"),
+        ui_dir.join("vite.spa.config.ts"),
+        ui_dir.join("spa.html"),
+        ui_dir.join("package.json"),
+        ui_dir.join("brand").join("tokens.css"),
+    ];
+    let config = SpaBuildConfig {
+        dist_dir,
+        source_paths,
+        out_file: out_dir.join("spa_assets.rs"),
+        require_spa: env_flag("WYRD_REQUIRE_SPA"),
+        skip_freshness_check: env_flag("WYRD_SKIP_SPA_FRESHNESS_CHECK"),
+    };
+
+    match generate_spa_assets(&config) {
+        Ok(summary) => {
+            for path in summary.watch_paths {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
+    }
+}

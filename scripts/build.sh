@@ -41,9 +41,10 @@ bundle() {
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
   fi
 
-  cargo build --locked -p wyrd-server --profile "$profile" --features cloud
-  WYRD_PROFILE="$profile" mise run ts:build
   pnpm --dir "$ui" install --frozen-lockfile
+  pnpm --dir "$ui" run build:spa
+  WYRD_REQUIRE_SPA=1 cargo build --locked -p wyrd-server --profile "$profile" --features cloud
+  WYRD_PROFILE="$profile" mise run ts:build
   pnpm --dir "$ui" build
 
   rm -rf "$out"

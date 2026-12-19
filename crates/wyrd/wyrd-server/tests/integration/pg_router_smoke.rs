@@ -2657,6 +2657,166 @@ async fn console_deep_link() {
     server.shutdown().await.expect("server shuts down");
 }
 
+/// API errors, auth callbacks, platform reads, MCP, and unknown top-level paths
+/// must never return HTML, and private endpoints must carry `Cache-Control: no-store`.
+///
+/// # Panics
+/// Panics if any non-page route returns HTML or drops `no-store`.
+#[tokio::test]
+async fn console_non_html_surfaces_and_private_no_store() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    for (path, require_no_store) in [
+        ("/assets/absent-chunk.js", true),
+        ("/v1/tenants/acme/missing", true),
+        ("/v1/tenants/acme/cards", true),
+        ("/auth/callback", true),
+        ("/auth/browser/session", true),
+        ("/platform/browser/session", true),
+        ("/mcp", true),
+        ("/unknown/route", false),
+    ] {
+        let response = server
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("accept", "text/html")
+                    .body(axum::body::Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("router responds");
+        let is_html = response
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
+        assert!(!is_html, "{path} unexpectedly returned HTML");
+        if require_no_store {
+            let cache = response
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            assert!(
+                cache.split(',').any(|item| item.trim() == "no-store"),
+                "{path} missing no-store: {cache:?}"
+            );
+        }
+    }
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// The embedded SPA shell and its fingerprinted script honor `ETag` / `If-None-Match`
+/// revalidation with `304 Not Modified` and preserve their cache and nosniff headers.
+///
+/// # Panics
+/// Panics if ETag headers are missing or conditional requests do not return `304`.
+#[tokio::test]
+async fn console_shell_etag_and_revalidation() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let page = server
+        .oneshot(
+            Request::builder()
+                .uri("/t/acme/settings/account")
+                .header("accept", "text/html")
+                .body(axum::body::Body::empty())
+                .expect("page request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(page.status(), StatusCode::OK);
+    let page_etag = page
+        .headers()
+        .get("etag")
+        .expect("shell ETag")
+        .to_str()
+        .expect("valid ETag")
+        .to_owned();
+    assert_eq!(page.headers()["cache-control"], "no-cache");
+    assert_eq!(page.headers()["x-content-type-options"], "nosniff");
+    assert!(!page.headers().contains_key("set-cookie"));
+    let html = to_bytes(page.into_body(), 1 << 20).await.expect("shell");
+    let script = std::str::from_utf8(&html)
+        .expect("HTML")
+        .split("<script ")
+        .skip(1)
+        .filter_map(|tag| {
+            tag.split_once('>')?
+                .0
+                .split_once("src=\"")?
+                .1
+                .split_once('"')
+                .map(|(url, _)| url)
+        })
+        .find(|url| {
+            url.starts_with("/assets/")
+                && std::path::Path::new(url)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+        })
+        .expect("fingerprinted script under /assets/");
+
+    let page_304 = server
+        .oneshot(
+            Request::builder()
+                .uri("/t/acme/settings/account")
+                .header("if-none-match", &page_etag)
+                .body(axum::body::Body::empty())
+                .expect("conditional page request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(page_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(page_304.headers()["etag"], page_etag.as_str());
+    assert_eq!(page_304.headers()["cache-control"], "no-cache");
+
+    let asset = server
+        .oneshot(
+            Request::builder()
+                .uri(script)
+                .body(axum::body::Body::empty())
+                .expect("asset request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(asset.status(), StatusCode::OK);
+    let asset_etag = asset
+        .headers()
+        .get("etag")
+        .expect("asset ETag")
+        .to_str()
+        .expect("valid asset ETag")
+        .to_owned();
+    assert_eq!(
+        asset.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(asset.headers()["x-content-type-options"], "nosniff");
+    assert!(!asset.headers().contains_key("set-cookie"));
+
+    let asset_304 = server
+        .oneshot(
+            Request::builder()
+                .uri(script)
+                .header("if-none-match", &asset_etag)
+                .body(axum::body::Body::empty())
+                .expect("conditional asset request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(asset_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(asset_304.headers()["etag"], asset_etag.as_str());
+    assert_eq!(
+        asset_304.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+
+    server.shutdown().await.expect("server shuts down");
+}
+
 /// An untrusted request cannot choose the issuer or redirect a CLI token exchange.
 ///
 /// # Panics

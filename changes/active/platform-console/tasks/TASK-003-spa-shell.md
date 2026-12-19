@@ -112,3 +112,22 @@ In I drive `signup*`, `tenant-login*`, invitation, reset, contact and `tenant-se
 ## Completion
 
 An installed Rust build serves the styled application and a human can enter, change workspace and leave Account safely. Publish the shared route, Query options, primitives and Chromium harness to 004. Task 004 owns Verify data.
+
+### Worker 1 (Rust SPA Host, Build Pipeline & Router Integration) Evidence
+
+- **Build & embedding (`crates/wyrd/wyrd-server/build.rs`):** Stdlib-only build script generating `$OUT_DIR/spa_assets.rs` (`SPA_EMBEDDED`, `SPA_INDEX_HTML`, `SPA_INDEX_ETAG`, `SPA_ASSETS`) with deterministic 128-bit FNV-1a strong ETags, MIME detection, `.vite/*` & dotfile exclusion, `WYRD_SPA_DIST_DIR` / `WYRD_REQUIRE_SPA` / `WYRD_SKIP_SPA_FRESHNESS_CHECK` env support, `cargo:rerun-if-changed` across `dist-spa` and SPA sources, clean server-only builds when `dist-spa` is absent and `WYRD_REQUIRE_SPA` is unset, failure when `WYRD_REQUIRE_SPA=1`, and staleness failure when any tracked SPA source is newer than `dist-spa/index.html`.
+- **Embedded SPA router (`crates/wyrd/wyrd-server/src/http/spa.rs`, `src/http/mod.rs`, `src/http/router.rs`):** `SpaAssets::embedded().router()` mounted after `.with_state(state)` (outside OpenAPI and `protected` edge):
+  - Explicit `GET`/`HEAD` document routes only (`/`, `/signup*`, `/workspaces*`, `/t/{tenantKey}`, `/t/{tenantKey}/{login,signup,reset,contact/verify,settings,settings/account,verify,observe,cards,repositories,query,gateway,bifrost,rum}`) with strict `{tenantKey}` validation rejecting reserved/unsafe segments.
+  - Serves `text/html; charset=utf-8` with `Cache-Control: no-cache`, `ETag`, `X-Content-Type-Options: nosniff`, no `Set-Cookie`, and `304 Not Modified` on matching `If-None-Match` (`503` plain-text `no-store` when unembedded).
+  - `/assets/{*path}` serves embedded assets with `Cache-Control: public, max-age=31536000, immutable`, `ETag`, `X-Content-Type-Options: nosniff`, `304 Not Modified`, and plain-text `404` `no-store` on misses or traversal/dotfile paths (never HTML).
+- **Build pipeline (`scripts/build.sh`, `mise.toml`):** `scripts/build.sh::bundle()` runs `pnpm --dir "$ui" install --frozen-lockfile` and `pnpm --dir "$ui" run build:spa` before `WYRD_REQUIRE_SPA=1 cargo build --locked -p wyrd-server --profile "$profile" --features cloud` (keeping legacy SSR build intact for unmigrated callers). Added `ui:build:spa` and updated `test:board:ui` to build `dist-spa` and pass `WYRD_REQUIRE_SPA=1`.
+- **Test fixtures (`crates/wyrd/wyrd-server/tests/integration/pg_router_smoke.rs`, `identity_ui_e2e.rs`):** Added `console_non_html_surfaces_and_private_no_store` and `console_shell_etag_and_revalidation`. Split `board_ui_journey` so `account.integration.test.ts` runs directly against its own bound `WyrdTestServer` with `WYRD_PUBLIC_URL == http://{http_addr}` (no Node BFF/proxy, two seeded workspaces `board-a`/`board-b`, optional Mailpit env) while `board.integration.test.ts` keeps its existing Node BFF fixture; supports `WYRD_UI_BOARD_SUITE=account|board` and Account filter detection.
+- **Verification (against real embedded `wyrd-ui/dist-spa/` built by Worker 2):**
+  - `mise exec -- env NEXTEST_SHOW_PROGRESS=counter cargo nextest run --locked -p wyrd-server --lib -E 'test(/http::spa::tests::/)'` → **3/3 passed** (0.051s): `serves_document_and_assets_with_caching_and_304`, `misses_reserved_keys_and_unembedded_builds_never_return_html`, `build_script_handles_absent_required_stale_and_rebuilt_bundles`.
+  - `pg_router_smoke` + `pg_openapi_contract` (Postgres):
+    - `pg_router_smoke::console_deep_link` → **passed**
+    - `pg_router_smoke::console_resource_miss` → **passed**
+    - `pg_router_smoke::console_shell_etag_and_revalidation` → **passed**
+    - `pg_router_smoke::console_non_html_surfaces_and_private_no_store` → **passed** (1.833s; verified `/assets/absent-chunk.js`, `/v1/tenants/acme/missing`, `/v1/tenants/acme/cards`, `/auth/callback`, `/auth/browser/session`, `/platform/browser/session`, `/mcp`, `/unknown/route` never return HTML and private endpoints return `no-store`)
+    - `pg_openapi_contract::console_live_route_inventory` → **passed** (2.031s; SPA routes excluded from OpenAPI)
+  - `mise exec -- cargo clippy --locked -p wyrd-server --all-targets -- -D warnings && mise run fmt:check && bash -n scripts/build.sh && git diff --check` → **exit 0** (note: `pg_router_smoke.rs` and `identity_ui_e2e.rs` had 2 test-only clippy fixes applied after the Postgres run and then re-verified by `cargo clippy --all-targets -- -D warnings`).

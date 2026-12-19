@@ -5,6 +5,7 @@ pub mod middleware;
 pub mod openapi;
 pub mod otlp;
 pub mod router;
+pub mod spa;
 
 pub use router::build_router;
 

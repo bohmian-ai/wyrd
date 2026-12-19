@@ -1197,104 +1197,205 @@ async fn seed_pull_request(
     }
 }
 
-/// The Verify and Observe board journey: a real Chromium at the public
-/// origin of a production BFF, which the Vitest journey starts in front of a
-/// recording proxy to one bound Wyrd server, over two workspaces whose
-/// filters match and whose seeded records differ.
+/// Seed a lightweight workspace and human user directly on `srv` for the Account SPA journey.
 ///
-/// `board-a` holds 70 logs, 70 single-span traces and 70 executions, more
-/// than one 50-row page; `board-b` holds 3 of each, so each read budget is observed at two sizes,
-/// and is connected to the GitHub App mock, whose pull request 7 holds two
-/// review generations. Every record is written through public HTTP (OTLP
-/// logs and traces, Card declaration, direct verification and GitHub webhook
-/// deliveries), and the Vitest journey
-/// `app/lib/board.integration.test.ts` ingests more logs while Live holds.
+/// # Panics
+/// Panics if tenant creation, admin bootstrap, or human user creation fails.
+async fn seed_account_tenant(
+    srv: &WyrdTestServer,
+    server: &str,
+    slug: &str,
+    service: &str,
+) -> Value {
+    let tenant = srv.seed_tenant(slug).await.expect("account tenant seeds");
+    let admin_key = srv
+        .bootstrap_service_in_tenant(tenant, &format!("{slug}-admin"), &["admin"])
+        .await
+        .expect("account admin bootstraps")
+        .api_key()
+        .expect("a service has a key")
+        .expose_secret()
+        .to_owned();
+    let token = access_token(server, &admin_key).await;
+    post(
+        server,
+        &token,
+        &format!("/v1/tenants/{slug}/principals/users"),
+        json!({
+            "username": format!("{service}-human"),
+            "password": BOARD_HUMAN_PASSWORD,
+            "assignments": [{ "role": "viewer", "scope": "all" }],
+        }),
+    )
+    .await;
+    json!({
+        "key": slug,
+        "service": service,
+        "adminKey": admin_key,
+    })
+}
+
+/// Run one Vitest integration test file against `fixture`.
+///
+/// # Panics
+/// Panics if Vitest fails to spawn or exits non-zero.
+async fn run_board_vitest(file: &str, fixture: Value, filter: Option<&str>) {
+    let mut vitest = Command::new("pnpm");
+    vitest
+        .current_dir(ui_dir())
+        .args(["exec", "vitest", "run", file])
+        .env("WYRD_UI_INTEGRATION", "1")
+        .env("WYRD_UI_BOARD", fixture.to_string());
+    if let Some(filter) = filter {
+        vitest.args(["-t", filter]);
+    }
+    let status = tokio::task::spawn_blocking(move || vitest.status())
+        .await
+        .expect("vitest task joins")
+        .expect("vitest runs");
+    assert!(status.success(), "the {file} UI journey failed: {status}");
+}
+
+/// The Verify and Observe board journey and the direct Rust Account SPA journey.
+///
+/// `board.integration.test.ts` runs through a production BFF and recording proxy
+/// at `http://localhost:<proxy>` in front of one bound Wyrd server whose
+/// `WYRD_PUBLIC_URL` matches that proxy origin.
+///
+/// `account.integration.test.ts` navigates directly to its own bound Wyrd
+/// server (`http://127.0.0.1:<port>`) with NO Node BFF or proxy, so that
+/// server's `WYRD_PUBLIC_URL` equals its own bound listener address.
 ///
 /// # Panics
 /// Panics when setup fails or the Vitest journey does not pass.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires a built UI; run via `mise run test:board:ui`"]
 async fn board_ui_journey() {
-    let host = format!("localhost:{}", free_port());
-    let origin = format!("http://{host}");
-    let mock = GithubAppMock::start().expect("the GitHub mock starts");
-    mock.add_installation(INSTALLATION, &[(REPOSITORY, "acme/policy")]);
-    mock.add_user("octo", &[INSTALLATION]);
-    mock.sign_in("octo");
-    mock.install_target(INSTALLATION);
-    let srv = WyrdTestServerBuilder::default()
-        .with_public_url_for_test(&origin)
-        .with_github_app_for_test(&mock)
-        .start_bound()
-        .await
-        .expect("server starts");
-    let server = srv.base_url().expect("bound server has a URL").to_owned();
-    let now_ns = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock is after the epoch")
-            .as_nanos(),
-    )
-    .expect("now fits in i64 nanoseconds");
-    let seeds = [
-        BoardSeed {
-            tenant: "board-a",
-            service: "alpha",
-            severity: "INFO",
-            verifier: "alpha-verifier",
-            records: 70,
-        },
-        BoardSeed {
-            tenant: "board-b",
-            service: "beta",
-            severity: "WARN",
-            verifier: "beta-verifier",
-            records: 3,
-        },
-    ];
-    let mut tenants = Vec::new();
-    for seed in &seeds {
-        let (tenant, fixture) = seed_board(&srv, &server, seed, now_ns).await;
-        tenants.push((tenant, fixture));
-    }
-    let (pulled, pulled_fixture) = &tenants[1];
-    seed_pull_request(
-        &srv,
-        &server,
-        &mock,
-        *pulled,
-        seeds[1].tenant,
-        pulled_fixture["adminKey"].as_str().expect("admin key"),
-    )
-    .await;
-    let tenants: Vec<Value> = tenants.into_iter().map(|(_, fixture)| fixture).collect();
-    srv.flush_bifrost().await.expect("seeded records flush");
-
-    let fixture = json!({ "origin": origin, "server": server, "seededAt": now_ns.to_string(), "humanPassword": BOARD_HUMAN_PASSWORD, "pullHeads": PULL_HEADS, "tenants": tenants });
-    let mut vitest = Command::new("pnpm");
-    vitest
-        .current_dir(ui_dir())
-        .args([
-            "exec",
-            "vitest",
-            "run",
-            "app/lib/board.integration.test.ts",
-            "app/lib/account.integration.test.ts",
-        ])
-        .env("WYRD_UI_INTEGRATION", "1")
-        .env("WYRD_UI_BOARD", fixture.to_string());
-    if let Some(filter) = std::env::var("WYRD_UI_BOARD_FILTER")
+    let filter = std::env::var("WYRD_UI_BOARD_FILTER")
         .ok()
-        .filter(|f| !f.is_empty())
-    {
-        vitest.args(["-t", &filter]);
+        .filter(|f| !f.is_empty());
+    let suite = std::env::var("WYRD_UI_BOARD_SUITE")
+        .ok()
+        .unwrap_or_default();
+    let account_only = suite.eq_ignore_ascii_case("account")
+        || filter
+            .as_deref()
+            .is_some_and(|f| f.contains("Workspace shell keeps"));
+    let board_only = suite.eq_ignore_ascii_case("board");
+
+    if !account_only {
+        let host = format!("localhost:{}", free_port());
+        let origin = format!("http://{host}");
+        let mock = GithubAppMock::start().expect("the GitHub mock starts");
+        mock.add_installation(INSTALLATION, &[(REPOSITORY, "acme/policy")]);
+        mock.add_user("octo", &[INSTALLATION]);
+        mock.sign_in("octo");
+        mock.install_target(INSTALLATION);
+        let srv = WyrdTestServerBuilder::default()
+            .with_public_url_for_test(&origin)
+            .with_github_app_for_test(&mock)
+            .start_bound()
+            .await
+            .expect("server starts");
+        let server = srv.base_url().expect("bound server has a URL").to_owned();
+        let now_ns = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock is after the epoch")
+                .as_nanos(),
+        )
+        .expect("now fits in i64 nanoseconds");
+        let seeds = [
+            BoardSeed {
+                tenant: "board-a",
+                service: "alpha",
+                severity: "INFO",
+                verifier: "alpha-verifier",
+                records: 70,
+            },
+            BoardSeed {
+                tenant: "board-b",
+                service: "beta",
+                severity: "WARN",
+                verifier: "beta-verifier",
+                records: 3,
+            },
+        ];
+        let mut tenants = Vec::new();
+        for seed in &seeds {
+            let (tenant, fixture) = seed_board(&srv, &server, seed, now_ns).await;
+            tenants.push((tenant, fixture));
+        }
+        let (pulled, pulled_fixture) = &tenants[1];
+        seed_pull_request(
+            &srv,
+            &server,
+            &mock,
+            *pulled,
+            seeds[1].tenant,
+            pulled_fixture["adminKey"].as_str().expect("admin key"),
+        )
+        .await;
+        let tenants: Vec<Value> = tenants.into_iter().map(|(_, fixture)| fixture).collect();
+        srv.flush_bifrost().await.expect("seeded records flush");
+
+        let fixture = json!({
+            "origin": origin,
+            "server": server,
+            "seededAt": now_ns.to_string(),
+            "humanPassword": BOARD_HUMAN_PASSWORD,
+            "pullHeads": PULL_HEADS,
+            "tenants": tenants,
+        });
+        run_board_vitest(
+            "app/lib/board.integration.test.ts",
+            fixture,
+            filter.as_deref(),
+        )
+        .await;
+        srv.shutdown().await.expect("server shuts down");
     }
-    let status = tokio::task::spawn_blocking(move || vitest.status())
-        .await
-        .expect("vitest task joins")
-        .expect("vitest runs");
-    srv.shutdown().await.expect("server shuts down");
-    assert!(status.success(), "the board UI journey failed: {status}");
+
+    if !board_only {
+        let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+        let account_origin = format!("http://{http_addr}");
+        let srv = WyrdTestServerBuilder::default()
+            .with_bind_addrs_for_test(http_addr, grpc_addr)
+            .with_public_url_for_test(&account_origin)
+            .start_bound()
+            .await
+            .expect("account server starts");
+        let server = srv.base_url().expect("bound server has a URL").to_owned();
+        let tenants = vec![
+            seed_account_tenant(&srv, &server, "board-a", "alpha").await,
+            seed_account_tenant(&srv, &server, "board-b", "beta").await,
+        ];
+        let mut fixture = json!({
+            "origin": account_origin,
+            "server": server,
+            "humanPassword": BOARD_HUMAN_PASSWORD,
+            "tenants": tenants,
+        });
+        if let (Ok(smtp), Ok(api)) = (
+            std::env::var("WYRD_TEST_MAILPIT_SMTP"),
+            std::env::var("WYRD_TEST_MAILPIT_API"),
+        ) && let Some((host, port)) = smtp.rsplit_once(':')
+        {
+            fixture["mail"] = json!({
+                "host": host,
+                "port": port,
+                "api": api,
+            });
+        }
+        run_board_vitest(
+            "app/lib/account.integration.test.ts",
+            fixture,
+            filter.as_deref(),
+        )
+        .await;
+        srv.shutdown().await.expect("account server shuts down");
+    }
 }
 
 /// The production onboarding UI journey: a real Chromium at the public

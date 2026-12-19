@@ -941,8 +941,9 @@ set -e
 mise run db:migrate:inner
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui install --frozen-lockfile
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec playwright install --only-shell chromium
+pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build:spa
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build
-cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=identity_ui_e2e::board_ui_journey)"
+WYRD_REQUIRE_SPA=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=identity_ui_e2e::board_ui_journey)"
 '
 """
 [tasks."test:identity:ui:container"]
@@ -1378,6 +1379,11 @@ run = "cargo run --locked -p wyrd-server -- init"
 description = "Run the local UI on localhost:3000 with the development sign-in identity"
 dir = "crates/wyrd/wyrd-server/wyrd-ui"
 run = "WYRD_UI_LOCAL_AUTH=${WYRD_UI_LOCAL_AUTH:-true} pnpm run dev --host 127.0.0.1 --port ${WYRD_UI_PORT:-3000}"
+
+[tasks."ui:build:spa"]
+description = "Build the standalone Vite SPA bundle embedded into wyrd-server"
+dir = "crates/wyrd/wyrd-server/wyrd-ui"
+run = ["pnpm install --frozen-lockfile", "pnpm run build:spa"]
 
 [tasks."ui:check"]
 description = "Typecheck the wyrd-ai-ui package and the UI host, then run the UI unit and component tests"

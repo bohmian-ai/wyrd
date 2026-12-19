@@ -223,6 +223,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .merge(protected)
         .with_state(state)
+        .merge(crate::http::spa::SpaAssets::embedded().router())
         .layer(axum::middleware::from_fn(
             crate::http::middleware::metrics::track_metrics,
         ))

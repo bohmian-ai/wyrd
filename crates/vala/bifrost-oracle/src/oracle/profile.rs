@@ -1716,7 +1716,8 @@ impl QueryProfile {
             );
             return;
         }
-        Self::record_work_diagnostics_span(&span, diag, substrate, rss);
+        let legacy = &profile_v2.legacy_work;
+        Self::record_work_diagnostics_span(&span, legacy, substrate, rss);
         tracing::info!(
             target: "bifrost_oracle::oracle::profile",
             schema_version = QUERY_PROFILE_SCHEMA_VERSION,
@@ -1725,17 +1726,17 @@ impl QueryProfile {
             terminal_outcome = ?profile_v2.terminal_outcome,
             finalized_profiles = FINALIZED_PROFILES.load(Ordering::Relaxed),
             emitted_profiles = EMITTED_PROFILES.load(Ordering::Relaxed),
-            prepared_tiles_consumed = diag.prepared_tiles(),
-            generic_decode_spans = diag.generic_spans(),
-            code_domain_rows = diag.code_domain_rows(),
-            deferred_materializations = diag.deferred_materializations(),
-            full_string_fallback_rows = diag.full_string_fallback_rows(),
-            fused_distinct_rider_rows = diag.fused_distinct_rider_rows(),
-            two_pass_admitted_keys = diag.two_pass_admitted_keys(),
-            two_pass_eliminated_rows = diag.two_pass_eliminated_rows(),
-            two_pass_declined = diag.two_pass_declined(),
-            topk_payload_rows_gathered = diag.topk_payload_rows_gathered(),
-            unordered_limit_locked_groups = diag.unordered_limit_locked_groups(),
+            prepared_tiles_consumed = legacy.prepared_tiles_consumed.unwrap_or(0),
+            generic_decode_spans = legacy.generic_decode_spans.unwrap_or(0),
+            code_domain_rows = legacy.code_domain_rows.unwrap_or(0),
+            deferred_materializations = legacy.deferred_materializations.unwrap_or(0),
+            full_string_fallback_rows = legacy.full_string_fallback_rows.unwrap_or(0),
+            fused_distinct_rider_rows = legacy.fused_distinct_rider_rows.unwrap_or(0),
+            two_pass_admitted_keys = legacy.two_pass_admitted_keys.unwrap_or(0),
+            two_pass_eliminated_rows = legacy.two_pass_eliminated_rows.unwrap_or(0),
+            two_pass_declined = legacy.two_pass_declined.unwrap_or(0),
+            topk_payload_rows_gathered = legacy.topk_payload_rows_gathered.unwrap_or(0),
+            unordered_limit_locked_groups = legacy.unordered_limit_locked_groups.unwrap_or(0),
             scans_built = substrate.scans_built,
             files_opened = substrate.files_opened,
             segments_scanned = substrate.segments_scanned,
@@ -1757,38 +1758,53 @@ impl QueryProfile {
     /// active leader tracing span.
     fn record_work_diagnostics_span(
         span: &tracing::Span,
-        diag: &WorkDiagnostics,
+        legacy: &LegacyWorkCounters,
         substrate: SubstrateDiagnosticsSnapshot,
         rss: ProcessRssSnapshot,
     ) {
-        span.record(PREPARED_TILES_CONSUMED_METRIC, diag.prepared_tiles());
-        span.record(GENERIC_DECODE_SPANS_METRIC, diag.generic_spans());
-        span.record(CODE_DOMAIN_ROWS_METRIC, diag.code_domain_rows());
+        span.record(
+            PREPARED_TILES_CONSUMED_METRIC,
+            legacy.prepared_tiles_consumed.unwrap_or(0),
+        );
+        span.record(
+            GENERIC_DECODE_SPANS_METRIC,
+            legacy.generic_decode_spans.unwrap_or(0),
+        );
+        span.record(
+            CODE_DOMAIN_ROWS_METRIC,
+            legacy.code_domain_rows.unwrap_or(0),
+        );
         span.record(
             DEFERRED_MATERIALIZATIONS_METRIC,
-            diag.deferred_materializations(),
+            legacy.deferred_materializations.unwrap_or(0),
         );
         span.record(
             FULL_STRING_FALLBACK_ROWS_METRIC,
-            diag.full_string_fallback_rows(),
+            legacy.full_string_fallback_rows.unwrap_or(0),
         );
         span.record(
             FUSED_DISTINCT_RIDER_ROWS_METRIC,
-            diag.fused_distinct_rider_rows(),
+            legacy.fused_distinct_rider_rows.unwrap_or(0),
         );
-        span.record(TWO_PASS_ADMITTED_KEYS_METRIC, diag.two_pass_admitted_keys());
+        span.record(
+            TWO_PASS_ADMITTED_KEYS_METRIC,
+            legacy.two_pass_admitted_keys.unwrap_or(0),
+        );
         span.record(
             TWO_PASS_ELIMINATED_ROWS_METRIC,
-            diag.two_pass_eliminated_rows(),
+            legacy.two_pass_eliminated_rows.unwrap_or(0),
         );
-        span.record(TWO_PASS_DECLINED_METRIC, diag.two_pass_declined());
+        span.record(
+            TWO_PASS_DECLINED_METRIC,
+            legacy.two_pass_declined.unwrap_or(0),
+        );
         span.record(
             TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
-            diag.topk_payload_rows_gathered(),
+            legacy.topk_payload_rows_gathered.unwrap_or(0),
         );
         span.record(
             UNORDERED_LIMIT_LOCKED_GROUPS_METRIC,
-            diag.unordered_limit_locked_groups(),
+            legacy.unordered_limit_locked_groups.unwrap_or(0),
         );
         span.record(SCANS_BUILT_METRIC, substrate.scans_built);
         span.record(FILES_OPENED_METRIC, substrate.files_opened);

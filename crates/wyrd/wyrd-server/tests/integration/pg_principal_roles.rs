@@ -2012,8 +2012,9 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
     );
 
     let path = format!("/v1/tenants/{tenant}/principals/{id}/access");
-    let miss =
-        format!("/v1/tenants/{tenant}/principals/00000000-0000-0000-0000-000000000000/access");
+    // Authentication-only control: path extraction rejects `not-a-uuid` before
+    // `authorize(...)` runs, so it executes zero product or handler SQL.
+    let miss = format!("/v1/tenants/{tenant}/principals/not-a-uuid/access");
     let mut created_bindings = 1usize; // catalog-admin's initial admin binding
     let mut last_body = Value::Null;
     for target_bindings in [1usize, 50usize] {
@@ -2051,9 +2052,9 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
             Some(target_bindings),
             "expected {target_bindings} bindings on measured subject: {before}"
         );
-        // Warm miss check once so both auth and route caches reflect steady state.
+        // Warm auth-only control check once so both auth and route caches reflect steady state.
         let (miss_status, _) = call(&server, &jwt, Method::GET, &miss).await;
-        assert_eq!(miss_status, StatusCode::NOT_FOUND);
+        assert_eq!(miss_status, StatusCode::BAD_REQUEST);
         capture.take();
         let _ = capture.take_submissions();
 
@@ -2071,11 +2072,11 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
         capture.take();
         let _ = capture.take_submissions();
 
-        // 1) Bearer authenticated-miss baseline vs bearer catalog GET (full request capture).
+        // 1) Bearer auth-only control vs bearer catalog GET (exact statement sequence).
         let (miss_status, _) = call(&server, &jwt, Method::GET, &miss)
             .instrument(tracing::info_span!("catalog.request"))
             .await;
-        assert_eq!(miss_status, StatusCode::NOT_FOUND);
+        assert_eq!(miss_status, StatusCode::BAD_REQUEST);
         let bearer_miss_stmts = capture.take();
         let bearer_miss_subs = capture.take_submissions();
 
@@ -2114,9 +2115,9 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
             handler_sql.is_empty(),
             "bearer catalog handler at {target_bindings} bindings issued SQL: {handler_sql:?}"
         );
-        assert!(
-            bearer_catalog_stmts.len() <= bearer_miss_stmts.len(),
-            "bearer catalog GET at {target_bindings} bindings exceeded miss baseline: catalog={bearer_catalog_stmts:?}, miss={bearer_miss_stmts:?}"
+        assert_eq!(
+            bearer_catalog_stmts, bearer_miss_stmts,
+            "bearer catalog GET at {target_bindings} bindings diverged from auth-only baseline"
         );
         assert_eq!(
             bearer_catalog_subs, 0,
@@ -2124,7 +2125,7 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
         );
         assert_eq!(bearer_miss_subs, 0);
 
-        // 2) Selected-cookie (`?tenant=<key>`) authenticated-miss baseline vs catalog GET.
+        // 2) Selected-cookie (`?tenant=<key>`) auth-only control vs catalog GET.
         let cookie_miss = server
             .oneshot(
                 Request::builder()
@@ -2142,7 +2143,7 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
             .expect("body reads");
         assert_eq!(
             cookie_miss_status,
-            StatusCode::NOT_FOUND,
+            StatusCode::BAD_REQUEST,
             "cookie_miss cookie={cookie}: {}",
             String::from_utf8_lossy(&cookie_miss_bytes)
         );
@@ -2184,9 +2185,9 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
             cookie_handler_sql.is_empty(),
             "cookie catalog handler at {target_bindings} bindings issued SQL: {cookie_handler_sql:?}"
         );
-        assert!(
-            cookie_catalog_stmts.len() <= cookie_miss_stmts.len(),
-            "cookie catalog GET at {target_bindings} bindings exceeded miss baseline: catalog={cookie_catalog_stmts:?}, miss={cookie_miss_stmts:?}"
+        assert_eq!(
+            cookie_catalog_stmts, cookie_miss_stmts,
+            "cookie catalog GET at {target_bindings} bindings diverged from auth-only baseline"
         );
         assert_eq!(
             cookie_catalog_subs, 0,
@@ -2556,6 +2557,7 @@ async fn console_card_execution_split_and_revocation() {
     let sql_ids = "SELECT execution_id FROM bifrost.verification.execution_inputs";
     let sql_count = "SELECT count(*) AS n FROM bifrost.verification.execution_inputs";
 
+    let mut issued_download_url: Option<String> = None;
     for (label, jwt, allow_cards, allow_execs) in [
         ("cards_only", cards_jwt.as_str(), true, false),
         ("exec_only", exec_jwt.as_str(), false, true),
@@ -2606,6 +2608,7 @@ async fn console_card_execution_split_and_revocation() {
         if allow_execs {
             assert_eq!(status, StatusCode::OK, "{label} plan: {plan}");
             let url = plan["plan"]["get_url"].as_str().expect("get_url");
+            issued_download_url.get_or_insert_with(|| url.to_owned());
             let content = server
                 .oneshot_authenticated(
                     jwt,
@@ -2654,9 +2657,37 @@ async fn console_card_execution_split_and_revocation() {
         }
     }
 
+    let issued_download_url = issued_download_url.expect("authorized download URL captured");
+    // Denied callers cannot redeem an already-issued download URL.
+    for (label, jwt) in [
+        ("cards_only", cards_jwt.as_str()),
+        ("neither", none_jwt.as_str()),
+    ] {
+        let denied = server
+            .oneshot_authenticated(
+                jwt,
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(&issued_download_url)
+                    .body(Body::empty())
+                    .expect("redeem request"),
+            )
+            .await
+            .expect("redeem responds");
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{label}");
+        let body = axum::body::to_bytes(denied.into_body(), 1 << 20)
+            .await
+            .expect("denied body");
+        assert!(
+            !body
+                .windows(report_bytes.len())
+                .any(|w| w == report_bytes.as_slice())
+        );
+    }
+
     // Revoking `split_executions_only` from `split-both` immediately stops
-    // execution reads, publications, downloads, and Bifrost SQL while keeping
-    // `cards:read` alive.
+    // execution reads, publications, downloads (including an already-issued
+    // download URL), and Bifrost SQL while keeping `cards:read` alive.
     let (status, deleted) = call(
         &server,
         &admin_jwt,
@@ -2689,6 +2720,26 @@ async fn console_card_execution_split_and_revocation() {
             .await
             .0,
         StatusCode::FORBIDDEN
+    );
+    let revoked_redeem = server
+        .oneshot_authenticated(
+            &both_jwt,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&issued_download_url)
+                .body(Body::empty())
+                .expect("revoked redeem request"),
+        )
+        .await
+        .expect("revoked redeem responds");
+    assert_eq!(revoked_redeem.status(), StatusCode::FORBIDDEN);
+    let revoked_body = axum::body::to_bytes(revoked_redeem.into_body(), 1 << 20)
+        .await
+        .expect("revoked body");
+    assert!(
+        !revoked_body
+            .windows(report_bytes.len())
+            .any(|w| w == report_bytes.as_slice())
     );
     assert_eq!(
         query_arrow(&server, &both_jwt, sql_count).await.0,
@@ -2780,6 +2831,14 @@ async fn console_card_execution_split_and_revocation() {
     );
     assert_eq!(
         cookie_get(&both_cookie, &exec_path).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        cookie_get(&cards_cookie, &issued_download_url).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        cookie_get(&both_cookie, &issued_download_url).await,
         StatusCode::FORBIDDEN
     );
     reloaded

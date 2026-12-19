@@ -643,9 +643,15 @@ pub(super) async fn install(
         .await
         .expect("installer user enrolls");
     assert_eq!(enrolled.status(), StatusCode::CREATED);
-    let mut browser = GithubBrowser::sign_in_password(base, slug, &username, password)
-        .await
-        .expect("browser signs in");
+    let mut browser = GithubBrowser::sign_in_password_with_origin(
+        base,
+        &server.public_origin(),
+        slug,
+        &username,
+        password,
+    )
+    .await
+    .expect("browser signs in");
     let answer = browser
         .open(&format!(
             "{}apps/wyrd-test-app/installations/new",

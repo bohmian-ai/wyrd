@@ -92,10 +92,10 @@ pub(crate) async fn list_access_permissions(
     browser: Option<axum::extract::Extension<crate::auth::browser::BrowserAuthenticated>>,
     query: Result<Query<BrowserSessionQuery>, QueryRejection>,
 ) -> Result<Json<PermissionCatalog>, WyrdErrorResponse> {
-    let Query(query) = query.map_err(|rejection| {
-        invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
-    })?;
     if browser.is_some() {
+        let Query(query) = query.map_err(|rejection| {
+            invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
+        })?;
         let Some(requested) = query.tenant else {
             return Err(invalid(
                 "cookie requests to the permission catalog require ?tenant=<key>",

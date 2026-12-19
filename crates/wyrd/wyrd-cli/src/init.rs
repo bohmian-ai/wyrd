@@ -922,6 +922,7 @@ impl DevServer {
             .env("WYRD_DATABASE_URL", inputs.database.expose_secret())
             .env("WYRD_SERVER_BIND", inputs.bind.to_string())
             .env("WYRD_GRPC_BIND", inputs.grpc.to_string())
+            .env("WYRD_PUBLIC_URL", format!("http://{}", inputs.ui))
             .env("WYRD_STORAGE_URL", &inputs.storage_url)
             .env("WYRD_BIFROST_DATA_DIR", &inputs.bifrost);
         if let Some(platform) = &inputs.platform_database {

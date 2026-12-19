@@ -1720,13 +1720,35 @@ const MAX_HOPS: usize = 10;
 
 impl GithubBrowser {
     /// A browser at `server_base` signed in as a local human password User
-    /// through `POST /auth/browser/password/login` for tenant `tenant`.
+    /// through `POST /auth/browser/password/login` for tenant `tenant`, using
+    /// `server_base`'s origin as the `Origin` header.
     ///
     /// # Errors
     /// Returns [`WyrdTestServerError::Auth`] when sign-in refuses or sets no
     /// session cookie, or [`WyrdTestServerError::Io`] when it cannot be sent.
     pub async fn sign_in_password(
         server_base: &str,
+        tenant: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<Self, WyrdTestServerError> {
+        let wyrd = Url::parse(server_base.trim_end_matches('/'))
+            .map_err(|error| WyrdTestServerError::Io(error.to_string()))?;
+        let origin = wyrd.origin().ascii_serialization();
+        Self::sign_in_password_with_origin(server_base, &origin, tenant, username, password).await
+    }
+
+    /// A browser at `server_base` signed in as a local human password User
+    /// through `POST /auth/browser/password/login` for tenant `tenant`,
+    /// sending `origin` as the `Origin` header (for deployments whose
+    /// configured public origin differs from the loopback bind URL).
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Auth`] when sign-in refuses or sets no
+    /// session cookie, or [`WyrdTestServerError::Io`] when it cannot be sent.
+    pub async fn sign_in_password_with_origin(
+        server_base: &str,
+        origin: &str,
         tenant: &str,
         username: &str,
         password: &str,
@@ -1742,7 +1764,6 @@ impl GithubBrowser {
             wyrd,
             cookies: BTreeMap::new(),
         };
-        let origin = browser.wyrd.origin().ascii_serialization();
         let response = browser
             .http
             .post(

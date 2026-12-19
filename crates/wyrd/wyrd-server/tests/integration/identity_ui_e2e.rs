@@ -409,6 +409,7 @@ fn dex_connection() -> Value {
 async fn activate_connection(
     server: &str,
     host: &str,
+    slug: &str,
     admin_key: &str,
     connection: Value,
     user: ProviderUser,
@@ -419,7 +420,7 @@ async fn activate_connection(
         host,
         &token,
         reqwest::Method::PUT,
-        "/v1/tenants/test-tenant-1/identity/oidc/candidate",
+        &format!("/v1/tenants/{slug}/identity/oidc/candidate"),
         connection,
     )
     .await;
@@ -429,7 +430,7 @@ async fn activate_connection(
         host,
         &token,
         reqwest::Method::POST,
-        "/v1/tenants/test-tenant-1/identity/oidc/candidate/test",
+        &format!("/v1/tenants/{slug}/identity/oidc/candidate/test"),
         json!({ "expected_revision": revision }),
     )
     .await;
@@ -462,7 +463,7 @@ async fn activate_connection(
         host,
         &token,
         reqwest::Method::POST,
-        "/v1/tenants/test-tenant-1/identity/oidc/candidate/activate",
+        &format!("/v1/tenants/{slug}/identity/oidc/candidate/activate"),
         json!({ "expected_revision": revision, "recovery_api_key": admin_key }),
     )
     .await;
@@ -492,7 +493,7 @@ async fn sso_tenant(
         .expect("owner key")
         .expose_secret()
         .to_owned();
-    activate_connection(server, host, &key, connection, user).await;
+    activate_connection(server, host, slug, &key, connection, user).await;
     key
 }
 
@@ -538,6 +539,7 @@ async fn production_ui_bff_journey() {
     activate_connection(
         &server,
         &host,
+        "test-tenant-1",
         &sso_admin_key,
         keycloak_connection(),
         KEYCLOAK_ALICE,
@@ -1568,6 +1570,7 @@ async fn production_ui_nginx_journey() {
     activate_connection(
         &origin,
         &host,
+        "acme",
         &admin_key,
         keycloak_connection(),
         KEYCLOAK_ALICE,

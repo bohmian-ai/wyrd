@@ -2825,6 +2825,23 @@ async fn browser_session_cookie_selection_on_shared_catalog_and_two_workspaces()
         "{}",
         bearer_other_query.body
     );
+    for query in ["?tenant=a&tenant=b", "?tenant=INVALID%21"] {
+        let bearer_ignored = api(
+            &server,
+            Method::GET,
+            &format!("/v1/access/permissions{query}"),
+            None,
+            both.clone(),
+            Some(&acme_admin),
+        )
+        .await;
+        assert_eq!(
+            bearer_ignored.status,
+            StatusCode::OK,
+            "{query}: {}",
+            bearer_ignored.body
+        );
+    }
     let invalid_bearer = api(
         &server,
         Method::GET,

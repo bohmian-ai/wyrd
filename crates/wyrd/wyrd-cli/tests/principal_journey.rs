@@ -685,7 +685,7 @@ async fn password_reset_recovers_local_admin_without_smtp() {
     let initial_pw = shown("password: ").expect("wyrd init discloses the initial password");
     let tenant = "local".to_owned();
     let base_url = format!("http://{}", local.bind);
-    let ui_origin = "http://localhost:8080".to_owned();
+    let ui_origin = format!("http://{}", local.ui);
     let admin_key = GlobalConfig::local_api_key(&local.environment())
         .expect("saved credentials.toml is protected")
         .expect("wyrd init saved administrator api_key")
@@ -888,10 +888,7 @@ async fn password_reset_recovers_local_admin_without_smtp() {
     let reset_url = field("reset_url");
     let reset_code = field("reset_code");
     assert_eq!(field("principal_id"), admin_user_id);
-    assert!(
-        reset_url.ends_with(&format!("/t/{tenant}/reset")),
-        "{reset_url}"
-    );
+    assert_eq!(reset_url, format!("{ui_origin}/t/{tenant}/reset"));
     assert!(
         !reset_url.contains(&reset_code),
         "reset code must be separate from URL: {reset_url}"

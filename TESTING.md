@@ -139,6 +139,7 @@ mise run verify:python-sdk               # checks + unit, TensorFlow, harness, e
 mise run verify:rust-sdk                 # checks + wyrd-sdk-rust unit and every story journey
 mise run verify:typescript-sdk           # checks + napi/package/types, unit, every integration journey
 mise run test:identity:journey           # every identity journey against Keycloak and Dex (needs Docker)
+mise run test:ingress:journey            # three-SDK traffic and stream disconnect through Caddy (needs caddy)
 ```
 
 The identity journeys need Keycloak and Dex, so they run only in
@@ -263,6 +264,15 @@ service journeys keep explicit lanes.
 Bifrost's own lanes pass `--include-ignored`, so an ignored test still runs
 there. Marking a test `#[ignore]` excludes it from the default family lane, not
 from Bifrost.
+
+`mise run test:ingress:journey` owns the public HTTPS gateway proof. It needs
+`caddy` on `PATH` and fails at once, naming it, when Caddy is missing. Under one
+Postgres lifecycle it runs `scripts/server/test-sdk-transport.py gateway`
+(Rust, Python and TypeScript application traffic, HTTP/2, terminal gRPC
+trailers, trusted and untrusted upstreams), then the ignored
+`pg_router_smoke::public_stream_disconnect_releases_its_query` control and
+`pg_router_smoke::gateway_stream_disconnect_releases_its_query`. Neither `gate`
+nor CI provisions Caddy, so run it after any ingress or streaming change.
 
 ## Fixtures and harnesses
 

@@ -890,6 +890,25 @@ mise run ts:build:testing
 (cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/saved-user-auth.test.ts tests/integration/signed-in-development.test.ts)
 """
 
+[tasks."test:ingress:journey"]
+description = """Public HTTPS gateway journeys through a real Caddy: Rust, Python, and TypeScript application traffic
+and its trust controls, then the direct and gateway stream-disconnect releases. Requires caddy on PATH; its
+streaming tests are #[ignore]d so lanes without Caddy skip them."""
+run = """
+set -e
+command -v caddy >/dev/null 2>&1 || { echo "test:ingress:journey requires caddy on PATH" >&2; exit 1; }
+mise run py:setup
+mise run ts:build
+mise run ts:build:testing
+mise run build:server
+scripts/postgres/with-test-postgres.sh -- bash -lc '
+set -e
+mise run db:migrate:all:inner
+sdks/wyrd-sdk-python/.venv/bin/python scripts/server/test-sdk-transport.py gateway
+cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E "test(=pg_router_smoke::public_stream_disconnect_releases_its_query) | test(=pg_router_smoke::gateway_stream_disconnect_releases_its_query)"
+'
+"""
+
 [tasks."test:identity:ui"]
 description = """The production UI journey alone: two Node BFF replicas in front of two Wyrd replicas against real
 Keycloak and Dex, driving Rust-owned browser sessions over HTTP. Builds the UI first."""

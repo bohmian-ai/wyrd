@@ -48,13 +48,13 @@ struct DefaultProfile {
     /// When `access_token` expires.
     access_expires_at: Option<DateTime<Utc>>,
     /// The normalized origin that issued `access_token`. Absent in an entry
-    /// written before the route was kept, which then binds no route.
+    /// written before the origin was kept, which is then never reused.
     access_origin: Option<String>,
     /// The verified tenant route key the grant named beside `access_token`.
     access_tenant: Option<TenantSlug>,
     /// Hex SHA-256 of the API key that was exchanged for `access_token`.
-    /// Absent in an entry written before the issuing key was kept, which
-    /// then binds no route.
+    /// Absent in an entry written before the issuing key was kept, which is
+    /// then never reused.
     access_key_sha256: Option<String>,
 }
 
@@ -139,17 +139,18 @@ impl CredentialsFile {
     }
 
     /// The access token cached beside `[default].api_key`, with its expiry
-    /// and route key, when that key is `api_key`, `api_key` was exchanged for
-    /// the token, and `origin` issued it.
+    /// and route key, when that key is `api_key` and the entry records both
+    /// that `api_key` was exchanged for the token and that `origin` issued
+    /// it.
     ///
     /// Any other key, a token another key was exchanged for (the key was
-    /// replaced in place), an origin-bearing entry missing its issuing key
-    /// digest, another issuing origin, an unsafe or unreadable
-    /// file, or no cached token yields `None`, so a token and its route are
-    /// only ever reused by the key and origin they were issued for. An entry
-    /// that names neither an issuing key digest nor an origin, written before
-    /// both were kept, yields its token with no route: a refusal of it
-    /// re-exchanges. Freshness is the caller's decision.
+    /// replaced in place), another issuing origin, an entry missing either
+    /// attribution (written before both were kept), an unsafe or unreadable
+    /// file, or no cached token yields `None`: the caller then exchanges
+    /// `api_key`, so a token and its route are only ever reused by the key
+    /// and origin they were issued for. An attributed entry without a route
+    /// yields its token with no route, which the caller discovers, and a
+    /// refusal of it re-exchanges. Freshness is the caller's decision.
     pub(crate) fn cached_api_key_token(
         &self,
         api_key: &SecretString,
@@ -157,23 +158,16 @@ impl CredentialsFile {
     ) -> Option<CachedApiKeyToken> {
         let text = self.read_text().ok()??;
         let profile = toml::from_str::<DefaultProfileFile>(&text).ok()?.default?;
-        if profile.api_key.as_deref() != Some(api_key.expose_secret()) {
+        if profile.api_key.as_deref() != Some(api_key.expose_secret())
+            || profile.access_key_sha256.as_deref() != Some(key_digest(api_key).as_str())
+            || profile.access_origin.as_deref() != Some(origin)
+        {
             return None;
         }
-        let tenant = match (
-            profile.access_key_sha256.as_deref(),
-            profile.access_origin.as_deref(),
-        ) {
-            (Some(digest), _) if digest != key_digest(api_key) => return None,
-            (None, Some(_)) => return None,
-            (_, Some(issuer)) if issuer != origin => return None,
-            (Some(_), Some(_)) => profile.access_tenant,
-            _ => None,
-        };
         Some(CachedApiKeyToken {
             access_token: SecretBearer::new(profile.access_token?),
             expires_at: profile.access_expires_at?,
-            tenant,
+            tenant: profile.access_tenant,
         })
     }
 

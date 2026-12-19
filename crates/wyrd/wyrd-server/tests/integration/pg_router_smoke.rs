@@ -2776,7 +2776,7 @@ async fn public_stream_disconnect_releases_its_query() {
 /// Panics when Caddy is not on `PATH`, the gateway does not start, a stream
 /// misbehaves as in the direct test, or the access log lacks either stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires caddy on PATH; run with --run-ignored=all"]
+#[ignore = "requires caddy on PATH; runs in mise run test:ingress:journey"]
 async fn gateway_stream_disconnect_releases_its_query() {
     let server = WyrdTestServer::start_bound().await.expect("server");
     let upstream = server.base_url().expect("origin").to_owned();

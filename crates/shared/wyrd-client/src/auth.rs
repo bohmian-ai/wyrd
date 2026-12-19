@@ -2022,15 +2022,19 @@ mod tests {
     }
 
     /// How the routing double answers `GET /auth/tenant`.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum Discovery {
         /// `401` for the restored token, `acme` for any other.
         RefusesRestored,
+        /// `legacy` for the restored token, `acme` for any other: the
+        /// previous key's bearer is still valid, so only the client can keep
+        /// it from being used.
+        AcceptsRestored,
         /// `503` for every token: an outage, not a credential refusal.
         Unavailable,
     }
 
-    /// The restored token the routing double no longer accepts.
+    /// The token an earlier client cached on disk.
     const RESTORED_TOKEN: &str = "restored-access";
 
     /// A loopback double of the token, discovery and one product route,
@@ -2038,7 +2042,8 @@ mod tests {
     ///
     /// The token grant names route key `acme` and holds briefly, so
     /// concurrent callers overlap it; a product request answers `200 {}`
-    /// for any bearer but the restored one.
+    /// for any bearer, except the restored one unless `discovery` is
+    /// [`Discovery::AcceptsRestored`].
     async fn spawn_routes(
         exchange: Exchange,
         discovery: Discovery,
@@ -2135,14 +2140,22 @@ mod tests {
                                 "401 Unauthorized",
                                 problem(401, "WYRD_AUTH_401_INVALID_TOKEN"),
                             ),
-                            Discovery::RefusesRestored => {
+                            Discovery::AcceptsRestored if bearer == RESTORED_TOKEN => (
+                                "200 OK",
+                                serde_json::json!({"tenant": "legacy"}).to_string(),
+                            ),
+                            Discovery::RefusesRestored | Discovery::AcceptsRestored => {
                                 ("200 OK", serde_json::json!({"tenant": "acme"}).to_string())
                             }
                         },
-                        _ if bearer == RESTORED_TOKEN => (
-                            "401 Unauthorized",
-                            problem(401, "WYRD_AUTH_401_INVALID_TOKEN"),
-                        ),
+                        _ if bearer == RESTORED_TOKEN
+                            && discovery != Discovery::AcceptsRestored =>
+                        {
+                            (
+                                "401 Unauthorized",
+                                problem(401, "WYRD_AUTH_401_INVALID_TOKEN"),
+                            )
+                        }
                         _ => ("200 OK", "{}".to_owned()),
                     };
                     let response = format!(
@@ -2180,23 +2193,72 @@ mod tests {
         .await
     }
 
-    /// Write a `[default]` profile holding `api-key-value` and a locally
-    /// fresh `access_token` from an earlier client, with no issuing origin
-    /// or route: the incomplete entry an older client left behind.
-    fn incomplete_entry(dir: &tempfile::TempDir) {
+    /// Write a `[default]` profile holding `api_key` and a locally fresh
+    /// [`RESTORED_TOKEN`] from an earlier client, followed by `attribution`
+    /// lines.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file cannot be written.
+    fn restored_entry(dir: &tempfile::TempDir, api_key: &str, attribution: &str) {
         let path = dir.path().join("credentials.toml");
         let expires = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
         std::fs::write(
             &path,
             format!(
-                "[default]\napi_key = \"api-key-value\"\naccess_token = \"{RESTORED_TOKEN}\"\n\
-                 access_expires_at = \"{expires}\"\n"
+                "[default]\napi_key = \"{api_key}\"\naccess_token = \"{RESTORED_TOKEN}\"\n\
+                 access_expires_at = \"{expires}\"\n{attribution}"
             ),
         )
         .expect("write credentials");
         #[cfg(unix)]
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
             .expect("chmod credentials");
+    }
+
+    /// The profile a client written before grant attribution left behind:
+    /// `api_key` beside a fresh token, with no issuing origin, key digest or
+    /// route.
+    fn legacy_entry(dir: &tempfile::TempDir, api_key: &str) {
+        restored_entry(dir, api_key, "");
+    }
+
+    /// A profile whose fresh token names `api-key-value` and `origin` as its
+    /// issuers but carries no route, so the client must discover one.
+    fn routeless_entry(dir: &tempfile::TempDir, origin: &str) {
+        use sha2::Digest as _;
+        let digest = hex::encode(sha2::Sha256::digest(b"api-key-value"));
+        restored_entry(
+            dir,
+            "api-key-value",
+            &format!("access_key_sha256 = \"{digest}\"\naccess_origin = \"{origin}\"\n"),
+        );
+    }
+
+    /// Control: `origin` still accepts [`RESTORED_TOKEN`] as a bare bearer,
+    /// resolving it to route key `legacy`, so a client that kept it from
+    /// being sent is what the surrounding test observes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the double refuses the restored token.
+    async fn restored_token_is_still_accepted(origin: &str) {
+        let bare = AuthMiddleware::new(
+            &config_for(origin.to_owned(), TokenCacheMode::InMemory),
+            ResolvedCredential::BearerToken(secrecy::SecretString::from(RESTORED_TOKEN)),
+        )
+        .expect("middleware builds");
+        product_read(origin, &bare)
+            .await
+            .expect("the double accepts the previous key's bearer");
+    }
+
+    /// The requests `seen` recorded that carried [`RESTORED_TOKEN`].
+    fn restored_requests(seen: &Mutex<Vec<String>>) -> Vec<String> {
+        recorded(seen)
+            .into_iter()
+            .filter(|request| request.ends_with(RESTORED_TOKEN))
+            .collect()
     }
 
     /// An API key's exchanged token is cached in `credentials.toml` beside
@@ -2426,8 +2488,178 @@ mod tests {
         );
     }
 
-    /// A restored incomplete cache entry whose locally fresh token the
-    /// server refuses recovers through one re-exchange of the still-valid
+    /// A profile written before grant attribution, whose key was replaced in
+    /// place with `rotated-key`, never sends the previous key's bearer,
+    /// although the server still accepts it: the replacement key exchanges
+    /// first and the product request uses its bearer and verified route.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any request carries the previous bearer, the product
+    /// request precedes the exchange or uses another route, or the profile
+    /// is not rewritten with the replacement's attribution.
+    #[tokio::test]
+    async fn legacy_profile_with_replaced_key_never_sends_the_previous_bearer() {
+        use sha2::Digest as _;
+
+        let dir = credentials_dir();
+        legacy_entry(&dir, "rotated-key");
+        let (base_url, seen) = spawn_routes(Exchange::Grants, Discovery::AcceptsRestored).await;
+        restored_token_is_still_accepted(&base_url).await;
+        seen.lock().expect("log").clear();
+
+        let rotated = AuthMiddleware::new_with_credentials(
+            &config_for(base_url.clone(), TokenCacheMode::Disk),
+            ResolvedCredential::ApiKey("rotated-key".to_owned().into()),
+            Some(CredentialsFile::at(dir.path().to_path_buf())),
+        )
+        .expect("middleware builds");
+        product_read(&base_url, &rotated)
+            .await
+            .expect("the replacement key reaches the product");
+        assert_eq!(
+            recorded(&seen),
+            [
+                "POST /auth/token",
+                "GET /v1/tenants/acme/cards/inventory replacement-access"
+            ],
+            "the replacement key exchanges before its product request"
+        );
+        let rewritten =
+            std::fs::read_to_string(dir.path().join("credentials.toml")).expect("read credentials");
+        let digest = hex::encode(sha2::Sha256::digest(b"rotated-key"));
+        assert!(
+            rewritten.contains(&format!("access_key_sha256 = \"{digest}\"")),
+            "{rewritten}"
+        );
+        assert!(!rewritten.contains(RESTORED_TOKEN), "{rewritten}");
+    }
+
+    /// A profile written before grant attribution, opened against a
+    /// configured origin that still accepts its bearer, never transmits that
+    /// bearer there: the current key establishes the origin's grant.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the origin receives the previous bearer or the current
+    /// key does not reach the product through its own grant.
+    #[tokio::test]
+    async fn legacy_profile_never_sends_its_bearer_to_the_configured_origin() {
+        let dir = credentials_dir();
+        legacy_entry(&dir, "api-key-value");
+        let (origin, seen) = spawn_routes(Exchange::Grants, Discovery::AcceptsRestored).await;
+        restored_token_is_still_accepted(&origin).await;
+        seen.lock().expect("log").clear();
+
+        let mw = AuthMiddleware::new_with_credentials(
+            &config_for(origin.clone(), TokenCacheMode::Disk),
+            api_key_credential(),
+            Some(CredentialsFile::at(dir.path().to_path_buf())),
+        )
+        .expect("middleware builds");
+        product_read(&origin, &mw)
+            .await
+            .expect("the current key reaches the product");
+        assert!(
+            restored_requests(&seen).is_empty(),
+            "the unattributed bearer never reaches the origin: {:?}",
+            recorded(&seen)
+        );
+        assert_eq!(
+            recorded(&seen),
+            [
+                "POST /auth/token",
+                "GET /v1/tenants/acme/cards/inventory replacement-access"
+            ],
+        );
+    }
+
+    /// A recoverable profile written before grant attribution completes
+    /// through the existing exchange, is rewritten with its issuing key
+    /// digest, origin and route, and a later client reuses that grant with
+    /// no exchange or discovery.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the rewritten profile lacks any attribution or the later
+    /// client sends anything before its scoped product request.
+    #[tokio::test]
+    async fn legacy_profile_is_rewritten_with_complete_attribution() {
+        use sha2::Digest as _;
+
+        let dir = credentials_dir();
+        legacy_entry(&dir, "api-key-value");
+        let (base_url, seen) = spawn_routes(Exchange::Grants, Discovery::AcceptsRestored).await;
+        let config = config_for(base_url.clone(), TokenCacheMode::Disk);
+        let file = || Some(CredentialsFile::at(dir.path().to_path_buf()));
+        let first = AuthMiddleware::new_with_credentials(&config, api_key_credential(), file())
+            .expect("middleware builds");
+        product_read(&base_url, &first)
+            .await
+            .expect("the profile recovers");
+        assert!(restored_requests(&seen).is_empty(), "{:?}", recorded(&seen));
+
+        let rewritten =
+            std::fs::read_to_string(dir.path().join("credentials.toml")).expect("read credentials");
+        let digest = hex::encode(sha2::Sha256::digest(b"api-key-value"));
+        for line in [
+            "access_token = \"replacement-access\"".to_owned(),
+            format!("access_key_sha256 = \"{digest}\""),
+            format!("access_origin = \"{base_url}\""),
+            "access_tenant = \"acme\"".to_owned(),
+        ] {
+            assert!(rewritten.contains(&line), "missing {line}: {rewritten}");
+        }
+
+        seen.lock().expect("log").clear();
+        let reopened = AuthMiddleware::new_with_credentials(&config, api_key_credential(), file())
+            .expect("middleware builds");
+        product_read(&base_url, &reopened)
+            .await
+            .expect("the attributed grant reaches the product");
+        assert_eq!(
+            recorded(&seen),
+            ["GET /v1/tenants/acme/cards/inventory replacement-access"],
+            "the attributed grant is reused with no exchange or discovery"
+        );
+    }
+
+    /// A profile written before grant attribution whose current key the
+    /// server refuses fails the operation with that refusal: the previous
+    /// bearer, though still accepted, is never used as a fallback and no
+    /// product request runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the operation succeeds, the previous bearer is sent, or
+    /// any request follows the refused exchange.
+    #[tokio::test]
+    async fn legacy_profile_failed_replacement_never_falls_back() {
+        let dir = credentials_dir();
+        legacy_entry(&dir, "api-key-value");
+        let (base_url, seen) = spawn_routes(Exchange::Refuses, Discovery::AcceptsRestored).await;
+        restored_token_is_still_accepted(&base_url).await;
+        seen.lock().expect("log").clear();
+
+        let mw = AuthMiddleware::new_with_credentials(
+            &config_for(base_url.clone(), TokenCacheMode::Disk),
+            api_key_credential(),
+            Some(CredentialsFile::at(dir.path().to_path_buf())),
+        )
+        .expect("middleware builds");
+        let error = product_read(&base_url, &mw)
+            .await
+            .expect_err("the refused key fails the operation");
+        assert_eq!(error.status(), 401, "{error:?}");
+        assert_eq!(
+            recorded(&seen),
+            ["POST /auth/token"],
+            "no fallback bearer and no product request after the refusal"
+        );
+    }
+
+    /// A restored attributed cache entry without a route, whose locally
+    /// fresh token the server refuses, recovers through one re-exchange of the still-valid
     /// key, shared by concurrent callers, and every caller then receives the
     /// product result under the replacement grant's route.
     ///
@@ -2438,8 +2670,8 @@ mod tests {
     #[tokio::test]
     async fn refused_restored_token_reexchanges_once() {
         let dir = credentials_dir();
-        incomplete_entry(&dir);
         let (base_url, seen) = spawn_routes(Exchange::Grants, Discovery::RefusesRestored).await;
+        routeless_entry(&dir, &base_url);
         let mw = AuthMiddleware::new_with_credentials(
             &config_for(base_url.clone(), TokenCacheMode::Disk),
             api_key_credential(),
@@ -2471,8 +2703,9 @@ mod tests {
         assert!(contents.contains("access_tenant = \"acme\""), "{contents}");
     }
 
-    /// A refused replacement exchange fails the operation before any
-    /// product request, with the server's refusal observable.
+    /// A refused reactive replacement of an attributed routeless entry's
+    /// refused token fails the operation before any product request, with
+    /// the server's refusal observable.
     ///
     /// # Panics
     ///
@@ -2481,8 +2714,8 @@ mod tests {
     #[tokio::test]
     async fn refused_replacement_issues_no_product_request() {
         let dir = credentials_dir();
-        incomplete_entry(&dir);
         let (base_url, seen) = spawn_routes(Exchange::Refuses, Discovery::RefusesRestored).await;
+        routeless_entry(&dir, &base_url);
         let mw = AuthMiddleware::new_with_credentials(
             &config_for(base_url.clone(), TokenCacheMode::Disk),
             api_key_credential(),
@@ -2503,8 +2736,9 @@ mod tests {
         );
     }
 
-    /// A discovery outage is not a credential refusal: it is returned as is,
-    /// with no exchange and no product request.
+    /// A discovery outage for an attributed routeless entry is not a
+    /// credential refusal: it is returned as is, with no exchange and no
+    /// product request.
     ///
     /// # Panics
     ///
@@ -2512,8 +2746,8 @@ mod tests {
     #[tokio::test]
     async fn discovery_outage_does_not_reexchange() {
         let dir = credentials_dir();
-        incomplete_entry(&dir);
         let (base_url, seen) = spawn_routes(Exchange::Grants, Discovery::Unavailable).await;
+        routeless_entry(&dir, &base_url);
         let mw = AuthMiddleware::new_with_credentials(
             &config_for(base_url.clone(), TokenCacheMode::Disk),
             api_key_credential(),

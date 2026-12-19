@@ -134,7 +134,7 @@ async fn prove_one_tls_listener() -> Result<(), ServerJourneyError> {
     let (http_bind, grpc_bind) = (reserve_loopback_addr()?, reserve_loopback_addr()?);
     let server = WyrdTestServer::builder()
         .with_bind_addrs_for_test(http_bind, grpc_bind)
-        .with_server_tls_dir_for_test(&public_tls.dir)
+        .with_server_tls_for_test(&public_tls)
         .with_peer_tls(peer_tls)
         .start_bound()
         .await?;
@@ -298,7 +298,7 @@ async fn prove_public_tls_material() -> Result<(), ServerJourneyError> {
             _ => std::fs::write(&tls.private_key_path, other.private_key_pem())?,
         }
         let started = WyrdTestServer::builder()
-            .with_server_tls_dir_for_test(&tls.dir)
+            .with_server_tls_for_test(&tls)
             .start_bound()
             .await;
         if let Ok(server) = started {
@@ -309,7 +309,7 @@ async fn prove_public_tls_material() -> Result<(), ServerJourneyError> {
 
     let tls = public.materialize(scratch.path(), "rotating")?;
     let server = WyrdTestServer::builder()
-        .with_server_tls_dir_for_test(&tls.dir)
+        .with_server_tls_for_test(&tls)
         .start_bound()
         .await?;
     let addr = server.bound_addr().ok_or("server is not bound")?;
@@ -337,7 +337,7 @@ async fn prove_public_tls_material() -> Result<(), ServerJourneyError> {
     );
 
     let server = server
-        .restart_bound(WyrdTestServer::builder().with_server_tls_dir_for_test(&tls.dir))
+        .restart_bound(WyrdTestServer::builder().with_server_tls_for_test(&tls))
         .await?;
     let addr = server.bound_addr().ok_or("restarted server is not bound")?;
     let (_, rotated) = probe(

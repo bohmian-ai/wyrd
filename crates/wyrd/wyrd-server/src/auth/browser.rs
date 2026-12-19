@@ -1407,12 +1407,15 @@ mod pg_tests {
     use crate::components::auth::ServerAuth;
     use crate::state::AppState;
 
+    /// The deployment origin (`WYRD_PUBLIC_URL`) the login state serves.
+    const PUBLIC_ORIGIN: &str = "https://wyrd.example.com";
+
     /// The Ed25519 test issuing key the login state needs to build the
     /// browser-session owner.
     const PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEID78cHNjuFihX8aWPytQRoR2iUKHVXgdh92bcTcjQTYV\n-----END PRIVATE KEY-----\n";
 
-    /// App state over `fixture` whose tenant's Active connection points at a
-    /// mock provider.
+    /// App state over `fixture` serving [`PUBLIC_ORIGIN`], whose tenant's
+    /// Active connection points at a mock provider.
     ///
     /// # Panics
     /// Panics when the fixture cannot be seeded or the state cannot be built.
@@ -1493,14 +1496,14 @@ mod pg_tests {
                     ScreenedHttp::allowing_internal(),
                     SocialEndpoints::default(),
                 )),
+                public_origin: Url::parse(PUBLIC_ORIGIN).expect("origin parses"),
                 ..ServerAuth::default()
             }
         })
     }
 
-    /// POST `/auth/browser/login` for `tenant` arriving at
-    /// `https://wyrd.example.com` through a TLS proxy with `Origin: origin`,
-    /// through the handler alone.
+    /// POST `/auth/browser/login` for `tenant` with `Origin: origin`, through
+    /// the handler alone.
     ///
     /// # Panics
     /// Panics when the request cannot be built or answered.
@@ -1514,8 +1517,6 @@ mod pg_tests {
                         [198, 51, 100, 7],
                         443,
                     ))))
-                    .header(header::HOST, "wyrd.example.com")
-                    .header("x-forwarded-proto", "https")
                     .header(header::ORIGIN, origin)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -1553,7 +1554,7 @@ mod pg_tests {
         let provider = MockServer::start().await;
         let state = login_state(&fixture, &provider).await;
 
-        let response = begin(state, fixture.tenant_slug(), "https://wyrd.example.com").await;
+        let response = begin(state, fixture.tenant_slug(), PUBLIC_ORIGIN).await;
 
         let (parts, body) = response.into_parts();
         let body = axum::body::to_bytes(body, usize::MAX)
@@ -1621,7 +1622,7 @@ mod pg_tests {
         assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
         assert!(foreign.headers().get(header::SET_COOKIE).is_none());
 
-        let unknown = begin(state, "no-such-tenant", "https://wyrd.example.com").await;
+        let unknown = begin(state, "no-such-tenant", PUBLIC_ORIGIN).await;
         assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
         assert!(unknown.headers().get(header::SET_COOKIE).is_none());
         assert_eq!(state_rows(&fixture).await, 0);
@@ -1640,7 +1641,7 @@ mod pg_tests {
         let fixture = PgFixture::start().await.expect("fixture starts");
         let provider = MockServer::start().await;
         let state = login_state(&fixture, &provider).await;
-        let origin = Url::parse("https://wyrd.example.com").expect("origin parses");
+        let origin = Url::parse(PUBLIC_ORIGIN).expect("origin parses");
         let refuse = |error| {
             super::login_refused(
                 &state,

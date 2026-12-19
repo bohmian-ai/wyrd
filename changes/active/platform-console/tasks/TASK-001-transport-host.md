@@ -320,3 +320,50 @@ No hot-path write was added.
   - UI container and BFF journeys;
   - `WYRD_LIVE_*` smokes;
   - `startup_image_journey` (lane state dir).
+
+## Implementation evidence · callers and serving (part 4)
+
+Committed callers at `28bbf0b25` and `469572541`, serving at `65d3d7d45`, and the uncommitted Astra 6.3 corrections on `spike/platform-console`. No migration.
+
+**Public origin (RT-3).**
+- `WYRD_PUBLIC_URL` defaults to `http://localhost:8080`. Startup validates it: an `http` or `https` origin with no credentials, path, query or fragment. It sets the origin only and never a bind or TLS.
+- Callbacks, issuer and metadata, redirects and the exact browser `Origin` check read the one `ServerAuth.public_origin`. Forwarded headers never move it. Trusted ingress only resolves client addresses.
+
+**Plaintext policy.** Without `WYRD_SERVER_TLS_DIR`, `WYRD_SERVER_BIND` and `WYRD_GRPC_BIND` must be loopback whatever the profile or origin. Wildcard, IPv6 wildcard and private-network binds fail startup with "would serve plaintext beyond this host". Bind collisions are still reported first. The official images and harnesses already bind loopback.
+
+**Native TLS (RT-1).**
+- `tls.crt` and `tls.key` load once at startup, and a missing, malformed or mismatched pair fails startup.
+- The HTTP bind is the one public listener, offering `h2` and `http/1.1` through ALPN. HTTP/2 requests with a gRPC content type reach tonic with its windows, frame size and request span; everything else reaches axum.
+- No plaintext or second listener is opened, and peer mTLS keeps its own listener and CA.
+- A gRPC call stalled past its `grpc-timeout` is dropped and answered `DEADLINE_EXCEEDED`. Tonic's plaintext listener answers `CANCELLED`.
+- The listener owns its connections in a `JoinSet`. When the shared drain deadline drops it, still-open connections are aborted.
+- The harness readiness probe verifies the fixture CA for the leaf's DNS name, with no disabled verification.
+
+**Streaming (PERF-2).** `public_stream_disconnect_releases_its_query`: a real public query stream delivers its first chunk while parked with one active query. Dropping the response releases the Oracle query and its reserved memory, matching a fully drained control.
+
+**Commands** (repository root, Postgres through `scripts/postgres/with-test-postgres.sh`):
+
+| Command | Result |
+| --- | --- |
+| `cargo nextest run -p wyrd-server --lib -E 'test(/auth::browser/) \| test(/config::tests::/) \| test(/app::tls::tests::/)'`, including `grpc_deadline_ends_a_stalled_call`, `drain_deadline_aborts_stalled_connections`, `grpc_timeout_reads_the_declared_deadline` and `plaintext_binds_loopback_only` | 102/102. Each new TLS test failed against a mutant that ignored the deadline or detached its connections. |
+| `wyrd-testing --test server -P journey --run-ignored=all --test-threads=1 -E "test(/native_tls::/) \| test(=verification_runtime::shared_shutdown_drains_producers_workers_and_acknowledgements)"` | 3/3 |
+| `wyrd-server --test integration`: `console_public_origin`, `console_resource_miss`, `console_private_responses`, `admission_keys_the_trusted_source`, `the_served_document_describes_the_composed_surface`, `public_stream_disconnect_releases_its_query` (at `65d3d7d45`) | 6/6 |
+| `WYRD_PUBLIC_URL=https://console.example.test:8443 … -E "test(=pg_router_smoke::console_configured_origin)"` (at `65d3d7d45`) | 1/1 |
+| `WYRD_PUBLIC_URL=http://test-tenant-1.wyrd.test`, Keycloak and Dex: `-E "test(/^identity_e2e::/)" --test-threads=1`, `cli_device_login_journey`, `concurrent_saved_renewal` (at `65d3d7d45`) | 35/35, 1/1, 1/1 |
+| `sdks/wyrd-sdk-python/.venv/bin/python scripts/server/test-sdk-transport.py` (rebuilt `py:setup`, `ts:build`) | exit 0, 9/9. Python, TypeScript and Rust each wrote and read back over HTTP on derived 50051 and on the distinct override, and failed against the refused override with no other dial. |
+| `wyrd-ai --test integration -E "test(=query_bifrost::subject_actor_rows_and_reserved_columns)"` (scoped `/v1/tenants/{slug}/bifrost/tables`) | 1/1 |
+| Worker 3 surfaces on this tree: `mise run codegen:check`, `docs:check` (52 pages a11y), `check:examples`; UI `browser-sessions.test.ts`; Python `tests/unit/client/test_client.py`; TS `tests/unit/wyrd-client.test.ts` | pass; 11/11; 7/7; 5/5 |
+| `mise run fmt:check`; `cargo clippy --locked -p wyrd-server -p wyrd-testing -p wyrd-tonic -p wyrd-ai --all-targets -- -D warnings`; `git diff --check` | clean |
+
+**Native HTTPS SDK rotation: not demonstrated.** The driver ran an isolated `wyrd-server` with `WYRD_SERVER_BIND=127.0.0.1:18443`, `WYRD_PUBLIC_URL=https://localhost:18443` and a CA-signed `localhost` leaf. It set `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` to the CA and no `WYRD_GRPC_URL`.
+- The listener served `/readyz` to curl trusting only that CA, refused plaintext HTTP and left 50051 closed.
+- `wyrd-server setup --server https://localhost:18443` then failed at `/auth/platform/token` with `WYRD_CLIENT_503_TRANSPORT_DOWN`.
+- Cause: on macOS, `wyrd-client`'s reqwest uses `rustls-platform-verifier`, which verifies through the Security framework and never reads `SSL_CERT_FILE`. gRPC uses tonic native roots, which honor it. `GrpcConfig::endpoint` documents `SSL_CERT_FILE` for both transports.
+- Until the client HTTP trust source matches on every platform, `test-sdk-transport.py before|after` cannot pass on macOS without changing the system trust store. In-process certificate replacement and restart are proven by `native_tls::public_tls_material_loads_once_at_startup`.
+
+**Gateway.** `test-sdk-transport.py gateway` was not run: `caddy` is not installed in this environment.
+
+**Still red in the full runs, not caused by part 4.**
+- `wyrd-server --lib`: 852/859. The 7 failures are the verifier spec drift above (`citation_precision` in five `verification::hosted` tests, `abstention` in `abstention_preserves_the_single_drift_report`) and `console_capture_pressure_preserves_dispatch_and_spend` (`GatewayCaptureStagingFull`).
+- `tenant_policy::startup_refresh_measures_budget_tenants_and_the_cache_follows_changes`: `8fde8f73e` removed the startup measurement. The hourly `StorageReconciler` first runs an hour after start, while the test expects a measurement within 30 s.
+- `retained_reads_resolve_current_and_history_membership`, `console_deep_link`, `console_service_key_is_headless_only` and `user_keys_preserve_owner_scope_and_credential_lifecycle`, as listed above.

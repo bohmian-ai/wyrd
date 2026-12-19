@@ -853,18 +853,18 @@ description = """Every identity journey against real Keycloak and Dex: the serve
 UI BFF, the CLI device login, and each client's saved-login journey. Its tests are #[ignore]d so lanes without the
 providers skip them; gate runs it as its own shard.
 """
-env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
+env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556", WYRD_PUBLIC_URL = "http://test-tenant-1.wyrd.test" }
 
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && mise run test:identity:journey:inner'"
 [tasks."test:identity:journey:inner"]
 hide = true
 description = "Run test:identity:journey against an already-provisioned Postgres lifecycle."
-env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
+env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556", WYRD_PUBLIC_URL = "http://test-tenant-1.wyrd.test" }
 run = "scripts/identity/with-identity-providers.sh -- mise run test:identity:journey:suite"
 [tasks."test:identity:journey:suite"]
 hide = true
 description = "The identity journeys, in order, against already-running Postgres, Keycloak, and Dex."
-env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
+env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556", WYRD_PUBLIC_URL = "http://test-tenant-1.wyrd.test" }
 run = """
 set -e
 
@@ -893,18 +893,18 @@ mise run ts:build:testing
 [tasks."test:identity:ui"]
 description = """The production UI journey alone: two Node BFF replicas in front of two Wyrd replicas against real
 Keycloak and Dex, driving Rust-owned browser sessions over HTTP. Builds the UI first."""
-env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
+env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556", WYRD_PUBLIC_URL = "http://test-tenant-1.wyrd.test" }
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && mise run test:identity:ui:inner'"
 [tasks."test:identity:ui:inner"]
 hide = true
 description = "Run test:identity:ui against an already-provisioned Postgres lifecycle."
-env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
+env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556", WYRD_PUBLIC_URL = "http://test-tenant-1.wyrd.test" }
 run = "scripts/identity/with-identity-providers.sh -- mise run test:identity:ui:suite"
 [tasks."test:identity:ui:suite"]
 hide = true
 description = "Build the UI and run the production sign-in, onboarding, and usage UI journeys against already-running Postgres, Mailpit, Keycloak, and Dex."
 depends = ["ts:build"]
-env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
+env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556", WYRD_PUBLIC_URL = "http://test-tenant-1.wyrd.test" }
 run = """
 set -e
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui install --frozen-lockfile

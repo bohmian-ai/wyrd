@@ -18,22 +18,23 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
-use axum::http::{Request, Response, Version, header};
+use axum::http::{HeaderMap, Request, Response, Version, header};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 use tower::ServiceExt as _;
 use tracing::Instrument as _;
 use wyrd_telemetry::TenantSpanSink;
 use wyrd_tonic::server::{
     CONNECTION_WINDOW_BYTES, MAX_FRAME_BYTES, STREAM_WINDOW_BYTES, request_span,
 };
+use wyrd_tonic::tonic::Status;
 use wyrd_tonic::tonic::service::Routes;
 use wyrd_tonic::tonic::transport::server::TcpConnectInfo;
 
@@ -97,6 +98,29 @@ fn is_grpc<B>(request: &Request<B>) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['+', ';']))
 }
 
+/// The deadline a gRPC client declared in its `grpc-timeout` header.
+///
+/// The value is at most eight ASCII digits and one unit: `H`, `M`, `S`, `m`,
+/// `u` or `n`. A missing or malformed header declares no deadline, as tonic's
+/// own listener treats it.
+fn grpc_timeout(headers: &HeaderMap) -> Option<Duration> {
+    let value = headers.get("grpc-timeout")?.to_str().ok()?;
+    let (amount, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;
+    if amount.is_empty() || amount.len() > 8 {
+        return None;
+    }
+    let amount: u64 = amount.parse().ok()?;
+    Some(match unit {
+        "H" => Duration::from_secs(amount * 3600),
+        "M" => Duration::from_secs(amount * 60),
+        "S" => Duration::from_secs(amount),
+        "m" => Duration::from_millis(amount),
+        "u" => Duration::from_micros(amount),
+        "n" => Duration::from_nanos(amount),
+        _ => return None,
+    })
+}
+
 /// The services one native TLS listener dispatches between.
 #[derive(Clone)]
 pub struct PublicServices {
@@ -114,8 +138,11 @@ impl PublicServices {
     ///
     /// The HTTP router sees the peer as [`ConnectInfo`] and the gRPC routes
     /// as [`TcpConnectInfo`], the extensions their plaintext listeners set.
-    /// Dropping the returned future, as hyper does when the client goes
-    /// away, cancels the handler and drops its response stream.
+    /// A gRPC call that has not produced its response by the deadline its
+    /// `grpc-timeout` header declares is dropped and answered
+    /// `DEADLINE_EXCEEDED`. Dropping the returned future, as hyper does when
+    /// the client goes away, cancels the handler and drops its response
+    /// stream.
     async fn call(
         self,
         mut request: Request<Incoming>,
@@ -134,10 +161,19 @@ impl PublicServices {
         let head = Request::from_parts(parts, ());
         let span = request_span(&head, self.tenant_spans.as_ref());
         let (parts, ()) = head.into_parts();
+        let deadline = grpc_timeout(&parts.headers);
         let response = grpc
             .oneshot(Request::from_parts(parts, body))
-            .instrument(span)
-            .await?;
+            .instrument(span);
+        let response = match deadline {
+            None => response.await?,
+            Some(deadline) => match tokio::time::timeout(deadline, response).await {
+                Ok(response) => response?,
+                Err(_) => {
+                    return Ok(Status::deadline_exceeded("grpc-timeout expired").into_http());
+                }
+            },
+        };
         Ok(response.map(Body::new))
     }
 }
@@ -148,8 +184,9 @@ impl PublicServices {
 /// own task within [`HANDSHAKE_TIMEOUT`], and is served as HTTP/1.1 or
 /// HTTP/2 with the public gRPC listener's flow-control windows. Cancellation
 /// closes the socket at once, finishes in-flight requests on open
-/// connections, and returns once every connection has ended; the caller's
-/// drain deadline bounds that wait.
+/// connections, and returns once every connection has ended. The returned
+/// future owns every connection task: dropping it, as the supervisor does
+/// when the drain deadline expires, aborts the connections still open.
 ///
 /// # Errors
 /// Returns the listener's IO error when its local address cannot be read.
@@ -170,10 +207,11 @@ pub async fn serve_tls(
         .initial_stream_window_size(STREAM_WINDOW_BYTES)
         .max_frame_size(MAX_FRAME_BYTES);
     let builder = Arc::new(builder);
-    let connections = TaskTracker::new();
+    let mut connections = JoinSet::new();
     loop {
         let (stream, remote) = tokio::select! {
             () = shutdown.cancelled() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
@@ -223,8 +261,7 @@ pub async fn serve_tls(
         });
     }
     drop(listener);
-    connections.close();
-    connections.wait().await;
+    while connections.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -247,9 +284,187 @@ async fn accept_failed(error: &std::io::Error) {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::{Request, Version};
+    use std::future::Future;
+    use std::time::Duration;
 
-    use super::is_grpc;
+    use axum::Router;
+    use axum::http::{HeaderMap, Request, Version};
+    use axum::routing::{get, post};
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+    use wyrd_tonic::tonic::service::Routes;
+
+    use super::{PublicServices, grpc_timeout, is_grpc, load_public_tls, serve_tls};
+
+    /// A native TLS listener on loopback serving `services` from a fresh
+    /// self-signed `localhost` identity.
+    ///
+    /// Returns the serving future, its shutdown token, a client that trusts
+    /// only that identity, and the listener's base URL.
+    ///
+    /// # Panics
+    /// Panics when the identity, listener or client cannot be built.
+    async fn tls_listener(
+        services: PublicServices,
+    ) -> (
+        impl Future<Output = std::io::Result<()>>,
+        CancellationToken,
+        reqwest::Client,
+        String,
+    ) {
+        wyrd_tls::install_crypto_provider().expect("crypto provider installs");
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("identity generates");
+        let dir = tempfile::tempdir().expect("scratch dir");
+        std::fs::write(dir.path().join("tls.crt"), identity.cert.pem()).expect("tls.crt");
+        std::fs::write(
+            dir.path().join("tls.key"),
+            identity.signing_key.serialize_pem(),
+        )
+        .expect("tls.key");
+        let tls = load_public_tls(dir.path()).expect("identity loads");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let client = reqwest::Client::builder()
+            .tls_certs_only([
+                reqwest::Certificate::from_pem(identity.cert.pem().as_bytes()).expect("trust root"),
+            ])
+            .resolve("localhost", addr)
+            .build()
+            .expect("client");
+        let shutdown = CancellationToken::new();
+        let serve = serve_tls(services, listener, tls, shutdown.clone());
+        (
+            serve,
+            shutdown,
+            client,
+            format!("https://localhost:{}", addr.port()),
+        )
+    }
+
+    /// A route whose handler cancels `entered` once running, then never
+    /// answers; `released` is cancelled when its work is dropped.
+    fn stalled(entered: &CancellationToken, released: &CancellationToken) -> Router {
+        let (entered, released) = (entered.clone(), released.clone());
+        let handler = move || {
+            let guard = released.clone().drop_guard();
+            entered.cancel();
+            async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            }
+        };
+        Router::new()
+            .route("/stall", get(handler.clone()))
+            .route("/test.Stall/Call", post(handler))
+    }
+
+    /// `grpc-timeout` reads as tonic reads it; anything else declares no
+    /// deadline.
+    ///
+    /// # Panics
+    /// Panics when a header value is read differently.
+    #[test]
+    fn grpc_timeout_reads_the_declared_deadline() {
+        let read = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("grpc-timeout", value.parse().expect("header value"));
+            grpc_timeout(&headers)
+        };
+        assert_eq!(read("2H"), Some(Duration::from_secs(7200)));
+        assert_eq!(read("3M"), Some(Duration::from_secs(180)));
+        assert_eq!(read("99999999S"), Some(Duration::from_secs(99_999_999)));
+        assert_eq!(read("250m"), Some(Duration::from_millis(250)));
+        assert_eq!(read("7u"), Some(Duration::from_micros(7)));
+        assert_eq!(read("9n"), Some(Duration::from_nanos(9)));
+        for malformed in ["", "m", "100", "100x", "-1S", "123456789S"] {
+            assert_eq!(read(malformed), None, "{malformed:?}");
+        }
+        assert_eq!(grpc_timeout(&HeaderMap::new()), None);
+    }
+
+    /// A gRPC call stalled past its `grpc-timeout` over native TLS is
+    /// answered `DEADLINE_EXCEEDED` and its handler work is dropped.
+    ///
+    /// # Panics
+    /// Panics when the call outlives its deadline or keeps its handler.
+    #[tokio::test]
+    async fn grpc_deadline_ends_a_stalled_call() {
+        let (entered, released) = (CancellationToken::new(), CancellationToken::new());
+        let (serve, shutdown, client, base) = tls_listener(PublicServices {
+            http: Router::new(),
+            grpc: Some(Routes::from(stalled(&entered, &released))),
+            tenant_spans: None,
+        })
+        .await;
+        let serving = tokio::spawn(serve);
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            client
+                .post(format!("{base}/test.Stall/Call"))
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .header("grpc-timeout", "200m")
+                .body(vec![0_u8; 5])
+                .send(),
+        )
+        .await
+        .expect("the stalled call outlived its deadline")
+        .expect("the call is answered");
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        assert_eq!(
+            response
+                .headers()
+                .get("grpc-status")
+                .map(axum::http::HeaderValue::as_bytes),
+            Some(b"4".as_slice()),
+            "the call ends DEADLINE_EXCEEDED"
+        );
+        assert!(entered.is_cancelled(), "the handler ran");
+        tokio::time::timeout(Duration::from_secs(5), released.cancelled())
+            .await
+            .expect("the expired call's handler work is dropped");
+        shutdown.cancel();
+        serving.await.expect("listener task").expect("listener");
+    }
+
+    /// Dropping the listener when the drain deadline expires aborts a
+    /// connection whose request never finishes.
+    ///
+    /// # Panics
+    /// Panics when the drain ends early or the stalled request survives it.
+    #[tokio::test]
+    async fn drain_deadline_aborts_stalled_connections() {
+        let (entered, released) = (CancellationToken::new(), CancellationToken::new());
+        let (serve, shutdown, client, base) = tls_listener(PublicServices {
+            http: stalled(&entered, &released),
+            grpc: None,
+            tenant_spans: None,
+        })
+        .await;
+        let mut serve = Box::pin(serve);
+        let request = tokio::spawn(async move { client.get(format!("{base}/stall")).send().await });
+        tokio::select! {
+            served = &mut serve => panic!("the listener ended early: {served:?}"),
+            () = entered.cancelled() => {}
+        }
+        shutdown.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut serve)
+                .await
+                .is_err(),
+            "the drain finished while a request was still open"
+        );
+        drop(serve);
+        tokio::time::timeout(Duration::from_secs(5), released.cancelled())
+            .await
+            .expect("the stalled connection outlived its listener");
+        let closed = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("the client saw its connection close")
+            .expect("request task");
+        assert!(closed.is_err(), "the stalled request was answered");
+    }
 
     /// Only HTTP/2 with a gRPC content type reaches the gRPC routes.
     ///

@@ -2988,52 +2988,41 @@ impl HttpConfig {
         origin_only.then_some(url).ok_or_else(invalid)
     }
 
-    /// Refuse a deployed public listener that would carry bearer
-    /// credentials in plaintext beyond this host.
+    /// Refuse a public listener that would carry bearer credentials in
+    /// plaintext beyond this host.
     ///
-    /// A deployment is local development only under the development profile
-    /// with a loopback public origin; every other one is deployed. A
-    /// deployed server without [`Self::tls_dir`] must bind its public HTTP
-    /// and gRPC listeners to loopback, the sole same-host proxy exception: a
-    /// private network, a Docker bridge or a Kubernetes Service is not
-    /// enough. Native TLS also serves a gateway's authenticated, encrypted
-    /// backend connection.
+    /// Without [`Self::tls_dir`], the public HTTP and gRPC listeners must
+    /// bind loopback whatever the profile or public origin: local
+    /// development stays on loopback, and a deployment's only plaintext hop
+    /// is the sole same-host proxy. A private network, a Docker bridge or a
+    /// Kubernetes Service is not enough. Native TLS also serves a gateway's
+    /// authenticated, encrypted backend connection.
     ///
     /// # Errors
-    /// Returns [`ConfigError::Invalid`] for an invalid public origin, an
-    /// empty TLS directory, or the first off-host plaintext bind of a
-    /// deployed server.
-    fn require_protected_uplink(
-        &self,
-        grpc_bind: SocketAddr,
-        production: bool,
-    ) -> Result<(), ConfigError> {
-        let local = !production && is_loopback_origin(&self.public_origin()?);
+    /// Returns [`ConfigError::Invalid`] for an empty TLS directory or the
+    /// first off-host plaintext bind.
+    fn require_protected_uplink(&self, grpc_bind: SocketAddr) -> Result<(), ConfigError> {
         match self.tls_dir.as_deref() {
-            Some(dir) if dir.as_os_str().is_empty() => {
-                return Err(ConfigError::Invalid {
-                    message: "WYRD_SERVER_TLS_DIR must name a directory".to_owned(),
-                });
-            }
-            Some(_) => return Ok(()),
-            None if local => return Ok(()),
-            None => {}
-        }
-        for (name, bind) in [
-            ("WYRD_SERVER_BIND", self.bind),
-            ("WYRD_GRPC_BIND", grpc_bind),
-        ] {
-            if !bind.ip().is_loopback() {
-                return Err(ConfigError::Invalid {
+            Some(dir) if dir.as_os_str().is_empty() => Err(ConfigError::Invalid {
+                message: "WYRD_SERVER_TLS_DIR must name a directory".to_owned(),
+            }),
+            Some(_) => Ok(()),
+            None => [
+                ("WYRD_SERVER_BIND", self.bind),
+                ("WYRD_GRPC_BIND", grpc_bind),
+            ]
+            .into_iter()
+            .find(|(_, bind)| !bind.ip().is_loopback())
+            .map_or(Ok(()), |(name, bind)| {
+                Err(ConfigError::Invalid {
                     message: format!(
                         "{name} {bind} would serve plaintext beyond this host; set \
                          WYRD_SERVER_TLS_DIR for native TLS, or bind loopback behind the \
                          sole same-host proxy"
                     ),
-                });
-            }
+                })
+            }),
         }
-        Ok(())
     }
 
     /// Resolve the trusted ingress a request's source is derived through.
@@ -4142,15 +4131,8 @@ impl WyrdServerConfig {
         self.social
             .resolve(self.deployment_profile.is_production())?;
         self.http.trusted_ingress()?;
+        self.http.public_origin()?;
         let serves_api = self.role.serves_api();
-        if serves_api {
-            self.http.require_protected_uplink(
-                self.grpc.bind,
-                self.deployment_profile.is_production(),
-            )?;
-        } else {
-            self.http.public_origin()?;
-        }
         if self.forge.per_tenant_active_cap == Some(0) {
             return Err(ConfigError::Invalid {
                 message: "forge.per_tenant_active_cap must be positive".to_owned(),
@@ -4252,6 +4234,9 @@ impl WyrdServerConfig {
             return Err(ConfigError::BindCollision {
                 bind: self.http.bind,
             });
+        }
+        if serves_api {
+            self.http.require_protected_uplink(self.grpc.bind)?;
         }
 
         // 1b. Metrics bind must not collide with HTTP or gRPC when enabled.
@@ -6342,91 +6327,66 @@ minimum_slots = 2
         }
     }
 
-    /// Only local development may serve plaintext beyond loopback; a
-    /// deployed server needs native TLS or loopback binds behind its sole
-    /// same-host proxy, and validation fails closed at startup.
+    /// Without native TLS every public listener binds loopback, whatever
+    /// the profile or public origin, and validation fails closed at startup.
     ///
     /// # Panics
-    /// Panics when an off-host plaintext deployment is accepted or a
-    /// protected one refused.
+    /// Panics when an off-host plaintext bind is accepted or a protected one
+    /// refused.
     #[test]
-    fn deployed_plaintext_binds_loopback_only() {
+    fn plaintext_binds_loopback_only() {
         let any: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let any_v6: SocketAddr = "[::]:8080".parse().unwrap();
+        let private: SocketAddr = "10.0.0.5:8080".parse().unwrap();
         let loopback: SocketAddr = "127.0.0.1:8081".parse().unwrap();
-        let http = |public_url: Option<&str>, bind, tls_dir: Option<&str>| HttpConfig {
-            public_url: public_url.map(str::to_owned),
+        let loopback_v6: SocketAddr = "[::1]:8081".parse().unwrap();
+        let http = |bind, tls_dir: Option<&str>| HttpConfig {
             bind,
             tls_dir: tls_dir.map(PathBuf::from),
             ..HttpConfig::default()
         };
-        let deployed = Some("https://console.example.test");
-        for (case, config, grpc, production, allowed) in [
-            ("local development", http(None, any, None), any, false, true),
-            (
-                "deployed origin",
-                http(deployed, any, None),
-                loopback,
-                false,
-                false,
-            ),
-            (
-                "deployed gRPC",
-                http(deployed, loopback, None),
-                any,
-                false,
-                false,
-            ),
-            (
-                "production profile",
-                http(None, any, None),
-                loopback,
-                true,
-                false,
-            ),
-            (
-                "behind a same-host proxy",
-                http(deployed, loopback, None),
-                loopback,
-                true,
-                true,
-            ),
-            (
-                "native TLS",
-                http(deployed, any, Some("/etc/wyrd/tls")),
-                any,
-                true,
-                true,
-            ),
-            (
-                "an empty TLS directory",
-                http(deployed, any, Some("")),
-                any,
-                true,
-                false,
-            ),
-            (
-                "an invalid origin",
-                http(Some("wyrd"), loopback, None),
-                loopback,
-                false,
-                false,
-            ),
+        for (case, config, grpc, allowed) in [
+            ("loopback", http(loopback, None), loopback, true),
+            ("IPv6 loopback", http(loopback_v6, None), loopback_v6, true),
+            ("wildcard HTTP", http(any, None), loopback, false),
+            ("IPv6 wildcard HTTP", http(any_v6, None), loopback, false),
+            ("private-network HTTP", http(private, None), loopback, false),
+            ("wildcard gRPC", http(loopback, None), any, false),
+            ("native TLS", http(any, Some("/etc/wyrd/tls")), any, true),
+            ("an empty TLS directory", http(any, Some("")), any, false),
         ] {
-            let result = config.require_protected_uplink(grpc, production);
+            let result = config.require_protected_uplink(grpc);
             assert_eq!(result.is_ok(), allowed, "{case}: {result:?}");
         }
-        let cfg = WyrdServerConfig {
-            http: http(deployed, any, None),
+        for profile in [
+            DeploymentProfile::Development,
+            DeploymentProfile::Production,
+        ] {
+            let cfg = WyrdServerConfig {
+                http: http(any, None),
+                deployment_profile: profile,
+                ..WyrdServerConfig::default()
+            };
+            let refused = cfg
+                .validate()
+                .expect_err("a wildcard plaintext bind fails startup");
+            assert!(
+                refused.to_string().contains(
+                    "WYRD_SERVER_BIND 0.0.0.0:8080 would serve plaintext beyond this host"
+                ),
+                "{profile:?}: {refused}"
+            );
+        }
+        let invalid_origin = WyrdServerConfig {
+            http: HttpConfig {
+                public_url: Some("wyrd".to_owned()),
+                ..HttpConfig::default()
+            },
             ..WyrdServerConfig::default()
         };
-        let refused = cfg
-            .validate()
-            .expect_err("an off-host plaintext bind fails startup");
         assert!(
-            refused
-                .to_string()
-                .contains("would serve plaintext beyond this host"),
-            "{refused}"
+            invalid_origin.validate().is_err(),
+            "an invalid origin fails startup"
         );
     }
 

@@ -12890,6 +12890,7 @@ dependencies = [
  "object_store",
  "opentelemetry",
  "rand 0.9.5",
+ "rcgen",
  "regex",
  "reqwest 0.13.4",
  "rmcp",

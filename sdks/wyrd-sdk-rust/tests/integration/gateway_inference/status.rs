@@ -580,13 +580,13 @@ async fn gateway_cache_root_and_attribution() {
     let capture = StatementCapture::installed(&["request"]);
     let catalog = MockServer::start().await;
     pricing::serve(&catalog, &pricing::catalog(5, 15)).await;
-    let (inference, root, outside, id, key) = stable_account_with(
+    let (inference, root, outside, id, key) = Box::pin(stable_account_with(
         WyrdTestServer::builder().with_gateway_price_catalog_for_test(
             format!("{}/prices.json", catalog.uri())
                 .parse()
                 .expect("catalog URL parses"),
         ),
-    )
+    ))
     .await;
     let gateway = Gateway::connect_with(&inference.deployment.admin())
         .await

@@ -680,7 +680,10 @@ async fn subject_actor_rows_and_reserved_columns() {
             .admin()
             .request_json::<_, serde_json::Value>(
                 reqwest::Method::POST,
-                "/v1/bifrost/tables",
+                &format!(
+                    "/v1/tenants/{}/bifrost/tables",
+                    deployment.server().pg_fixture().tenant_slug()
+                ),
                 Some(&wyrd_spec::vala::api::RegisterTableRequest {
                     namespace: "bifrost.datasets".to_owned(),
                     name: "spoofed_rows".to_owned(),

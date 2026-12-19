@@ -214,6 +214,9 @@ pub struct WyrdTestServer {
     requested_bind: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     /// Peer identity this server presents and verifies on the private plane.
     peer_tls: Option<TestBifrostPeerTls>,
+    /// Public native TLS identity and the trust root its readiness probe
+    /// verifies it against.
+    server_tls: Option<TestBifrostPeerTls>,
     /// Retains generated peer PEM files for as long as this server exists.
     _peer_tls_root: Option<Arc<TempDir>>,
     /// Exact private peer address this server binds and advertises.
@@ -545,7 +548,7 @@ pub struct WyrdTestServerBuilder {
     /// the test process, as the server does, and falls back to its default.
     public_url: Option<String>,
     /// Directory holding the native TLS `tls.crt` and `tls.key`.
-    server_tls_dir: Option<std::path::PathBuf>,
+    server_tls: Option<TestBifrostPeerTls>,
     /// Whether the server self-collects its safe platform diagnostics.
     self_collect_server_traces: bool,
     /// The platform metrics backend the server reads fleet history from,
@@ -726,7 +729,7 @@ impl Default for WyrdTestServerBuilder {
             social: None,
             trusted_ingress: None,
             public_url: None,
-            server_tls_dir: None,
+            server_tls: None,
             self_collect_server_traces: false,
             platform_metrics: None,
             peer_tls: None,
@@ -4973,7 +4976,8 @@ impl WyrdTestServer {
                 ))
                 .await);
         }
-        if let Err(error) = wait_for_ready(&base_url, &self.inner.state).await {
+        if let Err(error) = wait_for_ready(addr, self.server_tls.as_ref(), &self.inner.state).await
+        {
             return Err(self.rollback_bound_startup(error).await);
         }
 
@@ -5206,13 +5210,15 @@ impl WyrdTestServerBuilder {
         self
     }
 
-    /// Serve every public HTTP and gRPC request over native TLS from `dir`,
-    /// as `WYRD_SERVER_TLS_DIR` does: the HTTP bind becomes the one listener,
-    /// and [`WyrdTestServer::base_url`] and [`WyrdTestServer::grpc_url`]
-    /// report `https` URLs for it.
+    /// Serve every public HTTP and gRPC request over native TLS from
+    /// `tls.dir`, as `WYRD_SERVER_TLS_DIR` does: the HTTP bind becomes the
+    /// one listener, and [`WyrdTestServer::base_url`] and
+    /// [`WyrdTestServer::grpc_url`] report `https` URLs for it. Startup
+    /// waits until the listener presents a certificate that verifies
+    /// against `tls.ca_path` for `tls.server_name`.
     #[must_use]
-    pub fn with_server_tls_dir_for_test(mut self, dir: &std::path::Path) -> Self {
-        self.server_tls_dir = Some(dir.to_path_buf());
+    pub fn with_server_tls_for_test(mut self, tls: &TestBifrostPeerTls) -> Self {
+        self.server_tls = Some(tls.clone());
         self
     }
 
@@ -6069,7 +6075,7 @@ impl WyrdTestServerBuilder {
         {
             config.http.public_url = Some(public_url);
         }
-        config.http.tls_dir.clone_from(&self.server_tls_dir);
+        config.http.tls_dir = self.server_tls.as_ref().map(|tls| tls.dir.clone());
         if let Some(endpoints) = self.gateway_endpoints {
             config.gateway.endpoints = endpoints;
         }
@@ -6241,6 +6247,7 @@ impl WyrdTestServerBuilder {
             serve_handle: None,
             requested_bind: self.bind_addrs,
             peer_tls: self.peer_tls,
+            server_tls: self.server_tls,
             _peer_tls_root: self.peer_tls_root,
             peer_bind: self.peer_bind,
             readiness_failure: self.readiness_failure,
@@ -6548,24 +6555,38 @@ fn bound_loopback_addr(port: u16) -> Result<SocketAddr, WyrdTestServerError> {
 /// query is refused as unroutable. So the poll also waits for
 /// [`Oracle::is_ready`](wyrd_server::state::Oracle::is_ready), the same check
 /// `/readyz` reports, read in process rather than through the cached readiness
-/// snapshot.
+/// snapshot. A native TLS listener at `addr` is probed as
+/// `tls.server_name`, trusting only `tls.ca_path`, so readiness also proves
+/// the listener presents a verifiable certificate.
 ///
 /// # Errors
 ///
 /// Returns [`WyrdTestServerError::Start`] when another Rustls provider already
-/// owns the process, or [`WyrdTestServerError::Bind`] when the server does not
-/// become ready within the bounded retry window. Cancellation stops polling
-/// without stopping the independently owned server task.
-async fn wait_for_ready(base_url: &str, state: &AppState) -> Result<(), WyrdTestServerError> {
+/// owns the process or the trust root cannot be read, or
+/// [`WyrdTestServerError::Bind`] when the server does not become ready within
+/// the bounded retry window. Cancellation stops polling without stopping the
+/// independently owned server task.
+async fn wait_for_ready(
+    addr: SocketAddr,
+    tls: Option<&TestBifrostPeerTls>,
+    state: &AppState,
+) -> Result<(), WyrdTestServerError> {
     wyrd_tls::install_crypto_provider()
         .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
-    // The probe asks only whether this loopback listener answers; a native
-    // TLS test proves certificate trust itself with its own CA.
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(base_url.starts_with("https://"))
-        .build()
-        .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
-    let url = format!("{base_url}/healthz");
+    let start = |error: &dyn std::fmt::Display| WyrdTestServerError::Start(error.to_string());
+    let (client, url) = match tls {
+        None => (reqwest::Client::new(), format!("http://{addr}/healthz")),
+        Some(tls) => {
+            let ca = std::fs::read(&tls.ca_path).map_err(|error| start(&error))?;
+            let client = reqwest::Client::builder()
+                .tls_certs_only([reqwest::Certificate::from_pem(&ca).map_err(|e| start(&e))?])
+                .resolve(&tls.server_name, addr)
+                .build()
+                .map_err(|error| start(&error))?;
+            let url = format!("https://{}:{}/healthz", tls.server_name, addr.port());
+            (client, url)
+        }
+    };
     for attempt in 0..30u32 {
         if client
             .get(&url)
@@ -6579,7 +6600,7 @@ async fn wait_for_ready(base_url: &str, state: &AppState) -> Result<(), WyrdTest
         tokio::time::sleep(Duration::from_millis(100 + (u64::from(attempt) * 10))).await;
     }
     Err(WyrdTestServerError::Bind(format!(
-        "server at {base_url} never became ready"
+        "server at {url} never became ready"
     )))
 }
 

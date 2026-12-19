@@ -15,7 +15,7 @@ Bifrost is Wyrd's analytical warehouse, and you can use it directly: register a 
 ## Prerequisites
 
 - A reachable server and a saved credential from [Set up Wyrd](/get-started/setup/). The client reads the same endpoint and credential as every other SDK call.
-- Network access to the server's gRPC endpoint as well as its HTTP API. Writes go over gRPC and queries over HTTP. The client takes the gRPC address from `[client].grpc_url` in your config, then `WYRD_GRPC_URL`; otherwise an `https` server URL serves gRPC at its own origin (443 unless it names a port), and an `http` server URL at its host on port 50051.
+- Network access to the server's gRPC endpoint as well as its HTTP API. Writes go over gRPC and queries over HTTP. The client takes the gRPC address from the client constructor's `grpc_url` argument, then `[client].grpc_url` in your config, then `WYRD_GRPC_URL`. With none set, an `https` server URL serves gRPC at its own host and port (443 when it names none), without its path, query or fragment, and an `http` server URL at its host on port 50051. The client never tries another port.
 - Permissions: `bifrost_table:write` to register a table, `bifrost_record:write` to insert, `bifrost_query:read` to query. `workload` holds all three; `viewer` can only query.
 
 ## 1. Register a table

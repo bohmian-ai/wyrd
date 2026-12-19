@@ -50,21 +50,29 @@ export type V1Call = (method: 'GET' | 'POST', path: string, body?: unknown) => P
  */
 export const mountedPath = (url: string): string | undefined => /^\/v1\/tenants\/[^/?#]+(\/.*)$/.exec(url)?.[1];
 
+/** A tenant route key, as the server mints it. */
+const TENANT_KEY = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+
 /**
- * `client`'s own tenant product calls: the tenant route key is read once from
- * `GET /auth/tenant` and shared by every later call; a failed read is
- * discarded, so the next call asks again.
+ * `client`'s own tenant product calls under `/v1/tenants/{tenant}`. A host
+ * that knows the tenant passes it and no discovery runs; otherwise the key is
+ * read once from `GET /auth/tenant`, concurrent first calls share that one
+ * read, and a refused, malformed or failed read is discarded, so the next
+ * call asks again.
  */
-function clientCall(client: WyrdClient): V1Call {
-  let mount: Promise<string> | undefined;
-  const resolve = async () => {
+export function clientCall(client: WyrdClient, tenant?: string): V1Call {
+  const mounted = (key: unknown) => {
+    if (typeof key !== 'string' || !TENANT_KEY.test(key)) throw new Refused(wyrdProblem('upstream', 'The server named no valid tenant route key'));
+    return `${client.serverUrl}/v1/tenants/${key}`;
+  };
+  const discover = async () => {
     const response = await client.httpAuth(`${client.serverUrl}/auth/tenant`);
     if (!response.ok) throw new Refused(await refusal(response));
-    const { tenant } = (await response.json()) as { tenant: string };
-    return `${client.serverUrl}/v1/tenants/${encodeURIComponent(tenant)}`;
+    return mounted(((await response.json().catch(() => null)) as { tenant?: unknown } | null)?.tenant);
   };
+  let mount: Promise<string> | undefined = tenant === undefined ? undefined : Promise.resolve(mounted(tenant));
   return async (method, path, body) => {
-    mount ??= resolve().catch((cause: unknown) => {
+    mount ??= discover().catch((cause: unknown) => {
       mount = undefined;
       throw cause;
     });

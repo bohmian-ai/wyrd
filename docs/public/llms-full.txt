@@ -6137,7 +6137,8 @@ Treat the database URL as a secret: anyone who can read the server's environment
 This page covers the database, the server's persistent settings, and the first tenant.
 [Configure the verification runtime](/wyrd/operate/configure-verification-runtime/)
 covers the Python worker and the limits on Verifier execution.
-TLS termination and multi-replica topology are not documented yet.
+[Serve Wyrd at a public HTTPS address](/wyrd/operate/serve-wyrd-over-https/)
+covers the public URL and TLS for a VM, a same-host proxy, or a Kubernetes gateway.
 
 ## Prerequisites
 
@@ -6213,7 +6214,7 @@ The `kms/v1` key encrypts the secrets Wyrd stores in PostgreSQL, such as LLM pro
 **Use a cloud KMS or Vault instead:**
 To keep this key in Google Cloud KMS, AWS KMS, or Vault Transit, set the `WYRD_KMS_*` variables in [Stored-secret encryption](/wyrd/reference/stored-secret-encryption/) instead of the three below.
 
-Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`:
+Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`. Wyrd serves plain HTTP only on loopback; to reach it from anywhere else, set `WYRD_PUBLIC_URL` and native TLS or a same-host proxy as [Serve Wyrd at a public HTTPS address](/wyrd/operate/serve-wyrd-over-https/) describes.
 
 | Variable | Value | If unset |
 | --- | --- | --- |
@@ -6231,20 +6232,20 @@ Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`:
 | `WYRD_LOG` | Which log lines the server writes. Keep `opentelemetry_sdk` warnings: they report dropped trace exports | `info` |
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://<server-host>:8080/readyz
+curl -s -o /dev/null -w '%{http_code}\n' https://wyrd.example.com/readyz
 ```
 
 `200` means the server checked the schema and the login and is serving. If the server exits instead, its last log line says why; see [Troubleshoot a deployment](/wyrd/operate/troubleshoot-a-deployment/).
 
 **Put the image behind a proxy that keeps each visitor's address:**
-Wyrd limits sign-in and signup starts per visitor address. The `bohmian/wyrd` image takes each visitor's address from the TCP connection that reaches its port 8080. Behind a load balancer that opens its own connections, every visitor arrives from the balancer's address and shares one limit. Use a balancer that preserves the client address, or set `WYRD_CLIENT_ADDRESS_HEADER` to a single-address header your edge always overwrites, such as `CF-Connecting-IP`, and make sure nothing else can reach port 8080.
+Wyrd limits sign-in and signup starts per visitor address. Wyrd takes each visitor's address from the TCP connection that reaches it. Behind a load balancer that opens its own connections, every visitor arrives from the balancer's address and shares one limit. Use a balancer that preserves the client address, or set `WYRD_TRUSTED_INGRESS` to the balancer's addresses and `WYRD_CLIENT_ADDRESS_HEADER` to a single-address header it always overwrites, such as `CF-Connecting-IP`.
 
 ## 4. Create the first tenant
 
 With the server running, from a machine that has the same two database URLs exported:
 
 ```bash
-wyrd-server setup --tenant acme --server http://<server-host>:8080 \
+wyrd-server setup --tenant acme --server https://wyrd.example.com \
   --admin-username alice --admin-password-stdin < alice-password.txt
 ```
 
@@ -6412,6 +6413,116 @@ wyrd principal credential revoke --principal <principal-id> --credential-id <old
 ## Next
 
 [Identity and access](/wyrd/understand/identity-and-authorization/) explains accounts, roles, and how a key and a bundle together identify a release.
+
+# Serve Wyrd at a public HTTPS address
+
+Page: /wyrd/operate/serve-wyrd-over-https/
+
+> Set the public URL, choose native TLS, a same-host proxy or a gateway, and point browsers and SDKs at one address.
+
+People and SDKs reach Wyrd at one HTTPS address, such as `https://wyrd.example.com`. This page sets that address on the server and connects it to Wyrd for each way of deploying: local development, a single VM, and Kubernetes or SaaS behind a gateway.
+
+## Prerequisites
+
+- A migrated database and the server settings from [Deploy for a team](/wyrd/operate/deploy-wyrd-for-a-team/).
+- For any address other than localhost: a DNS name you control, or an HTTPS URL your hosting provider assigns.
+
+## 1. Pick the public URL
+
+Two settings name an address, and they are set in different places:
+
+| Setting | Set on | Value |
+| --- | --- | --- |
+| `WYRD_PUBLIC_URL` | the server | The origin people open in a browser. Wyrd builds sign-in redirects and identity provider callbacks from it and accepts browser requests only from exactly this origin. Forwarded headers never change it. Defaults to `http://localhost:8080` |
+| `WYRD_SERVER_URL` | each SDK, CLI or agent | The address a client calls. Use the same public URL. The credential selects the tenant, so every tenant on the deployment shares this one address |
+
+Choose the address before anyone signs in:
+
+- **Custom domain.** Pick the hostname, such as `wyrd.example.com`. Once your gateway, load balancer or VM has an address, point the name's DNS record at it.
+- **Provider-assigned URL.** Create the service first, read the HTTPS URL the provider assigns, then set it as `WYRD_PUBLIC_URL`.
+
+Wyrd reads `WYRD_PUBLIC_URL` at startup. After changing it, restart Wyrd, and register the new callback URL with your identity provider ([Add people](/wyrd/operate/add-people/)).
+
+For local development set nothing: the server listens on `127.0.0.1:8080` for HTTP and `127.0.0.1:50051` for gRPC, and you open `http://localhost:8080`.
+
+## 2. Connect TLS to Wyrd
+
+Pick one row. Certificate issuance and renewal stay outside Wyrd, in a tool such as cert-manager or certbot, or in your provider.
+
+| Deployment | Who terminates public TLS | What reaches Wyrd |
+| --- | --- | --- |
+| Single VM, native TLS | Wyrd | One HTTPS listener, normally port 443, serving pages, the HTTP API and gRPC |
+| Single VM behind a reverse proxy | The proxy, on the same host | Plain HTTP over loopback only |
+| Kubernetes or SaaS | The gateway or managed load balancer | An authenticated, encrypted connection to Wyrd's native TLS listener |
+
+Without `WYRD_SERVER_TLS_DIR`, a deployed server refuses to start when `WYRD_SERVER_BIND` or `WYRD_GRPC_BIND` names an address other than loopback.
+
+### Single VM with native TLS
+
+Put the certificate chain in `tls.crt` and its private key in `tls.key`, both PEM, in one directory, then start Wyrd with:
+
+```bash
+export WYRD_PUBLIC_URL=https://wyrd.example.com
+export WYRD_SERVER_BIND=0.0.0.0:443
+export WYRD_SERVER_TLS_DIR=/etc/wyrd/tls
+```
+
+Wyrd loads both files at startup and refuses to start when either is missing or invalid. It negotiates HTTP/2 and HTTP/1.1 on that one listener, sends gRPC to Bifrost ingest and everything else to the HTTP API, and opens no second plaintext listener.
+
+To rotate the certificate, replace both files, then restart Wyrd. A single instance drops open connections briefly during the restart; with several replicas, restart them one at a time.
+
+### Single VM behind a reverse proxy
+
+Keep Wyrd on its loopback defaults and make the proxy the only public entry point on the host. Route requests with content type `application/grpc` over HTTP/2 to `127.0.0.1:50051` and everything else to `127.0.0.1:8080`. Set `WYRD_PUBLIC_URL` to the proxy's public URL.
+
+Plain HTTP is allowed only over loopback on one trusted host. A Kubernetes Service, a Docker bridge network or a private subnet does not qualify: bearer credentials cross it in the clear.
+
+### Kubernetes or SaaS behind a gateway
+
+Terminate public TLS at the gateway and encrypt the connection from the gateway to Wyrd:
+
+1. Mount a backend certificate the gateway trusts at `WYRD_SERVER_TLS_DIR` on every replica, and set `WYRD_PUBLIC_URL` to the public HTTPS URL.
+2. Configure the gateway to connect to Wyrd's listener with TLS and verify its name, for example with a Gateway API `BackendTLSPolicy`. A service mesh that encrypts the hop and reaches Wyrd over loopback gives the same protection.
+3. Send gRPC and ordinary HTTPS to the same hostname on 443. The gateway must support gRPC over HTTP/2, including streaming, trailers and cancellation. If it needs a separate gRPC hostname, give it one on 443 and set `WYRD_GRPC_URL` on each client.
+4. Set `WYRD_TRUSTED_INGRESS` to the gateway's addresses and `WYRD_CLIENT_ADDRESS_HEADER` to the header it overwrites with each visitor's address, so sign-in limits apply per visitor.
+
+Renewing the gateway's public certificate needs no Wyrd restart. Replacing the backend certificate needs a rolling restart.
+
+Replica-to-replica Bifrost traffic keeps its own `wyrd-peer` certificates at `WYRD_PEER_TLS_DIR`, separate from these.
+
+## 3. Connect a client
+
+Give every SDK and agent the public URL and a credential:
+
+```bash
+export WYRD_SERVER_URL=https://wyrd.example.com
+export WYRD_API_KEY=<credential>
+```
+
+Clients find the gRPC endpoint for Bifrost writes in this order: the client constructor's `grpc_url` argument, then `[client].grpc_url` in the saved config, then `WYRD_GRPC_URL`. With none set, an `https` server URL uses its own origin, on 443 unless it names a port, and an `http` server URL uses its host on port `50051`:
+
+| `WYRD_SERVER_URL` | gRPC endpoint |
+| --- | --- |
+| `https://wyrd.example.com` | `https://wyrd.example.com:443` |
+| `https://wyrd.example.com:8443/base` | `https://wyrd.example.com:8443` |
+| `http://localhost:8080` | `http://localhost:50051` |
+
+A client never retries another port. A deployment that serves gRPC on a separate HTTPS listener sets `WYRD_GRPC_URL` to it.
+
+Check the deployment with both paths: sign in at the public URL in a browser, then write and read one row in [Bifrost](/wyrd/understand/bifrost/) from an SDK given only `WYRD_SERVER_URL` and `WYRD_API_KEY`.
+
+## If it fails
+
+| You see | Fix |
+| --- | --- |
+| Startup fails with `would serve plaintext beyond this host` | Set `WYRD_SERVER_TLS_DIR`, or bind loopback behind the host's only proxy |
+| Sign-in returns `403` or redirects to the wrong host | Set `WYRD_PUBLIC_URL` to the exact origin in the browser's address bar, then restart Wyrd |
+| SDK writes fail with `WYRD_CLIENT_503_TRANSPORT_DOWN` while queries work | The gateway is not routing gRPC over HTTP/2 on the public host; fix the route or set `WYRD_GRPC_URL` |
+| The browser shows the old certificate after rotation | Restart Wyrd; it reads `tls.crt` and `tls.key` only at startup |
+
+## Next
+
+- [Add people](/wyrd/operate/add-people/) connects your identity provider using the callback URL built from `WYRD_PUBLIC_URL`.
 
 # Add people
 
@@ -6602,7 +6713,7 @@ wyrd principal user invite --recipient alice@example.com --recipient bob@example
   --grant viewer:Repository/payments
 ```
 
-Each recipient gets a separate `invitation_link`, printed only this once. Send each person their link. Until an operator configures a mail relay (see [Email invitations](#email-invitations)), Wyrd does not email links, and `delivery` reads `not_emailed`. The person opens the link and chooses a username and password. Each link works once, for 24 hours. Anyone holding a live link can use it, so revoke one that reached the wrong person. `GET /v1/principals/users/invitations` lists pending invitations without their links. `POST /v1/principals/users/invitations/{id}/resend` replaces a link, and the old one stops working. `DELETE /v1/principals/users/invitations/{id}` revokes it.
+Each recipient gets a separate `invitation_link`, printed only this once. Send each person their link. Until an operator configures a mail relay (see [Email invitations](#email-invitations)), Wyrd does not email links, and `delivery` reads `not_emailed`. The person opens the link and chooses a username and password. Each link works once, for 24 hours. Anyone holding a live link can use it, so revoke one that reached the wrong person. `GET /v1/tenants/{tenantKey}/principals/users/invitations` lists pending invitations without their links. `POST /v1/tenants/{tenantKey}/principals/users/invitations/{id}/resend` replaces a link, and the old one stops working. `DELETE /v1/tenants/{tenantKey}/principals/users/invitations/{id}` revokes it.
 
 You can also create the User yourself. The password is read from standard input, so it never enters the command line or your shell history:
 
@@ -6618,7 +6729,7 @@ Either way, the account holds exactly the grants you named, and each `--grant` n
 
 ## Recovery email and password reset
 
-A person with a password resets it on the sign-in page with **Reset your password**. With a mail relay, they enter their username and Wyrd emails a one-time code to the account's verified recovery email; the page answers every username the same, so it never says whether an account exists. Without a relay, or when the account has no verified recovery email, an administrator issues the code with `POST /v1/principals/users/{principal_id}/password-reset` and gives it to the person. A code works once, for fifteen minutes. Setting the new password signs the person out everywhere and ends their CLI sign-ins; API keys keep working.
+A person with a password resets it on the sign-in page with **Reset your password**. With a mail relay, they enter their username and Wyrd emails a one-time code to the account's verified recovery email; the page answers every username the same, so it never says whether an account exists. Without a relay, or when the account has no verified recovery email, an administrator issues the code with `POST /v1/tenants/{tenantKey}/principals/users/{principal_id}/password-reset` and gives it to the person. A code works once, for fifteen minutes. Setting the new password signs the person out everywhere and ends their CLI sign-ins; API keys keep working.
 
 Each person verifies their own recovery email under **Settings**, then **Account**, then **Recovery email**. The section appears only when the deployment has a mail relay, needs a sign-in from the last five minutes, and never shows the current address. Wyrd emails a link to the new address; opening it in the same browser while signed in finishes the change, and the previous address is told. A verified recovery email is also what **Find my workspaces** uses to list the workspaces that address can sign in to; an unverified profile email is never used for either.
 
@@ -8025,7 +8136,7 @@ When to use each kind is in [Steps and checks](/wyrd/understand/how-verification
 
 - `extract` reads `pdf`, `text`, `markdown`, `csv`, `json`, `html`, `docx`, `xlsx`, and `pptx`, choosing the extractor by format.
 - `agent` is a path such as `./reader.yaml` or a CardRef. `inputs` maps each Prompt placeholder to a reference; a placeholder takes text, so a `media` slot goes through `extract` first. `workspace` maps paths under `/inputs/` to a reference such as `inputs.policy`, or to `{artifact: {card: {kind: Artifact, name, version}, path}}`, which mounts one file, a directory, or (without `path`) every file of an uploaded Artifact version, unchanged and pinned with the Verifier. Tools are in [Agent tools and authorization](/wyrd/reference/agent-tools-and-authorization/).
-- `extract` with `extractor: pull_request` takes no `from`. It runs only in an execution queued by a [Repository's](/wyrd/build-and-verify/declare/declare-a-repository/) `pull_request` Trigger, so a Verifier holding it is queued-only: verifying it directly is refused with `WYRD_VERIFICATION_422_INPUT_UNSUPPORTED` before any step runs. Its output is JSON with `format`, `pr` (number, title, body, `base`, `head`, `merge_base`), `review` (`mode`, `comparison_base`, `previous` execution, `fallback_reason`, and the whole pull request as `full_pr`), `changes` (the reviewed range), and `context` (related code with its `omissions`). `changes` and `review.full_pr` are each `{base, head, files}`; every entry in `files` is `{path, previous_path, status, before, after, hunks}`, with `status` one of `added`, `modified`, `deleted`, `renamed` or `type_changed`. `before` is `null` for an added file and `after` is `null` for a deleted one; otherwise a side is `{kind: text, blob, text}`, `{kind: binary, blob}`, `{kind: unavailable, blob, limit_bytes}` or `{kind: excluded, blob, reason}`. The first review, or one after a policy change or when the previous head was rewritten or is unavailable, is `full`, naming why in `fallback_reason` (`first_review`, `policy_changed`, `history_rewritten`, `history_unavailable`); later ones review only the commits since the last execution that extracted source. Pass it to an Agent through `inputs` or `workspace`, for example `workspace: {/inputs/pr.json: steps.pr.output}`. Wyrd never checks out the repository. A binary file, a file over 1 MiB, a symlink, a submodule and vendored or generated files are carried by blob id with `kind` `binary`, `unavailable` or `excluded` instead of text; a changed file GitHub cannot serve fails the step, and an empty change is never a pass. `changes.files` is empty when nothing changed since the previous review, so assert on it rather than on `changes`: `check: {kind: assert, path: steps.pr.output.changes.files, operator: is_non_empty}`. Read the output with `GET /v1/verification/executions/{id}/details`, or the MCP tool `verification.get_execution_details`.
+- `extract` with `extractor: pull_request` takes no `from`. It runs only in an execution queued by a [Repository's](/wyrd/build-and-verify/declare/declare-a-repository/) `pull_request` Trigger, so a Verifier holding it is queued-only: verifying it directly is refused with `WYRD_VERIFICATION_422_INPUT_UNSUPPORTED` before any step runs. Its output is JSON with `format`, `pr` (number, title, body, `base`, `head`, `merge_base`), `review` (`mode`, `comparison_base`, `previous` execution, `fallback_reason`, and the whole pull request as `full_pr`), `changes` (the reviewed range), and `context` (related code with its `omissions`). `changes` and `review.full_pr` are each `{base, head, files}`; every entry in `files` is `{path, previous_path, status, before, after, hunks}`, with `status` one of `added`, `modified`, `deleted`, `renamed` or `type_changed`. `before` is `null` for an added file and `after` is `null` for a deleted one; otherwise a side is `{kind: text, blob, text}`, `{kind: binary, blob}`, `{kind: unavailable, blob, limit_bytes}` or `{kind: excluded, blob, reason}`. The first review, or one after a policy change or when the previous head was rewritten or is unavailable, is `full`, naming why in `fallback_reason` (`first_review`, `policy_changed`, `history_rewritten`, `history_unavailable`); later ones review only the commits since the last execution that extracted source. Pass it to an Agent through `inputs` or `workspace`, for example `workspace: {/inputs/pr.json: steps.pr.output}`. Wyrd never checks out the repository. A binary file, a file over 1 MiB, a symlink, a submodule and vendored or generated files are carried by blob id with `kind` `binary`, `unavailable` or `excluded` instead of text; a changed file GitHub cannot serve fails the step, and an empty change is never a pass. `changes.files` is empty when nothing changed since the previous review, so assert on it rather than on `changes`: `check: {kind: assert, path: steps.pr.output.changes.files, operator: is_non_empty}`. Read the output with `GET /v1/tenants/{tenantKey}/verification/executions/{id}/details`, or the MCP tool `verification.get_execution_details`.
 - `approval` waits for a person, as in [Approve a pull request](/wyrd/build-and-verify/verify/approve-a-pull-request/). Each step, fanout item and repeat iteration it reaches is one occurrence with its own `approval_id`, listed in the execution's `approvals` with `step_id`, `item`, `iteration`, `message` and `status` (`pending`, `approved`, `rejected` or `expired`). Steps that do not depend on it keep running; the execution reports `waiting` while an occurrence is pending and continues under the same ID once it is decided. It has no deadline of its own: when the execution ends or times out, an undecided occurrence is `expired` with no actor. Deciding needs `verifier:approve` on the Verifier and read access to its subject. Completing the step proves nothing; require approval explicitly with `check: {kind: assert, path: steps.<id>.output.status, operator: equals, expected: approved}`, which a rejection fails. A Verifier with an approval step is queued-only: `verify` refuses it.
 - `code` calls the function `entrypoint` with `inputs` as keyword arguments. `source` is `{inline: "<python>"}` or `{artifact: {card, path?}}`, where `card` names an Artifact Card.
 

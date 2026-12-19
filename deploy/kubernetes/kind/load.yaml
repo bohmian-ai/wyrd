@@ -30,7 +30,7 @@ spec:
               read_once() {
                 curl -sS -o /dev/null --max-time 5 -X POST \
                   -H "x-wyrd-access-token: Bearer $TOKEN" -H 'content-type: application/json' \
-                  -d "$BODY" http://wyrd-oracle.wyrd-kind.svc:8080/v1/query || true
+                  -d "$BODY" http://wyrd-oracle.wyrd-kind.svc:8080/v1/tenants/acme/query || true
               }
               end=$(( $(date +%s) + DURATION_SECONDS ))
               while [ "$(date +%s)" -lt "$end" ]; do

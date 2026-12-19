@@ -4,14 +4,13 @@ description: Set the public URL, choose native TLS, a same-host proxy or a gatew
 pillar: wyrd
 section: Operate
 order: 2
-draft: true
 ---
 
 People and SDKs reach Wyrd at one HTTPS address, such as `https://wyrd.example.com`. This page sets that address on the server and connects it to Wyrd for each way of deploying: local development, a single VM, and Kubernetes or SaaS behind a gateway.
 
 ## Prerequisites
 
-- A server from [Deploy for a team](/operate/deploy-wyrd-for-a-team/) that answers `/readyz`.
+- A migrated database and the server settings from [Deploy for a team](/operate/deploy-wyrd-for-a-team/).
 - For any address other than localhost: a DNS name you control, or an HTTPS URL your hosting provider assigns.
 
 ## 1. Pick the public URL
@@ -96,7 +95,7 @@ Clients find the gRPC endpoint for Bifrost writes in this order: the client cons
 
 A client never retries another port. A deployment that serves gRPC on a separate HTTPS listener sets `WYRD_GRPC_URL` to it.
 
-Check the deployment with both paths: sign in at the public URL in a browser, then write and read one row with [Bifrost](/build-and-verify/observe/write-and-query-custom-data-with-bifrost/) from an SDK given only `WYRD_SERVER_URL` and `WYRD_API_KEY`.
+Check the deployment with both paths: sign in at the public URL in a browser, then write and read one row in [Bifrost](/understand/bifrost/) from an SDK given only `WYRD_SERVER_URL` and `WYRD_API_KEY`.
 
 ## If it fails
 

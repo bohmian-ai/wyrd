@@ -206,7 +206,7 @@ echo "== below threshold: the metric exists and the HPA holds one replica"
 # one read through the first Oracle creates the series the adapter rates.
 forward "$oracle0"
 curl -fsS -o /dev/null -X POST -H "x-wyrd-access-token: Bearer $token" \
-  -H 'content-type: application/json' -d "$body" "$http/v1/query" \
+  -H 'content-type: application/json' -d "$body" "$http/v1/tenants/acme/query" \
   || fail "the first Oracle refused a read"
 until_ok 120 read_rate "$oracle0" || fail "custom metric wyrd_oracle_reads_per_second never appeared"
 rate="$(read_rate "$oracle0")"

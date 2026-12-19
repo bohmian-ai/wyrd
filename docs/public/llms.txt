@@ -52,6 +52,7 @@ Set up a local server, run one verification, then choose what to build, in this 
 
 - [Deploy for a team](/wyrd/operate/deploy-wyrd-for-a-team/): Prepare PostgreSQL with one login, migrate it, start the server, and create the first tenant.
 - [Deploy a Service from CI](/wyrd/operate/deploy-a-service-from-ci/): Give CI and each Service its own key, declare and pull the Service in CI, and start the application from the bundle.
+- [Serve Wyrd at a public HTTPS address](/wyrd/operate/serve-wyrd-over-https/): Set the public URL, choose native TLS, a same-host proxy or a gateway, and point browsers and SDKs at one address.
 - [Add people](/wyrd/operate/add-people/): Connect your identity provider, such as Okta or Keycloak, so people sign in to Wyrd, then grant them roles.
 - [Verification runtime](/wyrd/operate/configure-verification-runtime/): Choose which processes run Verifiers, size the worker pool, and diagnose startup refusals.
 - [Permissions](/wyrd/operate/grant-and-inspect-permissions/): See a principal's access, bind or remove a role at an explicit scope, cut a principal off, and confirm the result in the audit log.

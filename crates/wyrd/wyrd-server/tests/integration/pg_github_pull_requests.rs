@@ -625,7 +625,6 @@ pub(super) async fn install(
         .await
         .expect("administrator bootstraps");
     let api_key = admin.api_key().expect("a machine principal").clone();
-    mock.set_installing_tenant(slug);
     let mut browser = GithubBrowser::sign_in(
         server.base_url().expect("bound"),
         slug,

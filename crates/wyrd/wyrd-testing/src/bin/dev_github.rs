@@ -296,7 +296,7 @@ async fn run(arguments: &[String]) -> Result<(), Failure> {
     mock.add_user(LOGIN, &[INSTALLATION]);
     mock.sign_in(LOGIN);
     mock.install_target(INSTALLATION);
-    mock.set_public_url(WYRD, TENANT);
+    mock.set_public_url(WYRD);
     DemoRepository {
         mock: mock.clone(),
         checkout: PathBuf::from(checkout),

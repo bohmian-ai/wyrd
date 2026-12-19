@@ -238,7 +238,7 @@ mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:mig
 
 Uncommitted working tree on `spike/platform-console`. Scope: `wyrd-spec`, `wyrd-auth`, `wyrd-client`, `wyrd-server` (excluding `app/{server,serve}.rs` and `wyrd-ui/`), `wyrd-storage`, `wyrd-cli`, `wyrd-mcp`, `wyrd-testing` and their tests. No migration.
 
-**Identity.** Tenant grants and renewals return `TokenResponse.tenant`. Platform responses omit it. The tenant's slug is resolved once through `tenant_directory_entry` and bound to its `AuthorityCache` entry. That entry is never replaced, so a warm request reads nothing. `GET /auth/tenant` is bearer-only and no-store. It maps a token that is not an issued Wyrd token to 401.
+**Identity.** Tenant grants and renewals return `TokenResponse.tenant`. Platform responses omit it. Device redemption and refresh rotation resolve the route before they commit, so a directory failure consumes neither the device code nor the refresh token. The client reads `tenant` through a typed oauth2 `ExtraTokenFields`. A saved login and its renewal require that `tenant` matches the login's own tenant, and refuse a missing or different one with `tenant_mismatch` before anything is persisted. The tenant's slug is resolved once through `tenant_directory_entry` and bound to its `AuthorityCache` entry. That entry is never replaced, so a warm request reads nothing. `GET /auth/tenant` is bearer-only and no-store. It maps a token that is not an issued Wyrd token to 401.
 
 **Routing.**
 - The tenant and Bifrost groups are nested under `/v1/tenants/{tenantKey}` and keep their own auth layers.
@@ -254,7 +254,7 @@ Uncommitted working tree on `spike/platform-console`. Scope: `wyrd-spec`, `wyrd-
   1. the selected tenant (a selector beside an API key is refused);
   2. the browser cookie label;
   3. the token exchange's `tenant`;
-  4. one coalesced `/auth/tenant` discovery, whose failures are discarded.
+  4. one `/auth/tenant` discovery. Concurrent callers share it, including its failure, and a failure is then discarded so the next call retries.
 - `HttpTransport` scopes only tenant product paths and never rewrites signed or absolute URLs.
 
 **PERF-2.** Waits added or moved:
@@ -262,11 +262,19 @@ Uncommitted working tree on `spike/platform-console`. Scope: `wyrd-spec`, `wyrd-
 - the first request after startup triggers one directory read, coalesced per tenant, on the existing authority-load path;
 - local URL minting is memory only.
 
-Warm direct verification and Oracle add no statement. No hot-path write was added.
+Cold accounting:
+- The one cold wait is the `tenant_directory_entry` read at `authority.rs:793–795`. It runs only inside the first authority load for a tenant, which `route_loads` single-flights. Every later request reads the bound route from memory, so the warm wait is zero.
+- `GET /auth/tenant` makes its one spec'd directory read beyond authentication. Only clients without a slug from the token exchange or a saved login call it.
+
+Two tests measure the warm path. Each runs on a bound server with its listeners connected, warms until a request issues no statement, and then captures the next request through completion:
+- `direct_execution_judges_inline_without_enqueueing` captures no routing statement and no PostgreSQL statement during execution.
+- `console_transport_controls` captures no catalog statement and exactly one Bifrost submission.
+
+No hot-path write was added.
 
 **Contract changes to review.**
 - CLI exit code for a bearer against an unreachable server is now 69 (`WYRD_CLIENT_503_TRANSPORT_DOWN`, from discovery), matching API-key callers. Before, it was 1. The test `card_lifecycle.rs` was updated.
-- The GitHub OAuth `redirect_uri` is per tenant (`/v1/tenants/{slug}/integrations/github/callback`). The single GitHub App Setup URL cannot carry a tenant key. The OAuth callback works only if the registered callback is a parent path (`/v1/tenants`).
+- GitHub App setup and the OAuth callback stay at the fixed `/v1/integrations/github/{setup,callback}`. A single App registration carries one Setup URL and callback and cannot name a tenant key. Both keep tenant authentication and the browser-bound transaction. The four connection-management operations are scoped, and the webhook stays unscoped and authenticated by its signature.
 - `wyrd-spec` error remediation text now names `/v1/tenants/{tenantKey}/…`. The generated error catalog and docs need regeneration.
 
 **Commands** (repository root, Postgres through `scripts/postgres/with-test-postgres.sh`):
@@ -280,6 +288,10 @@ Warm direct verification and Oracle add no statement. No hot-path write was adde
 | `-E "test(/^platform_admin_e2e/)"` | 114/115 (`tenant_policy::startup_refresh_…`: no caller of `UsageService::measure`; owned by `wyrd-ui-refresh`) |
 | `wyrd-cli --test cli -E "test(=card_lifecycle::pg_tests::card_lifecycle_cli_journey)"` and the CLI journeys fixed here | 9/10 (`init_first_run_is_client_ready`: UI cannot load the unbuilt `wyrd-ai-darwin-arm64` addon) |
 | `wyrd-mcp --test mcp -P journey`, the three named journeys | 3/3 |
+| Review fixes: `wyrd-client -E 'not test(/pg_/)'` (typed `tenant` renewal and device-grant tests, shared failed discovery) | 364/364 |
+| Review fixes: `wyrd-auth -E 'test(/cli_logins::/)'` (directory failure consumes no device code) | 5/5 |
+| Review fixes: all `pg_openapi_contract::*` (including `the_served_inventory_is_the_pre_mount_inventory_under_the_tenant_mount` against `pre_tenant_mount_operations.txt`, 286 operations served at `72a548213`), `pg_github_connection::*`, `pg_github_pull_requests::*`, `direct_execution_judges_inline_without_enqueueing`, `console_transport_controls`, `console_bearer_discovery` | 65/66 (`retained_reads_resolve_current_and_history_membership`, below) |
+| Review fixes: `wyrd-cli --test cli -E 'test(/card_lifecycle::/) \| test(/login/)'` | 25/25 |
 | `mise run fmt:check`; `cargo clippy --locked -p wyrd-spec -p wyrd-client -p wyrd-auth -p wyrd-server -p wyrd-cli -p wyrd-mcp -p wyrd-storage -p wyrd-testing -p wyrd-sql --all-targets -- -D warnings` | clean |
 
 **Not caused by routing, still red in the full runs.**

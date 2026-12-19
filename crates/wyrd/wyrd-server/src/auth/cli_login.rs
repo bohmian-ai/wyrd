@@ -8,6 +8,8 @@
 //! and maps its refusals to the RFC 6749 §5.2 body, or to a plain page for
 //! the browser.
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::{Extension, Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -32,8 +34,8 @@ use crate::components::platform::social::admit_sign_in;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
 
-/// Compose the CLI login owner from the server's human-connection owner and
-/// tenant issuance owner.
+/// Compose the CLI login owner from the server's human-connection owner,
+/// tenant issuance owner and tenant authority.
 ///
 /// # Errors
 /// Returns [`WyrdError::Internal`] when either is not configured.
@@ -45,6 +47,7 @@ pub(crate) fn cli_logins(state: &AppState) -> Result<CliLogins, WyrdError> {
             .auth
             .tenant_issuer(state.bifrost.scribe_outbox())
             .ok_or_else(missing)?,
+        Arc::clone(&state.auth.authority),
     ))
 }
 

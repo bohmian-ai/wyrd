@@ -5999,7 +5999,7 @@ impl WyrdTestServerBuilder {
                 WyrdTestServerError::Start("a GitHub App test server must start bound".to_owned())
             })?;
             let public_url = format!("http://{http}");
-            mock.set_public_url(&public_url, fixture.tenant_slug());
+            mock.set_public_url(&public_url);
             config.github = wyrd_server::config::GithubConfig {
                 public_url: Some(public_url),
                 ..mock.server_config()

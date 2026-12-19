@@ -560,9 +560,7 @@ mod pg_tests {
             slot,
             issuer: "https://github.example.com".to_owned(),
             client_id: "Iv1.wyrd".to_owned(),
-            redirect_uri:
-                "https://wyrd.example.com/v1/tenants/test-tenant-1/integrations/github/callback"
-                    .to_owned(),
+            redirect_uri: "https://wyrd.example.com/v1/integrations/github/callback".to_owned(),
             code_verifier: SecretString::from("verifier"),
             actor: ConnectionTester {
                 principal_id: actor,

@@ -1072,7 +1072,7 @@ impl HttpTransport {
             let path = path.trim_start_matches('/');
             match tenant_scoped(path) {
                 Some(resource) => {
-                    let route = self.auth.route().await.map_err(AuthError::into_wyrd)?;
+                    let route = self.auth.route().await?;
                     Ok(format!("{}/v1/tenants/{route}/{resource}", self.origin))
                 }
                 None => Ok(format!("{}/{path}", self.origin)),

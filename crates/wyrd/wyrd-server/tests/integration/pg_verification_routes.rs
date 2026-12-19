@@ -1874,20 +1874,42 @@ async fn verification_state_is_tenant_isolated() {
 /// different one fails. Nothing is enqueued and each request audits exactly
 /// one allowed `verifier:run` decision.
 ///
+/// It is also the warm direct-verify budget. On a bound server whose
+/// notification listeners are connected, the first request reads the
+/// caller's authority, the tenant's route key and the target; once a request
+/// is served from those caches, the next one, captured through completion,
+/// issues no PostgreSQL statement in authentication and route selection
+/// (outside the handler span) or in execution (inside it).
+///
 /// # Panics
 /// Panics when the server fails to start, a fixture write fails, a route fails
-/// to respond, or any verdict, identity, queue, or audit expectation fails.
+/// to respond, the cold request's execution statements are not observed, the
+/// caches do not warm within the bound, the measured request issues a
+/// statement, or any verdict, identity, queue, or audit expectation fails.
 #[tokio::test(flavor = "current_thread")]
 async fn direct_execution_judges_inline_without_enqueueing() {
-    let server = WyrdTestServer::start_in_process()
+    use tracing::Instrument as _;
+
+    let capture =
+        wyrd_testing::StatementCapture::installed(&["direct.request", "verification.handle"]);
+    let server = WyrdTestServer::builder()
+        .with_verification_runtime_for_test()
+        .start_bound()
         .await
         .expect("test server starts");
     let fixture = Fixture::seed(&server).await;
     let (caller, jwt) = user(&server, "vx-writer", &["editor"]).await;
 
-    for (answer, verdict) in [(json!(1), "passed"), (json!(2), "failed")] {
+    // One request, its verdict and identities checked, with the statements it
+    // issued split into authentication and route selection, then execution.
+    let sent = std::cell::Cell::new(0);
+    let judge = async |answer: Value, verdict: &str| {
         let body = fixture.request(&fixture.assertion, answer);
-        let (status, response) = execute(&server, &jwt, body.to_string()).await;
+        capture.take();
+        let (status, response) = execute(&server, &jwt, body.to_string())
+            .instrument(tracing::info_span!("direct.request"))
+            .await;
+        sent.set(sent.get() + 1);
         assert_eq!(status, StatusCode::OK, "{body} -> {response}");
         assert_eq!(response["outcome"]["verdict"], verdict, "{response}");
         assert_eq!(
@@ -1897,10 +1919,46 @@ async fn direct_execution_judges_inline_without_enqueueing() {
         assert_eq!(response["verifier"]["uid"], fixture.assertion.to_string());
         assert_eq!(response["subject"]["uid"], fixture.service.to_string());
         assert!(response["execution_id"].is_string(), "{response}");
+        let (execution, routing): (Vec<_>, Vec<_>) = capture
+            .take()
+            .into_iter()
+            .partition(|(span, _)| span == "verification.handle");
+        (routing, execution)
+    };
+
+    let (_, cold) = judge(json!(1), "passed").await;
+    assert!(
+        cold.iter()
+            .any(|(_, sql)| sql.contains("wyrd.verification_target")),
+        "the cold execution's target read is observed: {cold:?}"
+    );
+    // The listeners connect after the server binds; until they do, every
+    // resolution reads Postgres. Warm until one request is served from memory.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (routing, execution) = judge(json!(1), "passed").await;
+        if routing.is_empty() && execution.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the caches never warmed: {routing:?} {execution:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let (routing, execution) = judge(json!(2), "failed").await;
+    assert!(
+        routing.is_empty(),
+        "warm authentication and route selection add no statement: {routing:?}"
+    );
+    assert!(
+        execution.is_empty(),
+        "warm direct execution issues no PostgreSQL statement: {execution:?}"
+    );
+
     assert_eq!(
         decisions(&server, "verification.execute", caller).await,
-        vec![run_decision("allowed"); 2],
+        vec![run_decision("allowed"); sent.get()],
         "one decision per request"
     );
     assert_eq!(fixture.queued_before_sentinel(&server, &jwt).await, 0);

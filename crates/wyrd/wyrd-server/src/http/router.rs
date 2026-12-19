@@ -26,7 +26,7 @@ use crate::components::auth::auth_router;
 use crate::components::cards::cards_router;
 use crate::components::experiments::experiments_router;
 use crate::components::gateway::{gateway_ingress_router, gateway_router};
-use crate::components::github::{github_router, github_webhook_router};
+use crate::components::github::{github_router, github_setup_router, github_webhook_router};
 use crate::components::health::health_router;
 use crate::components::operators::operator_connections_router;
 use crate::components::platform::{
@@ -115,6 +115,14 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             require_tenant_authenticated,
         ));
+    // GitHub returns every tenant's browser to the one App's fixed Setup URL
+    // and callback, so those two stay outside the tenant mount: they
+    // authenticate the tenant caller exactly as the product routes do, and the
+    // caller's verified tenant, not a path key, selects the connection.
+    let github_setup_group = github_setup_router().layer(middleware::from_fn_with_state(
+        state.clone(),
+        require_tenant_authenticated,
+    ));
     // The routes whose layer also accepts a browser session, read from the
     // registrations that mount them, so the document offers the cookie there
     // and nowhere else.
@@ -122,6 +130,14 @@ pub fn build_router(state: AppState) -> Router {
         .into_iter()
         .flat_map(|group| group.get_openapi().paths.paths.keys())
         .map(|path| format!("{TENANT_MOUNT}{path}"))
+        .chain(
+            github_setup_group
+                .get_openapi()
+                .paths
+                .paths
+                .keys()
+                .map(|path| format!("/v1{path}")),
+        )
         .collect();
     // GitHub's webhook authenticates by its delivery signature, verified by
     // the handler before anything is read or routed. It and OTLP are protocol
@@ -133,6 +149,7 @@ pub fn build_router(state: AppState) -> Router {
             TENANT_MOUNT.trim_start_matches("/v1"),
             tenant_group.merge(bifrost_group),
         )
+        .merge(github_setup_group)
         .merge(github_webhook_router())
         .merge(otlp_group)
         .fallback(v1_not_found)

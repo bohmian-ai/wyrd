@@ -2695,10 +2695,20 @@ async fn assert_directory_plan(server: &WyrdTestServer, lookup: &str) {
     );
 }
 
-/// Observe a real query at dispatch even if its consumer never drains the body.
+/// Observe a real query at dispatch even if its consumer never drains the body,
+/// and hold a warm scoped query to zero PostgreSQL work.
+///
+/// On a bound server whose notification listeners are connected, the cold
+/// query discovers the route, loads the caller's authority and reads the
+/// table's catalog cut. Once a query of the same table is served from
+/// memory, the next one through the public listener, captured through its
+/// terminal frame, issues no authentication, route-selection or catalog
+/// statement and submits exactly once.
 ///
 /// # Panics
-/// Panics when the scoped observer misses a submission or double-counts it.
+/// Panics when the scoped observer misses a submission or double-counts it,
+/// the cold query's catalog read is not observed, the caches do not warm
+/// within the bound, or the measured query issues a statement.
 #[tokio::test]
 async fn console_transport_controls() {
     use wyrd_client::{Bifrost, WyrdClient, environment::Environment};
@@ -2709,7 +2719,7 @@ async fn console_transport_controls() {
         "transport.product",
         "card_inventory_http",
     ]);
-    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let server = WyrdTestServer::start_bound().await.expect("server");
     let listener = TransportListener::start(&server).await;
     let (_, jwt) = user(&server, "transport-control", &["admin"]).await;
     let client = WyrdClient::from_environment(Environment::from([
@@ -2726,20 +2736,53 @@ async fn console_transport_controls() {
         row_limit: None,
     };
     assert_eq!(capture.take_submissions(), 0);
-    let mut stream = reader.query(&request).await.expect("control query");
-    let rows = stream
-        .next_batch()
-        .await
-        .expect("batch")
-        .expect("control row");
-    let column = rows
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow::array::Int64Array>()
-        .expect("integer");
-    assert_eq!(column.values().as_ref(), &[0]);
-    assert!(stream.next_batch().await.expect("terminal").is_none());
-    assert_eq!(capture.take_submissions(), 1);
+    capture.take();
+    // One query drained to its terminal frame, its row checked, returning the
+    // statements it issued and its submissions.
+    let query = async || {
+        let mut stream = reader.query(&request).await.expect("control query");
+        let rows = stream
+            .next_batch()
+            .await
+            .expect("batch")
+            .expect("control row");
+        let column = rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("integer");
+        assert_eq!(column.values().as_ref(), &[0]);
+        assert!(stream.next_batch().await.expect("terminal").is_none());
+        (capture.take(), capture.take_submissions())
+    };
+    let (cold, submitted) = query().await;
+    assert_eq!(submitted, 1);
+    assert!(
+        cold.iter()
+            .any(|(_, sql)| sql.contains("oracle_read_table_cut")),
+        "the cold query's catalog read is observed: {cold:?}"
+    );
+    // The listeners connect after the server binds; until they do, Oracle
+    // reads the cut each time. Warm until one query is served from memory.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (statements, submitted) = query().await;
+        assert_eq!(submitted, 1);
+        if statements.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the caches never warmed: {statements:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (statements, submitted) = query().await;
+    assert!(
+        statements.is_empty(),
+        "a warm query adds no authentication, routing or catalog statement: {statements:?}"
+    );
+    assert_eq!(submitted, 1, "the warm query submits exactly once");
     for _ in 0..2 {
         drop(reader.query(&request).await.expect("query before drop"));
     }

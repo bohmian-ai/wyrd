@@ -16,7 +16,7 @@ use wyrd_spec::auth::{
     SecretBearer, TenantRoute, TokenAudience, TokenRequest, TokenResponse,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
-use wyrd_spec::ids::CardUid;
+use wyrd_spec::ids::{CardUid, TenantSlug};
 use wyrd_spec::request_id::RequestId;
 use wyrd_sql::TenantConn;
 
@@ -147,24 +147,25 @@ async fn token(
         request_id: request_id.as_str(),
     };
     let required = client.ok_or(OAuthError(OAuthErrorCode::InvalidClient, None));
-    let (exchanged, exchange) = match form.token_request()? {
-        TokenRequest::RefreshToken { refresh_token } => (
-            grants
+    // The single-use grants resolve their route key before they commit, so a
+    // directory failure leaves the device code or refresh token usable; the
+    // others consume nothing and resolve it after the grant.
+    let (exchanged, exchange, route) = match form.token_request()? {
+        TokenRequest::RefreshToken { refresh_token } => {
+            let (exchanged, route) = grants
                 .refresh(&refresh_token, required?)
                 .await
-                .map_err(OAuthError::from)?,
-            false,
-        ),
+                .map_err(OAuthError::from)?;
+            (exchanged, false, Some(route))
+        }
         TokenRequest::DeviceCode { device_code } => {
             if required? != OAuthClientId::WyrdCli {
                 return Err(OAuthError(OAuthErrorCode::UnauthorizedClient, None));
             }
-            (
-                crate::auth::cli_login::cli_logins(&state)?
-                    .redeem(&device_code, request_id.as_str())
-                    .await?,
-                false,
-            )
+            let (exchanged, route) = crate::auth::cli_login::cli_logins(&state)?
+                .redeem(&device_code, request_id.as_str())
+                .await?;
+            (exchanged, false, Some(route))
         }
         TokenRequest::TokenExchange {
             subject_token,
@@ -179,6 +180,7 @@ async fn token(
                 .await
                 .map_err(OAuthError::request)?,
             true,
+            None,
         ),
         TokenRequest::TokenExchange {
             subject_token,
@@ -193,6 +195,7 @@ async fn token(
                 .await
                 .map_err(OAuthError::request)?,
             true,
+            None,
         ),
         TokenRequest::TokenExchange { .. } => {
             return Err(OAuthError(OAuthErrorCode::InvalidRequest, None));
@@ -213,16 +216,20 @@ async fn token(
             .await
             .map_err(|error| OAuthError::from(error.0))?,
             false,
+            None,
         ),
     };
-    // The route key comes from the tenant the grant verified; a renewal or a
-    // warm tenant reuses the key bound in memory.
-    let route = state
-        .auth
-        .authority
-        .route(state.postgres.wyrd(), exchanged.tenant)
-        .await
-        .map_err(OAuthError::from)?;
+    // The route key comes from the tenant the grant verified; a warm tenant
+    // reuses the key bound in memory.
+    let route = match route {
+        Some(route) => route,
+        None => state
+            .auth
+            .authority
+            .route(state.postgres.wyrd(), exchanged.tenant)
+            .await
+            .map_err(OAuthError::from)?,
+    };
     let response = if exchange {
         exchanged.into_exchange_response(route)
     } else {
@@ -457,14 +464,19 @@ impl<'a> TokenGrants<'a> {
     /// back would tell the legitimate holder the theft was contained while
     /// leaving the attacker's successor usable.
     ///
+    /// The rotated tenant's route key is resolved before the rotation
+    /// commits and returned beside it, so a directory failure rolls the
+    /// rotation back and the presented token stays the live one.
+    ///
     /// # Errors
     /// Returns the refusals of [`RefreshTokens::execute`], each staged on
-    /// the audit outbox, and a store error.
+    /// the audit outbox, the route refusals of the tenant authority, and a
+    /// store error.
     async fn refresh(
         &self,
         refresh_token: &SecretBearer,
         client: OAuthClientId,
-    ) -> Result<ExchangedToken, WyrdError> {
+    ) -> Result<(ExchangedToken, TenantSlug), WyrdError> {
         let tenant_id = tenant_from_refresh_jwt(refresh_token.expose())?;
         let mut conn = self
             .state
@@ -499,8 +511,14 @@ impl<'a> TokenGrants<'a> {
                 return Err(wyrd);
             }
         };
+        let route = self
+            .state
+            .auth
+            .authority
+            .route(self.state.postgres.wyrd(), exchanged.tenant)
+            .await?;
         conn.commit().await.map_err(store_unavailable)?;
-        Ok(exchanged)
+        Ok((exchanged, route))
     }
 
     /// The tenant issuance owner.

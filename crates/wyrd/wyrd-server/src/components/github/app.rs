@@ -23,7 +23,6 @@ use url::Url;
 use wyrd_auth_oidc::{ScreenedHttp, read_bounded_body};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::github_connection::GithubRepositoryAccess;
-use wyrd_spec::ids::TenantSlug;
 
 use super::review_cache::{CodeReviewMetadata, CodeReviewObjects};
 use crate::config::GithubAppSettings;
@@ -192,13 +191,6 @@ pub(crate) struct FoundCheckRun {
 struct FoundReview {
     /// Its body; null for a review without one.
     body: Option<String>,
-}
-
-/// The path of the GitHub OAuth callback for the tenant whose route key is
-/// `route`: its scoped route under the tenant product mount, which both the
-/// redirect URI and the binding cookie name.
-pub(crate) fn callback_path(route: &TenantSlug) -> String {
-    format!("/v1/tenants/{route}/integrations/github/callback")
 }
 
 /// The refusal for a GitHub failure Wyrd cannot attribute to the caller.
@@ -384,6 +376,11 @@ impl GithubApp {
         )
     }
 
+    /// The OAuth redirect URI GitHub returns the user to.
+    pub(crate) fn callback_uri(&self) -> String {
+        self.public("/v1/integrations/github/callback")
+    }
+
     /// GitHub's install page for the App, carrying `state`.
     pub(crate) fn install_url(&self, state: &str) -> Url {
         let mut url = self.web(&format!("/apps/{}/installations/new", self.settings.slug));
@@ -392,17 +389,12 @@ impl GithubApp {
     }
 
     /// GitHub's OAuth authorization page for `state` and the S256
-    /// `code_challenge`, returning the user to `redirect_uri`.
-    pub(crate) fn authorize_url(
-        &self,
-        redirect_uri: &str,
-        state: &str,
-        code_challenge: &str,
-    ) -> Url {
+    /// `code_challenge`.
+    pub(crate) fn authorize_url(&self, state: &str, code_challenge: &str) -> Url {
         let mut url = self.web("/login/oauth/authorize");
         url.query_pairs_mut()
             .append_pair("client_id", &self.settings.oauth_client_id)
-            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("redirect_uri", &self.callback_uri())
             .append_pair("state", state)
             .append_pair("code_challenge", code_challenge)
             .append_pair("code_challenge_method", "S256");
@@ -426,8 +418,7 @@ impl GithubApp {
     }
 
     /// Exchange the user authorization `code` with its PKCE `code_verifier`
-    /// for a transient user access token, naming the `redirect_uri` the
-    /// authorization was requested with.
+    /// for a transient user access token.
     ///
     /// GitHub's web token endpoint answers form-encoded unless asked for
     /// JSON with `Accept: application/json`, which this request sends.
@@ -438,7 +429,6 @@ impl GithubApp {
     /// it cannot be reached or answers unexpectedly.
     pub(crate) async fn exchange_code(
         &self,
-        redirect_uri: &str,
         code: &str,
         code_verifier: &SecretString,
     ) -> Result<SecretString, WyrdError> {
@@ -450,7 +440,7 @@ impl GithubApp {
                 self.settings.oauth_client_secret.expose_secret(),
             ),
             ("code", code),
-            ("redirect_uri", redirect_uri),
+            ("redirect_uri", &self.callback_uri()),
             ("code_verifier", code_verifier.expose_secret()),
         ];
         let request = self

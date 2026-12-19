@@ -51,9 +51,17 @@ fn token_or_browser_session() -> Value {
 /// The OTLP export operations, which keep their own bearer-only layer inside `/v1`.
 const OTLP_PATHS: [&str; 3] = ["/v1/traces", "/v1/metrics", "/v1/logs"];
 
-/// Only tenant-scoped product operations may accept a browser session.
+/// The GitHub App setup and OAuth callback: tenant operations a browser
+/// reaches from GitHub at one fixed URL, so they stay outside the tenant mount.
+const GITHUB_APP_PATHS: [&str; 2] = [
+    "/v1/integrations/github/setup",
+    "/v1/integrations/github/callback",
+];
+
+/// Only tenant-scoped product operations and the fixed GitHub App routes may
+/// accept a browser session.
 fn browser_session_surface(path: &str) -> bool {
-    path.starts_with("/v1/tenants/{tenantKey}/")
+    path.starts_with("/v1/tenants/{tenantKey}/") || GITHUB_APP_PATHS.contains(&path)
 }
 
 /// The OAuth client endpoints: each identifies its client by the public
@@ -324,6 +332,99 @@ async fn the_served_document_describes_the_composed_surface() {
     server.shutdown().await.expect("server shuts down");
 }
 
+/// Every `METHOD path` operation the server served before tenant product
+/// routes moved under `/v1/tenants/{tenantKey}`, captured from the served
+/// document at that commit, one per line.
+const PRE_TENANT_MOUNT_OPERATIONS: &str = include_str!("pre_tenant_mount_operations.txt");
+
+/// `/v1` paths that stay outside the tenant mount, each matching itself and
+/// its sub-paths: OTLP ingest, the GitHub App setup, OAuth callback and
+/// signed webhook, and the provider-compatible gateway ingress.
+const UNSCOPED_V1_PATHS: [&str; 17] = [
+    "/v1/traces",
+    "/v1/metrics",
+    "/v1/logs",
+    "/v1/integrations/github/setup",
+    "/v1/integrations/github/callback",
+    "/v1/integrations/github/webhook",
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/systemone",
+    "/v1/decisions",
+    "/v1/embeddings",
+    "/v1/responses",
+    "/v1/models",
+    "/v1/audio",
+    "/v1/images",
+    "/v1/batches",
+    "/v1/files",
+];
+
+/// Move one pre-mount operation to where the tenant mount serves it: a `/v1`
+/// tenant product path gains the `/v1/tenants/{tenantKey}` prefix; every
+/// other path is unchanged.
+///
+/// # Panics
+/// Panics when the line is not `METHOD path`.
+fn under_tenant_mount(operation: &str) -> String {
+    let (method, path) = operation.split_once(' ').expect("METHOD path");
+    let unscoped = UNSCOPED_V1_PATHS.iter().any(|kept| {
+        path.strip_prefix(kept)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    match path.strip_prefix("/v1/") {
+        Some(resource) if !unscoped => format!("{method} /v1/tenants/{{tenantKey}}/{resource}"),
+        _ => operation.to_owned(),
+    }
+}
+
+/// The served document holds exactly the pre-mount operations under the
+/// tenant mount, plus `GET /auth/tenant`.
+///
+/// Comparing every `(method, path)` pair, not selected paths, makes a dropped
+/// operation or method fail here as well as an unplanned addition. Live
+/// requests through the router are pinned by `console_live_route_inventory`.
+///
+/// # Panics
+/// Panics when the test server fails or the served inventory differs.
+#[tokio::test]
+async fn the_served_inventory_is_the_pre_mount_inventory_under_the_tenant_mount() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let document = served_document(&server).await;
+    let served: BTreeSet<String> = document["paths"]
+        .as_object()
+        .expect("paths object")
+        .iter()
+        .flat_map(|(path, item)| {
+            METHODS
+                .iter()
+                .filter(|method| item.get(**method).is_some())
+                .map(move |method| format!("{} {path}", method.to_uppercase()))
+        })
+        .collect();
+
+    let mut expected: BTreeSet<String> = PRE_TENANT_MOUNT_OPERATIONS
+        .lines()
+        .map(under_tenant_mount)
+        .collect();
+    expected.insert("GET /auth/tenant".to_owned());
+
+    assert_eq!(
+        served.difference(&expected).collect::<Vec<_>>(),
+        Vec::<&String>::new(),
+        "served operations the mount change does not account for"
+    );
+    assert_eq!(
+        expected.difference(&served).collect::<Vec<_>>(),
+        Vec::<&String>::new(),
+        "pre-mount operations the server no longer serves"
+    );
+
+    server.shutdown().await.expect("server shuts down");
+}
+
 /// The GitHub connection surface is served: its five tenant operations take
 /// the Wyrd access token or the browser session and answer their documented
 /// success status, and the webhook clears that requirement because GitHub
@@ -350,16 +451,8 @@ async fn github_connection_operations_publish_their_contract() {
             "post",
             "201",
         ),
-        (
-            "/v1/tenants/{tenantKey}/integrations/github/setup",
-            "get",
-            "302",
-        ),
-        (
-            "/v1/tenants/{tenantKey}/integrations/github/callback",
-            "get",
-            "200",
-        ),
+        ("/v1/integrations/github/setup", "get", "302"),
+        ("/v1/integrations/github/callback", "get", "200"),
     ] {
         let operation = &document["paths"][path][method];
         assert!(
@@ -384,11 +477,7 @@ async fn github_connection_operations_publish_their_contract() {
             "delete",
             "200",
         ),
-        (
-            "/v1/tenants/{tenantKey}/integrations/github/callback",
-            "get",
-            "200",
-        ),
+        ("/v1/integrations/github/callback", "get", "200"),
     ] {
         assert_eq!(
             schema(path, method, status),
@@ -1048,7 +1137,10 @@ async fn every_authenticated_path_declares_the_one_wyrd_scheme() {
     for path in [
         "/v1/tenants/{tenantKey}/identity/oidc/connections",
         "/v1/tenants/{tenantKey}/cards",
-    ] {
+    ]
+    .into_iter()
+    .chain(GITHUB_APP_PATHS)
+    {
         assert!(
             cookie_paths.contains(path),
             "{path} accepts a browser session"
@@ -3365,7 +3457,7 @@ async fn console_live_route_inventory() {
             errors.push(format!("missing {required}"));
         }
     }
-    for path in OTLP_PATHS.into_iter().chain([
+    for path in OTLP_PATHS.into_iter().chain(GITHUB_APP_PATHS).chain([
         "/v1/integrations/github/webhook",
         "/v1/chat/completions",
         "/auth/token",
@@ -3401,6 +3493,7 @@ async fn console_live_route_inventory() {
                 )
             )
             && path != "/v1/integrations/github/webhook"
+            && !GITHUB_APP_PATHS.contains(&path.as_str())
         {
             errors.push(format!("unscoped {path}"));
         }

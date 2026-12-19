@@ -45,7 +45,7 @@ use wyrd_sql::queries::github_installations::{
 };
 use wyrd_sql::queries::verifier_executions::{CancelledExecution, VerifierExecutionQueue};
 
-use super::app::{GithubApp, callback_path, refused, unavailable};
+use super::app::{GithubApp, refused, unavailable};
 use super::pull_requests::PullRequestEvent;
 use crate::audit;
 use crate::components::auth::Caller;
@@ -222,30 +222,11 @@ impl<'a> GithubConnections<'a> {
     }
 
     /// Whether `transaction` was begun under the App's current issuer,
-    /// OAuth client and the tenant's callback `redirect_uri`.
-    fn begun_here(app: &GithubApp, redirect_uri: &str, transaction: &GithubLoginState) -> bool {
+    /// OAuth client and callback.
+    fn begun_here(app: &GithubApp, transaction: &GithubLoginState) -> bool {
         transaction.issuer == app.settings().web_origin.as_str()
             && transaction.client_id == app.settings().oauth_client_id
-            && transaction.redirect_uri == redirect_uri
-    }
-
-    /// The OAuth redirect URI GitHub returns `caller`'s browser to: the
-    /// tenant's scoped callback route under the App's public base.
-    ///
-    /// The route key comes from the authority cache, in memory once the
-    /// tenant's authority loaded.
-    ///
-    /// # Errors
-    /// Returns the authority's refusal when the tenant's route key cannot be
-    /// resolved.
-    async fn callback_uri(&self, app: &GithubApp, caller: &Caller) -> Result<String, WyrdError> {
-        let route = self
-            .state
-            .auth
-            .authority
-            .route(self.state.postgres.wyrd(), caller.data_tenant_id)
-            .await?;
-        Ok(app.public(&callback_path(&route)))
+            && transaction.redirect_uri == app.callback_uri()
     }
 
     /// The redacted view of `slot`.
@@ -280,8 +261,8 @@ impl<'a> GithubConnections<'a> {
     /// The receipt is returned only after the transaction row commits.
     ///
     /// # Errors
-    /// Returns [`WyrdError::GithubNotConfigured`], the permission denial,
-    /// the authority's route refusal, or a registry error.
+    /// Returns [`WyrdError::GithubNotConfigured`], the permission denial, or
+    /// a registry error.
     pub(crate) async fn connect(
         &self,
         caller: &Caller,
@@ -302,13 +283,12 @@ impl<'a> GithubConnections<'a> {
         })
     }
 
-    /// Record a transaction for `caller` under `state` returning to the
-    /// tenant's callback, bound to the slot as it is now, optionally already bound to `browser` with GitHub's
+    /// Record a transaction for `caller` under `state`, bound to the slot as
+    /// it is now, optionally already bound to `browser` with GitHub's
     /// installation `hint`, and return its expiry and PKCE verifier.
     ///
     /// # Errors
-    /// Returns a registry error, or the authority's refusal when the tenant's
-    /// route key cannot be resolved.
+    /// Returns a registry error.
     async fn begin(
         &self,
         conn: &mut TenantConn<'_>,
@@ -332,7 +312,7 @@ impl<'a> GithubConnections<'a> {
             slot,
             issuer: app.settings().web_origin.to_string(),
             client_id: app.settings().oauth_client_id.clone(),
-            redirect_uri: self.callback_uri(app, caller).await?,
+            redirect_uri: app.callback_uri(),
             code_verifier: SecretString::from(random_secret()),
             actor: ConnectionTester {
                 principal_id: caller.principal.id,
@@ -483,8 +463,7 @@ impl<'a> GithubConnections<'a> {
     /// # Errors
     /// Returns [`WyrdError::GithubNotConfigured`], the permission denial,
     /// [`WyrdError::GithubConnectionRefused`] (`transaction_invalid`) for a
-    /// state this browser session cannot bind, the authority's route
-    /// refusal, or a registry error.
+    /// state this browser session cannot bind, or a registry error.
     pub(crate) async fn setup(
         &self,
         caller: &Caller,
@@ -492,7 +471,6 @@ impl<'a> GithubConnections<'a> {
     ) -> Result<SetupRedirect, WyrdError> {
         let app = self.app()?;
         self.authorize(caller, SETUP)?;
-        let redirect_uri = self.callback_uri(app, caller).await?;
         let hint = query
             .installation_id
             .map(|id| stored_id(id, "installation_id"))
@@ -510,8 +488,7 @@ impl<'a> GithubConnections<'a> {
             )
             .await
             .map_err(registry_db_error)?;
-            let Some(bound) = bound.filter(|bound| Self::begun_here(app, &redirect_uri, bound))
-            else {
+            let Some(bound) = bound.filter(|bound| Self::begun_here(app, bound)) else {
                 return Err(transaction_invalid());
             };
             (state.clone(), bound.code_verifier)
@@ -524,11 +501,7 @@ impl<'a> GithubConnections<'a> {
         };
         conn.commit().await.map_err(registry_db_error)?;
         Ok(SetupRedirect {
-            authorize_url: app.authorize_url(
-                &redirect_uri,
-                &state,
-                &code_challenge(verifier.expose_secret()),
-            ),
+            authorize_url: app.authorize_url(&state, &code_challenge(verifier.expose_secret())),
             binding,
         })
     }
@@ -554,8 +527,8 @@ impl<'a> GithubConnections<'a> {
     /// not this App's, is ambiguous or suspended,
     /// [`WyrdError::GithubConnectionConflict`] when the slot changed since
     /// the transaction began, the tenant holds another installation, or
-    /// another tenant holds this one, [`WyrdError::GithubUnavailable`], the
-    /// authority's route refusal, or a registry error.
+    /// another tenant holds this one, [`WyrdError::GithubUnavailable`], or a
+    /// registry error.
     pub(crate) async fn callback(
         &self,
         caller: &Caller,
@@ -577,7 +550,6 @@ impl<'a> GithubConnections<'a> {
         };
         let binding = binding.ok_or_else(transaction_invalid)?;
         self.authorize(caller, CALLBACK)?;
-        let redirect_uri = self.callback_uri(app, caller).await?;
         let mut conn = self.conn(caller.data_tenant_id).await?;
         let consumed = consume_github_login_state(
             &mut conn,
@@ -587,16 +559,12 @@ impl<'a> GithubConnections<'a> {
         )
         .await
         .map_err(registry_db_error)?;
-        let Some(transaction) =
-            consumed.filter(|consumed| Self::begun_here(app, &redirect_uri, consumed))
-        else {
+        let Some(transaction) = consumed.filter(|consumed| Self::begun_here(app, consumed)) else {
             return Err(transaction_invalid());
         };
         conn.commit().await.map_err(registry_db_error)?;
 
-        let token = app
-            .exchange_code(&transaction.redirect_uri, code, &transaction.code_verifier)
-            .await?;
+        let token = app.exchange_code(code, &transaction.code_verifier).await?;
         let accessible = app.user_installations(&token).await?;
         let hint = match transaction.installation_hint {
             Some(hint) => u64::try_from(hint).ok(),

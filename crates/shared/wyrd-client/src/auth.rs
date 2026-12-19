@@ -24,19 +24,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use oauth2::basic::{BasicClient, BasicTokenResponse};
+use oauth2::basic::{
+    BasicErrorResponse, BasicRevocationErrorResponse, BasicTokenIntrospectionResponse,
+    BasicTokenType,
+};
 use oauth2::http::header::{ACCEPT, CONTENT_TYPE};
 use oauth2::{
-    AsyncHttpClient, AuthType, ClientId, DeviceAuthorizationUrl, EndpointNotSet, EndpointSet,
-    ErrorResponse, HttpRequest, HttpResponse, RefreshToken, RequestTokenError, TokenResponse as _,
-    TokenUrl,
+    AsyncHttpClient, AuthType, Client as OAuthClient, ClientId, DeviceAuthorizationUrl,
+    EndpointNotSet, EndpointSet, ErrorResponse, ExtraTokenFields, HttpRequest, HttpResponse,
+    RefreshToken, RequestTokenError, StandardRevocableToken, StandardTokenResponse,
+    TokenResponse as _, TokenUrl,
 };
 use secrecy::{ExposeSecret, SecretString};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+use wyrd_runtime::Flights;
 use wyrd_spec::auth::{
     ExchangeTokenType, OAuthClientId, OAuthErrorCode, OAuthErrorResponse, SecretBearer,
     TenantRoute, TokenAudience, TokenRequest, TokenResponse, TokenType,
@@ -119,10 +124,40 @@ impl CachedToken {
 /// A renewable mint running on Tokio's blocking pool.
 type PendingMint = JoinHandle<Result<MintedAccessToken, WyrdClientError>>;
 
+/// The Wyrd extension fields of a device or refresh grant's RFC 6749 §5.1
+/// reply.
+///
+/// Typed into the `oauth2` response so the verified route key the server
+/// returns beside the token reaches [`TokenResponse::tenant`] instead of being
+/// dropped with the other unknown members.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct WyrdTokenFields {
+    /// Route key of the tenant the grant was issued for, as
+    /// [`TokenResponse::tenant`] names it; absent when the server sent none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tenant: Option<TenantSlug>,
+}
+
+impl ExtraTokenFields for WyrdTokenFields {}
+
+/// An `oauth2` token response carrying [`WyrdTokenFields`].
+type CliTokenResponse = StandardTokenResponse<WyrdTokenFields, BasicTokenType>;
+
 /// The `wyrd-cli` OAuth client: the device authorization and token
-/// endpoints of one deployment set, the rest unset.
-type CliClient =
-    BasicClient<EndpointNotSet, EndpointSet, EndpointNotSet, EndpointNotSet, EndpointSet>;
+/// endpoints of one deployment set, the rest unset, decoding
+/// [`CliTokenResponse`].
+type CliClient = OAuthClient<
+    BasicErrorResponse,
+    CliTokenResponse,
+    BasicTokenIntrospectionResponse,
+    StandardRevocableToken,
+    BasicRevocationErrorResponse,
+    EndpointNotSet,
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointSet,
+>;
 
 /// The redirect-free HTTP client every `/auth` call goes through.
 ///
@@ -272,13 +307,14 @@ impl TokenExchange {
             field: "http_config.base_url".to_owned(),
             reason: error.to_string(),
         };
-        let oauth = BasicClient::new(ClientId::new(OAuthClientId::WyrdCli.as_str().to_owned()))
-            .set_auth_type(AuthType::RequestBody)
-            .set_device_authorization_url(
-                DeviceAuthorizationUrl::new(endpoint("/auth/device_authorization"))
-                    .map_err(invalid)?,
-            )
-            .set_token_uri(TokenUrl::new(endpoint("/auth/token")).map_err(invalid)?);
+        let oauth: CliClient =
+            OAuthClient::new(ClientId::new(OAuthClientId::WyrdCli.as_str().to_owned()))
+                .set_auth_type(AuthType::RequestBody)
+                .set_device_authorization_url(
+                    DeviceAuthorizationUrl::new(endpoint("/auth/device_authorization"))
+                        .map_err(invalid)?,
+                )
+                .set_token_uri(TokenUrl::new(endpoint("/auth/token")).map_err(invalid)?);
         Ok(Self {
             origin,
             http: AuthHttp(http),
@@ -566,11 +602,12 @@ struct PublicClientForm<'a, S> {
     params: &'a S,
 }
 
-/// The Wyrd form of an `oauth2` token response.
+/// The Wyrd form of an `oauth2` token response, its `tenant` extension
+/// included.
 ///
 /// A response without `expires_in` is treated as already expired, so the
 /// next use renews it rather than trusting it indefinitely.
-fn token_response(token: BasicTokenResponse) -> TokenResponse {
+fn token_response(token: CliTokenResponse) -> TokenResponse {
     TokenResponse {
         access_token: SecretBearer::new(token.access_token().secret().to_owned()),
         token_type: TokenType::Bearer,
@@ -579,9 +616,7 @@ fn token_response(token: BasicTokenResponse) -> TokenResponse {
             .refresh_token()
             .map(|refresh| SecretBearer::new(refresh.secret().to_owned())),
         issued_token_type: None,
-        // The `oauth2` response type keeps no extension fields; the device
-        // and refresh grants serve saved logins, which carry their own key.
-        tenant: None,
+        tenant: token.extra_fields().tenant.clone(),
     }
 }
 
@@ -720,10 +755,13 @@ pub struct AuthMiddleware {
     /// token's own.
     selected_route: Option<TenantSlug>,
     /// The route key `GET /auth/tenant` resolved for this middleware's
-    /// credential, which never changes for its lifetime. Held across the one
-    /// discovery request, so concurrent callers and every clone share it; a
-    /// failed discovery leaves it empty.
-    discovered_route: Mutex<Option<TenantSlug>>,
+    /// credential, which never changes for its lifetime; a failed discovery
+    /// leaves it empty. Never held across an await.
+    discovered_route: std::sync::Mutex<Option<TenantSlug>>,
+    /// The one discovery request in flight: concurrent callers and every
+    /// clone share its result, a failure included, and the entry ends with
+    /// it, so a later call after a failure discovers afresh.
+    discovery: Flights<(), Result<TenantSlug, WyrdError>>,
 }
 
 impl Debug for AuthMiddleware {
@@ -858,7 +896,8 @@ impl AuthMiddleware {
             workload_uid,
             deployment_environment: None,
             selected_route,
-            discovered_route: Mutex::new(None),
+            discovered_route: std::sync::Mutex::new(None),
+            discovery: Flights::default(),
         }))
     }
 
@@ -909,7 +948,8 @@ impl AuthMiddleware {
             workload_uid: None,
             deployment_environment: None,
             selected_route: None,
-            discovered_route: Mutex::new(None),
+            discovered_route: std::sync::Mutex::new(None),
+            discovery: Flights::default(),
         })
     }
 
@@ -975,7 +1015,8 @@ impl AuthMiddleware {
             workload_uid,
             deployment_environment,
             selected_route: self.selected_route.clone(),
-            discovered_route: Mutex::new(None),
+            discovered_route: std::sync::Mutex::new(None),
+            discovery: Flights::default(),
         })
     }
 
@@ -1109,23 +1150,30 @@ impl AuthMiddleware {
     /// Resolved without decoding any token, in order: the key selected beside
     /// an access token; a browser session's cookie name; the key the current
     /// grant named, published with its token by [`Self::bearer`]; and
-    /// otherwise one `GET /auth/tenant` with the current bearer, shared by
-    /// every concurrent caller and kept for the middleware's lifetime. A
-    /// refused discovery is returned as is and is never retried with a guess.
+    /// otherwise one `GET /auth/tenant` with the current bearer, kept for the
+    /// middleware's lifetime. Concurrent callers share that one request and
+    /// its result, a refusal included; a refused discovery is returned as is,
+    /// never replaced by a guess, and the next call after it asks again.
     ///
     /// # Errors
-    /// The errors of [`Self::bearer`], [`AuthError::Client`] for a session
-    /// cookie that names no route key, and the refusal or transport failure
-    /// of the discovery request.
-    pub async fn route(&self) -> Result<TenantSlug, AuthError> {
+    /// The stable Wyrd form ([`AuthError::into_wyrd`]) of the errors of
+    /// [`Self::bearer`], of a session cookie that names no route key, and of
+    /// the discovery request's refusal or transport failure.
+    pub async fn route(&self) -> Result<TenantSlug, WyrdError> {
         if let Some(route) = &self.selected_route {
             return Ok(route.clone());
         }
         match &self.credential {
-            ResolvedCredential::BrowserSession(session) => return Ok(session.tenant()?),
+            ResolvedCredential::BrowserSession(session) => {
+                return session
+                    .tenant()
+                    .map_err(|error| AuthError::from(error).into_wyrd());
+            }
             ResolvedCredential::BearerToken(_) => {}
             _ => {
-                Box::pin(self.bearer()).await?;
+                Box::pin(self.bearer())
+                    .await
+                    .map_err(AuthError::into_wyrd)?;
                 if let Some(route) = self
                     .cache
                     .lock()
@@ -1137,14 +1185,38 @@ impl AuthMiddleware {
                 }
             }
         }
-        let mut discovered = self.discovered_route.lock().await;
-        if let Some(route) = discovered.as_ref() {
-            return Ok(route.clone());
+        if let Some(route) = self.discovered() {
+            return Ok(route);
         }
-        let bearer = Box::pin(self.bearer()).await?;
-        let route = self.exchange.tenant(&bearer).await?;
-        *discovered = Some(route.clone());
-        Ok(route)
+        Box::pin(self.discovery.share((), async {
+            // A caller arriving just after an earlier discovery ended finds
+            // its key here rather than asking again.
+            if let Some(route) = self.discovered() {
+                return Ok(route);
+            }
+            let bearer = Box::pin(self.bearer())
+                .await
+                .map_err(AuthError::into_wyrd)?;
+            let route = self
+                .exchange
+                .tenant(&bearer)
+                .await
+                .map_err(AuthError::into_wyrd)?;
+            *self
+                .discovered_route
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(route.clone());
+            Ok(route)
+        }))
+        .await
+    }
+
+    /// The route key an earlier discovery resolved, if one succeeded.
+    fn discovered(&self) -> Option<TenantSlug> {
+        self.discovered_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Unconditionally re-exchange the credential, replacing the cache.
@@ -1459,7 +1531,9 @@ mod tests {
     use tokio::net::TcpListener;
     use uuid::Uuid;
 
-    use super::{AuthError, AuthMiddleware, CachedToken, TokenExchange};
+    use super::{
+        AuthError, AuthMiddleware, CachedToken, StandardDeviceAuthorizationResponse, TokenExchange,
+    };
     use crate::config::{ClientConfig, TokenCacheMode};
     use crate::credentials_file::CredentialsFile;
     use crate::environment::Environment;
@@ -2081,6 +2155,209 @@ mod tests {
             .expect("removes")
             .expect("was saved");
         assert!(refused(source().bearer().await).contains("(logged_out)"));
+    }
+
+    /// The refresh or device grant reply body, naming `tenant` when given.
+    fn grant_reply(tenant: Option<&str>) -> String {
+        let mut body = serde_json::json!({
+            "access_token": "renewed",
+            "refresh_token": "rotated",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        });
+        if let Some(tenant) = tenant {
+            body["tenant"] = serde_json::json!(tenant);
+        }
+        body.to_string()
+    }
+
+    /// The outcome of renewing an expired `acme` saved login against a server
+    /// whose refresh reply names `tenant`.
+    struct Renewal {
+        minted: Result<MintedAccessToken, WyrdClientError>,
+        before: SavedLogin,
+        after: Vec<SavedLogin>,
+    }
+
+    /// Save an expired `acme` login, renew it once through the real `oauth2`
+    /// refresh grant against a mock replying with `tenant`, and read the
+    /// store back.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture cannot be built or the renewal does not send
+    /// exactly one request.
+    #[cfg(unix)]
+    async fn renew_saved_login(tenant: Option<&str>) -> Renewal {
+        let server = spawn_mock("HTTP/1.1 200 OK", grant_reply(tenant)).await;
+        let dir = crate::credentials_file::private_tempdir();
+        let before = SavedLogin {
+            origin: server.base_url.clone(),
+            tenant_key: "acme".parse::<TenantSlug>().expect("slug"),
+            access_token: SecretBearer::new("first".to_owned()),
+            access_expires_at: Utc::now(),
+            refresh_token: SecretBearer::new("refresh".to_owned()),
+        };
+        let store = SavedLogins::at(dir.path().to_path_buf());
+        store.save(before.clone()).expect("saves");
+        let exchange = TokenExchange::new(&server.base_url, 5_000).expect("exchange builds");
+        let source = store.renewing_source(&before, exchange);
+        let minted = tokio::task::spawn_blocking(move || source.mint())
+            .await
+            .expect("mint joins");
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1, "one refresh request");
+        let after = store.list().expect("lists");
+        Renewal {
+            minted,
+            before,
+            after,
+        }
+    }
+
+    /// A refresh reply naming the login's own tenant replaces the saved pair
+    /// and publishes that route.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the renewal is refused or the rotated pair is not saved.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_login_renewal_for_its_own_tenant_is_saved() {
+        let renewal = renew_saved_login(Some("acme")).await;
+
+        let minted = renewal.minted.expect("the renewal is accepted");
+        assert_eq!(minted.access_token.expose(), "renewed");
+        assert_eq!(minted.tenant, Some(renewal.before.tenant_key));
+        assert_eq!(renewal.after.len(), 1);
+        assert_eq!(renewal.after[0].access_token.expose(), "renewed");
+        assert_eq!(renewal.after[0].refresh_token.expose(), "rotated");
+    }
+
+    /// A refresh reply naming another tenant is refused before the saved
+    /// record changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the renewal is accepted or the saved record changes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_login_renewal_for_another_tenant_is_refused() {
+        let renewal = renew_saved_login(Some("globex")).await;
+
+        let error = renewal.minted.expect_err("the renewal is refused");
+        assert!(error.to_string().contains("tenant_mismatch"), "{error}");
+        assert_eq!(renewal.after, vec![renewal.before]);
+    }
+
+    /// A refresh reply without a tenant is refused before the saved record
+    /// changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the renewal is accepted or the saved record changes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_login_renewal_without_a_tenant_is_refused() {
+        let renewal = renew_saved_login(None).await;
+
+        let error = renewal.minted.expect_err("the renewal is refused");
+        assert!(error.to_string().contains("tenant_mismatch"), "{error}");
+        assert_eq!(renewal.after, vec![renewal.before]);
+    }
+
+    /// The device grant's reply carries `tenant` through the real `oauth2`
+    /// device flow into the login it creates.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the grant fails, drops `tenant`, or the login is refused.
+    #[tokio::test]
+    async fn device_grant_reply_names_its_tenant() {
+        let server = spawn_mock("HTTP/1.1 200 OK", grant_reply(Some("acme"))).await;
+        let exchange = TokenExchange::new(&server.base_url, 5_000).expect("exchange builds");
+        let device =
+            serde_json::from_value::<StandardDeviceAuthorizationResponse>(serde_json::json!({
+                "device_code": "device",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": format!("{}/device", server.base_url),
+                "expires_in": 600,
+                "interval": 1,
+            }))
+            .expect("device response decodes");
+
+        let granted = exchange
+            .device_access_token(&device)
+            .await
+            .expect("the device grant redeems");
+
+        let acme = "acme".parse::<TenantSlug>().expect("slug");
+        assert_eq!(granted.tenant, Some(acme.clone()));
+        let login = SavedLogin::from_token(server.base_url.clone(), acme, granted)
+            .expect("the granted login is for its tenant");
+        assert_eq!(login.access_token.expose(), "renewed");
+    }
+
+    /// Concurrent route lookups for a bearer-only credential share one
+    /// `GET /auth/tenant`, its refusal included: three callers racing a
+    /// refused discovery see one request and the same refusal, and the next
+    /// lookup after it asks again rather than reusing the failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a lookup succeeds, the concurrent lookups send more than
+    /// one discovery request, or a later lookup does not send a new one.
+    #[tokio::test]
+    async fn concurrent_failed_discovery_is_shared_then_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&hits);
+        let body = serde_json::json!({
+            "type": "https://docs.wyrd.dev/errors/WYRD_AUTH_401_INVALID_TOKEN",
+            "title": "Invalid token",
+            "status": 401,
+            "code": "WYRD_AUTH_401_INVALID_TOKEN",
+            "detail": "the access token is not valid",
+        })
+        .to_string();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    // Held long enough for every concurrent caller to join.
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let response = format!(
+                        "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/problem+json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        let middleware = AuthMiddleware::new(
+            &config_for(base_url, TokenCacheMode::InMemory),
+            ResolvedCredential::BearerToken(secrecy::SecretString::from("issued-token")),
+        )
+        .expect("middleware builds");
+        let shared = Arc::clone(&middleware);
+        let (first, second, third) =
+            tokio::join!(middleware.route(), shared.route(), middleware.route());
+        for refused in [first, second, third] {
+            let error = refused.expect_err("a refused discovery is never a route");
+            assert_eq!(error.code(), "WYRD_AUTH_401_INVALID_TOKEN", "{error:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "one shared discovery");
+
+        middleware
+            .route()
+            .await
+            .expect_err("the retried discovery is refused again");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "a later lookup asks again");
     }
 
     /// A minted token stays in memory even when the client caches on disk.

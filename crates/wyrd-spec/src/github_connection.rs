@@ -155,7 +155,7 @@ pub struct GithubPullRequestReviewResponse {
     pub executions: Vec<ExecutionId>,
 }
 
-/// `GET /v1/tenants/{tenantKey}/integrations/github/setup` query: GitHub's redirect after an
+/// `GET /v1/integrations/github/setup` query: GitHub's redirect after an
 /// installation is created or changed.
 ///
 /// The installation id is only a hint. `state` is present when the
@@ -170,7 +170,7 @@ pub struct GithubSetupQuery {
     pub state: Option<String>,
 }
 
-/// `GET /v1/tenants/{tenantKey}/integrations/github/callback` query: GitHub's OAuth redirect.
+/// `GET /v1/integrations/github/callback` query: GitHub's OAuth redirect.
 ///
 /// Exactly one of `code` or `error` is expected. An `installation_id` here is
 /// only a hint, as at setup.

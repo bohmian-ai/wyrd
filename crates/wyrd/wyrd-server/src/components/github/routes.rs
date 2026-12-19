@@ -1,15 +1,17 @@
 //! HTTP projection of the tenant GitHub connection.
 //!
-//! Six tenant operations under `/v1/tenants/{tenantKey}/integrations/github`,
-//! authenticated like
-//! every other tenant route (a browser session reaches setup and callback),
-//! and one webhook that authenticates by GitHub's signature instead. Each
-//! handler parses its typed input and delegates to [`GithubConnections`].
+//! Four tenant operations under `/v1/tenants/{tenantKey}/integrations/github`,
+//! authenticated like every other tenant route; setup and callback at the
+//! fixed `/v1/integrations/github` paths the deployment's one App is
+//! registered with, authenticated as the tenant caller (a browser session
+//! reaches both); and one webhook that authenticates by GitHub's signature
+//! instead. Each handler parses its typed input and delegates to
+//! [`GithubConnections`].
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use secrecy::ExposeSecret as _;
@@ -20,28 +22,40 @@ use wyrd_spec::github_connection::{
     GithubCallbackQuery, GithubConnectRequest, GithubConnectResponse, GithubConnectionView,
     GithubPullRequestReviewRequest, GithubPullRequestReviewResponse, GithubSetupQuery,
 };
-use wyrd_spec::ids::TenantSlug;
 
-use super::app::callback_path;
 use super::service::{GithubConnections, TRANSACTION_TTL, not_configured};
 use crate::auth::browser::{cookie_header, cookie_pairs};
 use crate::auth::oauth::no_store;
 use crate::components::auth::Caller;
 use crate::components::cards::routes::extract_required_idempotency_key;
-use crate::http::error::{WyrdErrorResponse, body_rejection, path_rejection, query_rejection};
+use crate::http::error::{WyrdErrorResponse, body_rejection, query_rejection};
 use crate::state::AppState;
 
 /// Cookie binding a connection transaction to the browser that reached setup.
 const BINDING_COOKIE: &str = "wyrd_github_binding";
+/// The only path the binding cookie is sent to.
+const CALLBACK_PATH: &str = "/v1/integrations/github/callback";
 
-/// Build the tenant-authenticated GitHub routes for the `/v1` group.
+/// Build the tenant-authenticated GitHub connection routes for the tenant
+/// product mount.
 pub fn github_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_connection, disconnect))
         .routes(routes!(connect))
+        .routes(routes!(review_pull_request))
+}
+
+/// Build the tenant-authenticated GitHub setup and OAuth callback routes for
+/// the `/v1` group, outside the tenant product mount.
+///
+/// The deployment registers one App with one Setup URL and one callback, so
+/// GitHub returns every tenant's browser to the same fixed paths; the caller's
+/// verified tenant, the transaction state and the binding cookie select the
+/// connection, never a path key.
+pub fn github_setup_router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
         .routes(routes!(setup))
         .routes(routes!(callback))
-        .routes(routes!(review_pull_request))
 }
 
 /// Build the signature-authenticated GitHub webhook route for the `/v1`
@@ -246,10 +260,8 @@ async fn disconnect(
 async fn setup(
     State(state): State<AppState>,
     caller: Caller,
-    route: Result<Path<TenantSlug>, PathRejection>,
     query: Result<Query<GithubSetupQuery>, QueryRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
-    let Path(route) = route.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     let redirect = GithubConnections::new(&state)
         .setup(&caller, &query)
@@ -261,7 +273,7 @@ async fn setup(
         &app.settings().public_url,
         BINDING_COOKIE,
         redirect.binding.expose_secret(),
-        &callback_path(&route),
+        CALLBACK_PATH,
         TRANSACTION_TTL.as_secs(),
     );
     Ok(no_store(
@@ -313,11 +325,9 @@ async fn setup(
 async fn callback(
     State(state): State<AppState>,
     caller: Caller,
-    route: Result<Path<TenantSlug>, PathRejection>,
     headers: HeaderMap,
     query: Result<Query<GithubCallbackQuery>, QueryRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
-    let Path(route) = route.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     let mut bindings = cookie_pairs(&headers).filter(|(name, _)| *name == BINDING_COOKIE);
     let binding = match (bindings.next(), bindings.next()) {
@@ -332,7 +342,7 @@ async fn callback(
         &app.settings().public_url,
         BINDING_COOKIE,
         "",
-        &callback_path(&route),
+        CALLBACK_PATH,
         0,
     );
     Ok(([(header::SET_COOKIE, cleared)], Json(view)).into_response())

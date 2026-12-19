@@ -2463,7 +2463,7 @@ pub struct GithubConfig {
     #[serde(default)]
     pub api_origin: Option<String>,
     /// This deployment's public base URL (`WYRD_GITHUB_PUBLIC_URL`). The App
-    /// is registered with `<public_url>/v1/tenants/{tenantKey}/integrations/github/setup`,
+    /// is registered with `<public_url>/v1/integrations/github/setup`,
     /// `/callback` and `/webhook`.
     #[serde(default)]
     pub public_url: Option<String>,

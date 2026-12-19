@@ -719,7 +719,7 @@ async fn state_saved_under_other_app_settings_grants_nothing() {
     connected
         .rewrite(
             "UPDATE wyrd.auth_login_state \
-                SET redirect_uri = 'https://old.example/v1/tenants/test-tenant-1/integrations/github/callback' \
+                SET redirect_uri = 'https://old.example/v1/integrations/github/callback' \
               WHERE flow = 'github'",
         )
         .await;
@@ -747,7 +747,7 @@ async fn state_saved_under_other_app_settings_grants_nothing() {
     let setup = connected
         .send(
             Request::get(format!(
-                "/v1/tenants/test-tenant-1/integrations/github/setup?installation_id=101&setup_action=install&state={state}"
+                "/v1/integrations/github/setup?installation_id=101&setup_action=install&state={state}"
             ))
             .body(Body::empty())
             .expect("request builds"),

@@ -404,35 +404,20 @@ impl GithubAppMock {
         }
     }
 
-    /// Record Wyrd's public base URL and the route key of the tenant that
-    /// installs the App, which makes the install page redirect to that
-    /// tenant's setup route.
+    /// Record Wyrd's public base URL, which makes the install page redirect
+    /// to its setup route.
     ///
     /// # Panics
     /// Panics when `public_url` joined with the setup path is not a URL.
-    pub fn set_public_url(&self, public_url: &str, tenant_key: &str) {
+    pub fn set_public_url(&self, public_url: &str) {
         let setup = Url::parse(&format!(
-            "{}/v1/tenants/{tenant_key}/integrations/github/setup",
+            "{}/v1/integrations/github/setup",
             public_url.trim_end_matches('/')
         ))
         .expect("the test server's public URL is a URL");
         let mut state = self.state();
         state.setup_url = Some(setup);
         state.public_url = Some(public_url.trim_end_matches('/').to_owned());
-    }
-
-    /// Make the install page redirect to the setup route of the tenant whose
-    /// route key is `tenant_key`, at the public URL already recorded.
-    ///
-    /// # Panics
-    /// Panics when no public URL has been recorded.
-    pub fn set_installing_tenant(&self, tenant_key: &str) {
-        let public_url = self
-            .state()
-            .public_url
-            .clone()
-            .expect("the mock knows Wyrd's public URL");
-        self.set_public_url(&public_url, tenant_key);
     }
 
     /// Install this App as `id` with `repositories` (id, `owner/name`)
@@ -1714,7 +1699,7 @@ impl BrowserAnswer {
         self.visited
             .iter()
             .rev()
-            .find(|url| url.path().ends_with("/integrations/github/callback"))
+            .find(|url| url.path() == "/v1/integrations/github/callback")
     }
 }
 

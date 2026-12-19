@@ -31,4 +31,4 @@ pub mod routes;
 pub mod service;
 
 pub use app::GithubApp;
-pub use routes::{github_router, github_webhook_router};
+pub use routes::{github_router, github_setup_router, github_webhook_router};

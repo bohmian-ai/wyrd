@@ -2759,6 +2759,26 @@ async fn console_shell_etag_and_revalidation() {
         })
         .expect("fingerprinted script under /assets/");
 
+    let page_head = server
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/t/acme/settings/account")
+                .body(axum::body::Body::empty())
+                .expect("HEAD page request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(page_head.status(), StatusCode::OK);
+    assert_eq!(page_head.headers()["etag"], page_etag.as_str());
+    assert_eq!(page_head.headers()["cache-control"], "no-cache");
+    assert!(
+        to_bytes(page_head.into_body(), 1024)
+            .await
+            .expect("empty HEAD page body")
+            .is_empty()
+    );
+
     let page_304 = server
         .oneshot(
             Request::builder()
@@ -2772,6 +2792,25 @@ async fn console_shell_etag_and_revalidation() {
     assert_eq!(page_304.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(page_304.headers()["etag"], page_etag.as_str());
     assert_eq!(page_304.headers()["cache-control"], "no-cache");
+
+    let page_head_304 = server
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/t/acme/settings/account")
+                .header("if-none-match", &page_etag)
+                .body(axum::body::Body::empty())
+                .expect("conditional HEAD page request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(page_head_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(
+        to_bytes(page_head_304.into_body(), 1024)
+            .await
+            .expect("empty HEAD 304 page body")
+            .is_empty()
+    );
 
     let asset = server
         .oneshot(
@@ -2797,6 +2836,29 @@ async fn console_shell_etag_and_revalidation() {
     assert_eq!(asset.headers()["x-content-type-options"], "nosniff");
     assert!(!asset.headers().contains_key("set-cookie"));
 
+    let asset_head = server
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri(script)
+                .body(axum::body::Body::empty())
+                .expect("HEAD asset request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(asset_head.status(), StatusCode::OK);
+    assert_eq!(asset_head.headers()["etag"], asset_etag.as_str());
+    assert_eq!(
+        asset_head.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    assert!(
+        to_bytes(asset_head.into_body(), 1024)
+            .await
+            .expect("empty HEAD asset body")
+            .is_empty()
+    );
+
     let asset_304 = server
         .oneshot(
             Request::builder()
@@ -2812,6 +2874,25 @@ async fn console_shell_etag_and_revalidation() {
     assert_eq!(
         asset_304.headers()["cache-control"],
         "public, max-age=31536000, immutable"
+    );
+
+    let asset_head_304 = server
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri(script)
+                .header("if-none-match", &asset_etag)
+                .body(axum::body::Body::empty())
+                .expect("conditional HEAD asset request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(asset_head_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(
+        to_bytes(asset_head_304.into_body(), 1024)
+            .await
+            .expect("empty HEAD 304 asset body")
+            .is_empty()
     );
 
     server.shutdown().await.expect("server shuts down");

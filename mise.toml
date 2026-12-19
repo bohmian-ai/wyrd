@@ -83,6 +83,7 @@ run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:a
 hide = true
 description = "Run wyrd family tests with the lifecycle already provisioned; packages are the crates under the family directory"
 depends = ["build:server"]
+env = { WYRD_REQUIRE_SPA = "1" }
 run = "bash scripts/run-family-tests.sh wyrd"
 
 [tasks."test:cards:unit"]
@@ -510,6 +511,8 @@ run = "scripts/postgres/with-test-postgres.sh -- mise run test:bifrost:integrati
 [tasks."test:bifrost:integration:server:inner"]
 hide = true
 description = "Run explicit wyrd-server integration targets that exercise Bifrost serving seams."
+depends = ["ui:build:spa"]
+env = { WYRD_REQUIRE_SPA = "1" }
 run = "cargo nextest run --locked -p wyrd-server --features test-support --test integration --test-threads=1 -E 'test(/^(pg_experiment_tracking|pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke|pg_verification_runtime)::/)'"
 
 [tasks."test:operators:integration"]
@@ -961,6 +964,8 @@ description = "Build the dev wyrd-server binary that in-process test servers (Ru
 # workspace-hack and wyrd-testing are dev-only, so selecting them resolves the
 # binary with the test builds' features: the test builds that follow reuse its
 # dependency graph instead of compiling a second copy of it.
+depends = ["ui:build:spa"]
+env = { WYRD_REQUIRE_SPA = "1" }
 run = [
   "cargo build --locked -p wyrd-server --bin wyrd-server -p workspace-hack -p wyrd-testing",
   "\"${CARGO_TARGET_DIR:-target}/debug/wyrd-server\" --version",

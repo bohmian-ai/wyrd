@@ -56,15 +56,21 @@ const REBUILD_COMMAND: &str = "pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run bu
 ///
 /// # Errors
 /// Returns a human-readable diagnostic when the bundle is required but missing,
-/// when any tracked SPA source is strictly newer than `dist_dir/index.html`,
-/// or when reading inputs / writing the generated file fails.
+/// when any tracked SPA source file or directory is strictly newer than
+/// `dist_dir/index.html`, when `dist_dir/index.html` references missing local
+/// `/assets/...` files or omits a `/assets/*.js` script, or when reading inputs
+/// / writing the generated file fails.
 pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, String> {
     let mut watch_paths = Vec::new();
     watch_paths.push(config.dist_dir.clone());
     for source in &config.source_paths {
         watch_paths.push(source.clone());
         if source.is_dir() {
-            collect_files_sorted(source, &mut watch_paths)?;
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            collect_entries_sorted(source, &mut files, &mut dirs)?;
+            watch_paths.extend(dirs);
+            watch_paths.extend(files);
         }
     }
 
@@ -85,7 +91,9 @@ pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, S
     }
 
     let mut dist_files = Vec::new();
-    collect_files_sorted(&config.dist_dir, &mut dist_files)?;
+    let mut dist_dirs = Vec::new();
+    collect_entries_sorted(&config.dist_dir, &mut dist_files, &mut dist_dirs)?;
+    watch_paths.extend(dist_dirs);
     watch_paths.extend(dist_files.iter().cloned());
 
     if !config.skip_freshness_check {
@@ -94,6 +102,8 @@ pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, S
 
     let index_bytes = fs::read(&index_path)
         .map_err(|err| format!("failed to read {}: {err}", index_path.display()))?;
+    let index_html = std::str::from_utf8(&index_bytes)
+        .map_err(|err| format!("{} is not valid UTF-8: {err}", index_path.display()))?;
     let index_etag = strong_etag(&index_bytes);
 
     let mut assets: BTreeMap<String, (PathBuf, &'static str, String)> = BTreeMap::new();
@@ -115,6 +125,8 @@ pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, S
         let mime = mime_type_for(file);
         assets.insert(url_path, (file.clone(), mime, etag));
     }
+
+    validate_index_references(&index_path, index_html, &assets)?;
 
     let asset_paths: Vec<String> = assets.keys().cloned().collect();
     let canonical_index = canonical_or_self(&index_path);
@@ -157,24 +169,31 @@ pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, S
     })
 }
 
-/// Fail if any file inside `source_paths` is strictly newer than `index_path`.
+/// Fail if any file or directory inside `source_paths` is strictly newer than
+/// `index_path`.
+///
+/// Checking directory timestamps alongside file timestamps ensures deleting a
+/// source file inside a watched directory also invalidates the cached bundle.
 ///
 /// # Errors
-/// Returns a diagnostic naming the stale source file and rebuild command.
+/// Returns a diagnostic naming the stale source path and rebuild command, or
+/// when filesystem metadata cannot be read.
 fn verify_freshness(index_path: &Path, source_paths: &[PathBuf]) -> Result<(), String> {
     let index_mtime = file_mtime(index_path)?;
     for source in source_paths {
         if !source.exists() {
             continue;
         }
-        let mut files = Vec::new();
+        let mut entries = vec![source.clone()];
         if source.is_dir() {
-            collect_files_sorted(source, &mut files)?;
-        } else {
-            files.push(source.clone());
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            collect_entries_sorted(source, &mut files, &mut dirs)?;
+            entries.extend(dirs);
+            entries.extend(files);
         }
-        for file in files {
-            let source_mtime = file_mtime(&file)?;
+        for path in entries {
+            let source_mtime = file_mtime(&path)?;
             if source_mtime > index_mtime {
                 return Err(format!(
                     "stale local SPA build in {} ({} is newer than {}); run `{REBUILD_COMMAND}`",
@@ -182,7 +201,7 @@ fn verify_freshness(index_path: &Path, source_paths: &[PathBuf]) -> Result<(), S
                         .parent()
                         .unwrap_or_else(|| Path::new("."))
                         .display(),
-                    file.display(),
+                    path.display(),
                     index_path.display()
                 ));
             }
@@ -191,7 +210,74 @@ fn verify_freshness(index_path: &Path, source_paths: &[PathBuf]) -> Result<(), S
     Ok(())
 }
 
+/// Verify that `index_html` references at least one `/assets/*.js` script and
+/// that every local `/assets/...` `src` or `href` reference exists in `assets`.
+///
+/// # Errors
+/// Returns a diagnostic naming the missing asset or the missing module script.
+fn validate_index_references(
+    index_path: &Path,
+    index_html: &str,
+    assets: &BTreeMap<String, (PathBuf, &'static str, String)>,
+) -> Result<(), String> {
+    let refs = extract_local_asset_refs(index_html);
+    let mut saw_script = false;
+    for (attr, raw_path) in refs {
+        let clean = raw_path
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(raw_path.as_str());
+        if !assets.contains_key(clean) {
+            return Err(format!(
+                "SPA shell {} references missing asset {clean} ({attr}); run `{REBUILD_COMMAND}`",
+                index_path.display()
+            ));
+        }
+        if attr == "src"
+            && Path::new(clean).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")
+            })
+        {
+            saw_script = true;
+        }
+    }
+    if !saw_script {
+        return Err(format!(
+            "SPA shell {} does not reference any local /assets/*.js script; run `{REBUILD_COMMAND}`",
+            index_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Extract `(attribute, url_path)` pairs for local `/assets/...` `src` and
+/// `href` attributes in `html`.
+fn extract_local_asset_refs(html: &str) -> Vec<(&'static str, String)> {
+    let mut refs = Vec::new();
+    for attr in ["src", "href"] {
+        for quote in ['"', '\''] {
+            let needle = format!("{attr}={quote}");
+            let mut rest = html;
+            while let Some(pos) = rest.find(&needle) {
+                let after = &rest[pos + needle.len()..];
+                let Some(end) = after.find(quote) else {
+                    break;
+                };
+                let value = &after[..end];
+                if value.starts_with("/assets/") {
+                    refs.push((attr, value.to_owned()));
+                }
+                rest = &after[end + 1..];
+            }
+        }
+    }
+    refs
+}
+
 /// Write an empty generated module when clean server-only builds omit the SPA.
+///
+/// # Errors
+/// Returns a diagnostic if parent directory creation or writing `out_file` fails.
 fn write_empty_module(out_file: &Path) -> Result<(), String> {
     let contents = concat!(
         "// @generated by crates/wyrd/wyrd-server/build.rs; do not edit.\n",
@@ -208,6 +294,9 @@ fn write_empty_module(out_file: &Path) -> Result<(), String> {
 }
 
 /// Write `bytes` to `path`, creating parent directories when needed.
+///
+/// # Errors
+/// Returns a diagnostic if directory creation or writing `path` fails.
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -216,7 +305,10 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|err| format!("failed to write {}: {err}", path.display()))
 }
 
-/// Read a file's modification timestamp.
+/// Read a file or directory's modification timestamp.
+///
+/// # Errors
+/// Returns a diagnostic if `stat` fails or the platform cannot report mtime.
 fn file_mtime(path: &Path) -> Result<SystemTime, String> {
     let metadata =
         fs::metadata(path).map_err(|err| format!("failed to stat {}: {err}", path.display()))?;
@@ -225,8 +317,16 @@ fn file_mtime(path: &Path) -> Result<SystemTime, String> {
         .map_err(|err| format!("failed to read mtime for {}: {err}", path.display()))
 }
 
-/// Recursively collect all regular files under `dir` in deterministic sorted order.
-fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+/// Recursively collect all regular files and subdirectories under `dir` in
+/// deterministic sorted order.
+///
+/// # Errors
+/// Returns a diagnostic if listing `dir` or reading any directory entry fails.
+fn collect_entries_sorted(
+    dir: &Path,
+    files: &mut Vec<PathBuf>,
+    dirs: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let entries =
         fs::read_dir(dir).map_err(|err| format!("failed to list {}: {err}", dir.display()))?;
     let mut children = Vec::new();
@@ -238,9 +338,10 @@ fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
     children.sort();
     for child in children {
         if child.is_dir() {
-            collect_files_sorted(&child, out)?;
+            dirs.push(child.clone());
+            collect_entries_sorted(&child, files, dirs)?;
         } else if child.is_file() {
-            out.push(child);
+            files.push(child);
         }
     }
     Ok(())
@@ -260,6 +361,9 @@ fn should_skip_dist_entry(relative: &Path) -> bool {
 }
 
 /// Convert a relative filesystem path to a leading-slash URL path.
+///
+/// # Errors
+/// Returns a diagnostic if any path component is not valid UTF-8.
 fn format_url_path(relative: &Path) -> Result<String, String> {
     let mut segments = Vec::new();
     for component in relative.components() {
@@ -351,9 +455,10 @@ fn main() {
     let source_paths = vec![
         ui_dir.join("spa"),
         ui_dir.join("vite.spa.config.ts"),
-        ui_dir.join("spa.html"),
+        ui_dir.join("tsconfig.spa.json"),
         ui_dir.join("package.json"),
-        ui_dir.join("brand").join("tokens.css"),
+        ui_dir.join("brand"),
+        ui_dir.join("app").join("lib").join("onboarding.ts"),
     ];
     let config = SpaBuildConfig {
         dist_dir,

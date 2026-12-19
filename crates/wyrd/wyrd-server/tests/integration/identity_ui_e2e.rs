@@ -1276,14 +1276,27 @@ async fn board_ui_journey() {
         .filter(|f| !f.is_empty());
     let suite = std::env::var("WYRD_UI_BOARD_SUITE")
         .ok()
-        .unwrap_or_default();
-    let account_only = suite.eq_ignore_ascii_case("account")
-        || filter
-            .as_deref()
-            .is_some_and(|f| f.contains("Workspace shell keeps"));
-    let board_only = suite.eq_ignore_ascii_case("board");
+        .filter(|s| !s.is_empty());
+    let account_filter = filter
+        .as_deref()
+        .is_some_and(|f| f.contains("Workspace shell keeps"));
+    let (run_board, run_account) = match suite.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        Some("board") => {
+            assert!(
+                !account_filter,
+                "WYRD_UI_BOARD_SUITE=board conflicts with Account filter {filter:?}"
+            );
+            (true, false)
+        }
+        Some("account") => (false, true),
+        Some(other) => {
+            panic!("unknown WYRD_UI_BOARD_SUITE={other:?}; expected 'board' or 'account'")
+        }
+        None if account_filter => (false, true),
+        None => (true, true),
+    };
 
-    if !account_only {
+    if run_board {
         let host = format!("localhost:{}", free_port());
         let origin = format!("http://{host}");
         let mock = GithubAppMock::start().expect("the GitHub mock starts");
@@ -1356,7 +1369,7 @@ async fn board_ui_journey() {
         srv.shutdown().await.expect("server shuts down");
     }
 
-    if !board_only {
+    if run_account {
         let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
         let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
         let account_origin = format!("http://{http_addr}");

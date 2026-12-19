@@ -2670,6 +2670,153 @@ fn assert_refused(status: StatusCode, body: &Value, expected: StatusCode, code: 
     assert_eq!(response_code(body), code, "stable code: {body}");
 }
 
+/// One published cookie-free administrator command: `method` on `url` with
+/// `token` in the named header, as `curl -H "<header>: Bearer $TOKEN"` sends
+/// it, returning the status and JSON body.
+///
+/// # Panics
+/// Panics when the request cannot be sent.
+async fn published_command(
+    http: &reqwest::Client,
+    header: &str,
+    token: &str,
+    method: Method,
+    url: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let mut request = http
+        .request(method, url)
+        .header(header, format!("Bearer {token}"));
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().await.expect("command reaches the server");
+    let status = response.status();
+    let body = response.json().await.unwrap_or(Value::Null);
+    (status, body)
+}
+
+/// The four cookie-free OIDC commands in `operate/add-people.mdx` work as
+/// published against a real listener.
+///
+/// The administrator's API key prints a token through
+/// `wyrd auth access-token`. Sent as `X-Wyrd-Access-Token: Bearer`, it reads
+/// the callback URL, stages the documented Keycloak candidate, begins and
+/// completes the candidate test with a real sign-in, and activates the
+/// connection with the key as recovery credential. The same token in
+/// `Authorization: Bearer` is refused by every command and stages nothing.
+///
+/// # Panics
+/// Panics when a published command fails, or an `Authorization` request is
+/// accepted or changes the tenant's connections.
+#[tokio::test]
+#[ignore = "requires the Keycloak and Dex identity lane"]
+async fn published_oidc_admin_commands() {
+    let srv = WyrdTestServerBuilder::default()
+        .start_bound()
+        .await
+        .expect("bound server starts");
+    let base = srv
+        .base_url()
+        .expect("bound server exposes a base URL")
+        .to_owned();
+    let admin = tenant_admin(&srv, srv.data_tenant_id(), "published-commands-admin").await;
+    let home = tempfile::tempdir().expect("CLI home");
+    let home_path = home.path().display().to_string();
+    let printed = wyrd_cli(
+        vec!["auth".to_owned(), "access-token".to_owned()],
+        &[
+            ("WYRD_SERVER_URL", base.clone()),
+            ("WYRD_API_KEY", admin.api_key.expose_secret().to_owned()),
+            ("WYRD_CONFIG_HOME", home_path.clone()),
+            ("HOME", home_path),
+        ],
+    )
+    .await;
+    assert_cli_succeeded(&printed, "wyrd auth access-token prints a token");
+    let token = String::from_utf8(printed.stdout).expect("token is UTF-8");
+    let token = token.trim();
+    let tenant_api = format!("{base}/v1/tenants/{}", admin.slug);
+    let (connections, candidate, test, activate) = (
+        format!("{tenant_api}/identity/oidc/connections"),
+        format!("{tenant_api}/identity/oidc/candidate"),
+        format!("{tenant_api}/identity/oidc/candidate/test"),
+        format!("{tenant_api}/identity/oidc/candidate/activate"),
+    );
+    let connection = serde_json::json!({
+        "issuer": keycloak_issuer(),
+        "client_id": PUBLIC_HUMAN_CLIENT,
+        "client_auth": "Public",
+        "claim_mapping": { "subject": "sub", "email": "email" },
+    });
+    let test_body = serde_json::json!({ "expected_revision": 1 });
+    let activate_body = activation(1, &admin.api_key);
+    let http = reqwest::Client::new();
+
+    // The unsupported header reaches none of the four commands.
+    for (method, url, body) in [
+        (Method::GET, &connections, None),
+        (Method::PUT, &candidate, Some(&connection)),
+        (Method::POST, &test, Some(&test_body)),
+        (Method::POST, &activate, Some(&activate_body)),
+    ] {
+        let (status, body) =
+            published_command(&http, "authorization", token, method, url, body).await;
+        assert_refused(
+            status,
+            &body,
+            StatusCode::UNAUTHORIZED,
+            "WYRD_AUTH_401_UNAUTHENTICATED",
+        );
+    }
+
+    // 1. Get the callback URL.
+    let access = "x-wyrd-access-token";
+    let (status, listed) =
+        published_command(&http, access, token, Method::GET, &connections, None).await;
+    assert_eq!(status, StatusCode::OK, "lists: {listed}");
+    assert_eq!(
+        listed,
+        serde_json::json!({
+            "active": null,
+            "candidate": null,
+            "callback_url": format!("{PUBLIC_ORIGIN}/auth/callback"),
+        }),
+        "the refused stage left no candidate"
+    );
+    // 3. Stage the connection.
+    let (status, staged) = published_command(
+        &http,
+        access,
+        token,
+        Method::PUT,
+        &candidate,
+        Some(&connection),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "stages: {staged}");
+    assert_eq!(staged["state"], "Candidate");
+    assert_eq!(staged["revision"], 1);
+    // 4. Test it with a real sign-in.
+    let (status, begun) =
+        published_command(&http, access, token, Method::POST, &test, Some(&test_body)).await;
+    assert_eq!(status, StatusCode::OK, "test begins: {begun}");
+    assert_test_completion(&finish_test_sign_in(&srv, &begun).await);
+    // 5. Activate it.
+    let (status, active) = published_command(
+        &http,
+        access,
+        token,
+        Method::POST,
+        &activate,
+        Some(&activate_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "activates: {active}");
+    assert_eq!(active["state"], "Active");
+    srv.shutdown().await.expect("shutdown");
+}
+
 /// Tenant human connection administration across two tenants, one issuer.
 ///
 /// Tenant A and tenant B each configure the same Keycloak issuer through the

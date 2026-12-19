@@ -425,3 +425,46 @@ Mutation check: reverting the private layer, the selected-route check, or restor
 | `mise run fmt:check`; `cargo clippy --locked -p wyrd-spec -p wyrd-client -p wyrd-auth -p wyrd-server -p wyrd-testing --all-targets -- -D warnings`; `git diff --check` | clean |
 
 The 9 server failures are the recorded non-TASK-001 set: `console_permission_catalog`, `console_delivery_permissions` (no `/access/permissions`, TASK-002/005), `console_overview_owner_costs` (later task), `console_deep_link` (SPA), `local_publication_downloads_redeem_under_verifier_read` (TASK-002 split, above), MCP catalog drift (`unknown Wyrd MCP tool: verification.execute`) in `bifrost_targets_refuse_all_verifier_work`, `direct_target_runs_only_direct_work`, `worker_target_runs_only_queued_work`, and `console_configured_origin` without its `WYRD_PUBLIC_URL` wrapper (passes with it).
+
+## Remediation evidence · TASK-001-R1 closure (Worker 2)
+
+Uncommitted working tree on `spike/platform-console` over `2115f444e` (correction range `4c3a7b885..2115f444e` plus this tree). This tree adds two server journeys and fixes one readiness race in the gateway probe; no production code, migration or `architecture/` edit. Postgres through `scripts/postgres/with-test-postgres.sh` after `db:migrate:all:inner`; identity journeys also under `scripts/identity/with-identity-providers.sh` with `WYRD_PUBLIC_URL=http://test-tenant-1.wyrd.test`. SDKs rebuilt with `mise run py:setup` and `mise run ts:build` before their journeys.
+
+| Finding | Changed owner | Exercised consumer and observation | Command · result |
+|---|---|---|---|
+| FIND-001-1 | `sdks/wyrd-sdk-rust/tests/integration/`: `Deployment::tenant_url`, `binding_status`, `Assistant::verify_over_http`, `enqueue_as`/`enqueue_response`, `verifier_orchestration::http`, `rum::Reader`, and the sibling raw requests (`0cfb4fdfb`); provider mocks (`/v1/chat/completions`) untouched as external protocol | Valid tenant lists tables and reaches the timeline; another tenant refused; direct verify reaches the mounted handler with trace attribution; binding, execution, enqueue, RUM, upload and JEV requests reach their handlers; fresh access token succeeds before the expired one is refused | `wyrd-ai --test integration -P journey --run-ignored=all` with `action_timeline::another_tenant_cannot_read_the_timeline`, `verify_in_real_time::{judge_call_without_a_run_joins_the_callers_trace_attributed_to_the_card, grouped_support_resumes, grouped_coding_uses_declared_sources, unfitted_baseline_is_skipped_on_schedule}`, `durable_verifier_work::queued_acceptance_survives_response_loss`, `verifier_orchestration::conditions_and_collections_preserve_missing_evidence`, `gateway_jev::{jev_registration_refuses_policies_no_local_graph_can_check, jev_all_policy_is_corrected_while_authoring}`, `rum::a_deep_link_reads_its_application_once`, `scheduled_drift_alerts_operator::scheduled_binding_rejects_redundant_inputs`, `verifier_building_blocks::file_inputs_use_shared_uploads` · 12/12. Identity lane `signed_in_development::saved_login_completes_the_workflow_past_token_expiry` · 1/1 |
+| FIND-001-2 | see Worker 1 table | `pg_router_smoke::console_private_responses`, `console_resource_miss` | Worker 1 run above |
+| FIND-001-3 | see Worker 1 table | `write_read::native_ingest_checks_the_selected_workspace` | Worker 1 run above |
+| FIND-001-4 | see Worker 1 table | `auth::tests::*` recovery set | Worker 1 run above |
+| FIND-001-5 | see Worker 1 table | `console_cold_authority_routes_only_its_consumers`, `cold_native_ingest_reads_no_directory` | Worker 1 run above |
+| FIND-001-6 | `docs/.../operate/add-people.mdx` (four commands use `X-Wyrd-Access-Token: Bearer $TOKEN`, `0cfb4fdfb`); `docs/public/llms-full.txt` regenerated (4 corrected commands, 0 `Authorization: Bearer $TOKEN`). New journey `identity_e2e::published_oidc_admin_commands` | Real listener, token printed by `wyrd auth access-token` from the admin key. First the four commands with only `Authorization: Bearer` → each `401 WYRD_AUTH_401_UNAUTHENTICATED`; then with the documented header: list returns exactly `{"active":null,"candidate":null,"callback_url":"http://test-tenant-1.wyrd.test/auth/callback"}` (nothing staged by the refusals), stage → `Candidate` revision 1, test → authorization URL completed by a real Keycloak sign-in, activate with the key as recovery → `Active` | Identity lane `wyrd-server --test integration --run-ignored=all -E 'test(=identity_e2e::published_oidc_admin_commands)'` · 1/1; `docs:check`, `codegen:check` · pass |
+| FIND-001-7 | `scripts/server/test-sdk-transport.py` gateway mode (`0cfb4fdfb`, `0a235befd`); this tree: `native_health` repeats while the sentinel reports NOT_SERVING (fixture readiness settles ~6 s after start; every attempt still asserts h2 200, `application/grpc`, no status in initial headers, `grpc-status: 0` trailer) and requires SERVING within 30 s. New `pg_router_smoke::gateway_stream_disconnect_releases_its_query`; the direct test's body is now the shared `assert_stream_disconnect_releases` | Gateway: Caddy 2.11.9 public `https://127.0.0.1:18443` (h1/h2, JSON access log) → verified encrypted hop `:18445` (`tls_trust_pool` = test CA, `versions 2`) → loopback h2c gRPC / HTTP to the fixture; `:18446` is the untrusted upstream. Observed: h2 ALPN; loopback and verified upstream 200, untrusted 502; native `Health/Check` grpc-status 0 with terminal trailers; Python, TypeScript and Rust each appended and read back their independent values with `WYRD_SERVER_URL=https://127.0.0.1:18443`, no `WYRD_GRPC_URL`, each adding logged HTTP/2 gRPC requests at the public listener. Streaming (observations 4–6): Caddy at `https://localhost:<port>` with `reverse_proxy <loopback server> { flush_interval -1 }`, client trusting only the gateway certificate; parked query delivers a non-empty first chunk with 1 active query; disconnect releases `(active_queries, reserved_memory_bytes)` equal to the drained control; access log shows both POSTs to `/v1/tenants/<slug>/query` over HTTP/2.0, status 200, non-empty size | `test-sdk-transport.py gateway` · exit 0. `test-sdk-transport.py` (local) · exit 0, 9/9. `wyrd-server --test integration --run-ignored=all -E 'test(=pg_router_smoke::public_stream_disconnect_releases_its_query) \| test(=pg_router_smoke::gateway_stream_disconnect_releases_its_query)'` · 2/2 |
+| FIND-001-8 | see Worker 1 table | `scoped_callers_finish_while_recording_is_held` | Worker 1 run above |
+| FIND-001-9 | see Worker 1 table | `local_publication_downloads_follow_the_tenant_route` | Worker 1 run above |
+| FIND-001-10 | see Worker 1 table | `console_restricted_bifrost_bearer` | Worker 1 run above |
+| FIND-001-11 | gates below | — | — |
+
+**Wait accounting.** This tree adds or moves no PostgreSQL, Scribe, object-storage or Vault wait: the changes are tests and a test script. Worker 1's accounting above stands.
+
+**Gates (FIND-001-11).**
+
+| Gate | Result |
+|---|---|
+| `mise run fmt:check` | pass (after `cargo fmt` of the two new journeys) |
+| `mise run lints` (workspace all-features all-targets, then shipped `wyrd-server` at release features) | pass |
+| `mise run check:deps` | pass |
+| `mise run check:tenant-isolation` | pass |
+| `mise run py:format:check`; `py:lints`; `py:typecheck` | pass; pass; pass |
+| `mise run ts:format:check`; `ts:lints`; `ts:napi:check` | pass; pass; pass |
+| `ts:typecheck` | the four `tsc --noEmit` steps pass. The task's `ts:build:testing` dependency failed with `No space left on device`; the testing addon was not rebuilt, and its committed `native.d.cts` is unchanged |
+| `mise run ui:check` | pass, 49 files / 306 tests |
+| `mise run codegen:check` | pass |
+| `mise run docs:check` | pass, 52 pages, a11y AA |
+| `mise run check:examples` | pass |
+| `test:examples` | `mise run test:examples` failed at link with `ld: write() failed, errno=28` (disk). Equivalent: `build:server`, then `cargo nextest run --locked -p wyrd-rust-examples -P journey --run-ignored=all --test <t>` for each of the 7 targets, deleting each binary after its run · 10/10 (author_in_code 1, finance_release 4, refund_agent 1, scheduled_check 1, setup_check 1, support_agent 1, track_an_experiment 1) |
+| `git diff --check` | clean |
+
+**Limitations.**
+- No lane runs the new gateway streaming journey: it is `#[ignore]`d because neither `mise.toml` `[tools]` nor CI provisions Caddy. The same is true of `test-sdk-transport.py gateway`.
+- `mise run test:examples` and `mise run ts:typecheck` did not complete as single commands on this host; see the equivalents above.
+- The server failures listed in the Worker 1 section are still red.

@@ -143,12 +143,13 @@ impl CredentialsFile {
     /// the token, and `origin` issued it.
     ///
     /// Any other key, a token another key was exchanged for (the key was
-    /// replaced in place), another issuing origin, an unsafe or unreadable
+    /// replaced in place), an origin-bearing entry missing its issuing key
+    /// digest, another issuing origin, an unsafe or unreadable
     /// file, or no cached token yields `None`, so a token and its route are
     /// only ever reused by the key and origin they were issued for. An entry
-    /// that names no issuing key digest or origin, written before both were
-    /// kept, yields its token with no route: a refusal of it re-exchanges.
-    /// Freshness is the caller's decision.
+    /// that names neither an issuing key digest nor an origin, written before
+    /// both were kept, yields its token with no route: a refusal of it
+    /// re-exchanges. Freshness is the caller's decision.
     pub(crate) fn cached_api_key_token(
         &self,
         api_key: &SecretString,
@@ -164,6 +165,7 @@ impl CredentialsFile {
             profile.access_origin.as_deref(),
         ) {
             (Some(digest), _) if digest != key_digest(api_key) => return None,
+            (None, Some(_)) => return None,
             (_, Some(issuer)) if issuer != origin => return None,
             (Some(_), Some(_)) => profile.access_tenant,
             _ => None,

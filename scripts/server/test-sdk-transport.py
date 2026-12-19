@@ -10,7 +10,7 @@ import sys
 import tempfile
 from http.client import HTTPSConnection
 from pathlib import Path
-from time import sleep
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -213,32 +213,47 @@ https://127.0.0.1:18445 {{
 
 
 def native_health(ca: Path, home: Path) -> None:
-    """Call `grpc.health.v1.Health/Check` through the public gateway over HTTP/2."""
+    """Call `grpc.health.v1.Health/Check` through the public gateway over HTTP/2.
+
+    Every attempt must complete as native gRPC with its trailers. The sentinel
+    reports NOT_SERVING until the fixture's readiness checks first pass, so
+    the call repeats until it reports SERVING.
+    """
     service = b"wyrd.v1.HealthSentinel"
     message = b"\x0a" + bytes([len(service)]) + service
     request = home / "health.req"
     request.write_bytes(b"\x00" + len(message).to_bytes(4, "big") + message)
     headers, body = home / "health.headers", home / "health.body"
-    subprocess.run(
-        [
-            "curl", "--http2", "--silent", "--show-error", "--fail",
-            "--cacert", str(ca), "--max-time", "10",
-            "-H", "content-type: application/grpc", "-H", "te: trailers",
-            "--data-binary", f"@{request}", "--dump-header", str(headers), "--output", str(body),
-            "https://127.0.0.1:18443/grpc.health.v1.Health/Check",
-        ],
-        check=True,
-    )  # fmt: skip
-    lines = [line.strip().lower() for line in headers.read_text().splitlines()]
-    assert "" in lines, lines
-    blank = lines.index("")
-    initial, trailers = lines[:blank], [line for line in lines[blank + 1 :] if line]
-    assert initial and initial[0].startswith("http/2 200"), initial
-    assert "content-type: application/grpc" in initial, initial
-    assert not any(line.startswith("grpc-status:") for line in initial), initial
-    # Trailers follow the body: a buffering or h1-downgrading proxy drops them.
-    assert "grpc-status: 0" in trailers, trailers
-    assert body.read_bytes() == b"\x00\x00\x00\x00\x02\x08\x01", body.read_bytes()
+    serving, not_serving = (
+        b"\x00\x00\x00\x00\x02\x08\x01",
+        b"\x00\x00\x00\x00\x02\x08\x02",
+    )
+    deadline = monotonic() + 30
+    while True:
+        subprocess.run(
+            [
+                "curl", "--http2", "--silent", "--show-error", "--fail",
+                "--cacert", str(ca), "--max-time", "10",
+                "-H", "content-type: application/grpc", "-H", "te: trailers",
+                "--data-binary", f"@{request}", "--dump-header", str(headers), "--output", str(body),
+                "https://127.0.0.1:18443/grpc.health.v1.Health/Check",
+            ],
+            check=True,
+        )  # fmt: skip
+        lines = [line.strip().lower() for line in headers.read_text().splitlines()]
+        assert "" in lines, lines
+        blank = lines.index("")
+        initial, trailers = lines[:blank], [line for line in lines[blank + 1 :] if line]
+        assert initial and initial[0].startswith("http/2 200"), initial
+        assert "content-type: application/grpc" in initial, initial
+        assert not any(line.startswith("grpc-status:") for line in initial), initial
+        # Trailers follow the body: a buffering or h1-downgrading proxy drops them.
+        assert "grpc-status: 0" in trailers, trailers
+        status = body.read_bytes()
+        if status != not_serving or monotonic() > deadline:
+            break
+        sleep(0.25)
+    assert status == serving, status
 
 
 def gateway_rpcs(access_log: Path) -> int:

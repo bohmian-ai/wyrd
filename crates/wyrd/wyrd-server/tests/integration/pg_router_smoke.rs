@@ -2754,17 +2754,169 @@ async fn console_configured_origin() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn public_stream_disconnect_releases_its_query() {
     let server = WyrdTestServer::start_bound().await.expect("server");
-    let user = server
-        .bootstrap_user("stream-reader", &["admin"])
-        .await
-        .expect("user");
     let url = format!(
         "{}/v1/tenants/{}/query",
         server.base_url().expect("origin"),
         server.pg_fixture().tenant_slug()
     );
+    assert_stream_disconnect_releases(&server, &url, &reqwest::Client::new()).await;
+    server.shutdown().await.expect("shutdown");
+}
+
+/// The same parked stream, disconnect and drained control as
+/// [`public_stream_disconnect_releases_its_query`], with the client on the
+/// public side of a real Caddy HTTPS gateway: TLS terminates at Caddy, which
+/// forwards to the server's loopback listener with response buffering off
+/// (`flush_interval -1`), the deployment shape for the same-host proxy.
+///
+/// The client trusts only the gateway's certificate. Caddy's access log
+/// shows both streams crossed the public listener over HTTP/2.
+///
+/// # Panics
+/// Panics when Caddy is not on `PATH`, the gateway does not start, a stream
+/// misbehaves as in the direct test, or the access log lacks either stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires caddy on PATH; run with --run-ignored=all"]
+async fn gateway_stream_disconnect_releases_its_query() {
+    let server = WyrdTestServer::start_bound().await.expect("server");
+    let upstream = server.base_url().expect("origin").to_owned();
+    let identity =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("identity");
+    let home = tempfile::tempdir().expect("gateway home");
+    let (cert, key, log) = (
+        home.path().join("gateway.crt"),
+        home.path().join("gateway.key"),
+        home.path().join("access.log"),
+    );
+    std::fs::write(&cert, identity.cert.pem()).expect("gateway.crt");
+    std::fs::write(&key, identity.signing_key.serialize_pem()).expect("gateway.key");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|probe| probe.local_addr())
+        .expect("free port")
+        .port();
+    let config = home.path().join("Caddyfile");
+    std::fs::write(
+        &config,
+        format!(
+            "{{
+    admin off
+    auto_https off
+    servers {{
+        protocols h1 h2
+    }}
+}}
+https://localhost:{port} {{
+    bind 127.0.0.1
+    tls {cert} {key}
+    log {{
+        output file {log}
+        format json
+    }}
+    reverse_proxy {upstream} {{
+        flush_interval -1
+    }}
+}}
+",
+            cert = cert.display(),
+            key = key.display(),
+            log = log.display(),
+        ),
+    )
+    .expect("Caddyfile");
+    let mut caddy = Gateway(
+        std::process::Command::new("caddy")
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(&config)
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .spawn()
+            .expect("caddy starts"),
+    );
+    let public = format!("https://localhost:{port}");
+    let http = reqwest::Client::builder()
+        .tls_certs_only([
+            reqwest::Certificate::from_pem(identity.cert.pem().as_bytes()).expect("trust root"),
+        ])
+        .resolve("localhost", ([127, 0, 0, 1], port).into())
+        .build()
+        .expect("gateway client");
+    let ready = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match http.get(format!("{public}/healthz")).send().await {
+            Ok(response) if response.status() == StatusCode::OK => break,
+            _ if tokio::time::Instant::now() < ready => {
+                assert!(
+                    caddy.0.try_wait().expect("caddy status").is_none(),
+                    "caddy exited before serving"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            other => panic!("the gateway never served /healthz: {other:?}"),
+        }
+    }
+    let path = format!("/v1/tenants/{}/query", server.pg_fixture().tenant_slug());
+    assert_stream_disconnect_releases(&server, &format!("{public}{path}"), &http).await;
+    let logged = || -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|entry| entry["request"]["uri"] == path.as_str())
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while logged().len() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let streams = logged();
+    assert_eq!(
+        streams.len(),
+        2,
+        "both streams crossed the gateway: {streams:?}"
+    );
+    for entry in &streams {
+        assert_eq!(entry["request"]["method"], "POST", "{entry}");
+        assert_eq!(entry["request"]["proto"], "HTTP/2.0", "{entry}");
+        assert_eq!(entry["status"], 200, "{entry}");
+        assert!(
+            entry["size"].as_u64().is_some_and(|size| size > 0),
+            "{entry}"
+        );
+    }
+    drop(caddy);
+    server.shutdown().await.expect("shutdown");
+}
+
+/// A running Caddy process, stopped when the test ends, including by panic.
+struct Gateway(std::process::Child);
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Run one drained and one abandoned query stream against `url` with `http`
+/// and assert the abandoned stream settles exactly like the drained one.
+///
+/// Each stream parks the query after its first batch, so the first chunk must
+/// reach the client while the query is still admitted. The drained control
+/// resumes and reads to the end; the abandoned stream drops its response.
+///
+/// # Panics
+/// Panics when no chunk arrives before completion, the parked query is not
+/// the only active one, or either query is still admitted afterwards.
+async fn assert_stream_disconnect_releases(
+    server: &WyrdTestServer,
+    url: &str,
+    http: &reqwest::Client,
+) {
+    let user = server
+        .bootstrap_user("stream-reader", &["admin"])
+        .await
+        .expect("user");
     let bearer = format!("Bearer {}", user.jwt().expect("jwt"));
-    let http = reqwest::Client::new();
     let active = || {
         server
             .oracle_runtime_inspection()
@@ -2775,7 +2927,7 @@ async fn public_stream_disconnect_releases_its_query() {
     for drained in [true, false] {
         let park = server.park_next_query_after_rows().expect("park");
         let mut response = http
-            .post(&url)
+            .post(url)
             .header("x-wyrd-access-token", &bearer)
             .json(&serde_json::json!({"sql":"SELECT COUNT(*) AS n FROM bifrost.verification.results","params":[],"profile":false}))
             .send()
@@ -2814,7 +2966,6 @@ async fn public_stream_disconnect_releases_its_query() {
         abandoned, drained,
         "an abandoned stream settles like a drained one"
     );
-    server.shutdown().await.expect("shutdown");
 }
 
 /// HTML negotiation must preserve the protected API, binary query stream and their refusals.

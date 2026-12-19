@@ -2376,6 +2376,56 @@ mod tests {
         );
     }
 
+    /// Replacing `[default].api_key` in place on the same origin inside a
+    /// previous-revision cache entry that names `access_origin` without
+    /// `access_key_sha256` never reuses the prior key's bearer or route.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the client reuses the unattributed bearer or sends a
+    /// product request before exchanging the replacement key.
+    #[tokio::test]
+    async fn previous_revision_origin_cache_without_key_digest_reexchanges_on_same_origin() {
+        use sha2::Digest as _;
+
+        let dir = credentials_dir();
+        let path = dir.path().join("credentials.toml");
+        let (base_url, seen) = spawn_routes(Exchange::Grants, Discovery::RefusesRestored).await;
+        let config = config_for(base_url.clone(), TokenCacheMode::Disk);
+        let file = Some(CredentialsFile::at(dir.path().to_path_buf()));
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        std::fs::write(
+            &path,
+            format!(
+                "[default]\napi_key = \"rotated-key\"\naccess_token = \"old-access\"\naccess_expires_at = \"{future}\"\naccess_origin = \"{base_url}\"\naccess_tenant = \"acme\"\n"
+            ),
+        )
+        .expect("write previous-revision credentials");
+        let rotated = AuthMiddleware::new_with_credentials(
+            &config,
+            ResolvedCredential::ApiKey("rotated-key".to_owned().into()),
+            file,
+        )
+        .expect("middleware builds");
+        product_read(&base_url, &rotated)
+            .await
+            .expect("the replacement key exchanges");
+        assert_eq!(
+            recorded(&seen),
+            [
+                "POST /auth/token",
+                "GET /v1/tenants/acme/cards/inventory replacement-access"
+            ],
+            "an origin-bearing cache entry without access_key_sha256 must not reuse old-access"
+        );
+        let rebound = std::fs::read_to_string(&path).expect("read credentials");
+        let digest = hex::encode(sha2::Sha256::digest(b"rotated-key"));
+        assert!(
+            rebound.contains(&format!("access_key_sha256 = \"{digest}\"")),
+            "{rebound}"
+        );
+    }
+
     /// A restored incomplete cache entry whose locally fresh token the
     /// server refuses recovers through one re-exchange of the still-valid
     /// key, shared by concurrent callers, and every caller then receives the

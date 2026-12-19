@@ -25,6 +25,7 @@ use wyrd_capacity::release_server::{LocalServer, metrics_port};
 use super::QueryTiming;
 use super::work_diagnostics::{
     EvidenceStatus, RepetitionWorkEvidence, TerminalOutcome, WorkCounts, WorkDiagnosticsReport,
+    fmt_opt_u64,
 };
 
 /// Filename written beside `work_diagnostics.json` in the profiles directory.
@@ -1671,7 +1672,7 @@ pub fn write_work_and_memory_json(
 }
 
 /// Formats an optional byte count with MiB/GiB readability or `"unavailable"`.
-fn fmt_bytes_opt(bytes: Option<u64>) -> String {
+pub(crate) fn fmt_bytes_opt(bytes: Option<u64>) -> String {
     match bytes {
         None => "unavailable".to_owned(),
         Some(0) => "0 B".to_owned(),
@@ -1679,11 +1680,6 @@ fn fmt_bytes_opt(bytes: Option<u64>) -> String {
         Some(b) if b >= (1 << 20) => format!("{:.2} MiB ({b} B)", b as f64 / (1_u64 << 20) as f64),
         Some(b) => format!("{b} B"),
     }
-}
-
-/// Formats an optional counter without coercing `None` to `0`.
-fn fmt_opt_u64(value: Option<u64>) -> String {
-    value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
 /// Formats an optional latency in ms with one decimal place.

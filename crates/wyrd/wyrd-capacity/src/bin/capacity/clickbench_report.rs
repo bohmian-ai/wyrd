@@ -661,20 +661,37 @@ pub(super) fn sorted_rows_match(a: &[Vec<String>], b: &[Vec<String>]) -> bool {
 }
 
 /// Shared inputs for rendering ClickBench JSON and Markdown reports.
-pub(super) struct ReportContext<'a> {
-    pub(super) host: &'a Host,
-    pub(super) commit: &'a str,
-    pub(super) dirty: bool,
-    pub(super) config: &'a ClickBenchConfig,
-    pub(super) load: &'a LoadMetrics,
-    pub(super) timings: &'a [QueryTiming],
-    pub(super) profile_note: &'a ProfileNote,
-    pub(super) verified: bool,
-    pub(super) failures: &'a [String],
+pub(crate) struct ReportContext<'a> {
+    pub(crate) host: &'a Host,
+    pub(crate) commit: &'a str,
+    pub(crate) dirty: bool,
+    pub(crate) config: &'a ClickBenchConfig,
+    pub(crate) load: &'a LoadMetrics,
+    pub(crate) timings: &'a [QueryTiming],
+    pub(crate) profile_note: &'a ProfileNote,
+    pub(crate) verified: bool,
+    pub(crate) failures: &'a [String],
+}
+
+/// Reads the current git HEAD SHA and dirty status.
+pub(super) fn git_revision(root: &Path) -> Result<(String, bool), String> {
+    let head = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--short=10", "HEAD"])
+        .output()
+        .map_err(|error| format!("git rev-parse: {error}"))?;
+    let commit = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    let status = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["status", "--porcelain"])
+        .output()
+        .map_err(|error| format!("git status: {error}"))?;
+    let dirty = !status.stdout.is_empty();
+    Ok((commit, dirty))
 }
 
 /// Converts bytes to GiB as `f64`.
-pub(super) fn to_gib(bytes: u64) -> f64 {
+pub(crate) fn to_gib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
@@ -718,7 +735,7 @@ pub(super) fn merge_work_diagnostics_rss(
 }
 
 /// Builds the ClickBench-compatible JSON result document.
-pub(super) fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
+pub(crate) fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
     let mut matrix: Vec<Vec<Option<f64>>> = vec![vec![None; ctx.config.runs]; TOTAL_QUERIES];
     let mut query_rss: Vec<Option<QueryRssMetrics>> = vec![None; TOTAL_QUERIES];
     let mut server_current_rss_bytes: Option<u64> = None;
@@ -790,7 +807,8 @@ pub(super) fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson
             total_vortex_objects: ctx.load.total_vortex_objects,
             verified: ctx.verified,
             tuned: ctx.config.tuned,
-            profile_mode: ctx.config.profile.map(|m| format!("{m:?}").to_lowercase()),
+            profile_mode: (!ctx.config.mode.official_latency_eligible())
+                .then(|| ctx.config.mode.slug().to_owned()),
             profile_notes: ctx.profile_note.notes.clone(),
             server_current_rss_bytes,
             server_peak_rss_bytes,
@@ -846,10 +864,7 @@ pub(super) fn render_summary_markdown_with_diagnostics(
             work_schema_version: report.schema_version,
             commit: Some(ctx.commit.to_owned()),
             dirty: Some(ctx.dirty),
-            capture_mode: match ctx.config.profile {
-                Some(mode) => format!("profile:{mode:?}").to_lowercase(),
-                None => "diagnostics".to_owned(),
-            },
+            capture_mode: ctx.config.mode.slug().to_owned(),
             control_source: None,
         };
         build_work_and_memory_report(ctx.timings, report, mem, prov, None)
@@ -922,8 +937,14 @@ pub(super) fn render_summary_markdown_with_reports(
         ctx.config.runs.saturating_sub(1)
     );
     let _ = writeln!(out, "- **DataFusion verified:** {}", ctx.verified);
-    if let Some(mode) = ctx.config.profile {
+    if let Some(mode) = ctx.config.mode.profile_mode() {
         let _ = writeln!(out, "- **Profile mode:** `{mode:?}` (diagnostic)");
+    } else if !ctx.config.mode.official_latency_eligible() {
+        let _ = writeln!(
+            out,
+            "- **Measurement mode:** `{}` (diagnostic; not official latency eligible)",
+            ctx.config.mode.slug()
+        );
     }
     let _ = writeln!(out);
 
@@ -1031,7 +1052,6 @@ pub(super) fn render_diagnostics_console_table(
     for timing in timings {
         let best_ms = timing
             .best_hot_secs()
-            .or_else(|| timing.cold_secs())
             .map_or_else(|| "-".to_owned(), |s| format!("{:.1}", s * 1_000.0));
         let rep = timing
             .best_run_idx()
@@ -1131,7 +1151,7 @@ pub(super) fn publish_and_qualify(
 mod tests {
     use std::path::PathBuf;
 
-    use super::super::{ClickBenchRunMode, WorkDiagnosticsMode};
+    use super::super::{ClickBenchMode, ClickBenchRunMode};
     use super::*;
 
     #[test]
@@ -1322,8 +1342,9 @@ mod tests {
             verify: true,
             tuned: true,
             allow_dirty: false,
-            profile: None,
-            diagnostics: WorkDiagnosticsMode::Disabled,
+            mode: ClickBenchMode::Default,
+            run_id: None,
+            reuse_regime: None,
             control_diagnostics: None,
         };
         let host = Host {

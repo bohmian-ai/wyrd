@@ -1,0 +1,541 @@
+//! Unit tests for ClickBench runner parsing, exclusive measurement modes,
+//! immutable artifact pathing, request timing capture order, cancellation, and
+//! bulk partition streaming.
+
+use super::*;
+use arrow::array::{BinaryArray, Int16Array, Int64Array, UInt16Array};
+
+#[test]
+fn bundled_fixture_has_all_43_queries_targeting_hits() {
+    let queries = bundled_queries().expect("43 queries load");
+    assert_eq!(queries.len(), 43);
+    for (idx, sql) in queries.iter().enumerate() {
+        assert!(
+            sql.contains("FROM hits"),
+            "Q{idx} should reference `FROM hits`: {sql}"
+        );
+        let rewritten = rewrite_hits_sql(sql);
+        assert!(
+            rewritten.contains("FROM bifrost.datasets.hits"),
+            "Q{idx} rewrite failed: {rewritten}"
+        );
+    }
+}
+
+#[test]
+fn schema_normalization_converts_clickbench_types_for_iceberg() {
+    let raw = Schema::new(vec![
+        Field::new("WatchID", DataType::Int64, false),
+        Field::new("EventDate", DataType::UInt16, false),
+        Field::new("AdvEngineID", DataType::Int16, false),
+        Field::new("URL", DataType::Binary, false),
+    ]);
+    let normalized = Arc::new(normalize_hits_schema(&raw));
+    assert_eq!(normalized.field(0).data_type(), &DataType::Int64);
+    assert_eq!(normalized.field(1).data_type(), &DataType::Date32);
+    assert_eq!(normalized.field(2).data_type(), &DataType::Int32);
+    assert_eq!(normalized.field(3).data_type(), &DataType::Utf8);
+
+    let batch = RecordBatch::try_new(
+        Arc::new(raw),
+        vec![
+            Arc::new(Int64Array::from(vec![1_i64, 2])),
+            Arc::new(UInt16Array::from(vec![15_887_u16, 15_888])),
+            Arc::new(Int16Array::from(vec![0_i16, 7])),
+            Arc::new(BinaryArray::from_vec(vec![
+                b"https://example.com",
+                b"bad\xffutf8",
+            ])),
+        ],
+    )
+    .expect("raw batch builds");
+
+    let out = normalize_hits_batch(&batch, &normalized).expect("batch normalizes");
+    assert_eq!(out.num_rows(), 2);
+    let urls = out
+        .column(3)
+        .as_any()
+        .downcast_ref::<arrow::array::StringArray>()
+        .expect("URL is Utf8");
+    assert_eq!(urls.value(0), "https://example.com");
+    assert!(urls.value(1).starts_with("bad"));
+}
+
+#[test]
+fn parse_args_supports_flags_and_rejects_invalid_values() {
+    let args: Vec<String> = [
+        "--files",
+        "1",
+        "--queries",
+        "0,Q20,q42",
+        "--runs",
+        "2",
+        "--verify",
+        "--profile",
+        "cpu",
+        "--allow-dirty",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    let runner = ClickBenchRunner::parse_args(&args, Path::new(".")).expect("args parse");
+    assert_eq!(runner.config.files, 1);
+    assert_eq!(runner.config.queries, Some(vec![0, 20, 42]));
+    assert_eq!(runner.config.runs, 2);
+    assert!(runner.config.verify);
+    assert_eq!(runner.config.mode, ClickBenchMode::ProfileCpu);
+    assert!(!runner.config.mode.official_latency_eligible());
+    assert!(runner.config.allow_dirty);
+
+    let bad_files = vec!["--files".to_owned(), "0".to_owned()];
+    assert!(ClickBenchRunner::parse_args(&bad_files, Path::new(".")).is_err());
+
+    let bad_query = vec!["--queries".to_owned(), "43".to_owned()];
+    assert!(ClickBenchRunner::parse_args(&bad_query, Path::new(".")).is_err());
+
+    let load_only_ok: Vec<String> = ["--keep-state", "/tmp/cb-state", "--load-only"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    let load_only_runner =
+        ClickBenchRunner::parse_args(&load_only_ok, Path::new(".")).expect("load-only parses");
+    assert_eq!(
+        load_only_runner.config.run_mode,
+        ClickBenchRunMode::LoadOnly
+    );
+    assert_eq!(
+        load_only_runner.config.keep_state,
+        Some(PathBuf::from("/tmp/cb-state"))
+    );
+
+    let load_only_without_keep = vec!["--load-only".to_owned()];
+    assert!(ClickBenchRunner::parse_args(&load_only_without_keep, Path::new(".")).is_err());
+
+    let load_only_with_reuse: Vec<String> = ["--reuse-state", "/tmp/cb-state", "--load-only"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        ClickBenchRunner::parse_args(&load_only_with_reuse, Path::new(".")).err(),
+        Some("--load-only and --reuse-state cannot be used together".to_owned())
+    );
+}
+
+/// Verifies every exclusive ClickBench mode parses cleanly, reports exact
+/// official-latency eligibility, and rejects `--profile both`, bare
+/// `--profile`, conflicting mode combinations, and query diagnostics in
+/// `--load-only` mode.
+#[test]
+fn exclusive_measurement_modes_reject_both_conflicts_and_load_only_diagnostics() {
+    let parse = |items: &[&str]| {
+        let args: Vec<String> = items.iter().map(|s| (*s).to_owned()).collect();
+        ClickBenchRunner::parse_args(&args, Path::new("."))
+    };
+
+    assert_eq!(
+        parse(&[]).expect("default").config.mode,
+        ClickBenchMode::Default
+    );
+    assert!(
+        parse(&[])
+            .expect("default")
+            .config
+            .mode
+            .official_latency_eligible()
+    );
+
+    for (flags, expected) in [
+        (&["--diagnostics"][..], ClickBenchMode::Diagnostics),
+        (&["--profile", "cpu"][..], ClickBenchMode::ProfileCpu),
+        (&["--profile", "heap"][..], ClickBenchMode::ProfileHeap),
+        (&["--allocations"][..], ClickBenchMode::Allocations),
+        (&["--hardware"][..], ClickBenchMode::Hardware),
+    ] {
+        let runner = parse(flags).expect("single mode parses");
+        assert_eq!(runner.config.mode, expected);
+        assert!(!runner.config.mode.official_latency_eligible());
+    }
+
+    // Reject `--profile both` and bare `--profile`.
+    let both_err = parse(&["--profile", "both"]).expect_err("profile both rejected");
+    assert!(both_err.contains("both"), "{both_err}");
+    let bare_err = parse(&["--profile"]).expect_err("bare profile rejected");
+    assert!(bare_err.contains("explicit mode"), "{bare_err}");
+
+    // Reject conflicting mode combinations.
+    for combo in [
+        &["--diagnostics", "--profile", "cpu"][..],
+        &["--diagnostics", "--profile", "heap"][..],
+        &["--diagnostics", "--allocations"][..],
+        &["--diagnostics", "--hardware"][..],
+        &["--profile", "cpu", "--profile", "heap"][..],
+        &["--profile", "cpu", "--allocations"][..],
+        &["--profile", "cpu", "--hardware"][..],
+        &["--profile", "heap", "--allocations"][..],
+        &["--profile", "heap", "--hardware"][..],
+        &["--allocations", "--hardware"][..],
+    ] {
+        let err = parse(combo).expect_err("conflicting modes must fail");
+        assert!(
+            err.contains("conflicting"),
+            "expected conflict error for {combo:?}: {err}"
+        );
+    }
+
+    // Reject query diagnostics in `--load-only` mode.
+    for diag_flags in [
+        &["--keep-state", "/tmp/cb", "--load-only", "--diagnostics"][..],
+        &["--keep-state", "/tmp/cb", "--load-only", "--profile", "cpu"][..],
+        &[
+            "--keep-state",
+            "/tmp/cb",
+            "--load-only",
+            "--profile",
+            "heap",
+        ][..],
+        &["--keep-state", "/tmp/cb", "--load-only", "--allocations"][..],
+        &["--keep-state", "/tmp/cb", "--load-only", "--hardware"][..],
+        &[
+            "--keep-state",
+            "/tmp/cb",
+            "--load-only",
+            "--control-diagnostics",
+            "/tmp/ctrl.json",
+        ][..],
+    ] {
+        let err = parse(diag_flags).expect_err("load-only diagnostics must fail");
+        assert!(err.contains("--load-only"), "{err}");
+    }
+
+    // Reject `--control-diagnostics` outside work-diagnostics modes.
+    assert!(parse(&["--control-diagnostics", "/tmp/ctrl.json"]).is_err());
+    assert!(
+        parse(&[
+            "--profile",
+            "heap",
+            "--control-diagnostics",
+            "/tmp/ctrl.json"
+        ])
+        .is_err()
+    );
+    assert!(parse(&["--diagnostics", "--control-diagnostics", "/tmp/ctrl.json"]).is_ok());
+    assert!(
+        parse(&[
+            "--profile",
+            "cpu",
+            "--control-diagnostics",
+            "/tmp/ctrl.json"
+        ])
+        .is_ok()
+    );
+}
+
+/// Verifies immutable artifact pathing separates runs by run identity,
+/// revision, workload, and mode, refuses overwrites on repeated identical
+/// run IDs, and guarantees default generated run IDs are unique across
+/// repeated invocations.
+#[test]
+fn immutable_artifact_paths_separate_modes_and_refuse_overwrite() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workload = workload_slug(100, 3, false, None);
+    let default_dir = immutable_run_dir(
+        dir.path(),
+        "run-1",
+        "abc123",
+        false,
+        &workload,
+        ClickBenchMode::Default,
+    );
+    let diag_dir = immutable_run_dir(
+        dir.path(),
+        "run-1",
+        "abc123",
+        false,
+        &workload,
+        ClickBenchMode::Diagnostics,
+    );
+    let dirty_dir = immutable_run_dir(
+        dir.path(),
+        "run-1",
+        "abc123",
+        true,
+        &workload,
+        ClickBenchMode::Default,
+    );
+    let subset_dir = immutable_run_dir(
+        dir.path(),
+        "run-1",
+        "abc123",
+        false,
+        &workload_slug(100, 3, false, Some(&[0, 1])),
+        ClickBenchMode::Default,
+    );
+    assert_ne!(default_dir, diag_dir);
+    assert_ne!(default_dir, dirty_dir);
+    assert_ne!(default_dir, subset_dir);
+    assert!(default_dir.ends_with("run-1/abc123/hits-f100-r3-default-all/default"));
+    assert!(diag_dir.ends_with("run-1/abc123/hits-f100-r3-default-all/diagnostics"));
+
+    create_immutable_run_dir(&default_dir).expect("initial create succeeds");
+    let err = create_immutable_run_dir(&default_dir)
+        .expect_err("second create with same immutable identity must fail");
+    assert!(err.contains("refusing to overwrite"), "{err}");
+
+    let r1 = default_run_id();
+    let r2 = default_run_id();
+    assert_ne!(r1, r2, "repeated invocations must receive unique run IDs");
+
+    assert!(validate_run_id("../escape").is_err());
+    assert!(validate_run_id("a/b").is_err());
+    assert!(validate_run_id("").is_err());
+    assert_eq!(
+        validate_run_id("run_2026-12-19.1").expect("valid"),
+        "run_2026-12-19.1"
+    );
+}
+
+/// Verifies completion timing is captured BEFORE diagnostic registration,
+/// unsuccessful requests never invoke success registration, and cancellation
+/// returns `TimedOutcome::Cancelled` without invoking registration.
+#[tokio::test]
+async fn time_request_captures_elapsed_before_registration_and_handles_errors_and_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let registered = AtomicBool::new(false);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let outcome = time_request_before_processing(
+        &cancel,
+        || async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok::<_, &'static str>(42_u64)
+        },
+        || {
+            registered.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(80));
+        },
+    )
+    .await;
+    assert!(registered.load(Ordering::SeqCst));
+    match outcome {
+        TimedOutcome::Completed {
+            elapsed_secs,
+            result: Ok(42),
+        } => {
+            assert!(
+                elapsed_secs < 0.06,
+                "elapsed ({elapsed_secs:.3}s) must be captured before post-response registration sleep"
+            );
+        }
+        _ => panic!("expected Completed Ok(42)"),
+    }
+
+    let err_registered = AtomicBool::new(false);
+    let err_outcome = time_request_before_processing(
+        &cancel,
+        || async { Err::<u64, _>("boom") },
+        || {
+            err_registered.store(true, Ordering::SeqCst);
+        },
+    )
+    .await;
+    assert!(!err_registered.load(Ordering::SeqCst));
+    assert!(matches!(
+        err_outcome,
+        TimedOutcome::Completed {
+            result: Err("boom"),
+            ..
+        }
+    ));
+
+    let cancel_registered = AtomicBool::new(false);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let cancel_outcome = time_request_before_processing(
+        &cancelled,
+        || async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok::<_, &'static str>(1_u64)
+        },
+        || {
+            cancel_registered.store(true, Ordering::SeqCst);
+        },
+    )
+    .await;
+    assert!(!cancel_registered.load(Ordering::SeqCst));
+    assert!(matches!(cancel_outcome, TimedOutcome::Cancelled));
+}
+
+/// Verifies that [`stream_bulk_partitions_sequential`] emits batches
+/// strictly file-by-file without interleaving rows from later files before
+/// earlier files finish.
+///
+/// # Panics
+///
+/// Panics if writing temporary Parquet fixtures or reading emitted batches
+/// fails.
+#[test]
+fn stream_bulk_partitions_sequential_emits_strictly_file_by_file() {
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let mut paths = Vec::new();
+    for file_idx in 0_i64..3 {
+        let path = dir.path().join(format!("part_{file_idx}.parquet"));
+        let file = File::create(&path).expect("create parquet");
+        let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), None).expect("writer");
+        let values: Vec<i64> = (0..64).map(|r| file_idx * 1000 + r).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(values))],
+        )
+        .expect("batch");
+        writer.write(&batch).expect("write");
+        writer.close().expect("close");
+        paths.push(path);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let rows = stream_bulk_partitions_sequential(&paths, &schema, &tx, Instant::now())
+        .expect("sequential stream succeeds");
+    drop(tx);
+    assert_eq!(rows, 3 * 64);
+
+    let mut emitted: Vec<i64> = Vec::new();
+    while let Ok(item) = rx.try_recv() {
+        let batch = item.expect("batch ok");
+        let col = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64Array");
+        emitted.extend(col.values().iter().copied());
+    }
+    let expected: Vec<i64> = (0_i64..3)
+        .flat_map(|f| (0..64).map(move |r| f * 1000 + r))
+        .collect();
+    assert_eq!(
+        emitted, expected,
+        "bulk partitions must emit strictly file-by-file in order"
+    );
+}
+
+/// Verifies that [`bulk_prefetch_concurrency_for_cpus`] scales
+/// proportionally with configured CPU count without an arbitrary upper cap
+/// while respecting the minimum floor of 4 and `total_files` bound.
+#[test]
+fn bulk_prefetch_concurrency_scales_proportionally_with_cpu() {
+    assert_eq!(bulk_prefetch_concurrency_for_cpus(4, 100), 4);
+    assert_eq!(bulk_prefetch_concurrency_for_cpus(8, 100), 4);
+    assert_eq!(bulk_prefetch_concurrency_for_cpus(16, 100), 8);
+    assert_eq!(bulk_prefetch_concurrency_for_cpus(32, 100), 16);
+    assert_eq!(bulk_prefetch_concurrency_for_cpus(64, 100), 32);
+    assert_eq!(bulk_prefetch_concurrency_for_cpus(32, 3), 3);
+    assert_eq!(bulk_prefetch_concurrency_for_cpus(32, 0), 1);
+    assert_eq!(MAX_BULK_BATCH_BYTES, 64 * 1024 * 1024);
+}
+
+#[test]
+fn canary_families_expand_to_exact_v2_queries_and_reject_unknown_or_conflict() {
+    let cases = [
+        ("F1", vec![2, 3, 29, 0]),
+        ("f2", vec![4, 5, 8, 2]),
+        ("F3", vec![10, 13, 18, 33, 7]),
+        ("F4", vec![20, 19, 21, 1]),
+        ("f5", vec![23, 24, 26, 20]),
+        ("F6", vec![28, 27, 37, 39, 33]),
+    ];
+    for (family, expected_queries) in cases {
+        let args = vec!["--family".to_owned(), family.to_owned()];
+        let runner = ClickBenchRunner::parse_args(&args, Path::new(".")).expect("family parses");
+        assert_eq!(
+            runner.config.queries,
+            Some(expected_queries),
+            "unexpected expansion for family {family}"
+        );
+    }
+
+    let bad_family = vec!["--family".to_owned(), "F7".to_owned()];
+    assert!(
+        ClickBenchRunner::parse_args(&bad_family, Path::new("."))
+            .expect_err("unknown family must fail")
+            .contains("unknown canary family")
+    );
+
+    let conflict: Vec<String> = ["--family", "F1", "--queries", "0,1"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        ClickBenchRunner::parse_args(&conflict, Path::new(".")).err(),
+        Some("--family and --queries cannot be used together".to_owned())
+    );
+
+    let missing_val = vec!["--family".to_owned()];
+    assert!(ClickBenchRunner::parse_args(&missing_val, Path::new(".")).is_err());
+}
+
+#[test]
+fn best_run_idx_never_falls_back_to_cold_and_breaks_ties_to_rep2() {
+    let make = |run_secs: Vec<Option<f64>>| QueryTiming {
+        query_id: 0,
+        sql: "SELECT 1".to_owned(),
+        run_secs,
+        rows: Some(1),
+        error: None,
+        rss: None,
+        run_trace_ids: vec![],
+        run_cancelled: vec![],
+        run_errors: vec![],
+        run_rows: vec![],
+        sample_col_names: None,
+    };
+    assert_eq!(make(vec![Some(0.05), None, None]).best_run_idx(), None);
+    assert_eq!(
+        make(vec![Some(0.05), Some(0.02), Some(0.02)]).best_run_idx(),
+        Some(1)
+    );
+    assert_eq!(
+        make(vec![Some(0.05), Some(0.02), Some(0.01)]).best_run_idx(),
+        Some(2)
+    );
+}
+
+#[tokio::test]
+async fn runner_run_with_cancel_returns_error_when_cancelled() {
+    let runner = ClickBenchRunner::parse_args(&["--allow-dirty".to_owned()], Path::new("."))
+        .expect("args parse");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let err = runner
+        .run_with_cancel(cancel)
+        .await
+        .expect_err("cancelled runner must fail");
+    assert!(err.contains("cancelled"), "{err}");
+}
+
+#[tokio::test]
+async fn run_queries_with_cancel_stops_between_queries_and_returns_error() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut executed = Vec::new();
+    let err = modes::run_queries_with_cancel(&[0, 1, 2], &cancel, &mut executed, |exec, qid| {
+        let cancel = cancel.clone();
+        Box::pin(async move {
+            exec.push(qid);
+            if qid == 0 {
+                cancel.cancel();
+            }
+            Ok(())
+        })
+    })
+    .await
+    .expect_err("cancellation after Q00 must fail before Q01");
+    assert_eq!(
+        executed,
+        vec![0],
+        "Q01 and Q02 must not execute after cancel"
+    );
+    assert!(err.contains("Q01") && err.contains("cancelled"), "{err}");
+}

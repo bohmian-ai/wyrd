@@ -1766,7 +1766,7 @@ const fn settled_record_defect(settled: u32) -> Option<&'static str> {
     }
 }
 
-fn fmt_opt_u64(value: Option<u64>) -> String {
+pub(crate) fn fmt_opt_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 

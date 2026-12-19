@@ -45,8 +45,9 @@ Standalone / official mode (zero env vars):
 Local development mode (via mise):
   mise run benchmark:bifrost:clickbench -- [--debug | --release] [--files N] \
     [--queries 0,20,42 | --family F1..F6] [--runs N] [--data-dir PATH] \
-    [--keep-state DIR | --reuse-state DIR] [--verify] [--diagnostics] \
-    [--profile cpu|heap|both] [--allow-dirty]
+    [--keep-state DIR | --reuse-state DIR] [--verify] \
+    [--diagnostics | --profile cpu|heap | --allocations | --hardware] \
+    [--run-id ID] [--reuse-regime disabled|enabled] [--allow-dirty]
 
 Options:
   -h, --help                Show this help text and exit.
@@ -72,7 +73,7 @@ Environment variables:
   CLICKBENCH_QUERIES        Equivalent to --queries <list>
   CLICKBENCH_FAMILY         Equivalent to --family <F1..F6> (scalar/distinct/group/pred/topk/expr)
   CLICKBENCH_VERIFY         Set 1/true to pass --verify
-  CLICKBENCH_PROFILE        Equivalent to --profile <cpu|heap|both>
+  CLICKBENCH_PROFILE        Equivalent to --profile <cpu|heap>
   CLICKBENCH_ALLOW_DIRTY    Set 1/true to pass --allow-dirty
   CLICKBENCH_EXTRA_ARGS     Additional space-separated flags forwarded to `capacity clickbench`
 EOF
@@ -300,6 +301,23 @@ run_capacity_logged() {
   return "$status"
 }
 
+result_has_no_failures() {
+  local json_path="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$json_path" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+failures = (data.get("wyrd") or {}).get("failures") or []
+sys.exit(0 if len(failures) == 0 else 1)
+PY
+  elif command -v jq >/dev/null 2>&1; then
+    jq -e '((.wyrd.failures // []) | length) == 0' "$json_path" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
 emit_clickbench_json() {
   local src_json="$1"
   local dest_json="$2"
@@ -437,6 +455,77 @@ main() {
 
   local all_args=("${env_args[@]}" "${cli_args[@]}")
 
+  # Validate exclusive ClickBench measurement mode and reject query diagnostics
+  # in load-only mode before running any load or query step.
+  local selected_mode="default"
+  local is_load_only=0
+  local has_control_diag=0
+  local mode_count=0
+  local j=0
+  while [[ $j -lt ${#all_args[@]} ]]; do
+    case "${all_args[$j]}" in
+      --load-only)
+        is_load_only=1
+        j=$((j + 1))
+        ;;
+      --diagnostics)
+        selected_mode="diagnostics"
+        mode_count=$((mode_count + 1))
+        j=$((j + 1))
+        ;;
+      --allocations)
+        selected_mode="allocations"
+        mode_count=$((mode_count + 1))
+        j=$((j + 1))
+        ;;
+      --hardware)
+        selected_mode="hardware"
+        mode_count=$((mode_count + 1))
+        j=$((j + 1))
+        ;;
+      --control-diagnostics)
+        has_control_diag=1
+        j=$((j + 2))
+        ;;
+      --profile)
+        if [[ $((j + 1)) -ge ${#all_args[@]} || "${all_args[$((j + 1))]}" == --* ]]; then
+          echo "[clickbench] --profile requires an explicit mode (cpu or heap); bare --profile (both) is not permitted" >&2
+          exit 2
+        fi
+        local prof_val="${all_args[$((j + 1))]}"
+        case "$prof_val" in
+          cpu) selected_mode="profile-cpu" ;;
+          heap) selected_mode="profile-heap" ;;
+          both)
+            echo "[clickbench] --profile both is not permitted for ClickBench; choose either --profile cpu or --profile heap" >&2
+            exit 2
+            ;;
+          *)
+            echo "[clickbench] unknown --profile mode '${prof_val}'; expected cpu or heap" >&2
+            exit 2
+            ;;
+        esac
+        mode_count=$((mode_count + 1))
+        j=$((j + 2))
+        ;;
+      --files | --queries | --family | --runs | --data-dir | --keep-state | --reuse-state | --run-id | --reuse-regime)
+        j=$((j + 2))
+        ;;
+      *)
+        j=$((j + 1))
+        ;;
+    esac
+  done
+
+  if [[ "$mode_count" -gt 1 ]]; then
+    echo "[clickbench] conflicting measurement mode flags; select exactly one of default, --diagnostics, --profile cpu, --profile heap, --allocations, or --hardware" >&2
+    exit 2
+  fi
+  if [[ "$is_load_only" -eq 1 && ( "$selected_mode" != "default" || "$has_control_diag" -eq 1 ) ]]; then
+    echo "[clickbench] query diagnostic flags (mode '${selected_mode}') are not permitted with --load-only" >&2
+    exit 2
+  fi
+
   OUTPUT_LOG="$(mktemp)"
   local run_status=0
 
@@ -462,22 +551,17 @@ main() {
     local i=0
     while [[ $i -lt ${#all_args[@]} ]]; do
       case "${all_args[$i]}" in
-        --queries | --family | --runs)
+        --queries | --family | --runs | --control-diagnostics | --run-id | --reuse-regime)
           query_args+=("${all_args[$i]}" "${all_args[$((i + 1))]}")
           i=$((i + 2))
           ;;
-        --verify)
+        --verify | --diagnostics | --allocations | --hardware)
           query_args+=("${all_args[$i]}")
           i=$((i + 1))
           ;;
         --profile)
-          if [[ $((i + 1)) -lt ${#all_args[@]} && "${all_args[$((i + 1))]}" != --* ]]; then
-            query_args+=("${all_args[$i]}" "${all_args[$((i + 1))]}")
-            i=$((i + 2))
-          else
-            query_args+=("${all_args[$i]}")
-            i=$((i + 1))
-          fi
+          query_args+=("${all_args[$i]}" "${all_args[$((i + 1))]}")
+          i=$((i + 2))
           ;;
         --save-state | --keep-state)
           i=$((i + 2))
@@ -511,13 +595,24 @@ main() {
   result_json_path="$(awk '/^result:[[:space:]]+/ { sub(/^result:[[:space:]]+/, ""); path=$0 } END { print path }' "$OUTPUT_LOG")"
 
   if [[ -n "$result_json_path" && -f "$result_json_path" ]]; then
-    local machine machine_slug results_dir clickbench_json
-    machine="$(detect_machine)"
-    machine_slug="$(sanitize_filename "$machine")"
-    results_dir="${CLICKBENCH_RESULTS_DIR:-${SCRIPT_DIR}/results}"
-    clickbench_json="${results_dir}/${machine_slug}.json"
-    emit_clickbench_json "$result_json_path" "$clickbench_json" "$machine"
-    echo "clickbench_json: ${clickbench_json}"
+    if [[ "$selected_mode" == "default" ]]; then
+      if [[ "$run_status" -ne 0 ]]; then
+        echo "[clickbench] warning: run exited with status ${run_status}; refusing to overwrite official machine results" >&2
+      elif ! result_has_no_failures "$result_json_path"; then
+        echo "[clickbench] warning: result contains query failures; refusing to overwrite official machine results" >&2
+      else
+        local machine machine_slug results_dir clickbench_json
+        machine="$(detect_machine)"
+        machine_slug="$(sanitize_filename "$machine")"
+        results_dir="${CLICKBENCH_RESULTS_DIR:-${SCRIPT_DIR}/results}"
+        clickbench_json="${results_dir}/${machine_slug}.json"
+        emit_clickbench_json "$result_json_path" "$clickbench_json" "$machine"
+        echo "clickbench_json: ${clickbench_json}"
+      fi
+    else
+      echo "[clickbench] diagnostic mode '${selected_mode}'; preserving official machine results (not overwritten)" >&2
+      echo "diagnostic_json: ${result_json_path}"
+    fi
     if [[ -n "${WYRD_POST_BENCH_HOOK:-}" && -x "${WYRD_POST_BENCH_HOOK}" ]]; then
       "${WYRD_POST_BENCH_HOOK}" "$(dirname "$result_json_path")"
     fi

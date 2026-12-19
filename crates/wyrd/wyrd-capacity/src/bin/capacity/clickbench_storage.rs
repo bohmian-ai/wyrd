@@ -13,7 +13,6 @@ use arrow::datatypes::SchemaRef;
 use iceberg::spec::{DataFileFormat, Manifest, ManifestContentType, ManifestList, TableMetadata};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use secrecy::{ExposeSecret as _, SecretString};
-use wyrd_capacity::profile::ProfileMode;
 use wyrd_capacity::release_server::{LocalServer, server_url};
 use wyrd_client::bifrost::Bifrost;
 use wyrd_client::config::ClientConfig;
@@ -21,6 +20,7 @@ use wyrd_client::{GlobalConfig, WyrdClient};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 
+use super::modes::ClickBenchMode;
 use super::state::{
     SavedClickBenchState, StateManifestInput, build_state_manifest,
     compute_arrow_schema_fingerprint, compute_dataset_checksum, inspect_storage_state,
@@ -433,30 +433,27 @@ pub(super) fn measure_published_storage(
 
 /// Builds the extra server environment variables for one ClickBench run.
 ///
-/// Normal (`!tuned`, non-heap-profiled) runs pass an empty slice so official
-/// ClickBench runs work against a vanilla production `wyrd-server` binary
-/// built without `--features bench`. Under `--tuned`, Vortex is pinned to the
-/// `Balanced` compression preset and Parquet to `LZ4_RAW`, and
-/// `WYRD_METRICS_BENCHMARK_SNAPSHOT=1` is enabled for Forge compaction metrics
-/// (or when `--profile heap` / `--profile both` requests `/benchmark/heap`).
-/// Under CPU diagnostic profiling (`--profile cpu` or `--profile both`),
-/// `WYRD_ORACLE_WORK_DIAGNOSTICS=1` is enabled so settled Oracle `QueryProfile`
-/// records emit per-query work counters without enabling capture on normal or
-/// heap-only runs.
+/// Official unprofiled (`ClickBenchMode::Default`, `!tuned`) runs pass an empty
+/// slice so they work against a vanilla production `wyrd-server` binary built
+/// without `--features bench`. Under `--tuned`, Vortex is pinned to `Balanced`
+/// and Parquet to `LZ4_RAW`, and `WYRD_METRICS_BENCHMARK_SNAPSHOT=1` is enabled
+/// for Forge compaction metrics (or under `ProfileHeap` / `Allocations`).
+/// Under `Diagnostics` or `ProfileCpu`, `WYRD_ORACLE_WORK_DIAGNOSTICS=1` is
+/// enabled so settled Oracle `QueryProfile` records emit per-query work
+/// counters without polluting other modes.
 pub(super) fn clickbench_server_env(
     tuned: bool,
-    profile: Option<ProfileMode>,
-    diagnostics: bool,
+    mode: ClickBenchMode,
 ) -> Vec<(&'static str, &'static str)> {
     let mut env = Vec::new();
     if tuned {
         env.push(("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw"));
         env.push(("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced"));
     }
-    if tuned || profile.is_some_and(ProfileMode::heap) {
+    if tuned || mode.heap_profile_enabled() || mode.exact_allocations_enabled() {
         env.push(("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"));
     }
-    if diagnostics || profile.is_some_and(ProfileMode::cpu) {
+    if mode.work_diagnostics_enabled() {
         env.push((ORACLE_WORK_DIAGNOSTICS_ENV, "1"));
     }
     env
@@ -1125,39 +1122,30 @@ mod tests {
         assert_eq!(measured.format, "vortex");
     }
 
-    /// Normal (un-tuned, non-heap-profiled) ClickBench runs must not set
-    /// `WYRD_METRICS_BENCHMARK_SNAPSHOT` so official runs work with a vanilla
-    /// production `wyrd-server` binary built without `--features bench`.
+    /// Normal (un-tuned, `Default` / `Hardware`) ClickBench runs must not set
+    /// `WYRD_METRICS_BENCHMARK_SNAPSHOT` or `WYRD_ORACLE_WORK_DIAGNOSTICS` so
+    /// official runs work with a vanilla production `wyrd-server` binary.
     #[test]
     fn clickbench_server_env_omits_benchmark_snapshot_on_normal_runs() {
-        assert!(clickbench_server_env(false, None, false).is_empty());
+        assert!(clickbench_server_env(false, ClickBenchMode::Default).is_empty());
+        assert!(clickbench_server_env(false, ClickBenchMode::Hardware).is_empty());
         assert_eq!(
-            clickbench_server_env(false, None, true),
+            clickbench_server_env(false, ClickBenchMode::Diagnostics),
             vec![(ORACLE_WORK_DIAGNOSTICS_ENV, "1")]
         );
         assert_eq!(
-            clickbench_server_env(false, Some(ProfileMode::Cpu), false),
+            clickbench_server_env(false, ClickBenchMode::ProfileCpu),
             vec![(ORACLE_WORK_DIAGNOSTICS_ENV, "1")]
         );
         assert_eq!(
-            clickbench_server_env(false, Some(ProfileMode::Heap), false),
+            clickbench_server_env(false, ClickBenchMode::ProfileHeap),
             vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")]
         );
         assert_eq!(
-            clickbench_server_env(false, Some(ProfileMode::Heap), true),
-            vec![
-                ("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"),
-                (ORACLE_WORK_DIAGNOSTICS_ENV, "1"),
-            ]
+            clickbench_server_env(false, ClickBenchMode::Allocations),
+            vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")]
         );
-        assert_eq!(
-            clickbench_server_env(false, Some(ProfileMode::Both), false),
-            vec![
-                ("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"),
-                (ORACLE_WORK_DIAGNOSTICS_ENV, "1"),
-            ]
-        );
-        let tuned_env = clickbench_server_env(true, None, false);
+        let tuned_env = clickbench_server_env(true, ClickBenchMode::Default);
         assert!(tuned_env.contains(&("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced")));

@@ -685,6 +685,14 @@ description = "Tier-2 scaling ClickBench benchmark against Bifrost via benchmark
 env = { WYRD_CLICKBENCH_AUTO_BUILD = "1", WYRD_CPU_LIMIT = "32", WYRD_MEMORY_LIMIT_BYTES = "68719476736" }
 run = "benchmarks/clickbench/benchmark.sh"
 
+[tasks."report:bifrost:clickbench"]
+description = "Render a native ClickBench report (with SHA-256 provenance and 3-repetition qualification status) from a result.json artifact."
+run = "cargo run --locked -p wyrd-capacity --bin capacity -- report"
+
+[tasks."compare:bifrost:clickbench"]
+description = "Compare a candidate ClickBench result.json against a frozen control and stage-specific reference with strict provenance, reuse-regime, and exact repetition-pairing checks."
+run = "cargo run --locked -p wyrd-capacity --bin capacity -- compare"
+
 [tasks."test:benchmark:l1"]
 description = "Harness lane for the L1 sweep path: one smoke-scale case per category (Bifrost reads, Bifrost writes, Verification, Gateway) runs through the real supervisor, PostgreSQL wrapper and records, and each must be VALID, keep its case record and summary row, and leave no Compose resource or storage behind; the four run one at a time, each case with its own fresh PostgreSQL project. Checks the workflow, never performance; needs Docker and is part of no gate or CI lane."
 depends = ["bench:build"]

@@ -7,8 +7,8 @@ use wyrd_capacity::profile::{ProfileMode, ProfileNote};
 use wyrd_capacity::release_server::Host;
 
 use super::{
-    ClickBenchConfig, ClickBenchRunMode, ClickBenchRunner, LoadMetrics, QueryTiming, ReportContext,
-    WorkDiagnosticsMode, build_result_json, clickbench_server_env, publish_and_qualify,
+    ClickBenchConfig, ClickBenchMode, ClickBenchRunMode, ClickBenchRunner, LoadMetrics,
+    QueryTiming, ReportContext, build_result_json, clickbench_server_env, publish_and_qualify,
     render_diagnostics_console_table, render_summary_markdown,
 };
 
@@ -35,6 +35,12 @@ fn sample_load_metrics() -> LoadMetrics {
 }
 
 fn sample_config(profile: Option<ProfileMode>) -> ClickBenchConfig {
+    let mode = match profile {
+        None => ClickBenchMode::Default,
+        Some(ProfileMode::Cpu) => ClickBenchMode::ProfileCpu,
+        Some(ProfileMode::Heap) => ClickBenchMode::ProfileHeap,
+        Some(ProfileMode::Both) => ClickBenchMode::Diagnostics,
+    };
     ClickBenchConfig {
         files: 5,
         queries: Some(vec![0]),
@@ -46,8 +52,9 @@ fn sample_config(profile: Option<ProfileMode>) -> ClickBenchConfig {
         verify: true,
         tuned: false,
         allow_dirty: false,
-        profile,
-        diagnostics: WorkDiagnosticsMode::Disabled,
+        mode,
+        run_id: None,
+        reuse_regime: None,
         control_diagnostics: None,
     }
 }
@@ -71,6 +78,9 @@ fn sample_timings() -> Vec<QueryTiming> {
         rows: Some(1),
         error: None,
         rss: None,
+        run_trace_ids: vec![None, None, None],
+        run_cancelled: vec![false, false, false],
+        run_errors: vec![None, None, None],
         run_rows: vec![None, None, None],
         sample_col_names: None,
     }]
@@ -369,6 +379,9 @@ fn query_timing(query_id: usize, sql: &str, run_secs: Vec<Option<f64>>) -> Query
         query_id,
         sql: sql.to_owned(),
         run_rows: vec![None; run_secs.len()],
+        run_trace_ids: vec![None; run_secs.len()],
+        run_cancelled: vec![false; run_secs.len()],
+        run_errors: vec![None; run_secs.len()],
         run_secs,
         rows: Some(1),
         error: None,
@@ -378,12 +391,12 @@ fn query_timing(query_id: usize, sql: &str, run_secs: Vec<Option<f64>>) -> Query
 }
 
 /// Verifies that [`clickbench_server_env`] enables
-/// `WYRD_ORACLE_WORK_DIAGNOSTICS=1` if and only if CPU profiling is active
-/// (`ProfileMode::Cpu` or `ProfileMode::Both`), leaving it unset for
-/// unprofiled and heap-only runs regardless of `--tuned`.
+/// `WYRD_ORACLE_WORK_DIAGNOSTICS=1` if and only if work diagnostics are active
+/// (`ClickBenchMode::Diagnostics` or `ClickBenchMode::ProfileCpu`), leaving it
+/// unset for unprofiled, heap-only, allocation-only, and hardware runs.
 #[test]
 fn work_diagnostics_env_enabled_only_for_cpu_profile() {
-    let cpu_default = clickbench_server_env(false, Some(ProfileMode::Cpu), false);
+    let cpu_default = clickbench_server_env(false, ClickBenchMode::ProfileCpu);
     assert!(
         cpu_default.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")),
         "CPU diagnostic launch must set {ORACLE_WORK_DIAGNOSTICS_ENV}=1; got {cpu_default:?}"
@@ -395,19 +408,13 @@ fn work_diagnostics_env_enabled_only_for_cpu_profile() {
         "CPU-only diagnostic launch must not enable benchmark snapshot endpoint; got {cpu_default:?}"
     );
 
-    let cpu_tuned = clickbench_server_env(true, Some(ProfileMode::Cpu), false);
+    let cpu_tuned = clickbench_server_env(true, ClickBenchMode::ProfileCpu);
     assert!(
         cpu_tuned.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")),
         "tuned CPU diagnostic launch must set {ORACLE_WORK_DIAGNOSTICS_ENV}=1; got {cpu_tuned:?}"
     );
 
-    let both_default = clickbench_server_env(false, Some(ProfileMode::Both), false);
-    assert!(
-        both_default.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")),
-        "combined CPU+heap diagnostic launch must set {ORACLE_WORK_DIAGNOSTICS_ENV}=1; got {both_default:?}"
-    );
-
-    let diag_only = clickbench_server_env(false, None, true);
+    let diag_only = clickbench_server_env(false, ClickBenchMode::Diagnostics);
     assert!(
         diag_only.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")),
         "--diagnostics launch must set {ORACLE_WORK_DIAGNOSTICS_ENV}=1; got {diag_only:?}"
@@ -422,16 +429,27 @@ fn work_diagnostics_env_enabled_only_for_cpu_profile() {
     for (label, env) in [
         (
             "unprofiled default",
-            clickbench_server_env(false, None, false),
+            clickbench_server_env(false, ClickBenchMode::Default),
         ),
-        ("unprofiled tuned", clickbench_server_env(true, None, false)),
+        (
+            "unprofiled tuned",
+            clickbench_server_env(true, ClickBenchMode::Default),
+        ),
         (
             "heap-only default",
-            clickbench_server_env(false, Some(ProfileMode::Heap), false),
+            clickbench_server_env(false, ClickBenchMode::ProfileHeap),
         ),
         (
             "heap-only tuned",
-            clickbench_server_env(true, Some(ProfileMode::Heap), false),
+            clickbench_server_env(true, ClickBenchMode::ProfileHeap),
+        ),
+        (
+            "allocations default",
+            clickbench_server_env(false, ClickBenchMode::Allocations),
+        ),
+        (
+            "hardware default",
+            clickbench_server_env(false, ClickBenchMode::Hardware),
         ),
     ] {
         assert!(
@@ -1053,9 +1071,9 @@ fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timi
         &render_diagnostics_console_table(&timings, &report),
         &[
             "### Query Substrate Diagnostics",
-            // Q00's best hot run is run_idx=1.
+            // Q00's best hot run is run_idx=1; Q01 has only cold run 0 (no cold fallback).
             "| Q00 | 3.0 | 3 | 8 | 64 | 2097152 | 25000 | 5 | 0.25 | 1.80 | 0.60 | 0.35 |",
-            "| Q01 | 5.0 | 3 | 7 | 25 | 3500 | 100 | 3 | 0.10 | 0.20 | 0.30 | 0.40 |",
+            "| Q01 | - | - | - | - | - | - | - | - | - | - | - |",
         ],
     );
 }
@@ -1151,18 +1169,13 @@ fn work_diagnostics_keeps_unavailable_counters_null_and_matches_any_order()
 fn work_diagnostics_cli_flag_is_opt_in_and_independent_of_profile() {
     let default_runner =
         ClickBenchRunner::parse_args(&[], std::path::Path::new(".")).expect("default parses");
-    assert_eq!(
-        default_runner.config.diagnostics,
-        WorkDiagnosticsMode::Disabled
-    );
-    assert_eq!(default_runner.config.profile, None);
+    assert_eq!(default_runner.config.mode, ClickBenchMode::Default);
     assert!(!default_runner.config.work_diagnostics_enabled());
 
     let diag_args = vec!["--diagnostics".to_owned()];
     let diag_runner = ClickBenchRunner::parse_args(&diag_args, std::path::Path::new("."))
         .expect("--diagnostics parses");
-    assert_eq!(diag_runner.config.diagnostics, WorkDiagnosticsMode::Enabled);
-    assert_eq!(diag_runner.config.profile, None);
+    assert_eq!(diag_runner.config.mode, ClickBenchMode::Diagnostics);
     assert!(diag_runner.config.work_diagnostics_enabled());
 
     let load = sample_load_metrics();
@@ -1170,7 +1183,7 @@ fn work_diagnostics_cli_flag_is_opt_in_and_independent_of_profile() {
     let timings = sample_timings();
     let profile_note = ProfileNote::default();
     let mut cfg = sample_config(None);
-    cfg.diagnostics = WorkDiagnosticsMode::Enabled;
+    cfg.mode = ClickBenchMode::Diagnostics;
     let md = render_summary_markdown(&ReportContext {
         host: &host,
         commit: "deadbeef",

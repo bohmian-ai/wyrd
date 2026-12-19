@@ -1978,7 +1978,9 @@ export declare class NativeWyrdClient {
   get serverUrl(): string
   /**
    * Returns the effective gRPC endpoint: the explicit `grpc_url` when one
-   * was given, else the server URL's scheme and host on port `50051`.
+   * was given, then the saved `[client].grpc_url`, then `WYRD_GRPC_URL`;
+   * else an `https` server URL's own origin (443 unless it names a port)
+   * or an `http` server URL's host on port `50051`.
    */
   get grpcUrl(): string
   /**

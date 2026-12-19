@@ -63,7 +63,7 @@ With a report, Wyrd also posts one `COMMENT` review on the reviewed commit, even
 
 ## 5. Inspect the delivery
 
-Read the execution with the MCP tool `verification.get_execution` or `GET /v1/verification/executions/{execution_id}`. Its `github_delivery` field is separate from the verdict:
+Read the execution with the MCP tool `verification.get_execution` or `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}`. Its `github_delivery` field is separate from the verdict:
 
 ```json
 {
@@ -87,9 +87,9 @@ Delivery runs after the verdict, from the stored result: it never reruns the rev
 
 ## 6. Read the report and assess its findings
 
-The execution's completed details (`GET /v1/verification/executions/{execution_id}/details`) carry `review`: which step output the server selected as the report, where each finding's anchors sit in the retained source, and how delivery placed each finding. In the Wyrd UI, open the pull request under Repositories and choose **Open review report** for a settled member.
+The execution's completed details (`GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/details`) carry `review`: which step output the server selected as the report, where each finding's anchors sit in the retained source, and how delivery placed each finding. In the Wyrd UI, open the pull request under Repositories and choose **Open review report** for a settled member.
 
-Record whether a finding is right with `PUT /v1/verification/executions/{execution_id}/feedback`, giving the finding's `target`, an `assessment` (`correct`, `incorrect` or `not_actionable`) and an optional `note`. Read it back with `GET` on the same path, passing the target's `step`, `item` and `finding` as query parameters; the answer holds your assessment as `mine` and other authors' as `others`. Each caller keeps one current assessment per finding; send the `expected_revision` you read to change it, and a stale revision is refused without overwriting the newer one. Saving needs `executions:write` on the execution's Repository or Service. Feedback stays in Wyrd: it never changes the report, the verdict or what was posted to GitHub.
+Record whether a finding is right with `PUT /v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback`, giving the finding's `target`, an `assessment` (`correct`, `incorrect` or `not_actionable`) and an optional `note`. Read it back with `GET` on the same path, passing the target's `step`, `item` and `finding` as query parameters; the answer holds your assessment as `mine` and other authors' as `others`. Each caller keeps one current assessment per finding; send the `expected_revision` you read to change it, and a stale revision is refused without overwriting the newer one. Saving needs `executions:write` on the execution's Repository or Service. Feedback stays in Wyrd: it never changes the report, the verdict or what was posted to GitHub.
 
 ## If it fails
 

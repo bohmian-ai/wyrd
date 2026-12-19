@@ -36,8 +36,41 @@ async function refusal(response: Response): Promise<Problem> {
   return wyrdProblem('upstream', `The server answered ${response.status}`);
 }
 
-/** One `/v1` call as the executor's principal: method, server-relative path and optional JSON body. */
+/**
+ * One tenant product call as the executor's principal: method, path relative
+ * to the principal's `/v1/tenants/{tenantKey}` mount (such as `/cards`) and
+ * optional JSON body.
+ */
 export type V1Call = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<Response>;
+
+/**
+ * The mount-relative part of a server-minted `/v1/tenants/{tenantKey}/…`
+ * download URL, read as the same principal; `undefined` for a storage URL,
+ * which carries its own grant.
+ */
+export const mountedPath = (url: string): string | undefined => /^\/v1\/tenants\/[^/?#]+(\/.*)$/.exec(url)?.[1];
+
+/**
+ * `client`'s own tenant product calls: the tenant route key is read once from
+ * `GET /auth/tenant` and shared by every later call; a failed read is
+ * discarded, so the next call asks again.
+ */
+function clientCall(client: WyrdClient): V1Call {
+  let mount: Promise<string> | undefined;
+  const resolve = async () => {
+    const response = await client.httpAuth(`${client.serverUrl}/auth/tenant`);
+    if (!response.ok) throw new Refused(await refusal(response));
+    const { tenant } = (await response.json()) as { tenant: string };
+    return `${client.serverUrl}/v1/tenants/${encodeURIComponent(tenant)}`;
+  };
+  return async (method, path, body) => {
+    mount ??= resolve().catch((cause: unknown) => {
+      mount = undefined;
+      throw cause;
+    });
+    return client.httpAuth(`${await mount}${path}`, body === undefined ? { method } : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  };
+}
 
 /** `call`'s JSON answer, or its refusal as a stable problem. */
 async function answered(call: Promise<Response>): Promise<unknown> {
@@ -54,17 +87,13 @@ function search(query: object): URLSearchParams {
 /**
  * Build an executor over one SDK client.
  *
- * `api` calls one `/v1` path as the same principal, for the reads the SDK has
+ * `api` calls one tenant product path as the same principal, for the reads the SDK has
  * no method for or whose SDK values (such as 64-bit integers as `bigint`)
  * cannot cross a JSON boundary. A host whose client forwards a browser
  * session passes its session's own call; absent, the client's authenticated
  * fetch is used.
  */
-export function nodeExecutor(
-  client: WyrdClient,
-  api: V1Call = (method, path, body) =>
-    client.httpAuth(`${client.serverUrl}/v1${path}`, body === undefined ? { method } : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
-): Executor {
+export function nodeExecutor(client: WyrdClient, api: V1Call = clientCall(client)): Executor {
   const get = (path: string) => api('GET', path);
   const cards = retained(() => Cards.connect({ client }));
   const bifrost = retained(() => Bifrost.connect({ client }));
@@ -180,7 +209,8 @@ export function nodeExecutor(
         const { op: _, execution_id, step_id, name, max_bytes, ...selector } = request;
         const { plan } = await (await execution(execution_id)).download(step_id, name, selector);
         // A server-relative plan is read as this principal; a storage URL carries its own grant.
-        const response = plan.get_url.startsWith('/v1/') ? await get(plan.get_url.slice('/v1'.length)) : await fetch(plan.get_url, { signal });
+        const mounted = mountedPath(plan.get_url);
+        const response = mounted === undefined ? await fetch(plan.get_url, { signal }) : await get(mounted);
         if (!response.ok) throw new Refused(await refusal(response));
         // ponytail: the whole body is buffered; loaders ask only for files within the preview bound. Stream and stop at max_bytes if that changes.
         const bytes = new Uint8Array(await response.arrayBuffer());

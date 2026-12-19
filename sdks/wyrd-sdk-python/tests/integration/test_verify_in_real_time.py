@@ -126,7 +126,7 @@ def verify_over_http(server: WyrdTestServer, cards: Cards, traceparent: str) -> 
         credential=service_key("assistant"), workload_uid=str(registered["assistant"].uid)
     ).access_token()
     response = httpx.post(
-        f"{server.base_url}/v1/verification/execute",
+        f"{server.base_url}/v1/tenants/{server.tenant_slug}/verification/execute",
         headers={"x-wyrd-access-token": f"Bearer {token}", "traceparent": traceparent},
         json={
             "verifier_card_uid": str(registered["answer-judged"].uid),
@@ -473,7 +473,7 @@ def enqueue_response(
 ) -> httpx.Response:
     """Enqueue ``body`` over plain HTTP as ``client`` with ``idempotency_key``."""
     return httpx.post(
-        f"{server.base_url}/v1/verification/enqueue",
+        f"{server.base_url}/v1/tenants/{server.tenant_slug}/verification/enqueue",
         headers={
             "x-wyrd-access-token": f"Bearer {client.access_token()}",
             "idempotency-key": idempotency_key,

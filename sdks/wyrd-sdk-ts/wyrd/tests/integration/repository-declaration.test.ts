@@ -19,7 +19,7 @@ import {
 } from "wyrd-ai";
 import { cli, signInGithubBrowser } from "@wyrd/testing";
 
-import { fixture, serverTest } from "../support/server.js";
+import { fixture, serverTest, tenantUrl } from "../support/server.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -208,7 +208,7 @@ test("pull requests admit pinned executions and supersede them", async ({ server
   const token = await WyrdClient.connect().accessToken();
   const deliver = async (action: string) => {
     expect(github.deliverPullRequest(server.baseUrl, 101, 1, 7, action)).toBe(202);
-    const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${binding}`, {
+    const response = await fetch(`${tenantUrl(server)}/verification/bindings/${binding}`, {
       headers: { "x-wyrd-access-token": `Bearer ${token}` },
     });
     const { last_execution_id: latest } = (await response.json()) as { last_execution_id: string };

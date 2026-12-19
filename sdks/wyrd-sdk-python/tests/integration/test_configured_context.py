@@ -291,7 +291,7 @@ def test_verification_environment_comes_from_the_request_body(
     agent = str(state.card_ref("agent").uid)
 
     answer = httpx.post(
-        f"{server.base_url}/v1/verification/execute",
+        f"{server.base_url}/v1/tenants/{server.tenant_slug}/verification/execute",
         json={
             "verifier_card_uid": verifier,
             "card_uid": agent,

@@ -136,7 +136,7 @@ def deploy(client: WyrdClient, bundle: Path) -> Desk:
         route = f"{name}/{state.card('prompt').spec['model']}"
         raise LookupError(
             f"the support Agent's model {route} is not deployed; configure a gateway "
-            f"provider deployment for {route} (PUT /v1/admin/gateway/provider-deployments/{{name}})"
+            f"provider deployment for {route} (PUT /v1/tenants/{{tenantKey}}/admin/gateway/provider-deployments/{{name}})"
         )
     state.configure()  # before first use: fixes the Service context and exports telemetry
     return Desk(receipt, state, gateway_client(client))

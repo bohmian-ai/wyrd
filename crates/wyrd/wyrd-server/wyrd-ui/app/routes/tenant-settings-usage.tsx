@@ -12,7 +12,7 @@ import { MetricCard, Notice, PageHeader, Section, cn } from '~/components/ui/pri
 import { exceptParams } from '~/lib/revalidate';
 import { requireTenantSession } from '~/server/session';
 
-/** The closed source vocabulary of `GET /v1/usage`. */
+/** The closed source vocabulary of `GET /v1/tenants/{tenantKey}/usage`. */
 type UsageSource = CardTypes.UsageSource;
 /** One UTC calendar month a person can pick. */
 type Period = { key: string; start: number; end: number };

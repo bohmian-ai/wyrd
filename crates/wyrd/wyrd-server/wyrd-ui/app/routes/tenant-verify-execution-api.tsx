@@ -1,7 +1,7 @@
 /**
  * Resource route behind the execution page. Writes (cancel, approval
  * decisions, finding feedback) and the publication download relay the
- * existing `/v1` operation as the tenant's browser session. Reads the page
+ * existing tenant product operation as the tenant's browser session. Reads the page
  * fetches on demand (one publication, one node's own evidence, one finding's
  * feedback) answer as plain parts, so a refusal is a value the page shows
  * beside the control and never a thrown response.
@@ -11,7 +11,7 @@ import type { CardTypes } from 'wyrd-ai';
 import { failed, type Executor, type Problem, type PublicationText } from 'wyrd-ai-ui/contract';
 import type { DriftContext, Part, SessionMembers } from 'wyrd-ai-ui/execution';
 import { loadPanel, type VerificationExecutionProps } from 'wyrd-ai-ui/loaders';
-import { nodeExecutor } from 'wyrd-ai-ui/node';
+import { mountedPath, nodeExecutor } from 'wyrd-ai-ui/node';
 import { z } from 'zod';
 import { problem, relayAnswer, upstreamProblem } from '$lib/server/problem';
 import { MEDIA_MAX, TEXT_MAX, inlineTypeOf, isInlineType, previewOf } from '~/lib/artifacts';
@@ -184,8 +184,9 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const planned = await session.api('POST', `${publication}/download?${selector}`);
   if (!planned.ok) return relay(planned);
   const { plan } = (await planned.json()) as { plan: { get_url: string } };
-  if (!plan.get_url.startsWith('/v1/')) return new Response(null, { status: 303, headers: { location: plan.get_url } });
-  const content = await session.api('GET', plan.get_url.slice('/v1'.length));
+  const mounted = mountedPath(plan.get_url);
+  if (mounted === undefined) return new Response(null, { status: 303, headers: { location: plan.get_url } });
+  const content = await session.api('GET', mounted);
   if (!content.ok) return relay(content);
   const file = (query.get('path') ?? query.get('name') ?? 'download').split('/').pop() as string;
   const inline = query.get('inline') === '1' ? inlineTypeOf(file) : undefined;

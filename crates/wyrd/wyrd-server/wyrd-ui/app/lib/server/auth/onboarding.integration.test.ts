@@ -490,7 +490,7 @@ test('the administrator invites a teammate who enrolls and approves a CLI sign-i
       grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
       device_code: device.device_code
     })) as { access_token: string };
-    const me = await fetch(`${journey.server}/v1/principals/me`, {
+    const me = await fetch(`${journey.server}/v1/tenants/${slug}/principals/me`, {
       headers: { 'x-wyrd-access-token': `Bearer ${token.access_token}` }
     });
     expect(me.status).toBe(200);

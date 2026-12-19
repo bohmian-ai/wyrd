@@ -21,7 +21,7 @@ import {
 } from "wyrd-ai";
 import { signInGithubBrowser } from "@wyrd/testing";
 
-import { fixture, serverTest } from "../support/server.js";
+import { fixture, serverTest, tenantUrl } from "../support/server.js";
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -68,7 +68,7 @@ test("published evidence resumes the waiting execution", async ({ server, admin 
   const github = server.githubApp;
   github.setPullRequest(2, 7, "b1".repeat(20), HEAD);
   expect(github.deliverPullRequest(server.baseUrl, 101, 2, 7, "opened")).toBe(202);
-  const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${binding}`, {
+  const response = await fetch(`${tenantUrl(server)}/verification/bindings/${binding}`, {
     headers: { "x-wyrd-access-token": `Bearer ${await admin.accessToken()}` },
   });
   const { last_execution_id: id } = (await response.json()) as { last_execution_id: string };
@@ -120,7 +120,7 @@ test("another principal approves the pending signoff and the same execution pass
   const github = server.githubApp;
   github.setPullRequest(2, 7, "b1".repeat(20), HEAD);
   expect(github.deliverPullRequest(server.baseUrl, 101, 2, 7, "opened")).toBe(202);
-  const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${binding}`, {
+  const response = await fetch(`${tenantUrl(server)}/verification/bindings/${binding}`, {
     headers: { "x-wyrd-access-token": `Bearer ${await admin.accessToken()}` },
   });
   const { last_execution_id: id } = (await response.json()) as { last_execution_id: string };

@@ -9,15 +9,17 @@ import { embedCodeFromFile } from './mdx/code-from-file.js';
 // SVG rules and that theme's tokens inlined, so the README never drifts from
 // the docs. Regenerate with `pnpm test -u` after changing the diagram.
 const css = readFileSync(new URL('../styles/docs.css', import.meta.url), 'utf8');
+// The site's font stacks live in app.css; the generated theme tokens carry the rest.
+const fonts = readFileSync(new URL('../styles/app.css', import.meta.url), 'utf8');
 const tokens = readFileSync(new URL('../styles/wyrd-tokens.css', import.meta.url), 'utf8');
 const rules = css
   .slice(css.indexOf('/* SVG grammar */'), css.indexOf('@media (prefers-reduced-motion: reduce)', css.indexOf('/* SVG grammar */')))
   .replaceAll('.wd svg ', '');
 
 function vars(theme: 'light' | 'dark'): Map<string, string> {
-  const block = (sel: string) => tokens.slice(tokens.indexOf(sel), tokens.indexOf('}', tokens.indexOf(sel)));
+  const block = (source: string, sel: string) => source.slice(source.indexOf(sel), source.indexOf('}', source.indexOf(sel)));
   const out = new Map<string, string>();
-  for (const b of [block(':root {'), block(`:root[data-theme="${theme}"]`)])
+  for (const b of [block(fonts, ':root {'), block(tokens, ':root,'), block(tokens, `:root[data-theme="${theme}"]`)])
     for (const [, k, v] of b.matchAll(/(--[\w-]+):\s*([^;]+);/g)) out.set(k, v.trim());
   return out;
 }

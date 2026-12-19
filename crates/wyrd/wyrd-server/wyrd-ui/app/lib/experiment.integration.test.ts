@@ -103,6 +103,9 @@ type Session = {
 const fixture = JSON.parse(process.env.WYRD_UI_EXPERIMENT ?? 'null') as Fixture;
 const A = fixture?.tenantA;
 const B = fixture?.tenantB;
+
+/** `tenant`'s product route `path`, under the server's tenant mount. */
+const v1 = (tenant: { key: string }, path: string) => `/v1/tenants/${tenant.key}${path}`;
 const timeout = 120_000;
 
 /** Poll `read` until its assertion passes. */
@@ -320,20 +323,20 @@ async function holding(session: Session, pattern: RegExp) {
   };
 }
 
-/** Append a live metric sample directly to the active Run on the real Wyrd server. */
-async function appendLiveMetric(runId: string, apiKey: string, step: number, value: number): Promise<void> {
+/** Append a live metric sample directly to `tenant`'s active Run on the real Wyrd server, as its admin. */
+async function appendLiveMetric(tenant: TenantAFixture, runId: string, step: number, value: number): Promise<void> {
   const tokenRes = await fetch(`${fixture.server}/auth/token`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
       grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
-      subject_token: apiKey,
+      subject_token: tenant.adminKey,
       subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
     }),
   });
   expect(tokenRes.ok).toBe(true);
   const { access_token: token } = (await tokenRes.json()) as { access_token: string };
-  const recordRes = await fetch(`${fixture.server}/v1/experiments/runs/${runId}/records`, {
+  const recordRes = await fetch(`${fixture.server}${v1(tenant, `/experiments/runs/${runId}/records`)}`, {
     method: 'POST',
     headers: {
       'x-wyrd-access-token': `Bearer ${token}`,
@@ -352,26 +355,26 @@ function upstreamSince(mark: number, predicate: (call: UpstreamCall) => boolean)
   return proxy.seen.slice(mark).filter(predicate);
 }
 
-/** Whether an upstream path is a single-Run metadata fetch (`GET /v1/experiments/runs/:id`). */
+/** Whether an upstream path is a single-Run metadata fetch in A (`GET /v1/tenants/:tenant/experiments/runs/:id`). */
 function isGetRunPath(call: UpstreamCall): boolean {
-  return call.method === 'GET' && /^\/v1\/experiments\/runs\/[^/?]+(?:\?.*)?$/.test(call.path);
+  return call.method === 'GET' && new RegExp(`^${v1(A, '/experiments/runs')}/[^/?]+(?:\\?.*)?$`).test(call.path);
 }
 
-/** Whether an upstream path is a Run search/list request. */
+/** Whether an upstream path is a Run search/list request in A. */
 function isSearchRunsPath(call: UpstreamCall): boolean {
-  return /^\/v1\/experiments\/runs(?:\/search)?(?:\?.*)?$/.test(call.path);
+  return new RegExp(`^${v1(A, '/experiments/runs')}(?:/search)?(?:\\?.*)?$`).test(call.path);
 }
 
-/** Whether an upstream path is a Run files listing request. */
+/** Whether an upstream path is a Run files listing request in A. */
 function isRunFilesPath(call: UpstreamCall): boolean {
-  return call.method === 'GET' && /^\/v1\/experiments\/runs\/[^/?]+\/files(?:\?.*)?$/.test(call.path);
+  return call.method === 'GET' && new RegExp(`^${v1(A, '/experiments/runs')}/[^/?]+/files(?:\\?.*)?$`).test(call.path);
 }
 
-/** Whether an upstream path is a Run metric history request (optionally for a specific metric name). */
+/** Whether an upstream path is a Run metric history request in A (optionally for a specific metric name). */
 function isMetricHistoryPath(call: UpstreamCall, name?: string): boolean {
   if (call.method !== 'GET') return false;
-  if (name === undefined) return /^\/v1\/experiments\/runs\/[^/?]+\/metrics\/[^/?]+(?:\?.*)?$/.test(call.path);
-  return call.path.startsWith('/v1/experiments/runs/') && call.path.includes(`/metrics/${encodeURIComponent(name)}`);
+  if (name === undefined) return new RegExp(`^${v1(A, '/experiments/runs')}/[^/?]+/metrics/[^/?]+(?:\\?.*)?$`).test(call.path);
+  return call.path.startsWith(v1(A, '/experiments/runs/')) && call.path.includes(`/metrics/${encodeURIComponent(name)}`);
 }
 
 /** Expand an artifact directory branch if it is currently collapsed. */
@@ -542,7 +545,7 @@ test('Scenario 1: browse Runs, open one Run, compare selected Runs, every Run ta
     // Active Run updates appear via ordinary refresh after new metric is recorded.
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'metrics', run: A.trialLive.runId }));
     await eventually(() => page.locator('main').innerText()).toContain('val_auc');
-    await appendLiveMetric(A.trialLive.runId, A.adminKey, 3, 0.945);
+    await appendLiveMetric(A, A.trialLive.runId, 3, 0.945);
     // The running Run's page offers Refresh; it reads the history fresh with no reload.
     await page.getByTestId('refresh-run').click();
     await session.idle();

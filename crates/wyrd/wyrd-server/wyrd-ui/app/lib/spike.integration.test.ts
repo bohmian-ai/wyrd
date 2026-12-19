@@ -28,6 +28,8 @@ const SERVER = 'http://127.0.0.1:8080';
 const ORIGIN = 'http://127.0.0.1:3000';
 const MOCKSERVER = 'http://127.0.0.1:1080';
 const TENANT = 'dev';
+/** The dev tenant's product routes, under the server's tenant mount. */
+const V1 = `/v1/tenants/${TENANT}`;
 const REPOSITORY = 'wyrd-example-py';
 /** Readiness waits: workers, the local GitHub App and Bifrost settle on their own time. */
 const READY = 300_000;
@@ -122,7 +124,7 @@ def viewer(username, password):
     client = WyrdClient()
     body = {"username": username, "password": password, "assignments": [{"role": "viewer", "scope": "all"}]}
     request = urllib.request.Request(
-        f"{client.server_url}/v1/principals/users",
+        f"{client.server_url}/v1/tenants/${TENANT}/principals/users",
         data=json.dumps(body).encode(),
         method="POST",
         headers={"content-type": "application/json", "x-wyrd-access-token": f"Bearer {client.access_token()}", "idempotency-key": str(uuid.uuid4())},
@@ -476,7 +478,7 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
       const refused = await post(viewer.context, `${base}/approvals/${encodeURIComponent(occurrence.approval_id)}`, JSON.stringify({ decision: 'approved', reason }));
       expect(refused.status, refused.text).toBe(403);
       const tried = since(mark).filter((entry) => entry.method === 'POST' && entry.path.includes('/approvals/'));
-      expect(tried.map((entry) => [entry.path, entry.status])).toEqual([[`/v1/verification/executions/${execution}/approvals/${occurrence.approval_id}`, 403]]);
+      expect(tried.map((entry) => [entry.path, entry.status])).toEqual([[`${V1}/verification/executions/${execution}/approvals/${occurrence.approval_id}`, 403]]);
     } finally {
       await viewer.context.close();
     }
@@ -489,7 +491,7 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
     await ready(async () => (await status(execution)).approvals?.find((each) => each.approval_id === occurrence.approval_id)?.status).toBe('approved');
     await session.idle();
     const decisions = calls(since(mark)).filter((call) => call.startsWith('POST ') && call.includes('/approvals/'));
-    expect(decisions).toEqual([`POST /v1/verification/executions/${execution}/approvals/${occurrence.approval_id}`]);
+    expect(decisions).toEqual([`POST ${V1}/verification/executions/${execution}/approvals/${occurrence.approval_id}`]);
     await page.reload({ waitUntil: 'load' });
     await session.idle();
     expect(new URL(page.url()).pathname).toBe(base);
@@ -530,7 +532,7 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
     expect([digest.hex, digest.base64]).toContain(await file.locator('.filecard-head span[title]').last().getAttribute('title'));
 
     // Continuation only: the BFF asks for 200 invocations, every page of this execution is forwarded at 1.
-    const invocationsPath = new RegExp(`^/v1/verification/executions/${execution}/invocations\\?`);
+    const invocationsPath = new RegExp(`^${V1}/verification/executions/${execution}/invocations\\?`);
     proxy.rewrite = (path) => (invocationsPath.test(path) ? path.replace(/([?&])limit=200(?=&|$)/, '$1limit=1') : path);
     try {
       const firstPage = await invocations(execution, 1);
@@ -605,7 +607,7 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
 // ---------------------------------------------------------------------------
 
 /** Whether `entry` is the pull request's review history query. */
-const isHistory = (entry: Upstream) => entry.path.startsWith('/v1/query') && (entry.sql ?? '').startsWith('SELECT generation, observed_at, head_sha, title, full_name, admission_cause FROM bifrost.github.pull_request_reviews');
+const isHistory = (entry: Upstream) => entry.path.startsWith(`${V1}/query`) && (entry.sql ?? '').startsWith('SELECT generation, observed_at, head_sha, title, full_name, admission_cause FROM bifrost.github.pull_request_reviews');
 
 test.skipIf(!live)('latest and pinned member cursors', async () => {
   const names = Array.from({ length: 51 }, (_, index) => `review-page-${String(index + 1).padStart(2, '0')}`);
@@ -832,8 +834,8 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     const feedbackQuery = new URLSearchParams(feedbackReads[0].split('?')[1]);
     expect(feedbackQuery.get('step')).toBe('report');
     expect(feedbackQuery.get('finding')).toBe(openFinding);
-    expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/details`))).toHaveLength(1);
-    expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/feedback`))).toHaveLength(1);
+    expect(calls(since(mark)).filter((call) => call.startsWith(`GET ${V1}/verification/executions/${execution}/details`))).toHaveLength(1);
+    expect(calls(since(mark)).filter((call) => call.startsWith(`GET ${V1}/verification/executions/${execution}/feedback`))).toHaveLength(1);
     expect(since(mark).filter((entry) => /\/(invocations|publications)\b/.test(entry.path))).toEqual([]);
     mark = proxy.seen.length;
     requests.length = 0;
@@ -853,7 +855,7 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     await eventually(() => new URL(page.url()).searchParams.get('node')).toBe('report');
     expect(new URL(page.url()).pathname).toBe(`/t/${TENANT}/verify/executions/${execution}`);
     await session.idle();
-    expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/details`))).toHaveLength(1);
+    expect(calls(since(mark)).filter((call) => call.startsWith(`GET ${V1}/verification/executions/${execution}/details`))).toHaveLength(1);
     const findings = page.getByRole('navigation', { name: 'Findings' });
     const opened = await findings.locator("[data-finding][aria-current='true']").getAttribute('data-finding');
     expect(opened).toBeTruthy();
@@ -874,10 +876,10 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     expect(new URLSearchParams(selectRequests[0].split('?')[1]).get('finding')).toBe(findingId);
     expect(selectRequests.filter((path) => path.startsWith(`/t/${TENANT}/verify/executions/${execution}.data`)), 'no second node read').toEqual([]);
     expect(feedbackFor()).toEqual([opened, findingId]);
-    expect(calls(since(selectMark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/feedback`))).toHaveLength(1);
-    expect(calls(since(selectMark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/details`))).toEqual([]);
+    expect(calls(since(selectMark)).filter((call) => call.startsWith(`GET ${V1}/verification/executions/${execution}/feedback`))).toHaveLength(1);
+    expect(calls(since(selectMark)).filter((call) => call.startsWith(`GET ${V1}/verification/executions/${execution}/details`))).toEqual([]);
     expect(since(selectMark).filter((entry) => /\/(invocations|publications)\b/.test(entry.path))).toEqual([]);
-    expect(calls(since(reportMark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/feedback`))).toHaveLength(2);
+    expect(calls(since(reportMark)).filter((call) => call.startsWith(`GET ${V1}/verification/executions/${execution}/feedback`))).toHaveLength(2);
     expect(since(reportMark).filter((entry) => /\/(invocations|publications)\b/.test(entry.path))).toEqual([]);
     const form = page.locator('[data-feedback-form]');
     const change = page.getByRole('button', { name: 'Change feedback' });
@@ -890,7 +892,7 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     await form.getByRole('button', { name: 'Submit feedback' }).click();
     await eventually(() => page.locator('[data-feedback-saved] [data-feedback-note]').innerText()).toBe(note);
     await session.idle();
-    expect(calls(since(mark)).filter((call) => call.startsWith('PUT ') && call.includes('/feedback'))).toEqual([expect.stringMatching(new RegExp(`^PUT /v1/verification/executions/${execution}/feedback`))]);
+    expect(calls(since(mark)).filter((call) => call.startsWith('PUT ') && call.includes('/feedback'))).toEqual([expect.stringMatching(new RegExp(`^PUT ${V1}/verification/executions/${execution}/feedback`))]);
     await page.reload({ waitUntil: 'load' });
     await session.idle();
     expect(new URL(page.url()).searchParams.get('finding')).toBe(findingId);
@@ -900,7 +902,7 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     // Verify at a fixed range covering that execution: unfiltered, then filtered to its ID, then grouped.
     const [input] = await rows(context, 'SELECT recorded_at FROM bifrost.verification.execution_inputs WHERE execution_id = $1', [execution]);
     const window = `from=${new Date(Date.parse(String(input.recorded_at)) - 3_600_000).toISOString()}&to=${new Date(Date.now() + 300_000).toISOString()}`;
-    const queries = (from: number) => since(from).filter((entry) => entry.path.startsWith('/v1/query') && entry.status === 200);
+    const queries = (from: number) => since(from).filter((entry) => entry.path.startsWith(`${V1}/query`) && entry.status === 200);
     mark = proxy.seen.length;
     await page.goto(`${ORIGIN}/t/${TENANT}/verify?${window}&group=pull_request`, { waitUntil: 'load' });
     await session.idle();

@@ -212,7 +212,10 @@ class _ExecutionServer(BaseHTTPRequestHandler):
         if type(self).refuse:
             self._send(401, {"code": "WYRD_AUTH_401_UNAUTHENTICATED", "detail": "refused"})
         else:
-            self._send(200, {"access_token": "t", "token_type": "Bearer", "expires_in": 3600})
+            self._send(
+                200,
+                {"access_token": "t", "token_type": "Bearer", "expires_in": 3600, "tenant": "acme"},
+            )
 
     def do_GET(self) -> None:  # noqa: N802 - http.server's handler name
         type(self).requests.append(self.path)
@@ -256,7 +259,7 @@ def test_execution_constructs_offline_and_connects_on_first_read(execution_serve
     _ExecutionServer.refuse = False
     assert execution.status()["status"] == "running"
     assert execution.status()["status"] == "running"
-    status = f"/v1/verification/executions/{EXECUTION_ID}"
+    status = f"/v1/tenants/acme/verification/executions/{EXECUTION_ID}"
     assert _ExecutionServer.requests == ["/auth/token", "/auth/token", status, status]
 
 
@@ -305,7 +308,7 @@ def test_execution_first_wait_bounds_a_slow_exchange_and_retries_after(
     _ExecutionServer.exchange_seconds = 0.0
     assert execution.status()["status"] == "running"
     assert execution.status()["status"] == "running"
-    status = f"/v1/verification/executions/{EXECUTION_ID}"
+    status = f"/v1/tenants/acme/verification/executions/{EXECUTION_ID}"
     assert _ExecutionServer.requests == ["/auth/token", "/auth/token", status, status]
 
 
@@ -328,7 +331,7 @@ def test_execution_wait_behind_another_first_connection_keeps_its_budget(
     first.join()
     assert _ExecutionServer.requests == [
         "/auth/token",
-        f"/v1/verification/executions/{EXECUTION_ID}",
+        f"/v1/tenants/acme/verification/executions/{EXECUTION_ID}",
     ]
 
 

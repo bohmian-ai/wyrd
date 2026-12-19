@@ -69,7 +69,7 @@ export type AccessGroupId = string;
 export type AccessLevel = "read" | "edit" | "manage";
 
 /**
- * Which page of an account's grants `GET /v1/principals/{id}/access`
+ * Which page of an account's grants `GET /v1/tenants/{tenantKey}/principals/{id}/access`
  * returns.
  */
 export interface AccessQuery {
@@ -301,7 +301,7 @@ export interface AgentSpec {
 }
 
 /**
- * Explicitly alter one table's definition (`PATCH /v1/bifrost/tables/{namespace}/{name}`).
+ * Explicitly alter one table's definition (`PATCH /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}`).
  *
  * The whole request applies atomically against `expected_table_version` and
  * publishes exactly one new table version; a stale version changes nothing.
@@ -1501,7 +1501,7 @@ export interface CallProvenanceExtract {
 }
 
 /**
- * `POST /v1/verification/executions/{execution_id}/cancel` response.
+ * `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/cancel` response.
  */
 export interface CancelExecutionResponse {
   /**
@@ -2447,7 +2447,7 @@ export interface CreateGroupRequest {
 }
 
 /**
- * `POST /v1/operator-connections` body.
+ * `POST /v1/tenants/{tenantKey}/operator-connections` body.
  */
 export type CreateOperatorConnectionRequest = CreateOperatorConnectionRequestSlack | CreateOperatorConnectionRequestPagerDuty | CreateOperatorConnectionRequestHttp;
 
@@ -2572,7 +2572,7 @@ export interface CreateServicePrincipalResponse {
 export type CredentialBindingName = string;
 
 /**
- * Query of `GET /v1/principals/{principal_id}/credentials`.
+ * Query of `GET /v1/tenants/{tenantKey}/principals/{principal_id}/credentials`.
  *
  * Supplying `limit` or `cursor` selects one bounded page, newest first with
  * the credential id as a stable tie-break; supplying neither keeps the
@@ -2692,7 +2692,7 @@ export interface Crop {
 export type CurrencyCode = string;
 
 /**
- * Response of `GET /v1/principals/me`: the calling User's safe profile.
+ * Response of `GET /v1/tenants/{tenantKey}/principals/me`: the calling User's safe profile.
  *
  * Derived from the verified caller and current User state. It carries the
  * caller's own email and display name, never another principal's email,
@@ -3981,7 +3981,7 @@ export interface ExecutionOutcomeSchemaMismatch {
 
 /**
  * Query of the paginated execution listings,
- * `GET /v1/verification/executions/{execution_id}/invocations` and
+ * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations` and
  * `/publications`.
  *
  * The first page fixes the listing's cut: every page of one listing,
@@ -4500,7 +4500,7 @@ export interface FindingFeedbackPage {
 }
 
 /**
- * `GET /v1/verification/executions/{execution_id}/feedback` query.
+ * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback` query.
  */
 export interface FindingFeedbackQuery {
   /**
@@ -4736,7 +4736,7 @@ export interface GatewayCapturePolicy {
 }
 
 /**
- * `PUT /v1/admin/gateway/capture-policy` body.
+ * `PUT /v1/tenants/{tenantKey}/admin/gateway/capture-policy` body.
  */
 export interface GatewayCapturePolicyWrite {
   /**
@@ -5538,7 +5538,7 @@ export interface GithubAppIdentity {
 }
 
 /**
- * `POST /v1/integrations/github/connect` response: a durable, bounded
+ * `POST /v1/tenants/{tenantKey}/integrations/github/connect` response: a durable, bounded
  * connection transaction.
  */
 export interface GithubConnectResponse {
@@ -5569,7 +5569,7 @@ export type GithubConnectionId = string;
 export type GithubConnectionState = "not_connected" | "active" | "suspended";
 
 /**
- * `GET /v1/integrations/github` response, and the result of a completed
+ * `GET /v1/tenants/{tenantKey}/integrations/github` response, and the result of a completed
  * callback or a disconnect: the redacted connection and access view.
  */
 export interface GithubConnectionView {
@@ -5638,7 +5638,7 @@ export type GithubDeliveryReason = "superseded" | "access_removed" | "github_ref
 export type GithubDeliveryStatus = "pending" | "delivered" | "skipped" | "failed";
 
 /**
- * `POST /v1/integrations/github/pull-requests/reviews` body: request a
+ * `POST /v1/tenants/{tenantKey}/integrations/github/pull-requests/reviews` body: request a
  * fresh review of one pull request by its selected Repository's whole
  * `pull_request` binding set, under the `Idempotency-Key` header.
  *
@@ -5665,7 +5665,7 @@ export interface GithubPullRequestReviewRequest {
 }
 
 /**
- * `POST /v1/integrations/github/pull-requests/reviews` response: the
+ * `POST /v1/tenants/{tenantKey}/integrations/github/pull-requests/reviews` response: the
  * accepted generation and every member execution, refused members
  * included, once each member is durably admitted or settled.
  */
@@ -6376,7 +6376,7 @@ export interface InstrumentationScope {
 }
 
 /**
- * `GET /v1/verification/executions/{execution_id}/invocations` response.
+ * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations` response.
  */
 export interface InvocationPage {
   /**
@@ -8323,7 +8323,7 @@ export interface PrincipalChoice {
 }
 
 /**
- * Response of `GET /v1/principals/choices`.
+ * Response of `GET /v1/tenants/{tenantKey}/principals/choices`.
  */
 export interface PrincipalChoicePage {
   /**
@@ -8337,7 +8337,7 @@ export interface PrincipalChoicePage {
 }
 
 /**
- * Query of `GET /v1/principals/choices`: keyset paging, or exactly the
+ * Query of `GET /v1/tenants/{tenantKey}/principals/choices`: keyset paging, or exactly the
  * listed ids.
  */
 export interface PrincipalChoiceQuery {
@@ -8373,7 +8373,7 @@ export type PrincipalId = string;
 export type PrincipalKindTag = "global_admin" | "tenant_admin" | "user" | "service" | "system";
 
 /**
- * Response of `GET /v1/principals`.
+ * Response of `GET /v1/tenants/{tenantKey}/principals`.
  */
 export interface PrincipalPage {
   /**
@@ -8392,7 +8392,7 @@ export interface PrincipalPage {
 }
 
 /**
- * Query of `GET /v1/principals`: exact-match filters and keyset paging.
+ * Query of `GET /v1/tenants/{tenantKey}/principals`: exact-match filters and keyset paging.
  */
 export interface PrincipalQuery {
   /**
@@ -8429,7 +8429,7 @@ export interface PrincipalQuery {
 export type PrincipalStatus = "active" | "suspended";
 
 /**
- * How many principals matching a `GET /v1/principals` query are in each
+ * How many principals matching a `GET /v1/tenants/{tenantKey}/principals` query are in each
  * status, across every page.
  */
 export interface PrincipalStatusCounts {
@@ -8444,7 +8444,7 @@ export interface PrincipalStatusCounts {
 }
 
 /**
- * One assignable principal in a `GET /v1/principals` page.
+ * One assignable principal in a `GET /v1/tenants/{tenantKey}/principals` page.
  */
 export interface PrincipalSummary {
   /**
@@ -9051,7 +9051,7 @@ export interface PublicationManifest {
 export type PublicationName = string;
 
 /**
- * `GET /v1/verification/executions/{execution_id}/publications` response.
+ * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications` response.
  */
 export interface PublicationPage {
   /**
@@ -9070,7 +9070,7 @@ export interface PublicationPage {
 
 /**
  * Producer selection of one publication read or download, the query of
- * `GET` and `POST /v1/verification/executions/{execution_id}/publications/{step_id}/{name}[/download]`.
+ * `GET` and `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}[/download]`.
  *
  * It names the exact producer attempt a listing reports, never the latest
  * attempt.
@@ -9118,7 +9118,7 @@ export interface PublicationSummary {
 }
 
 /**
- * `POST /v1/verification/evidence/publish` response: the durable receipt.
+ * `POST /v1/tenants/{tenantKey}/verification/evidence/publish` response: the durable receipt.
  *
  * Returned only once every matched subscriber's acceptance is durable; it
  * does not mean any execution ran.
@@ -10756,7 +10756,7 @@ export interface ReviewInspectionUnavailable {
 }
 
 /**
- * `POST /v1/principals/{id}/revoke` body.
+ * `POST /v1/tenants/{tenantKey}/principals/{id}/revoke` body.
  */
 export interface RevokePrincipalRequest {
   /**
@@ -10853,7 +10853,7 @@ export interface RoleList {
 export type RoleName = string;
 
 /**
- * Which roles `GET /v1/access/roles` returns: a name-ordered page, a page
+ * Which roles `GET /v1/tenants/{tenantKey}/access/roles` returns: a name-ordered page, a page
  * of names starting with `q`, or exactly the role `name`.
  */
 export interface RoleQuery {
@@ -12641,7 +12641,7 @@ export interface SampleInput {
 export type SampleInputKind = "Pandas" | "Polars" | "Arrow" | "Numpy" | "Torch" | "Tf" | "Dict" | "List" | "Tuple" | "Str" | "None";
 
 /**
- * `PUT /v1/verification/executions/{execution_id}/feedback` body: the
+ * `PUT /v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback` body: the
  * caller's own assessment of one finding.
  */
 export interface SaveFindingFeedbackRequest {
@@ -14268,7 +14268,7 @@ export interface UpdateAnalyticsAssetRequest {
 }
 
 /**
- * `PATCH /v1/operator-connections/{connection_id}` body.
+ * `PATCH /v1/tenants/{tenantKey}/operator-connections/{connection_id}` body.
  *
  * Omitted fields are preserved; a supplied secret replaces the encrypted
  * secret atomically. The provider tag must equal the stored provider, and the
@@ -14816,7 +14816,7 @@ export interface VerificationBinding {
 }
 
 /**
- * `GET /v1/verification/executions/{execution_id}/details` response: what
+ * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/details` response: what
  * one execution ran and how it judged.
  *
  * The same identity and judgments as its [`VerificationResult`], plus each
@@ -14876,7 +14876,7 @@ export interface VerificationError {
 }
 
 /**
- * `GET /v1/verification/executions/{execution_id}` response.
+ * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}` response.
  *
  * A conflicting idempotent replay settles as `errored` with the
  * idempotency-conflict code and never carries a result. `completed` may

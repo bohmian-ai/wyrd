@@ -275,7 +275,7 @@ def group_binding(server: WyrdTestServer, cards: Cards, ref: CardRef) -> str:
 def binding_status(server: WyrdTestServer, binding_id: str) -> dict[str, Any]:
     """``binding_id``'s status, read as the administrator over HTTP."""
     response = httpx.get(
-        f"{server.base_url}/v1/verification/bindings/{binding_id}",
+        f"{server.base_url}/v1/tenants/{server.tenant_slug}/verification/bindings/{binding_id}",
         headers={"x-wyrd-access-token": f"Bearer {server.access_token()}"},
         timeout=30,
     )

@@ -188,13 +188,13 @@ test("an administrator reads and replaces the tenant's own resource rules", asyn
     credential: server.bootstrapServiceInTenant(tenant, ["admin"], "usage-policy-admin"),
   }).accessToken();
   const call = (method: string, path: string, body?: unknown) =>
-    fetch(`${server.baseUrl}${path}`, {
+    fetch(`${server.baseUrl}/v1/tenants/usage-policy${path}`, {
       method,
       headers: { "x-wyrd-access-token": `Bearer ${token}`, "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   const read = async (): Promise<CardTypes.TenantPolicyRevision> => {
-    const response = await call("GET", "/v1/tenant/policy");
+    const response = await call("GET", "/tenant/policy");
     expect(response.status).toBe(200);
     return (await response.json()) as CardTypes.TenantPolicyRevision;
   };
@@ -212,7 +212,7 @@ test("an administrator reads and replaces the tenant's own resource rules", asyn
       member_limit: 5,
     },
   };
-  const written = await call("PUT", "/v1/tenant/policy/resources", write);
+  const written = await call("PUT", "/tenant/policy/resources", write);
   expect(written.status).toBe(200);
   const replaced = (await written.json()) as CardTypes.TenantResourcesRevision;
   expect(replaced.revision).not.toBe(initial.revision);
@@ -226,10 +226,10 @@ test("an administrator reads and replaces the tenant's own resource rules", asyn
   expect(current.revision).toBe(replaced.revision);
   expect(current.document.spec.resources).toMatchObject(replaced.resources);
 
-  const stale = await call("PUT", "/v1/tenant/policy/resources", write);
+  const stale = await call("PUT", "/tenant/policy/resources", write);
   expect(stale.status).toBe(409);
   expect(await stale.json()).toMatchObject({ code: "WYRD_SPEC_409_CONFLICT" });
-  const malformed = await call("PUT", "/v1/tenant/policy/resources", {
+  const malformed = await call("PUT", "/tenant/policy/resources", {
     expected_revision: replaced.revision,
     resources: { object_storage: { bytes: 0 } },
   });

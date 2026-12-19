@@ -11,7 +11,9 @@ try {
   assert.equal(await client.register(), "created");
   client.insert({ value: 91 });
   await client.flush();
-  assert.deepEqual(await client.sql(`SELECT value FROM ${table}`, [], z.object({ value: z.bigint() })), [{ value: 91n }]);
+  assert.deepEqual(await client.sql(`SELECT value FROM ${table}`, [], z.object({ value: z.bigint() })), [
+    { value: 91n },
+  ]);
 } finally {
   await client.shutdown();
 }

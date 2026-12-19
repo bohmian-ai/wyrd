@@ -39,10 +39,10 @@ type Secret = {
   renew: boolean;
   revoke: boolean;
 };
-/** The secret-bearing part of `GET /v1/identity/oidc/connections`; the client secret is never returned. */
+/** The secret-bearing part of `GET /v1/tenants/{tenantKey}/identity/oidc/connections`; the client secret is never returned. */
 type OidcView = { id: string; state: 'Candidate' | 'Active' | 'Inactive'; issuer: string; client_auth: 'SecretBasic' | 'SecretPost' | 'Public' };
 type Connections = { active: OidcView | null; candidate: OidcView | null };
-/** `GET /v1/admin/trusted-issuers` item; the client secret is never returned. */
+/** `GET /v1/tenants/{tenantKey}/admin/trusted-issuers` item; the client secret is never returned. */
 type TrustedIssuerView = { issuer: string; client_id: string; client_auth: string };
 /** One page of an owner's redacted directory, with `next` for the page after it. */
 type Page<K extends string, T> = Record<K, T[]> & { next?: string | null };

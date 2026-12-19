@@ -21,7 +21,9 @@ test("on behalf of an unknown audience is refused locally", async () => {
 });
 
 test("grpc endpoint derives from the server url unless overridden", ({ onTestFinished }) => {
-  onTestFinished(() => vi.unstubAllEnvs());
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
+  });
   vi.stubEnv("WYRD_GRPC_URL", undefined);
   const derived = WyrdClient.connect({ serverUrl: "https://wyrd.example.com/", credential: CREDENTIAL });
   const overridden = WyrdClient.connect({

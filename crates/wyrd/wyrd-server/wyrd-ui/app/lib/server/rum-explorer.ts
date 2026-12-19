@@ -12,7 +12,7 @@ export type RumAsk = Partial<Omit<RumState, 'range'>> & { readonly applications:
 const shown = (refusal: { status: number }) => (refusal.status === 404 ? problem('notFound') : safeProblem(refusal));
 
 /**
- * One `/v1/rum/explorer` read as this session: the application, the asked
+ * One `/v1/tenants/{tenantKey}/rum/explorer` read as this session: the application, the asked
  * view, error group occurrences and open session or error, and the selector
  * page when asked, from one request the server answers with one application
  * lookup and only the asked sections' event reads. Each refused section

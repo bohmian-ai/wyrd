@@ -16,7 +16,7 @@ import { requireTenantSession, tenantAction } from '~/server/session';
 
 /** A whole-partition horizon: UTC days or calendar months. */
 type Horizon = { amount: number; unit: 'days' | 'months' };
-/** `GET /v1/bifrost/expiration` item: one expirable table as the server projects it. */
+/** `GET /v1/tenants/{tenantKey}/bifrost/expiration` item: one expirable table as the server projects it. */
 type TableExpiration = {
   namespace: string;
   name: string;

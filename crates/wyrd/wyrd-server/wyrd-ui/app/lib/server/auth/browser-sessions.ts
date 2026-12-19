@@ -39,7 +39,7 @@ type View = {
 type Call = { method: 'GET' | 'POST' | 'PUT' | 'DELETE'; cookie?: string; body?: unknown; signal?: AbortSignal };
 
 /**
- * Call one Rust `/auth/browser/*`, `/platform/*` or `/v1` operation server to server as the
+ * Call one Rust `/auth/browser/*`, `/platform/*` or `/v1/tenants/{tenantKey}` operation server to server as the
  * browser at `url`: the trusted public origin goes as `Origin` and the
  * forwarded host and scheme, the visitor's address as `stateSource` states it,
  * and only the cookie the caller selected is sent.
@@ -164,12 +164,14 @@ export class BrowserSession {
   }
 
   /**
-   * Call a Wyrd `/v1` API as this session's principal with only this tenant's
-   * session cookie and the trusted origin; the server authorizes every call.
+   * Call a tenant product operation as this session's principal with only
+   * this tenant's session cookie and the trusted origin; the server
+   * authorizes every call. `path` is relative to the tenant's
+   * `/v1/tenants/{tenantKey}` mount, such as `/cards`.
    * Aborting `signal` closes the request, so the server stops its work.
    */
   api(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
-    return call(`/v1${path}`, this.#url, {
+    return call(`/v1/tenants/${encodeURIComponent(this.tenantKey)}${path}`, this.#url, {
       method: method as Call['method'],
       cookie: this.#cookie,
       body,
@@ -180,7 +182,7 @@ export class BrowserSession {
   /**
    * An SDK client acting as this session: the Rust client forwards only this
    * tenant's session cookie and the trusted origin, so the server authorizes
-   * every read exactly as it does this session's `/v1` calls.
+   * every read exactly as it does this session's tenant product calls.
    */
   client(): WyrdClient {
     return WyrdClient.forBrowserSession({ serverUrl: serverUrl(), cookie: this.#cookie, origin: this.#url.origin });

@@ -20,13 +20,14 @@ You connect the provider once per tenant. Wyrd only trusts a connection after a 
 
 ## 1. Get the callback URL
 
-Use the address people will open Wyrd at, not an internal one. Wyrd builds the callback URL from the address the request arrives at.
+Wyrd builds the callback URL from the server's `WYRD_PUBLIC_URL`, the address people open Wyrd at. Every tenant operation lives under the tenant's path, `/v1/tenants/<slug>`, where `<slug>` is the `slug` that `setup` printed, such as `acme`.
 
 ```bash
 export WYRD_SERVER_URL=https://wyrd.example.com
 export WYRD_API_KEY=<admin_credential>
+TENANT_API="$WYRD_SERVER_URL/v1/tenants/acme"
 TOKEN="$(wyrd auth access-token)"
-curl -s -H "Authorization: Bearer $TOKEN" "$WYRD_SERVER_URL/v1/identity/oidc/connections"
+curl -s -H "Authorization: Bearer $TOKEN" "$TENANT_API/identity/oidc/connections"
 ```
 
 ```json
@@ -99,7 +100,7 @@ Stage it:
 
 ```bash
 curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  --data @connection.json "$WYRD_SERVER_URL/v1/identity/oidc/candidate"
+  --data @connection.json "$TENANT_API/identity/oidc/candidate"
 ```
 
 The response shows the connection with `"state":"Candidate"` and a `revision`, such as `1`. Wyrd encrypts the client secret and never returns it. Delete `connection.json` once it is staged if it holds a secret.
@@ -108,7 +109,7 @@ The response shows the connection with `"state":"Candidate"` and a `revision`, s
 
 ```bash
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"expected_revision": 1}' "$WYRD_SERVER_URL/v1/identity/oidc/candidate/test"
+  -d '{"expected_revision": 1}' "$TENANT_API/identity/oidc/candidate/test"
 ```
 
 ```json
@@ -124,7 +125,7 @@ Within 15 minutes of the test:
 ```bash
 curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d "{\"expected_revision\": 1, \"recovery_api_key\": \"$WYRD_API_KEY\"}" \
-  "$WYRD_SERVER_URL/v1/identity/oidc/candidate/activate"
+  "$TENANT_API/identity/oidc/candidate/activate"
 ```
 
 The response shows `"state":"Active"`. The recovery key proves an administrator can still get in with a key if the provider ever breaks; Wyrd checks it and does not store it. Keep the `admin_credential` in your secret manager for that reason.
@@ -243,7 +244,7 @@ From then on, Wyrd emails each new or resent link separately to its recipient an
 
 | You see | Fix |
 | --- | --- |
-| The provider says the redirect URI is invalid | Register the exact `callback_url` from step 1. Call the API at the public address, not an internal one |
+| The provider says the redirect URI is invalid | Register the exact `callback_url` from step 1. If it names an internal address, set the server's `WYRD_PUBLIC_URL` to the public one and restart Wyrd |
 | `WYRD_AUTH_409_CONNECTION_NOT_TESTED` from activate | The test expired after 15 minutes, or you staged a new revision since. Rerun step 4 |
 | `WYRD_AUTH_409_CONNECTION_CONFLICT` | `expected_revision` is stale, or the recovery key is not an admin key of this tenant. Read the current revision with the step 1 call |
 | `WYRD_AUTH_403_RECENT_LOGIN_REQUIRED` when you enable or disable company sign-in | Sign in through your company again, return to **Settings**, and confirm again |

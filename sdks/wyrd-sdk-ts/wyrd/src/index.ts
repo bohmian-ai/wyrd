@@ -1932,7 +1932,9 @@ export class WyrdClient {
    * exchanged for an access token, or an access token, which is presented
    * as-is (else `WYRD_ACCESS_TOKEN`, then `WYRD_WORKLOAD_TOKEN` with its
    * tenant, then `WYRD_API_KEY`, then a saved login). `grpcUrl`, the Bifrost
-   * ingest endpoint (else `WYRD_GRPC_URL`, else the server's host on port
+   * ingest endpoint (else the saved `[client].grpc_url`, then
+   * `WYRD_GRPC_URL`, else derived from the server URL: an `https` server's
+   * own origin, on 443 unless it names a port, or an `http` server's host on
    * `50051`). `workloadUid`, the exact Service Card UID the client
    * runs as, as {@link WyrdClient.forWorkload} selects it (else
    * `WYRD_WORKLOAD_UID`, else rootless work).
@@ -1991,7 +1993,9 @@ export class WyrdClient {
 
   /**
    * The effective gRPC endpoint: the explicit `grpcUrl` when one was given,
-   * else the server URL's scheme and host on the public gRPC port `50051`.
+   * then the saved `[client].grpc_url`, then `WYRD_GRPC_URL`; else an
+   * `https` server URL's own origin (443 unless it names a port, path, query
+   * and fragment dropped) or an `http` server URL's host on `50051`.
    */
   get grpcUrl(): string {
     return this.#native.grpcUrl;

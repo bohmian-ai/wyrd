@@ -255,7 +255,10 @@ def test_a_binding_replaced_during_its_describe_stays_replaced(
     described = TableConfig.describe(table)
     arrived, release = threading.Event(), threading.Event()
     with holding_describe(
-        wyrd_server.base_url, "/v1/bifrost/tables/bifrost.datasets/rebound", arrived, release
+        wyrd_server.base_url,
+        f"/v1/tenants/{wyrd_server.tenant_slug}/bifrost/tables/bifrost.datasets/rebound",
+        arrived,
+        release,
     ) as proxy:
         writer = Bifrost(
             TableConfig(Renamed, table),

@@ -58,6 +58,7 @@ import {
   rooted,
   runtimeAccount,
   serverTest,
+  tenantUrl,
   timeline,
 } from "../support/server.js";
 
@@ -926,7 +927,7 @@ test("file inputs use shared uploads", async ({ server, desk }) => {
 
   const token = await WyrdClient.connect().accessToken();
   for (const content of [readFileSync(path), inMemory]) {
-    const response = await fetch(`${server.baseUrl}/v1/verification/evidence`, {
+    const response = await fetch(`${tenantUrl(server)}/verification/evidence`, {
       method: "POST",
       headers: { "x-wyrd-access-token": `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({

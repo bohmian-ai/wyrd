@@ -825,7 +825,7 @@ def test_file_inputs_use_shared_uploads(desk: WyrdState, wyrd_server: WyrdTestSe
 
     for content in [path.read_bytes(), in_memory]:
         planned = httpx.post(
-            f"{wyrd_server.base_url}/v1/verification/evidence",
+            f"{wyrd_server.base_url}/v1/tenants/{wyrd_server.tenant_slug}/verification/evidence",
             headers={"x-wyrd-access-token": f"Bearer {wyrd_server.access_token()}"},
             json={
                 "files": [

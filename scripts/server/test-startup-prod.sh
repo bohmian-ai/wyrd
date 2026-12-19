@@ -112,11 +112,17 @@ curl -fsS "$http/.well-known/oauth-authorization-server" | grep -q '"issuer"' \
 token="$(curl -fsS -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
   --data-urlencode "subject_token=$api_key" \
   -d subject_token_type=urn:wyrd:oauth:token-type:api_key "$http/auth/token" \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
-# `/v1` authenticates before routing, so only an authenticated probe can see 404.
+  | python3 -c '
+import json, sys
+grant = json.load(sys.stdin)
+if grant.get("tenant") != "acme":
+    sys.exit("token exchange named tenant %r, not acme" % grant.get("tenant"))
+print(grant["access_token"])
+')" || fail "tenant token exchange"
+# The tenant mount authenticates before routing, so only an authenticated probe can see 404.
 authz_check="$(curl -s -w '\n%{http_code}' -X POST -H "x-wyrd-access-token: Bearer $token" \
-  -H 'content-type: application/json' -d '{}' "$http/v1/authz/check")"
-[[ "${authz_check##*$'\n'}" == 404 ]] || fail "/v1/authz/check is still routed: $authz_check"
+  -H 'content-type: application/json' -d '{}' "$http/v1/tenants/acme/authz/check")"
+[[ "${authz_check##*$'\n'}" == 404 ]] || fail "/v1/tenants/acme/authz/check is still routed: $authz_check"
 mcp="$(curl -sS -N --max-time 30 -D - -H "x-wyrd-access-token: Bearer $token" \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -H 'mcp-method: server/discover' -H 'mcp-protocol-version: 2026-07-28' \

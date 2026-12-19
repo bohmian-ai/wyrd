@@ -715,7 +715,10 @@ class LosingProxy(BaseHTTPRequestHandler):
             payload = answer.read()
         finally:
             upstream.close()
-        if self.command == "POST" and target.path == "/v1/admin/gateway/provider-deployments":
+        if (
+            self.command == "POST"
+            and target.path == "/v1/tenants/acme/admin/gateway/provider-deployments"
+        ):
             self.close_connection = True
             return
         self.send_response(answer.status)

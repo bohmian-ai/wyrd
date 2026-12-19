@@ -14,7 +14,7 @@ import { CopyButton } from '~/components/verify/parts';
 import { exceptParams } from '~/lib/revalidate';
 import { requireTenantSession, tenantAction } from '~/server/session';
 
-/** Redacted connection projection of `GET /v1/identity/oidc/connections`. */
+/** Redacted connection projection of `GET /v1/tenants/{tenantKey}/identity/oidc/connections`. */
 type ConnectionView = {
   id: string;
   revision: number;
@@ -29,7 +29,7 @@ type ConnectionView = {
   updated_at: string;
 };
 type Connections = { active: ConnectionView | null; candidate: ConnectionView | null; callback_url: string | null };
-/** `GET /v1/identity/login-policy`: whether company SSO is the only human sign-in method. */
+/** `GET /v1/tenants/{tenantKey}/identity/login-policy`: whether company SSO is the only human sign-in method. */
 type LoginPolicy = {
   require_company_sso: boolean;
   revision: number;

@@ -26,6 +26,12 @@ type Fixture = { origin: string; server: string; seededAt: string; humanPassword
 
 const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture;
 const [A, B] = fixture?.tenants ?? [];
+
+/** `tenant`'s product route `path`, under the server's tenant mount. */
+const v1 = (tenant: Tenant, path: string) => `/v1/tenants/${tenant.key}${path}`;
+
+/** Whether upstream `path` is a query under any tenant's mount. */
+const isQuery = (path: string) => /^\/v1\/tenants\/[^/]+\/query(?:[/?]|$)/.test(path);
 const timeout = 120_000;
 
 /** Poll `read` until its assertion passes, for longer than a navigation that discovers routes first takes. */
@@ -92,7 +98,7 @@ async function signedIn(): Promise<Board> {
 }
 
 /** The upstream queries, by `kind`, since `mark`. */
-const queriesSince = (mark: number) => proxy.seen.slice(mark).filter((entry) => entry.path.startsWith('/v1/query')).map(kind);
+const queriesSince = (mark: number) => proxy.seen.slice(mark).filter((entry) => isQuery(entry.path)).map(kind);
 
 /**
  * Run `act`, wait for `until` to pass and then for the page to be idle, and
@@ -515,7 +521,7 @@ test('03: the execution resource refuses a cancel from another origin before rea
     mark = proxy.seen.length;
     const allowed = await postAs(context, fixture.origin, path, '{}');
     expect(allowed.body.code).not.toBe('WYRD_AUTH_403_ORIGIN_REFUSED');
-    expect(calls(mark)).toEqual([`GET /auth/browser/session?tenant=${A.key}`, `POST /v1/verification/executions/${execution}/cancel`]);
+    expect(calls(mark)).toEqual([`GET /auth/browser/session?tenant=${A.key}`, `POST ${v1(A, `/verification/executions/${execution}/cancel`)}`]);
   } finally {
     await context.close();
   }
@@ -556,7 +562,7 @@ test('05: Home and Account documents read the selected session and the profile o
     for (const path of [`/t/${A.key}`, `/t/${A.key}/settings/account`]) {
       const { html, upstream } = await documentOf(context, path);
       expect(count(upstream, selected(A)), `${path}: ${upstream.join(', ')}`).toBe(1);
-      expect(count(upstream, 'GET /v1/principals/me'), `${path}: ${upstream.join(', ')}`).toBe(1);
+      expect(count(upstream, `GET ${v1(A, '/principals/me')}`), `${path}: ${upstream.join(', ')}`).toBe(1);
       expect(html).toContain(`${A.service}-human`);
       // Only Account enumerates every live session, through its own read.
       expect(count(upstream, 'GET /auth/browser/session'), path).toBe(path.endsWith('/account') ? 1 : 0);
@@ -565,7 +571,7 @@ test('05: Home and Account documents read the selected session and the profile o
     // A principal that is not a User shows as its API key.
     const { html, upstream } = await documentOf(context, `/t/${B.key}`);
     expect(count(upstream, selected(B))).toBe(1);
-    expect(count(upstream, 'GET /v1/principals/me')).toBe(1);
+    expect(count(upstream, `GET ${v1(B, '/principals/me')}`)).toBe(1);
     expect(html).toContain('aria-label="Signed in as API key"');
   } finally {
     await context.close();
@@ -589,10 +595,10 @@ test('05: the next request after an authority change reflects the current author
     expect((await documentOf(context, people)).html).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
     const token = await adminToken(A);
     const auth = { 'x-wyrd-access-token': `Bearer ${token}` };
-    const listed = (await (await fetch(`${fixture.server}/v1/principals?limit=50`, { headers: auth })).json()) as { principals: { principal_id: string; name?: string | null }[] };
+    const listed = (await (await fetch(`${fixture.server}${v1(A, '/principals?limit=50')}`, { headers: auth })).json()) as { principals: { principal_id: string; name?: string | null }[] };
     const human = listed.principals.find((principal) => principal.name === `${A.service}-human`);
     expect(human, JSON.stringify(listed)).toBeTruthy();
-    const granted = await fetch(`${fixture.server}/v1/access/bindings`, {
+    const granted = await fetch(`${fixture.server}${v1(A, '/access/bindings')}`, {
       method: 'POST',
       headers: { ...auth, 'content-type': 'application/json', 'idempotency-key': crypto.randomUUID() },
       body: JSON.stringify({ subject: { principal: { id: human!.principal_id, kind: 'user' } }, role: 'admin', scope: 'all' }),
@@ -628,8 +634,8 @@ test('05: Gateway Overview pages its models through the models resource alone', 
     expect(await main()).not.toContain('m00');
     expect(gatewayReads.map((path) => path.split('?')[0])).toEqual([`/t/${A.key}/settings/gateway/models.data`]);
     const upstream = proxy.seen.slice(mark);
-    expect(upstream.filter((entry) => !entry.path.startsWith('/v1/query')).map((entry) => `${entry.method} ${entry.path}`)).toEqual([`GET /auth/browser/session?tenant=${A.key}`]);
-    for (const entry of upstream.filter((each) => each.path.startsWith('/v1/query'))) expect(entry.sql).toContain("requested_model['model']");
+    expect(upstream.filter((entry) => !isQuery(entry.path)).map((entry) => `${entry.method} ${entry.path}`)).toEqual([`GET /auth/browser/session?tenant=${A.key}`]);
+    for (const entry of upstream.filter((each) => isQuery(each.path))) expect(entry.sql).toContain("requested_model['model']");
   } finally {
     await context.close();
   }
@@ -740,7 +746,7 @@ const upstreamSince = (mark: number, method: string, path: RegExp) => proxy.seen
 test('07 dashboard: a drag reruns every panel in one batch, reset reuses the loaded answer, and the final range wins', async () => {
   const board = await signedIn();
   const { page, context } = board;
-  const execute = new RegExp(`^/v1/analytics/dashboards/${A.dashboard}/execute$`);
+  const execute = new RegExp(`^${v1(A, `/analytics/dashboards/${A.dashboard}/execute`)}$`);
   try {
     await open(board, dashboard(A));
     await eventually(() => stat(page, 'total')).toBe('70');
@@ -794,7 +800,7 @@ const bounds = (page: Page) =>
 test('13: narrow reading follows saved positions; Escape keeps the saved bounds unwritten; a kept keyboard edit saves and reloads exactly', async () => {
   const board = await signedIn();
   const { page, context } = board;
-  const asset = new RegExp(`^/v1/analytics/assets/${A.dashboard}$`);
+  const asset = new RegExp(`^${v1(A, `/analytics/assets/${A.dashboard}`)}$`);
   const order = () => page.locator('main article[data-testid^="panel-"]').evaluateAll((panels) => panels.map((panel) => (panel as HTMLElement).dataset.testid));
   try {
     await open(board, dashboard(A));
@@ -946,9 +952,9 @@ test('06: Live holds an investigated list across ticks, counts distinct arrivals
 // that writes seeds its own uniquely named records, and the order below keeps the Verify search before any
 // new execution and Home's two-Service check before any further trace.
 
-/** Send `method` `path` to the Wyrd server as `tenant`'s admin, JSON in and out, outside any counted interval. */
+/** Send `method` to `tenant`'s product route `path` as its admin, JSON in and out, outside any counted interval. */
 async function api<T = Record<string, unknown>>(tenant: Tenant, method: string, path: string, body?: unknown): Promise<{ status: number; body: T }> {
-  const response = await fetch(`${fixture.server}${path}`, {
+  const response = await fetch(`${fixture.server}${v1(tenant, path)}`, {
     method,
     headers: { 'x-wyrd-access-token': `Bearer ${await adminToken(tenant)}`, 'idempotency-key': crypto.randomUUID(), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -1182,7 +1188,7 @@ const s2Since = (mark: number) => proxy.seen.slice(mark);
 const s2Calls = (entries: readonly Upstream[]) => entries.map((entry) => `${entry.method} ${entry.path}`);
 
 /** Whether `entry` reads an execution part beyond its compact status: details, publications, invocations or feedback, including a 404. */
-const s2Part = (entry: Upstream) => /^\/v1\/verification\/executions\/[^/?]+\/(details|publications|invocations|feedback)/.test(entry.path);
+const s2Part = (entry: Upstream) => /^\/v1\/tenants\/[^/]+\/verification\/executions\/[^/?]+\/(details|publications|invocations|feedback)/.test(entry.path);
 
 test('execution opens compact then loads selected parts', async () => {
   const board = await signedIn();
@@ -1210,7 +1216,7 @@ test('execution opens compact then loads selected parts', async () => {
     // One route data request; upstream, one session resolution, then the status, then the exact Verifier.
     expect(requests).toEqual([expect.stringMatching(new RegExp(`^/t/${A.key}/verify/executions/${id}\\.data`))]);
     const click = s2Since(mark);
-    const expected = [`GET /auth/browser/session?tenant=${A.key}`, `GET /v1/verification/executions/${id}`, `GET /v1/cards/by-ref?kind=Verifier&name=${A.verifier}&version=1.0.0`];
+    const expected = [`GET /auth/browser/session?tenant=${A.key}`, `GET ${v1(A, `/verification/executions/${id}`)}`, `GET ${v1(A, `/cards/by-ref?kind=Verifier&name=${A.verifier}&version=1.0.0`)}`];
     expect(s2Calls(click)).toEqual(expected);
     // Recorder control: a duplicated read must fail the same exact-operations assertion, and the matched Card read registers once.
     expect(() => expect(s2Calls([...click, click[2]])).toEqual(expected)).toThrow();
@@ -1230,7 +1236,7 @@ test('execution opens compact then loads selected parts', async () => {
     const ttfb = await page.evaluate(() => (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming).responseStart);
     console.info(`execution ${id}: document TTFB ${Math.round(ttfb)} ms`);
     const reload = s2Since(reloadMark);
-    const own = reload.filter((entry) => entry.path.startsWith('/v1/verification/') || entry.path.startsWith('/v1/cards/'));
+    const own = reload.filter((entry) => entry.path.startsWith(v1(A, '/verification/')) || entry.path.startsWith(v1(A, '/cards/')));
     const shell = s2Calls(reload.filter((entry) => !own.includes(entry)));
     console.info(`execution ${id}: document shell ${shell.join(', ')}`);
     expect(s2Calls(own)).toEqual(expected.slice(1));
@@ -1244,10 +1250,10 @@ test('execution opens compact then loads selected parts', async () => {
 }, timeout);
 
 /** Whether `entry` is the pull request's review history query (P1). */
-const s3History = (entry: Upstream) => entry.path.startsWith('/v1/query') && (entry.sql ?? '').startsWith('SELECT generation, observed_at, head_sha, title, full_name, admission_cause FROM bifrost.github.pull_request_reviews');
+const s3History = (entry: Upstream) => isQuery(entry.path) && (entry.sql ?? '').startsWith('SELECT generation, observed_at, head_sha, title, full_name, admission_cause FROM bifrost.github.pull_request_reviews');
 
 /** Whether `entry` is a query binding `generation`. */
-const s3Binds = (entry: Upstream, generation: string) => entry.path.startsWith('/v1/query') && JSON.stringify(entry.params ?? []).includes(generation);
+const s3Binds = (entry: Upstream, generation: string) => isQuery(entry.path) && JSON.stringify(entry.params ?? []).includes(generation);
 
 test('review opens explicit report and reuses history', async () => {
   const board = await signedIn();
@@ -1298,7 +1304,7 @@ test('review opens explicit report and reuses history', async () => {
     expect(requests).toEqual([expect.stringMatching(new RegExp(`^/t/${B.key}/verify/executions/${member}\\.data\\?.*\\bnode=report\\b`))]);
     const preview = proxy.seen.slice(mark);
     expect(count(s2Calls(preview), `GET /auth/browser/session?tenant=${B.key}`)).toBe(1);
-    expect(count(s2Calls(preview), `GET /v1/verification/executions/${member}`)).toBe(1);
+    expect(count(s2Calls(preview), `GET ${v1(B, `/verification/executions/${member}`)}`)).toBe(1);
     // A cancelled member has no result: no details call, no feedback and no publications; its invocation fallback reads at most once.
     expect(preview.filter((entry) => /\/(details|feedback|publications)\b/.test(entry.path))).toEqual([]);
     expect(preview.filter((entry) => /\/invocations\b/.test(entry.path)).length).toBeLessThanOrEqual(1);
@@ -1356,7 +1362,7 @@ test('review opens explicit report and reuses history', async () => {
 
 
 /** Whether `entry` is one of Verify's or Observe's chart reads (not the list, not a facet). */
-const s4Chart = (entry: Upstream) => entry.path.startsWith('/v1/query') && kind(entry) === 'chart';
+const s4Chart = (entry: Upstream) => isQuery(entry.path) && kind(entry) === 'chart';
 
 
 /** A table row of rendered HTML that names `text`: rendered markup, never the streamed loader data beside it. */
@@ -1369,7 +1375,7 @@ const s4Row = (text: string) => new RegExp(`<tr[^>]*>(?:(?!</tr>)[\\s\\S])*${tex
  */
 function s4FailFacet(facet: string) {
   // The client rebuilds an uncatalogued code as an upstream failure under its own title, keeping the server's detail.
-  const failed = proxy.gate((entry) => entry.path.startsWith('/v1/query') && kind(entry) === `facet:${facet}`, {
+  const failed = proxy.gate((entry) => isQuery(entry.path) && kind(entry) === `facet:${facet}`, {
     status: 500,
     body: { type: 'about:blank', code: 'WYRD_VALA_500_QUERY_FAILED', title: 'Query failed', status: 500, detail: 'Facet read failed in s4' },
   });
@@ -1570,7 +1576,7 @@ test('verify searches all panels and restores applied SQL', async () => {
     await board.idle();
     expect(new URL(page.url()).searchParams.get('where_sql')).toBe(expression);
     // List, both charts and every open facet ran with the known ID bound, never written into the SQL.
-    const queries = proxy.seen.slice(mark).filter((entry) => entry.path.startsWith('/v1/query'));
+    const queries = proxy.seen.slice(mark).filter((entry) => isQuery(entry.path));
     expect(queries.map(kind).sort()).toEqual(['chart', 'chart', 'facet:status', 'facet:verdict', 'facet:verifier_card_uid', 'list']);
     for (const entry of queries) {
       expect(entry.sql).not.toContain(known);
@@ -1614,7 +1620,7 @@ test('verify searches all panels and restores applied SQL', async () => {
     await open(board, verify(A, `?where_sql=${encodeURIComponent("origin = 'direct'; SELECT 1")}${window}`));
     expect(await main()).toContain('input.where_sql');
     expect(await executionTimes(page)).toEqual([]);
-    expect(proxy.seen.slice(mark).filter((entry) => entry.path.startsWith('/v1/query'))).toEqual([]);
+    expect(proxy.seen.slice(mark).filter((entry) => isQuery(entry.path))).toEqual([]);
     expect(board.requests.filter((path) => path.includes('/support'))).toEqual([]);
 
     // B: the pending second-generation member stays visible under its Verifier facet and `verdict IS NULL`.
@@ -1650,7 +1656,7 @@ async function s5ScopedViewer() {
   const main = () => page.locator('main').innerText();
   const sorted = (values: readonly string[]) => [...values].sort();
   try {
-    const created = await api(B, 'POST', '/v1/principals/users', {
+    const created = await api(B, 'POST', '/principals/users', {
       username,
       password: fixture.humanPassword,
       assignments: [{ role: 'viewer', scope: { card: { family: { kind: 'Prompt', name: 'beta-prompt' } } } }],
@@ -1668,7 +1674,7 @@ async function s5ScopedViewer() {
     expect(await facetCounts(page)).toEqual(expect.arrayContaining(['beta-prompt 3', 'policy 2']));
 
     // A full reader's support read has been answered upstream, and that answer is held across the identity change.
-    const late = proxy.gate((entry) => entry.path.startsWith('/v1/query') && kind(entry) === 'facet:service_name');
+    const late = proxy.gate((entry) => isQuery(entry.path) && kind(entry) === 'facet:service_name');
     const more = new URL(`${fixture.origin}${at}`);
     more.searchParams.set('facets', 'verifier_card_uid,subject_name,service_name');
     await route(page, more.pathname + more.search);
@@ -1722,7 +1728,7 @@ const S7_TRENDS = 'GROUP BY service_name, at';
 const s7Text = (html: string) => html.replace(/<!-- -->/g, '');
 
 /** The upstream queries since `mark` whose SQL contains `needle`. */
-const s7Queries = (mark: number, needle: string) => proxy.seen.slice(mark).filter((entry) => entry.path.startsWith('/v1/query') && (entry.sql ?? '').includes(needle));
+const s7Queries = (mark: number, needle: string) => proxy.seen.slice(mark).filter((entry) => isQuery(entry.path) && (entry.sql ?? '').includes(needle));
 
 
 /**
@@ -1748,10 +1754,10 @@ test('home streams independent results and links exact records', async () => {
   const board = await signedIn();
   const { page, context } = board;
   const home = `/t/${A.key}`;
-  const selection = /^\/v1\/analytics\/home$/;
-  const starters = /^\/v1\/analytics\/dashboards\/execute$/;
-  const inventoryPath = /^\/v1\/cards\/inventory$/;
-  const lookup = /^\/v1\/cards\/lookup$/;
+  const selection = new RegExp(`^${v1(A, '/analytics/home')}$`);
+  const starters = new RegExp(`^${v1(A, '/analytics/dashboards/execute')}$`);
+  const inventoryPath = new RegExp(`^${v1(A, '/cards/inventory')}$`);
+  const lookup = new RegExp(`^${v1(A, '/cards/lookup')}$`);
   let clock: { stop: () => void; browser?: Browser; dir: string } | undefined;
   try {
     // A's Home is unset. Inventory is held: the failures and Services sections arrive in the document before it.
@@ -1784,8 +1790,8 @@ test('home streams independent results and links exact records', async () => {
     const failures = (sql: string) => /\bverdict\b/.test(sql) && !sql.includes('date_bin');
     const cases = [
       { name: 'inventory', status: 403, refuses: (method: string, path: string) => method === 'GET' && inventoryPath.test(path), shows: 'No access to Cards', never: /\d+ registered cards/, keeps: ['aria-label="Failed executions"', 'aria-label="Observed services"'] },
-      { name: 'services', status: 403, refuses: (_: string, path: string, sql: string) => path.startsWith('/v1/query') && sql.includes(S7_SERVICES), shows: 'No access to Services', never: /\d+ observed services?/, keeps: ['aria-label="Failed executions"', 'aria-label="Cards by kind"'] },
-      { name: 'failures', status: 500, refuses: (_: string, path: string, sql: string) => path.startsWith('/v1/query') && failures(sql), shows: 'Failed verifications could not be read', never: /No failed verifications|failed verifications? in the last/, keeps: ['aria-label="Observed services"', 'aria-label="Cards by kind"'] },
+      { name: 'services', status: 403, refuses: (_: string, path: string, sql: string) => isQuery(path) && sql.includes(S7_SERVICES), shows: 'No access to Services', never: /\d+ observed services?/, keeps: ['aria-label="Failed executions"', 'aria-label="Cards by kind"'] },
+      { name: 'failures', status: 500, refuses: (_: string, path: string, sql: string) => isQuery(path) && failures(sql), shows: 'Failed verifications could not be read', never: /No failed verifications|failed verifications? in the last/, keeps: ['aria-label="Observed services"', 'aria-label="Cards by kind"'] },
       { name: 'selection', status: 403, refuses: (method: string, path: string) => method === 'GET' && selection.test(path), shows: 'Reset to starters', never: /Service operations · per bucket/, keeps: ['aria-label="Failed executions"', 'aria-label="Observed services"', 'aria-label="Cards by kind"'] },
     ];
     for (const each of cases) {
@@ -1865,7 +1871,7 @@ test('home streams independent results and links exact records', async () => {
     expect((trends[0].params ?? []).slice(3).sort()).toEqual([A.service, second].sort());
 
     // A prerelease beside the stable versions: the kind link includes it, and Recently registered opens that exact version.
-    const declared = await api<{ outcomes: { card_ref: { uid: string } }[] }>(A, 'POST', '/v1/cards', {
+    const declared = await api<{ outcomes: { card_ref: { uid: string } }[] }>(A, 'POST', '/cards', {
       submissions: [{ apiVersion: 'wyrd/v1', kind: 'Prompt', metadata: { name: `${A.service}-prompt`, version: '3.0.0-rc.1' }, spec: { provider: 'openai', model: 'gpt-4o', messages: [{ role: 'user', content: '3.0.0-rc.1' }] }, artifacts: [] }],
     });
     expect(declared.status).toBeLessThan(300);
@@ -1930,12 +1936,12 @@ test('home retries selection without duplicating creation', async () => {
   const window = 'time_unix_nano >= $1::timestamptz AND time_unix_nano < $2::timestamptz';
   const stat = (sql: string) => ({ inline: { visualization: { type: 'stat', y: 'records' }, query: { inline: { sql, parameters: [{ binding: 'range_start' }, { binding: 'range_end' }] } } } });
   const title = `home-${crypto.randomUUID().slice(0, 8)}`;
-  const selectionPut = /^\/v1\/analytics\/home$/;
-  const assets = /^\/v1\/analytics\/assets$/;
+  const selectionPut = new RegExp(`^${v1(A, '/analytics/home')}$`);
+  const assets = new RegExp(`^${v1(A, '/analytics/assets')}$`);
   try {
-    expect((await api(A, 'DELETE', '/v1/analytics/home')).status).toBeLessThan(300);
+    expect((await api(A, 'DELETE', '/analytics/home')).status).toBeLessThan(300);
     // A dashboard of this test's own, so no other journey's dashboard changes.
-    const created = await api<{ summary: { id: string } }>(A, 'POST', '/v1/analytics/assets', {
+    const created = await api<{ summary: { id: string } }>(A, 'POST', '/analytics/assets', {
       title,
       definition: {
         kind: 'dashboard',
@@ -1950,7 +1956,7 @@ test('home retries selection without duplicating creation', async () => {
     });
     expect(created.status).toBeLessThan(300);
     const id = created.body.summary.id;
-    const asset = new RegExp(`^/v1/analytics/assets/${id}$`);
+    const asset = new RegExp(`^${v1(A, `/analytics/assets/${id}`)}$`);
 
     // Show on Home from the dashboard's own page, then reload Home: it shows that dashboard.
     await open(board, `/t/${A.key}/observe/dashboards/${id}`);
@@ -2002,7 +2008,7 @@ test('home retries selection without duplicating creation', async () => {
     await eventually(() => charts.innerText()).toContain('Home shows its starter charts again. Your dashboard is kept.');
     expect(upstreamSince(mark, 'DELETE', selectionPut)).toHaveLength(1);
     expect(upstreamSince(mark, 'DELETE', asset)).toHaveLength(0);
-    expect((await api(A, 'GET', `/v1/analytics/assets/${id}`)).status).toBe(200);
+    expect((await api(A, 'GET', `/analytics/assets/${id}`)).status).toBe(200);
     await eventually(() => remove('Completed verifications · by verdict').count()).toBe(1);
 
     // Editing the starters creates one dashboard; its selection is refused, and the retry selects it alone.
@@ -2031,7 +2037,7 @@ test('home retries selection without duplicating creation', async () => {
     expect(await remove('Completed verifications · by verdict').count()).toBe(0);
     expect(await charts.getByRole('link', { name: 'Edit or copy →' }).getAttribute('href')).toBe(`/t/${A.key}/observe/dashboards/${encodeURIComponent(unselected)}`);
   } finally {
-    await api(A, 'DELETE', '/v1/analytics/home');
+    await api(A, 'DELETE', '/analytics/home');
     await context.close();
   }
 }, 2 * timeout);
@@ -2055,7 +2061,7 @@ async function s6Otlp(tenant: Tenant, signal: 'traces' | 'logs' | 'metrics', bod
 
 /** Run `sql` with `params` as `tenant`'s admin, outside any counted interval, and return the answer's raw text. */
 async function s6Query(tenant: Tenant, sql: string, params: unknown[]) {
-  const response = await fetch(`${fixture.server}/v1/query`, {
+  const response = await fetch(`${fixture.server}${v1(tenant, '/query')}`, {
     method: 'POST',
     headers: { 'x-wyrd-access-token': `Bearer ${await adminToken(tenant)}`, 'content-type': 'application/json' },
     body: JSON.stringify({ sql, params }),
@@ -2070,7 +2076,7 @@ const s6Visible = (tenant: Tenant, sql: string, params: unknown[], values: reado
 
 /** The trace page's and record reads' upstream queries since `mark`: the waterfall, a span's detail, a log record's detail and list reads. */
 function s6Reads(mark: number) {
-  const sql = proxy.seen.slice(mark).flatMap((entry) => (entry.path.startsWith('/v1/query') ? [entry] : []));
+  const sql = proxy.seen.slice(mark).flatMap((entry) => (isQuery(entry.path) ? [entry] : []));
   return {
     waterfall: sql.filter((entry) => /AS parent_span_id/.test(entry.sql ?? '') && (entry.sql ?? '').includes('bifrost.traces.spans')).length,
     span: sql.filter((entry) => (entry.sql ?? '').startsWith('SELECT * FROM bifrost.traces.spans')).length,
@@ -2257,7 +2263,7 @@ const s6Headers = (scope: ReturnType<Page['locator']>) =>
 
 /** The newest upstream query whose SQL reads `table` and that `kind` names `which`. */
 const s6Latest = (table: string, which?: string) =>
-  [...proxy.seen].reverse().find((entry) => entry.path.startsWith('/v1/query') && (entry.sql ?? '').includes(table) && (which === undefined || kind(entry) === which));
+  [...proxy.seen].reverse().find((entry) => isQuery(entry.path) && (entry.sql ?? '').includes(table) && (which === undefined || kind(entry) === which));
 
 /** Follow `link` to Query and require it to carry exactly `source`'s SQL and ordered binds and the exact page it left. */
 async function s6HandOff(page: Page, link: ReturnType<Page['locator']>, source: Upstream | undefined) {
@@ -2318,7 +2324,7 @@ test('explorers preserve table controls and executed queries', async () => {
     expect(sorted.upstream).toEqual(['list']);
 
     // A refused list read shows the server's refusal in place of the rows, never the last page; the next read shows them again.
-    const refusal = proxy.gate((entry) => entry.path.startsWith('/v1/query') && kind(entry) === 'list' && (entry.sql ?? '').includes('bifrost.logs.records'), S8_REFUSED);
+    const refusal = proxy.gate((entry) => isQuery(entry.path) && kind(entry) === 'list' && (entry.sql ?? '').includes('bifrost.logs.records'), S8_REFUSED);
     refusal.release();
     await step(board, () => page.reload({ waitUntil: 'load' }), () => eventually(() => main.innerText()).toContain('the board proxy refused this read'));
     expect((await refusal.arrived).status).toBe(403);
@@ -2428,7 +2434,7 @@ const s8Kind = (entry: Upstream) =>
   (/^WITH amounts AS /.test(entry.sql ?? '') ? 'tokens' : /GROUP BY 1, 2, 3 /.test(entry.sql ?? '') ? 'model-costs' : 'other');
 
 /** The Gateway queries since `mark`, by `s8Kind`. */
-const s8Queries = (mark: number) => proxy.seen.slice(mark).filter((entry) => entry.path.startsWith('/v1/query')).map(s8Kind);
+const s8Queries = (mark: number) => proxy.seen.slice(mark).filter((entry) => isQuery(entry.path)).map(s8Kind);
 
 /** The models the model table shows, in order. */
 const s8Models = (page: Page) => page.locator('div[data-testid="models"] tr[data-model]').evaluateAll((rows) => rows.map((row) => row.getAttribute('data-model') ?? ''));
@@ -2454,8 +2460,8 @@ test('gateway streams siblings and pages a frozen window', async () => {
     let mark = proxy.seen.length;
     expect((await send(context, 'GET', fixture.origin, overview)).status).toBe(303);
     const redirected = calls(mark);
-    expect(redirected.filter((call) => call.startsWith('POST /v1/query'))).toEqual([]);
-    expect(count(redirected, 'GET /v1/admin/gateway/views/overview')).toBe(0);
+    expect(redirected.filter((call) => /^POST \/v1\/tenants\/[^/]+\/query(?:[/?]|$)/.test(call))).toEqual([]);
+    expect(count(redirected, `GET ${v1(A, '/admin/gateway/views/overview')}`)).toBe(0);
 
     // Costs held: the tiles, both charts and the first 50 models are drawn, and costs alone are pending.
     const costs = proxy.gate(s8Reads.costs);
@@ -2506,7 +2512,7 @@ test('gateway streams siblings and pages a frozen window', async () => {
     expect(new URL(page.url()).searchParams.get('at')).toBe(frozen);
     expect(requests.map((path) => path.split('?')[0])).toEqual([`/t/${A.key}/settings/gateway/models.data`]);
     expect(s8Queries(mark).sort()).toEqual(['model-costs', 'models', 'tokens']);
-    expect(calls(mark).filter((call) => !call.startsWith('POST /v1/query'))).toEqual([`GET /auth/browser/session?tenant=${A.key}`]);
+    expect(calls(mark).filter((call) => !call.startsWith(`POST ${v1(A, '/query')}`))).toEqual([`GET /auth/browser/session?tenant=${A.key}`]);
 
     // Back shows the page the loader read, reading nothing.
     mark = proxy.seen.length;
@@ -2554,7 +2560,7 @@ async function s9Post(context: BrowserContext, path: string, fields: Record<stri
 const s9Keys = (page: Page) => page.locator('[role="region"][aria-label="API keys"] tbody tr > td:first-child').allInnerTexts();
 
 /** Whether `call` reads the signed-in User's own key page, `cursored` or the newest. */
-const s9KeyRead = (call: string, cursored: boolean) => new RegExp(`^GET /v1/principals/[^/]+/credentials\\?limit=50${cursored ? '&cursor=' : '$'}`).test(call);
+const s9KeyRead = (call: string, cursored: boolean) => new RegExp(`^GET ${v1(A, '/principals')}/[^/]+/credentials\\?limit=50${cursored ? '&cursor=' : '$'}`).test(call);
 
 test('account pages keys without rediscovery or unrelated counts', async () => {
   const { context, page } = await humanInA();
@@ -2579,7 +2585,7 @@ test('account pages keys without rediscovery or unrelated counts', async () => {
     let mark = proxy.seen.length;
     await page.goto(`${fixture.origin}${account}`, { waitUntil: 'networkidle' });
     const entry = calls(mark);
-    expect(count(entry, 'GET /v1/access/counts'), entry.join(', ')).toBe(0);
+    expect(count(entry, `GET ${v1(A, '/access/counts')}`), entry.join(', ')).toBe(0);
     expect(count(entry, 'GET /auth/browser/session'), entry.join(', ')).toBe(1);
     expect(entry.filter((call) => s9KeyRead(call, false))).toHaveLength(1);
     const workspaces = page.getByText('You are signed in to 2 workspaces.');
@@ -2614,14 +2620,14 @@ test('account pages keys without rediscovery or unrelated counts', async () => {
     for (let from = 0; from < 101; from += 10) {
       await Promise.all(
         Array.from({ length: Math.min(10, 101 - from) }, (_, offset) =>
-          api(B, 'POST', '/v1/principals/users', { username: `s9-viewer-${tag}-${String(from + offset).padStart(3, '0')}`, password: fixture.humanPassword, assignments: [{ role: 'viewer', scope: 'all' }] }).then(({ status }) => expect(status).toBeLessThan(300)),
+          api(B, 'POST', '/principals/users', { username: `s9-viewer-${tag}-${String(from + offset).padStart(3, '0')}`, password: fixture.humanPassword, assignments: [{ role: 'viewer', scope: 'all' }] }).then(({ status }) => expect(status).toBeLessThan(300)),
         ),
       );
     }
-    const firstChoices = await api<{ next?: string | null }>(B, 'GET', '/v1/principals/choices');
+    const firstChoices = await api<{ next?: string | null }>(B, 'GET', '/principals/choices');
     const cursor = firstChoices.body.next!;
     expect(cursor).toBeTruthy();
-    const secondChoices = await api<{ choices: { label: string }[] }>(B, 'GET', `/v1/principals/choices?after=${encodeURIComponent(cursor)}`);
+    const secondChoices = await api<{ choices: { label: string }[] }>(B, 'GET', `/principals/choices?after=${encodeURIComponent(cursor)}`);
     expect(secondChoices.body.choices.length).toBeGreaterThan(0);
 
     // Gateway Controls: More people and services appends that cursor's page, reading no counts and no first page again.
@@ -2634,17 +2640,17 @@ test('account pages keys without rediscovery or unrelated counts', async () => {
     await eventually(callers).toEqual(expect.arrayContaining(secondChoices.body.choices.map((choice) => choice.label)));
     await admin.idle();
     const more = calls(mark);
-    expect(count(more, 'GET /v1/access/counts'), more.join(', ')).toBe(0);
-    expect(count(more, `GET /v1/principals/choices?after=${encodeURIComponent(cursor)}`)).toBe(1);
-    expect(count(more, 'GET /v1/principals/choices')).toBe(0);
-    expect(more.filter((call) => call.startsWith('GET /v1/admin/gateway/views/'))).toEqual([]);
+    expect(count(more, `GET ${v1(B, '/access/counts')}`), more.join(', ')).toBe(0);
+    expect(count(more, `GET ${v1(B, '/principals/choices')}?after=${encodeURIComponent(cursor)}`)).toBe(1);
+    expect(count(more, `GET ${v1(B, '/principals/choices')}`)).toBe(0);
+    expect(more.filter((call) => call.startsWith(`GET ${v1(B, '/admin/gateway/views/')}`))).toEqual([]);
 
     // Data expiration: Set then Clear one table's horizon, each answering its row, reading no counts.
     await open(admin, `/t/${B.key}/settings/expiration`);
     const horizon = settings.getByLabel(/^Horizon for /).first();
     const table = (await horizon.getAttribute('aria-label'))!.replace(/^Horizon for /, '');
     const clear = settings.getByRole('button', { name: `Clear the policy for ${table}` });
-    const policy = new RegExp(`^/v1/bifrost/tables/[^/]+/[^/]+/expiration$`);
+    const policy = new RegExp(`^${v1(B, '/bifrost/tables')}/[^/]+/[^/]+/expiration$`);
     mark = proxy.seen.length;
     await horizon.fill('400');
     // `has` is queried inside each row, where `first()` matches every row's own field: name this table's.
@@ -2652,13 +2658,13 @@ test('account pages keys without rediscovery or unrelated counts', async () => {
     await eventually(() => clear.count()).toBe(1);
     await admin.idle();
     expect(upstreamSince(mark, 'PUT', policy)).toHaveLength(1);
-    expect(count(calls(mark), 'GET /v1/access/counts')).toBe(0);
+    expect(count(calls(mark), `GET ${v1(B, '/access/counts')}`)).toBe(0);
     mark = proxy.seen.length;
     await clear.click();
     await eventually(() => clear.count()).toBe(0);
     await admin.idle();
     expect(upstreamSince(mark, 'DELETE', policy)).toHaveLength(1);
-    expect(count(calls(mark), 'GET /v1/access/counts')).toBe(0);
+    expect(count(calls(mark), `GET ${v1(B, '/access/counts')}`)).toBe(0);
 
     // An access change does read the counts again, and the identity: a new Service account is counted.
     // The section count is read before the drawer opens: its modal hides the rest of the page, the section list too.
@@ -2676,8 +2682,8 @@ test('account pages keys without rediscovery or unrelated counts', async () => {
     await eventually(() => services.innerText()).toMatch(new RegExp(`\\b${before + 1}\\s*$`));
     await admin.idle();
     const changed = calls(mark);
-    expect(count(changed, 'GET /v1/access/counts'), changed.join(', ')).toBe(1);
-    expect(count(changed, 'GET /v1/principals/me'), changed.join(', ')).toBe(1);
+    expect(count(changed, `GET ${v1(B, '/access/counts')}`), changed.join(', ')).toBe(1);
+    expect(count(changed, `GET ${v1(B, '/principals/me')}`), changed.join(', ')).toBe(1);
   } finally {
     await context.close();
     await admin.context.close();
@@ -2693,7 +2699,7 @@ test('account pages keys without rediscovery or unrelated counts', async () => {
  */
 async function s4LiveSeed(trial: string) {
   const declare = async (card: Record<string, unknown>) => {
-    const { status, body } = await api<{ outcomes: { card_ref: { uid: string } }[] }>(A, 'POST', '/v1/cards', { submissions: [{ apiVersion: 'wyrd/v1', artifacts: [], ...card }] });
+    const { status, body } = await api<{ outcomes: { card_ref: { uid: string } }[] }>(A, 'POST', '/cards', { submissions: [{ apiVersion: 'wyrd/v1', artifacts: [], ...card }] });
     expect(status, JSON.stringify(body)).toBeLessThan(300);
     return body.outcomes[0].card_ref.uid;
   };
@@ -2711,7 +2717,7 @@ type S4Seed = Awaited<ReturnType<typeof s4LiveSeed>>;
 async function s4Execute(seed: S4Seed, count = 1): Promise<string[]> {
   const ids: string[] = [];
   for (let index = 0; index < count; index += 1) {
-    const { status, body } = await api<{ execution_id: string }>(A, 'POST', '/v1/verification/execute', { verifier_card_uid: seed.verifier, card_uid: seed.subject, inputs: { answer: { kind: 'json', value: 1 } } });
+    const { status, body } = await api<{ execution_id: string }>(A, 'POST', '/verification/execute', { verifier_card_uid: seed.verifier, card_uid: seed.subject, inputs: { answer: { kind: 'json', value: 1 } } });
     expect(status, JSON.stringify(body)).toBe(200);
     ids.push(body.execution_id);
   }
@@ -2724,7 +2730,7 @@ async function s4Visible(seed: S4Seed, ids: readonly string[]) {
   const sql = 'SELECT i.execution_id FROM bifrost.verification.execution_inputs i JOIN bifrost.verification.results r ON r.execution_id = i.execution_id WHERE i.verifier_card_uid = $1';
   await eventually(
     async () => {
-      const response = await fetch(`${fixture.server}/v1/query`, { method: 'POST', headers: { 'x-wyrd-access-token': `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ sql, params: [seed.verifier] }) });
+      const response = await fetch(`${fixture.server}${v1(A, '/query')}`, { method: 'POST', headers: { 'x-wyrd-access-token': `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ sql, params: [seed.verifier] }) });
       const text = await response.text();
       return ids.filter((id) => !text.includes(id));
     },
@@ -3182,7 +3188,7 @@ test('service scope hides only the Verify service column', async () => {
   const chip = page.locator('main [data-scope="service"]');
   const remove = page.getByRole('link', { name: `Remove Service scope ${service}` });
   const serviceHeader = page.locator('main th[title="service_name"]');
-  const lists = (mark: number) => proxy.seen.slice(mark).filter((entry) => entry.path.startsWith('/v1/query') && kind(entry) === 'list');
+  const lists = (mark: number) => proxy.seen.slice(mark).filter((entry) => isQuery(entry.path) && kind(entry) === 'list');
   try {
     // Scoped: the named chip, the scope applied to the list read, an empty match and no Service column.
     let mark = proxy.seen.length;
@@ -3322,7 +3328,7 @@ test('graph keeps directed parents orphans and cycles', async () => {
   const inspector = page.getByRole('region', { name: 'Inspector' });
   const viewButton = (mode: 'waterfall' | 'tree' | 'graph') => page.getByRole('group', { name: 'View' }).getByRole('button', { name: new RegExp(`^${mode}$`, 'i') });
   const spanParam = () => new URL(page.url()).searchParams.get('span');
-  const detailReads = (mark: number) => proxy.seen.slice(mark).filter((entry) => entry.path.startsWith('/v1/query') && (entry.sql ?? '').startsWith('SELECT * FROM bifrost.traces.spans'));
+  const detailReads = (mark: number) => proxy.seen.slice(mark).filter((entry) => isQuery(entry.path) && (entry.sql ?? '').startsWith('SELECT * FROM bifrost.traces.spans'));
   /** Run `act` until `until` and the page settle; return the browser's trace and data requests and every upstream call it caused. */
   const counted = async (act: () => Promise<unknown>, until: () => Promise<unknown>) => {
     const mark = proxy.seen.length;

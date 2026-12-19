@@ -147,7 +147,7 @@ pub async fn deploy(client: &WyrdClient, bundle: &Path) -> Result<Desk, Error> {
         return Err(WyrdError::GatewayModelUnavailable {
             message: format!(
                 "the support Agent's model {name}/{model} is not deployed; configure the gateway \
-                 deployment {name} (PUT /v1/admin/gateway/provider-deployments/{name})"
+                 deployment {name} (PUT /v1/tenants/{{tenantKey}}/admin/gateway/provider-deployments/{name})"
             ),
             details: json!({ "deployment": name, "model": model }),
         }

@@ -181,6 +181,11 @@ export async function scheduledResult(
   }
 }
 
+/** `server`'s fixture-tenant product mount, `/v1/tenants/{tenantKey}`, for raw HTTP. */
+export function tenantUrl(server: { readonly baseUrl: string; readonly tenantSlug: string }): string {
+  return `${server.baseUrl}/v1/tenants/${server.tenantSlug}`;
+}
+
 /**
  * The newest completed execution of group `bindingId` other than `after`, read
  * as the administrator: publish captured rows so the group poller discovers
@@ -188,7 +193,7 @@ export async function scheduledResult(
  * completes with a result.
  */
 export async function groupExecution(
-  server: { flushBifrost(): void; readonly baseUrl: string },
+  server: { flushBifrost(): void; readonly baseUrl: string; readonly tenantSlug: string },
   bindingId: string,
   timeoutMs: number,
   after?: string,
@@ -197,7 +202,7 @@ export async function groupExecution(
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     server.flushBifrost();
-    const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${bindingId}`, {
+    const response = await fetch(`${tenantUrl(server)}/verification/bindings/${bindingId}`, {
       headers: { "x-wyrd-access-token": `Bearer ${token}` },
     });
     const { last_execution_id: latest } = (await response.json()) as { last_execution_id: string | null };

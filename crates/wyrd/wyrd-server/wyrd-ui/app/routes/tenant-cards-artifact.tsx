@@ -1,4 +1,5 @@
 import type { LoaderFunctionArgs } from 'react-router';
+import { mountedPath } from 'wyrd-ai-ui/node';
 import { isHttpError } from '$lib/server/http';
 import { problem, safeProblem } from '$lib/server/problem';
 import { MEDIA_MAX, TEXT_MAX, previewOf } from '~/lib/artifacts';
@@ -72,8 +73,8 @@ async function bounded(content: Response, path: string, limit: number): Promise<
  * browser. With `inline=1` either plan is read here for the page's own
  * preview: only a type the shared preview policy allows, and only within its
  * size bound. Bytes always leave as an attachment the browser must not sniff
- * or render, and a refusal is the server's own problem and status; a `/v1`
- * call that cannot be made is its safe problem, never a bare 500. Every
+ * or render, and a refusal is the server's own problem and status; a tenant
+ * product call that cannot be made is its safe problem, never a bare 500. Every
  * answer, the redirect included, is `private, no-store` by the root
  * middleware.
  */
@@ -95,11 +96,12 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const inline = url.searchParams.get('inline') === '1';
   const limit = inline ? previewLimit(relative_path) : undefined;
   if (inline && limit === undefined) return refuse(problem('validation'));
-  if (!plan.get_url.startsWith('/v1/')) {
+  const mounted = mountedPath(plan.get_url);
+  if (mounted === undefined) {
     if (limit !== undefined) return storagePreview(plan.get_url, relative_path, limit, request.signal);
     return new Response(null, { status: 303, headers: { location: plan.get_url } });
   }
-  const content = await api('GET', plan.get_url.slice('/v1'.length));
+  const content = await api('GET', mounted);
   if (!content.ok) return relay(content);
   if (limit !== undefined) return bounded(content, relative_path, limit);
   return attachment(content.body, relative_path, content.headers.get('content-length'));

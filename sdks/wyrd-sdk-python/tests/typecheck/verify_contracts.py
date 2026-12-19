@@ -58,7 +58,7 @@ def returned_records_are_typed(execution: Execution, result: VerificationResult)
 
 def the_actual_download_shape_is_accepted(execution: Execution) -> int:
     local: DownloadInit = {
-        "plan": {"get_url": "/v1/verifier-executions/content", "ttl_secs": 0},
+        "plan": {"get_url": "/v1/tenants/acme/verifier-executions/content", "ttl_secs": 0},
         "size_bytes": 4,
         "sha256": "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=",
     }

@@ -9,10 +9,11 @@ use axum::response::{Html, IntoResponse, Response};
 
 use secrecy::{ExposeSecret, SecretString};
 use wyrd_auth::callback::LoginCompletion;
+use wyrd_auth::issuance::ExchangedToken;
 use wyrd_auth_verify::{AccessTokenClaims, VerifiedToken};
 use wyrd_spec::auth::{
     CallbackQuery, ExchangeTokenType, OAuthClientId, OAuthErrorCode, OAuthErrorResponse,
-    SecretBearer, TokenAudience, TokenRequest, TokenResponse,
+    SecretBearer, TenantRoute, TokenAudience, TokenRequest, TokenResponse,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::CardUid;
@@ -32,6 +33,7 @@ use crate::auth::issue_api_key::WyrdApiKey;
 use crate::auth::jwt_bearer::exchange_jwt_bearer;
 use crate::auth::oauth::{ClientForm, GRANT_TYPES, OAuthError, OAuthForm, no_store};
 use crate::auth::refresh::{RefreshError, RefreshTokens, tenant_from_refresh_jwt};
+use crate::components::auth::token_extract::verify_authenticated_principal;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
@@ -45,7 +47,8 @@ use utoipa_axum::routes;
 /// (`GET`/`POST /auth/device`), the common OIDC provider callback
 /// (`GET /auth/callback`), the token endpoint (`POST /auth/token`), token
 /// revocation (`POST /auth/revoke`), authorization server metadata, and the
-/// browser-session operations under `/auth/browser`. Device user-code
+/// browser-session operations under `/auth/browser`, and the bearer's tenant
+/// route key (`GET /auth/tenant`). Device user-code
 /// attempts are limited per client address at the gateway (RFC 8628 §5.1),
 /// which sees the real client and one budget across replicas; the token endpoint enforces
 /// the device polling interval with `slow_down`.
@@ -80,6 +83,7 @@ pub fn auth_router() -> OpenApiRouter<AppState> {
         .routes(routes!(crate::auth::social::signup_complete))
         .routes(routes!(callback))
         .routes(routes!(token))
+        .routes(routes!(tenant))
 }
 
 /// `POST /auth/token` — the OAuth token endpoint.
@@ -143,18 +147,24 @@ async fn token(
         request_id: request_id.as_str(),
     };
     let required = client.ok_or(OAuthError(OAuthErrorCode::InvalidClient, None));
-    let response = match form.token_request()? {
-        TokenRequest::RefreshToken { refresh_token } => grants
-            .refresh(&refresh_token, required?)
-            .await
-            .map_err(OAuthError::from)?,
+    let (exchanged, exchange) = match form.token_request()? {
+        TokenRequest::RefreshToken { refresh_token } => (
+            grants
+                .refresh(&refresh_token, required?)
+                .await
+                .map_err(OAuthError::from)?,
+            false,
+        ),
         TokenRequest::DeviceCode { device_code } => {
             if required? != OAuthClientId::WyrdCli {
                 return Err(OAuthError(OAuthErrorCode::UnauthorizedClient, None));
             }
-            crate::auth::cli_login::cli_logins(&state)?
-                .redeem(&device_code, request_id.as_str())
-                .await?
+            (
+                crate::auth::cli_login::cli_logins(&state)?
+                    .redeem(&device_code, request_id.as_str())
+                    .await?,
+                false,
+            )
         }
         TokenRequest::TokenExchange {
             subject_token,
@@ -163,10 +173,13 @@ async fn token(
             actor_token_type: None,
             audience: None,
             workload_uid,
-        } => grants
-            .api_key(&subject_token, workload_uid)
-            .await
-            .map_err(OAuthError::request)?,
+        } => (
+            grants
+                .api_key(&subject_token, workload_uid)
+                .await
+                .map_err(OAuthError::request)?,
+            true,
+        ),
         TokenRequest::TokenExchange {
             subject_token,
             subject_token_type: ExchangeTokenType::AccessToken,
@@ -174,10 +187,13 @@ async fn token(
             actor_token_type: Some(ExchangeTokenType::AccessToken),
             audience: Some(audience),
             workload_uid: None,
-        } => grants
-            .delegate(&subject_token, &actor_token, audience)
-            .await
-            .map_err(OAuthError::request)?,
+        } => (
+            grants
+                .delegate(&subject_token, &actor_token, audience)
+                .await
+                .map_err(OAuthError::request)?,
+            true,
+        ),
         TokenRequest::TokenExchange { .. } => {
             return Err(OAuthError(OAuthErrorCode::InvalidRequest, None));
         }
@@ -185,19 +201,101 @@ async fn token(
             assertion,
             tenant,
             workload_uid,
-        } => exchange_jwt_bearer(
-            &state,
-            &headers,
-            assertion.into_secret_string(),
-            tenant,
-            workload_uid,
-            request_id.as_str(),
-        )
+        } => (
+            exchange_jwt_bearer(
+                &state,
+                &headers,
+                assertion.into_secret_string(),
+                tenant,
+                workload_uid,
+                request_id.as_str(),
+            )
+            .await
+            .map_err(|error| OAuthError::from(error.0))?,
+            false,
+        ),
+    };
+    // The route key comes from the tenant the grant verified; a renewal or a
+    // warm tenant reuses the key bound in memory.
+    let route = state
+        .auth
+        .authority
+        .route(state.postgres.wyrd(), exchanged.tenant)
         .await
-        .map_err(|error| OAuthError::from(error.0))?
-        .into_response(),
+        .map_err(OAuthError::from)?;
+    let response = if exchange {
+        exchanged.into_exchange_response(route)
+    } else {
+        exchanged.into_response(route)
     };
     Ok(no_store(StatusCode::OK, Json(response)))
+}
+
+/// `GET /auth/tenant` — the route key of the tenant the presented access
+/// token belongs to.
+///
+/// For a client holding only an already-issued token, human or Service: it
+/// learns where its `/v1/tenants/{tenantKey}/...` paths live without decoding
+/// the token. The token is verified within its own audience — a
+/// Bifrost-bound delegated token included — and its caller's current
+/// authority must still be live, but the read confers nothing: a restricted
+/// caller learns its own key and keeps exactly its restrictions. Beyond
+/// authentication it reads the tenant directory once and Bifrost never. Every
+/// answer, refusals included, is `no-store`.
+///
+/// # Errors
+/// `401` for a missing, malformed or refused token or an inactive caller or
+/// tenant, and `503` when the verifier, the authority or the directory is
+/// unavailable.
+#[utoipa::path(
+    get,
+    path = "/auth/tenant",
+    responses(
+        (status = 200, description = "The token's tenant route key", body = TenantRoute),
+        (status = 401, description = "Missing, malformed or refused access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN), or the \
+          token's workspace is no longer active (WYRD_PERMISSION_401_UNAUTHENTICATED)",
+          body = WyrdProblem),
+        (status = 503, description = "No verifier is configured for the access token \
+          (WYRD_AUTH_503_VERIFY_UNAVAILABLE), or the tenant directory could not be \
+          read (WYRD_AUTH_503_AUTHORIZATION_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Auth"
+)]
+#[tracing::instrument(level = "debug", skip_all)]
+async fn tenant(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let route = async {
+        // Discovery asks who the bearer is, so a value that is not an issued
+        // token is unauthenticated here rather than a malformed request.
+        let verified = verify_authenticated_principal(
+            state.auth.token_verifier.as_deref(),
+            &headers,
+            wyrd_auth_verify::TokenAudience::Bifrost,
+        )
+        .map_err(|WyrdErrorResponse(error)| match error {
+            WyrdError::BadTokenFormat { .. } => WyrdErrorResponse(WyrdError::Unauthenticated {
+                message: "the bearer is not an issued Wyrd access token".to_owned(),
+                details: serde_json::json!({ "reason": "bad_token_format" }),
+            }),
+            refused => WyrdErrorResponse(refused),
+        })?;
+        let tenant = verified.tenant();
+        verified.authorize(&state).await?;
+        Ok::<_, WyrdErrorResponse>(
+            state
+                .auth
+                .authority
+                .resolve_route(state.postgres.wyrd(), tenant)
+                .await?,
+        )
+    };
+    match route.await {
+        Ok(tenant) => no_store(StatusCode::OK, Json(TenantRoute { tenant })),
+        Err(refusal) => {
+            let refusal = refusal.into_response();
+            no_store(refusal.status(), refusal)
+        }
+    }
 }
 
 /// The tenant grants of one token-endpoint request, over the server's auth
@@ -228,7 +326,7 @@ impl<'a> TokenGrants<'a> {
         &self,
         api_key: &SecretBearer,
         workload_uid: Option<CardUid>,
-    ) -> Result<TokenResponse, WyrdError> {
+    ) -> Result<ExchangedToken, WyrdError> {
         let presented = SecretString::from(api_key.expose().to_owned());
         let (parsed, mut conn, exchange) = self.api_key_exchange(api_key.expose()).await?;
         let exchanged = match exchange
@@ -249,7 +347,7 @@ impl<'a> TokenGrants<'a> {
             }
         };
         conn.commit().await.map_err(store_unavailable)?;
-        Ok(exchanged.into_exchange_response())
+        Ok(exchanged)
     }
 
     /// Authenticate one OTLP request by the API key its exporter sent, without
@@ -323,7 +421,7 @@ impl<'a> TokenGrants<'a> {
         subject_token: &SecretBearer,
         actor_token: &SecretBearer,
         audience: TokenAudience,
-    ) -> Result<TokenResponse, WyrdError> {
+    ) -> Result<ExchangedToken, WyrdError> {
         let issuer = self.issuer()?;
         let verifier = self
             .state
@@ -347,7 +445,7 @@ impl<'a> TokenGrants<'a> {
                 self.request_id,
             )
             .await?;
-        Ok(exchanged.into_exchange_response())
+        Ok(exchanged)
     }
 
     /// Renew a human session with its refresh token for `client` (RFC 6749
@@ -366,7 +464,7 @@ impl<'a> TokenGrants<'a> {
         &self,
         refresh_token: &SecretBearer,
         client: OAuthClientId,
-    ) -> Result<TokenResponse, WyrdError> {
+    ) -> Result<ExchangedToken, WyrdError> {
         let tenant_id = tenant_from_refresh_jwt(refresh_token.expose())?;
         let mut conn = self
             .state
@@ -402,7 +500,7 @@ impl<'a> TokenGrants<'a> {
             }
         };
         conn.commit().await.map_err(store_unavailable)?;
-        Ok(exchanged.into_response())
+        Ok(exchanged)
     }
 
     /// The tenant issuance owner.

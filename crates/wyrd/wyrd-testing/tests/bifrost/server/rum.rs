@@ -32,7 +32,7 @@ use wyrd_spec::rum::{
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam};
 use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
 
-/// One caller's HTTP reader of `/v1/rum/...` exploration endpoints.
+/// One caller's HTTP reader of `/v1/tenants/{tenantKey}/rum/...` exploration endpoints.
 struct RumHttpReader {
     /// Reusable HTTP client for issuing authenticated exploration requests.
     http: reqwest::Client,
@@ -57,7 +57,7 @@ impl RumHttpReader {
         }
     }
 
-    /// Sends an authenticated `GET /v1/rum{path}` request with `query`
+    /// Sends an authenticated `GET /v1/tenants/{tenantKey}/rum{path}` request with `query`
     /// parameters and decodes the JSON response body as `T`.
     ///
     /// # Panics
@@ -66,7 +66,7 @@ impl RumHttpReader {
     async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> T {
         let response = self
             .http
-            .get(format!("{}/v1/rum{path}", self.base))
+            .get(format!("{}/v1/tenants/test-tenant-1/rum{path}", self.base))
             .header("X-Wyrd-Access-Token", format!("Bearer {}", self.token))
             .query(query)
             .send()

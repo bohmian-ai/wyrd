@@ -11,6 +11,7 @@ use wyrd_spec::vala::api::{
 
 use crate::bifrost::service;
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
@@ -170,7 +171,7 @@ pub(crate) async fn list(
 pub(crate) async fn describe(
     State(state): State<AppState>,
     caller: Caller,
-    Path((namespace, name)): Path<(String, String)>,
+    Path((_, namespace, name)): Path<(TenantKey, String, String)>,
 ) -> Result<Json<BifrostTableDescription>, WyrdErrorResponse> {
     service::describe_table(&state, caller, namespace, name)
         .await
@@ -240,7 +241,7 @@ pub(crate) async fn describe(
 pub(crate) async fn alter(
     State(state): State<AppState>,
     caller: Caller,
-    Path((namespace, name)): Path<(String, String)>,
+    Path((_, namespace, name)): Path<(TenantKey, String, String)>,
     body: Result<Json<AlterTableRequest>, JsonRejection>,
 ) -> Result<Json<BifrostTableDescription>, WyrdErrorResponse> {
     let Json(body) = body.map_err(|rejection| WyrdError::Validation {

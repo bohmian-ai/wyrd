@@ -17,6 +17,13 @@
 //! recompiling it; a changed one recompiles. Without confirmation a snapshot
 //! serves for at most [`FRESHNESS_BOUND`] after its last successful
 //! confirmation. Requests never renew it.
+//!
+//! Beside each tenant's authority the cache keeps the tenant's route key, the
+//! slug its `/v1/tenants/{tenantKey}` paths name. The first authority load of
+//! a tenant resolves it from the tenant directory in that load's shared
+//! flight, and it survives later reloads, since a tenant's slug never
+//! changes. The key only ever refuses a request naming another workspace:
+//! every grant still comes from the verified tenant id, never from a name.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -36,7 +43,7 @@ use wyrd_spec::auth::{
     Operation, PermissionScope, PrincipalKindTag, WorkloadFamily, compile_binding,
 };
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::ids::CardUid;
+use wyrd_spec::ids::{CardUid, TenantSlug};
 use wyrd_spec::reference::CardRefScope;
 use wyrd_sql::queries::auth::{
     AuthorityState, authority_state, current_authorization_revision, workload_family,
@@ -486,6 +493,9 @@ struct Entry {
     /// notification, confirmation or load. The snapshot serves only while it
     /// is at least this current; an older load never lowers it.
     observed: i64,
+    /// The tenant's directory route key once resolved; see
+    /// [`AuthorityCache::route`]. Kept across reloads: a slug never changes.
+    route: Option<TenantSlug>,
 }
 
 impl Entry {
@@ -496,6 +506,7 @@ impl Entry {
             confirmed_at: Instant::now(),
             generation: 0,
             observed: revision,
+            route: None,
         }
     }
 
@@ -671,6 +682,8 @@ pub struct AuthorityCache {
     root_loads: Flights<(DataTenantId, CardUid, u64), RootFill>,
     /// Root graph resolutions this cache has run.
     root_reads: AtomicU64,
+    /// The tenant directory read in flight for each tenant's route key.
+    route_loads: Flights<DataTenantId, Result<TenantSlug, WyrdError>>,
 }
 
 impl std::fmt::Debug for AuthorityCache {
@@ -770,10 +783,19 @@ impl AuthorityCache {
                 .map_err(|_| WyrdError::authorization_unavailable("reload_failed"))?;
             let snapshot = TenantAuthority::load(&mut conn).await;
             drop(conn.commit().await);
-            snapshot.map_err(|error| {
+            let snapshot = snapshot.map_err(|error| {
                 tracing::warn!(%tenant, %error, "authority reload failed");
                 WyrdError::authorization_unavailable("reload_failed")
-            })
+            })?;
+            // The tenant's first load also binds its route key, so a warm
+            // request never reads the directory. Authority does not depend on
+            // the key: a failed read leaves it unbound for `route` to retry.
+            if self.bound_route(tenant).is_none()
+                && let Err(error) = self.resolve_route(postgres, tenant).await
+            {
+                tracing::warn!(%tenant, %error, "tenant route key unresolved");
+            }
+            Ok(snapshot)
         })
         .await
     }
@@ -867,6 +889,71 @@ impl AuthorityCache {
                 message: "the token's account or credential is no longer active".to_owned(),
                 details: serde_json::json!({ "reason": "inactive" }),
             })
+    }
+
+    /// The route key bound to `tenant` in memory, if this process resolved
+    /// it.
+    #[must_use]
+    pub fn bound_route(&self, tenant: DataTenantId) -> Option<TenantSlug> {
+        self.entries().tenants.get(&tenant)?.route.clone()
+    }
+
+    /// The route key of `tenant`, a verified tenant id: memory once bound,
+    /// otherwise one directory read through [`Self::resolve_route`].
+    ///
+    /// A tenant's first authority load binds the key, so a warm request
+    /// costs no statement. The key selects nothing: a caller compares it with
+    /// the route a request names and refuses a mismatch.
+    ///
+    /// # Errors
+    /// The errors of [`Self::resolve_route`].
+    pub async fn route(
+        &self,
+        postgres: &WyrdPostgres,
+        tenant: DataTenantId,
+    ) -> Result<TenantSlug, WyrdError> {
+        match self.bound_route(tenant) {
+            Some(route) => Ok(route),
+            None => self.resolve_route(postgres, tenant).await,
+        }
+    }
+
+    /// Reads `tenant`'s route key from the tenant directory through the
+    /// operator pool, never a tenant connection, and binds it.
+    ///
+    /// One indexed statement on the directory's tenant id; concurrent reads
+    /// of the same tenant share it. A failed read binds nothing, so the next
+    /// call reads again.
+    ///
+    /// # Errors
+    /// [`WyrdError::PermissionUnauthenticated`] when the tenant is not in the
+    /// live directory, and [`WyrdError::AuthorizationUnavailable`] when the
+    /// read fails.
+    pub async fn resolve_route(
+        &self,
+        postgres: &WyrdPostgres,
+        tenant: DataTenantId,
+    ) -> Result<TenantSlug, WyrdError> {
+        Box::pin(self.route_loads.share(tenant, async {
+            let (route, _) = postgres
+                .tenant_directory_entry(tenant)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%tenant, %error, "tenant directory read failed");
+                    WyrdError::authorization_unavailable("route_unavailable")
+                })?
+                .ok_or_else(|| WyrdError::PermissionUnauthenticated {
+                    message: "the token's workspace is no longer active".to_owned(),
+                    details: serde_json::json!({ "reason": "tenant_inactive" }),
+                })?;
+            self.entries()
+                .tenants
+                .entry(tenant)
+                .or_insert_with(|| Entry::observed(0))
+                .route = Some(route.clone());
+            Ok(route)
+        }))
+        .await
     }
 
     /// Installs a snapshot loaded under `generation`, confirmed now, unless

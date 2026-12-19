@@ -39,6 +39,7 @@ use super::routes::{
 };
 use crate::audit;
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, body_rejection, path_rejection};
 use crate::state::AppState;
 
@@ -325,10 +326,10 @@ fn role_view(row: RoleRow, member_count: i64) -> Result<RoleView, WyrdErrorRespo
 pub(crate) async fn put_access_role(
     State(state): State<AppState>,
     caller: Caller,
-    role: Result<Path<String>, PathRejection>,
+    role: Result<Path<(TenantKey, String)>, PathRejection>,
     request: Result<Json<PutRoleRequest>, JsonRejection>,
 ) -> Result<Json<RoleView>, WyrdErrorResponse> {
-    let Path(role) = role.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, role)) = role.map_err(|rejection| path_rejection(&rejection))?;
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     let mut conn = administer(&state, &caller, "auth.role.put", &format!("role:{role}")).await?;
     let refused = |message: &str| invalid(message, json!({ "role": role }));
@@ -400,9 +401,9 @@ pub(crate) async fn put_access_role(
 pub(crate) async fn delete_access_role(
     State(state): State<AppState>,
     caller: Caller,
-    role: Result<Path<String>, PathRejection>,
+    role: Result<Path<(TenantKey, String)>, PathRejection>,
 ) -> Result<Json<RoleView>, WyrdErrorResponse> {
-    let Path(role) = role.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, role)) = role.map_err(|rejection| path_rejection(&rejection))?;
     let mut conn = administer(&state, &caller, "auth.role.delete", &format!("role:{role}")).await?;
     let refused = |message: &str| invalid(message, json!({ "role": role }));
     if is_builtin(&role) {
@@ -600,9 +601,9 @@ pub(crate) async fn create_access_binding(
 pub(crate) async fn delete_access_binding(
     State(state): State<AppState>,
     caller: Caller,
-    binding_id: Result<Path<RoleBindingId>, PathRejection>,
+    binding_id: Result<Path<(TenantKey, RoleBindingId)>, PathRejection>,
 ) -> Result<Json<RoleBindingView>, WyrdErrorResponse> {
-    let Path(binding_id) = binding_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, binding_id)) = binding_id.map_err(|rejection| path_rejection(&rejection))?;
     let mut conn = administer(
         &state,
         &caller,
@@ -746,9 +747,9 @@ pub(crate) async fn create_access_group(
 pub(crate) async fn delete_access_group(
     State(state): State<AppState>,
     caller: Caller,
-    group_id: Result<Path<AccessGroupId>, PathRejection>,
+    group_id: Result<Path<(TenantKey, AccessGroupId)>, PathRejection>,
 ) -> Result<Json<GroupView>, WyrdErrorResponse> {
-    let Path(group_id) = group_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, group_id)) = group_id.map_err(|rejection| path_rejection(&rejection))?;
     let mut conn = administer(
         &state,
         &caller,
@@ -794,7 +795,7 @@ pub(crate) async fn delete_access_group(
 pub(crate) async fn add_access_group_member(
     State(state): State<AppState>,
     caller: Caller,
-    target: Result<Path<(AccessGroupId, Uuid)>, PathRejection>,
+    target: Result<Path<(TenantKey, AccessGroupId, Uuid)>, PathRejection>,
 ) -> Result<Json<GroupView>, WyrdErrorResponse> {
     change_membership(&state, &caller, target, true).await
 }
@@ -827,7 +828,7 @@ pub(crate) async fn add_access_group_member(
 pub(crate) async fn remove_access_group_member(
     State(state): State<AppState>,
     caller: Caller,
-    target: Result<Path<(AccessGroupId, Uuid)>, PathRejection>,
+    target: Result<Path<(TenantKey, AccessGroupId, Uuid)>, PathRejection>,
 ) -> Result<Json<GroupView>, WyrdErrorResponse> {
     change_membership(&state, &caller, target, false).await
 }
@@ -839,10 +840,11 @@ pub(crate) async fn remove_access_group_member(
 async fn change_membership(
     state: &AppState,
     caller: &Caller,
-    target: Result<Path<(AccessGroupId, Uuid)>, PathRejection>,
+    target: Result<Path<(TenantKey, AccessGroupId, Uuid)>, PathRejection>,
     add: bool,
 ) -> Result<Json<GroupView>, WyrdErrorResponse> {
-    let Path((group_id, principal_id)) = target.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, group_id, principal_id)) =
+        target.map_err(|rejection| path_rejection(&rejection))?;
     let operation = if add {
         "auth.group.member.add"
     } else {
@@ -903,10 +905,10 @@ async fn change_membership(
 pub(crate) async fn principal_access(
     State(state): State<AppState>,
     caller: Caller,
-    principal_id: Result<Path<Uuid>, PathRejection>,
+    principal_id: Result<Path<(TenantKey, Uuid)>, PathRejection>,
     query: Result<Query<AccessQuery>, QueryRejection>,
 ) -> Result<Json<AccessSummary>, WyrdErrorResponse> {
-    let Path(principal_id) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, principal_id)) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| {
         invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
     })?;
@@ -1281,7 +1283,7 @@ mod pg_tests {
         let (result, log) = StatementLog::capture(principal_access(
             State(state.clone()),
             caller.clone(),
-            Ok(Path(principal)),
+            Ok(Path((serde::de::IgnoredAny, principal))),
             Ok(Query(AccessQuery { after })),
         ))
         .await;

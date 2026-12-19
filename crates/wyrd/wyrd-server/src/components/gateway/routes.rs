@@ -59,6 +59,7 @@ use super::service::{GatewayAdministration, invalid, unavailable};
 use super::telemetry::IngressClock;
 use crate::audit;
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
 
@@ -178,7 +179,7 @@ fn object_not_found(digest: &str) -> WyrdErrorResponse {
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/gateway/payload-objects/{digest}`.
+/// `GET /v1/tenants/{tenantKey}/gateway/payload-objects/{digest}`.
 ///
 /// Returns the exact bytes a captured call's typed reference names.
 ///
@@ -205,7 +206,7 @@ fn object_not_found(digest: &str) -> WyrdErrorResponse {
 pub(crate) async fn gateway_payload_object(
     State(state): State<AppState>,
     caller: Caller,
-    Path(digest): Path<String>,
+    Path((_, digest)): Path<(TenantKey, String)>,
 ) -> GatewayResult<Response> {
     let tenant = caller.data_tenant_id;
     let path = object_path(tenant, &digest).ok_or_else(|| object_not_found(&digest))?;
@@ -288,7 +289,7 @@ fn invalid_name() -> WyrdErrorResponse {
     ),
     tag = "Gateway"
 )]
-/// `PUT /v1/admin/gateway/provider-credentials/{name}`.
+/// `PUT /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}`.
 ///
 /// Creates or rotates one tenant credential source; persists only the redacted
 /// source and audits the decision.
@@ -301,7 +302,7 @@ fn invalid_name() -> WyrdErrorResponse {
 pub(crate) async fn put_credential(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
     write: Result<Json<ProviderCredentialWrite>, JsonRejection>,
 ) -> GatewayResult<Json<ProviderCredentialView>> {
     let name = credential_name(&name)?;
@@ -328,7 +329,7 @@ pub(crate) async fn put_credential(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/provider-credentials/{name}`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}`.
 ///
 /// Reads one redacted credential view.
 ///
@@ -342,7 +343,7 @@ pub(crate) async fn put_credential(
 pub(crate) async fn get_credential(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
 ) -> GatewayResult<Json<ProviderCredentialView>> {
     let name = credential_name(&name)?;
     Ok(Json(
@@ -364,7 +365,7 @@ pub(crate) async fn get_credential(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/provider-credentials`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/provider-credentials`.
 ///
 /// Lists the tenant's redacted credential views ordered by name.
 ///
@@ -400,7 +401,7 @@ pub(crate) async fn list_credentials(
     ),
     tag = "Gateway"
 )]
-/// `POST /v1/admin/gateway/provider-credentials/{name}/revoke`.
+/// `POST /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}/revoke`.
 ///
 /// Terminally revokes one credential; repeating returns the same revocation.
 ///
@@ -414,7 +415,7 @@ pub(crate) async fn list_credentials(
 pub(crate) async fn revoke_credential(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
 ) -> GatewayResult<Json<ProviderCredentialView>> {
     let name = credential_name(&name)?;
     Ok(Json(
@@ -440,7 +441,7 @@ pub(crate) async fn revoke_credential(
     ),
     tag = "Gateway"
 )]
-/// `POST /v1/admin/gateway/provider-credentials/{name}/renew-encryption`.
+/// `POST /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}/renew-encryption`.
 ///
 /// Reseals an active managed secret's unchanged provider key under a fresh
 /// data key; deployments keep using the credential by name.
@@ -457,7 +458,7 @@ pub(crate) async fn revoke_credential(
 pub(crate) async fn renew_credential_encryption(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
 ) -> GatewayResult<Json<ProviderCredentialView>> {
     let name = credential_name(&name)?;
     Ok(Json(
@@ -482,7 +483,7 @@ pub(crate) async fn renew_credential_encryption(
     ),
     tag = "Gateway"
 )]
-/// `DELETE /v1/admin/gateway/provider-credentials/{name}`.
+/// `DELETE /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}`.
 ///
 /// Deletes an unreferenced credential; an absent name succeeds with 204.
 ///
@@ -496,7 +497,7 @@ pub(crate) async fn renew_credential_encryption(
 pub(crate) async fn delete_credential(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
 ) -> GatewayResult<StatusCode> {
     let name = credential_name(&name)?;
     GatewayAdministration::new(&state)
@@ -520,7 +521,7 @@ pub(crate) async fn delete_credential(
     ),
     tag = "Gateway"
 )]
-/// `PUT /v1/admin/gateway/provider-deployments/{name}`.
+/// `PUT /v1/tenants/{tenantKey}/admin/gateway/provider-deployments/{name}`.
 ///
 /// Creates or replaces one deployment; only newly admitted calls observe it.
 ///
@@ -531,7 +532,7 @@ pub(crate) async fn delete_credential(
 pub(crate) async fn put_deployment(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
     deployment: Result<Json<ProviderDeployment>, JsonRejection>,
 ) -> GatewayResult<Json<ProviderDeployment>> {
     let name = deployment_name(&name)?;
@@ -558,7 +559,7 @@ pub(crate) async fn put_deployment(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/provider-deployments/{name}`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/provider-deployments/{name}`.
 ///
 /// Reads one deployment.
 ///
@@ -572,7 +573,7 @@ pub(crate) async fn put_deployment(
 pub(crate) async fn get_deployment(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
 ) -> GatewayResult<Json<ProviderDeployment>> {
     let name = deployment_name(&name)?;
     Ok(Json(
@@ -594,7 +595,7 @@ pub(crate) async fn get_deployment(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/provider-deployments`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/provider-deployments`.
 ///
 /// Lists the tenant's deployments ordered by name.
 ///
@@ -630,7 +631,7 @@ pub(crate) async fn list_deployments(
     ),
     tag = "Gateway"
 )]
-/// `POST /v1/admin/gateway/provider-deployments`.
+/// `POST /v1/tenants/{tenantKey}/admin/gateway/provider-deployments`.
 ///
 /// Creates or replaces credentials and the deployments using them in one
 /// tenant transaction; answers with redacted credential views. The answer is
@@ -669,7 +670,7 @@ pub(crate) async fn apply_deployments(
     ),
     tag = "Gateway"
 )]
-/// `DELETE /v1/admin/gateway/provider-deployments/{name}`.
+/// `DELETE /v1/tenants/{tenantKey}/admin/gateway/provider-deployments/{name}`.
 ///
 /// Deletes one deployment; an absent name succeeds with 204.
 ///
@@ -682,7 +683,7 @@ pub(crate) async fn apply_deployments(
 pub(crate) async fn delete_deployment(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
 ) -> GatewayResult<StatusCode> {
     let name = deployment_name(&name)?;
     GatewayAdministration::new(&state)
@@ -705,7 +706,7 @@ pub(crate) async fn delete_deployment(
     ),
     tag = "Gateway"
 )]
-/// `PUT /v1/admin/gateway/fallback-policy`.
+/// `PUT /v1/tenants/{tenantKey}/admin/gateway/fallback-policy`.
 ///
 /// Atomically replaces the tenant fallback policy for newly admitted calls.
 ///
@@ -738,7 +739,7 @@ pub(crate) async fn put_fallback(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/fallback-policy`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/fallback-policy`.
 ///
 /// Reads the tenant fallback policy, or the empty default.
 ///
@@ -766,7 +767,7 @@ pub(crate) async fn get_fallback(
     ),
     tag = "Gateway"
 )]
-/// `DELETE /v1/admin/gateway/fallback-policy`.
+/// `DELETE /v1/tenants/{tenantKey}/admin/gateway/fallback-policy`.
 ///
 /// Restores the empty fallback policy; repeating succeeds.
 ///
@@ -801,7 +802,7 @@ pub(crate) async fn delete_fallback(
     ),
     tag = "Gateway"
 )]
-/// `PUT /v1/admin/gateway/governance-policy`.
+/// `PUT /v1/tenants/{tenantKey}/admin/gateway/governance-policy`.
 ///
 /// Atomically replaces governance, retaining omitted pricing versions inactive.
 ///
@@ -835,7 +836,7 @@ pub(crate) async fn put_governance(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/governance-policy`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/governance-policy`.
 ///
 /// Reads the tenant governance policy with its pricing history.
 ///
@@ -870,7 +871,7 @@ pub(crate) async fn get_governance(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/views/overview`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/views/overview`.
 ///
 /// One page of deployment names and this replica's call recording health, for
 /// the Overview screen.
@@ -909,7 +910,7 @@ pub(crate) async fn overview_view(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/views/deployments`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/views/deployments`.
 ///
 /// One page of deployments with credential state and replica-local cooldown,
 /// plus the fallback policy.
@@ -948,7 +949,7 @@ pub(crate) async fn deployments_view(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/views/controls`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/views/controls`.
 ///
 /// Governance sections without pricing history, fallback, capture, quota
 /// state and one page of deployment models.
@@ -987,7 +988,7 @@ pub(crate) async fn controls_view(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/views/pricing`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/views/pricing`.
 ///
 /// One page of priced or listed models with the prices in force, and with
 /// `model` one page of its retained versions.
@@ -1023,7 +1024,7 @@ pub(crate) async fn pricing_view(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/views/credentials`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/views/credentials`.
 ///
 /// One page of redacted credentials with the deployments naming each.
 ///
@@ -1061,7 +1062,7 @@ pub(crate) async fn credential_inventory(
     ),
     tag = "Gateway"
 )]
-/// `PATCH /v1/admin/gateway/governance-policy`.
+/// `PATCH /v1/tenants/{tenantKey}/admin/gateway/governance-policy`.
 ///
 /// Replaces only the named governance sections; pricing and omitted sections
 /// stay as stored. The response carries no pricing.
@@ -1097,7 +1098,7 @@ pub(crate) async fn patch_governance(
     ),
     tag = "Gateway"
 )]
-/// `POST /v1/admin/gateway/model-prices`.
+/// `POST /v1/tenants/{tenantKey}/admin/gateway/model-prices`.
 ///
 /// Adds an active tenant pricing version for one model; earlier versions are
 /// kept.
@@ -1136,7 +1137,7 @@ pub(crate) async fn add_price(
     ),
     tag = "Gateway"
 )]
-/// `POST /v1/admin/gateway/model-prices/retire`.
+/// `POST /v1/tenants/{tenantKey}/admin/gateway/model-prices/retire`.
 ///
 /// Stops every active tenant pricing version of one model, retaining them.
 ///
@@ -1169,7 +1170,7 @@ pub(crate) async fn retire_price(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/status`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/status`.
 ///
 /// Reads price catalog freshness, prices in force, quota consumption,
 /// deployment cooldown, and metadata recording health as the answering
@@ -1199,7 +1200,7 @@ pub(crate) async fn get_status(
     ),
     tag = "Gateway"
 )]
-/// `DELETE /v1/admin/gateway/governance-policy`.
+/// `DELETE /v1/tenants/{tenantKey}/admin/gateway/governance-policy`.
 ///
 /// Clears limits and budgets and retires pricing; repeating succeeds.
 ///
@@ -1233,7 +1234,7 @@ pub(crate) async fn delete_governance(
     ),
     tag = "Gateway"
 )]
-/// `PUT /v1/admin/gateway/capture-policy`.
+/// `PUT /v1/tenants/{tenantKey}/admin/gateway/capture-policy`.
 ///
 /// Replaces the capture policy, bumping its version only on a content change.
 ///
@@ -1266,7 +1267,7 @@ pub(crate) async fn put_capture(
     ),
     tag = "Gateway"
 )]
-/// `GET /v1/admin/gateway/capture-policy`.
+/// `GET /v1/tenants/{tenantKey}/admin/gateway/capture-policy`.
 ///
 /// Reads the capture policy, or the disabled version-1 default.
 ///

@@ -434,7 +434,7 @@ async fn workload_token_wrong_aud_absent_keycloak() {
 ///      that account with the Service as its default root.
 ///   3. `POST /auth/token {jwt-bearer}` exchanges the assertion for a Wyrd
 ///      Service token.
-///   4. The Service token delegates and reaches a real `/v1/cards` `200`.
+///   4. The Service token delegates and reaches a real `/v1/tenants/{tenantKey}/cards` `200`.
 ///
 /// # Panics
 /// Panics when the Keycloak token has no `sub`, the server fails to boot or
@@ -584,7 +584,7 @@ async fn declare_service(srv: &WyrdTestServer, jwt: &str, name: &str) -> Uuid {
             jwt,
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/cards")
+                .uri("/v1/tenants/test-tenant-1/cards")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("Idempotency-Key", format!("{name}-registration"))
                 .body(Body::from(body.to_string()))
@@ -711,7 +711,7 @@ async fn workload_jwt_bearer_activates_only_its_exact_owner_keycloak() {
 
 // ─── TTL expiry journey ───────────────────────────────────────────────────────
 
-/// Mint a short-lived access token, reach a real `/v1/cards` `200`, sleep
+/// Mint a short-lived access token, reach a real `/v1/tenants/{tenantKey}/cards` `200`, sleep
 /// past `exp`, then assert the same token is rejected `401` on `/v1`.
 ///
 /// # Panics
@@ -759,7 +759,7 @@ async fn ttl_expiry_journey() {
 
 // ─── Revocation journey ───────────────────────────────────────────────────────
 
-/// Mint a token, reach a real `/v1/cards` `200`, revoke the principal via
+/// Mint a token, reach a real `/v1/tenants/{tenantKey}/cards` `200`, revoke the principal via
 /// admin, and show revocation governs issuance and current authority: the
 /// principal's durable key can no longer exchange, and the token it already
 /// holds is refused at its next request.
@@ -805,7 +805,10 @@ async fn revocation_journey() {
             &admin_token,
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/principals/{}/revoke", target.id()))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/principals/{}/revoke",
+                    target.id()
+                ))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
@@ -873,7 +876,10 @@ async fn revocation_requires_admin_permission() {
             &caller_token,
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/principals/{}/revoke", target.id()))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/principals/{}/revoke",
+                    target.id()
+                ))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
@@ -900,16 +906,16 @@ async fn revocation_requires_admin_permission() {
 ///   1. Admin SA (`admin`) bootstrapped via harness SQL.
 ///   2. Target SA bootstrapped via harness SQL (the key is issued for it).
 ///   3. Admin key → `POST /auth/token` → access token.
-///   4. `POST /v1/principals/{target}/credentials` authenticated as the admin
+///   4. `POST /v1/tenants/{tenantKey}/principals/{target}/credentials` authenticated as the admin
 ///      SA; the credential's issuing attribution is a service account, not a
 ///      user.
 ///   5. Issued key → `POST /auth/token` → access token.
-///   6. `assert_v1_delegated_write_ok` → `POST /v1/cards 201`.
+///   6. `assert_v1_delegated_write_ok` → `POST /v1/tenants/{tenantKey}/cards 201`.
 ///
 /// # Panics
 /// Panics when bootstrap or either key exchange fails, credential issuance
 /// does not return `200` with a non-nil id, or the issued key's token does
-/// not reach `/v1/cards` `200`.
+/// not reach `/v1/tenants/{tenantKey}/cards` `200`.
 #[tokio::test]
 #[ignore = "requires the Keycloak and Dex identity lane"]
 async fn service_account_issuer_full_chain() {
@@ -945,7 +951,10 @@ async fn service_account_issuer_full_chain() {
             &admin_token,
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/principals/{}/credentials", target.id()))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/principals/{}/credentials",
+                    target.id()
+                ))
                 .body(Body::empty())
                 .expect("credential request builds"),
         )
@@ -971,7 +980,7 @@ async fn service_account_issuer_full_chain() {
         .await
         .expect("issued key exchange succeeds");
 
-    // Terminal: /v1/cards 200 — proves the issued token is valid and the
+    // Terminal: /v1/tenants/{tenantKey}/cards 200 — proves the issued token is valid and the
     // full chain succeeds with a service-account issuer.
     assert_v1_delegated_write_ok(&srv, &issued_token, "sa-chain").await;
 }
@@ -1227,15 +1236,15 @@ fn activation(revision: u64, recovery_key: &SecretString) -> Value {
 }
 
 /// Tenant connection administration routes.
-const CONNECTIONS: &str = "/v1/identity/oidc/connections";
+const CONNECTIONS: &str = "/v1/tenants/test-tenant-1/identity/oidc/connections";
 /// Stage or replace the tenant's Candidate connection.
-const CANDIDATE: &str = "/v1/identity/oidc/candidate";
+const CANDIDATE: &str = "/v1/tenants/test-tenant-1/identity/oidc/candidate";
 /// Check the Candidate's provider and begin its test sign-in.
-const CANDIDATE_TEST: &str = "/v1/identity/oidc/candidate/test";
+const CANDIDATE_TEST: &str = "/v1/tenants/test-tenant-1/identity/oidc/candidate/test";
 /// Promote the Tested Candidate to Active.
-const CANDIDATE_ACTIVATE: &str = "/v1/identity/oidc/candidate/activate";
+const CANDIDATE_ACTIVATE: &str = "/v1/tenants/test-tenant-1/identity/oidc/candidate/activate";
 /// Deactivate the tenant's Active connection.
-const ACTIVE_DEACTIVATE: &str = "/v1/identity/oidc/active/deactivate";
+const ACTIVE_DEACTIVATE: &str = "/v1/tenants/test-tenant-1/identity/oidc/active/deactivate";
 
 /// Start a human journey server whose fixture tenant has an Active public
 /// Keycloak connection granting `writer` through `wyrd-admins`.
@@ -2045,7 +2054,7 @@ fn is_invalid_grant<T>(
 /// Drive a complete config-driven human OIDC login through the CLI's device
 /// grant with the off-the-shelf `oauth2` crate:
 ///   1. a tenant admin stages, tests, and activates the Keycloak connection
-///      through `/v1/identity/oidc/*`, granting `writer` through the
+///      through `/v1/tenants/{tenantKey}/identity/oidc/*`, granting `writer` through the
 ///      `wyrd-admins` group so the federated human can be a subject,
 ///   2. `POST /auth/device_authorization` as the public `wyrd-cli` client,
 ///   3. alice approves the user code and signs in at Keycloak; the common
@@ -2339,7 +2348,7 @@ async fn console_grant_and_refresh_workspace() {
 ///
 /// A human session holds a short-lived access token and a refresh token. This
 /// journey drives the served path an operator actually uses: log in, use the
-/// access token, revoke the User principal through `/v1/principals/{id}/revoke`,
+/// access token, revoke the User principal through `/v1/tenants/{tenantKey}/principals/{id}/revoke`,
 /// and then show the session cannot continue — the rotated refresh token no longer
 /// renews — and the access token already issued is refused at its next
 /// request.
@@ -2639,7 +2648,7 @@ fn assert_refused(status: StatusCode, body: &Value, expected: StatusCode, code: 
 /// Tenant human connection administration across two tenants, one issuer.
 ///
 /// Tenant A and tenant B each configure the same Keycloak issuer through the
-/// served `/v1/identity/oidc/*` API — A with the public client, B with the
+/// served `/v1/tenants/{tenantKey}/identity/oidc/*` API — A with the public client, B with the
 /// confidential client and a `SecretPost` secret — and the journey proves:
 ///   1. an unauthorized tenant principal (`editor`, which does not hold
 ///      `identity_connections:write`) is
@@ -2808,7 +2817,7 @@ async fn tenant_connection_admin_journey() {
         &srv,
         &admin_a.token,
         Method::POST,
-        "/v1/admin/trusted-issuers",
+        "/v1/tenants/test-tenant-1/admin/trusted-issuers",
         Some(serde_json::json!({
             "issuer": keycloak_issuer(),
             "expected_audience": PUBLIC_HUMAN_CLIENT,
@@ -2868,7 +2877,10 @@ async fn tenant_connection_admin_journey() {
         (CANDIDATE_TEST, "post"),
         (CANDIDATE_ACTIVATE, "post"),
         (ACTIVE_DEACTIVATE, "post"),
-        ("/v1/identity/oidc/connections/{id}", "delete"),
+        (
+            "/v1/tenants/test-tenant-1/identity/oidc/connections/{id}",
+            "delete",
+        ),
     ] {
         assert!(
             document["paths"][path][method].is_object(),
@@ -5472,7 +5484,7 @@ async fn tenant_machine_independence_journey() {
 ///   3. the `(issuer, subject)` binding is authored via the CLI, resolving to
 ///      a seeded family runtime account with its Service as default root,
 ///   4. `POST /auth/token {jwt-bearer}` exchanges the Keycloak assertion → 200,
-///   5. the exchanged Service token reaches a real `/v1/cards` 200,
+///   5. the exchanged Service token reaches a real `/v1/tenants/{tenantKey}/cards` 200,
 ///   6. the production `wyrd-client` middleware caches one exchange, reuses the
 ///      cached token while fresh, and re-exchanges on `force_refresh`.
 ///
@@ -5586,7 +5598,7 @@ async fn federated_cloud_journey_cli_authored_keycloak() {
         .as_str()
         .expect("access_token present");
 
-    // Terminal: the exchanged Service token reaches a real /v1/cards 200.
+    // Terminal: the exchanged Service token reaches a real /v1/tenants/{tenantKey}/cards 200.
     assert_v1_delegated_write_ok(&srv, wyrd_token, "cloud-journey").await;
 
     // Client lifecycle: the production wyrd-client middleware caches one
@@ -5734,7 +5746,7 @@ async fn auth_client_secrets_open_through_vault_transit_across_restart() {
 /// Renewing and replacing auth client secrets through the shipped surfaces
 /// keeps every client working with no reconfiguration:
 ///   1. a person signs in through a confidential Keycloak connection;
-///   2. `POST /v1/identity/oidc/connections/{id}/renew-encryption` reseals its
+///   2. `POST /v1/tenants/{tenantKey}/identity/oidc/connections/{id}/renew-encryption` reseals its
 ///      secret under the same id and revision; the existing session still
 ///      reaches `/v1` and refreshes, and a fresh sign-in, whose code exchange
 ///      opens the renewed secret, completes;

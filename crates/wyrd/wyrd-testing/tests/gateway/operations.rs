@@ -753,7 +753,7 @@ async fn gateway_cache_batches() {
 }
 
 /// Proves a captured binary answer is billed as standalone storage, never as
-/// accepted ingress, through the tenant's own `/v1/usage` report.
+/// accepted ingress, through the tenant's own `/v1/tenants/{tenantKey}/usage` report.
 ///
 /// A `payload` capture policy selecting the response stores a 64 KiB speech
 /// answer as one Gateway capture object. Once the call drains and its usage
@@ -805,7 +805,7 @@ async fn a_captured_speech_answer_is_standalone_storage_not_ingress() {
     let report = journey
         .http
         .get(format!(
-            "{}/v1/usage?from={today}T00:00:00Z&to={}T00:00:00Z",
+            "{}/v1/tenants/test-tenant-1/usage?from={today}T00:00:00Z&to={}T00:00:00Z",
             journey.base,
             today + chrono::TimeDelta::days(1)
         ))

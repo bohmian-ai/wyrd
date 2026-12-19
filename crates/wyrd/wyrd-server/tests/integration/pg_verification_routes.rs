@@ -1,13 +1,13 @@
 //! Verification control-plane routes through the authenticated HTTP surface.
 //!
-//! Drives `GET /v1/verification/bindings/{id}`, `POST /v1/verification/enqueue`,
-//! `GET /v1/verification/executions/{id}`, and `POST /v1/verification/execute`
+//! Drives `GET /v1/tenants/{tenantKey}/verification/bindings/{id}`, `POST /v1/tenants/{tenantKey}/verification/enqueue`,
+//! `GET /v1/tenants/{tenantKey}/verification/executions/{id}`, and `POST /v1/tenants/{tenantKey}/verification/execute`
 //! against the in-process server and the repository-managed Postgres:
 //! acknowledged enqueue under the caller's authority, Idempotency-Key replay
 //! and conflict, every refusal before staging, the audited allow and deny
 //! decisions, and tenant isolation. No runtime claims the queue, so every
 //! accepted execution stays `pending`; direct executions judge inline and never
-//! enqueue. Verification Files travel the shared `/v1/cards/upload/*`
+//! enqueue. Verification Files travel the shared `/v1/tenants/{tenantKey}/cards/upload/*`
 //! lifecycle under their persisted File ownership and are reused only from a
 //! completed File inventory record. It also proves the tenant's internal SYSTEM result writer is
 //! unreachable through the public principal and credential routes, and that a
@@ -29,6 +29,7 @@ use wyrd_spec::reference::CardRef;
 use wyrd_spec::storage::{ObjectDetail, ObjectState};
 use wyrd_sql::queries::cards::card_scopes;
 use wyrd_storage::tenant_path;
+use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use wyrd_testing::verification::{Published, VerificationFixture};
 use wyrd_testing::{Bootstrap, WyrdTestServer};
 
@@ -237,14 +238,14 @@ async fn enqueue(
     post(
         server,
         jwt,
-        "/v1/verification/enqueue",
+        "/v1/tenants/test-tenant-1/verification/enqueue",
         body.to_string(),
         key,
     )
     .await
 }
 
-/// POST one raw direct execution body as `jwt`.
+/// POST one raw direct execution body as `jwt` of the fixture tenant.
 ///
 /// # Panics
 /// Panics when the request cannot be built or the route fails to respond.
@@ -253,7 +254,21 @@ pub(crate) async fn execute(
     jwt: &str,
     body: String,
 ) -> (StatusCode, Value) {
-    post(server, jwt, "/v1/verification/execute", body, None).await
+    execute_in(server, FIXTURE_TENANT_SLUG, jwt, body).await
+}
+
+/// POST one raw direct execution body as `jwt` under `tenant`'s mount.
+///
+/// # Panics
+/// Panics when the request cannot be built or the route fails to respond.
+async fn execute_in(
+    server: &WyrdTestServer,
+    tenant: &str,
+    jwt: &str,
+    body: String,
+) -> (StatusCode, Value) {
+    let uri = format!("/v1/tenants/{tenant}/verification/execute");
+    post(server, jwt, &uri, body, None).await
 }
 
 /// The execution ID of an accepted enqueue response.
@@ -301,7 +316,7 @@ async fn read_response(server: &WyrdTestServer, jwt: &str, uri: &str) -> Respons
 /// Panics when the execution is not readable within [`VISIBLE`] or a read
 /// answers anything but OK or the execution-not-found refusal.
 async fn visible_execution(server: &WyrdTestServer, jwt: &str, execution: ExecutionId) -> Value {
-    let uri = format!("/v1/verification/executions/{execution}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {
         let (status, body) = get(server, jwt, &uri).await;
@@ -520,7 +535,10 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
     let (status, binding) = get(
         &server,
         &jwt,
-        &format!("/v1/verification/bindings/{}", fixture.ready_binding),
+        &format!(
+            "/v1/tenants/test-tenant-1/verification/bindings/{}",
+            fixture.ready_binding
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{binding}");
@@ -532,7 +550,10 @@ async fn enqueued_executions_replay_conflict_and_read_back() {
     let (status, unready) = get(
         &server,
         &jwt,
-        &format!("/v1/verification/bindings/{}", fixture.unready_binding),
+        &format!(
+            "/v1/tenants/test-tenant-1/verification/bindings/{}",
+            fixture.unready_binding
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{unready}");
@@ -682,7 +703,14 @@ async fn enqueue_refusals_fail_before_staging() {
         ),
     ];
     for (raw, status, code) in cases {
-        let (actual, problem) = post(&server, &jwt, "/v1/verification/enqueue", raw, None).await;
+        let (actual, problem) = post(
+            &server,
+            &jwt,
+            "/v1/tenants/test-tenant-1/verification/enqueue",
+            raw,
+            None,
+        )
+        .await;
         assert_eq!(
             (actual, problem["code"].as_str()),
             (status, Some(code)),
@@ -718,12 +746,20 @@ async fn enqueue_refusals_fail_before_staging() {
     let (status, problem) = get(
         &server,
         &jwt,
-        &format!("/v1/verification/executions/{}", Uuid::now_v7()),
+        &format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{}",
+            Uuid::now_v7()
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
     assert_eq!(problem["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
-    let (status, problem) = get(&server, &jwt, "/v1/verification/executions/not-a-uuid").await;
+    let (status, problem) = get(
+        &server,
+        &jwt,
+        "/v1/tenants/test-tenant-1/verification/executions/not-a-uuid",
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
     assert_eq!(
         fixture.queued_before_sentinel(&server, &jwt).await,
@@ -847,12 +883,25 @@ fn single_put() -> Value {
     json!({ "protocol": "single_put", "data": {} })
 }
 
-/// Plan `bytes` as one verification File as `jwt`.
+/// Plan `bytes` as one verification File as `jwt` of the fixture tenant.
 ///
 /// # Panics
 /// Panics when the request cannot be built or the route fails to respond.
 pub(crate) async fn plan_file(
     server: &WyrdTestServer,
+    jwt: &str,
+    bytes: &[u8],
+) -> (StatusCode, Value) {
+    plan_file_in(server, FIXTURE_TENANT_SLUG, jwt, bytes).await
+}
+
+/// Plan `bytes` as one verification File as `jwt` under `tenant`'s mount.
+///
+/// # Panics
+/// Panics when the request cannot be built or the route fails to respond.
+pub(crate) async fn plan_file_in(
+    server: &WyrdTestServer,
+    tenant: &str,
     jwt: &str,
     bytes: &[u8],
 ) -> (StatusCode, Value) {
@@ -862,7 +911,7 @@ pub(crate) async fn plan_file(
         server,
         jwt,
         Method::POST,
-        "/v1/verification/evidence",
+        &format!("/v1/tenants/{tenant}/verification/evidence"),
         Some(&plan),
     )
     .await
@@ -874,13 +923,16 @@ pub(crate) async fn plan_file(
 /// Panics when the request cannot be built or the route fails to respond.
 async fn put_local(
     server: &WyrdTestServer,
+    tenant: &str,
     jwt: &str,
     upload_id: &str,
     body: &[u8],
 ) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(Method::PUT)
-        .uri(format!("/v1/cards/upload/local/{upload_id}"))
+        .uri(format!(
+            "/v1/tenants/{tenant}/cards/upload/local/{upload_id}"
+        ))
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .body(Body::from(body.to_vec()))
         .expect("request builds");
@@ -898,6 +950,7 @@ async fn put_local(
 /// Panics when the request cannot be built or the route fails to respond.
 async fn upload_op(
     server: &WyrdTestServer,
+    tenant: &str,
     jwt: &str,
     upload_id: &str,
     action: &str,
@@ -907,7 +960,7 @@ async fn upload_op(
         server,
         jwt,
         Method::POST,
-        &format!("/v1/cards/upload/{upload_id}/{action}"),
+        &format!("/v1/tenants/{tenant}/cards/upload/{upload_id}/{action}"),
         body.as_ref(),
     )
     .await
@@ -928,18 +981,31 @@ fn planned_upload(planned: &Value) -> String {
 }
 
 /// Upload `bytes` as one verification File through the shared lifecycle as
-/// `jwt`: plan, local PUT, and completion. Returns the completed object's
-/// recorded storage path.
+/// `jwt` of the fixture tenant: plan, local PUT, and completion. Returns the
+/// completed object's recorded storage path.
 ///
 /// # Panics
 /// Panics when any step answers other than success.
 pub(crate) async fn upload_file(server: &WyrdTestServer, jwt: &str, bytes: &[u8]) -> String {
-    let (status, planned) = plan_file(server, jwt, bytes).await;
+    upload_file_in(server, FIXTURE_TENANT_SLUG, jwt, bytes).await
+}
+
+/// Upload `bytes` as [`upload_file`] does, as `jwt` under `tenant`'s mount.
+///
+/// # Panics
+/// Panics when any step answers other than success.
+pub(crate) async fn upload_file_in(
+    server: &WyrdTestServer,
+    tenant: &str,
+    jwt: &str,
+    bytes: &[u8],
+) -> String {
+    let (status, planned) = plan_file_in(server, tenant, jwt, bytes).await;
     assert_eq!(status, StatusCode::OK, "{planned}");
     let upload_id = planned_upload(&planned);
-    let (status, stored) = put_local(server, jwt, &upload_id, bytes).await;
+    let (status, stored) = put_local(server, tenant, jwt, &upload_id, bytes).await;
     assert_eq!(status, StatusCode::OK, "{stored}");
-    let (status, completed) = upload_op(server, jwt, &upload_id, "complete").await;
+    let (status, completed) = upload_op(server, tenant, jwt, &upload_id, "complete").await;
     assert_eq!(status, StatusCode::OK, "{completed}");
     completed["stored"]["storage_path"]
         .as_str()
@@ -990,9 +1056,11 @@ async fn file_upload_uses_shared_completion() {
         planned["uploads"][0]["plan"]["protocol"], "local_fs",
         "{planned}"
     );
-    let (status, stored) = put_local(&server, &jwt, &upload_id, DOCUMENT).await;
+    let (status, stored) =
+        put_local(&server, FIXTURE_TENANT_SLUG, &jwt, &upload_id, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{stored}");
-    let (status, completed) = upload_op(&server, &jwt, &upload_id, "complete").await;
+    let (status, completed) =
+        upload_op(&server, FIXTURE_TENANT_SLUG, &jwt, &upload_id, "complete").await;
     assert_eq!(status, StatusCode::OK, "{completed}");
     assert_eq!(
         completed["stored"]["storage_path"],
@@ -1002,7 +1070,8 @@ async fn file_upload_uses_shared_completion() {
         ),
         "{completed}"
     );
-    let (status, replayed) = upload_op(&server, &jwt, &upload_id, "complete").await;
+    let (status, replayed) =
+        upload_op(&server, FIXTURE_TENANT_SLUG, &jwt, &upload_id, "complete").await;
     assert_eq!(status, StatusCode::OK, "{replayed}");
     for field in ["storage_path", "sha256", "size_bytes"] {
         assert_eq!(
@@ -1056,14 +1125,17 @@ async fn file_sessions_are_independent() {
     assert_ne!(first, second);
     let mut paths = Vec::new();
     for upload_id in [&first, &second] {
-        let (status, stored) = put_local(&server, &jwt, upload_id, DOCUMENT).await;
+        let (status, stored) =
+            put_local(&server, FIXTURE_TENANT_SLUG, &jwt, upload_id, DOCUMENT).await;
         assert_eq!(status, StatusCode::OK, "{stored}");
-        let (status, completed) = upload_op(&server, &jwt, upload_id, "complete").await;
+        let (status, completed) =
+            upload_op(&server, FIXTURE_TENANT_SLUG, &jwt, upload_id, "complete").await;
         assert_eq!(status, StatusCode::OK, "{completed}");
         paths.push(completed["stored"]["storage_path"].clone());
     }
     assert_ne!(paths[0], paths[1]);
-    let (status, replayed) = upload_op(&server, &jwt, &first, "complete").await;
+    let (status, replayed) =
+        upload_op(&server, FIXTURE_TENANT_SLUG, &jwt, &first, "complete").await;
     assert_eq!(
         (status, &replayed["stored"]["storage_path"]),
         (StatusCode::OK, &paths[0]),
@@ -1084,15 +1156,16 @@ async fn file_sessions_are_independent() {
     let (status, kept) = plan_file(&server, &jwt, spaced).await;
     assert_eq!(status, StatusCode::OK, "{kept}");
     let (aborted, kept) = (planned_upload(&aborted), planned_upload(&kept));
-    let (status, response) = upload_op(&server, &jwt, &aborted, "abort").await;
+    let (status, response) = upload_op(&server, FIXTURE_TENANT_SLUG, &jwt, &aborted, "abort").await;
     assert_eq!(
         (status, &response["aborted"]),
         (StatusCode::OK, &json!(true)),
         "{response}"
     );
-    let (status, stored) = put_local(&server, &jwt, &kept, spaced).await;
+    let (status, stored) = put_local(&server, FIXTURE_TENANT_SLUG, &jwt, &kept, spaced).await;
     assert_eq!(status, StatusCode::OK, "{stored}");
-    let (status, completed) = upload_op(&server, &jwt, &kept, "complete").await;
+    let (status, completed) =
+        upload_op(&server, FIXTURE_TENANT_SLUG, &jwt, &kept, "complete").await;
     assert_eq!(status, StatusCode::OK, "{completed}");
     let (status, judged) =
         execute(&server, &jwt, document_request(&fixture, &document, spaced)).await;
@@ -1114,7 +1187,7 @@ async fn file_sessions_are_independent() {
             &server,
             &jwt,
             Method::POST,
-            "/v1/cards/upload/init",
+            "/v1/tenants/test-tenant-1/cards/upload/init",
             Some(&card_init),
         )
         .await;
@@ -1126,7 +1199,14 @@ async fn file_sessions_are_independent() {
                 .to_owned(),
         );
     }
-    let (status, replaced) = put_local(&server, &jwt, &card_uploads[0], DOCUMENT).await;
+    let (status, replaced) = put_local(
+        &server,
+        FIXTURE_TENANT_SLUG,
+        &jwt,
+        &card_uploads[0],
+        DOCUMENT,
+    )
+    .await;
     assert_eq!(
         (status, &replaced["code"]),
         (
@@ -1180,7 +1260,7 @@ async fn canonical_readback_does_not_read_payload_bytes() {
 
     server.flush_bifrost().await.expect("Scribe flushes");
     let uri = format!(
-        "/v1/verification/executions/{}",
+        "/v1/tenants/test-tenant-1/verification/executions/{}",
         judged["execution_id"].as_str().expect("id")
     );
     let (status, read) = get(&server, &jwt, &uri).await;
@@ -1243,7 +1323,8 @@ async fn file_reuse_requires_completed_file_inventory() {
     let (status, planned) = plan_file(&server, &jwt, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{planned}");
     let upload_id = planned_upload(&planned);
-    let (status, stored) = put_local(&server, &jwt, &upload_id, DOCUMENT).await;
+    let (status, stored) =
+        put_local(&server, FIXTURE_TENANT_SLUG, &jwt, &upload_id, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{stored}");
     let (status, replanned) = plan_file(&server, &jwt, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{replanned}");
@@ -1296,7 +1377,7 @@ async fn file_reuse_requires_completed_file_inventory() {
         .exchange_api_key(foreign.api_key().expect("foreign editor has an API key"))
         .await
         .expect("rootless exchange succeeds");
-    upload_file(&server, &foreign_jwt, DOCUMENT).await;
+    upload_file_in(&server, "vf-other", &foreign_jwt, DOCUMENT).await;
     let (status, home) = plan_file(&server, &jwt, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{home}");
     planned_upload(&home);
@@ -1314,7 +1395,7 @@ async fn file_reuse_requires_completed_file_inventory() {
         &server,
         &jwt,
         Method::POST,
-        "/v1/verification/evidence",
+        "/v1/tenants/test-tenant-1/verification/evidence",
         Some(&resized),
     )
     .await;
@@ -1382,8 +1463,14 @@ async fn file_upload_authority_and_validation_are_preserved() {
     let (status, planned) = plan_file(&server, &exact_jwt, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{planned}");
     let upload_id = planned_upload(&planned);
-    let (status, problem) =
-        upload_op(&server, &exact_jwt, &upload_id, "part-url?part_number=1").await;
+    let (status, problem) = upload_op(
+        &server,
+        FIXTURE_TENANT_SLUG,
+        &exact_jwt,
+        &upload_id,
+        "part-url?part_number=1",
+    )
+    .await;
     assert_ne!(
         status,
         StatusCode::FORBIDDEN,
@@ -1406,16 +1493,31 @@ async fn file_upload_authority_and_validation_are_preserved() {
             "WYRD_SPEC_413_PAYLOAD_TOO_LARGE",
         ),
     ] {
-        let (actual, problem) = put_local(&server, &exact_jwt, &upload_id, body).await;
+        let (actual, problem) =
+            put_local(&server, FIXTURE_TENANT_SLUG, &exact_jwt, &upload_id, body).await;
         assert_eq!(
             (actual, code(&problem)),
             (status, Some(expected.to_owned())),
             "{problem}"
         );
     }
-    let (status, stored) = put_local(&server, &exact_jwt, &upload_id, DOCUMENT).await;
+    let (status, stored) = put_local(
+        &server,
+        FIXTURE_TENANT_SLUG,
+        &exact_jwt,
+        &upload_id,
+        DOCUMENT,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{stored}");
-    let (status, completed) = upload_op(&server, &exact_jwt, &upload_id, "complete").await;
+    let (status, completed) = upload_op(
+        &server,
+        FIXTURE_TENANT_SLUG,
+        &exact_jwt,
+        &upload_id,
+        "complete",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{completed}");
     let (status, judged) = execute(
         &server,
@@ -1437,7 +1539,14 @@ async fn file_upload_authority_and_validation_are_preserved() {
     let (status, planned) = plan_file(&server, &exact_jwt, abandoned_bytes).await;
     assert_eq!(status, StatusCode::OK, "{planned}");
     let abandoned = planned_upload(&planned);
-    let (status, aborted) = upload_op(&server, &exact_jwt, &abandoned, "abort").await;
+    let (status, aborted) = upload_op(
+        &server,
+        FIXTURE_TENANT_SLUG,
+        &exact_jwt,
+        &abandoned,
+        "abort",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{aborted}");
 
     let card_init = json!({
@@ -1452,7 +1561,7 @@ async fn file_upload_authority_and_validation_are_preserved() {
         &server,
         &exact_jwt,
         Method::POST,
-        "/v1/cards/upload/init",
+        "/v1/tenants/test-tenant-1/cards/upload/init",
         Some(&card_init),
     )
     .await;
@@ -1467,7 +1576,7 @@ async fn file_upload_authority_and_validation_are_preserved() {
         &server,
         &editor_jwt,
         Method::POST,
-        "/v1/cards/upload/init",
+        "/v1/tenants/test-tenant-1/cards/upload/init",
         Some(&card_init),
     )
     .await;
@@ -1477,7 +1586,14 @@ async fn file_upload_authority_and_validation_are_preserved() {
         .expect("upload id")
         .to_owned();
     for action in ["complete", "abort"] {
-        let (status, problem) = upload_op(&server, &exact_jwt, &card_upload, action).await;
+        let (status, problem) = upload_op(
+            &server,
+            FIXTURE_TENANT_SLUG,
+            &exact_jwt,
+            &card_upload,
+            action,
+        )
+        .await;
         assert_eq!(
             (status, code(&problem)),
             (
@@ -1498,7 +1614,7 @@ async fn file_upload_authority_and_validation_are_preserved() {
         .await
         .expect("rootless exchange succeeds");
     let foreign_bytes: &[u8] = br#"{"answer":4}"#;
-    let (status, planned) = plan_file(&server, &foreign_jwt, foreign_bytes).await;
+    let (status, planned) = plan_file_in(&server, "ve-other", &foreign_jwt, foreign_bytes).await;
     assert_eq!(status, StatusCode::OK, "{planned}");
     let foreign_upload = planned_upload(&planned);
     for (upload, status, expected) in [
@@ -1513,7 +1629,8 @@ async fn file_upload_authority_and_validation_are_preserved() {
             "WYRD_STORAGE_400_INVALID_UPLOAD_ID",
         ),
     ] {
-        let (actual, problem) = upload_op(&server, &exact_jwt, upload, "complete").await;
+        let (actual, problem) =
+            upload_op(&server, FIXTURE_TENANT_SLUG, &exact_jwt, upload, "complete").await;
         assert_eq!(
             (actual, code(&problem)),
             (status, Some(expected.to_owned())),
@@ -1536,7 +1653,7 @@ async fn file_upload_authority_and_validation_are_preserved() {
             &server,
             &exact_jwt,
             Method::POST,
-            "/v1/verification/evidence",
+            "/v1/tenants/test-tenant-1/verification/evidence",
             Some(&json!({ "files": files })),
         )
         .await;
@@ -1580,10 +1697,24 @@ async fn file_upload_authority_and_validation_are_preserved() {
             Some("WYRD_PERMISSION_403_DENIED_RBAC".to_owned())
         )
     );
-    let (status, _) = put_local(&server, &outsider_jwt, &pending, abandoned_bytes).await;
+    let (status, _) = put_local(
+        &server,
+        FIXTURE_TENANT_SLUG,
+        &outsider_jwt,
+        &pending,
+        abandoned_bytes,
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     for action in ["part-url?part_number=1", "complete", "abort"] {
-        let (status, _) = upload_op(&server, &outsider_jwt, &pending, action).await;
+        let (status, _) = upload_op(
+            &server,
+            FIXTURE_TENANT_SLUG,
+            &outsider_jwt,
+            &pending,
+            action,
+        )
+        .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{action}");
     }
     let denied = vec![run_decision("denied")];
@@ -1629,8 +1760,11 @@ async fn status_reads_audit_their_decisions() {
     assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
     let execution = execution_id(&accepted);
     visible_execution(&server, &writer, execution).await;
-    let binding_uri = format!("/v1/verification/bindings/{}", fixture.ready_binding);
-    let execution_uri = format!("/v1/verification/executions/{execution}");
+    let binding_uri = format!(
+        "/v1/tenants/test-tenant-1/verification/bindings/{}",
+        fixture.ready_binding
+    );
+    let execution_uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
 
     let (reader, reader_jwt) = user(&server, "vr-status-reader", &["viewer"]).await;
     for uri in [&binding_uri, &execution_uri] {
@@ -1703,11 +1837,14 @@ async fn verification_state_is_tenant_isolated() {
         .expect("rootless exchange succeeds");
     let reads = [
         (
-            format!("/v1/verification/bindings/{}", fixture.ready_binding),
+            format!(
+                "/v1/tenants/vr-other/verification/bindings/{}",
+                fixture.ready_binding
+            ),
             "WYRD_VERIFICATION_404_BINDING_NOT_FOUND",
         ),
         (
-            format!("/v1/verification/executions/{execution}"),
+            format!("/v1/tenants/vr-other/verification/executions/{execution}"),
             "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND",
         ),
     ];
@@ -1719,7 +1856,7 @@ async fn verification_state_is_tenant_isolated() {
             "{uri}"
         );
     }
-    let (status, problem) = execute(&server, &foreign_jwt, body.to_string()).await;
+    let (status, problem) = execute_in(&server, "vr-other", &foreign_jwt, body.to_string()).await;
     assert_eq!(
         (status, problem["code"].as_str()),
         (
@@ -2415,8 +2552,8 @@ async fn system_writer_is_unreachable_through_public_principal_routes() {
     assert_eq!(system.get_version_num(), 7, "the SYSTEM id is UUIDv7");
     let (_, jwt) = user(&server, "vr-principal-admin", &["admin"]).await;
     let principal_missing = "WYRD_AUTH_404_PRINCIPAL_NOT_FOUND";
-    let credentials = format!("/v1/principals/{system}/credentials");
-    let revoke = format!("/v1/principals/{system}/revoke");
+    let credentials = format!("/v1/tenants/test-tenant-1/principals/{system}/credentials");
+    let revoke = format!("/v1/tenants/test-tenant-1/principals/{system}/revoke");
     let attempts = [
         (Method::GET, credentials.clone(), None, principal_missing),
         (Method::POST, credentials.clone(), None, principal_missing),
@@ -2519,7 +2656,7 @@ fn judged(response_format: &Value, native: bool) -> Value {
     })
 }
 
-/// Register one Verifier named `name` with `spec` through `POST /v1/cards`
+/// Register one Verifier named `name` with `spec` through `POST /v1/tenants/{tenantKey}/cards`
 /// as `jwt`.
 ///
 /// # Panics
@@ -2538,7 +2675,7 @@ async fn declare_verifier(
     post(
         server,
         jwt,
-        "/v1/cards",
+        "/v1/tenants/test-tenant-1/cards",
         body.to_string(),
         Some(&format!("vr-declare-{name}")),
     )
@@ -2629,7 +2766,12 @@ async fn verdict_declarations_validate_before_persistence() {
             problem.to_string().contains("response_format"),
             "{name} names the field: {problem}"
         );
-        let (status, _) = get(&server, &jwt, &format!("/v1/cards/Verifier/{name}/latest")).await;
+        let (status, _) = get(
+            &server,
+            &jwt,
+            &format!("/v1/tenants/test-tenant-1/cards/Verifier/{name}/latest"),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{name} was not persisted");
     }
     for (name, spec) in [
@@ -2642,7 +2784,12 @@ async fn verdict_declarations_validate_before_persistence() {
     ] {
         let (status, body) = declare_verifier(&server, &jwt, name, &spec).await;
         assert!(status.is_success(), "{name}: {status} {body}");
-        let (status, card) = get(&server, &jwt, &format!("/v1/cards/Verifier/{name}/latest")).await;
+        let (status, card) = get(
+            &server,
+            &jwt,
+            &format!("/v1/tenants/test-tenant-1/cards/Verifier/{name}/latest"),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{name}: {card}");
     }
     server.shutdown().await.expect("test server shuts down");
@@ -2674,7 +2821,7 @@ fn selecting(tools: &[&str], check: bool) -> Value {
     })
 }
 
-/// `POST /v1/cards` refuses each invalid Agent tool selection as a stable
+/// `POST /v1/tenants/{tenantKey}/cards` refuses each invalid Agent tool selection as a stable
 /// validation problem with its `agent_tools` rule before persistence: an
 /// unknown tool, the provider-facing spelling of a built-in, a repeated
 /// tool, and `publish` on a requirement check. A step selecting the new
@@ -2727,7 +2874,12 @@ async fn agent_tool_selections_validate_before_persistence() {
                 .is_some_and(|detail| detail.contains(reason)),
             "{name}: {problem}"
         );
-        let (status, _) = get(&server, &jwt, &format!("/v1/cards/Verifier/{name}/latest")).await;
+        let (status, _) = get(
+            &server,
+            &jwt,
+            &format!("/v1/tenants/test-tenant-1/cards/Verifier/{name}/latest"),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{name} was not persisted");
     }
     let (status, body) = declare_verifier(
@@ -2738,7 +2890,12 @@ async fn agent_tool_selections_validate_before_persistence() {
     )
     .await;
     assert!(status.is_success(), "{status} {body}");
-    let (status, card) = get(&server, &jwt, "/v1/cards/Verifier/vr-drafting-agent/latest").await;
+    let (status, card) = get(
+        &server,
+        &jwt,
+        "/v1/tenants/test-tenant-1/cards/Verifier/vr-drafting-agent/latest",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{card}");
     assert!(
         card.to_string()
@@ -2786,11 +2943,11 @@ async fn custom_verdict_data_is_tenant_isolated() {
         .exchange_api_key(foreign.api_key().expect("foreign admin has an API key"))
         .await
         .expect("rootless exchange succeeds");
-    let (status, problem) = execute(&server, &foreign_jwt, body.to_string()).await;
+    let (status, problem) = execute_in(&server, "vr-other", &foreign_jwt, body.to_string()).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
     assert!(!problem.to_string().contains("score"), "{problem}");
     let uri = format!(
-        "/v1/verification/executions/{}",
+        "/v1/tenants/vr-other/verification/executions/{}",
         result["execution_id"].as_str().expect("id")
     );
     let (status, problem) = get(&server, &foreign_jwt, &uri).await;
@@ -2886,7 +3043,9 @@ async fn local_publication_downloads_redeem_under_verifier_read() {
         ("report", "attempt=1", b"# Report\n".as_slice()),
         ("tree", "attempt=1&path=nested%2Fb.md", b"beta".as_slice()),
     ] {
-        let publication = format!("/v1/verification/executions/{id}/publications/draft/{name}");
+        let publication = format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{id}/publications/draft/{name}"
+        );
         for allowed in [&exact, &both] {
             let (status, plan) = post(
                 &server,
@@ -3026,7 +3185,7 @@ fn compacted(details: &Value) -> Value {
 /// # Panics
 /// Panics when the result never becomes visible or the details read fails.
 async fn visible_details(server: &WyrdTestServer, jwt: &str, execution: &str) -> Value {
-    let uri = format!("/v1/verification/executions/{execution}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {
         let (status, state) = get(server, jwt, &uri).await;
@@ -3096,7 +3255,7 @@ async fn details_preserve_retained_execution_evidence() {
         let (_, state) = get(
             &server,
             &jwt,
-            &format!("/v1/verification/executions/{execution}"),
+            &format!("/v1/tenants/test-tenant-1/verification/executions/{execution}"),
         )
         .await;
         assert_eq!(compacted(&details), state["result"], "{execution}");
@@ -3125,7 +3284,7 @@ async fn details_preserve_retained_execution_evidence() {
         let (status, again) = get(
             &server,
             &jwt,
-            &format!("/v1/verification/executions/{execution}/details"),
+            &format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/details"),
         )
         .await;
         assert_eq!((status, &again), (StatusCode::OK, &details));
@@ -3179,7 +3338,7 @@ async fn details_report_absence_when_retained_records_are_missing() {
     let state = visible_execution(&server, &jwt, queued).await;
     assert_eq!(state["status"], "pending", "{state}");
     assert_eq!(state.get("result"), None, "{state}");
-    let details = format!("/v1/verification/executions/{queued}/details");
+    let details = format!("/v1/tenants/test-tenant-1/verification/executions/{queued}/details");
     not_found("queued", &get(&server, &jwt, &details).await);
 
     let pool = server
@@ -3217,7 +3376,7 @@ async fn details_report_absence_when_retained_records_are_missing() {
         "{direct}"
     );
     let direct_id = direct["execution_id"].as_str().expect("id").to_owned();
-    let uri = format!("/v1/verification/executions/{direct_id}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{direct_id}");
     not_found(
         "unrecorded",
         &get(&server, &jwt, &format!("{uri}/details")).await,
@@ -3263,13 +3422,13 @@ async fn details_preserve_visibility_and_read_authority() {
     let execution = judged["execution_id"].as_str().expect("id").to_owned();
     server.flush_bifrost().await.expect("Scribe flushes");
     let details = visible_details(&server, &writer, &execution).await;
-    let uri = format!("/v1/verification/executions/{execution}/details");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/details");
 
     let (status, unknown) = get(
         &server,
         &writer,
         &format!(
-            "/v1/verification/executions/{}/details",
+            "/v1/tenants/test-tenant-1/verification/executions/{}/details",
             ExecutionId::new_v7()
         ),
     )
@@ -3305,7 +3464,7 @@ async fn details_preserve_visibility_and_read_authority() {
         let (status_read, refused) = get(
             &server,
             &jwt,
-            &format!("/v1/verification/executions/{execution}"),
+            &format!("/v1/tenants/test-tenant-1/verification/executions/{execution}"),
         )
         .await;
         assert_eq!(
@@ -3337,7 +3496,8 @@ async fn details_preserve_visibility_and_read_authority() {
         .exchange_api_key(foreign.api_key().expect("foreign admin has an API key"))
         .await
         .expect("rootless exchange succeeds");
-    let (status, problem) = get(&server, &foreign_jwt, &uri).await;
+    let foreign_uri = uri.replacen("/test-tenant-1/", "/vr-other/", 1);
+    let (status, problem) = get(&server, &foreign_jwt, &foreign_uri).await;
     assert_eq!(
         (status, problem["code"].as_str()),
         (
@@ -3466,7 +3626,7 @@ async fn direct_target_runs_only_direct_work() {
         &post(
             &server,
             &jwt,
-            &format!("/v1/verification/executions/{unknown}/cancel"),
+            &format!("/v1/tenants/test-tenant-1/verification/executions/{unknown}/cancel"),
             "{}".to_owned(),
             None,
         )
@@ -3547,7 +3707,7 @@ async fn bifrost_targets_refuse_all_verifier_work() {
             "inputs": { "answer": { "kind": "json", "value": 1 } }
         });
         let unknown = Uuid::now_v7();
-        let cancel = format!("/v1/verification/executions/{unknown}/cancel");
+        let cancel = format!("/v1/tenants/test-tenant-1/verification/executions/{unknown}/cancel");
 
         assert_wrong_target_http(name, &execute(&server, &jwt, body.to_string()).await);
         assert_wrong_target_http(name, &enqueue(&server, &jwt, &body, None).await);
@@ -3675,9 +3835,17 @@ async fn input_file_downloads_enforce_parent_authority_and_return_exact_bytes() 
     let (status, planned) = plan_file(&server, &editor, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{planned}");
     let upload_id = planned_upload(&planned);
-    let (status, stored) = put_local(&server, &editor, &upload_id, DOCUMENT).await;
+    let (status, stored) =
+        put_local(&server, FIXTURE_TENANT_SLUG, &editor, &upload_id, DOCUMENT).await;
     assert_eq!(status, StatusCode::OK, "{stored}");
-    let (status, completed) = upload_op(&server, &editor, &upload_id, "complete").await;
+    let (status, completed) = upload_op(
+        &server,
+        FIXTURE_TENANT_SLUG,
+        &editor,
+        &upload_id,
+        "complete",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{completed}");
 
     let (status, judged) = execute(

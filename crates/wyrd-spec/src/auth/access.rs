@@ -178,13 +178,13 @@ pub struct RoleView {
     pub member_count: u64,
 }
 
-/// Roles returned per page of `GET /v1/access/roles`.
+/// Roles returned per page of `GET /v1/tenants/{tenantKey}/access/roles`.
 pub const ROLE_PAGE_SIZE: usize = 50;
 
-/// Grants returned per page of `GET /v1/principals/{id}/access`.
+/// Grants returned per page of `GET /v1/tenants/{tenantKey}/principals/{id}/access`.
 pub const ACCESS_GRANT_PAGE_SIZE: usize = 50;
 
-/// Which roles `GET /v1/access/roles` returns: a name-ordered page, a page
+/// Which roles `GET /v1/tenants/{tenantKey}/access/roles` returns: a name-ordered page, a page
 /// of names starting with `q`, or exactly the role `name`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
@@ -231,7 +231,7 @@ pub struct AccessCounts {
     pub roles: u64,
 }
 
-/// Which page of an account's grants `GET /v1/principals/{id}/access`
+/// Which page of an account's grants `GET /v1/tenants/{tenantKey}/principals/{id}/access`
 /// returns.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::IntoParams))]

@@ -305,7 +305,9 @@ mod pg_tests {
             .await
             .expect("the key exchanges");
         let status: Value = reqwest::Client::new()
-            .get(format!("{base}/v1/verification/bindings/{binding}"))
+            .get(format!(
+                "{base}/v1/tenants/test-tenant-1/verification/bindings/{binding}"
+            ))
             .header("x-wyrd-access-token", format!("Bearer {token}"))
             .send()
             .await
@@ -452,7 +454,9 @@ mod pg_tests {
                 .await
                 .expect("the key exchanges");
             let status: Value = reqwest::Client::new()
-                .get(format!("{base}/v1/verification/bindings/{binding}"))
+                .get(format!(
+                    "{base}/v1/tenants/test-tenant-1/verification/bindings/{binding}"
+                ))
                 .header("x-wyrd-access-token", format!("Bearer {token}"))
                 .send()
                 .await

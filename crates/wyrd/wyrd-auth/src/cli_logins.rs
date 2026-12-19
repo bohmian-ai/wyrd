@@ -26,7 +26,7 @@ use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{
     AbsoluteUrl, Attribution, DeviceAuthorization, LoginInitiation, OAuthClientId, PrincipalId,
-    PrincipalKindTag, SecretBearer, Sha256Hex, TokenResponse,
+    PrincipalKindTag, SecretBearer, Sha256Hex,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantSlug;
@@ -41,7 +41,7 @@ use wyrd_sql::row_types::auth::{HumanLoginAnchor, HumanSessionBinding};
 use crate::audit::{auth_event, auth_failure_code, principal_event, principal_kind_tag};
 use crate::connections::HumanConnections;
 use crate::error::store_error;
-use crate::issuance::TenantTokenIssuer;
+use crate::issuance::{ExchangedToken, TenantTokenIssuer};
 use crate::login::login_unavailable;
 use crate::refresh::tenant_from_refresh_jwt;
 use wyrd_auth_issue::hash_secret;
@@ -302,7 +302,8 @@ impl CliLogins {
     /// ([`TenantTokenIssuer::issue_human_session`], with its canonical
     /// token-exchange audit), appends one allowed `auth.device_code.grant`
     /// audit event for the User, and commits, so a second poll finds nothing
-    /// and the session is issued exactly once.
+    /// and the session is issued exactly once. The caller names the session's
+    /// route key in the wire response.
     ///
     /// # Errors
     /// Returns [`WyrdError::DeviceAuthorization`] with `details.error`
@@ -317,7 +318,7 @@ impl CliLogins {
         &self,
         device_code: &SecretBearer,
         request_id: &str,
-    ) -> Result<TokenResponse, WyrdError> {
+    ) -> Result<ExchangedToken, WyrdError> {
         let tenant = device_code
             .expose()
             .split_once('.')
@@ -352,7 +353,7 @@ impl CliLogins {
         tenant: DataTenantId,
         device_code: &SecretBearer,
         request_id: &str,
-    ) -> Result<TokenResponse, WyrdError> {
+    ) -> Result<ExchangedToken, WyrdError> {
         let mut conn = self
             .connections
             .postgres()
@@ -421,7 +422,7 @@ impl CliLogins {
         );
         conn.commit().await.map_err(store_error)?;
         self.issuer.audit().stage(tenant, event);
-        Ok(session.into_response())
+        Ok(session)
     }
 
     /// Revoke the login `refresh_token` belongs to for the authenticated
@@ -953,10 +954,7 @@ mod pg_tests {
             .expect("the approved code redeems");
         assert!(session.refresh_token.is_some());
         let claims = verifier()
-            .verify(
-                &SecretString::from(session.access_token.expose().to_owned()),
-                &tenant,
-            )
+            .verify(&session.access_token, &tenant)
             .expect("the access token verifies");
         assert_eq!(claims.principal.id, PrincipalId::new(user));
         assert_eq!(refresh_rows().await, 1);

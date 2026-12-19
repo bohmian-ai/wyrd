@@ -1,7 +1,7 @@
 //! Tenant-admin CRUD contracts for trusted OIDC issuers and workload bindings.
 //!
 //! These are the public HTTP request/response shapes for
-//! `POST/GET/DELETE /v1/admin/trusted-issuers` and `/v1/admin/workload-bindings`.
+//! `POST/GET/DELETE /v1/tenants/{tenantKey}/admin/trusted-issuers` and `/v1/tenants/{tenantKey}/admin/workload-bindings`.
 //! They are plain data: every mapping to or from the server-side domain and
 //! row types lives in `wyrd-server`, so this module stays pure contract and is
 //! reusable by the CLI and SDK without depending on the server.
@@ -61,7 +61,7 @@ pub enum IssuerTokenPolicy {
     Workload,
 }
 
-/// `POST /v1/admin/trusted-issuers` body.
+/// `POST /v1/tenants/{tenantKey}/admin/trusted-issuers` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -98,7 +98,7 @@ pub struct CreateTrustedIssuerRequest {
     pub jwks_ttl_secs: Option<u64>,
 }
 
-/// `PUT /v1/admin/trusted-issuers/client-secret` body: the replacement client
+/// `PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret` body: the replacement client
 /// secret for a `SecretBasic` or `SecretPost` issuer.
 ///
 /// A [`SecretBearer`]: redacted in `Debug` and write-only in the schema.
@@ -137,7 +137,7 @@ pub struct TrustedIssuerView {
     pub default_roles: Vec<String>,
 }
 
-/// Query of `GET /v1/admin/trusted-issuers`: issuer-keyed paging and an
+/// Query of `GET /v1/tenants/{tenantKey}/admin/trusted-issuers`: issuer-keyed paging and an
 /// optional filter to issuers that hold a client secret. Without `limit`
 /// every matching issuer is listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -171,7 +171,7 @@ pub struct TrustedIssuerPage {
     pub next: Option<String>,
 }
 
-/// `POST /v1/admin/workload-bindings` body.
+/// `POST /v1/tenants/{tenantKey}/admin/workload-bindings` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]

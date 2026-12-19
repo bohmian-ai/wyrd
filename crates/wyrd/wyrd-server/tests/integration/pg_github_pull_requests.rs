@@ -220,7 +220,7 @@ impl Deployment {
         let body = serde_json::to_value(input.to_declare_card_request()).expect("serializes");
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/v1/cards")
+            .uri("/v1/tenants/test-tenant-1/cards")
             .header(header::CONTENT_TYPE, "application/json")
             .header("Idempotency-Key", key)
             .body(Body::from(body.to_string()))
@@ -472,7 +472,9 @@ impl Deployment {
     /// Panics when the read fails.
     pub(crate) async fn status(&self, execution: Uuid) -> Value {
         let request = Request::builder()
-            .uri(format!("/v1/verification/executions/{execution}"))
+            .uri(format!(
+                "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+            ))
             .body(Body::empty())
             .expect("request builds");
         let response = self
@@ -623,6 +625,7 @@ pub(super) async fn install(
         .await
         .expect("administrator bootstraps");
     let api_key = admin.api_key().expect("a machine principal").clone();
+    mock.set_installing_tenant(slug);
     let mut browser = GithubBrowser::sign_in(
         server.base_url().expect("bound"),
         slug,
@@ -1317,7 +1320,7 @@ impl Deployment {
         for key in 0..64 {
             let request = Request::builder()
                 .method(Method::POST)
-                .uri("/v1/verification/enqueue")
+                .uri("/v1/tenants/test-tenant-1/verification/enqueue")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("Idempotency-Key", format!("held-history-{key}"))
                 .body(Body::from(body.clone()))
@@ -1851,7 +1854,7 @@ async fn suspension_disconnect_and_ineligible_pull_requests_owe_no_work() {
         .server
         .oneshot_authenticated(
             &jwt,
-            Request::delete("/v1/integrations/github")
+            Request::delete("/v1/tenants/test-tenant-1/integrations/github")
                 .body(Body::empty())
                 .expect("request builds"),
         )
@@ -2259,7 +2262,7 @@ async fn a_disconnect_during_a_pull_request_read_admits_nothing() {
         .server
         .oneshot_authenticated(
             &jwt,
-            Request::delete("/v1/integrations/github")
+            Request::delete("/v1/tenants/test-tenant-1/integrations/github")
                 .body(Body::empty())
                 .expect("request builds"),
         )
@@ -2433,7 +2436,7 @@ async fn pull_request_inspection_requires_repository_read() {
     };
     let verifier_only = jwt("pr-verifier-only", "pr_verifier_only").await;
     let both = jwt("pr-verifier-and-repository", "pr_verifier_and_repository").await;
-    let status = format!("/v1/verification/executions/{execution}");
+    let status = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let invocations = format!("{status}/invocations");
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
@@ -2556,7 +2559,8 @@ async fn pull_request_inspection_requires_repository_read() {
     else {
         panic!("user bootstrap returned a non-user principal");
     };
-    let (code, body) = read_as(&deployment, &foreign, &status).await;
+    let elsewhere = status.replacen("/test-tenant-1/", "/pr-foreign/", 1);
+    let (code, body) = read_as(&deployment, &foreign, &elsewhere).await;
     assert_eq!(code, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
 }
@@ -2907,7 +2911,7 @@ impl Deployment {
     pub(crate) async fn review_once(&self, number: u64, key: &str) -> (StatusCode, Value) {
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/v1/integrations/github/pull-requests/reviews")
+            .uri("/v1/tenants/test-tenant-1/integrations/github/pull-requests/reviews")
             .header(header::CONTENT_TYPE, "application/json")
             .header("Idempotency-Key", key)
             .body(Body::from(
@@ -3649,7 +3653,9 @@ async fn retained_reads_resolve_current_and_history_membership() {
                 .oneshot_authenticated(
                     &jwt,
                     Request::builder()
-                        .uri(format!("/v1/verification/executions/{execution}"))
+                        .uri(format!(
+                            "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+                        ))
                         .body(Body::empty())
                         .expect("request builds"),
                 )
@@ -3727,13 +3733,9 @@ async fn a_lost_review_set_superseded_before_its_retry_is_still_retained() {
         .expect("Scribe stalls");
     let lost = {
         let url = format!(
-            "{}v1/integrations/github/pull-requests/reviews",
-            server
-                .base_url()
-                .expect("bound")
-                .trim_end_matches('/')
-                .to_owned()
-                + "/"
+            "{}/v1/tenants/{}/integrations/github/pull-requests/reviews",
+            server.base_url().expect("bound").trim_end_matches('/'),
+            server.pg_fixture().tenant_slug(),
         );
         let body = GithubPullRequestReviewRequest {
             host: mock.host(),

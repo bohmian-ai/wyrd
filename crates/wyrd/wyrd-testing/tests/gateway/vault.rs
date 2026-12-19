@@ -256,7 +256,10 @@ impl VaultJourney {
     /// Panics when the request cannot be sent.
     async fn put(&self, route: &str, body: Value) -> reqwest::Response {
         self.http
-            .put(format!("{}/v1/admin/gateway/{route}", self.base))
+            .put(format!(
+                "{}/v1/tenants/test-tenant-1/admin/gateway/{route}",
+                self.base
+            ))
             .header("x-wyrd-access-token", format!("Bearer {}", self.admin))
             .json(&body)
             .send()

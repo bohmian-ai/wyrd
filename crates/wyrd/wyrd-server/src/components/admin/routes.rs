@@ -1,8 +1,8 @@
 //! Tenant-admin CRUD for trusted OIDC issuers and workload bindings.
 //!
 //! These routes are the authoring control plane for the cloud-issuer trust
-//! store: `POST/GET/DELETE /v1/admin/trusted-issuers` and
-//! `/v1/admin/workload-bindings`. Every mutation is permission-gated
+//! store: `POST/GET/DELETE /v1/tenants/{tenantKey}/admin/trusted-issuers` and
+//! `/v1/tenants/{tenantKey}/admin/workload-bindings`. Every mutation is permission-gated
 //! (`service_accounts:write`) and writes through a [`TenantConn`] on the
 //! RLS-scoped tenant pool, so Postgres row-level security is the load-bearing
 //! tenant boundary — no per-query tenant filtering.
@@ -255,7 +255,7 @@ struct BindingFilter {
 // Handlers — trusted issuers
 // --------------------------------------------------------------------------
 
-/// `POST /v1/admin/trusted-issuers` — register a trusted OIDC issuer for the
+/// `POST /v1/tenants/{tenantKey}/admin/trusted-issuers` — register a trusted OIDC issuer for the
 /// caller's tenant.
 ///
 /// Gated on `service_accounts:write`. Resolves OIDC discovery once to fill
@@ -362,7 +362,7 @@ async fn create_trusted_issuer(
     Ok(Json(trusted_issuer_view_from_write(&write)?))
 }
 
-/// `GET /v1/admin/trusted-issuers` — list the caller tenant's trusted issuers as
+/// `GET /v1/tenants/{tenantKey}/admin/trusted-issuers` — list the caller tenant's trusted issuers as
 /// redacted [`TrustedIssuerView`]s in issuer order: every issuer, or one page
 /// when `limit` is given, optionally only those holding a client secret.
 /// Gated on `service_accounts:write`; no discovery or secret ever leaves the
@@ -436,7 +436,7 @@ async fn list_trusted_issuers(
     Ok(Json(TrustedIssuerPage { issuers, next }))
 }
 
-/// `DELETE /v1/admin/trusted-issuers?issuer=&cascade=` — remove one issuer.
+/// `DELETE /v1/tenants/{tenantKey}/admin/trusted-issuers?issuer=&cascade=` — remove one issuer.
 ///
 /// Gated on `service_accounts:write`. With `cascade=true` the referencing
 /// workload bindings are deleted first so the FK `ON DELETE RESTRICT` does not
@@ -518,7 +518,7 @@ async fn delete_trusted_issuer_route(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /v1/admin/trusted-issuers/renew-encryption?issuer=` — reseal a
+/// `POST /v1/tenants/{tenantKey}/admin/trusted-issuers/renew-encryption?issuer=` — reseal a
 /// trusted issuer's unchanged client secret under a fresh data key.
 ///
 /// Gated on `service_accounts:write`. The envelope is read in one short
@@ -612,7 +612,7 @@ async fn renew_trusted_issuer_encryption(
     trusted_issuer_view_from_row(row.into()).map(Json)
 }
 
-/// `PUT /v1/admin/trusted-issuers/client-secret?issuer=` — replace a
+/// `PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret?issuer=` — replace a
 /// `SecretBasic` or `SecretPost` issuer's client secret in place.
 ///
 /// Gated on `service_accounts:write`. The issuer row is read in one short
@@ -723,7 +723,7 @@ async fn replace_trusted_issuer_secret(
 // Handlers — workload bindings
 // --------------------------------------------------------------------------
 
-/// `POST /v1/admin/workload-bindings` — bind a workload identity
+/// `POST /v1/tenants/{tenantKey}/admin/workload-bindings` — bind a workload identity
 /// `(issuer, subject, audience)` to an active stable Service account and an
 /// optional pinned default root.
 ///
@@ -818,7 +818,7 @@ async fn create_workload_binding(
     }))
 }
 
-/// `GET /v1/admin/workload-bindings?issuer=&subject=` — list the caller tenant's
+/// `GET /v1/tenants/{tenantKey}/admin/workload-bindings?issuer=&subject=` — list the caller tenant's
 /// workload bindings, optionally filtered by exact issuer and/or subject. Gated
 /// on `service_accounts:write`. The issuer filter is normalized to the stored
 /// form so a trailing slash does not silently miss.
@@ -885,7 +885,7 @@ async fn list_workload_bindings(
     Ok(Json(views))
 }
 
-/// `DELETE /v1/admin/workload-bindings?issuer=&subject=` — remove one binding
+/// `DELETE /v1/tenants/{tenantKey}/admin/workload-bindings?issuer=&subject=` — remove one binding
 /// addressed by `(issuer, subject)`. Gated on `service_accounts:write`. A missing
 /// binding is a `404`. Returns `204 No Content`.
 ///
@@ -2612,7 +2612,10 @@ mod pg_tests {
         let error = crate::auth::revoke::revoke_principal(
             State(state.clone()),
             writer(tenant),
-            Ok(axum::extract::Path(PrincipalId::new(uuid::Uuid::new_v4()))),
+            Ok(axum::extract::Path((
+                serde::de::IgnoredAny,
+                PrincipalId::new(uuid::Uuid::new_v4()),
+            ))),
             Json(wyrd_spec::auth::RevokePrincipalRequest {
                 principal_kind: wyrd_spec::auth::PrincipalKindTag::Service,
                 reason: "key rotation".to_owned(),

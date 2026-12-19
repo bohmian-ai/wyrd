@@ -54,9 +54,11 @@ pub struct ClientConfig {
     /// a workload token's exchange asks for, ahead of an ambient
     /// `WYRD_TENANT`. Without it, the newest saved login for this server is
     /// used; with it, a server whose saved logins all belong to other tenants
-    /// is refused with `WYRD_CLIENT_401_SAVED_LOGIN_UNUSABLE`. A bearer or API
-    /// key already names its tenant, so resolving one beside a selector is
-    /// refused.
+    /// is refused with `WYRD_CLIENT_401_SAVED_LOGIN_UNUSABLE`. Beside an
+    /// already-issued access token it is the token's route key, so the client
+    /// skips discovery; the server refuses a key that is not the token's own.
+    /// An API key already names its tenant, so resolving one beside a
+    /// selector is refused.
     pub tenant: Option<String>,
     /// Token cache mode.
     pub token_cache: TokenCacheMode,
@@ -87,8 +89,8 @@ impl ClientConfig {
     ///
     /// - `WYRD_SERVER_URL` overrides the HTTP base URL (default:
     ///   `http://localhost:8080`).
-    /// - `WYRD_GRPC_URL` overrides the gRPC endpoint (default: the server
-    ///   URL's scheme and host on the public gRPC port `50051`).
+    /// - `WYRD_GRPC_URL` overrides the gRPC endpoint (default: derived from
+    ///   the server URL by [`grpc_endpoint_for`]).
     ///
     /// The [`ClientConfig::credential`] field is left `None`; set it
     /// explicitly after construction to make it the highest-priority
@@ -209,14 +211,15 @@ impl ClientConfig {
     /// A `credentials.toml` that is unsafe or corrupt, or a selected tenant
     /// with no saved login when the server has others, fails here instead of
     /// falling through to the floor, so a person's selection is never
-    /// silently replaced by another identity. A tenant selector beside
-    /// a bearer or API key (tiers 1, 2, 4, and 6) is refused rather than
-    /// ignored, because that credential already names its tenant.
+    /// silently replaced by another identity. A tenant selector beside an API
+    /// key (tiers 1, 4, and 6) is refused rather than ignored, because the
+    /// key already names its tenant; beside an access token it is the
+    /// token's route key.
     ///
     /// # Errors
     /// Returns [`WyrdClientError::SavedLogin`] for the saved-login refusals
     /// above, [`WyrdClientError::Config`] for an unparsable server URL or a
-    /// tenant selector beside a bearer or API key, and
+    /// tenant selector beside an API key, and
     /// [`WyrdClientError::NoCredentials`] when no tier yields a credential.
     pub fn resolve_credential(&self) -> Result<ResolvedCredential, WyrdClientError> {
         let mut chain = CredentialChain::default();
@@ -242,31 +245,30 @@ impl ClientConfig {
         self.refuse_selector(CredentialChain::credentials_file(&self.environment).resolve()?)
     }
 
-    /// Pass `credential` through unless it is a bearer or API key resolved
-    /// beside a non-empty tenant selector.
+    /// Pass `credential` through unless it is an API key resolved beside a
+    /// non-empty tenant selector.
     ///
-    /// Such a credential is bound to its tenant by the server, so the
-    /// selector could only be ignored or contradicted; refusing keeps a
-    /// person's selection from silently meaning nothing.
+    /// A key is bound to its tenant by the server, so the selector could only
+    /// be ignored or contradicted; refusing keeps a person's selection from
+    /// silently meaning nothing. A bearer keeps the selector as its route
+    /// key, which the server checks against the token on every request.
     ///
     /// # Errors
-    /// Returns [`WyrdClientError::Config`] on field `tenant` for a bearer or
-    /// API key with a selector set.
+    /// Returns [`WyrdClientError::Config`] on field `tenant` for an API key
+    /// with a selector set.
     fn refuse_selector(
         &self,
         credential: ResolvedCredential,
     ) -> Result<ResolvedCredential, WyrdClientError> {
         let selector = self.tenant.as_deref().filter(|tenant| !tenant.is_empty());
         match (&credential, selector) {
-            (ResolvedCredential::BearerToken(_) | ResolvedCredential::ApiKey(_), Some(tenant)) => {
-                Err(WyrdClientError::Config {
-                    field: "tenant".to_owned(),
-                    reason: format!(
-                        "this credential already names its tenant; remove the tenant selector \
+            (ResolvedCredential::ApiKey(_), Some(tenant)) => Err(WyrdClientError::Config {
+                field: "tenant".to_owned(),
+                reason: format!(
+                    "this credential already names its tenant; remove the tenant selector \
                          {tenant} (client tenant option, client.tenant, or WYRD_TENANT)"
-                    ),
-                })
-            }
+                ),
+            }),
             _ => Ok(credential),
         }
     }

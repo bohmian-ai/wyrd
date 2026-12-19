@@ -76,7 +76,7 @@ impl FindingAssessment {
     }
 }
 
-/// `PUT /v1/verification/executions/{execution_id}/feedback` body: the
+/// `PUT /v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback` body: the
 /// caller's own assessment of one finding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -141,7 +141,7 @@ pub struct FindingFeedback {
     pub updated_at: DateTime<Utc>,
 }
 
-/// `GET /v1/verification/executions/{execution_id}/feedback` query.
+/// `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback` query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::IntoParams, utoipa::ToSchema))]
 #[cfg_attr(feature = "server", into_params(parameter_in = Query))]

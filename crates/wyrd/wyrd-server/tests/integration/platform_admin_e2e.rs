@@ -568,7 +568,7 @@ async fn the_two_control_planes_cannot_reach_each_other() {
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri("/v1/cards")
+                .uri("/v1/tenants/test-tenant-1/cards")
                 .header(WYRD_ACCESS_TOKEN_HEADER, format!("Bearer {session}"))
                 .body(Body::empty())
                 .expect("request builds"),
@@ -847,7 +847,7 @@ async fn a_tenant_rotates_an_automation_credential_without_an_outage() {
             &admin,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/rotating/principals",
                 Some(json!({ "name": "ci-runner", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -871,7 +871,7 @@ async fn a_tenant_rotates_an_automation_credential_without_an_outage() {
             &admin,
             tenant_request(
                 Method::POST,
-                &format!("/v1/principals/{principal_id}/credentials"),
+                &format!("/v1/tenants/rotating/principals/{principal_id}/credentials"),
                 None,
             ),
         )
@@ -901,7 +901,7 @@ async fn a_tenant_rotates_an_automation_credential_without_an_outage() {
             &admin,
             tenant_request(
                 Method::GET,
-                &format!("/v1/principals/{principal_id}/credentials"),
+                &format!("/v1/tenants/rotating/principals/{principal_id}/credentials"),
                 None,
             ),
         )
@@ -934,7 +934,10 @@ async fn a_tenant_rotates_an_automation_credential_without_an_outage() {
         .await
         .expect("the original credential still mints a token");
     let resp = srv
-        .oneshot_authenticated(&live_token, tenant_request(Method::GET, "/v1/cards", None))
+        .oneshot_authenticated(
+            &live_token,
+            tenant_request(Method::GET, "/v1/tenants/rotating/cards", None),
+        )
         .await
         .expect("cards route responds");
     assert_eq!(
@@ -948,7 +951,7 @@ async fn a_tenant_rotates_an_automation_credential_without_an_outage() {
             &admin,
             tenant_request(
                 Method::DELETE,
-                &format!("/v1/principals/{principal_id}/credentials/{first_id}"),
+                &format!("/v1/tenants/rotating/principals/{principal_id}/credentials/{first_id}"),
                 None,
             ),
         )
@@ -962,7 +965,10 @@ async fn a_tenant_rotates_an_automation_credential_without_an_outage() {
         "the retired credential mints no further token"
     );
     let resp = srv
-        .oneshot_authenticated(&live_token, tenant_request(Method::GET, "/v1/cards", None))
+        .oneshot_authenticated(
+            &live_token,
+            tenant_request(Method::GET, "/v1/tenants/rotating/cards", None),
+        )
         .await
         .expect("cards route responds");
     assert_eq!(
@@ -974,7 +980,10 @@ async fn a_tenant_rotates_an_automation_credential_without_an_outage() {
         .await
         .expect("the principal's other credential still authenticates, so rotation has no gap");
     let resp = srv
-        .oneshot_authenticated(&surviving, tenant_request(Method::GET, "/v1/cards", None))
+        .oneshot_authenticated(
+            &surviving,
+            tenant_request(Method::GET, "/v1/tenants/rotating/cards", None),
+        )
         .await
         .expect("cards route responds");
     assert_eq!(
@@ -1001,7 +1010,7 @@ async fn replaying_a_revoke_does_not_disturb_the_surviving_credential() {
             &admin,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/replayed/principals",
                 Some(json!({ "name": "ci-runner", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -1016,7 +1025,7 @@ async fn replaying_a_revoke_does_not_disturb_the_surviving_credential() {
             &admin,
             tenant_request(
                 Method::POST,
-                &format!("/v1/principals/{principal_id}/credentials"),
+                &format!("/v1/tenants/replayed/principals/{principal_id}/credentials"),
                 None,
             ),
         )
@@ -1034,7 +1043,7 @@ async fn replaying_a_revoke_does_not_disturb_the_surviving_credential() {
             &admin,
             tenant_request(
                 Method::GET,
-                &format!("/v1/principals/{principal_id}/credentials"),
+                &format!("/v1/tenants/replayed/principals/{principal_id}/credentials"),
                 None,
             ),
         )
@@ -1055,7 +1064,7 @@ async fn replaying_a_revoke_does_not_disturb_the_surviving_credential() {
     let revoke = |credential: String| {
         tenant_request(
             Method::DELETE,
-            &format!("/v1/principals/{principal_id}/credentials/{credential}"),
+            &format!("/v1/tenants/replayed/principals/{principal_id}/credentials/{credential}"),
             None,
         )
     };
@@ -1132,10 +1141,13 @@ async fn a_revoked_credential_mints_nothing_and_its_token_lapses_at_expiry() {
         .await
         .expect("the administrator authenticates");
     let cards = async |token: &str| {
-        srv.oneshot_authenticated(token, tenant_request(Method::GET, "/v1/cards", None))
-            .await
-            .expect("cards route responds")
-            .status()
+        srv.oneshot_authenticated(
+            token,
+            tenant_request(Method::GET, "/v1/tenants/revoked-admin/cards", None),
+        )
+        .await
+        .expect("cards route responds")
+        .status()
     };
     assert_eq!(
         cards(&token_a).await,
@@ -1148,7 +1160,7 @@ async fn a_revoked_credential_mints_nothing_and_its_token_lapses_at_expiry() {
             &token_a,
             tenant_request(
                 Method::POST,
-                &format!("/v1/principals/{admin_id}/credentials"),
+                &format!("/v1/tenants/revoked-admin/principals/{admin_id}/credentials"),
                 None,
             ),
         )
@@ -1166,7 +1178,7 @@ async fn a_revoked_credential_mints_nothing_and_its_token_lapses_at_expiry() {
             &token_a,
             tenant_request(
                 Method::GET,
-                &format!("/v1/principals/{admin_id}/credentials"),
+                &format!("/v1/tenants/revoked-admin/principals/{admin_id}/credentials"),
                 None,
             ),
         )
@@ -1189,7 +1201,7 @@ async fn a_revoked_credential_mints_nothing_and_its_token_lapses_at_expiry() {
             &token_a,
             tenant_request(
                 Method::DELETE,
-                &format!("/v1/principals/{admin_id}/credentials/{first_id}"),
+                &format!("/v1/tenants/revoked-admin/principals/{admin_id}/credentials/{first_id}"),
                 None,
             ),
         )
@@ -1240,7 +1252,7 @@ async fn a_credential_cannot_be_revoked_through_another_principal() {
                 &admin,
                 tenant_request(
                     Method::POST,
-                    "/v1/principals",
+                    "/v1/tenants/misaddressed/principals",
                     Some(json!({ "name": name, "assignments": [{ "role": "viewer", "scope": "all" }] })),
                 ),
             )
@@ -1267,7 +1279,7 @@ async fn a_credential_cannot_be_revoked_through_another_principal() {
             &admin,
             tenant_request(
                 Method::GET,
-                &format!("/v1/principals/{owner_id}/credentials"),
+                &format!("/v1/tenants/misaddressed/principals/{owner_id}/credentials"),
                 None,
             ),
         )
@@ -1285,7 +1297,7 @@ async fn a_credential_cannot_be_revoked_through_another_principal() {
             &admin,
             tenant_request(
                 Method::DELETE,
-                &format!("/v1/principals/{bystander_id}/credentials/{owner_credential_id}"),
+                &format!("/v1/tenants/misaddressed/principals/{bystander_id}/credentials/{owner_credential_id}"),
                 None,
             ),
         )
@@ -1320,7 +1332,7 @@ async fn automation_cannot_escalate_itself_to_an_administrator() {
             &admin,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/restricted/principals",
                 Some(json!({ "name": "ci-runner", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -1338,7 +1350,7 @@ async fn automation_cannot_escalate_itself_to_an_administrator() {
             &automation,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/restricted/principals",
                 Some(json!({ "name": "escalated", "assignments": [{ "role": "admin", "scope": "all" }] })),
             ),
         )
@@ -1873,7 +1885,7 @@ async fn federated_platform_sign_in_runs_through_the_served_callback() {
         .oneshot(
             Request::builder()
                 .method(Method::GET)
-                .uri("/v1/cards")
+                .uri("/v1/tenants/test-tenant-1/cards")
                 .header(WYRD_ACCESS_TOKEN_HEADER, format!("Bearer {human}"))
                 .body(Body::empty())
                 .expect("request builds"),
@@ -3245,7 +3257,7 @@ async fn a_tenant_revokes_a_compromised_principal_with_its_reason() {
             &admin,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/compromised/principals",
                 Some(json!({ "name": "leaked-runner", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -3270,7 +3282,7 @@ async fn a_tenant_revokes_a_compromised_principal_with_its_reason() {
             &admin,
             tenant_request(
                 Method::POST,
-                &format!("/v1/principals/{principal_id}/revoke"),
+                &format!("/v1/tenants/compromised/principals/{principal_id}/revoke"),
                 Some(body),
             ),
         )
@@ -3304,7 +3316,7 @@ async fn a_tenant_revokes_a_compromised_principal_with_its_reason() {
             &admin,
             tenant_request(
                 Method::POST,
-                &format!("/v1/principals/{unknown}/revoke"),
+                &format!("/v1/tenants/compromised/principals/{unknown}/revoke"),
                 Some(json!({ "principal_kind": "service", "reason": "no such runner" })),
             ),
         )
@@ -3328,14 +3340,20 @@ async fn a_tenant_revokes_a_compromised_principal_with_its_reason() {
     assert_eq!(resp.status(), StatusCode::OK, "the revocation is accepted");
 
     let cards_status = || async {
-        srv.oneshot_authenticated(&live_token, tenant_request(Method::GET, "/v1/cards", None))
-            .await
-            .expect("cards route responds")
-            .status()
+        srv.oneshot_authenticated(
+            &live_token,
+            tenant_request(Method::GET, "/v1/tenants/compromised/cards", None),
+        )
+        .await
+        .expect("cards route responds")
+        .status()
     };
     within_propagation(&StatusCode::UNAUTHORIZED, cards_status).await;
     let resp = srv
-        .oneshot_authenticated(&live_token, tenant_request(Method::GET, "/v1/cards", None))
+        .oneshot_authenticated(
+            &live_token,
+            tenant_request(Method::GET, "/v1/tenants/compromised/cards", None),
+        )
         .await
         .expect("cards route responds");
     assert_eq!(
@@ -3551,7 +3569,7 @@ async fn recovery_is_refused_for_every_state_but_active() {
             &token,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/frozen/principals",
                 Some(json!({ "name": "post-recovery", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -3620,7 +3638,7 @@ async fn one_tenant_cannot_reach_another_tenants_identities() {
             &beta_admin,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/isolation-beta/principals",
                 Some(json!({ "name": "beta-runner", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -3641,7 +3659,7 @@ async fn one_tenant_cannot_reach_another_tenants_identities() {
             &beta_admin,
             tenant_request(
                 Method::GET,
-                &format!("/v1/principals/{target}/credentials"),
+                &format!("/v1/tenants/isolation-beta/principals/{target}/credentials"),
                 None,
             ),
         )
@@ -3659,7 +3677,7 @@ async fn one_tenant_cannot_reach_another_tenants_identities() {
             "list credentials",
             tenant_request(
                 Method::GET,
-                &format!("/v1/principals/{target}/credentials"),
+                &format!("/v1/tenants/isolation-alpha/principals/{target}/credentials"),
                 None,
             ),
         ),
@@ -3667,7 +3685,7 @@ async fn one_tenant_cannot_reach_another_tenants_identities() {
             "issue a credential",
             tenant_request(
                 Method::POST,
-                &format!("/v1/principals/{target}/credentials"),
+                &format!("/v1/tenants/isolation-alpha/principals/{target}/credentials"),
                 Some(json!({})),
             ),
         ),
@@ -3675,7 +3693,9 @@ async fn one_tenant_cannot_reach_another_tenants_identities() {
             "revoke a credential",
             tenant_request(
                 Method::DELETE,
-                &format!("/v1/principals/{target}/credentials/{target_credential_id}"),
+                &format!(
+                    "/v1/tenants/isolation-alpha/principals/{target}/credentials/{target_credential_id}"
+                ),
                 None,
             ),
         ),
@@ -3683,7 +3703,7 @@ async fn one_tenant_cannot_reach_another_tenants_identities() {
             "revoke the principal",
             tenant_request(
                 Method::POST,
-                &format!("/v1/principals/{target}/revoke"),
+                &format!("/v1/tenants/isolation-alpha/principals/{target}/revoke"),
                 Some(json!({ "principal_kind": "service", "reason": "cross-tenant attempt" })),
             ),
         ),
@@ -3716,7 +3736,7 @@ async fn one_tenant_cannot_reach_another_tenants_identities() {
             &beta_runner,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/isolation-beta/principals",
                 Some(json!({ "name": "escalated", "assignments": [{ "role": "admin", "scope": "all" }] })),
             ),
         )
@@ -3839,7 +3859,7 @@ async fn an_operator_suspends_and_resumes_a_tenant_through_the_platform_plane() 
             &live_token,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/lifecycle/principals",
                 Some(json!({ "name": "before-suspension", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -3877,7 +3897,7 @@ async fn an_operator_suspends_and_resumes_a_tenant_through_the_platform_plane() 
             &live_token,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/lifecycle/principals",
                 Some(json!({ "name": "during-suspension", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -3917,7 +3937,7 @@ async fn an_operator_suspends_and_resumes_a_tenant_through_the_platform_plane() 
             &restored,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/lifecycle/principals",
                 Some(json!({ "name": "after-resume", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -4660,7 +4680,7 @@ async fn an_uninitialized_deployment_serves_tenants_and_refuses_the_platform_pla
             &token,
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/test-tenant-1/principals",
                 Some(json!({ "name": "unaffected", "assignments": [{ "role": "viewer", "scope": "all" }] })),
             ),
         )
@@ -5111,7 +5131,7 @@ async fn an_authorized_request_that_changes_nothing_still_records_the_decision()
             "auth.credential.issue",
             tenant_request(
                 Method::POST,
-                &format!("/v1/principals/{unknown}/credentials"),
+                &format!("/v1/tenants/no-effect/principals/{unknown}/credentials"),
                 None,
             ),
             StatusCode::NOT_FOUND,
@@ -5121,7 +5141,7 @@ async fn an_authorized_request_that_changes_nothing_still_records_the_decision()
             "auth.credential.list",
             tenant_request(
                 Method::GET,
-                &format!("/v1/principals/{unknown}/credentials"),
+                &format!("/v1/tenants/no-effect/principals/{unknown}/credentials"),
                 None,
             ),
             StatusCode::NOT_FOUND,
@@ -5131,7 +5151,7 @@ async fn an_authorized_request_that_changes_nothing_still_records_the_decision()
             "auth.principal.create",
             tenant_request(
                 Method::POST,
-                "/v1/principals",
+                "/v1/tenants/no-effect/principals",
                 Some(
                     json!({ "name": "roleless", "assignments": [{ "role": "absent_role", "scope": "all" }] }),
                 ),
@@ -5169,12 +5189,12 @@ async fn an_authorized_request_that_changes_nothing_still_records_the_decision()
     for (operation, uri, what) in [
         (
             "admin.trusted_issuer.delete",
-            "/v1/admin/trusted-issuers?issuer=https://absent.example",
+            "/v1/tenants/no-effect/admin/trusted-issuers?issuer=https://absent.example",
             "deleting an issuer that is not configured",
         ),
         (
             "admin.workload_binding.delete",
-            "/v1/admin/workload-bindings?issuer=https://absent.example&subject=nobody",
+            "/v1/tenants/no-effect/admin/workload-bindings?issuer=https://absent.example&subject=nobody",
             "deleting a binding that is not configured",
         ),
     ] {
@@ -5480,7 +5500,11 @@ async fn a_tenant_administrator_renews_by_re_exchanging_its_credential() {
     let protected = srv
         .oneshot_authenticated(
             &successor,
-            tenant_request(Method::GET, "/v1/admin/trusted-issuers", None),
+            tenant_request(
+                Method::GET,
+                "/v1/tenants/refreshing/admin/trusted-issuers",
+                None,
+            ),
         )
         .await
         .expect("admin route responds");
@@ -6144,7 +6168,7 @@ async fn an_operator_configures_and_tests_google_beside_company_sso() {
         &srv,
         social_request(
             Method::GET,
-            "/v1/identity/oidc/connections",
+            "/v1/tenants/test-tenant-1/identity/oidc/connections",
             Some(&admin),
             None,
         ),
@@ -6163,7 +6187,7 @@ async fn an_operator_configures_and_tests_google_beside_company_sso() {
         &srv,
         social_request(
             Method::PUT,
-            "/v1/identity/oidc/candidate",
+            "/v1/tenants/test-tenant-1/identity/oidc/candidate",
             Some(&session),
             Some(json!({ "issuer_url": "https://idp.example", "client_id": "x" })),
         ),
@@ -6764,7 +6788,7 @@ async fn an_operator_relays_invitations_through_smtp() {
     let invite = |recipients: Vec<String>| {
         social_request(
             Method::POST,
-            "/v1/principals/users/invitations",
+            "/v1/tenants/test-tenant-1/principals/users/invitations",
             Some(&admin),
             Some(json!({
                 "recipients": recipients,
@@ -6879,7 +6903,7 @@ async fn an_operator_relays_invitations_through_smtp() {
     // 4. A resend emails the replacement link.
     let first = &issued["invitations"][0];
     let resend_path = format!(
-        "/v1/principals/users/invitations/{}/resend",
+        "/v1/tenants/test-tenant-1/principals/users/invitations/{}/resend",
         first["invitation"]["id"].as_str().expect("id")
     );
     let (status, resent) = social_call(
@@ -6937,7 +6961,7 @@ async fn an_operator_relays_invitations_through_smtp() {
         &srv,
         social_request(
             Method::GET,
-            "/v1/principals/users/invitations",
+            "/v1/tenants/test-tenant-1/principals/users/invitations",
             Some(&admin),
             None,
         ),
@@ -6971,7 +6995,7 @@ async fn an_operator_relays_invitations_through_smtp() {
         social_request(
             Method::POST,
             &format!(
-                "/v1/principals/users/invitations/{}/resend",
+                "/v1/tenants/test-tenant-1/principals/users/invitations/{}/resend",
                 failed["invitation"]["id"].as_str().expect("id")
             ),
             Some(&admin),
@@ -7013,7 +7037,7 @@ async fn an_operator_relays_invitations_through_smtp() {
                 &srv,
                 social_request(
                     Method::GET,
-                    "/v1/principals/users/invitations",
+                    "/v1/tenants/test-tenant-1/principals/users/invitations",
                     Some(&admin),
                     None,
                 ),
@@ -7170,7 +7194,7 @@ async fn an_invited_person_enrolls_with_google_and_returns() {
     let invite = |recipient: &str| {
         social_request(
             Method::POST,
-            "/v1/principals/users/invitations",
+            "/v1/tenants/test-tenant-1/principals/users/invitations",
             Some(&admin),
             Some(json!({
                 "recipients": [recipient],
@@ -7190,7 +7214,7 @@ async fn an_invited_person_enrolls_with_google_and_returns() {
             &srv,
             social_request(
                 Method::GET,
-                "/v1/principals/users/invitations",
+                "/v1/tenants/test-tenant-1/principals/users/invitations",
                 Some(&admin),
                 None,
             ),
@@ -7264,7 +7288,7 @@ async fn an_invited_person_enrolls_with_google_and_returns() {
     for name in ["payments", "ledger"] {
         let mut declare = social_request(
             Method::POST,
-            "/v1/cards",
+            "/v1/tenants/test-tenant-1/cards",
             Some(&admin),
             Some(json!({ "submissions": [{
                 "apiVersion": "wyrd/v1",
@@ -7289,9 +7313,19 @@ async fn an_invited_person_enrolls_with_google_and_returns() {
         let (status, body) = social_call(&srv, declare).await;
         assert_eq!(status, StatusCode::CREATED, "declare {name}: {body}");
     }
-    let (status, body) = browser_get(&srv, "/v1/cards/Prompt/payments/latest", &cookie).await;
+    let (status, body) = browser_get(
+        &srv,
+        "/v1/tenants/test-tenant-1/cards/Prompt/payments/latest",
+        &cookie,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "the invited scope: {body}");
-    let (status, body) = browser_get(&srv, "/v1/cards/Prompt/ledger/latest", &cookie).await;
+    let (status, body) = browser_get(
+        &srv,
+        "/v1/tenants/test-tenant-1/cards/Prompt/ledger/latest",
+        &cookie,
+    )
+    .await;
     assert_eq!(
         (status, body["code"].as_str()),
         (
@@ -7361,7 +7395,7 @@ async fn an_invited_person_enrolls_with_google_and_returns() {
         social_request(
             Method::DELETE,
             &format!(
-                "/v1/principals/users/invitations/{}",
+                "/v1/tenants/test-tenant-1/principals/users/invitations/{}",
                 revoked["invitations"][0]["invitation"]["id"]
                     .as_str()
                     .expect("id")
@@ -7384,7 +7418,7 @@ async fn an_invited_person_enrolls_with_google_and_returns() {
         social_request(
             Method::POST,
             &format!(
-                "/v1/principals/users/invitations/{}/resend",
+                "/v1/tenants/test-tenant-1/principals/users/invitations/{}/resend",
                 superseded["invitations"][0]["invitation"]["id"]
                     .as_str()
                     .expect("id")
@@ -7474,7 +7508,7 @@ async fn an_invited_person_enrolls_with_google_and_returns() {
         &srv,
         social_request(
             Method::POST,
-            "/v1/principals/users/invitations",
+            "/v1/tenants/beta/principals/users/invitations",
             Some(&beta_admin),
             Some(json!({
                 "recipients": ["ana@example.test"],
@@ -7679,7 +7713,7 @@ async fn an_invited_person_enrolls_with_github_and_returns() {
     let invite = |recipient: &str| {
         social_request(
             Method::POST,
-            "/v1/principals/users/invitations",
+            "/v1/tenants/test-tenant-1/principals/users/invitations",
             Some(&admin),
             Some(json!({
                 "recipients": [recipient],
@@ -7757,7 +7791,7 @@ async fn an_invited_person_enrolls_with_github_and_returns() {
     assert_eq!(bindings, vec![("viewer".to_owned(), payments.clone())]);
     let mut declare = social_request(
         Method::POST,
-        "/v1/cards",
+        "/v1/tenants/test-tenant-1/cards",
         Some(&admin),
         Some(json!({ "submissions": [{
             "apiVersion": "wyrd/v1",
@@ -7777,7 +7811,12 @@ async fn an_invited_person_enrolls_with_github_and_returns() {
     );
     let (status, body) = social_call(&srv, declare).await;
     assert_eq!(status, StatusCode::CREATED, "declare: {body}");
-    let (status, body) = browser_get(&srv, "/v1/cards/Prompt/payments/latest", &cookie).await;
+    let (status, body) = browser_get(
+        &srv,
+        "/v1/tenants/test-tenant-1/cards/Prompt/payments/latest",
+        &cookie,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "the invited scope: {body}");
     let (_, viewed) = browser_get(&srv, "/auth/browser/session", &cookie).await;
     assert_eq!(viewed["sessions"][0]["credential"], "social");
@@ -7787,13 +7826,14 @@ async fn an_invited_person_enrolls_with_github_and_returns() {
         let srv = &srv;
         let admin = &admin;
         async move {
-            let (status, me) = browser_get(srv, "/v1/principals/me", &cookie).await;
+            let (status, me) =
+                browser_get(srv, "/v1/tenants/test-tenant-1/principals/me", &cookie).await;
             assert_eq!(status, StatusCode::OK, "profile reads: {me}");
             let (_, page) = social_call(
                 srv,
                 social_request(
                     Method::GET,
-                    "/v1/principals?email=ana@users.example",
+                    "/v1/tenants/test-tenant-1/principals?email=ana@users.example",
                     Some(admin),
                     None,
                 ),
@@ -8194,7 +8234,7 @@ async fn a_visitor_creates_a_workspace_with_google() {
         &srv,
         Request::builder()
             .method(Method::POST)
-            .uri("/v1/principals/users/invitations")
+            .uri("/v1/tenants/acme/principals/users/invitations")
             .header(header::HOST, SOCIAL_HOST)
             .header(header::ORIGIN, format!("http://{SOCIAL_HOST}"))
             .header(header::CONTENT_TYPE, "application/json")

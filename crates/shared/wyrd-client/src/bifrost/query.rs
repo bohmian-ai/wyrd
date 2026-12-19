@@ -280,7 +280,7 @@ impl QueryClient {
 
     /// Reopens one profiled query's executed profile from query history.
     ///
-    /// Sends `GET /v1/query/profiles/{request_id}`. The server never runs the
+    /// Sends `GET /v1/tenants/{tenantKey}/query/profiles/{request_id}`. The server never runs the
     /// query again.
     ///
     /// # Arguments
@@ -335,7 +335,7 @@ impl QueryClient {
 
     /// Lists the compact entries of every table the caller may read.
     ///
-    /// Reads `GET /v1/bifrost/tables`: the server returns the visible built-in
+    /// Reads `GET /v1/tenants/{tenantKey}/bifrost/tables`: the server returns the visible built-in
     /// and tenant tables without their schemas, so a caller describes one
     /// table with [`Self::describe_table`] only when it needs that schema.
     ///
@@ -355,7 +355,7 @@ impl QueryClient {
     /// it selects nothing, else one bounded page in byte order of the fully
     /// qualified name.
     ///
-    /// Reads `GET /v1/bifrost/tables` with `query` as its query string.
+    /// Reads `GET /v1/tenants/{tenantKey}/bifrost/tables` with `query` as its query string.
     ///
     /// # Errors
     ///
@@ -424,7 +424,7 @@ impl QueryClient {
 
     /// Validates one `WHERE` predicate over a table and returns its normalized text.
     ///
-    /// Sends `POST /v1/query/predicate`. Nothing runs; a blank predicate
+    /// Sends `POST /v1/tenants/{tenantKey}/query/predicate`. Nothing runs; a blank predicate
     /// normalizes to the empty string, meaning no extra filter.
     ///
     /// # Errors
@@ -1911,7 +1911,7 @@ mod tests {
         (format!("http://{address}"), seen)
     }
 
-    /// Serves the token exchange and captures the first `POST /v1/query` body.
+    /// Serves the token exchange and captures the first `POST /v1/tenants/{tenantKey}/query` body.
     ///
     /// The query is answered with an empty `503`, so the caller fails fast
     /// after its request has been fully written; the captured JSON body is the
@@ -1965,7 +1965,7 @@ mod tests {
                             token.len()
                         )
                     } else {
-                        if head.starts_with("POST /v1/query ")
+                        if head.starts_with("POST /v1/tenants/acme/query ")
                             && let Some(sender) =
                                 sender.lock().ok().and_then(|mut slot| slot.take())
                         {
@@ -1997,6 +1997,7 @@ mod tests {
         let (base_url, body) = query_body_server();
         let config = crate::config::ClientConfig {
             credential: Some(secrecy::SecretString::from("test-key")),
+            tenant: Some("acme".to_owned()),
             http: crate::transport::config::HttpConfig {
                 base_url,
                 timeout_ms: 2_000,
@@ -2079,7 +2080,7 @@ mod tests {
 
         assert_eq!(
             seen.lock().expect("recording is readable").as_slice(),
-            ["GET /v1/bifrost/tables/bifrost.traces/spans HTTP/1.1"],
+            ["GET /v1/tenants/acme/bifrost/tables/bifrost.traces/spans HTTP/1.1"],
             "describe reads the one table route and sends no body"
         );
         assert_eq!(
@@ -2554,6 +2555,7 @@ mod tests {
     fn client_with_timeout(base_url: &str, timeout_ms: u64) -> QueryClient {
         let config = crate::config::ClientConfig {
             credential: Some(secrecy::SecretString::from("test-key")),
+            tenant: Some("acme".to_owned()),
             http: crate::transport::config::HttpConfig {
                 base_url: base_url.to_owned(),
                 timeout_ms,

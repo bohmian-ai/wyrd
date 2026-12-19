@@ -23,6 +23,7 @@ use wyrd_spec::vala::query_profile::QueryProfileHistoryEntry;
 use wyrd_tonic::frame_codec::FrameEncoder;
 
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::WyrdErrorResponse;
 use crate::http::middleware::edge_timeout::EdgeTimer;
 use crate::http::middleware::metrics::RequestArrival;
@@ -292,7 +293,7 @@ pub(crate) async fn list_running_queries(
 pub(crate) async fn get_running_query(
     State(state): State<AppState>,
     caller: Caller,
-    Path(request_id): Path<String>,
+    Path((_, request_id)): Path<(TenantKey, String)>,
 ) -> Result<Json<RunningQuerySummary>, WyrdErrorResponse> {
     let request_id = RequestId::parse(&request_id).map_err(|error| {
         WyrdErrorResponse::from(WyrdError::Validation {
@@ -340,7 +341,7 @@ pub(crate) async fn get_running_query(
 pub(crate) async fn get_query_profile(
     State(state): State<AppState>,
     caller: Caller,
-    Path(request_id): Path<String>,
+    Path((_, request_id)): Path<(TenantKey, String)>,
 ) -> Result<Json<QueryProfileHistoryEntry>, WyrdErrorResponse> {
     let request_id = RequestId::parse(&request_id).map_err(|error| {
         WyrdErrorResponse::from(WyrdError::Validation {
@@ -395,7 +396,7 @@ pub(crate) async fn get_query_profile(
 pub(crate) async fn cancel_running_query(
     State(state): State<AppState>,
     caller: Caller,
-    Path(request_id): Path<String>,
+    Path((_, request_id)): Path<(TenantKey, String)>,
 ) -> Result<Json<CancelRunningQueryResponse>, WyrdErrorResponse> {
     let request_id = RequestId::parse(&request_id).map_err(|error| {
         WyrdErrorResponse::from(WyrdError::Validation {

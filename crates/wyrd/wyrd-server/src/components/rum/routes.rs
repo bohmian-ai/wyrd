@@ -26,6 +26,7 @@ use wyrd_spec::rum::{
 
 use super::service::{Rum, invalid};
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
 
@@ -108,7 +109,7 @@ fn query<T>(query: Result<Query<T>, QueryRejection>) -> RumResult<T> {
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications`: one keyset page of the applications whose
+/// `GET /v1/tenants/{tenantKey}/rum/applications`: one keyset page of the applications whose
 /// Service the caller may read.
 ///
 /// # Errors
@@ -138,7 +139,7 @@ pub(crate) async fn list_applications(
     ),
     tag = "RUM"
 )]
-/// `PUT /v1/rum/applications/{name}`: create or replace an application.
+/// `PUT /v1/tenants/{tenantKey}/rum/applications/{name}`: create or replace an application.
 ///
 /// # Errors
 /// Returns validation, permission, or storage errors.
@@ -146,7 +147,7 @@ pub(crate) async fn list_applications(
 pub(crate) async fn put_application(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
     bytes: Result<Bytes, BytesRejection>,
 ) -> RumResult<Json<RumApplication>> {
     let name = application(&name)?;
@@ -169,7 +170,7 @@ pub(crate) async fn put_application(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}`.
+/// `GET /v1/tenants/{tenantKey}/rum/applications/{name}`.
 ///
 /// # Errors
 /// Returns not-found, permission, or storage errors.
@@ -177,7 +178,7 @@ pub(crate) async fn put_application(
 pub(crate) async fn get_application(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
 ) -> RumResult<Json<RumApplication>> {
     let name = application(&name)?;
     Ok(Json(
@@ -196,7 +197,7 @@ pub(crate) async fn get_application(
     ),
     tag = "RUM"
 )]
-/// `DELETE /v1/rum/applications/{name}`.
+/// `DELETE /v1/tenants/{tenantKey}/rum/applications/{name}`.
 ///
 /// # Errors
 /// Returns not-found, permission, or storage errors.
@@ -204,7 +205,7 @@ pub(crate) async fn get_application(
 pub(crate) async fn delete_application(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
 ) -> RumResult<StatusCode> {
     let name = application(&name)?;
     Rum::new(&state).delete_application(&caller, &name).await?;
@@ -227,7 +228,7 @@ pub(crate) async fn delete_application(
     ),
     tag = "RUM"
 )]
-/// `POST /v1/rum/applications/{name}/batches`: accept one relayed browser batch.
+/// `POST /v1/tenants/{tenantKey}/rum/applications/{name}/batches`: accept one relayed browser batch.
 ///
 /// # Errors
 /// Returns validation, permission, not-found, or writer errors.
@@ -235,7 +236,7 @@ pub(crate) async fn delete_application(
 pub(crate) async fn ingest_batch(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
     bytes: Result<Bytes, BytesRejection>,
 ) -> RumResult<(StatusCode, Json<RumBatchReceipt>)> {
     let name = application(&name)?;
@@ -259,7 +260,7 @@ pub(crate) async fn ingest_batch(
     ),
     tag = "RUM"
 )]
-/// `POST /v1/rum/applications/{name}/sources`: upload one private source map.
+/// `POST /v1/tenants/{tenantKey}/rum/applications/{name}/sources`: upload one private source map.
 ///
 /// # Errors
 /// Returns validation, permission, not-found, or storage errors.
@@ -267,7 +268,7 @@ pub(crate) async fn ingest_batch(
 pub(crate) async fn upload_source(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
     identity: Result<Query<RumSourceArtifactIdentity>, QueryRejection>,
     bytes: Result<Bytes, BytesRejection>,
 ) -> RumResult<(StatusCode, Json<RumSourceArtifact>)> {
@@ -293,7 +294,7 @@ pub(crate) async fn upload_source(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/sources`: the live source artifacts.
+/// `GET /v1/tenants/{tenantKey}/rum/applications/{name}/sources`: the live source artifacts.
 ///
 /// # Errors
 /// Returns permission, not-found, or storage errors.
@@ -301,7 +302,7 @@ pub(crate) async fn upload_source(
 pub(crate) async fn list_sources(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
 ) -> RumResult<Json<RumSourceArtifactList>> {
     let name = application(&name)?;
     Ok(Json(Rum::new(&state).list_sources(&caller, &name).await?))
@@ -321,7 +322,7 @@ pub(crate) async fn list_sources(
     ),
     tag = "RUM"
 )]
-/// `DELETE /v1/rum/applications/{name}/sources/{artifact_id}`.
+/// `DELETE /v1/tenants/{tenantKey}/rum/applications/{name}/sources/{artifact_id}`.
 ///
 /// # Errors
 /// Returns permission, not-found, or storage errors.
@@ -329,7 +330,7 @@ pub(crate) async fn list_sources(
 pub(crate) async fn delete_source(
     State(state): State<AppState>,
     caller: Caller,
-    Path((name, artifact_id)): Path<(String, String)>,
+    Path((_, name, artifact_id)): Path<(TenantKey, String, String)>,
 ) -> RumResult<StatusCode> {
     let name = application(&name)?;
     let artifact_id = Uuid::parse_str(&artifact_id)
@@ -360,7 +361,7 @@ pub(crate) async fn delete_source(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/sessions`: one page of sessions, latest first.
+/// `GET /v1/tenants/{tenantKey}/rum/applications/{name}/sessions`: one page of sessions, latest first.
 ///
 /// # Errors
 /// Returns validation, permission, or query errors.
@@ -368,7 +369,7 @@ pub(crate) async fn delete_source(
 pub(crate) async fn list_sessions(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
     range: Result<Query<RumPageQuery>, QueryRejection>,
 ) -> RumResult<Json<RumSessionList>> {
     let name = application(&name)?;
@@ -393,7 +394,7 @@ pub(crate) async fn list_sessions(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/sessions/{session_id}`: one page of one
+/// `GET /v1/tenants/{tenantKey}/rum/applications/{name}/sessions/{session_id}`: one page of one
 /// session's timeline.
 ///
 /// # Errors
@@ -402,7 +403,7 @@ pub(crate) async fn list_sessions(
 pub(crate) async fn get_session(
     State(state): State<AppState>,
     caller: Caller,
-    Path((name, session_id)): Path<(String, Uuid)>,
+    Path((_, name, session_id)): Path<(TenantKey, String, Uuid)>,
     range: Result<Query<RumPageQuery>, QueryRejection>,
 ) -> RumResult<Json<RumSessionTimeline>> {
     let name = application(&name)?;
@@ -425,7 +426,7 @@ pub(crate) async fn get_session(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/errors`: one page of errors grouped by
+/// `GET /v1/tenants/{tenantKey}/rum/applications/{name}/errors`: one page of errors grouped by
 /// exact type and message.
 ///
 /// # Errors
@@ -434,7 +435,7 @@ pub(crate) async fn get_session(
 pub(crate) async fn list_errors(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
     range: Result<Query<RumPageQuery>, QueryRejection>,
 ) -> RumResult<Json<RumErrorGroupList>> {
     let name = application(&name)?;
@@ -461,7 +462,7 @@ pub(crate) async fn list_errors(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/errors/{event_id}`: one error with its
+/// `GET /v1/tenants/{tenantKey}/rum/applications/{name}/errors/{event_id}`: one error with its
 /// stack mapping; resolved frames need `rum_source:read`.
 ///
 /// # Errors
@@ -470,7 +471,7 @@ pub(crate) async fn list_errors(
 pub(crate) async fn get_error(
     State(state): State<AppState>,
     caller: Caller,
-    Path((name, event_id)): Path<(String, Uuid)>,
+    Path((_, name, event_id)): Path<(TenantKey, String, Uuid)>,
     range: Result<Query<RumRange>, QueryRejection>,
 ) -> RumResult<Json<RumErrorDetail>> {
     let name = application(&name)?;
@@ -493,7 +494,7 @@ pub(crate) async fn get_error(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/applications/{name}/performance`: Web Vitals, their trends,
+/// `GET /v1/tenants/{tenantKey}/rum/applications/{name}/performance`: Web Vitals, their trends,
 /// slow pages and requests, and sampling; a failed section is named in
 /// `problems`.
 ///
@@ -503,7 +504,7 @@ pub(crate) async fn get_error(
 pub(crate) async fn get_performance(
     State(state): State<AppState>,
     caller: Caller,
-    Path(name): Path<String>,
+    Path((_, name)): Path<(TenantKey, String)>,
     range: Result<Query<RumRange>, QueryRejection>,
 ) -> RumResult<Json<RumPerformance>> {
     let name = application(&name)?;
@@ -524,7 +525,7 @@ pub(crate) async fn get_performance(
     ),
     tag = "RUM"
 )]
-/// `GET /v1/rum/explorer`: one application's requested view, open error
+/// `GET /v1/tenants/{tenantKey}/rum/explorer`: one application's requested view, open error
 /// group, and open session or error, with the first selector page when asked, in one read;
 /// a refused section is named in `problems`.
 ///

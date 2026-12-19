@@ -554,7 +554,7 @@ impl<'a> VerificationControl<'a> {
             let init = wyrd_storage::service::file_upload_init(
                 &self.state.storage,
                 self.state.postgres.wyrd(),
-                &storage_caller(caller),
+                &storage_caller(self.state, caller),
                 &file.sha256,
                 file.size_bytes,
             )

@@ -132,17 +132,38 @@ pub(crate) async fn stop_served(
 /// Probe whether one token still reaches an authenticated `/v1` route.
 ///
 /// Uses the in-process router rather than the CLI, so the assertion is about the
-/// token's standing and not about a second command's behavior.
+/// token's standing and not about a second command's behavior. The token's own
+/// workspace is read from `GET /auth/tenant` first, as a client holding only a
+/// token does; a refusal there is the probe's answer.
+///
+/// # Panics
+/// Panics when a request cannot be built or answered, or a successful
+/// discovery body does not name a tenant.
 pub(crate) async fn v1_status(server: &WyrdTestServer, token: &str) -> StatusCode {
-    server
-        .oneshot_authenticated(
+    let send = |uri: String| {
+        server.oneshot_authenticated(
             token,
             Request::builder()
                 .method(Method::GET)
-                .uri("/v1/cards")
+                .uri(uri)
                 .body(Body::empty())
                 .expect("probe request builds"),
         )
+    };
+    let discovered = send("/auth/tenant".to_owned())
+        .await
+        .expect("discovery call completes");
+    if !discovered.status().is_success() {
+        return discovered.status();
+    }
+    let body = axum::body::to_bytes(discovered.into_body(), 1 << 16)
+        .await
+        .expect("discovery body reads");
+    let route: serde_json::Value = serde_json::from_slice(&body).expect("discovery is JSON");
+    let tenant = route["tenant"]
+        .as_str()
+        .expect("discovery names the tenant");
+    send(format!("/v1/tenants/{tenant}/cards"))
         .await
         .expect("probe call completes")
         .status()

@@ -140,7 +140,7 @@ mod tests {
 
     fn request_with_header(value: &str) -> Request<Body> {
         Request::builder()
-            .uri("/v1/cards/upload/init")
+            .uri("/v1/tenants/test-tenant-1/cards/upload/init")
             .header(REQUEST_ID_HEADER, value)
             .body(Body::empty())
             .expect("request builds")

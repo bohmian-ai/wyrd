@@ -1,6 +1,6 @@
 //! Tenant gateway administration tools advertised over MCP.
 //!
-//! Each tool is a projection of one `/v1/admin/gateway/...` route and returns
+//! Each tool is a projection of one `/v1/tenants/{tenantKey}/admin/gateway/...` route and returns
 //! the same redacted contract through [`GatewayAdministration`], which owns
 //! authorization, audit, validation, and tenancy. Replacement tools take the
 //! route's request body as their arguments and publish that contract's

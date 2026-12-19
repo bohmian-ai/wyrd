@@ -259,7 +259,7 @@ async fn make_reconciliation_due(server: &WyrdTestServer, card_uid: &CardUid) {
 fn request_with_body(idempotency_key: &str, body: Value) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
-        .uri("/v1/cards")
+        .uri("/v1/tenants/test-tenant-1/cards")
         .header(header::CONTENT_TYPE, "application/json")
         .header("Idempotency-Key", idempotency_key)
         .body(Body::from(body.to_string()))
@@ -273,7 +273,7 @@ fn request_with_body(idempotency_key: &str, body: Value) -> Request<Body> {
 fn declaration_request() -> Request<Body> {
     Request::builder()
         .method(Method::POST)
-        .uri("/v1/cards")
+        .uri("/v1/tenants/test-tenant-1/cards")
         .header(header::CONTENT_TYPE, "application/json")
         .header("Idempotency-Key", "route-journey-001")
         .body(Body::from(
@@ -305,7 +305,7 @@ fn declaration_request() -> Request<Body> {
 fn prompt_declaration_request(name: &str, idempotency_key: &str) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
-        .uri("/v1/cards")
+        .uri("/v1/tenants/test-tenant-1/cards")
         .header(header::CONTENT_TYPE, "application/json")
         .header("Idempotency-Key", idempotency_key)
         .body(Body::from(
@@ -337,7 +337,7 @@ fn prompt_declaration_request(name: &str, idempotency_key: &str) -> Request<Body
 fn agent_declaration_request(name: &str, child_name: &str, idempotency_key: &str) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
-        .uri("/v1/cards")
+        .uri("/v1/tenants/test-tenant-1/cards")
         .header(header::CONTENT_TYPE, "application/json")
         .header("Idempotency-Key", idempotency_key)
         .body(Body::from(
@@ -2240,7 +2240,7 @@ async fn registration_derives_queue_only_from_deferred_inputs() {
                 &jwt,
                 axum::http::Request::builder()
                     .method(Method::POST)
-                    .uri("/v1/verification/execute")
+                    .uri("/v1/tenants/test-tenant-1/verification/execute")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(request.to_string()))
                     .expect("request builds"),
@@ -2936,7 +2936,9 @@ async fn heavy_declaration_initializes_upload_after_commit() {
     let complete_request = || {
         Request::builder()
             .method(Method::POST)
-            .uri(format!("/v1/cards/{card_uid}/complete"))
+            .uri(format!(
+                "/v1/tenants/test-tenant-1/cards/{card_uid}/complete"
+            ))
             .header("Idempotency-Key", "heavy-only-001")
             .body(Body::empty())
             .expect("card completion request builds")
@@ -2965,7 +2967,7 @@ async fn heavy_declaration_initializes_upload_after_commit() {
     let upload_url = body["upload_plans"][0]["entries"][0]["plan"]["data"]["put_url"]
         .as_str()
         .expect("local upload plan contains a URL");
-    assert!(upload_url.starts_with("/v1/cards/upload/local/"));
+    assert!(upload_url.starts_with("/v1/tenants/test-tenant-1/cards/upload/local/"));
     let upload_path = upload_url.to_owned();
     let upload = Request::builder()
         .method(Method::PUT)
@@ -3102,7 +3104,9 @@ async fn declaration_replay_remints_incomplete_upload_plan() {
             .expect("response contains card UID");
     let complete = Request::builder()
         .method(Method::POST)
-        .uri(format!("/v1/cards/{card_uid}/complete"))
+        .uri(format!(
+            "/v1/tenants/test-tenant-1/cards/{card_uid}/complete"
+        ))
         .header("Idempotency-Key", "upload-replay-001")
         .body(Body::empty())
         .expect("card completion request builds");
@@ -3167,7 +3171,7 @@ async fn card_reconciler_recovers_after_storage_retry() {
     make_reconciliation_due(&server, &card_uid).await;
     wait_for_reconciliation_state(&server, &card_uid, 1, "pending").await;
 
-    assert!(upload_url.starts_with("/v1/cards/upload/local/"));
+    assert!(upload_url.starts_with("/v1/tenants/test-tenant-1/cards/upload/local/"));
     let upload_path = upload_url.to_owned();
     let upload = Request::builder()
         .method(Method::PUT)
@@ -3201,7 +3205,9 @@ async fn card_reconciler_recovers_after_storage_retry() {
         if state == ("active".to_owned(), "idle".to_owned(), 0) {
             let complete = Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/cards/upload/{upload_id}/complete"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/cards/upload/{upload_id}/complete"
+                ))
                 .header("content-type", "application/json")
                 .body(Body::from(
                     json!({"protocol": "single_put", "data": {}}).to_string(),
@@ -3346,7 +3352,7 @@ async fn delete_by_ref_not_found_records_one_decision() {
 
     let request = Request::builder()
         .method(Method::DELETE)
-        .uri("/v1/cards/by-ref?kind=Prompt&name=never-registered&version=1.0.0")
+        .uri("/v1/tenants/test-tenant-1/cards/by-ref?kind=Prompt&name=never-registered&version=1.0.0")
         .body(Body::empty())
         .expect("delete request builds");
     let response = server
@@ -3414,7 +3420,9 @@ async fn delete_storage_failure_preserves_cleanup_state() {
 
     let request = Request::builder()
         .method(Method::DELETE)
-        .uri(format!("/v1/cards/by-uid/Prompt/{card_uid}"))
+        .uri(format!(
+            "/v1/tenants/test-tenant-1/cards/by-uid/Prompt/{card_uid}"
+        ))
         .body(Body::empty())
         .expect("delete request builds");
     let response = server
@@ -3769,7 +3777,9 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
             &jwt,
             Request::builder()
                 .method(Method::GET)
-                .uri(format!("/v1/cards/by-uid/Service/{service_uid}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/cards/by-uid/Service/{service_uid}"
+                ))
                 .body(Body::empty())
                 .expect("UID read request builds"),
         )
@@ -3791,7 +3801,7 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
             Request::builder()
                 .method(Method::GET)
                 .uri(format!(
-                    "/v1/cards/by-ref?kind=Prompt&name={prompt_name}&version=1.0.0"
+                    "/v1/tenants/test-tenant-1/cards/by-ref?kind=Prompt&name={prompt_name}&version=1.0.0"
                 ))
                 .body(Body::empty())
                 .expect("ref read request builds"),
@@ -3810,7 +3820,7 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
             &jwt,
             Request::builder()
                 .method(Method::GET)
-                .uri("/v1/cards/Prompt/composite-prompt/latest")
+                .uri("/v1/tenants/test-tenant-1/cards/Prompt/composite-prompt/latest")
                 .body(Body::empty())
                 .expect("latest read request builds"),
         )
@@ -3827,7 +3837,7 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
             &jwt,
             Request::builder()
                 .method(Method::GET)
-                .uri("/v1/cards/Prompt/composite-prompt/versions")
+                .uri("/v1/tenants/test-tenant-1/cards/Prompt/composite-prompt/versions")
                 .body(Body::empty())
                 .expect("versions request builds"),
         )
@@ -3846,7 +3856,7 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
             &jwt,
             Request::builder()
                 .method(Method::GET)
-                .uri("/v1/cards?limit=2")
+                .uri("/v1/tenants/test-tenant-1/cards?limit=2")
                 .body(Body::empty())
                 .expect("list request builds"),
         )
@@ -3864,7 +3874,9 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
             &jwt,
             Request::builder()
                 .method(Method::GET)
-                .uri(format!("/v1/cards?limit=2&cursor={cursor}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/cards?limit=2&cursor={cursor}"
+                ))
                 .body(Body::empty())
                 .expect("cursor list request builds"),
         )
@@ -3883,7 +3895,9 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
             &denied_jwt,
             Request::builder()
                 .method(Method::GET)
-                .uri(format!("/v1/cards/by-uid/Service/{service_uid}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/cards/by-uid/Service/{service_uid}"
+                ))
                 .body(Body::empty())
                 .expect("denied read request builds"),
         )
@@ -3896,7 +3910,7 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
             &jwt,
             Request::builder()
                 .method(Method::DELETE)
-                .uri("/v1/cards/by-ref?kind=Service&name=composite-service&version=1.0.0")
+                .uri("/v1/tenants/test-tenant-1/cards/by-ref?kind=Service&name=composite-service&version=1.0.0")
                 .body(Body::empty())
                 .expect("delete request builds"),
         )
@@ -3912,7 +3926,9 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
             &jwt,
             Request::builder()
                 .method(Method::GET)
-                .uri(format!("/v1/cards/by-uid/Service/{service_uid}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/cards/by-uid/Service/{service_uid}"
+                ))
                 .body(Body::empty())
                 .expect("deleted read request builds"),
         )
@@ -4041,7 +4057,9 @@ async fn read_card(server: &WyrdTestServer, jwt: &str, kind: &str, uid: &str) ->
             jwt,
             Request::builder()
                 .method(Method::GET)
-                .uri(format!("/v1/cards/by-uid/{kind}/{uid}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/cards/by-uid/{kind}/{uid}"
+                ))
                 .body(Body::empty())
                 .expect("UID read request builds"),
         )
@@ -4847,7 +4865,7 @@ async fn runtime_activity_follows_only_qualifying_exchanges() {
             &jwt,
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/principals")
+                .uri("/v1/tenants/test-tenant-1/principals")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "name": "vb-automation", "assignments": [{ "role": "editor", "scope": "all" }] }).to_string(),
@@ -5033,7 +5051,7 @@ async fn runtime_activity_follows_only_qualifying_exchanges() {
             &jwt,
             Request::builder()
                 .method(Method::DELETE)
-                .uri("/v1/cards/by-ref?kind=Service&name=vb-live&version=2.0.0")
+                .uri("/v1/tenants/test-tenant-1/cards/by-ref?kind=Service&name=vb-live&version=2.0.0")
                 .body(Body::empty())
                 .expect("delete request builds"),
         )
@@ -5054,7 +5072,9 @@ async fn runtime_activity_follows_only_qualifying_exchanges() {
             &jwt,
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/principals/{a_principal}/revoke"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/principals/{a_principal}/revoke"
+                ))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "principal_kind": "service", "reason": "suspend owner" }).to_string(),
@@ -5124,7 +5144,7 @@ async fn service_declared_tables_are_ensured_before_activation() {
     let describe = || {
         Request::builder()
             .method(Method::GET)
-            .uri("/v1/bifrost/tables/bifrost.datasets/tickets")
+            .uri("/v1/tenants/test-tenant-1/bifrost/tables/bifrost.datasets/tickets")
             .body(Body::empty())
             .expect("describe request builds")
     };
@@ -5968,7 +5988,7 @@ async fn flat_card_http_contract() {
     let by_ref = server
         .oneshot_authenticated(
             &jwt,
-            get("/v1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0"),
+            get("/v1/tenants/test-tenant-1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0"),
         )
         .await
         .expect("by-ref responds");
@@ -5978,7 +5998,10 @@ async fn flat_card_http_contract() {
     assert!(card["metadata"].get("space").is_none(), "{card}");
 
     let latest = server
-        .oneshot_authenticated(&jwt, get("/v1/cards/Prompt/flat-http/latest"))
+        .oneshot_authenticated(
+            &jwt,
+            get("/v1/tenants/test-tenant-1/cards/Prompt/flat-http/latest"),
+        )
         .await
         .expect("latest responds");
     assert_eq!(latest.status(), StatusCode::OK);
@@ -5988,7 +6011,10 @@ async fn flat_card_http_contract() {
     );
 
     let removed_route = server
-        .oneshot_authenticated(&jwt, get("/v1/cards/Prompt/default/flat-http/latest"))
+        .oneshot_authenticated(
+            &jwt,
+            get("/v1/tenants/test-tenant-1/cards/Prompt/default/flat-http/latest"),
+        )
         .await
         .expect("removed route responds");
     assert_eq!(removed_route.status(), StatusCode::NOT_FOUND);
@@ -6054,14 +6080,17 @@ async fn flat_card_http_contract() {
     assert_no_declaration_writes(&server, "flat-http-nested", "flat-nested").await;
 
     let listed = server
-        .oneshot_authenticated(&jwt, get("/v1/cards?kind=Prompt&space=default"))
+        .oneshot_authenticated(
+            &jwt,
+            get("/v1/tenants/test-tenant-1/cards?kind=Prompt&space=default"),
+        )
         .await
         .expect("spaced list responds");
     assert_space_refusal(listed, "query").await;
     let versions = server
         .oneshot_authenticated(
             &jwt,
-            get("/v1/cards/Prompt/flat-http/versions?space=default"),
+            get("/v1/tenants/test-tenant-1/cards/Prompt/flat-http/versions?space=default"),
         )
         .await
         .expect("spaced versions read responds");
@@ -6069,8 +6098,9 @@ async fn flat_card_http_contract() {
 
     let uid = card_ref["uid"].clone();
     for space in ["default", "nowhere"] {
-        let selector =
-            format!("/v1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0&space={space}");
+        let selector = format!(
+            "/v1/tenants/test-tenant-1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0&space={space}"
+        );
         let read = server
             .oneshot_authenticated(&jwt, get(&selector))
             .await
@@ -6084,7 +6114,7 @@ async fn flat_card_http_contract() {
         let kept = server
             .oneshot_authenticated(
                 &jwt,
-                get("/v1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0"),
+                get("/v1/tenants/test-tenant-1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0"),
             )
             .await
             .expect("flat read after refused delete responds");
@@ -6099,7 +6129,7 @@ async fn flat_card_http_contract() {
             &jwt,
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/cards")
+                .uri("/v1/tenants/test-tenant-1/cards")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("Idempotency-Key", "flat-http-syntax")
                 .body(Body::from("{\"submissions\": ["))
@@ -6113,7 +6143,7 @@ async fn flat_card_http_contract() {
             &jwt,
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/cards")
+                .uri("/v1/tenants/test-tenant-1/cards")
                 .header("Idempotency-Key", "flat-http-untyped")
                 .body(Body::from("{}"))
                 .expect("content-type request builds"),
@@ -6125,7 +6155,9 @@ async fn flat_card_http_contract() {
     let removed = server
         .oneshot_authenticated(
             &jwt,
-            delete("/v1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0"),
+            delete(
+                "/v1/tenants/test-tenant-1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0",
+            ),
         )
         .await
         .expect("flat delete responds");
@@ -6133,7 +6165,7 @@ async fn flat_card_http_contract() {
     let gone = server
         .oneshot_authenticated(
             &jwt,
-            get("/v1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0"),
+            get("/v1/tenants/test-tenant-1/cards/by-ref?kind=Prompt&name=flat-http&version=1.0.0"),
         )
         .await
         .expect("read after delete responds");
@@ -6210,8 +6242,9 @@ async fn card_read_statements_do_not_grow_with_referencing_cards() {
         .expect("agent declaration responds");
     assert_eq!(agent.status(), StatusCode::CREATED);
     let uris = [
-        "/v1/cards/by-ref?kind=Prompt&name=fan-in-prompt&version=1.0.0".to_owned(),
-        format!("/v1/cards/by-uid/Prompt/{prompt_uid}"),
+        "/v1/tenants/test-tenant-1/cards/by-ref?kind=Prompt&name=fan-in-prompt&version=1.0.0"
+            .to_owned(),
+        format!("/v1/tenants/test-tenant-1/cards/by-uid/Prompt/{prompt_uid}"),
     ];
     // Each route's captured statements, kept apart: every statement in its
     // handler span, then the Card data SELECTs among them, which exclude the
@@ -6442,7 +6475,7 @@ fn complete_request(upload_id: Uuid) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "/v1/cards/upload/{}/complete",
+            "/v1/tenants/test-tenant-1/cards/upload/{}/complete",
             UploadId::from_uuid(upload_id)
         ))
         .header(header::CONTENT_TYPE, "application/json")
@@ -6460,7 +6493,9 @@ fn complete_request(upload_id: Uuid) -> Request<Body> {
 fn list_artifacts_request(card_uid: &CardUid) -> Request<Body> {
     Request::builder()
         .method(Method::GET)
-        .uri(format!("/v1/cards/{card_uid}/artifacts"))
+        .uri(format!(
+            "/v1/tenants/test-tenant-1/cards/{card_uid}/artifacts"
+        ))
         .body(Body::empty())
         .expect("list request builds")
 }
@@ -6472,7 +6507,7 @@ fn list_artifacts_request(card_uid: &CardUid) -> Request<Body> {
 fn download_init_request(card_uid: &CardUid) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
-        .uri("/v1/cards/download/init")
+        .uri("/v1/tenants/test-tenant-1/cards/download/init")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({ "card_uid": card_uid, "relative_path": "prompt.txt" }).to_string(),
@@ -6571,7 +6606,7 @@ async fn completed_objects_use_one_inventory() {
 async fn recorded_usage(server: &WyrdTestServer, jwt: &str) -> Value {
     let now = Utc::now();
     let uri = format!(
-        "/v1/usage?from={}&to={}&granularity=hour",
+        "/v1/tenants/test-tenant-1/usage?from={}&to={}&granularity=hour",
         (now - chrono::TimeDelta::days(1)).format("%Y-%m-%dT%H:%M:%SZ"),
         (now + chrono::TimeDelta::hours(1)).format("%Y-%m-%dT%H:%M:%SZ"),
     );
@@ -6904,7 +6939,7 @@ async fn deleted_objects_survive_completion_replay() {
         let request = Request::builder()
             .method(Method::GET)
             .uri(format!(
-                "/v1/usage?from={}&to={}&granularity=day",
+                "/v1/tenants/test-tenant-1/usage?from={}&to={}&granularity=day",
                 from.format("%Y-%m-%dT%H:%M:%SZ"),
                 to.format("%Y-%m-%dT%H:%M:%SZ"),
             ))
@@ -6932,7 +6967,10 @@ async fn deleted_objects_survive_completion_replay() {
     let viewer = user_jwt(server, "inventory-replay-viewer", &["viewer"]).await;
     let request = Request::builder()
         .method(Method::DELETE)
-        .uri(format!("/v1/cards/by-uid/Prompt/{}", prompt.card_uid))
+        .uri(format!(
+            "/v1/tenants/test-tenant-1/cards/by-uid/Prompt/{}",
+            prompt.card_uid
+        ))
         .body(Body::empty())
         .expect("delete request builds");
     let (status, body) = send_json(server, &viewer, request).await;
@@ -7031,7 +7069,9 @@ pub(crate) async fn delete_standalone_file(
 ) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(Method::DELETE)
-        .uri(format!("/v1/storage/files/{upload_id}"))
+        .uri(format!(
+            "/v1/tenants/test-tenant-1/storage/files/{upload_id}"
+        ))
         .body(Body::empty())
         .expect("deletion request builds");
     let response = server
@@ -7194,8 +7234,13 @@ async fn explicit_storage_delete_removes_only_standalone_files() {
         .exchange_api_key(foreign.api_key().expect("foreign editor has an API key"))
         .await
         .expect("rootless exchange succeeds");
-    let foreign_stored =
-        crate::pg_verification_routes::upload_file(server, &foreign_jwt, document).await;
+    let foreign_stored = crate::pg_verification_routes::upload_file_in(
+        server,
+        "file-delete-other",
+        &foreign_jwt,
+        document,
+    )
+    .await;
     let foreign_upload = foreign_stored.rsplit('/').next().expect("an upload id");
     let (status, body) = delete_standalone_file(server, &deleter, foreign_upload).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
@@ -7301,14 +7346,14 @@ async fn measured_capacity_refusal_clears_after_explicit_deletion() {
     let admin = user_jwt(server, "capacity-admin", &["admin", "capacity_deleter"]).await;
     let request = Request::builder()
         .method(Method::GET)
-        .uri("/v1/tenant/policy")
+        .uri("/v1/tenants/test-tenant-1/tenant/policy")
         .body(Body::empty())
         .expect("policy request builds");
     let (status, policy) = send_json(server, &admin, request).await;
     assert_eq!(status, StatusCode::OK, "{policy}");
     let request = Request::builder()
         .method(Method::PUT)
-        .uri("/v1/tenant/policy/resources")
+        .uri("/v1/tenants/test-tenant-1/tenant/policy/resources")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({

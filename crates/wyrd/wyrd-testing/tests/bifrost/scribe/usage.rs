@@ -1058,7 +1058,7 @@ async fn the_budget_refresh_measures_the_reports_month_of_ingress() {
             &jwt,
             axum::http::Request::builder()
                 .method(axum::http::Method::PUT)
-                .uri("/v1/tenant/policy/resources")
+                .uri("/v1/tenants/test-tenant-1/tenant/policy/resources")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     serde_json::json!({
@@ -1795,7 +1795,7 @@ async fn pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage
     let delivered_other = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let faulting_emitter = Arc::new(TenantFaultingUsageEmitter {
         blocked: tenant_a,
-        blocked_attempts: Default::default(),
+        blocked_attempts: std::sync::atomic::AtomicUsize::default(),
         delivered_other: Arc::clone(&delivered_other),
         inner: Arc::new(ScribeUsageEmitter::new(
             server.state().bifrost.scribe_outbox().clone(),

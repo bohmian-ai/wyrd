@@ -2962,7 +2962,7 @@ async fn every_signup_creator_gets_a_verified_contact() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/principals/users/invitations")
+                .uri("/v1/tenants/local-contact/principals/users/invitations")
                 .header(header::HOST, SOCIAL_HOST)
                 .header(header::ORIGIN, format!("http://{SOCIAL_HOST}"))
                 .header(header::CONTENT_TYPE, "application/json")

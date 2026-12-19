@@ -971,7 +971,7 @@ async fn gateway_deployments_guard_credential_references() {
     let status = super::routes::delete_deployment(
         State(state.clone()),
         admin.clone(),
-        Path("primary".to_owned()),
+        Path((serde::de::IgnoredAny, "primary".to_owned())),
     )
     .await
     .expect("delete");
@@ -1540,7 +1540,7 @@ async fn gateway_body_rejections_render_wyrd_problems() {
         ("application/json", r#"{"rules": "wrong"}"#),
         ("text/plain", r#"{"rules": []}"#),
     ] {
-        let request = Request::put("/v1/admin/gateway/fallback-policy")
+        let request = Request::put("/v1/tenants/test-tenant-1/admin/gateway/fallback-policy")
             .header("content-type", content_type)
             .body(Body::from(body))
             .expect("request builds");

@@ -32,6 +32,7 @@ use wyrd_spec::verification::{
 use super::service::{InputDownload, VerificationControl};
 use crate::components::auth::Caller;
 use crate::components::storage::routes::extract_idempotency_key;
+use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, path_rejection, query_rejection};
 use crate::http::middleware::edge_timeout::EdgeTimer;
 use crate::http::middleware::metrics::RequestArrival;
@@ -111,9 +112,9 @@ async fn decode_body<T: serde::de::DeserializeOwned>(body: Body) -> Result<T, Wy
 async fn get_binding(
     State(state): State<AppState>,
     caller: Caller,
-    binding_id: Result<Path<BindingId>, PathRejection>,
+    binding_id: Result<Path<(TenantKey, BindingId)>, PathRejection>,
 ) -> Result<Json<VerificationBindingStatus>, WyrdErrorResponse> {
-    let Path(binding_id) = binding_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, binding_id)) = binding_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         VerificationControl::new(&state)
             .get_binding(&caller, binding_id)
@@ -125,7 +126,7 @@ async fn get_binding(
 /// completed File upload of.
 ///
 /// Each returned upload is transferred by its plan and finished through
-/// `POST /v1/cards/upload/{upload_id}/complete`.
+/// `POST /v1/tenants/{tenantKey}/cards/upload/{upload_id}/complete`.
 ///
 /// # Errors
 /// Returns a stable Wyrd error when the body is malformed, a file or the
@@ -175,7 +176,7 @@ async fn evidence(
 ///
 /// Every Verifier bound to the repository, or admitted for the commit, that
 /// declares `input` with `deferred: true` accepts the value; a waiting
-/// execution resumes. Upload a File through `POST /v1/verification/evidence`
+/// execution resumes. Upload a File through `POST /v1/tenants/{tenantKey}/verification/evidence`
 /// first. Publishing never starts an execution.
 ///
 /// # Errors
@@ -306,7 +307,7 @@ async fn enqueue(
     get,
     path = "/verification/executions/{execution_id}",
     params(("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-        POST /v1/verification/enqueue")),
+        POST /v1/tenants/{tenantKey}/verification/enqueue")),
     responses(
         (status = 200, description = "Execution status", body = VerificationExecutionState),
         (status = 400, description = "The execution ID is not a valid UUID \
@@ -329,9 +330,9 @@ async fn enqueue(
 async fn get_execution(
     State(state): State<AppState>,
     caller: Caller,
-    execution_id: Result<Path<ExecutionId>, PathRejection>,
+    execution_id: Result<Path<(TenantKey, ExecutionId)>, PathRejection>,
 ) -> Result<Json<VerificationExecutionState>, WyrdErrorResponse> {
-    let Path(execution_id) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id)) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         VerificationControl::new(&state)
             .get_execution(&caller, execution_id)
@@ -354,7 +355,7 @@ async fn get_execution(
     path = "/verification/executions/{execution_id}/invocations",
     params(
         ("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-          POST /v1/verification/enqueue"),
+          POST /v1/tenants/{tenantKey}/verification/enqueue"),
         ExecutionPageQuery
     ),
     responses(
@@ -382,10 +383,10 @@ async fn get_execution(
 async fn list_invocations(
     State(state): State<AppState>,
     caller: Caller,
-    execution_id: Result<Path<ExecutionId>, PathRejection>,
+    execution_id: Result<Path<(TenantKey, ExecutionId)>, PathRejection>,
     query: Result<Query<ExecutionPageQuery>, QueryRejection>,
 ) -> Result<Json<InvocationPage>, WyrdErrorResponse> {
-    let Path(execution_id) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id)) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         VerificationControl::new(&state)
@@ -405,7 +406,7 @@ async fn list_invocations(
     path = "/verification/executions/{execution_id}/publications",
     params(
         ("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-          POST /v1/verification/enqueue"),
+          POST /v1/tenants/{tenantKey}/verification/enqueue"),
         ExecutionPageQuery
     ),
     responses(
@@ -432,10 +433,10 @@ async fn list_invocations(
 async fn list_publications(
     State(state): State<AppState>,
     caller: Caller,
-    execution_id: Result<Path<ExecutionId>, PathRejection>,
+    execution_id: Result<Path<(TenantKey, ExecutionId)>, PathRejection>,
     query: Result<Query<ExecutionPageQuery>, QueryRejection>,
 ) -> Result<Json<PublicationPage>, WyrdErrorResponse> {
-    let Path(execution_id) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id)) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         VerificationControl::new(&state)
@@ -456,7 +457,7 @@ async fn list_publications(
     path = "/verification/executions/{execution_id}/publications/{step_id}/{name}",
     params(
         ("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-          POST /v1/verification/enqueue"),
+          POST /v1/tenants/{tenantKey}/verification/enqueue"),
         ("step_id" = TaskId, Path, description = "The producer step"),
         ("name" = PublicationName, Path, description = "The logical publication name"),
         PublicationSelector
@@ -487,10 +488,11 @@ async fn list_publications(
 async fn get_publication(
     State(state): State<AppState>,
     caller: Caller,
-    path: Result<Path<(ExecutionId, TaskId, PublicationName)>, PathRejection>,
+    path: Result<Path<(TenantKey, ExecutionId, TaskId, PublicationName)>, PathRejection>,
     query: Result<Query<PublicationSelector>, QueryRejection>,
 ) -> Result<Json<Publication>, WyrdErrorResponse> {
-    let Path((execution_id, step, name)) = path.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id, step, name)) =
+        path.map_err(|rejection| path_rejection(&rejection))?;
     let Query(selector) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         VerificationControl::new(&state)
@@ -515,7 +517,7 @@ async fn get_publication(
     path = "/verification/executions/{execution_id}/publications/{step_id}/{name}/download",
     params(
         ("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-          POST /v1/verification/enqueue"),
+          POST /v1/tenants/{tenantKey}/verification/enqueue"),
         ("step_id" = TaskId, Path, description = "The producer step"),
         ("name" = PublicationName, Path, description = "The logical publication name"),
         PublicationSelector
@@ -549,10 +551,11 @@ async fn get_publication(
 async fn download_publication(
     State(state): State<AppState>,
     caller: Caller,
-    path: Result<Path<(ExecutionId, TaskId, PublicationName)>, PathRejection>,
+    path: Result<Path<(TenantKey, ExecutionId, TaskId, PublicationName)>, PathRejection>,
     query: Result<Query<PublicationSelector>, QueryRejection>,
 ) -> Result<Json<DownloadInitResponse>, WyrdErrorResponse> {
-    let Path((execution_id, step, name)) = path.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id, step, name)) =
+        path.map_err(|rejection| path_rejection(&rejection))?;
     let Query(selector) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         VerificationControl::new(&state)
@@ -576,7 +579,7 @@ async fn download_publication(
     path = "/verification/executions/{execution_id}/publications/{step_id}/{name}/content",
     params(
         ("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-          POST /v1/verification/enqueue"),
+          POST /v1/tenants/{tenantKey}/verification/enqueue"),
         ("step_id" = TaskId, Path, description = "The producer step"),
         ("name" = PublicationName, Path, description = "The logical publication name"),
         PublicationSelector
@@ -614,10 +617,11 @@ async fn download_publication(
 async fn publication_content(
     State(state): State<AppState>,
     caller: Caller,
-    path: Result<Path<(ExecutionId, TaskId, PublicationName)>, PathRejection>,
+    path: Result<Path<(TenantKey, ExecutionId, TaskId, PublicationName)>, PathRejection>,
     query: Result<Query<PublicationSelector>, QueryRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
-    let Path((execution_id, step, name)) = path.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id, step, name)) =
+        path.map_err(|rejection| path_rejection(&rejection))?;
     let Query(selector) = query.map_err(|rejection| query_rejection(&rejection))?;
     let (stream, len) = VerificationControl::new(&state)
         .content(&caller, execution_id, &step, &name, &selector)
@@ -681,9 +685,9 @@ async fn publication_content(
 async fn download_input(
     State(state): State<AppState>,
     caller: Caller,
-    path: Result<Path<(ExecutionId, SlotName)>, PathRejection>,
+    path: Result<Path<(TenantKey, ExecutionId, SlotName)>, PathRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
-    let Path((execution_id, slot)) = path.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id, slot)) = path.map_err(|rejection| path_rejection(&rejection))?;
     match VerificationControl::new(&state)
         .download_input(&caller, execution_id, &slot)
         .await?
@@ -725,7 +729,7 @@ async fn download_input(
     post,
     path = "/verification/executions/{execution_id}/cancel",
     params(("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-        POST /v1/verification/enqueue")),
+        POST /v1/tenants/{tenantKey}/verification/enqueue")),
     responses(
         (status = 200, description = "The execution's status after cancellation",
          body = CancelExecutionResponse),
@@ -753,9 +757,9 @@ async fn download_input(
 async fn cancel_execution(
     State(state): State<AppState>,
     caller: Caller,
-    execution_id: Result<Path<ExecutionId>, PathRejection>,
+    execution_id: Result<Path<(TenantKey, ExecutionId)>, PathRejection>,
 ) -> Result<Json<CancelExecutionResponse>, WyrdErrorResponse> {
-    let Path(execution_id) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id)) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         VerificationControl::new(&state)
             .cancel(&caller, execution_id)
@@ -779,7 +783,7 @@ async fn cancel_execution(
     path = "/verification/executions/{execution_id}/approvals/{approval_id}",
     params(
         ("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-            POST /v1/verification/enqueue"),
+            POST /v1/tenants/{tenantKey}/verification/enqueue"),
         ("approval_id" = ApprovalId, Path, description = "A pending approval_id from the \
             execution's approvals list")
     ),
@@ -818,10 +822,11 @@ async fn cancel_execution(
 async fn decide_approval(
     State(state): State<AppState>,
     caller: Caller,
-    ids: Result<Path<(ExecutionId, ApprovalId)>, PathRejection>,
+    ids: Result<Path<(TenantKey, ExecutionId, ApprovalId)>, PathRejection>,
     body: Body,
 ) -> Result<Json<ApprovalReceipt>, WyrdErrorResponse> {
-    let Path((execution_id, approval_id)) = ids.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id, approval_id)) =
+        ids.map_err(|rejection| path_rejection(&rejection))?;
     let request: DecideApprovalRequest = decode_body(body).await?;
     Ok(Json(
         VerificationControl::new(&state)
@@ -843,7 +848,7 @@ async fn decide_approval(
     path = "/verification/executions/{execution_id}/feedback",
     params(
         ("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-          POST /v1/verification/execute or POST /v1/verification/enqueue"),
+          POST /v1/tenants/{tenantKey}/verification/execute or POST /v1/tenants/{tenantKey}/verification/enqueue"),
         FindingFeedbackQuery
     ),
     responses(
@@ -873,10 +878,10 @@ async fn decide_approval(
 async fn finding_feedback(
     State(state): State<AppState>,
     caller: Caller,
-    execution_id: Result<Path<ExecutionId>, PathRejection>,
+    execution_id: Result<Path<(TenantKey, ExecutionId)>, PathRejection>,
     query: Result<Query<FindingFeedbackQuery>, QueryRejection>,
 ) -> Result<Json<FindingFeedbackPage>, WyrdErrorResponse> {
-    let Path(execution_id) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id)) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         VerificationControl::new(&state)
@@ -901,7 +906,7 @@ async fn finding_feedback(
     put,
     path = "/verification/executions/{execution_id}/feedback",
     params(("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-        POST /v1/verification/execute or POST /v1/verification/enqueue")),
+        POST /v1/tenants/{tenantKey}/verification/execute or POST /v1/tenants/{tenantKey}/verification/enqueue")),
     request_body = SaveFindingFeedbackRequest,
     responses(
         (status = 200, description = "The caller's assessment as stored", body = FindingFeedback),
@@ -933,10 +938,10 @@ async fn finding_feedback(
 async fn save_finding_feedback(
     State(state): State<AppState>,
     caller: Caller,
-    execution_id: Result<Path<ExecutionId>, PathRejection>,
+    execution_id: Result<Path<(TenantKey, ExecutionId)>, PathRejection>,
     body: Body,
 ) -> Result<Json<FindingFeedback>, WyrdErrorResponse> {
-    let Path(execution_id) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id)) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
     let request: SaveFindingFeedbackRequest = decode_body(body).await?;
     Ok(Json(
         VerificationControl::new(&state)
@@ -956,7 +961,7 @@ async fn save_finding_feedback(
     get,
     path = "/verification/executions/{execution_id}/details",
     params(("execution_id" = ExecutionId, Path, description = "Execution ID returned by \
-        POST /v1/verification/execute or POST /v1/verification/enqueue")),
+        POST /v1/tenants/{tenantKey}/verification/execute or POST /v1/tenants/{tenantKey}/verification/enqueue")),
     responses(
         (status = 200, description = "Execution details", body = VerificationDetails),
         (status = 400, description = "The execution ID is not a valid UUID \
@@ -982,9 +987,9 @@ async fn save_finding_feedback(
 async fn get_execution_details(
     State(state): State<AppState>,
     caller: Caller,
-    execution_id: Result<Path<ExecutionId>, PathRejection>,
+    execution_id: Result<Path<(TenantKey, ExecutionId)>, PathRejection>,
 ) -> Result<Json<VerificationDetails>, WyrdErrorResponse> {
-    let Path(execution_id) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, execution_id)) = execution_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         VerificationControl::new(&state)
             .get_execution_details(&caller, execution_id)

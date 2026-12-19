@@ -30,7 +30,7 @@ use rmcp::model::{CallToolResult, Tool, ToolAnnotations};
 use schemars::JsonSchema;
 use schemars::SchemaGenerator;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::Value as JsonValue;
 use wyrd_runtime::Permission;
 use wyrd_spec::auth::{
@@ -514,7 +514,7 @@ impl WyrdMcpHandler {
                     access::principal_access(
                         state(),
                         caller,
-                        Ok(Path(args.principal_id.as_uuid())),
+                        Ok(Path((IgnoredAny, args.principal_id.as_uuid()))),
                         Ok(Query(AccessQuery { after: args.after })),
                     )
                     .await,
@@ -531,13 +531,21 @@ impl WyrdMcpHandler {
                     description: args.description,
                 };
                 project(
-                    access::put_access_role(state(), caller, Ok(Path(args.role)), Ok(Json(body)))
-                        .await,
+                    access::put_access_role(
+                        state(),
+                        caller,
+                        Ok(Path((IgnoredAny, args.role))),
+                        Ok(Json(body)),
+                    )
+                    .await,
                 )
             }
             DELETE_ROLE => {
                 let args: DeleteRoleArgs = parse_args(arguments, name)?;
-                project(access::delete_access_role(state(), caller, Ok(Path(args.role))).await)
+                project(
+                    access::delete_access_role(state(), caller, Ok(Path((IgnoredAny, args.role))))
+                        .await,
+                )
             }
             LIST_BINDINGS => {
                 let query: RoleBindingQuery =
@@ -551,7 +559,12 @@ impl WyrdMcpHandler {
             UNBIND => {
                 let args: UnbindArgs = parse_args(arguments, name)?;
                 project(
-                    access::delete_access_binding(state(), caller, Ok(Path(args.binding_id))).await,
+                    access::delete_access_binding(
+                        state(),
+                        caller,
+                        Ok(Path((IgnoredAny, args.binding_id))),
+                    )
+                    .await,
                 )
             }
             LIST_GROUPS => {
@@ -564,11 +577,22 @@ impl WyrdMcpHandler {
             }
             DELETE_GROUP => {
                 let args: DeleteGroupArgs = parse_args(arguments, name)?;
-                project(access::delete_access_group(state(), caller, Ok(Path(args.group_id))).await)
+                project(
+                    access::delete_access_group(
+                        state(),
+                        caller,
+                        Ok(Path((IgnoredAny, args.group_id))),
+                    )
+                    .await,
+                )
             }
             ADD_GROUP_MEMBER | REMOVE_GROUP_MEMBER => {
                 let args: GroupMemberArgs = parse_args(arguments, name)?;
-                let target = Ok(Path((args.group_id, args.principal_id.as_uuid())));
+                let target = Ok(Path((
+                    IgnoredAny,
+                    args.group_id,
+                    args.principal_id.as_uuid(),
+                )));
                 project(if name == ADD_GROUP_MEMBER {
                     access::add_access_group_member(state(), caller, target).await
                 } else {

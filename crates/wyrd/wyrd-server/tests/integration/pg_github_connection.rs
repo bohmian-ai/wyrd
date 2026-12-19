@@ -217,7 +217,7 @@ async fn installation_tokens_follow_repository_access() {
     let disconnected = server
         .oneshot_authenticated(
             &token,
-            Request::delete("/v1/integrations/github")
+            Request::delete("/v1/tenants/test-tenant-1/integrations/github")
                 .body(Body::empty())
                 .expect("request builds"),
         )
@@ -226,14 +226,14 @@ async fn installation_tokens_follow_repository_access() {
     assert_eq!(disconnected.status(), 200);
     for (request, status) in [
         (
-            Request::post("/v1/integrations/github/connect")
+            Request::post("/v1/tenants/test-tenant-1/integrations/github/connect")
                 .header("content-type", "application/json")
                 .body(Body::from("{}"))
                 .expect("request builds"),
             201,
         ),
         (
-            Request::get("/v1/integrations/github")
+            Request::get("/v1/tenants/test-tenant-1/integrations/github")
                 .body(Body::empty())
                 .expect("request builds"),
             200,
@@ -256,7 +256,7 @@ async fn installation_tokens_follow_repository_access() {
     let denied = server
         .oneshot_authenticated(
             &viewer_token,
-            Request::get("/v1/integrations/github")
+            Request::get("/v1/tenants/test-tenant-1/integrations/github")
                 .body(Body::empty())
                 .expect("request builds"),
         )
@@ -383,7 +383,7 @@ impl Connected {
     async fn view(&self) -> serde_json::Value {
         let response = self
             .send(
-                Request::get("/v1/integrations/github")
+                Request::get("/v1/tenants/test-tenant-1/integrations/github")
                     .body(Body::empty())
                     .expect("request builds"),
             )
@@ -402,7 +402,7 @@ impl Connected {
     async fn connect(&self) -> String {
         let response = self
             .send(
-                Request::post("/v1/integrations/github/connect")
+                Request::post("/v1/tenants/test-tenant-1/integrations/github/connect")
                     .header("content-type", "application/json")
                     .body(Body::from("{}"))
                     .expect("request builds"),
@@ -426,7 +426,7 @@ impl Connected {
     async fn disconnect(&self) {
         let response = self
             .send(
-                Request::delete("/v1/integrations/github")
+                Request::delete("/v1/tenants/test-tenant-1/integrations/github")
                     .body(Body::empty())
                     .expect("request builds"),
             )
@@ -719,7 +719,7 @@ async fn state_saved_under_other_app_settings_grants_nothing() {
     connected
         .rewrite(
             "UPDATE wyrd.auth_login_state \
-                SET redirect_uri = 'https://old.example/v1/integrations/github/callback' \
+                SET redirect_uri = 'https://old.example/v1/tenants/test-tenant-1/integrations/github/callback' \
               WHERE flow = 'github'",
         )
         .await;
@@ -747,7 +747,7 @@ async fn state_saved_under_other_app_settings_grants_nothing() {
     let setup = connected
         .send(
             Request::get(format!(
-                "/v1/integrations/github/setup?installation_id=101&setup_action=install&state={state}"
+                "/v1/tenants/test-tenant-1/integrations/github/setup?installation_id=101&setup_action=install&state={state}"
             ))
             .body(Body::empty())
             .expect("request builds"),
@@ -813,12 +813,12 @@ async fn github_configuration_needs_its_own_permission() {
             .as_u16()
     };
     let view = || {
-        Request::get("/v1/integrations/github")
+        Request::get("/v1/tenants/test-tenant-1/integrations/github")
             .body(Body::empty())
             .expect("request builds")
     };
     let connect = || {
-        Request::post("/v1/integrations/github/connect")
+        Request::post("/v1/tenants/test-tenant-1/integrations/github/connect")
             .header("content-type", "application/json")
             .body(Body::from("{}"))
             .expect("request builds")
@@ -842,7 +842,7 @@ async fn github_configuration_needs_its_own_permission() {
         201,
         "the configurator connects"
     );
-    let oidc = Request::get("/v1/identity/oidc/connections")
+    let oidc = Request::get("/v1/tenants/test-tenant-1/identity/oidc/connections")
         .header("host", "localhost")
         .body(Body::empty())
         .expect("request builds");
@@ -851,7 +851,7 @@ async fn github_configuration_needs_its_own_permission() {
         403,
         "no OIDC administration"
     );
-    let cards = Request::get("/v1/cards")
+    let cards = Request::get("/v1/tenants/test-tenant-1/cards")
         .body(Body::empty())
         .expect("request builds");
     assert_eq!(status(configurator, cards).await, 403, "no tenant data");

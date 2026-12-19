@@ -150,7 +150,7 @@ mod pg_tests {
         let state = test_state().await;
         let token = mint_test_user_jwt(&state, tenant);
         let mut parts = Request::builder()
-            .uri("/v1/cards/upload/init")
+            .uri("/v1/tenants/test-tenant-1/cards/upload/init")
             .header("x-wyrd-access-token", format!("Bearer {token}"))
             .body(())
             .expect("request builds")

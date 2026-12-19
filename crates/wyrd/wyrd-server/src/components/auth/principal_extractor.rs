@@ -415,7 +415,7 @@ mod pg_tests {
     }
 
     fn request_parts(token: Option<&str>) -> Parts {
-        let mut builder = Request::builder().uri("/v1/cards/upload/init");
+        let mut builder = Request::builder().uri("/v1/tenants/test-tenant-1/cards/upload/init");
         if let Some(token) = token {
             builder = builder.header("x-wyrd-access-token", format!("Bearer {token}"));
         }

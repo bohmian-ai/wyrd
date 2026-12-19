@@ -266,7 +266,7 @@ impl Deployment {
         edit(&mut body);
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/v1/cards")
+            .uri("/v1/tenants/test-tenant-1/cards")
             .header(header::CONTENT_TYPE, "application/json")
             .header("Idempotency-Key", key)
             .body(Body::from(body.to_string()))
@@ -441,7 +441,9 @@ impl Deployment {
     pub(super) async fn settled(&self, execution: Uuid) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
         while self
-            .get(&format!("/v1/verification/executions/{execution}"))
+            .get(&format!(
+                "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+            ))
             .await["result"]
             .is_null()
         {
@@ -478,7 +480,9 @@ impl Deployment {
     /// Panics when the details are not served or hold no `pr` step.
     pub(super) async fn extraction(&self, execution: Uuid) -> Value {
         let details = self
-            .get(&format!("/v1/verification/executions/{execution}/details"))
+            .get(&format!(
+                "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+            ))
             .await;
         let step = &details["outcome"]["steps"][0];
         assert_eq!(
@@ -631,7 +635,9 @@ async fn successive_heads_extract_the_full_then_the_incremental_change() {
     assert_eq!(extraction["changes"]["base"], sha('c'), "{extraction}");
     assert_eq!(extraction["changes"]["head"], sha('a'), "{extraction}");
     let details = deployment
-        .get(&format!("/v1/verification/executions/{first}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{first}/details"
+        ))
         .await;
     assert!(
         !deployment.mock.token_requests().is_empty(),
@@ -822,7 +828,9 @@ async fn an_agent_reads_the_extraction_as_prompt_values_and_workspace_json() {
     let execution = deployment.review(&sha('a'), "opened").await;
     let extraction = deployment.extraction(execution).await;
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     assert_eq!(details["outcome"]["verdict"], "passed", "{details}");
 
@@ -1017,7 +1025,9 @@ async fn an_empty_incremental_change_is_evidence_and_never_a_pass() {
         "src/handler.ts"
     );
     let details = deployment
-        .get(&format!("/v1/verification/executions/{second}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{second}/details"
+        ))
         .await;
     assert_eq!(details["outcome"]["verdict"], "failed", "{details}");
 }
@@ -1035,7 +1045,9 @@ async fn an_unextracted_review_never_becomes_the_baseline() {
 
     let unreadable = deployment.review(&sha('d'), "synchronize").await;
     let details = deployment
-        .get(&format!("/v1/verification/executions/{unreadable}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{unreadable}/details"
+        ))
         .await;
     assert_eq!(details["outcome"]["steps"][0]["id"], "pr", "{details}");
     assert_eq!(
@@ -1075,7 +1087,9 @@ async fn an_extracted_review_that_fails_is_the_next_baseline() {
     );
     let failed = deployment.review(&sha('b'), "synchronize").await;
     let details = deployment
-        .get(&format!("/v1/verification/executions/{failed}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{failed}/details"
+        ))
         .await;
     assert_eq!(details["outcome"]["verdict"], "failed", "{details}");
 
@@ -1121,7 +1135,7 @@ async fn direct_verification_of_a_pull_request_verifier_refuses_before_any_step(
 
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/v1/verification/execute")
+        .uri("/v1/tenants/test-tenant-1/verification/execute")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({"verifier_card_uid": verifier, "card_uid": repository, "inputs": {}})
@@ -1189,7 +1203,7 @@ async fn queued_work_without_an_admitted_pull_request_extracts_nothing() {
 
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/v1/verification/enqueue")
+        .uri("/v1/tenants/test-tenant-1/verification/enqueue")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({"verifier_card_uid": verifier, "card_uid": repository, "inputs": {}})
@@ -1214,7 +1228,9 @@ async fn queued_work_without_an_admitted_pull_request_extracts_nothing() {
     deployment.settled(execution).await;
 
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     let step = &details["outcome"]["steps"][0];
     assert_eq!(
@@ -1289,7 +1305,9 @@ async fn unreadable_execution_history_is_retried_and_never_a_first_review() {
     let execution = deployment.review(&sha('a'), "opened").await;
 
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     let step = &details["outcome"]["steps"][0];
     assert_eq!(
@@ -1420,7 +1438,9 @@ async fn an_agent_consumes_the_live_extraction_while_persistence_is_held() {
         "the Prompt carries the extracted head source: {prompt}"
     );
     let status = deployment
-        .get(&format!("/v1/verification/executions/{execution}"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+        ))
         .await;
     assert_eq!(status["status"], "running", "{status}");
     assert_eq!(status["result"], Value::Null, "{status}");
@@ -1428,7 +1448,9 @@ async fn an_agent_consumes_the_live_extraction_while_persistence_is_held() {
     drop(share);
     deployment.settled(execution).await;
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     assert_eq!(details["outcome"]["verdict"], "passed", "{details}");
     assert_eq!(
@@ -1488,7 +1510,7 @@ async fn an_approval_beside_running_work_is_decided_before_it_parks() {
     });
     extraction_read.arrived().await;
 
-    let uri = format!("/v1/verification/executions/{execution}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let served = loop {
         let served = deployment.get(&uri).await;
@@ -1656,7 +1678,9 @@ async fn recovery_reuses_the_accepted_extraction_after_library_contexts_expire()
     deployment.settled(execution).await;
 
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     assert_eq!(details["outcome"]["verdict"], "passed", "{details}");
     assert_eq!(
@@ -1770,7 +1794,9 @@ async fn superseded_running_work_never_becomes_the_baseline() {
         json!({"execution_id": first, "head": sha('a')})
     );
     let status = deployment
-        .get(&format!("/v1/verification/executions/{running}"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{running}"
+        ))
         .await;
     assert_eq!(status["status"], "cancelled", "{status}");
 }
@@ -1906,7 +1932,9 @@ async fn unreviewable_files_are_carried_by_identity_and_guidance_is_evidence() {
         "{guidance}"
     );
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     assert_eq!(details["outcome"]["verdict"], "passed", "{details}");
     let judged: Vec<&Value> = details["outcome"]["requirements"]
@@ -2070,7 +2098,9 @@ async fn missing_changed_source_fails_the_extraction_and_never_passes() {
     let execution = deployment.review(&sha('a'), "opened").await;
 
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     assert_eq!(
         details["outcome"]["steps"][0]["status"], "failed",
@@ -2102,7 +2132,9 @@ async fn a_truncated_patch_fails_the_extraction_and_never_passes() {
     let execution = deployment.review(&sha('a'), "opened").await;
 
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     let step = &details["outcome"]["steps"][0];
     assert_eq!(
@@ -2215,7 +2247,9 @@ async fn omitted_context_is_recorded_and_fails_a_completeness_requirement() {
         "the library's coverage is carried: {context}"
     );
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     assert_eq!(details["outcome"]["verdict"], "failed", "{details}");
 }
@@ -2250,7 +2284,9 @@ async fn a_model_refusing_the_input_size_never_passes_the_review() {
     let execution = deployment.review(&sha('a'), "opened").await;
 
     let details = deployment
-        .get(&format!("/v1/verification/executions/{execution}/details"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}/details"
+        ))
         .await;
     let steps = &details["outcome"]["steps"];
     assert_eq!(steps[0]["status"], "succeeded", "{details}");

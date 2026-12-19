@@ -1,6 +1,6 @@
 //! Tenant gateway administration client.
 //!
-//! [`Gateway`] projects the `/v1/admin/gateway` routes onto typed
+//! [`Gateway`] projects the `/v1/tenants/{tenantKey}/admin/gateway` routes onto typed
 //! `wyrd-spec` contracts. The server owns authorization, audit, validation,
 //! and persistence; this handle only chooses the route and decodes
 //! the redacted response, so every language SDK, the CLI, and agents see the

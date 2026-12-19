@@ -5,7 +5,7 @@
 //! environments it may report. The browser SDK posts a [`RumBatch`] to the
 //! application's own same-origin relay, which holds a scoped Wyrd service
 //! credential and forwards the batch to
-//! `POST /v1/rum/applications/{name}/batches`. Nothing in a batch chooses the
+//! `POST /v1/tenants/{tenantKey}/rum/applications/{name}/batches`. Nothing in a batch chooses the
 //! tenant, application, Service, or authority: the server takes those from
 //! the authenticated caller and the stored application, validates the
 //! declared release and environment against them, and stamps attribution and

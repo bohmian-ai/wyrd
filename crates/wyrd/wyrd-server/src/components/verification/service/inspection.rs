@@ -55,6 +55,7 @@ use crate::audit;
 use crate::components::auth::Caller;
 use crate::components::github::delivery::GithubDeliveries;
 use crate::components::storage::inventory::ObjectInventory;
+use crate::components::storage::routes::storage_caller;
 use crate::scribe_outbox::ScribeWrite;
 use crate::state::registry_db_error;
 use crate::verification::approvals::ApprovalDecisions;
@@ -974,8 +975,10 @@ impl<'a> VerificationControl<'a> {
                 DOWNLOAD_PUBLICATION,
             )
             .await?;
+        let storage_caller = storage_caller(self.state, caller);
         let mut plan = wyrd_storage::service::download_plan(
             &self.state.storage,
+            &storage_caller,
             &object,
             self.state.storage.presign_ttl_secs(),
             file.size_bytes,
@@ -983,7 +986,8 @@ impl<'a> VerificationControl<'a> {
         )
         .await?;
         if self.state.storage.backend() == StorageBackendKind::Local {
-            plan.plan.get_url = content_url(execution_id, step, name, selector);
+            let mount = storage_caller.tenant_mount()?;
+            plan.plan.get_url = content_url(&mount, execution_id, step, name, selector);
         }
         Ok(plan)
     }
@@ -1073,6 +1077,7 @@ impl<'a> VerificationControl<'a> {
         } else {
             let plan = wyrd_storage::service::download_plan(
                 &self.state.storage,
+                &storage_caller(self.state, caller),
                 &object,
                 self.state.storage.presign_ttl_secs(),
                 size_bytes,
@@ -1242,10 +1247,11 @@ impl<'a> VerificationControl<'a> {
     }
 }
 
-/// The root-relative content route of the publication file `selector` names,
-/// which a local download plan hands out. Step and name are URL-safe by
-/// validation; the selector is form-encoded.
+/// The root-relative content route, under the tenant product `mount`, of the
+/// publication file `selector` names, which a local download plan hands out.
+/// Step and name are URL-safe by validation; the selector is form-encoded.
 fn content_url(
+    mount: &str,
     execution_id: ExecutionId,
     step: &TaskId,
     name: &PublicationName,
@@ -1263,7 +1269,7 @@ fn content_url(
         query.append_pair("path", path);
     }
     format!(
-        "/v1/verification/executions/{execution_id}/publications/{}/{}/content?{}",
+        "{mount}/verification/executions/{execution_id}/publications/{}/{}/content?{}",
         step.as_str(),
         name.as_str(),
         query.finish()

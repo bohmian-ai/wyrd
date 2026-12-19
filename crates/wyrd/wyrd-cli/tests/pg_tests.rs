@@ -1057,6 +1057,7 @@ async fn init_repeat_and_partial_failure_preserve_state() {
                     expires_in: 3600,
                     refresh_token: Some(SecretBearer::new("unused-refresh".to_owned())),
                     issued_token_type: None,
+                    tenant: Some(slug.clone()),
                 },
             )
             .expect("login record"),

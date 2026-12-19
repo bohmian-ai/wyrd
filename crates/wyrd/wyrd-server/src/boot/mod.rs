@@ -204,7 +204,7 @@ pub enum ServerBootError {
     #[error(
         "trusted issuer {issuer} is principal_kind = human; trusted issuers are workload-only. \
          Configure human login through the tenant OIDC connection API \
-         (PUT /v1/identity/oidc/candidate, then test and activate) and set \
+         (PUT /v1/tenants/{{tenantKey}}/identity/oidc/candidate, then test and activate) and set \
          principal_kind = \"workload\" or remove this entry"
     )]
     HumanIssuerSeed {

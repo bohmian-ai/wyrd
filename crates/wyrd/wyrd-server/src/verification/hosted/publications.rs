@@ -227,6 +227,7 @@ impl<'a> Publications<'a> {
     ) -> Result<StoredObjectRef, WyrdError> {
         let caller = StorageCaller {
             data_tenant_id: self.caller.data_tenant_id,
+            route: None,
         };
         let file = put_file(
             &self.state.storage,

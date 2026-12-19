@@ -82,7 +82,7 @@ impl HumanSso {
     }
 
     /// Stage, test, and activate the public Keycloak `wyrd-human` connection
-    /// for the tenant `admin_key` belongs to, mapping `wyrd-admins` to
+    /// for the fixture tenant `admin_key` belongs to, mapping `wyrd-admins` to
     /// `admin`, `wyrd-editors` to `editor`, and `wyrd-viewers` to `viewer`.
     ///
     /// The candidate test is a real sign-in as Keycloak's `alice`;
@@ -96,7 +96,7 @@ impl HumanSso {
             .call(
                 &token,
                 reqwest::Method::PUT,
-                "/v1/identity/oidc/candidate",
+                &format!("/v1/tenants/{FIXTURE_TENANT_SLUG}/identity/oidc/candidate"),
                 json!({
                     "issuer": keycloak_issuer(),
                     "client_id": "wyrd-human",
@@ -115,7 +115,7 @@ impl HumanSso {
             .call(
                 &token,
                 reqwest::Method::POST,
-                "/v1/identity/oidc/candidate/test",
+                &format!("/v1/tenants/{FIXTURE_TENANT_SLUG}/identity/oidc/candidate/test"),
                 json!({ "expected_revision": revision }),
             )
             .await;
@@ -136,7 +136,7 @@ impl HumanSso {
         self.call(
             &token,
             reqwest::Method::POST,
-            "/v1/identity/oidc/candidate/activate",
+            &format!("/v1/tenants/{FIXTURE_TENANT_SLUG}/identity/oidc/candidate/activate"),
             json!({ "expected_revision": revision, "recovery_api_key": admin_key }),
         )
         .await;

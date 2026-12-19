@@ -8,6 +8,34 @@ pub mod router;
 
 pub use router::build_router;
 
+/// The `{tenantKey}` segment that leads every tenant product route's path
+/// parameters under `/v1/tenants/{tenantKey}`.
+///
+/// `require_tenant_route` matches the segment against the caller's verified
+/// tenant before any handler runs, so handlers skip it as the first element of
+/// their `Path` tuple without allocating.
+pub(crate) type TenantKey = serde::de::IgnoredAny;
+
+/// The raw tenant key and resource `path` names under the tenant product
+/// mount: `("acme", "cards/inventory")` for `/v1/tenants/acme/cards/inventory`,
+/// and `None` for any path outside it.
+///
+/// The key is the undecoded path segment, so a percent-encoded key never
+/// equals a tenant's route key and its route check fails closed.
+pub(crate) fn tenant_route(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix("/v1/tenants/")?.split_once('/')
+}
+
+/// The resource `path` names under the tenant product mount: `cards/inventory`
+/// for `/v1/tenants/acme/cards/inventory`, and `None` for any path outside it.
+///
+/// Edge layers that run before routing classify tenant routes by this
+/// resource, whatever tenant key the path carries; the key itself is checked
+/// only after authentication.
+pub(crate) fn tenant_resource(path: &str) -> Option<&str> {
+    tenant_route(path).map(|(_, resource)| resource)
+}
+
 /// The bound of one redacted directory read that may be paged: every row when
 /// the caller names no `limit`, else at most `limit` rows plus the one that
 /// says whether another page exists.

@@ -31,7 +31,7 @@ impl RequestArrival {
 
 /// Record request count and latency labelled by method, matched route, status.
 ///
-/// Uses `MatchedPath` (the route template, e.g. `/v1/storage/{id}`) rather than
+/// Uses `MatchedPath` (the route template, e.g. `/v1/tenants/{tenantKey}/storage/{id}`) rather than
 /// the raw URI so label cardinality stays bounded. When no route matched, uses
 /// the fixed `__unmatched__` label — NOT the raw URI path — so unmatched/404
 /// traffic cannot create unbounded distinct label values. Inserts the

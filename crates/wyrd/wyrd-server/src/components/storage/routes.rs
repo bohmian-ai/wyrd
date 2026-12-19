@@ -6,7 +6,7 @@
 //! beside the route makes the capability required by each operation explicit.
 //! Operations on an existing upload select the permission from its persisted
 //! owner: `card_write` for a Card file, any `verifier:run` grant for a
-//! verification File upload opened by `POST /v1/verification/evidence`.
+//! verification File upload opened by `POST /v1/tenants/{tenantKey}/verification/evidence`.
 
 use std::str::FromStr;
 
@@ -34,6 +34,7 @@ use crate::components::cards::routes::{authorize_card_objects, authorize_card_ui
 use crate::components::cards::service::card_file;
 use crate::components::storage::inventory::ObjectInventory;
 use crate::components::verification::service::VerificationControl;
+use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, body_rejection};
 use crate::state::AppState;
 use crate::verification::hosted::inspection;
@@ -113,7 +114,7 @@ async fn init(
         )
         .await?;
     let idempotency_key = extract_idempotency_key(&headers)?;
-    let storage_caller = storage_caller(&caller);
+    let storage_caller = storage_caller(&state, &caller);
     service::upload_init(
         &state.storage,
         state.postgres.wyrd(),
@@ -176,7 +177,7 @@ struct PartUrlQuery {
 async fn part_url(
     State(state): State<AppState>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path((_, id)): Path<(TenantKey, String)>,
     Query(query): Query<PartUrlQuery>,
 ) -> Result<Json<PartUrlResponse>, WyrdErrorResponse> {
     let upload_id = parse_upload_id(&id)?;
@@ -187,7 +188,7 @@ async fn part_url(
             &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
         )
         .await?;
-    let storage_caller = storage_caller(&caller);
+    let storage_caller = storage_caller(&state, &caller);
     service::upload_part_url(
         &state.storage,
         state.postgres.wyrd(),
@@ -261,7 +262,7 @@ async fn part_url(
 async fn complete(
     State(state): State<AppState>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path((_, id)): Path<(TenantKey, String)>,
     headers: HeaderMap,
     Json(body): Json<UploadCompleteRequest>,
 ) -> Result<Json<wyrd_spec::storage::UploadCompleteResponse>, WyrdErrorResponse> {
@@ -282,7 +283,7 @@ async fn complete(
     let (response, acks) = service::upload_complete(
         &state.storage,
         state.postgres.wyrd(),
-        &storage_caller(&caller),
+        &storage_caller(&state, &caller),
         upload_id,
         idempotency_key,
         body,
@@ -373,7 +374,7 @@ pub(crate) async fn card_upload_creator(
 async fn delete_file(
     State(state): State<AppState>,
     caller: Caller,
-    Path(upload_id): Path<String>,
+    Path((_, upload_id)): Path<(TenantKey, String)>,
 ) -> Result<StatusCode, WyrdErrorResponse> {
     let upload_id = parse_upload_id(&upload_id)?;
     crate::audit::authorize(
@@ -387,7 +388,7 @@ async fn delete_file(
     service::delete_file(
         &state.storage,
         state.postgres.wyrd(),
-        &storage_caller(&caller),
+        &storage_caller(&state, &caller),
         &upload_id,
         async || {
             ObjectInventory::new(&state)
@@ -447,13 +448,13 @@ async fn delete_file(
 async fn abort(
     State(state): State<AppState>,
     caller: Caller,
-    Path(id): Path<String>,
+    Path((_, id)): Path<(TenantKey, String)>,
     headers: HeaderMap,
 ) -> Result<Json<AbortResponse>, WyrdErrorResponse> {
     let idempotency_key = extract_idempotency_key(&headers)?;
     let upload_id = parse_upload_id(&id)?;
     authorize_upload(&state, &caller, "storage.upload.abort", &upload_id).await?;
-    let storage_caller = storage_caller(&caller);
+    let storage_caller = storage_caller(&state, &caller);
     service::upload_abort(
         &state.storage,
         state.postgres.wyrd(),
@@ -516,10 +517,10 @@ async fn abort(
 async fn local_blob(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<String>, PathRejection>,
+    id: Result<Path<(TenantKey, String)>, PathRejection>,
     body: Body,
 ) -> Result<Json<LocalBlobUploadResponse>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| {
+    let Path((_, id)) = id.map_err(|rejection| {
         WyrdErrorResponse::from(WyrdError::from(WyrdStorageError::InvalidUploadId {
             reason: rejection.body_text(),
         }))
@@ -535,7 +536,7 @@ async fn local_blob(
     let body = axum::body::to_bytes(body, limit)
         .await
         .map_err(|_| too_large())?;
-    let storage_caller = storage_caller(&caller);
+    let storage_caller = storage_caller(&state, &caller);
     service::upload_local_blob(
         &state.storage,
         state.postgres.wyrd(),
@@ -604,10 +605,15 @@ async fn download_init(
         objects.as_deref(),
     )
     .await?;
-    service::download_init(&state.storage, &storage_caller(&caller), body, stored)
-        .await
-        .map(Json)
-        .map_err(WyrdErrorResponse::from)
+    service::download_init(
+        &state.storage,
+        &storage_caller(&state, &caller),
+        body,
+        stored,
+    )
+    .await
+    .map(Json)
+    .map_err(WyrdErrorResponse::from)
 }
 
 /// Read a bounded browser preview of one completed Artifact file.
@@ -842,8 +848,12 @@ async fn authorize_upload(
     operation: &str,
     upload_id: &UploadId,
 ) -> Result<(UploadOwner, u64), WyrdErrorResponse> {
-    let (owner, size_bytes) =
-        service::upload_owner(state.postgres.wyrd(), &storage_caller(caller), upload_id).await?;
+    let (owner, size_bytes) = service::upload_owner(
+        state.postgres.wyrd(),
+        &storage_caller(state, caller),
+        upload_id,
+    )
+    .await?;
     let resource = format!("upload:{upload_id}");
     match &owner {
         UploadOwner::Card(card_uid) => {
@@ -865,12 +875,15 @@ async fn authorize_upload(
 
 /// Convert the authenticated caller into the storage service's tenant context.
 ///
-/// Storage orchestration only needs the tenant its rows are isolated by; the
-/// route has already evaluated and audited the principal's permission, so no
-/// principal identity crosses into the storage crate.
-pub(crate) fn storage_caller(caller: &Caller) -> StorageCaller {
+/// Storage orchestration only needs the tenant its rows are isolated by and
+/// that tenant's route key for the local backend's minted URLs, read from the
+/// authority cache in memory: the tenant route check bound it before the
+/// handler ran. The route has already evaluated and audited the principal's
+/// permission, so no principal identity crosses into the storage crate.
+pub(crate) fn storage_caller(state: &AppState, caller: &Caller) -> StorageCaller {
     StorageCaller {
         data_tenant_id: caller.data_tenant_id,
+        route: state.auth.authority.bound_route(caller.data_tenant_id),
     }
 }
 

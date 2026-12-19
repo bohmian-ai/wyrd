@@ -847,7 +847,7 @@ mod tests {
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/v1/cards"))
+            .and(path("/v1/tenants/acme/cards"))
             .and(header("cookie", "wyrd_session_acme=opaque.1"))
             .and(header("origin", "https://ui.example.com:8443"))
             .and(header("x-forwarded-host", "ui.example.com:8443"))

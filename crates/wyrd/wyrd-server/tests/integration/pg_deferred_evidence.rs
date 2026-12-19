@@ -89,8 +89,12 @@ impl Deployment {
     /// # Panics
     /// Panics when the request cannot be served.
     pub(crate) async fn publish_as(&self, jwt: &str, body: &Value) -> (StatusCode, Value) {
-        self.post(jwt, "/v1/verification/evidence/publish", body)
-            .await
+        self.post(
+            jwt,
+            "/v1/tenants/test-tenant-1/verification/evidence/publish",
+            body,
+        )
+        .await
     }
 
     /// POST `body` to `uri` as the user holding `jwt` and return the status
@@ -305,7 +309,7 @@ async fn publication_is_matched_retained_and_resumes_the_waiting_execution() {
     let (status, plan) = deployment
         .post(
             &deployment.jwt,
-            "/v1/verification/evidence",
+            "/v1/tenants/test-tenant-1/verification/evidence",
             &json!({"files": [planned]}),
         )
         .await;
@@ -385,7 +389,11 @@ async fn publication_is_matched_retained_and_resumes_the_waiting_execution() {
         .await
         .expect("other tenant's key exchanges");
     let (status, refused) = deployment
-        .publish_as(&foreign, &publication(SLUG, C0, "ci", json_value.clone()))
+        .post(
+            &foreign,
+            "/v1/tenants/evidence-other/verification/evidence/publish",
+            &publication(SLUG, C0, "ci", json_value.clone()),
+        )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
     assert_eq!(
@@ -541,7 +549,8 @@ async fn task_input_waits_are_reported_while_an_independent_step_runs() {
             })
             .collect()
     };
-    let invocations = format!("/v1/verification/executions/{execution}/invocations");
+    let invocations =
+        format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/invocations");
     assert_eq!(
         invoked(read_as(&deployment, &deployment.jwt, &invocations).await.1),
         ["measure"],
@@ -1304,7 +1313,7 @@ async fn cancelling_a_waiting_execution_ends_its_input_waits() {
     let (status, cancelled) = deployment
         .post(
             &deployment.jwt,
-            &format!("/v1/verification/executions/{waiting}/cancel"),
+            &format!("/v1/tenants/test-tenant-1/verification/executions/{waiting}/cancel"),
             &json!({}),
         )
         .await;

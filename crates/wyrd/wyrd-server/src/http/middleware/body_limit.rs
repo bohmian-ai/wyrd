@@ -26,6 +26,7 @@ use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::error::WyrdError;
 
 use crate::http::error::WyrdErrorResponse;
+use crate::http::tenant_resource;
 
 /// Tower layer that wraps a service with the Wyrd-owned body size limiter.
 #[derive(Clone)]
@@ -107,23 +108,26 @@ where
     /// unbounded to a route that owns its own bound.
     ///
     /// Audio, verification request, evidence-planning, and evidence
-    /// publication routes, and the
-    /// local upload route (`/v1/cards/upload/local/{id}`) bound their bodies
+    /// publication routes, and the local upload route
+    /// (`/v1/tenants/{tenantKey}/cards/upload/local/{id}`) bound their bodies
     /// in their handlers — the local upload against its upload's declared
     /// size — so this layer never caps them below the storage object limit.
     /// Every other body is capped, with OTLP routes using their own limit
     /// and admission.
     fn call(&mut self, request: Request<Body>) -> Self::Future {
         let path = request.uri().path();
-        if matches!(
-            path,
-            "/v1/audio/transcriptions"
-                | "/v1/audio/translations"
-                | "/v1/verification/execute"
-                | "/v1/verification/enqueue"
-                | "/v1/verification/evidence"
-                | "/v1/verification/evidence/publish"
-        ) || path.starts_with("/v1/cards/upload/local/")
+        let resource = tenant_resource(path);
+        if matches!(path, "/v1/audio/transcriptions" | "/v1/audio/translations")
+            || matches!(
+                resource,
+                Some(
+                    "verification/execute"
+                        | "verification/enqueue"
+                        | "verification/evidence"
+                        | "verification/evidence/publish"
+                )
+            )
+            || resource.is_some_and(|resource| resource.starts_with("cards/upload/local/"))
         {
             let mut inner = self.inner.clone();
             return Box::pin(async move { inner.call(request).await.map_err(Into::into) });
@@ -539,7 +543,7 @@ mod tests {
             }));
         let declared = |bytes: usize| {
             Request::builder()
-                .uri("/v1/cards")
+                .uri("/v1/tenants/test-tenant-1/cards")
                 .header(axum::http::header::CONTENT_LENGTH, bytes.to_string())
                 .body(Body::from(vec![0_u8; bytes]))
                 .expect("declared request")
@@ -547,7 +551,7 @@ mod tests {
         let undeclared = |bytes: usize| {
             Request::builder()
                 .version(axum::http::Version::HTTP_2)
-                .uri("/v1/cards")
+                .uri("/v1/tenants/test-tenant-1/cards")
                 .body(Body::from(vec![0_u8; bytes]))
                 .expect("undeclared request")
         };
@@ -680,7 +684,7 @@ mod tests {
             axum::http::StatusCode::OK
         );
         let protected = Request::builder()
-            .uri("/v1/cards")
+            .uri("/v1/tenants/test-tenant-1/cards")
             .header(axum::http::header::CONTENT_LENGTH, "17")
             .body(Body::empty())
             .expect("protected request");
@@ -709,14 +713,26 @@ mod tests {
         for (path, status) in [
             ("/v1/audio/transcriptions", axum::http::StatusCode::OK),
             ("/v1/audio/translations", axum::http::StatusCode::OK),
-            ("/v1/verification/execute", axum::http::StatusCode::OK),
-            ("/v1/verification/enqueue", axum::http::StatusCode::OK),
-            ("/v1/verification/evidence", axum::http::StatusCode::OK),
             (
-                "/v1/verification/evidence/publish",
+                "/v1/tenants/acme/verification/execute",
                 axum::http::StatusCode::OK,
             ),
-            ("/v1/cards/upload/local/00", axum::http::StatusCode::OK),
+            (
+                "/v1/tenants/acme/verification/enqueue",
+                axum::http::StatusCode::OK,
+            ),
+            (
+                "/v1/tenants/acme/verification/evidence",
+                axum::http::StatusCode::OK,
+            ),
+            (
+                "/v1/tenants/acme/verification/evidence/publish",
+                axum::http::StatusCode::OK,
+            ),
+            (
+                "/v1/tenants/acme/cards/upload/local/00",
+                axum::http::StatusCode::OK,
+            ),
             (
                 "/v1/audio/speech",
                 axum::http::StatusCode::PAYLOAD_TOO_LARGE,

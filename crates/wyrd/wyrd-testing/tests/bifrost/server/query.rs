@@ -1409,7 +1409,7 @@ async fn prove_service_b_acts_for_service_a() -> Result<(), ServerJourneyError> 
     let refused = delegated
         .request_json::<_, serde_json::Value>(
             reqwest::Method::POST,
-            "/v1/bifrost/tables",
+            "/v1/tenants/test-tenant-1/bifrost/tables",
             Some(&register),
         )
         .await
@@ -1420,7 +1420,10 @@ async fn prove_service_b_acts_for_service_a() -> Result<(), ServerJourneyError> 
     let replayed = delegated
         .request_json::<(), serde_json::Value>(
             reqwest::Method::GET,
-            &format!("/v1/principals/{}/credentials", a.id()),
+            &format!(
+                "/v1/tenants/test-tenant-1/principals/{}/credentials",
+                a.id()
+            ),
             None,
         )
         .await
@@ -1433,7 +1436,11 @@ async fn prove_service_b_acts_for_service_a() -> Result<(), ServerJourneyError> 
 
     // B's own token then creates the table, so the refused call left nothing.
     let own: wyrd_spec::vala::api::RegisterTableResponse = b_client
-        .request_json(reqwest::Method::POST, "/v1/bifrost/tables", Some(&register))
+        .request_json(
+            reqwest::Method::POST,
+            "/v1/tenants/test-tenant-1/bifrost/tables",
+            Some(&register),
+        )
         .await?;
     assert_eq!(
         own.outcome,
@@ -1953,8 +1960,11 @@ async fn query_edge_timeout_yields_to_oracle_deadline() -> Result<(), ServerJour
     // Stalled bodies before Oracle handoff keep the generic edge timeout.
     let query_body = serde_json::to_vec(&request(&sql))?;
     for (path, body) in [
-        ("/v1/query", query_body),
-        ("/v1/cards", b"{\"apiVersion\":\"wyrd/v1\"}".to_vec()),
+        ("/v1/tenants/test-tenant-1/query", query_body),
+        (
+            "/v1/tenants/test-tenant-1/cards",
+            b"{\"apiVersion\":\"wyrd/v1\"}".to_vec(),
+        ),
     ] {
         let response = edge.stalled_post(path, body).await?;
         assert_eq!(
@@ -2046,7 +2056,9 @@ async fn silent_remote_oracle_delivery_yields_typed_query_timeout() -> Result<()
     body.deadline_ms = Some(2_000);
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        edge.post("/v1/query").json(&body).send(),
+        edge.post("/v1/tenants/test-tenant-1/query")
+            .json(&body)
+            .send(),
     )
     .await
     .map_err(|_| "a silent remote peer held the HTTP query past its deadline")??;
@@ -2071,7 +2083,11 @@ async fn silent_remote_oracle_delivery_yields_typed_query_timeout() -> Result<()
         peer.set_armed(false);
     }
     let body = request(&format!("SELECT value FROM bifrost.bifrost.{table}"));
-    let response = edge.post("/v1/query").json(&body).send().await?;
+    let response = edge
+        .post("/v1/tenants/test-tenant-1/query")
+        .json(&body)
+        .send()
+        .await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let mut decoder = wyrd_tonic::frame_codec::FrameDecoder::new(16 * 1024 * 1024);
     let terminal = decoder
@@ -2129,7 +2145,7 @@ impl EdgeTimeoutClient {
         let mut body = request(sql);
         body.deadline_ms = Some(deadline_ms);
         let response = tokio::spawn(
-            self.post("/v1/query")
+            self.post("/v1/tenants/test-tenant-1/query")
                 .header("wyrd-request-id", request_id.to_string())
                 .json(&body)
                 .send(),
@@ -2288,7 +2304,7 @@ async fn configured_default_deadline_is_shared_by_local_and_forwarded_queries()
 
 /// One table-listing page is one bounded catalog statement.
 ///
-/// With three datasets under one prefix, `GET /v1/bifrost/tables` with that
+/// With three datasets under one prefix, `GET /v1/tenants/{tenantKey}/bifrost/tables` with that
 /// prefix and `limit=2` returns the first two in name order, and the page
 /// after the last of them returns the third. Each page executes exactly one
 /// statement against `vala.bifrost_tables` inside its handler, apart from the
@@ -2324,7 +2340,9 @@ async fn table_page_is_one_bounded_catalog_statement() -> Result<(), ServerJourn
         let after = after
             .map(|after| format!("&after={after}"))
             .unwrap_or_default();
-        let uri = format!("/v1/bifrost/tables?prefix=bifrost.datasets.{prefix}&limit=2{after}");
+        let uri = format!(
+            "/v1/tenants/test-tenant-1/bifrost/tables?prefix=bifrost.datasets.{prefix}&limit=2{after}"
+        );
         statements.take();
         let (status, page) = call(&server, &jwt, "GET", &uri, None).await?;
         assert_eq!(status, StatusCode::OK, "{page}");
@@ -2363,7 +2381,7 @@ async fn table_page_is_one_bounded_catalog_statement() -> Result<(), ServerJourn
 
 /// One HTTP analytical read costs the same PostgreSQL work whatever it returns.
 ///
-/// Every Observe, Verify and pull request section is one `POST /v1/query`.
+/// Every Observe, Verify and pull request section is one `POST /v1/tenants/{tenantKey}/query`.
 /// Read inside one caller span, authentication, capability admission, stream
 /// authority admission and per-frame revalidation execute PostgreSQL only to
 /// load the caller's authorization snapshot and the read table's cut on the
@@ -2400,7 +2418,7 @@ async fn an_http_read_runs_the_same_postgres_statements_at_one_and_fifty_rows()
         let read = async {
             let request = axum::http::Request::builder()
                 .method("POST")
-                .uri("/v1/query")
+                .uri("/v1/tenants/test-tenant-1/query")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(body))?;
             let response = server.oneshot_authenticated(&jwt, request).await?;

@@ -1,4 +1,4 @@
-//! `POST /v1/principals/{id}/revoke` — suspend a principal so it can mint no new token.
+//! `POST /v1/tenants/{tenantKey}/principals/{id}/revoke` — suspend a principal so it can mint no new token.
 
 use axum::Json;
 use axum::extract::rejection::PathRejection;
@@ -12,6 +12,7 @@ use wyrd_spec::vala::{AuditDetail, RevocationReason};
 
 use crate::audit;
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, internal_failure, path_rejection};
 use crate::scribe_outbox::stage_cancelled;
 use crate::state::AppState;
@@ -74,10 +75,10 @@ use wyrd_sql::TenantConn;
 pub async fn revoke_principal(
     State(state): State<AppState>,
     caller: Caller,
-    target_id: Result<Path<PrincipalId>, PathRejection>,
+    target_id: Result<Path<(TenantKey, PrincipalId)>, PathRejection>,
     Json(request): Json<RevokePrincipalRequest>,
 ) -> Result<(), WyrdErrorResponse> {
-    let Path(target_id) = target_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, target_id)) = target_id.map_err(|rejection| path_rejection(&rejection))?;
     let tenant = caller.principal.tenant_id;
     let reason = RevocationReason::new(request.reason).map_err(|error| {
         WyrdErrorResponse::from(WyrdError::MissingRequiredField {

@@ -1136,7 +1136,9 @@ mod pg_tests {
 
         let artifact = b"cli-card-artifact";
         let planned: Value = reqwest::Client::new()
-            .post(format!("{base_url}/v1/verification/evidence"))
+            .post(format!(
+                "{base_url}/v1/tenants/test-tenant-1/verification/evidence"
+            ))
             .header("x-wyrd-access-token", format!("Bearer {jwt}"))
             .json(&serde_json::json!({ "files": [{
                 "sha256": format!("{:x}", sha2::Sha256::digest(artifact)),
@@ -2588,7 +2590,9 @@ mod pg_tests {
         let synthetic = "synthetic-unreachable-credential";
         let unreachable =
             run_cli_logged(get_args("http://127.0.0.1:1"), synthetic, logs.path()).await;
-        json_failure(&unreachable, 1);
+        // A bearer's first request asks the unreachable server for its
+        // workspace, so the failure is the transport's own EX_UNAVAILABLE.
+        json_failure(&unreachable, 69);
         let log = std::fs::read_to_string(logs.path().join("logs/cli.log"))
             .expect("requested tracing is retained in the CLI diagnostic log");
         assert!(

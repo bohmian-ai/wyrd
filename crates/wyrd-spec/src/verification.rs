@@ -1,6 +1,6 @@
 //! Wire contracts of the Verification control-plane API.
 //!
-//! `GET /v1/verification/bindings/{binding_id}` reports binding activity and
+//! `GET /v1/tenants/{tenantKey}/verification/bindings/{binding_id}` reports binding activity and
 //! readiness; [`execution`] holds the evidence, execute, enqueue, and
 //! execution-status contracts. HTTP, MCP, and the Rust, Python, and TypeScript
 //! clients share these typed shapes. Durable control state — binding
@@ -211,7 +211,7 @@ pub struct VerificationError {
     pub message: String,
 }
 
-/// `GET /v1/verification/bindings/{binding_id}` response.
+/// `GET /v1/tenants/{tenantKey}/verification/bindings/{binding_id}` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct VerificationBindingStatus {

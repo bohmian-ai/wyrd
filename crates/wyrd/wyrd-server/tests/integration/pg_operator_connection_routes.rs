@@ -1,6 +1,6 @@
 //! Operator connection management through the authenticated HTTP surface.
 //!
-//! Drives `/v1/operator-connections` against the in-process server and the
+//! Drives `/v1/tenants/{tenantKey}/operator-connections` against the in-process server and the
 //! repository-managed Postgres: create for every provider, redacted list and
 //! read, PATCH preserve/replace semantics, disable and re-enable, conflicts,
 //! `operators:read` versus `operators:write` separation with audited
@@ -199,13 +199,13 @@ async fn rotation_racing_a_disable_conflicts_and_keeps_the_disable() {
         &server,
         &jwt,
         Method::POST,
-        "/v1/operator-connections",
+        "/v1/tenants/test-tenant-1/operator-connections",
         Some(&creates()[0]),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{view}");
     let id = view["connection_id"].as_str().expect("id").to_owned();
-    let uri = format!("/v1/operator-connections/{id}");
+    let uri = format!("/v1/tenants/test-tenant-1/operator-connections/{id}");
     let (_, before, before_version) = stored_row(&server, tenant, &id).await;
 
     let rotate = json!({ "provider": "slack", "bot_token": SECRETS[3] });
@@ -267,13 +267,13 @@ async fn renewal_keeps_revocation_and_refuses_without_authority() {
         &server,
         &jwt,
         Method::POST,
-        "/v1/operator-connections",
+        "/v1/tenants/test-tenant-1/operator-connections",
         Some(&creates()[0]),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{view}");
     let id = view["connection_id"].as_str().expect("id").to_owned();
-    let uri = format!("/v1/operator-connections/{id}");
+    let uri = format!("/v1/tenants/test-tenant-1/operator-connections/{id}");
     let renew = format!("{uri}/renew-encryption");
 
     let renewal = call(&server, &jwt, Method::POST, &renew, None);
@@ -339,7 +339,8 @@ async fn renewal_keeps_revocation_and_refuses_without_authority() {
         .exchange_api_key(foreign.api_key().expect("api key"))
         .await
         .expect("api key exchanges");
-    let (status, problem) = call(&server, &foreign, Method::POST, &renew, None).await;
+    let elsewhere = renew.replacen("/test-tenant-1/", "/oc-renew-other/", 1);
+    let (status, problem) = call(&server, &foreign, Method::POST, &elsewhere, None).await;
     assert_eq!(
         (status, problem["code"].as_str()),
         (
@@ -426,7 +427,7 @@ async fn admin_manages_redacted_encrypted_connections() {
             &server,
             &jwt,
             Method::POST,
-            "/v1/operator-connections",
+            "/v1/tenants/test-tenant-1/operator-connections",
             Some(&body),
         )
         .await;
@@ -451,7 +452,7 @@ async fn admin_manages_redacted_encrypted_connections() {
         &server,
         &jwt,
         Method::GET,
-        &format!("/v1/operator-connections/{}", ids[2]),
+        &format!("/v1/tenants/test-tenant-1/operator-connections/{}", ids[2]),
         None,
     )
     .await;
@@ -471,7 +472,7 @@ async fn admin_manages_redacted_encrypted_connections() {
         &server,
         &jwt,
         Method::POST,
-        "/v1/operator-connections",
+        "/v1/tenants/test-tenant-1/operator-connections",
         Some(&creates()[0]),
     )
     .await;
@@ -483,7 +484,14 @@ async fn admin_manages_redacted_encrypted_connections() {
         )
     );
 
-    let (status, listed) = call(&server, &jwt, Method::GET, "/v1/operator-connections", None).await;
+    let (status, listed) = call(
+        &server,
+        &jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/operator-connections",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed["connections"].as_array().expect("array").len(), 3);
     assert_eq!(
@@ -495,7 +503,7 @@ async fn admin_manages_redacted_encrypted_connections() {
         &server,
         &jwt,
         Method::GET,
-        "/v1/operator-connections?limit=2",
+        "/v1/tenants/test-tenant-1/operator-connections?limit=2",
         None,
     )
     .await;
@@ -505,7 +513,7 @@ async fn admin_manages_redacted_encrypted_connections() {
         &server,
         &jwt,
         Method::GET,
-        &format!("/v1/operator-connections?limit=2&after={next}"),
+        &format!("/v1/tenants/test-tenant-1/operator-connections?limit=2&after={next}"),
         None,
     )
     .await;
@@ -528,7 +536,7 @@ async fn admin_manages_redacted_encrypted_connections() {
             &server,
             &jwt,
             Method::GET,
-            &format!("/v1/operator-connections?{refused}"),
+            &format!("/v1/tenants/test-tenant-1/operator-connections?{refused}"),
             None,
         )
         .await;
@@ -536,7 +544,7 @@ async fn admin_manages_redacted_encrypted_connections() {
         assert_eq!(problem["code"], "WYRD_SPEC_400_VALIDATION", "{refused}");
     }
 
-    let slack = format!("/v1/operator-connections/{}", ids[0]);
+    let slack = format!("/v1/tenants/test-tenant-1/operator-connections/{}", ids[0]);
     let before = stored_row(&server, tenant, &ids[0]).await;
     let (status, view) = call(
         &server,
@@ -678,7 +686,7 @@ async fn admin_manages_redacted_encrypted_connections() {
         &server,
         &jwt,
         Method::GET,
-        "/v1/operator-connections/not-a-uuid",
+        "/v1/tenants/test-tenant-1/operator-connections/not-a-uuid",
         None,
     )
     .await;
@@ -690,7 +698,10 @@ async fn admin_manages_redacted_encrypted_connections() {
         &server,
         &jwt,
         Method::GET,
-        &format!("/v1/operator-connections/{}", Uuid::now_v7()),
+        &format!(
+            "/v1/tenants/test-tenant-1/operator-connections/{}",
+            Uuid::now_v7()
+        ),
         None,
     )
     .await;
@@ -728,12 +739,12 @@ async fn read_write_separation_and_tenant_isolation() {
         &server,
         &admin,
         Method::POST,
-        "/v1/operator-connections",
+        "/v1/tenants/test-tenant-1/operator-connections",
         Some(&creates()[1]),
     )
     .await;
     let path = format!(
-        "/v1/operator-connections/{}",
+        "/v1/tenants/test-tenant-1/operator-connections/{}",
         created["connection_id"].as_str().expect("id")
     );
 
@@ -777,7 +788,7 @@ async fn read_write_separation_and_tenant_isolation() {
             &server,
             &outsider,
             Method::GET,
-            "/v1/operator-connections",
+            "/v1/tenants/test-tenant-1/operator-connections",
             None
         )
         .await
@@ -789,7 +800,7 @@ async fn read_write_separation_and_tenant_isolation() {
             &server,
             &outsider,
             Method::POST,
-            "/v1/operator-connections",
+            "/v1/tenants/test-tenant-1/operator-connections",
             Some(&creates()[0])
         )
         .await
@@ -810,7 +821,7 @@ async fn read_write_separation_and_tenant_isolation() {
         &server,
         &foreign,
         Method::GET,
-        "/v1/operator-connections",
+        "/v1/tenants/oc-other/operator-connections",
         None,
     )
     .await;
@@ -818,8 +829,9 @@ async fn read_write_separation_and_tenant_isolation() {
         (status, &listed["connections"]),
         (StatusCode::OK, &json!([]))
     );
+    let elsewhere = path.replacen("/test-tenant-1/", "/oc-other/", 1);
     for method in [Method::GET, Method::DELETE] {
-        let (status, problem) = call(&server, &foreign, method, &path, None).await;
+        let (status, problem) = call(&server, &foreign, method, &elsewhere, None).await;
         assert_eq!(
             (status, problem["code"].as_str()),
             (
@@ -832,7 +844,7 @@ async fn read_write_separation_and_tenant_isolation() {
         &server,
         &foreign,
         Method::POST,
-        "/v1/operator-connections",
+        "/v1/tenants/oc-other/operator-connections",
         Some(&creates()[1]),
     )
     .await;
@@ -878,7 +890,7 @@ async fn missing_key_refuses_only_credential_writes() {
             &server,
             &jwt,
             Method::POST,
-            "/v1/operator-connections",
+            "/v1/tenants/test-tenant-1/operator-connections",
             Some(&creates()[0]),
         )
         .await;
@@ -905,9 +917,15 @@ async fn missing_key_refuses_only_credential_writes() {
             "{case}"
         );
         assert_eq!(
-            call(&server, &jwt, Method::GET, "/v1/operator-connections", None)
-                .await
-                .0,
+            call(
+                &server,
+                &jwt,
+                Method::GET,
+                "/v1/tenants/test-tenant-1/operator-connections",
+                None
+            )
+            .await
+            .0,
             StatusCode::OK,
             "{case}"
         );
@@ -931,7 +949,7 @@ async fn register_operator(
     }] });
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/v1/cards")
+        .uri("/v1/tenants/test-tenant-1/cards")
         .header(header::CONTENT_TYPE, "application/json")
         .header("Idempotency-Key", format!("oc-register-{name}"))
         .body(Body::from(body.to_string()))
@@ -963,7 +981,7 @@ async fn registration_binds_exact_connection_authority() {
             &server,
             &jwt,
             Method::POST,
-            "/v1/operator-connections",
+            "/v1/tenants/test-tenant-1/operator-connections",
             Some(&body),
         )
         .await;
@@ -1029,7 +1047,7 @@ async fn registration_binds_exact_connection_authority() {
         &server,
         &jwt,
         Method::DELETE,
-        &format!("/v1/operator-connections/{slack_id}"),
+        &format!("/v1/tenants/test-tenant-1/operator-connections/{slack_id}"),
         None,
     )
     .await;

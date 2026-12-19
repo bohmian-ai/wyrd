@@ -175,7 +175,10 @@ impl GatewayCapture {
             ),
         ] {
             let response = http
-                .put(format!("{base}/v1/admin/gateway/{route}"))
+                .put(format!(
+                    "{base}/v1/tenants/{}/admin/gateway/{route}",
+                    self.server.pg_fixture().tenant_slug()
+                ))
                 .header("x-wyrd-access-token", format!("Bearer {admin}"))
                 .json(&body)
                 .send()

@@ -157,7 +157,7 @@ async fn administrator_rotates_and_recovers_stored_secrets_through_the_cli() {
         .to_owned();
     let request = Request::builder()
         .method(Method::PUT)
-        .uri("/v1/admin/gateway/provider-credentials/managed")
+        .uri("/v1/tenants/cli-keys/admin/gateway/provider-credentials/managed")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             serde_json::json!({
@@ -231,7 +231,7 @@ async fn administrator_rotates_and_recovers_stored_secrets_through_the_cli() {
     let srv = roll_out(srv, &transit, "k3", &[]).await;
     let request = Request::builder()
         .method(Method::POST)
-        .uri("/v1/admin/gateway/provider-credentials/managed/renew-encryption")
+        .uri("/v1/tenants/cli-keys/admin/gateway/provider-credentials/managed/renew-encryption")
         .body(Body::empty())
         .expect("request builds");
     let resp = srv

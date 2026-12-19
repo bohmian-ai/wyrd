@@ -151,7 +151,7 @@ impl Support {
         });
         let mut request = Request::builder()
             .method(Method::POST)
-            .uri("/v1/verification/enqueue")
+            .uri("/v1/tenants/test-tenant-1/verification/enqueue")
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(key) = key {
             request = request.header("Idempotency-Key", key);
@@ -181,7 +181,9 @@ impl Support {
                 .send(
                     &self.admin,
                     Request::builder()
-                        .uri(format!("/v1/verification/executions/{execution}"))
+                        .uri(format!(
+                            "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+                        ))
                         .body(Body::empty())
                         .expect("builds"),
                 )
@@ -400,7 +402,7 @@ impl Support {
                 &self.service,
                 Request::builder()
                     .method(Method::POST)
-                    .uri("/v1/verification/execute")
+                    .uri("/v1/tenants/test-tenant-1/verification/execute")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(body.to_string()))
                     .expect("builds"),

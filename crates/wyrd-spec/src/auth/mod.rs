@@ -99,7 +99,7 @@ pub use tenant_principals::{
 };
 pub use token::{
     AuthorizationServerMetadata, ExchangeTokenType, OAuthClientId, OAuthErrorCode,
-    OAuthErrorResponse, TokenAudience, TokenRequest, TokenResponse, TokenType,
+    OAuthErrorResponse, TenantRoute, TokenAudience, TokenRequest, TokenResponse, TokenType,
 };
 pub use workload::{
     CardAccess, DEPLOYMENT_ENVIRONMENT_HEADER, FamilyRestriction, MAX_SCOPED_CARDS,

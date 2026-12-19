@@ -704,7 +704,7 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
                 server,
                 BrowserRequest {
                     method: Method::POST,
-                    uri: "/v1/access/bindings",
+                    uri: "/v1/tenants/test-tenant-1/access/bindings",
                     origin,
                     cookies,
                     body: Some(grant),
@@ -720,7 +720,7 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
     let listed = api(
         &server,
         Method::GET,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         None,
         admin_cookie.clone(),
         None,
@@ -743,7 +743,7 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
     let bad_bearer = api(
         &server,
         Method::GET,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         None,
         admin_cookie.clone(),
         Some("not-a-jwt"),
@@ -762,7 +762,15 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
 
     // Exactly one session cookie; a dead one is refused, never anonymous.
     let both = [admin_cookie.clone(), beta_cookie.clone()].concat();
-    let ambiguous = api(&server, Method::GET, "/v1/principals", None, both, None).await;
+    let ambiguous = api(
+        &server,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals",
+        None,
+        both,
+        None,
+    )
+    .await;
     assert_eq!(
         ambiguous.status,
         StatusCode::BAD_REQUEST,
@@ -777,13 +785,21 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
         cookie_name(&acme),
         format!("{}.forged", server.data_tenant_id()),
     )];
-    let refused = api(&server, Method::GET, "/v1/principals", None, dead, None).await;
+    let refused = api(
+        &server,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals",
+        None,
+        dead,
+        None,
+    )
+    .await;
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
     assert_eq!(refused.body["code"], json!("WYRD_AUTH_401_INVALID_TOKEN"));
     let none = api(
         &server,
         Method::GET,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         None,
         Vec::new(),
         None,
@@ -795,7 +811,7 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
     let foreign = api(
         &server,
         Method::GET,
-        &format!("/v1/principals/{target}/access"),
+        &format!("/v1/tenants/test-tenant-1/principals/{target}/access"),
         None,
         beta_cookie.clone(),
         None,
@@ -803,7 +819,7 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
     .await;
     assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
     let binding = format!(
-        "/v1/access/bindings/{}",
+        "/v1/tenants/test-tenant-1/access/bindings/{}",
         granted.body["id"].as_str().expect("a binding id")
     );
     let denied = api(
@@ -952,13 +968,18 @@ fn assert_no_store(response: &BrowserResponse) {
     );
 }
 
-/// Issue an invitation for the built-in `role` with `bearer`; returns the
-/// response.
-async fn invite(server: &WyrdTestServer, bearer: &str, role: &str) -> BrowserResponse {
+/// Issue an invitation for the built-in `role` with `bearer` under
+/// `tenant`'s mount; returns the response.
+async fn invite(
+    server: &WyrdTestServer,
+    tenant: &str,
+    bearer: &str,
+    role: &str,
+) -> BrowserResponse {
     as_bearer(
         server,
         Method::POST,
-        "/v1/principals/users/invitations",
+        &format!("/v1/tenants/{tenant}/principals/users/invitations"),
         bearer,
         Some(json!({ "recipients": ["invitee@example.test"], "assignments": [{ "role": role, "scope": "all" }] })),
     )
@@ -1000,7 +1021,7 @@ async fn enroll_in(
     username: &str,
     secret: &str,
 ) -> BrowserResponse {
-    let issued = invite(server, bearer, role).await;
+    let issued = invite(server, tenant, bearer, role).await;
     assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
     password(
         server,
@@ -1049,7 +1070,7 @@ async fn local_signup_login_and_password_lifecycle() {
         .expect("superuser pool opens");
 
     // The invitation code is returned once, no-store, beside a fixed URL.
-    let issued = invite(&server, &admin, "viewer").await;
+    let issued = invite(&server, &acme, &admin, "viewer").await;
     assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
     assert_eq!(
         issued
@@ -1123,7 +1144,7 @@ async fn local_signup_login_and_password_lifecycle() {
     let me = as_browser(
         &server,
         Method::GET,
-        "/v1/principals/me",
+        "/v1/tenants/test-tenant-1/principals/me",
         &acme,
         &first,
         None,
@@ -1168,7 +1189,7 @@ async fn local_signup_login_and_password_lifecycle() {
     let key = as_browser(
         &server,
         Method::POST,
-        &format!("/v1/principals/{user}/credentials"),
+        &format!("/v1/tenants/test-tenant-1/principals/{user}/credentials"),
         &acme,
         &second,
         Some(json!({ "name": "laptop", "permission_ceiling": ["cards:read"], "expires_in": 3600 })),
@@ -1219,7 +1240,7 @@ async fn local_signup_login_and_password_lifecycle() {
     let third = third.cookie_value(&cookie_name(&acme));
 
     // A reset issued before a change is spent by it.
-    let reset_uri = format!("/v1/principals/users/{user}/password-reset");
+    let reset_uri = format!("/v1/tenants/test-tenant-1/principals/users/{user}/password-reset");
     let stale = as_bearer(&server, Method::POST, &reset_uri, &admin, None).await;
     assert_eq!(stale.status, StatusCode::CREATED, "{}", stale.body);
     assert_eq!(
@@ -1374,7 +1395,7 @@ async fn scoped_invitations_enroll_exactly_their_assignments() {
             as_bearer(
                 server,
                 Method::POST,
-                "/v1/principals/users/invitations",
+                "/v1/tenants/test-tenant-1/principals/users/invitations",
                 &bearer,
                 Some(json!({ "recipients": ["invitee@example.test"], "assignments": assignments })),
             )
@@ -1453,7 +1474,7 @@ async fn scoped_invitations_enroll_exactly_their_assignments() {
     let role = as_bearer(
         &server,
         Method::PUT,
-        "/v1/access/roles/invited_reader",
+        "/v1/tenants/test-tenant-1/access/roles/invited_reader",
         &admin,
         Some(json!({ "operations": [{ "resource": "cards", "action": "read" }] })),
     )
@@ -1467,7 +1488,7 @@ async fn scoped_invitations_enroll_exactly_their_assignments() {
     let deleted = as_bearer(
         &server,
         Method::DELETE,
-        "/v1/access/roles/invited_reader",
+        "/v1/tenants/test-tenant-1/access/roles/invited_reader",
         &admin,
         None,
     )
@@ -1492,7 +1513,7 @@ async fn scoped_invitations_enroll_exactly_their_assignments() {
     let held = as_bearer(
         &server,
         Method::GET,
-        &format!("/v1/access/bindings?principal_id={issuer}"),
+        &format!("/v1/tenants/test-tenant-1/access/bindings?principal_id={issuer}"),
         &admin,
         None,
     )
@@ -1503,7 +1524,7 @@ async fn scoped_invitations_enroll_exactly_their_assignments() {
         let removed = as_bearer(
             &server,
             Method::DELETE,
-            &format!("/v1/access/bindings/{id}"),
+            &format!("/v1/tenants/test-tenant-1/access/bindings/{id}"),
             &admin,
             None,
         )
@@ -1553,7 +1574,7 @@ async fn local_signup_is_tenant_bound_and_rate_limited() {
     };
 
     // An invitation names its own tenant only.
-    let issued = invite(&server, &admin, "viewer").await;
+    let issued = invite(&server, &acme, &admin, "viewer").await;
     let code = json!(link_code(&issued.body["invitations"][0]));
     let elsewhere = password(
         &server,
@@ -1580,9 +1601,9 @@ async fn local_signup_is_tenant_bound_and_rate_limited() {
         malformed.body["code"],
         json!("WYRD_AUTH_401_ONE_TIME_CODE_INVALID")
     );
-    let revocable = invite(&server, &admin, "viewer").await;
+    let revocable = invite(&server, &acme, &admin, "viewer").await;
     let revoke_uri = format!(
-        "/v1/principals/users/invitations/{}",
+        "/v1/tenants/test-tenant-1/principals/users/invitations/{}",
         revocable.body["invitations"][0]["invitation"]["id"]
             .as_str()
             .expect("id")
@@ -1593,7 +1614,7 @@ async fn local_signup_is_tenant_bound_and_rate_limited() {
             .status,
         StatusCode::NO_CONTENT
     );
-    let expiring = invite(&server, &admin, "viewer").await;
+    let expiring = invite(&server, &acme, &admin, "viewer").await;
     sqlx::query(
         "UPDATE wyrd.auth_user_invitations \
             SET created_at = created_at - interval '25 hours', \
@@ -1643,7 +1664,7 @@ async fn local_signup_is_tenant_bound_and_rate_limited() {
     };
 
     // A taken username refuses without consuming the invitation.
-    let fresh = invite(&server, &admin, "viewer").await;
+    let fresh = invite(&server, &acme, &admin, "viewer").await;
     let taken = password(
         &server,
         "signup",
@@ -1671,7 +1692,7 @@ async fn local_signup_is_tenant_bound_and_rate_limited() {
     let forbidden = as_browser(
         &server,
         Method::POST,
-        "/v1/principals/users/invitations",
+        "/v1/tenants/test-tenant-1/principals/users/invitations",
         &acme,
         &viewer,
         Some(json!({ "recipients": ["invitee@example.test"], "assignments": [{ "role": "viewer", "scope": "all" }] })),
@@ -1684,7 +1705,7 @@ async fn local_signup_is_tenant_bound_and_rate_limited() {
         forbidden.body
     );
     let beta_admin = admin_bearer(&server, beta_id).await;
-    let unknown_role = invite(&server, &beta_admin, "no-such-role").await;
+    let unknown_role = invite(&server, "beta", &beta_admin, "no-such-role").await;
     assert_eq!(
         unknown_role.status,
         StatusCode::BAD_REQUEST,
@@ -1761,7 +1782,9 @@ async fn a_user_key_request_within_the_configured_body_limit_is_issued() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri(format!("/v1/principals/{user}/credentials"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/principals/{user}/credentials"
+                ))
                 .header(header::HOST, "wyrd.test")
                 .header(header::ORIGIN, ORIGIN)
                 .header(
@@ -1822,7 +1845,7 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
         .expect("id")
         .to_owned();
     let cookie = created.cookie_value(&cookie_name(&acme));
-    let keys = format!("/v1/principals/{user}/credentials");
+    let keys = format!("/v1/tenants/test-tenant-1/principals/{user}/credentials");
     let key_body = |ceiling: Value| json!({ "name": " laptop ", "permission_ceiling": ceiling, "expires_in": 3600 });
 
     // A User target needs a valid body within both parties' authority.
@@ -1887,7 +1910,14 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
         .exchange_api_key(&key)
         .await
         .expect("user key exchanges");
-    let me = as_bearer(&server, Method::GET, "/v1/principals/me", &token, None).await;
+    let me = as_bearer(
+        &server,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals/me",
+        &token,
+        None,
+    )
+    .await;
     assert_eq!(me.status, StatusCode::OK, "{}", me.body);
     assert_eq!(me.body["principal_id"], json!(user));
     assert_eq!(
@@ -1919,7 +1949,7 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
     let granted = as_bearer(
         &server,
         Method::POST,
-        "/v1/access/bindings",
+        "/v1/tenants/test-tenant-1/access/bindings",
         &admin,
         Some(json!({
             "subject": { "principal": { "id": user, "kind": "user" } },
@@ -1930,7 +1960,14 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
     .await;
     assert_eq!(granted.status, StatusCode::OK, "{}", granted.body);
     let token = server.exchange_api_key(&key).await.expect("exchanges");
-    let me = as_bearer(&server, Method::GET, "/v1/principals/me", &token, None).await;
+    let me = as_bearer(
+        &server,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals/me",
+        &token,
+        None,
+    )
+    .await;
     assert_eq!(
         me.body["permissions"],
         json!(["cards:read", "personal_credentials:read"])
@@ -1989,7 +2026,7 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
     let foreign = as_bearer(
         &server,
         Method::GET,
-        &format!("/v1/principals/{service_id}/credentials?cursor={cursor}"),
+        &format!("/v1/tenants/test-tenant-1/principals/{service_id}/credentials?cursor={cursor}"),
         &admin,
         None,
     )
@@ -2059,7 +2096,7 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
         .map(|row| row["id"].as_str().expect("id").to_owned())
         .collect();
     assert_eq!(listed, expected);
-    let account_keys = format!("/v1/principals/{service_id}/credentials");
+    let account_keys = format!("/v1/tenants/test-tenant-1/principals/{service_id}/credentials");
     let with_body = as_bearer(&server, Method::POST, &account_keys, &admin, body.clone()).await;
     assert_eq!(
         with_body.status,
@@ -2079,7 +2116,14 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
     let for_user = as_bearer(&server, Method::POST, &keys, &admin, body.clone()).await;
     assert_eq!(for_user.status, StatusCode::OK, "{}", for_user.body);
     assert_no_store(&for_user);
-    let service_me = as_bearer(&server, Method::GET, "/v1/principals/me", &admin, None).await;
+    let service_me = as_bearer(
+        &server,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals/me",
+        &admin,
+        None,
+    )
+    .await;
     assert_eq!(service_me.status, StatusCode::FORBIDDEN);
 
     // Own revocation ends the key; another User's keys stay out of reach.
@@ -2124,7 +2168,7 @@ async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
     let suspended = as_bearer(
         &server,
         Method::POST,
-        &format!("/v1/principals/{service_id}/revoke"),
+        &format!("/v1/tenants/test-tenant-1/principals/{service_id}/revoke"),
         &admin,
         Some(json!({ "principal_kind": "service", "reason": "retired" })),
     )
@@ -2181,7 +2225,7 @@ async fn an_administrator_invites_a_team_by_copied_links() {
     let issued = as_bearer(
         &server,
         Method::POST,
-        "/v1/principals/users/invitations",
+        "/v1/tenants/test-tenant-1/principals/users/invitations",
         &admin,
         Some(json!({ "recipients": team, "assignments": viewer })),
     )
@@ -2209,7 +2253,7 @@ async fn an_administrator_invites_a_team_by_copied_links() {
     let listed = as_bearer(
         &server,
         Method::GET,
-        "/v1/principals/users/invitations",
+        "/v1/tenants/test-tenant-1/principals/users/invitations",
         &admin,
         None,
     )
@@ -2254,7 +2298,7 @@ async fn an_administrator_invites_a_team_by_copied_links() {
     let resent = as_bearer(
         &server,
         Method::POST,
-        &format!("/v1/principals/users/invitations/{second}/resend"),
+        &format!("/v1/tenants/test-tenant-1/principals/users/invitations/{second}/resend"),
         &admin,
         None,
     )
@@ -2275,7 +2319,7 @@ async fn an_administrator_invites_a_team_by_copied_links() {
     let revoked = as_bearer(
         &server,
         Method::DELETE,
-        &format!("/v1/principals/users/invitations/{third}"),
+        &format!("/v1/tenants/test-tenant-1/principals/users/invitations/{third}"),
         &admin,
         None,
     )
@@ -2286,7 +2330,7 @@ async fn an_administrator_invites_a_team_by_copied_links() {
     let remaining = as_bearer(
         &server,
         Method::GET,
-        "/v1/principals/users/invitations",
+        "/v1/tenants/test-tenant-1/principals/users/invitations",
         &admin,
         None,
     )
@@ -2301,7 +2345,7 @@ async fn an_administrator_invites_a_team_by_copied_links() {
     let gone = as_bearer(
         &server,
         Method::POST,
-        &format!("/v1/principals/users/invitations/{third}/resend"),
+        &format!("/v1/tenants/test-tenant-1/principals/users/invitations/{third}/resend"),
         &admin,
         None,
     )
@@ -2317,7 +2361,7 @@ async fn an_administrator_invites_a_team_by_copied_links() {
         let refused = as_bearer(
             &server,
             Method::POST,
-            "/v1/principals/users/invitations",
+            "/v1/tenants/test-tenant-1/principals/users/invitations",
             &admin,
             Some(json!({ "recipients": recipients, "assignments": viewer })),
         )
@@ -2334,7 +2378,7 @@ async fn an_administrator_invites_a_team_by_copied_links() {
         as_bearer(
             &server,
             Method::GET,
-            "/v1/principals/users/invitations",
+            "/v1/tenants/test-tenant-1/principals/users/invitations",
             &admin,
             None
         )
@@ -2422,7 +2466,7 @@ async fn every_password_path_holds_the_fifteen_character_minimum() {
         let refused = as_bearer(
             &server,
             Method::POST,
-            "/v1/principals/users",
+            "/v1/tenants/test-tenant-1/principals/users",
             &admin,
             Some(create("direct", &secret)),
         )
@@ -2433,7 +2477,7 @@ async fn every_password_path_holds_the_fifteen_character_minimum() {
         let created = as_bearer(
             &server,
             Method::POST,
-            "/v1/principals/users",
+            "/v1/tenants/test-tenant-1/principals/users",
             &admin,
             Some(create(&format!("direct{n}"), &secret)),
         )
@@ -2505,7 +2549,7 @@ async fn every_password_path_holds_the_fifteen_character_minimum() {
     }
 
     // Administrator reset redemption.
-    let reset_uri = format!("/v1/principals/users/{user}/password-reset");
+    let reset_uri = format!("/v1/tenants/test-tenant-1/principals/users/{user}/password-reset");
     let issued = as_bearer(&server, Method::POST, &reset_uri, &admin, None).await;
     assert_eq!(issued.status, StatusCode::CREATED, "{}", issued.body);
     let reset = |secret: &str| json!({ "tenant": acme, "reset_code": issued.body["reset_code"], "new_password": secret });

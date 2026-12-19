@@ -224,7 +224,7 @@ async fn injected_maps_upload_and_resolve_by_debug_id() {
         .request_json(
             reqwest::Method::GET,
             &format!(
-                "/v1/rum/applications/storefront/errors/{event_id}?from={}&to={}",
+                "/v1/tenants/test-tenant-1/rum/applications/storefront/errors/{event_id}?from={}&to={}",
                 instant(Utc::now() - Duration::hours(1)),
                 instant(Utc::now() + Duration::hours(1)),
             ),

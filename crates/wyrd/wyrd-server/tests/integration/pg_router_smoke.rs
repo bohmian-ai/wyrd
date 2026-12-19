@@ -80,7 +80,7 @@ async fn unauthenticated_v1_request_returns_problem_json() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/cards/upload/init")
+                .uri("/v1/tenants/test-tenant-1/cards/upload/init")
                 .body(axum::body::Body::empty())
                 .expect("request builds"),
         )
@@ -123,7 +123,7 @@ async fn request_with_real_jwt_passes_extractor() {
                 .expect("bootstrapped user carries a minted token"),
             Request::builder()
                 .method("POST")
-                .uri("/v1/cards/upload/init")
+                .uri("/v1/tenants/test-tenant-1/cards/upload/init")
                 .header("content-type", "application/json")
                 .body(upload_init_body())
                 .expect("request builds"),
@@ -148,7 +148,7 @@ async fn request_with_missing_header_returns_401_unauthenticated() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/cards/upload/init")
+                .uri("/v1/tenants/test-tenant-1/cards/upload/init")
                 .body(axum::body::Body::empty())
                 .expect("request builds"),
         )
@@ -225,7 +225,7 @@ async fn v1_request_without_verifier_configured_returns_503() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/cards/upload/init")
+                .uri("/v1/tenants/test-tenant-1/cards/upload/init")
                 .header("x-wyrd-access-token", format!("Bearer {token}"))
                 .body(axum::body::Body::empty())
                 .expect("request builds"),
@@ -384,7 +384,7 @@ async fn oversized_body_returns_413_problem_json() {
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/v1/cards/upload/init")
+                    .uri("/v1/tenants/test-tenant-1/cards/upload/init")
                     .header("content-type", "application/json")
                     .header("x-wyrd-access-token", "Bearer invalid.token.here")
                     .body(body)
@@ -434,7 +434,7 @@ async fn generic_body_beyond_process_memory_returns_503() {
     let request = |body: axum::body::Body| {
         Request::builder()
             .method("POST")
-            .uri("/v1/cards/upload/init")
+            .uri("/v1/tenants/test-tenant-1/cards/upload/init")
             .header("content-type", "application/json")
             .header("x-wyrd-access-token", "Bearer invalid.token.here")
             .body(body)
@@ -516,22 +516,43 @@ async fn representative_v1_routes_without_token_all_return_401() {
         .expect("test server starts");
 
     let routes = [
-        ("POST", "/v1/cards/upload/init"),
-        ("POST", "/v1/cards/download/init"),
+        ("POST", "/v1/tenants/test-tenant-1/cards/upload/init"),
+        ("POST", "/v1/tenants/test-tenant-1/cards/download/init"),
         ("POST", "/v1/authz/check"),
         (
             "POST",
-            "/v1/principals/018f0000-0000-7000-8000-000000000001/revoke",
+            "/v1/tenants/test-tenant-1/principals/018f0000-0000-7000-8000-000000000001/revoke",
         ),
-        ("GET", "/v1/admin/trusted-issuers"),
-        ("GET", "/v1/admin/workload-bindings"),
-        ("GET", "/v1/admin/gateway/provider-credentials"),
-        ("GET", "/v1/admin/gateway/provider-credentials/primary"),
-        ("GET", "/v1/admin/gateway/provider-deployments"),
-        ("GET", "/v1/admin/gateway/provider-deployments/primary"),
-        ("GET", "/v1/admin/gateway/fallback-policy"),
-        ("GET", "/v1/admin/gateway/governance-policy"),
-        ("GET", "/v1/admin/gateway/capture-policy"),
+        ("GET", "/v1/tenants/test-tenant-1/admin/trusted-issuers"),
+        ("GET", "/v1/tenants/test-tenant-1/admin/workload-bindings"),
+        (
+            "GET",
+            "/v1/tenants/test-tenant-1/admin/gateway/provider-credentials",
+        ),
+        (
+            "GET",
+            "/v1/tenants/test-tenant-1/admin/gateway/provider-credentials/primary",
+        ),
+        (
+            "GET",
+            "/v1/tenants/test-tenant-1/admin/gateway/provider-deployments",
+        ),
+        (
+            "GET",
+            "/v1/tenants/test-tenant-1/admin/gateway/provider-deployments/primary",
+        ),
+        (
+            "GET",
+            "/v1/tenants/test-tenant-1/admin/gateway/fallback-policy",
+        ),
+        (
+            "GET",
+            "/v1/tenants/test-tenant-1/admin/gateway/governance-policy",
+        ),
+        (
+            "GET",
+            "/v1/tenants/test-tenant-1/admin/gateway/capture-policy",
+        ),
     ];
 
     for (method, path) in routes {
@@ -574,7 +595,7 @@ async fn valid_token_is_not_rejected_by_default_deny_layer() {
                 .expect("bootstrapped user carries a minted token"),
             Request::builder()
                 .method("POST")
-                .uri("/v1/cards/upload/init")
+                .uri("/v1/tenants/test-tenant-1/cards/upload/init")
                 .header("content-type", "application/json")
                 .body(upload_init_body())
                 .expect("request builds"),
@@ -2590,7 +2611,9 @@ async fn console_deep_link() {
                 .split_once('"')
                 .map(|(url, _)| url)
         })
-        .find(|url| url.starts_with('/') && url.ends_with(".js"))
+        .find(|url| {
+            url.starts_with('/') && url.rsplit_once('.').is_some_and(|(_, ext)| ext == "js")
+        })
         .expect("local application script");
     let (_, hash) = script
         .trim_end_matches(".js")

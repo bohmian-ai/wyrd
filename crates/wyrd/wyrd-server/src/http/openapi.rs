@@ -2,8 +2,10 @@
 
 use std::collections::BTreeSet;
 
+use utoipa::openapi::path::{ParameterBuilder, ParameterIn};
+use utoipa::openapi::schema::{ObjectBuilder, Type};
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, SecurityRequirement, SecurityScheme};
-use utoipa::openapi::{Content, OpenApi as OpenApiDocument};
+use utoipa::openapi::{Content, OpenApi as OpenApiDocument, Required};
 use utoipa::{Modify, OpenApi};
 use wyrd_spec::card::trigger::{TriggerActivation, TriggerSpec};
 use wyrd_spec::card::verifier::{VerificationBinding, VerifierSpec};
@@ -58,6 +60,62 @@ impl Modify for SecurityAddon {
             WYRD_ACCESS_TOKEN_SCHEME,
             Vec::<String>::new(),
         )]);
+    }
+}
+
+/// Path parameter naming the tenant whose product routes a request reaches.
+pub(crate) const TENANT_KEY_PARAM: &str = "tenantKey";
+
+/// Prefix of every tenant product route: the tenant and Bifrost groups are
+/// mounted under it and nowhere else.
+pub(crate) const TENANT_MOUNT: &str = "/v1/tenants/{tenantKey}";
+
+/// Declares the `tenantKey` path parameter on every tenant product operation.
+///
+/// The router nests the tenant groups under [`TENANT_MOUNT`] after their
+/// handlers are registered, so no handler's own `#[utoipa::path]` names the
+/// parent parameter; this modifier adds it, from the assembled paths, ahead
+/// of each operation's own parameters.
+pub(crate) struct TenantRouteAddon;
+
+impl Modify for TenantRouteAddon {
+    /// Prepend the required `tenantKey` path parameter to every operation
+    /// under [`TENANT_MOUNT`].
+    fn modify(&self, openapi: &mut OpenApiDocument) {
+        let parameter = ParameterBuilder::new()
+            .name(TENANT_KEY_PARAM)
+            .parameter_in(ParameterIn::Path)
+            .required(Required::True)
+            .description(Some(
+                "Route key of the caller's own tenant, as `/auth/tenant`, a token grant's \
+                 `tenant`, or `BrowserSessionView.tenant` names it. A key that is not the \
+                 caller's own tenant is `404 WYRD_SPEC_404_NOT_FOUND`; it never selects \
+                 another tenant.",
+            ))
+            .schema(Some(ObjectBuilder::new().schema_type(Type::String)))
+            .build();
+        for (path, item) in &mut openapi.paths.paths {
+            if !path.starts_with(TENANT_MOUNT) {
+                continue;
+            }
+            for operation in [
+                item.get.as_mut(),
+                item.put.as_mut(),
+                item.post.as_mut(),
+                item.delete.as_mut(),
+                item.patch.as_mut(),
+                item.head.as_mut(),
+                item.options.as_mut(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                operation
+                    .parameters
+                    .get_or_insert_with(Vec::new)
+                    .insert(0, parameter.clone());
+            }
+        }
     }
 }
 

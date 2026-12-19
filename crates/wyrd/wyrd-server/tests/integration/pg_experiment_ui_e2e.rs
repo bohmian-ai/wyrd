@@ -194,7 +194,8 @@ fn card_json(card: &CardRef) -> Value {
     })
 }
 
-/// Execute one direct verification of `verifier_uid` against `subject_uid`.
+/// Execute one direct verification of `verifier_uid` against `subject_uid`
+/// in tenant A (`exp-alpha`).
 ///
 /// # Panics
 /// Panics when the verification execution request is refused.
@@ -206,7 +207,9 @@ async fn execute_verification(
     answer: i64,
 ) {
     let reply = reqwest::Client::new()
-        .post(format!("{server}/v1/verification/execute"))
+        .post(format!(
+            "{server}/v1/tenants/exp-alpha/verification/execute"
+        ))
         .header("x-wyrd-access-token", format!("Bearer {token}"))
         .json(&json!({
             "verifier_card_uid": verifier_uid,

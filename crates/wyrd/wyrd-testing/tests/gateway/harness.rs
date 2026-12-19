@@ -251,7 +251,10 @@ impl Journey {
     /// Panics when the request cannot be sent.
     async fn try_put_as(&self, admin: &str, route: &str, body: Value) -> Response {
         self.http
-            .put(format!("{}/v1/admin/gateway/{route}", self.base))
+            .put(format!(
+                "{}/v1/tenants/test-tenant-1/admin/gateway/{route}",
+                self.base
+            ))
             .header("x-wyrd-access-token", format!("Bearer {admin}"))
             .json(&body)
             .send()

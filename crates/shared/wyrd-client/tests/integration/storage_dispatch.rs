@@ -288,6 +288,7 @@ fn client(base_url: impl Into<String>) -> WyrdClient {
             base_url: base_url.clone(),
             ..HttpConfig::default()
         },
+        tenant: Some("acme".to_owned()),
         ..ClientConfig::default()
     };
     let auth = AuthMiddleware::new(
@@ -320,7 +321,7 @@ async fn high_level_upload_dispatches_single_put_and_localfs() {
             }],
         },
         UploadPlan::LocalFs {
-            put_url: format!("{}/v1/cards/upload/local", server.uri()),
+            put_url: format!("{}/v1/tenants/acme/cards/upload/local", server.uri()),
             ttl_secs: 0,
         },
     ] {
@@ -336,7 +337,11 @@ async fn high_level_upload_dispatches_single_put_and_localfs() {
     assert_eq!(requests[0].target, "/single");
     assert_eq!(requests[0].body, b"data");
     assert_eq!(requests[1].method, "POST");
-    assert!(requests[1].target.starts_with("/v1/cards/upload/"));
+    assert!(
+        requests[1]
+            .target
+            .starts_with("/v1/tenants/acme/cards/upload/")
+    );
     assert!(
         requests[1]
             .headers
@@ -344,7 +349,7 @@ async fn high_level_upload_dispatches_single_put_and_localfs() {
             .any(|(name, value)| name == "idempotency-key" && value == "key")
     );
     assert_eq!(requests[2].method, "PUT");
-    assert_eq!(requests[2].target, "/v1/cards/upload/local");
+    assert_eq!(requests[2].target, "/v1/tenants/acme/cards/upload/local");
 }
 
 /// A traced upload carries the caller's trace to the Wyrd API but never to the
@@ -427,7 +432,11 @@ async fn high_level_upload_dispatches_s3_and_completes_server_upload() {
         .expect("multipart upload succeeds through façade");
     let requests = server.requests().await;
     assert_eq!(requests[0].method, "POST");
-    assert!(requests[0].target.starts_with("/v1/cards/upload/"));
+    assert!(
+        requests[0]
+            .target
+            .starts_with("/v1/tenants/acme/cards/upload/")
+    );
     assert!(requests[0].target.ends_with("/part-url?part_number=1"));
     assert_eq!(requests[1].method, "PUT");
     assert_eq!(requests[1].body, b"data");

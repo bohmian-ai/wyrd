@@ -233,3 +233,76 @@ mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:mig
     test(=verification::pg_tests::an_agent_enqueues_a_verifier_and_reads_its_result) | \
     test(=verification::pg_tests::stored_evidence_readback_uses_canonical_records)"'
 ```
+
+## Implementation evidence · Rust core (parts 1–3)
+
+Uncommitted working tree on `spike/platform-console`. Scope: `wyrd-spec`, `wyrd-auth`, `wyrd-client`, `wyrd-server` (excluding `app/{server,serve}.rs` and `wyrd-ui/`), `wyrd-storage`, `wyrd-cli`, `wyrd-mcp`, `wyrd-testing` and their tests. No migration.
+
+**Identity.** Tenant grants and renewals return `TokenResponse.tenant`. Platform responses omit it. The tenant's slug is resolved once through `tenant_directory_entry` and bound to its `AuthorityCache` entry. That entry is never replaced, so a warm request reads nothing. `GET /auth/tenant` is bearer-only and no-store. It maps a token that is not an issued Wyrd token to 401.
+
+**Routing.**
+- The tenant and Bifrost groups are nested under `/v1/tenants/{tenantKey}` and keep their own auth layers.
+- `require_tenant_route` sits inside each group's auth layer and compares the undecoded key in the request path with the bound route. On a mismatch it fails closed with 404 `tenant_mismatch`. The key comes from the raw path rather than decoded path parameters, so an undecodable sibling id still reaches its handler's documented refusal.
+- `browser_session_paths` and the OpenAPI document come from the same registration.
+- `/v1` and `/auth` responses default to `no-store`.
+- MCP authentication is a route layer, so unmatched non-`/v1` paths are plain 404 misses.
+- Server-minted local upload, download and execution-content URLs carry the mount. Minting refuses with an internal error when the route is unbound.
+
+**Client.**
+- gRPC endpoint precedence: constructor, then `[client].grpc_url`, then `WYRD_GRPC_URL`, then derivation.
+- The route source is resolved once, in this order:
+  1. the selected tenant (a selector beside an API key is refused);
+  2. the browser cookie label;
+  3. the token exchange's `tenant`;
+  4. one coalesced `/auth/tenant` discovery, whose failures are discarded.
+- `HttpTransport` scopes only tenant product paths and never rewrites signed or absolute URLs.
+
+**PERF-2.** Waits added or moved:
+- the route check is a memory read once the authority is warm;
+- the first request after startup triggers one directory read, coalesced per tenant, on the existing authority-load path;
+- local URL minting is memory only.
+
+Warm direct verification and Oracle add no statement. No hot-path write was added.
+
+**Contract changes to review.**
+- CLI exit code for a bearer against an unreachable server is now 69 (`WYRD_CLIENT_503_TRANSPORT_DOWN`, from discovery), matching API-key callers. Before, it was 1. The test `card_lifecycle.rs` was updated.
+- The GitHub OAuth `redirect_uri` is per tenant (`/v1/tenants/{slug}/integrations/github/callback`). The single GitHub App Setup URL cannot carry a tenant key. The OAuth callback works only if the registered callback is a parent path (`/v1/tenants`).
+- `wyrd-spec` error remediation text now names `/v1/tenants/{tenantKey}/…`. The generated error catalog and docs need regeneration.
+
+**Commands** (repository root, Postgres through `scripts/postgres/with-test-postgres.sh`):
+
+| Command | Result |
+| --- | --- |
+| `cargo nextest run -p wyrd-client --lib -E 'test(/^config::tests::/) \| test(=transport::http::tests::only_tenant_product_paths_are_scoped)'` | 17/17 |
+| `cargo nextest run -p wyrd-spec --lib -E 'test(/tenant_grants_name_their_route_key_and_platform_tokens_omit_it/)'` | 1/1 |
+| `cargo nextest run -p wyrd-client -E 'not test(/pg_/)'` | 359/359 |
+| Server selection above (18 named) plus all `pg_openapi_contract::*`, `console_resource_miss`, `console_private_responses`, `unknown_v1_path_without_token_returns_401_via_layer`, `signup::admission_keys_the_trusted_source`, `scribe_tail_listing_trusts_the_peer_and_scopes_to_the_table` | 48/48 |
+| `-E "test(/^platform_admin_e2e/)"` | 114/115 (`tenant_policy::startup_refresh_…`: no caller of `UsageService::measure`; owned by `wyrd-ui-refresh`) |
+| `wyrd-cli --test cli -E "test(=card_lifecycle::pg_tests::card_lifecycle_cli_journey)"` and the CLI journeys fixed here | 9/10 (`init_first_run_is_client_ready`: UI cannot load the unbuilt `wyrd-ai-darwin-arm64` addon) |
+| `wyrd-mcp --test mcp -P journey`, the three named journeys | 3/3 |
+| `mise run fmt:check`; `cargo clippy --locked -p wyrd-spec -p wyrd-client -p wyrd-auth -p wyrd-server -p wyrd-cli -p wyrd-mcp -p wyrd-storage -p wyrd-testing -p wyrd-sql --all-targets -- -D warnings` | clean |
+
+**Not caused by routing, still red in the full runs.**
+- Later-task acceptance tests:
+  - `console_permission_catalog`, `console_delivery_permissions` (no `/access/permissions`);
+  - `console_overview_owner_costs` (its own unscoped `/v1/{path}` probes);
+  - `console_deep_link`, `console_retired_declarations`, `console_service_key_is_headless_only`, `user_keys_preserve_owner_scope…`, `console_capture_pressure_…`;
+  - `wyrd-spec` `console_*`.
+- Worker 2 (public listener): `console_public_origin`, `console_configured_origin`.
+- Verifier spec drift:
+  - `citation_precision`, `abstention`, `policy_source` decode errors in the server and `wyrd-spec` tests and fixtures.
+- MCP catalog drift:
+  - `verification.execute`, `usage.read` and `analytics.list` are absent from `discovery::DIRECT`.
+  - The server instructions no longer mention `tools/list` (`mcp_proxy_discovers_and_reads_with_shared_auth`).
+- Other packets:
+  - `card_read_statements_do_not_grow_with_referencing_cards` (14 statements against a budget of 6);
+  - `local_publication_downloads_redeem_under_verifier_read`;
+  - `retained_reads_resolve_current_and_history_membership`;
+  - `hosted_authority_grant_and_external_source_revocation`;
+  - the Vortex panic in `explicit_storage_delete_removes_only_standalone_files`;
+  - `an_mcp_tool_source_rebinds_on_a_later_attempt` (hosted attempt 2 stalls after connecting to the external MCP).
+- Environment:
+  - Keycloak and Dex `identity_e2e`, `cli_device_login_journey`, `concurrent_saved_renewal`;
+  - UI container and BFF journeys;
+  - `WYRD_LIVE_*` smokes;
+  - `startup_image_journey` (lane state dir).

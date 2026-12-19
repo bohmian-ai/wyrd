@@ -684,6 +684,10 @@ mod pg_tests {
             .expect_err("a human issuer must not seed");
 
         assert!(matches!(error, ServerBootError::HumanIssuerSeed { .. }));
-        assert!(error.to_string().contains("/v1/identity/oidc/candidate"));
+        assert!(
+            error
+                .to_string()
+                .contains("/v1/tenants/{tenantKey}/identity/oidc/candidate")
+        );
     }
 }

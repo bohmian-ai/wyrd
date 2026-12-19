@@ -38,6 +38,7 @@ use crate::audit;
 use crate::bifrost::convert;
 use crate::components::auth::Caller;
 use crate::components::tenant_policy::advance_revision;
+use crate::http::TenantKey;
 use crate::http::error::WyrdErrorResponse;
 
 /// Expiration policy routes for the `/v1` Bifrost group.
@@ -262,7 +263,7 @@ pub(crate) async fn list(
 pub(crate) async fn get(
     State(state): State<AppState>,
     caller: Caller,
-    Path((namespace, name)): Path<(String, String)>,
+    Path((_, namespace, name)): Path<(TenantKey, String, String)>,
 ) -> Result<Json<TableExpirationView>, WyrdErrorResponse> {
     let fqn = format!("{namespace}.{name}");
     audit::authorize(
@@ -347,7 +348,7 @@ pub(crate) async fn get(
 pub(crate) async fn put(
     State(state): State<AppState>,
     caller: Caller,
-    Path((namespace, name)): Path<(String, String)>,
+    Path((_, namespace, name)): Path<(TenantKey, String, String)>,
     body: Result<Json<PutTableExpirationRequest>, JsonRejection>,
 ) -> Result<Json<TableExpirationView>, WyrdErrorResponse> {
     let fqn = format!("{namespace}.{name}");
@@ -438,7 +439,7 @@ pub(crate) async fn put(
 pub(crate) async fn clear(
     State(state): State<AppState>,
     caller: Caller,
-    Path((namespace, name)): Path<(String, String)>,
+    Path((_, namespace, name)): Path<(TenantKey, String, String)>,
 ) -> Result<Json<TableExpirationView>, WyrdErrorResponse> {
     let fqn = format!("{namespace}.{name}");
     audit::authorize(

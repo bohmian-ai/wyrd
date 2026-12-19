@@ -1,8 +1,8 @@
 //! Principal discovery and scoped access administration through the
 //! authenticated HTTP surface.
 //!
-//! Drives `GET /v1/principals`, `GET /v1/principals/{id}/access`, and
-//! `POST /v1/access/bindings` / `DELETE /v1/access/bindings/{id}` against the
+//! Drives `GET /v1/tenants/{tenantKey}/principals`, `GET /v1/tenants/{tenantKey}/principals/{id}/access`, and
+//! `POST /v1/tenants/{tenantKey}/access/bindings` / `DELETE /v1/tenants/{tenantKey}/access/bindings/{id}` against the
 //! in-process server and the repository-managed Postgres: keyset discovery,
 //! idempotent direct bindings, provider/direct coexistence across a login,
 //! administration gates and their audited decisions, and the one
@@ -140,7 +140,7 @@ async fn access(server: &WyrdTestServer, jwt: &str, principal: Uuid) -> Value {
         server,
         jwt,
         Method::GET,
-        &format!("/v1/principals/{principal}/access"),
+        &format!("/v1/tenants/test-tenant-1/principals/{principal}/access"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -211,7 +211,7 @@ async fn direct_service_bindings_are_idempotent() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/access/bindings",
+        "/v1/tenants/test-tenant-1/access/bindings",
         Some(request.clone()),
     )
     .await;
@@ -227,7 +227,7 @@ async fn direct_service_bindings_are_idempotent() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/access/bindings",
+        "/v1/tenants/test-tenant-1/access/bindings",
         Some(request),
     )
     .await;
@@ -239,7 +239,7 @@ async fn direct_service_bindings_are_idempotent() {
     );
 
     let removal = format!(
-        "/v1/access/bindings/{}",
+        "/v1/tenants/test-tenant-1/access/bindings/{}",
         first["id"].as_str().expect("binding id")
     );
     let (status, removed) = call(&server, &admin_jwt, Method::DELETE, &removal).await;
@@ -298,7 +298,7 @@ async fn direct_user_bindings_survive_login_and_removal_is_direct_only() {
             &server,
             &admin_jwt,
             Method::POST,
-            "/v1/access/bindings",
+            "/v1/tenants/test-tenant-1/access/bindings",
             Some(binding(target, "user", role)),
         )
         .await;
@@ -336,7 +336,7 @@ async fn direct_user_bindings_survive_login_and_removal_is_direct_only() {
         &admin_jwt,
         Method::DELETE,
         &format!(
-            "/v1/access/bindings/{}",
+            "/v1/tenants/test-tenant-1/access/bindings/{}",
             granted[0]["id"].as_str().expect("binding id")
         ),
     )
@@ -383,7 +383,7 @@ async fn binding_writes_require_tenant_administration() {
             &server,
             jwt,
             Method::POST,
-            "/v1/access/bindings",
+            "/v1/tenants/test-tenant-1/access/bindings",
             Some(binding(target, "service", "editor")),
         )
         .await;
@@ -393,12 +393,18 @@ async fn binding_writes_require_tenant_administration() {
             &server,
             jwt,
             Method::DELETE,
-            &format!("/v1/access/bindings/{workload}"),
+            &format!("/v1/tenants/test-tenant-1/access/bindings/{workload}"),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     }
-    let (status, body) = call(&server, &editor_jwt, Method::GET, "/v1/principals").await;
+    let (status, body) = call(
+        &server,
+        &editor_jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals",
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(
         assignments(&access(&server, &credential_jwt, target).await),
@@ -454,7 +460,7 @@ async fn provisioning_a_services_roles_requires_tenant_administration() {
             &server,
             &lesser_jwt,
             Method::POST,
-            "/v1/principals",
+            "/v1/tenants/test-tenant-1/principals",
             Some(request(role)),
         )
         .await;
@@ -466,7 +472,7 @@ async fn provisioning_a_services_roles_requires_tenant_administration() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?name=prov-escalation",
+        "/v1/tenants/test-tenant-1/principals?name=prov-escalation",
     )
     .await;
     assert_eq!(page["principals"], json!([]), "no account was created");
@@ -482,7 +488,7 @@ async fn provisioning_a_services_roles_requires_tenant_administration() {
         &server,
         &lesser_jwt,
         Method::POST,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         Some(json!({ "name": "prov-bare" })),
     )
     .await;
@@ -502,7 +508,7 @@ async fn provisioning_a_services_roles_requires_tenant_administration() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         Some(request("admin")),
     )
     .await;
@@ -542,7 +548,7 @@ async fn exact_card_grants_must_name_a_registered_version_of_their_family() {
         &server,
         &admin_jwt,
         Method::DELETE,
-        &format!("/v1/cards/by-uid/Service/{deleted}"),
+        &format!("/v1/tenants/test-tenant-1/cards/by-uid/Service/{deleted}"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -578,7 +584,7 @@ async fn exact_card_grants_must_name_a_registered_version_of_their_family() {
             &server,
             &admin_jwt,
             Method::POST,
-            "/v1/access/bindings",
+            "/v1/tenants/test-tenant-1/access/bindings",
             Some(grant(scope.clone())),
         )
         .await;
@@ -590,7 +596,7 @@ async fn exact_card_grants_must_name_a_registered_version_of_their_family() {
             &server,
             &admin_jwt,
             Method::POST,
-            "/v1/principals",
+            "/v1/tenants/test-tenant-1/principals",
             Some(json!({ "name": name, "assignments": [{ "role": "viewer", "scope": scope }] })),
         )
         .await;
@@ -599,7 +605,7 @@ async fn exact_card_grants_must_name_a_registered_version_of_their_family() {
             &server,
             &admin_jwt,
             Method::GET,
-            &format!("/v1/principals?name={name}"),
+            &format!("/v1/tenants/test-tenant-1/principals?name={name}"),
         )
         .await;
         assert_eq!(page["principals"], json!([]), "{case}: no account");
@@ -623,7 +629,7 @@ async fn exact_card_grants_must_name_a_registered_version_of_their_family() {
             &server,
             &admin_jwt,
             Method::POST,
-            "/v1/principals",
+            "/v1/tenants/test-tenant-1/principals",
             Some(json!({"name": name, "assignments":[{"role":"viewer","scope":scope}]})),
         )
         .await;
@@ -640,7 +646,7 @@ async fn exact_card_grants_must_name_a_registered_version_of_their_family() {
             &server,
             &admin_jwt,
             Method::POST,
-            "/v1/access/bindings",
+            "/v1/tenants/test-tenant-1/access/bindings",
             Some(grant(scope)),
         )
         .await;
@@ -693,7 +699,7 @@ async fn unassignable_principals_are_not_enumerable() {
         .as_uuid();
 
     for id in [Uuid::now_v7(), deleted, tenant_admin, foreign] {
-        let uri = format!("/v1/principals/{id}/access");
+        let uri = format!("/v1/tenants/test-tenant-1/principals/{id}/access");
         let (status, body) = call(&server, &admin_jwt, Method::GET, &uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
         assert_eq!(body["code"], json!("WYRD_AUTH_404_PRINCIPAL_NOT_FOUND"));
@@ -701,7 +707,7 @@ async fn unassignable_principals_are_not_enumerable() {
             &server,
             &admin_jwt,
             Method::POST,
-            "/v1/access/bindings",
+            "/v1/tenants/test-tenant-1/access/bindings",
             Some(binding(id, "service", "viewer")),
         )
         .await;
@@ -709,7 +715,13 @@ async fn unassignable_principals_are_not_enumerable() {
         assert_eq!(body["code"], json!("WYRD_AUTH_404_PRINCIPAL_NOT_FOUND"));
     }
 
-    let (status, page) = call(&server, &admin_jwt, Method::GET, "/v1/principals?limit=200").await;
+    let (status, page) = call(
+        &server,
+        &admin_jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals?limit=200",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     let listed = page["principals"]
         .as_array()
@@ -722,11 +734,11 @@ async fn unassignable_principals_are_not_enumerable() {
     }
 
     for uri in [
-        "/v1/principals/not-a-uuid/access",
-        "/v1/principals?limit=0",
-        "/v1/principals?limit=201",
-        "/v1/principals?kind=tenant_admin",
-        "/v1/principals?colour=blue",
+        "/v1/tenants/test-tenant-1/principals/not-a-uuid/access",
+        "/v1/tenants/test-tenant-1/principals?limit=0",
+        "/v1/tenants/test-tenant-1/principals?limit=201",
+        "/v1/tenants/test-tenant-1/principals?kind=tenant_admin",
+        "/v1/tenants/test-tenant-1/principals?colour=blue",
     ] {
         let (status, body) = call(&server, &admin_jwt, Method::GET, uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
@@ -736,7 +748,7 @@ async fn unassignable_principals_are_not_enumerable() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/access/bindings",
+        "/v1/tenants/test-tenant-1/access/bindings",
         Some(binding(admin, "user", "no_such_role")),
     )
     .await;
@@ -763,7 +775,7 @@ async fn discovery_filters_and_pages_by_id() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?email=pr-person@test.wyrd",
+        "/v1/tenants/test-tenant-1/principals?email=pr-person@test.wyrd",
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{by_email}");
@@ -789,7 +801,7 @@ async fn discovery_filters_and_pages_by_id() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?name=pr-second",
+        "/v1/tenants/test-tenant-1/principals?name=pr-second",
     )
     .await;
     assert_eq!(
@@ -799,7 +811,7 @@ async fn discovery_filters_and_pages_by_id() {
     assert_eq!(by_name["principals"][0]["kind"], json!("service"));
 
     let mut seen = Vec::new();
-    let mut uri = "/v1/principals?kind=service&limit=1".to_owned();
+    let mut uri = "/v1/tenants/test-tenant-1/principals?kind=service&limit=1".to_owned();
     loop {
         let (status, page) = call(&server, &admin_jwt, Method::GET, &uri).await;
         assert_eq!(status, StatusCode::OK, "{page}");
@@ -813,7 +825,11 @@ async fn discovery_filters_and_pages_by_id() {
                 .map(|principal| principal["principal_id"].as_str().expect("id").to_owned()),
         );
         match page["next"].as_str() {
-            Some(next) => uri = format!("/v1/principals?kind=service&limit=1&after={next}"),
+            Some(next) => {
+                uri = format!(
+                    "/v1/tenants/test-tenant-1/principals?kind=service&limit=1&after={next}"
+                );
+            }
             None => break,
         }
     }
@@ -873,7 +889,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::PUT,
-        "/v1/access/roles/rd_reader",
+        "/v1/tenants/test-tenant-1/access/roles/rd_reader",
         Some(json!({ "operations": operations, "description": "  Reads payment Cards  " })),
     )
     .await;
@@ -895,7 +911,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/principals/users",
+        "/v1/tenants/test-tenant-1/principals/users",
         Some(json!({
             "username": "rd-local",
             "password": "Quiet harbor lantern for rd-local",
@@ -910,7 +926,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/access/bindings",
+        "/v1/tenants/test-tenant-1/access/bindings",
         Some(json!({
             "subject": { "principal": { "id": service_id, "kind": "service" } },
             "role": "rd_reader",
@@ -935,7 +951,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?email=rd-named@test.wyrd",
+        "/v1/tenants/test-tenant-1/principals?email=rd-named@test.wyrd",
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -950,7 +966,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?name=rd-local",
+        "/v1/tenants/test-tenant-1/principals?name=rd-local",
     )
     .await;
     let item = &page["principals"][0];
@@ -963,7 +979,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?name=rd-service",
+        "/v1/tenants/test-tenant-1/principals?name=rd-service",
     )
     .await;
     let item = &page["principals"][0];
@@ -979,7 +995,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
 
     // 2. The role filter pages every holder; counts cover the filter set.
     let mut seen = Vec::new();
-    let mut uri = "/v1/principals?role=rd_reader&limit=1".to_owned();
+    let mut uri = "/v1/tenants/test-tenant-1/principals?role=rd_reader&limit=1".to_owned();
     loop {
         let (status, page) = call(&server, &admin_jwt, Method::GET, &uri).await;
         assert_eq!(status, StatusCode::OK, "{page}");
@@ -992,7 +1008,11 @@ async fn directory_projects_names_methods_roles_and_counts() {
                 .map(|item| item["principal_id"].as_str().expect("id").to_owned()),
         );
         match page["next"].as_str() {
-            Some(next) => uri = format!("/v1/principals?role=rd_reader&limit=1&after={next}"),
+            Some(next) => {
+                uri = format!(
+                    "/v1/tenants/test-tenant-1/principals?role=rd_reader&limit=1&after={next}"
+                );
+            }
             None => break,
         }
     }
@@ -1004,7 +1024,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?role=rd_reader&kind=service",
+        "/v1/tenants/test-tenant-1/principals?role=rd_reader&kind=service",
     )
     .await;
     assert_eq!(page["counts"], json!({ "active": 1, "suspended": 0 }));
@@ -1012,7 +1032,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?role=rd-none",
+        "/v1/tenants/test-tenant-1/principals?role=rd-none",
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -1031,7 +1051,13 @@ async fn directory_projects_names_methods_roles_and_counts() {
             .cloned()
             .unwrap_or_else(|| panic!("{name} listed"))
     };
-    let (status, roles) = call(&server, &admin_jwt, Method::GET, "/v1/access/roles").await;
+    let (status, roles) = call(
+        &server,
+        &admin_jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/access/roles",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{roles}");
     let reader = listed(&roles, "rd_reader");
     assert_eq!(
@@ -1050,7 +1076,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::PUT,
-        "/v1/access/roles/rd_reader",
+        "/v1/tenants/test-tenant-1/access/roles/rd_reader",
         Some(json!({ "operations": operations })),
     )
     .await;
@@ -1074,14 +1100,20 @@ async fn directory_projects_names_methods_roles_and_counts() {
             &server,
             &admin_jwt,
             Method::PUT,
-            &format!("/v1/access/roles/{role}"),
+            &format!("/v1/tenants/test-tenant-1/access/roles/{role}"),
             Some(body),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{role}: {refused}");
         assert_eq!(refused["code"], json!("WYRD_SPEC_400_VALIDATION"));
     }
-    let (_, roles) = call(&server, &admin_jwt, Method::GET, "/v1/access/roles").await;
+    let (_, roles) = call(
+        &server,
+        &admin_jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/access/roles",
+    )
+    .await;
     assert_eq!(
         listed(&roles, "viewer")["description"],
         json!("Read Cards, executions, artifacts and tables"),
@@ -1090,7 +1122,13 @@ async fn directory_projects_names_methods_roles_and_counts() {
     assert_eq!(listed(&roles, "rd_reader")["description"], Value::Null);
 
     // 4. Another tenant contributes no rows, names or counts.
-    let (_, everyone) = call(&server, &admin_jwt, Method::GET, "/v1/principals?limit=200").await;
+    let (_, everyone) = call(
+        &server,
+        &admin_jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals?limit=200",
+    )
+    .await;
     let text = everyone.to_string();
     assert!(!text.contains(&stranger.to_string()) && !text.contains("Stranger Name"));
     let viewers = listed(&roles, "viewer")["member_count"]
@@ -1100,7 +1138,7 @@ async fn directory_projects_names_methods_roles_and_counts() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?role=viewer",
+        "/v1/tenants/test-tenant-1/principals?role=viewer",
     )
     .await;
     let counts = &page["counts"];
@@ -1112,7 +1150,13 @@ async fn directory_projects_names_methods_roles_and_counts() {
     );
 
     // 5. A non-administrator cannot read the directory.
-    let (status, refused) = call(&server, &viewer_jwt, Method::GET, "/v1/principals").await;
+    let (status, refused) = call(
+        &server,
+        &viewer_jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals",
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
     assert_eq!(refused["code"], json!("WYRD_PERMISSION_403_DENIED_RBAC"));
 }
@@ -1198,7 +1242,7 @@ async fn register(
             jwt,
             Request::builder()
                 .method(Method::POST)
-                .uri("/v1/cards")
+                .uri("/v1/tenants/test-tenant-1/cards")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header("Idempotency-Key", idempotency_key)
                 .body(Body::from(
@@ -1232,7 +1276,13 @@ async fn register(
 /// # Panics
 /// Panics when the listing fails.
 async fn listed_ids(server: &WyrdTestServer, jwt: &str) -> Vec<String> {
-    let (status, page) = call(server, jwt, Method::GET, "/v1/principals?limit=200").await;
+    let (status, page) = call(
+        server,
+        jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals?limit=200",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     page["principals"]
         .as_array()
@@ -1299,7 +1349,7 @@ async fn stable_account_restrictions_and_credentials() {
         &server,
         &principal_admin_jwt,
         Method::POST,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         Some(json!({ "name": "sa-automation" })),
     )
     .await;
@@ -1312,7 +1362,7 @@ async fn stable_account_restrictions_and_credentials() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?name=sa-automation",
+        "/v1/tenants/test-tenant-1/principals?name=sa-automation",
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
@@ -1326,7 +1376,7 @@ async fn stable_account_restrictions_and_credentials() {
         &server,
         &principal_admin_jwt,
         Method::POST,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         Some(create("sa-runtime-denied", Some(family.clone()))),
     )
     .await;
@@ -1337,7 +1387,7 @@ async fn stable_account_restrictions_and_credentials() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         Some(create("checkout-runtime", Some(family.clone()))),
     )
     .await;
@@ -1354,7 +1404,7 @@ async fn stable_account_restrictions_and_credentials() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         Some(create("checkout-runtime-2", Some(family.clone()))),
     )
     .await;
@@ -1363,7 +1413,8 @@ async fn stable_account_restrictions_and_credentials() {
         problem["code"],
         json!("WYRD_AUTH_409_WORKLOAD_BINDING_CONFLICT")
     );
-    let restriction_uri = |id: &str| format!("/v1/principals/{id}/workload-restriction");
+    let restriction_uri =
+        |id: &str| format!("/v1/tenants/test-tenant-1/principals/{id}/workload-restriction");
     let (status, problem) = send(
         &server,
         &admin_jwt,
@@ -1436,7 +1487,7 @@ async fn stable_account_restrictions_and_credentials() {
         &server,
         &admin_jwt,
         Method::GET,
-        &format!("/v1/principals/{runtime}/credentials"),
+        &format!("/v1/tenants/test-tenant-1/principals/{runtime}/credentials"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{credentials}");
@@ -1489,7 +1540,7 @@ async fn workload_roots_and_families_are_services_only() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         Some(json!({
             "name": "so-checkout-runtime",
             "assignments": [{ "role": "workload", "scope": "all" }],
@@ -1522,7 +1573,7 @@ async fn workload_roots_and_families_are_services_only() {
                 &v1_token,
                 Request::builder()
                     .method(Method::GET)
-                    .uri("/v1/cards")
+                    .uri("/v1/tenants/test-tenant-1/cards")
                     .header("x-wyrd-workload-uid", presented.as_str())
                     .body(Body::empty())
                     .expect("request builds"),
@@ -1566,7 +1617,13 @@ async fn workload_roots_and_families_are_services_only() {
     );
     assert!(refusals.windows(2).all(|pair| pair[0] == pair[1]));
 
-    let (status, rootless) = call(&server, &admin_jwt, Method::GET, "/v1/principals").await;
+    let (status, rootless) = call(
+        &server,
+        &admin_jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals",
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::OK,
@@ -1575,7 +1632,7 @@ async fn workload_roots_and_families_are_services_only() {
     let selected = |root: &CardUid| {
         Request::builder()
             .method(Method::GET)
-            .uri("/v1/principals")
+            .uri("/v1/tenants/test-tenant-1/principals")
             .header("x-wyrd-workload-uid", root.as_str())
             .body(Body::empty())
             .expect("request builds")
@@ -1603,7 +1660,7 @@ async fn workload_roots_and_families_are_services_only() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         Some(json!({
             "name": "so-agent-runtime",
             "assignments": [{ "role": "workload", "scope": "all" }],
@@ -1615,7 +1672,7 @@ async fn workload_roots_and_families_are_services_only() {
         &server,
         &admin_jwt,
         Method::PUT,
-        &format!("/v1/principals/{runtime}/workload-restriction"),
+        &format!("/v1/tenants/test-tenant-1/principals/{runtime}/workload-restriction"),
         Some(agent_family),
     )
     .await;
@@ -1630,7 +1687,7 @@ async fn workload_roots_and_families_are_services_only() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?name=so-agent-runtime",
+        "/v1/tenants/test-tenant-1/principals?name=so-agent-runtime",
     )
     .await;
     assert_eq!(
@@ -1642,7 +1699,7 @@ async fn workload_roots_and_families_are_services_only() {
         &server,
         &admin_jwt,
         Method::GET,
-        "/v1/principals?name=so-checkout-runtime",
+        "/v1/tenants/test-tenant-1/principals?name=so-checkout-runtime",
     )
     .await;
     assert_eq!(
@@ -1674,9 +1731,14 @@ async fn access_changes_reach_another_replica_within_the_bound() {
     let (_, admin_jwt) = user(&server, "replica-admin", &["admin"]).await;
     let (target, target_jwt) = service(&server, "replica-target", &["workload"]).await;
     let administers = || async {
-        call(&replica, &target_jwt, Method::GET, "/v1/access/bindings")
-            .await
-            .0
+        call(
+            &replica,
+            &target_jwt,
+            Method::GET,
+            "/v1/tenants/test-tenant-1/access/bindings",
+        )
+        .await
+        .0
     };
     assert_eq!(administers().await, StatusCode::FORBIDDEN);
 
@@ -1684,7 +1746,7 @@ async fn access_changes_reach_another_replica_within_the_bound() {
         &server,
         &admin_jwt,
         Method::POST,
-        "/v1/access/bindings",
+        "/v1/tenants/test-tenant-1/access/bindings",
         Some(binding(target, "service", "admin")),
     )
     .await;
@@ -1707,7 +1769,7 @@ async fn access_changes_reach_another_replica_within_the_bound() {
     );
 
     let removal = format!(
-        "/v1/access/bindings/{}",
+        "/v1/tenants/test-tenant-1/access/bindings/{}",
         granted["id"].as_str().expect("binding id")
     );
     let (status, removed) = call(&server, &admin_jwt, Method::DELETE, &removal).await;
@@ -1781,7 +1843,7 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
         .as_uuid();
 
     let mut listed = Vec::new();
-    let mut uri = "/v1/principals/choices?limit=200".to_owned();
+    let mut uri = "/v1/tenants/test-tenant-1/principals/choices?limit=200".to_owned();
     let mut pages = 0;
     loop {
         let (status, page) = call(&server, &admin_jwt, Method::GET, &uri).await;
@@ -1799,7 +1861,10 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
             listed.push(choice["principal_id"].as_str().expect("id").to_owned());
         }
         match page["next"].as_str() {
-            Some(next) => uri = format!("/v1/principals/choices?limit=200&after={next}"),
+            Some(next) => {
+                uri =
+                    format!("/v1/tenants/test-tenant-1/principals/choices?limit=200&after={next}");
+            }
             None => break,
         }
     }
@@ -1812,7 +1877,8 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
     }
 
     let beyond = services.last().expect("a service");
-    let uri = format!("/v1/principals/choices?ids={beyond},{deleted},{foreign}");
+    let uri =
+        format!("/v1/tenants/test-tenant-1/principals/choices?ids={beyond},{deleted},{foreign}");
     let (status, page) = call(&server, &admin_jwt, Method::GET, &uri).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(
@@ -1822,17 +1888,23 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
 
     let too_many = vec![Uuid::nil().to_string(); 201].join(",");
     for uri in [
-        "/v1/principals/choices?limit=0".to_owned(),
-        "/v1/principals/choices?limit=201".to_owned(),
-        "/v1/principals/choices?ids=not-a-uuid".to_owned(),
-        format!("/v1/principals/choices?ids={too_many}"),
+        "/v1/tenants/test-tenant-1/principals/choices?limit=0".to_owned(),
+        "/v1/tenants/test-tenant-1/principals/choices?limit=201".to_owned(),
+        "/v1/tenants/test-tenant-1/principals/choices?ids=not-a-uuid".to_owned(),
+        format!("/v1/tenants/test-tenant-1/principals/choices?ids={too_many}"),
     ] {
         let (status, body) = call(&server, &admin_jwt, Method::GET, &uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
         assert_eq!(body["code"], json!("WYRD_SPEC_400_VALIDATION"), "{uri}");
     }
     let (_, viewer_jwt) = user(&server, "pc-viewer", &["viewer"]).await;
-    let (status, _) = call(&server, &viewer_jwt, Method::GET, "/v1/principals/choices").await;
+    let (status, _) = call(
+        &server,
+        &viewer_jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals/choices",
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
@@ -1859,14 +1931,20 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
     let response = server
         .oneshot(
             Request::builder()
-                .uri("/v1/access/permissions")
+                .uri("/v1/tenants/test-tenant-1/access/permissions")
                 .body(Body::empty())
                 .expect("request"),
         )
         .await
         .expect("response");
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let (status, body) = call(&server, &jwt, Method::GET, "/v1/access/permissions").await;
+    let (status, body) = call(
+        &server,
+        &jwt,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/access/permissions",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, after) = call(&server, &jwt, Method::GET, &path).await;
     assert_eq!(status, StatusCode::OK);
@@ -2002,7 +2080,7 @@ async fn console_overview_owner_costs() {
             }
             let name = format!("overview-{i:02}");
             let (status, deployment) = send(&server,&jwt,Method::PUT,
-                &format!("/v1/admin/gateway/provider-deployments/{name}"),
+                &format!("/v1/tenants/test-tenant-1/admin/gateway/provider-deployments/{name}"),
                 Some(json!({"name": name,"adapter":"openai","auth":"none","capabilities":["chat_completions"]}))).await;
             assert_eq!(status, StatusCode::OK, "{deployment}");
             names.push(name);
@@ -2015,7 +2093,7 @@ async fn console_overview_owner_costs() {
                 &server,
                 &jwt,
                 Method::POST,
-                "http://localhost/v1/principals/users/invitations",
+                "http://localhost/v1/tenants/test-tenant-1/principals/users/invitations",
                 Some(json!({"recipients":batch,"assignments":[{"role":"viewer","scope":"all"}]})),
             )
             .await;
@@ -2267,9 +2345,8 @@ impl TransportListener {
                     let bytes = to_bytes(body, 1 << 20)
                         .await
                         .expect("bounded identity response");
-                    let workspace = serde_json::from_slice::<Value>(&bytes)
-                        .ok()
-                        .is_some_and(|v| v["tenant"] == slug);
+                    let workspace =
+                        serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v["tenant"] == slug);
                     completed
                         .send((parts.status, authenticated, workspace))
                         .expect("observer");

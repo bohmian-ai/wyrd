@@ -3570,7 +3570,7 @@ impl WyrdTestServer {
             .to_owned();
         let (_, issued) = self
             .browser_json(
-                &format!("/v1/principals/{user_id}/credentials"),
+                &format!("/v1/tenants/{slug}/principals/{user_id}/credentials"),
                 Some(&cookie),
                 &serde_json::json!({ "name": name, "permission_ceiling": ceiling, "expires_in": 3600 }),
             )
@@ -4084,7 +4084,10 @@ impl WyrdTestServer {
         ] {
             let request = Request::builder()
                 .method("PUT")
-                .uri(format!("/v1/admin/gateway/{route}"))
+                .uri(format!(
+                    "/v1/tenants/{}/admin/gateway/{route}",
+                    self.pg_fixture().tenant_slug()
+                ))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
                 .map_err(|error| WyrdTestServerError::Io(error.to_string()))?;
@@ -5996,7 +5999,7 @@ impl WyrdTestServerBuilder {
                 WyrdTestServerError::Start("a GitHub App test server must start bound".to_owned())
             })?;
             let public_url = format!("http://{http}");
-            mock.set_public_url(&public_url);
+            mock.set_public_url(&public_url, fixture.tenant_slug());
             config.github = wyrd_server::config::GithubConfig {
                 public_url: Some(public_url),
                 ..mock.server_config()

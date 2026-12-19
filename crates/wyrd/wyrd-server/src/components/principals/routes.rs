@@ -48,6 +48,7 @@ use super::accounts::{credential_page, is_principal_admin, is_self, mint_user_cr
 use crate::audit;
 use crate::auth::browser::RecentHumanLogin;
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, body_rejection, internal_failure, path_rejection};
 use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
@@ -440,10 +441,10 @@ async fn issue_credential(
     State(state): State<AppState>,
     caller: Caller,
     recent: Option<Extension<RecentHumanLogin>>,
-    principal_id: Result<Path<Uuid>, PathRejection>,
+    principal_id: Result<Path<(TenantKey, Uuid)>, PathRejection>,
     body: axum::body::Bytes,
 ) -> Result<axum::response::Response, WyrdErrorResponse> {
-    let Path(principal_id) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, principal_id)) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
     let resource = format!("principal:{principal_id}");
     let own = is_self(&caller, principal_id);
     let conn = if own && !is_principal_admin(&caller) {
@@ -557,10 +558,10 @@ async fn issue_credential(
 async fn list_credentials(
     State(state): State<AppState>,
     caller: Caller,
-    principal_id: Result<Path<Uuid>, PathRejection>,
+    principal_id: Result<Path<(TenantKey, Uuid)>, PathRejection>,
     query: Result<Query<CredentialListQuery>, QueryRejection>,
 ) -> Result<Json<CredentialListResponse>, WyrdErrorResponse> {
-    let Path(principal_id) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, principal_id)) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| {
         invalid(
             "credential query is malformed",
@@ -678,9 +679,9 @@ pub(crate) async fn list_credentials_for(
 async fn revoke_credential(
     State(state): State<AppState>,
     caller: Caller,
-    ids: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    ids: Result<Path<(TenantKey, Uuid, Uuid)>, PathRejection>,
 ) -> Result<StatusCode, WyrdErrorResponse> {
-    let Path((principal_id, credential_id)) =
+    let Path((_, principal_id, credential_id)) =
         ids.map_err(|rejection| path_rejection(&rejection))?;
     revoke_credential_for(&state, &caller, principal_id, credential_id)
         .await
@@ -1017,10 +1018,10 @@ async fn list_principal_choices_route(
 async fn set_principal_workload_restriction(
     State(state): State<AppState>,
     caller: Caller,
-    target: Result<Path<Uuid>, PathRejection>,
+    target: Result<Path<(TenantKey, Uuid)>, PathRejection>,
     restriction: Result<Json<WorkloadRestriction>, JsonRejection>,
 ) -> Result<Json<PrincipalSummary>, WyrdErrorResponse> {
-    let Path(principal_id) = target.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, principal_id)) = target.map_err(|rejection| path_rejection(&rejection))?;
     let Json(restriction) = restriction.map_err(|rejection| body_rejection(&rejection))?;
     set_workload_restriction_for(&state, &caller, principal_id, &restriction)
         .await

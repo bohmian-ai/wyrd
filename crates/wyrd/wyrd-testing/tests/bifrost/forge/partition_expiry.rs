@@ -128,7 +128,7 @@ async fn register(
         server,
         jwt,
         "POST",
-        "/v1/bifrost/tables",
+        "/v1/tenants/test-tenant-1/bifrost/tables",
         Some(serde_json::to_value(request).expect("request encodes")),
     )
     .await;
@@ -310,7 +310,8 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
     let (accepted, _) = usage_on(server, &admin_a, Utc::now()).await;
     assert!(accepted > 0, "A's appends are accepted ingress");
 
-    let policy_uri = format!("/v1/bifrost/tables/bifrost.datasets/{name}/expiration");
+    let policy_uri =
+        format!("/v1/tenants/test-tenant-1/bifrost/tables/bifrost.datasets/{name}/expiration");
     let horizon = json!({ "amount": 2, "unit": "days" });
     let (status, stored) = call(
         server,
@@ -523,7 +524,7 @@ async fn query_history_expires_after_the_configured_window() {
         server,
         &admin,
         "GET",
-        "/v1/bifrost/tables/bifrost.system/query_profiles/expiration",
+        "/v1/tenants/test-tenant-1/bifrost/tables/bifrost.system/query_profiles/expiration",
         None,
     )
     .await;
@@ -749,7 +750,7 @@ async fn platform_diagnostics_expire_under_their_deployment_horizon() {
         server,
         &admin,
         "GET",
-        "/v1/bifrost/tables/bifrost.traces/spans/expiration",
+        "/v1/tenants/test-tenant-1/bifrost/tables/bifrost.traces/spans/expiration",
         None,
     )
     .await;
@@ -806,7 +807,7 @@ async fn record_usage(
 async fn usage_on(server: &WyrdTestServer, jwt: &str, at: DateTime<Utc>) -> (u64, NaiveDate) {
     let from = at.date_naive();
     let uri = format!(
-        "/v1/usage?from={from}T00:00:00Z&to={}T00:00:00Z",
+        "/v1/tenants/test-tenant-1/usage?from={from}T00:00:00Z&to={}T00:00:00Z",
         from + TimeDelta::days(1)
     );
     let (status, report) = call(server, jwt, "GET", &uri, None).await;
@@ -887,7 +888,8 @@ async fn usage_history_keeps_thirteen_months_by_default_and_longer_by_policy() {
     );
     assert_eq!(usage_on(server, &admin, recent).await.0, 2);
 
-    let policy_uri = "/v1/bifrost/tables/bifrost.system/usage_hourly/expiration";
+    let policy_uri =
+        "/v1/tenants/test-tenant-1/bifrost/tables/bifrost.system/usage_hourly/expiration";
     let (status, refused) = call(
         server,
         &admin,

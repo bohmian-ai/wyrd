@@ -73,7 +73,9 @@ impl SavedLogin {
     ///
     /// # Errors
     /// Returns [`WyrdClientError::SavedLogin`] with reason `refresh_refused`
-    /// when the server issued no refresh token, so the login could not renew.
+    /// when the server issued no refresh token, so the login could not renew,
+    /// and with reason `tenant_mismatch` when the response names a tenant
+    /// other than `tenant_key`.
     pub fn from_token(
         origin: String,
         tenant_key: TenantSlug,
@@ -85,6 +87,16 @@ impl SavedLogin {
                 "the server issued the login without a refresh token",
             )
         })?;
+        if token
+            .tenant
+            .as_ref()
+            .is_some_and(|tenant| *tenant != tenant_key)
+        {
+            return Err(saved_login(
+                "tenant_mismatch",
+                "the server issued the login for another tenant",
+            ));
+        }
         Ok(Self {
             origin,
             tenant_key,
@@ -339,6 +351,7 @@ impl SavedLogins {
             return Ok(MintedAccessToken {
                 access_token: login.access_token.clone(),
                 expires_at: login.access_expires_at,
+                tenant: Some(login.tenant_key.clone()),
             });
         }
         let handle = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -372,6 +385,7 @@ impl SavedLogins {
         Ok(MintedAccessToken {
             access_token: rotated.access_token,
             expires_at,
+            tenant: Some(tenant_key.clone()),
         })
     }
 

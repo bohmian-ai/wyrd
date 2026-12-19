@@ -184,7 +184,7 @@ fn client(base_url: &str, jwt: &str) -> WyrdClient {
 /// fails.
 async fn resolve_caller_from_jwt(server: &WyrdTestServer, jwt: &str) -> Caller {
     let request = axum::http::Request::builder()
-        .uri("/v1/cards")
+        .uri("/v1/tenants/test-tenant-1/cards")
         .header("x-wyrd-access-token", format!("Bearer {jwt}"))
         .body(())
         .expect("auth request builds");

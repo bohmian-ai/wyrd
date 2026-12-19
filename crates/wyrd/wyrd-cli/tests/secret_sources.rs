@@ -51,7 +51,7 @@ fn failed_with(output: &Output, code: &str) {
 /// Mount a trusted-issuer creation response on `server`.
 async fn mount_trusted_issuer(server: &MockServer) {
     Mock::given(method("POST"))
-        .and(path("/v1/admin/trusted-issuers"))
+        .and(path("/v1/tenants/test-tenant-1/admin/trusted-issuers"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "issuer": "https://idp.example.com",
             "jwks_uri": "https://idp.example.com/jwks",
@@ -140,6 +140,7 @@ async fn trusted_issuer_add_reads_the_client_secret_from_the_environment() {
         trusted_issuer_add(&server, &[]),
         vec![
             ("WYRD_ACCESS_TOKEN", "ambient-access-token".to_owned()),
+            ("WYRD_TENANT", "test-tenant-1".to_owned()),
             ("WYRD_ISSUER_CLIENT_SECRET", CLIENT_SECRET.to_owned()),
         ],
     )
@@ -166,7 +167,9 @@ async fn trusted_issuer_add_reads_the_client_secret_from_the_environment() {
 async fn trusted_issuer_renew_encryption_sends_no_secret() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v1/admin/trusted-issuers/renew-encryption"))
+        .and(path(
+            "/v1/tenants/test-tenant-1/admin/trusted-issuers/renew-encryption",
+        ))
         .and(wiremock::matchers::query_param(
             "issuer",
             "https://idp.example.com",
@@ -199,7 +202,10 @@ async fn trusted_issuer_renew_encryption_sends_no_secret() {
         .into_iter()
         .chain([server.uri()])
         .collect(),
-        vec![("WYRD_ACCESS_TOKEN", "ambient-access-token".to_owned())],
+        vec![
+            ("WYRD_ACCESS_TOKEN", "ambient-access-token".to_owned()),
+            ("WYRD_TENANT", "test-tenant-1".to_owned()),
+        ],
     )
     .await;
 
@@ -234,7 +240,10 @@ async fn trusted_issuer_add_reads_the_client_secret_from_a_file() {
 
     let output = run(
         trusted_issuer_add(&server, &["--client-secret-file", &secret_path]),
-        vec![("WYRD_ACCESS_TOKEN", "ambient-access-token".to_owned())],
+        vec![
+            ("WYRD_ACCESS_TOKEN", "ambient-access-token".to_owned()),
+            ("WYRD_TENANT", "test-tenant-1".to_owned()),
+        ],
     )
     .await;
 

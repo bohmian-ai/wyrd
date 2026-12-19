@@ -126,7 +126,7 @@ async fn register_card(
     let registered: DeclareCardResponse = client
         .submit_with_idempotency_key(
             reqwest::Method::POST,
-            "/v1/cards",
+            "/v1/tenants/test-tenant-1/cards",
             &serde_json::json!({ "submissions": [{
                 "apiVersion": "wyrd/v1", "kind": "Service",
                 "metadata": { "name": "storage-journey", "version": "1.0.0" },
@@ -307,7 +307,7 @@ async fn run_client_server_journey(
         let planned: EvidencePlanResponse = client
             .request_json(
                 reqwest::Method::POST,
-                "/v1/verification/evidence",
+                "/v1/tenants/test-tenant-1/verification/evidence",
                 Some(&files),
             )
             .await
@@ -336,7 +336,7 @@ async fn run_client_server_journey(
     let reused: EvidencePlanResponse = client
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/evidence",
+            "/v1/tenants/test-tenant-1/verification/evidence",
             Some(&files),
         )
         .await
@@ -346,7 +346,7 @@ async fn run_client_server_journey(
     let download: DownloadInitResponse = client
         .request_json(
             reqwest::Method::POST,
-            "/v1/cards/download/init",
+            "/v1/tenants/test-tenant-1/cards/download/init",
             Some(&DownloadInitRequest {
                 card_uid: card_uid.clone(),
                 relative_path: relative_path.to_owned(),
@@ -478,7 +478,7 @@ async fn storage_routes_refuse_and_audit_an_unprivileged_caller() {
     let error = client
         .submit_with_idempotency_key::<_, UploadInitResponse>(
             reqwest::Method::POST,
-            "/v1/cards/upload/init",
+            "/v1/tenants/test-tenant-1/cards/upload/init",
             &UploadInitRequest {
                 card_uid: card_uid.clone(),
                 relative_path: "local/denied.bin".to_owned(),
@@ -495,7 +495,7 @@ async fn storage_routes_refuse_and_audit_an_unprivileged_caller() {
     let error = client
         .request_json::<_, DownloadInitResponse>(
             reqwest::Method::POST,
-            "/v1/cards/download/init",
+            "/v1/tenants/test-tenant-1/cards/download/init",
             Some(&DownloadInitRequest {
                 card_uid: card_uid.clone(),
                 relative_path: "local/denied.bin".to_owned(),
@@ -552,7 +552,7 @@ async fn local_upload_capability_rejects_raw_paths_and_bad_bytes() {
     let init: UploadInitResponse = client
         .submit_with_idempotency_key(
             reqwest::Method::POST,
-            "/v1/cards/upload/init",
+            "/v1/tenants/test-tenant-1/cards/upload/init",
             &UploadInitRequest {
                 card_uid: card_uid.clone(),
                 relative_path: "local/negative.bin".to_owned(),
@@ -568,7 +568,10 @@ async fn local_upload_capability_rejects_raw_paths_and_bad_bytes() {
         panic!("local storage returns a LocalFs capability");
     };
 
-    let raw_path = format!("/v1/cards/upload/local/{}", init.storage_path);
+    let raw_path = format!(
+        "/v1/tenants/test-tenant-1/cards/upload/local/{}",
+        init.storage_path
+    );
     let error = client
         .request_stream(
             reqwest::Method::PUT,
@@ -674,7 +677,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     let accepted: UploadInitResponse = client
         .submit_with_idempotency_key(
             reqwest::Method::POST,
-            "/v1/cards/upload/init",
+            "/v1/tenants/test-tenant-1/cards/upload/init",
             &upload_request("accepted/second.bin"),
             "storage-budget-accepted",
         )
@@ -689,7 +692,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     let planned: EvidencePlanResponse = client
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/evidence",
+            "/v1/tenants/test-tenant-1/verification/evidence",
             Some(&files(content)),
         )
         .await
@@ -722,7 +725,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     let refused = client
         .submit_with_idempotency_key::<_, DeclareCardResponse>(
             reqwest::Method::POST,
-            "/v1/cards",
+            "/v1/tenants/test-tenant-1/cards",
             &card("storage-budget-refused"),
             "storage-budget-refused",
         )
@@ -732,7 +735,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     let missing = client
         .request_json::<(), serde_json::Value>(
             reqwest::Method::GET,
-            "/v1/cards/Service/storage-budget-refused/latest",
+            "/v1/tenants/test-tenant-1/cards/Service/storage-budget-refused/latest",
             None,
         )
         .await
@@ -741,7 +744,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     let refused = client
         .submit_with_idempotency_key::<_, UploadInitResponse>(
             reqwest::Method::POST,
-            "/v1/cards/upload/init",
+            "/v1/tenants/test-tenant-1/cards/upload/init",
             &upload_request("refused/new.bin"),
             "storage-budget-refused-upload",
         )
@@ -751,7 +754,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     let refused = client
         .request_json::<_, EvidencePlanResponse>(
             reqwest::Method::POST,
-            "/v1/verification/evidence",
+            "/v1/tenants/test-tenant-1/verification/evidence",
             Some(&files(b"new File")),
         )
         .await
@@ -760,7 +763,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     let reused: EvidencePlanResponse = client
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/evidence",
+            "/v1/tenants/test-tenant-1/verification/evidence",
             Some(&files(content)),
         )
         .await
@@ -770,7 +773,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
         .request_json::<(), serde_json::Value>(
             reqwest::Method::POST,
             &format!(
-                "/v1/cards/upload/{}/part-url?part_number=1",
+                "/v1/tenants/test-tenant-1/cards/upload/{}/part-url?part_number=1",
                 accepted.upload_id
             ),
             None,
@@ -819,7 +822,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     let download: DownloadInitResponse = client
         .request_json(
             reqwest::Method::POST,
-            "/v1/cards/download/init",
+            "/v1/tenants/test-tenant-1/cards/download/init",
             Some(&DownloadInitRequest {
                 card_uid: card_uid.clone(),
                 relative_path: "accepted/declared.bin".to_owned(),
@@ -847,7 +850,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     client
         .submit_with_idempotency_key::<_, DeclareCardResponse>(
             reqwest::Method::POST,
-            "/v1/cards",
+            "/v1/tenants/test-tenant-1/cards",
             &card("storage-budget-reported"),
             "storage-budget-reported",
         )
@@ -856,7 +859,7 @@ async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_upl
     client
         .submit_with_idempotency_key::<_, UploadInitResponse>(
             reqwest::Method::POST,
-            "/v1/cards/upload/init",
+            "/v1/tenants/test-tenant-1/cards/upload/init",
             &upload_request("reported/new.bin"),
             "storage-budget-reported-upload",
         )
@@ -945,7 +948,7 @@ async fn upload_declared_file(
     let planned: EvidencePlanResponse = client
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/evidence",
+            "/v1/tenants/test-tenant-1/verification/evidence",
             Some(&EvidencePlanRequest {
                 files: vec![EvidenceFile {
                     sha256: Sha256Hex::digest(claimed),

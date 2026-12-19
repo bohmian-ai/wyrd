@@ -5361,8 +5361,12 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
     let fetch = |caller: Caller, digest: String| {
         let state = state.clone();
         async move {
-            super::routes::gateway_payload_object(State(state), caller, axum::extract::Path(digest))
-                .await
+            super::routes::gateway_payload_object(
+                State(state),
+                caller,
+                axum::extract::Path((serde::de::IgnoredAny, digest)),
+            )
+            .await
         }
     };
     let status = |result: Result<axum::response::Response, WyrdErrorResponse>| {
@@ -5503,7 +5507,7 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
         super::routes::gateway_payload_object(
             State(cold),
             reader.clone(),
-            axum::extract::Path(digest.clone()),
+            axum::extract::Path((serde::de::IgnoredAny, digest.clone())),
         )
         .await,
     )
@@ -5707,7 +5711,7 @@ async fn gateway_selected_speech_persists_one_retrievable_object() {
     let response = super::routes::gateway_payload_object(
         State(state.clone()),
         reader,
-        axum::extract::Path(digest),
+        axum::extract::Path((serde::de::IgnoredAny, digest)),
     )
     .await
     .expect("an authorized reader retrieves the speech object");

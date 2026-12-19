@@ -1089,7 +1089,7 @@ async fn a_contact_flow_belongs_to_the_user_who_began_it() {
         &srv,
         social_request(
             Method::POST,
-            "/v1/principals/users",
+            "/v1/tenants/harbor/principals/users",
             Some(&admin),
             Some(json!({
                 "username": "ada", "password": other_password,

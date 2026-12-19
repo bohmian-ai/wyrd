@@ -1495,7 +1495,7 @@ async fn initialize_manifest_row(
         upload_init(
             &state.storage,
             state.postgres.wyrd(),
-            &storage_caller(caller),
+            &storage_caller(state, caller),
             Some(key),
             UploadInitRequest {
                 card_uid: card_uid.clone(),
@@ -1543,7 +1543,7 @@ async fn abort_initialized_upload(state: &AppState, caller: &Caller, upload_id: 
     if let Err(error) = upload_abort(
         &state.storage,
         state.postgres.wyrd(),
-        &storage_caller(caller),
+        &storage_caller(state, caller),
         upload_id,
         None,
     )
@@ -3166,7 +3166,7 @@ async fn verify_card_manifests(
         let (_, completed) = reconcile_upload(
             &state.storage,
             state.postgres.wyrd(),
-            &storage_caller(caller),
+            &storage_caller(state, caller),
             UploadId::from_uuid(upload_id),
             card.attribution,
         )
@@ -3294,7 +3294,7 @@ async fn cleanup_card_artifacts(
         if let Err(error) = upload_abort(
             &state.storage,
             state.postgres.wyrd(),
-            &storage_caller(caller),
+            &storage_caller(state, caller),
             upload_id,
             None,
         )
@@ -3422,7 +3422,7 @@ async fn cleanup_manifest_artifact(
             upload_abort(
                 &state.storage,
                 state.postgres.wyrd(),
-                &storage_caller(caller),
+                &storage_caller(state, caller),
                 upload_id,
                 None,
             )

@@ -1,8 +1,8 @@
 //! HTTP projection of tenant resource policy administration.
 //!
-//! Tenant administrators read the effective policy at `GET /v1/tenant/policy`
+//! Tenant administrators read the effective policy at `GET /v1/tenants/{tenantKey}/tenant/policy`
 //! (`policy:read`) and replace their own resource rules at
-//! `PUT /v1/tenant/policy/resources` (`policy:write`). Retention is written
+//! `PUT /v1/tenants/{tenantKey}/tenant/policy/resources` (`policy:write`). Retention is written
 //! through the Bifrost expiration routes and Gateway governance through the
 //! Gateway routes; both advance the same revision. Platform operators read
 //! and replace the separately protected operator rules and the tenant's

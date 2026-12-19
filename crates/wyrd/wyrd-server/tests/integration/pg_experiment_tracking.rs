@@ -280,9 +280,11 @@ async fn a_failed_or_degraded_query_answers_nothing_complete() {
     let read = server
         .oneshot_authenticated(
             &jwt,
-            Request::get(format!("/v1/experiments/runs/{run_id}"))
-                .body(Body::empty())
-                .expect("a request"),
+            Request::get(format!(
+                "/v1/tenants/test-tenant-1/experiments/runs/{run_id}"
+            ))
+            .body(Body::empty())
+            .expect("a request"),
         )
         .await
         .expect("route responds");
@@ -453,9 +455,11 @@ async fn files(
     let response = server
         .oneshot_authenticated(
             jwt,
-            Request::get(format!("/v1/experiments/runs/{run_id}/files?{query}"))
-                .body(Body::empty())
-                .expect("a request"),
+            Request::get(format!(
+                "/v1/tenants/test-tenant-1/experiments/runs/{run_id}/files?{query}"
+            ))
+            .body(Body::empty())
+            .expect("a request"),
         )
         .await
         .expect("route responds");
@@ -616,7 +620,7 @@ async fn preview(
     let response = server
         .oneshot_authenticated(
             jwt,
-            Request::post("/v1/cards/preview")
+            Request::post("/v1/tenants/test-tenant-1/cards/preview")
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
                 .expect("a request"),
@@ -775,7 +779,7 @@ async fn previews_read_published_files_through_the_artifact_reader() {
 /// Panics if either history loses its meaning or the recorded point never appears.
 #[tokio::test]
 async fn console_zero_is_not_missing() {
-    let (server, experiments) = tracking(WyrdTestServer::builder()).await;
+    let (server, experiments) = Box::pin(tracking(WyrdTestServer::builder())).await;
     let run = trial(&experiments, "zero").await;
     let id = run.run_id().clone();
     run.log_metric(Metric::new("loss", 0.0).expect("zero metric"))

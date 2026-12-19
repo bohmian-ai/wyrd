@@ -180,7 +180,11 @@ impl Delivery {
     async fn connect(&self, bodies: &[Value]) {
         for body in bodies {
             let (status, view) = self
-                .call(Method::POST, "/v1/operator-connections", Some(body))
+                .call(
+                    Method::POST,
+                    "/v1/tenants/test-tenant-1/operator-connections",
+                    Some(body),
+                )
                 .await;
             assert_eq!(status, StatusCode::CREATED, "{view}");
         }
@@ -237,7 +241,9 @@ impl Delivery {
             "metadata": { "name": name, "version": "1.0.0" },
             "spec": spec, "artifacts": []
         }] });
-        let (status, body) = self.call(Method::POST, "/v1/cards", Some(&body)).await;
+        let (status, body) = self
+            .call(Method::POST, "/v1/tenants/test-tenant-1/cards", Some(&body))
+            .await;
         assert_eq!(status, StatusCode::CREATED, "{name}: {body}");
         serde_json::from_value(body["outcomes"][0]["card_ref"]["uid"].clone()).expect("uid")
     }
@@ -896,7 +902,11 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
     );
 
     let (_, list) = delivery
-        .call(Method::GET, "/v1/operator-connections", None)
+        .call(
+            Method::GET,
+            "/v1/tenants/test-tenant-1/operator-connections",
+            None,
+        )
         .await;
     let slack_id = list["connections"]
         .as_array()
@@ -909,7 +919,7 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
     let (status, view) = delivery
         .call(
             Method::PATCH,
-            &format!("/v1/operator-connections/{slack_id}"),
+            &format!("/v1/tenants/test-tenant-1/operator-connections/{slack_id}"),
             Some(&json!({ "provider": "slack", "bot_token": ROTATED_TOKEN })),
         )
         .await;
@@ -1002,7 +1012,11 @@ async fn racing_rotations_keep_the_first_commit_and_deliver_it() {
         .await;
     let posted = delivery.operator("posted", slack("C0123456789")).await;
     let (_, list) = delivery
-        .call(Method::GET, "/v1/operator-connections", None)
+        .call(
+            Method::GET,
+            "/v1/tenants/test-tenant-1/operator-connections",
+            None,
+        )
         .await;
     let slack_id = list["connections"]
         .as_array()
@@ -1012,7 +1026,7 @@ async fn racing_rotations_keep_the_first_commit_and_deliver_it() {
         .and_then(|view| view["connection_id"].as_str())
         .expect("slack connection")
         .to_owned();
-    let uri = format!("/v1/operator-connections/{slack_id}");
+    let uri = format!("/v1/tenants/test-tenant-1/operator-connections/{slack_id}");
     let sealed_before = transit.requests("encrypt").await;
 
     let first = json!({ "provider": "slack", "bot_token": ROTATED_TOKEN });
@@ -1097,7 +1111,11 @@ async fn renewed_encryption_keeps_the_credential_and_delivers_it() {
         .await;
     let posted = delivery.operator("posted", slack("C0123456789")).await;
     let (_, list) = delivery
-        .call(Method::GET, "/v1/operator-connections", None)
+        .call(
+            Method::GET,
+            "/v1/tenants/test-tenant-1/operator-connections",
+            None,
+        )
         .await;
     let before = list["connections"]
         .as_array()
@@ -1125,7 +1143,7 @@ async fn renewed_encryption_keeps_the_credential_and_delivers_it() {
     let (status, renewed) = delivery
         .call(
             Method::POST,
-            &format!("/v1/operator-connections/{slack_id}/renew-encryption"),
+            &format!("/v1/tenants/test-tenant-1/operator-connections/{slack_id}/renew-encryption"),
             None,
         )
         .await;
@@ -1332,7 +1350,11 @@ async fn revoked_connection_fails_closed_and_key_outage_retries() {
         .operator("hooked", hook(&origin, "/hook/outage"))
         .await;
     let (_, list) = delivery
-        .call(Method::GET, "/v1/operator-connections", None)
+        .call(
+            Method::GET,
+            "/v1/tenants/test-tenant-1/operator-connections",
+            None,
+        )
         .await;
     let slack_id = list["connections"]
         .as_array()
@@ -1345,7 +1367,7 @@ async fn revoked_connection_fails_closed_and_key_outage_retries() {
     let (status, view) = delivery
         .call(
             Method::DELETE,
-            &format!("/v1/operator-connections/{slack_id}"),
+            &format!("/v1/tenants/test-tenant-1/operator-connections/{slack_id}"),
             None,
         )
         .await;
@@ -1610,7 +1632,7 @@ async fn foreign_or_missing_connection_fails_at_delivery() {
         .call_as(
             &foreign_jwt,
             Method::POST,
-            "/v1/operator-connections",
+            "/v1/tenants/operator-foreign/operator-connections",
             Some(&json!({ "provider": "slack", "name": "ops-elsewhere",
                           "workspace_id": "T0002", "bot_token": SLACK_TOKEN })),
         )
@@ -1712,7 +1734,7 @@ async fn copied_or_altered_envelopes_fail_closed_at_delivery() {
         .call_as(
             &foreign_jwt,
             Method::POST,
-            "/v1/operator-connections",
+            "/v1/tenants/operator-copied/operator-connections",
             Some(&connection("hooks-cross-tenant", "foreign-tenant-key")),
         )
         .await;

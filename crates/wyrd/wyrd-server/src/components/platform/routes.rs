@@ -153,6 +153,9 @@ async fn platform_token(
 }
 
 /// The RFC 6749 §5.1 response carrying a freshly minted platform session.
+///
+/// A platform session belongs to no tenant, so it never names a `tenant`
+/// route key.
 pub(crate) fn platform_session_response(session: &str) -> TokenResponse {
     TokenResponse {
         access_token: SecretBearer::new(session.to_owned()),
@@ -160,6 +163,7 @@ pub(crate) fn platform_session_response(session: &str) -> TokenResponse {
         expires_in: u64::try_from(DEFAULT_PLATFORM_TOKEN_TTL_MINUTES * 60).unwrap_or(900),
         refresh_token: None,
         issued_token_type: None,
+        tenant: None,
     }
 }
 

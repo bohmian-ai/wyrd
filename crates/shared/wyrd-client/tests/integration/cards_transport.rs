@@ -161,6 +161,7 @@ fn client(base_url: impl Into<String>) -> WyrdClient {
     let base_url = base_url.into();
     let mut config = ClientConfig::default();
     config.http.base_url.clone_from(&base_url);
+    config.tenant = Some("acme".to_owned());
     let auth = AuthMiddleware::new(
         &config,
         ResolvedCredential::BearerToken(SecretString::from("test-bearer")),
@@ -190,7 +191,7 @@ fn uid() -> CardUid {
 /// # Panics
 /// Panics when the local server, the handle, or the typed
 /// list fails, or when the page is not empty, the request is not a bodyless
-/// `GET /v1/cards`, or its query parameters differ from the filters.
+/// `GET /v1/tenants/acme/cards`, or its query parameters differ from the filters.
 #[tokio::test]
 async fn list_uses_typed_query_parameters_and_an_empty_get_body() {
     let server = TestServer::start(vec![json_response(
@@ -228,7 +229,7 @@ async fn list_uses_typed_query_parameters_and_an_empty_get_body() {
         .expect("the listing carries its filters as a query string");
     let mut parameters = query.split('&').collect::<Vec<_>>();
     parameters.sort_unstable();
-    assert_eq!(path, "/v1/cards");
+    assert_eq!(path, "/v1/tenants/acme/cards");
     assert_eq!(
         parameters,
         [
@@ -271,7 +272,7 @@ async fn uid_delete_uses_kind_qualified_path_and_preserves_idempotence() {
     assert_eq!(requests[0].method, "DELETE");
     assert_eq!(
         requests[0].target,
-        "/v1/cards/by-uid/Prompt/01890f28-7c4a-7cc3-98e7-4f4a3c2d1b00"
+        "/v1/tenants/acme/cards/by-uid/Prompt/01890f28-7c4a-7cc3-98e7-4f4a3c2d1b00"
     );
     assert!(requests[0].body.is_empty());
 }
@@ -311,7 +312,7 @@ async fn server_problem_code_and_status_survive_registry_boundary() {
     assert_eq!(requests[0].method, "GET");
     assert_eq!(
         requests[0].target,
-        "/v1/cards/by-uid/Prompt/01890f28-7c4a-7cc3-98e7-4f4a3c2d1b00"
+        "/v1/tenants/acme/cards/by-uid/Prompt/01890f28-7c4a-7cc3-98e7-4f4a3c2d1b00"
     );
 }
 

@@ -69,6 +69,7 @@ use wyrd_sql::queries::verifier_executions::{
     GroupActivity, ScheduleOutcome, ScheduleTick, TerminalStatus, VerifierExecutionQueue,
 };
 use wyrd_testing::WyrdTestServer;
+use wyrd_testing::human_login::FIXTURE_TENANT_SLUG;
 use wyrd_testing::logs::LogCapture;
 use wyrd_testing::verification::{ExecutionRow, VerificationFixture};
 
@@ -1206,7 +1207,7 @@ async fn verification_records_have_one_payload_owner() {
     };
     let (code, executed) = call(
         axum::http::Method::POST,
-        "/v1/verification/execute".to_owned(),
+        "/v1/tenants/test-tenant-1/verification/execute".to_owned(),
         serde_json::json!({
             "verifier_card_uid": assertion,
             "card_uid": harness.subject,
@@ -1321,7 +1322,7 @@ async fn verification_records_have_one_payload_owner() {
     ] {
         let (code, state) = call(
             axum::http::Method::GET,
-            format!("/v1/verification/executions/{id}"),
+            format!("/v1/tenants/test-tenant-1/verification/executions/{id}"),
             serde_json::Value::Null,
         )
         .await;
@@ -1333,7 +1334,7 @@ async fn verification_records_have_one_payload_owner() {
         );
         let (code, details) = call(
             axum::http::Method::GET,
-            format!("/v1/verification/executions/{id}/details"),
+            format!("/v1/tenants/test-tenant-1/verification/executions/{id}/details"),
             serde_json::Value::Null,
         )
         .await;
@@ -2348,7 +2349,9 @@ async fn redelivers_the_selected_result(final_attempt: bool) {
         .oneshot_authenticated(
             &jwt,
             axum::http::Request::builder()
-                .uri(format!("/v1/verification/executions/{run}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/verification/executions/{run}"
+                ))
                 .body(axum::body::Body::empty())
                 .expect("request builds"),
         )
@@ -3800,7 +3803,13 @@ async fn queued_origins_require_their_own_input_ack() {
         Registration::Declared,
     )
     .await;
-    let other = enqueue(&harness.server, &caller, (&queued, &queued_subject)).await;
+    let other = enqueue(
+        &harness.server,
+        "queued-elsewhere",
+        &caller,
+        (&queued, &queued_subject),
+    )
+    .await;
     let reader = VerificationFixture::provision(harness.server.state(), elsewhere)
         .await
         .expect("tenant provisions");
@@ -3822,6 +3831,7 @@ async fn queued_origins_require_their_own_input_ack() {
     let (direct, ()) = tokio::join!(
         traced_execute(
             &harness.server,
+            FIXTURE_TENANT_SLUG,
             Some(&jwt),
             (&verifier, &subject),
             "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
@@ -5001,7 +5011,7 @@ async fn traced_enqueue(
             jwt,
             axum::http::Request::builder()
                 .method(axum::http::Method::POST)
-                .uri("/v1/verification/enqueue")
+                .uri("/v1/tenants/test-tenant-1/verification/enqueue")
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
                 .header("traceparent", traceparent)
                 .body(axum::body::Body::from(body.to_string()))
@@ -5266,14 +5276,15 @@ async fn traced_tenant(
     (verifier, subject, id, jwt)
 }
 
-/// Executes `verifier` against `subject` as `jwt` under `traceparent`,
-/// returning the response status once the body is read, so every span of the
-/// request has ended.
+/// Executes `verifier` against `subject` as `jwt` at `tenant`'s mount under
+/// `traceparent`, returning the response status once the body is read, so
+/// every span of the request has ended.
 ///
 /// # Panics
 /// Panics when the request cannot be built or the body cannot be read.
 async fn traced_execute(
     server: &WyrdTestServer,
+    tenant: &str,
     jwt: Option<&str>,
     (verifier, subject): (&CardUid, &CardUid),
     traceparent: &str,
@@ -5285,7 +5296,7 @@ async fn traced_execute(
     });
     let request = axum::http::Request::builder()
         .method(axum::http::Method::POST)
-        .uri("/v1/verification/execute")
+        .uri(format!("/v1/tenants/{tenant}/verification/execute"))
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .header("traceparent", traceparent)
         .body(axum::body::Body::from(body.to_string()))
@@ -5453,6 +5464,7 @@ async fn continued_request_spans_reach_operator_and_tenant() {
     for (trace, flags) in [(EXPORT_TRACE, "01"), (unsampled, "00")] {
         let status = traced_execute(
             &server,
+            FIXTURE_TENANT_SLUG,
             Some(&jwt),
             (&verifier, &subject),
             &format!("00-{trace}-00f067aa0ba902b7-{flags}"),
@@ -5513,6 +5525,7 @@ async fn operator_rejected_requests_still_reach_a_continuing_tenant() {
     for (trace, flags) in [(EXPORT_TRACE, "01"), (unsampled, "00")] {
         let status = traced_execute(
             &server,
+            FIXTURE_TENANT_SLUG,
             Some(&jwt),
             (&verifier, &subject),
             &format!("00-{trace}-00f067aa0ba902b7-{flags}"),
@@ -5562,14 +5575,20 @@ async fn same_inbound_trace_id_routes_each_tenant_separately() {
         .expect("second tenant seeds");
     let checkpoint = traces.checkpoint();
     let mut callers = Vec::new();
-    for (tenant, name, caller) in [
-        (server.data_tenant_id(), "first-caller", "00f067aa0ba902b1"),
-        (other, "second-caller", "00f067aa0ba902b2"),
+    for (tenant, slug, name, caller) in [
+        (
+            server.data_tenant_id(),
+            FIXTURE_TENANT_SLUG,
+            "first-caller",
+            "00f067aa0ba902b1",
+        ),
+        (other, "traced-other", "second-caller", "00f067aa0ba902b2"),
     ] {
         let (verifier, subject, principal, jwt) =
             traced_tenant(&server, tenant, name, Registration::Declared).await;
         let status = traced_execute(
             &server,
+            slug,
             Some(&jwt),
             (&verifier, &subject),
             &format!("00-{EXPORT_TRACE}-{caller}-01"),
@@ -5616,6 +5635,7 @@ async fn unrouted_spans_export_only_to_the_operator() {
     let checkpoint = traces.checkpoint();
     let status = traced_execute(
         &server,
+        FIXTURE_TENANT_SLUG,
         None,
         (&verifier, &subject),
         &format!("00-{EXPORT_TRACE}-00f067aa0ba902b7-01"),
@@ -5764,7 +5784,7 @@ async fn sustained_scribe_outage_caps_tenant_spans() {
         );
         requests += 1;
         let request = axum::http::Request::builder()
-            .uri("/v1/cards")
+            .uri("/v1/tenants/test-tenant-1/cards")
             .header(
                 "traceparent",
                 format!("00-{OUTAGE_TRACE}-{requests:016x}-01"),
@@ -5816,7 +5836,7 @@ async fn sustained_scribe_outage_caps_tenant_spans() {
     );
     let lost_after_recovery = lost_scribe_writes(&cluster);
     let request = axum::http::Request::builder()
-        .uri("/v1/cards")
+        .uri("/v1/tenants/test-tenant-1/cards")
         .header(
             "traceparent",
             format!("00-{RECOVERED_TRACE}-00f067aa0ba902b7-01"),
@@ -6013,7 +6033,7 @@ async fn accepted_authority_survives_account_and_context_changes() {
         server,
         &delegated,
         post,
-        "/v1/verification/enqueue",
+        "/v1/tenants/test-tenant-1/verification/enqueue",
         Some(enqueue(&harness.subject)),
     )
     .await;
@@ -6084,7 +6104,7 @@ async fn accepted_authority_survives_account_and_context_changes() {
         server,
         &admin,
         axum::http::Method::PUT,
-        &format!("/v1/principals/{account}/workload-restriction"),
+        &format!("/v1/tenants/test-tenant-1/principals/{account}/workload-restriction"),
         Some(serde_json::json!({ "mode": "unrestricted" })),
     )
     .await;
@@ -6093,7 +6113,7 @@ async fn accepted_authority_survives_account_and_context_changes() {
         server,
         &admin,
         axum::http::Method::DELETE,
-        &format!("/v1/principals/{account}/credentials/{credential}"),
+        &format!("/v1/tenants/test-tenant-1/principals/{account}/credentials/{credential}"),
         None,
     )
     .await;
@@ -6238,7 +6258,14 @@ async fn only_associated_account_activity_activates_exact_root() {
             .expect("helper is credentialed"),
     );
 
-    let (code, body) = send(server, &user, axum::http::Method::GET, "/v1/cards", None).await;
+    let (code, body) = send(
+        server,
+        &user,
+        axum::http::Method::GET,
+        "/v1/tenants/test-tenant-1/cards",
+        None,
+    )
+    .await;
     assert_eq!(code, axum::http::StatusCode::OK, "{body}");
     server
         .exchange_api_key(&unrestricted)
@@ -6301,7 +6328,7 @@ async fn only_associated_account_activity_activates_exact_root() {
         server,
         &user,
         axum::http::Method::PUT,
-        &format!("/v1/principals/{account}/workload-restriction"),
+        &format!("/v1/tenants/test-tenant-1/principals/{account}/workload-restriction"),
         Some(serde_json::json!({ "mode": "unrestricted" })),
     )
     .await;
@@ -6310,7 +6337,7 @@ async fn only_associated_account_activity_activates_exact_root() {
         server,
         &user,
         axum::http::Method::POST,
-        "/v1/principals",
+        "/v1/tenants/test-tenant-1/principals",
         Some(serde_json::json!({
             "name": "fam-runtime-next",
             "assignments": [{ "role": "editor", "scope": "all" }],
@@ -6490,7 +6517,7 @@ async fn configured_service_context_survives_acceptance_and_restart() {
         server,
         &jwt,
         post.clone(),
-        "/v1/verification/enqueue",
+        "/v1/tenants/test-tenant-1/verification/enqueue",
         Some(enqueue(&service_check, &service, Some(""))),
     )
     .await;
@@ -6526,7 +6553,7 @@ async fn configured_service_context_survives_acceptance_and_restart() {
             server,
             &jwt,
             post.clone(),
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
             Some(enqueue(verifier, subject, supplied)),
         )
         .await;
@@ -6583,7 +6610,7 @@ async fn configured_service_context_survives_acceptance_and_restart() {
             server,
             &jwt,
             axum::http::Method::GET,
-            &format!("/v1/verification/executions/{run}"),
+            &format!("/v1/tenants/test-tenant-1/verification/executions/{run}"),
             None,
         )
         .await;
@@ -7072,7 +7099,7 @@ async fn trace_unavailability_preserves_execution_mode() {
             &jwt,
             axum::http::Request::builder()
                 .method(axum::http::Method::POST)
-                .uri("/v1/verification/execute")
+                .uri("/v1/tenants/test-tenant-1/verification/execute")
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
                 .body(axum::body::Body::from(body.to_string()))
                 .expect("execute request builds"),
@@ -7178,13 +7205,14 @@ async fn trace_unavailability_preserves_execution_mode() {
 }
 
 /// Enqueue one assertion run of `verifier` about `subject` as `jwt` through
-/// the HTTP route and return the accepted execution ID, which the queue
+/// `tenant`'s HTTP route and return the accepted execution ID, which the queue
 /// writer admits once its input record is acknowledged.
 ///
 /// # Panics
 /// Panics when the request is not accepted.
 async fn enqueue(
     server: &WyrdTestServer,
+    tenant: &str,
     jwt: &str,
     (verifier, subject): (&CardUid, &CardUid),
 ) -> ExecutionId {
@@ -7198,7 +7226,7 @@ async fn enqueue(
             jwt,
             axum::http::Request::builder()
                 .method(axum::http::Method::POST)
-                .uri("/v1/verification/enqueue")
+                .uri(format!("/v1/tenants/{tenant}/verification/enqueue"))
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
                 .body(axum::body::Body::from(body.to_string()))
                 .expect("enqueue request builds"),
@@ -7319,7 +7347,7 @@ async fn accepted_origins_run_without_local_notification() {
     }
     conn.commit().await.expect("setup commits");
 
-    let submitted = enqueue(producer, &jwt, (&assertion, &subject)).await;
+    let submitted = enqueue(producer, FIXTURE_TENANT_SLUG, &jwt, (&assertion, &subject)).await;
     let scheduler = VerificationScheduler::new(
         state.postgres.wyrd().clone(),
         producer.operator_pool(),

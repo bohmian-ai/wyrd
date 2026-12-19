@@ -216,7 +216,9 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
     let base = server.base_url().ok_or("bound HTTP URL")?;
     let http = reqwest::Client::new();
     let injected = http
-        .get(format!("{base}/v1/cards/{TENANT_SECRET}?q={TENANT_SECRET}"))
+        .get(format!(
+            "{base}/v1/tenants/test-tenant-1/cards/{TENANT_SECRET}?q={TENANT_SECRET}"
+        ))
         .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
         .header(
             "traceparent",
@@ -234,7 +236,7 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
     // One distributed client trace makes two separate Wyrd requests.
     let distributed = TraceId::from_hex("5c0a3f6e8d214b7c9e1f2a3b4c5d6e7f")?;
     for parent in ["1111111111111111", "2222222222222222"] {
-        http.get(format!("{base}/v1/cards"))
+        http.get(format!("{base}/v1/tenants/test-tenant-1/cards"))
             .header("x-wyrd-access-token", format!("Bearer {tenant_token}"))
             .header(
                 "traceparent",
@@ -790,7 +792,7 @@ async fn every_replica_delivers_its_own_diagnostics_through_the_scribe_peer()
         let token = server.exchange_api_key(&key).await?;
         let trace = TraceId::from_hex(&format!("{:032x}", 0x5eed_0000 + index))?;
         http.get(format!(
-            "{}/v1/cards",
+            "{}/v1/tenants/test-tenant-1/cards",
             server.base_url().ok_or("bound HTTP URL")?
         ))
         .header("x-wyrd-access-token", format!("Bearer {token}"))

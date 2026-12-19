@@ -168,7 +168,7 @@ impl TableConfig {
 
     /// Fetch an already-registered table's config by name.
     ///
-    /// Reads `GET /v1/bifrost/tables/{namespace}/{name}` and takes the schema
+    /// Reads `GET /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}` and takes the schema
     /// from the description's `user_fields`, so a writer joining an existing
     /// table never restates a schema it does not own. The returned config is
     /// already resolved and carries the server's own physical layout.

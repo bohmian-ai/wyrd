@@ -30,6 +30,7 @@ use crate::components::auth::Caller;
 use crate::components::cards::service::{
     self, CardFiles, conceal_absence, no_visible_card, require_object,
 };
+use crate::http::TenantKey;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::{AppState, registry_db_error};
 use utoipa_axum::router::OpenApiRouter;
@@ -81,7 +82,7 @@ pub fn cards_router() -> OpenApiRouter<AppState> {
 async fn get_card_http(
     State(state): State<AppState>,
     caller: Caller,
-    Path((kind, card_uid)): Path<(String, String)>,
+    Path((_, kind, card_uid)): Path<(TenantKey, String, String)>,
 ) -> Result<Json<GetCardResponse>, WyrdErrorResponse> {
     let kind = parse_card_kind(&kind)?;
     let card_uid = parse_card_uid(&card_uid)?;
@@ -263,7 +264,7 @@ pub(crate) fn authorize_card_ref(
 async fn get_latest_card_http(
     State(state): State<AppState>,
     caller: Caller,
-    Path((kind, name)): Path<(String, String)>,
+    Path((_, kind, name)): Path<(TenantKey, String, String)>,
 ) -> Result<Json<GetCardResponse>, WyrdErrorResponse> {
     let kind = parse_card_kind(&kind)?;
     let name = parse_name(&name)?;
@@ -316,7 +317,7 @@ async fn get_latest_card_http(
 async fn list_versions_http(
     State(state): State<AppState>,
     caller: Caller,
-    Path((kind, name)): Path<(String, String)>,
+    Path((_, kind, name)): Path<(TenantKey, String, String)>,
     query: Result<Query<VersionListQuery>, QueryRejection>,
 ) -> Result<Json<ListVersionsResponse>, WyrdErrorResponse> {
     let query = card_query(query)?;
@@ -468,7 +469,7 @@ async fn card_inventory_http(
 async fn list_artifacts_http(
     State(state): State<AppState>,
     caller: Caller,
-    Path(card_uid): Path<String>,
+    Path((_, card_uid)): Path<(TenantKey, String)>,
 ) -> Result<Json<wyrd_spec::registry::ArtifactInventoryResponse>, WyrdErrorResponse> {
     let card_uid = parse_card_uid(&card_uid)?;
     let objects = authorize_card_read(
@@ -632,7 +633,7 @@ async fn complete_card_http(
     State(state): State<AppState>,
     caller: Caller,
     headers: HeaderMap,
-    Path(card_uid): Path<String>,
+    Path((_, card_uid)): Path<(TenantKey, String)>,
 ) -> Result<Json<DeclareCardResponse>, WyrdErrorResponse> {
     let idempotency_key = extract_required_idempotency_key(&headers)?;
     let card_uid = parse_card_uid(&card_uid)?;
@@ -693,7 +694,7 @@ async fn complete_card_http(
 async fn delete_card_http(
     State(state): State<AppState>,
     caller: Caller,
-    Path((kind, card_uid)): Path<(String, String)>,
+    Path((_, kind, card_uid)): Path<(TenantKey, String, String)>,
 ) -> Result<Json<DeleteCardResponse>, WyrdErrorResponse> {
     let kind = CardKind::from_wire_name(&kind).ok_or_else(|| {
         WyrdErrorResponse::from(WyrdError::registry_invalid_card_spec(

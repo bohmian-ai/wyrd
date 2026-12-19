@@ -241,7 +241,7 @@ pub(super) fn write_descriptors() -> Vec<Tool> {
             "Plan evidence uploads",
             "Declare files by SHA-256 and length before verifying them and receive an upload_id \
              and upload plan per file the server does not already hold; send the bytes as the \
-             plan says, then complete with POST /v1/cards/upload/{upload_id}/complete. \
+             plan says, then complete with POST /v1/tenants/{tenantKey}/cards/upload/{upload_id}/complete. \
              Requires verifier:run.",
             false,
         ),

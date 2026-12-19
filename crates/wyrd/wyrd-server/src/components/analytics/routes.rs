@@ -22,6 +22,7 @@ use wyrd_spec::ids::{AnalyticsAssetId, RoleBindingId};
 
 use super::service::Analytics;
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, body_rejection, path_rejection, query_rejection};
 use crate::state::AppState;
 
@@ -117,9 +118,9 @@ pub(crate) async fn create_asset(
 pub(crate) async fn get_asset(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
 ) -> Result<Json<AnalyticsAsset>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
             .get(id.as_uuid(), None)
@@ -150,10 +151,10 @@ pub(crate) async fn get_asset(
 pub(crate) async fn update_asset(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
     request: Result<Json<UpdateAnalyticsAssetRequest>, JsonRejection>,
 ) -> Result<Json<AnalyticsAsset>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
@@ -182,10 +183,10 @@ pub(crate) async fn update_asset(
 pub(crate) async fn list_revisions(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
     query: Result<Query<AssetPageQuery>, QueryRejection>,
 ) -> Result<Json<AssetRevisionList>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
@@ -213,9 +214,9 @@ pub(crate) async fn list_revisions(
 pub(crate) async fn get_revision(
     State(state): State<AppState>,
     caller: Caller,
-    path: Result<Path<(AnalyticsAssetId, u32)>, PathRejection>,
+    path: Result<Path<(TenantKey, AnalyticsAssetId, u32)>, PathRejection>,
 ) -> Result<Json<AnalyticsAsset>, WyrdErrorResponse> {
-    let Path((id, revision)) = path.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id, revision)) = path.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
             .get(id.as_uuid(), Some(revision))
@@ -247,9 +248,9 @@ pub(crate) async fn get_revision(
 pub(crate) async fn get_asset_query(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
 ) -> Result<Json<AnalyticsAssetQuery>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
             .query_of(id.as_uuid())
@@ -280,10 +281,10 @@ pub(crate) async fn get_asset_query(
 pub(crate) async fn copy_asset(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
     request: Result<Json<CopyAnalyticsAssetRequest>, JsonRejection>,
 ) -> Result<Json<AnalyticsAsset>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
@@ -312,9 +313,9 @@ pub(crate) async fn copy_asset(
 pub(crate) async fn archive_asset(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
 ) -> Result<Json<AnalyticsAssetSummary>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
             .archive(id.as_uuid())
@@ -342,10 +343,10 @@ pub(crate) async fn archive_asset(
 pub(crate) async fn list_references(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
     query: Result<Query<AssetPageQuery>, QueryRejection>,
 ) -> Result<Json<AssetReferenceList>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
@@ -374,10 +375,10 @@ pub(crate) async fn list_references(
 pub(crate) async fn list_access(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
     query: Result<Query<ListAssetAccessQuery>, QueryRejection>,
 ) -> Result<Json<AssetAccessList>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
@@ -409,10 +410,10 @@ pub(crate) async fn list_access(
 pub(crate) async fn grant_access(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
     request: Result<Json<GrantAssetAccessRequest>, JsonRejection>,
 ) -> Result<Json<AssetAccessList>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
@@ -441,9 +442,9 @@ pub(crate) async fn grant_access(
 pub(crate) async fn revoke_access(
     State(state): State<AppState>,
     caller: Caller,
-    path: Result<Path<(AnalyticsAssetId, RoleBindingId)>, PathRejection>,
+    path: Result<Path<(TenantKey, AnalyticsAssetId, RoleBindingId)>, PathRejection>,
 ) -> Result<Json<AssetAccessList>, WyrdErrorResponse> {
-    let Path((id, binding_id)) = path.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id, binding_id)) = path.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
             .revoke(id.as_uuid(), binding_id)
@@ -473,10 +474,10 @@ pub(crate) async fn revoke_access(
 pub(crate) async fn set_maintainer(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
     request: Result<Json<SetMaintainerRequest>, JsonRejection>,
 ) -> Result<Json<AnalyticsAssetSummary>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)
@@ -538,10 +539,10 @@ pub(crate) async fn execute(
 pub(crate) async fn execute_dashboard(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<AnalyticsAssetId>, PathRejection>,
+    id: Result<Path<(TenantKey, AnalyticsAssetId)>, PathRejection>,
     request: Result<Json<ExecuteDashboardRequest>, JsonRejection>,
 ) -> Result<Json<DashboardExecution>, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     Ok(Json(
         Analytics::new(&state, &caller)

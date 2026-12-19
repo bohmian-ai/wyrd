@@ -1,9 +1,9 @@
 //! Require-authenticated middleware for Wyrd protected surfaces.
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{OriginalUri, State};
 use axum::http::uri::Authority;
-use axum::http::{Method, Request};
+use axum::http::{HeaderValue, Method, Request, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -24,6 +24,7 @@ use crate::components::auth::token_extract::{
     workload_uid_header,
 };
 use crate::http::error::WyrdErrorResponse;
+use crate::http::tenant_route;
 use crate::state::AppState;
 
 /// Reject unauthenticated requests before they reach protected handlers.
@@ -233,6 +234,64 @@ async fn authenticate_on(
         }
         Err(error) => WyrdErrorResponse(error).into_response(),
     }
+}
+
+/// Refuse a tenant product request whose `{tenantKey}` is not the verified
+/// caller's own tenant, before any product work runs.
+///
+/// Layered inside each tenant group's authentication layer, so the principal
+/// it reads was verified for this request. The key never selects anything:
+/// the caller's tenant is the verified tenant id, and the key is only
+/// compared with that tenant's route key, held in the authority cache beside
+/// its authority, so a warm request reads nothing. A missing principal or key,
+/// or a key naming any other tenant, fails closed; the refusal is the same
+/// `404` an absent route answers, so it reveals nothing about other tenants.
+pub async fn require_tenant_route(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    // The key is read from the undecoded request path, not the decoded path
+    // parameters: an undecodable sibling parameter is the handler's own
+    // documented refusal, and must not turn into an extractor rejection here.
+    let path = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| request.uri().path(), |original| original.path());
+    let key = tenant_route(path).map(|(key, _)| key);
+    let Some(principal) = request.extensions().get::<AuthenticatedPrincipal>() else {
+        return WyrdErrorResponse(WyrdError::Unauthenticated {
+            message: "a tenant route needs a verified caller".to_owned(),
+            details: serde_json::json!({}),
+        })
+        .into_response();
+    };
+    let tenant = principal.principal().tenant_id;
+    match state
+        .auth
+        .authority
+        .route(state.postgres.wyrd(), tenant)
+        .await
+    {
+        Ok(route) if key == Some(route.as_str()) => next.run(request).await,
+        Ok(_) => WyrdErrorResponse(WyrdError::NotFound {
+            message: "Wyrd route not found".to_owned(),
+            details: serde_json::json!({ "reason": "tenant_mismatch" }),
+        })
+        .into_response(),
+        Err(error) => WyrdErrorResponse(error).into_response(),
+    }
+}
+
+/// Mark every `/v1` and `/auth` response `Cache-Control: no-store` unless its handler
+/// chose a policy: answers and refusals alike are private to their caller.
+pub async fn private_responses(request: Request<Body>, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
+    response
 }
 
 #[cfg(test)]

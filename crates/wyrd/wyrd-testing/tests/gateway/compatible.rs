@@ -862,7 +862,10 @@ async fn managed_secret_rotation_survives_server_restart() {
     assert_eq!(denied_read.status().as_u16(), 403);
     let denied_write = journey
         .http
-        .put(format!("{}/v1/admin/gateway/{credential}", journey.base))
+        .put(format!(
+            "{}/v1/tenants/test-tenant-1/admin/gateway/{credential}",
+            journey.base
+        ))
         .header("x-wyrd-access-token", format!("Bearer {}", journey.reader))
         .json(&managed("openai-key", "sk-reader-key"))
         .send()
@@ -997,7 +1000,7 @@ async fn managed_secret_opens_through_vault_transit_only_while_preparing() {
     let renewed = journey
         .http
         .post(format!(
-            "{}/v1/admin/gateway/provider-credentials/openai-key/renew-encryption",
+            "{}/v1/tenants/test-tenant-1/admin/gateway/provider-credentials/openai-key/renew-encryption",
             journey.base
         ))
         .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
@@ -1175,7 +1178,10 @@ fn managed(name: &str, secret: &str) -> Value {
 async fn get(journey: &Journey, route: &str, bearer: &str) -> reqwest::Response {
     journey
         .http
-        .get(format!("{}/v1/admin/gateway/{route}", journey.base))
+        .get(format!(
+            "{}/v1/tenants/test-tenant-1/admin/gateway/{route}",
+            journey.base
+        ))
         .header("x-wyrd-access-token", format!("Bearer {bearer}"))
         .send()
         .await

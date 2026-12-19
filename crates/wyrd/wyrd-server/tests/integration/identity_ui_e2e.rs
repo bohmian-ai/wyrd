@@ -418,7 +418,7 @@ async fn activate_connection(
         host,
         &token,
         reqwest::Method::PUT,
-        "/v1/identity/oidc/candidate",
+        "/v1/tenants/test-tenant-1/identity/oidc/candidate",
         connection,
     )
     .await;
@@ -428,7 +428,7 @@ async fn activate_connection(
         host,
         &token,
         reqwest::Method::POST,
-        "/v1/identity/oidc/candidate/test",
+        "/v1/tenants/test-tenant-1/identity/oidc/candidate/test",
         json!({ "expected_revision": revision }),
     )
     .await;
@@ -461,7 +461,7 @@ async fn activate_connection(
         host,
         &token,
         reqwest::Method::POST,
-        "/v1/identity/oidc/candidate/activate",
+        "/v1/tenants/test-tenant-1/identity/oidc/candidate/activate",
         json!({ "expected_revision": revision, "recovery_api_key": admin_key }),
     )
     .await;
@@ -745,7 +745,7 @@ async fn usage_ui_journey() {
         &host,
         &token,
         reqwest::Method::PUT,
-        "/v1/access/roles/usage_reader",
+        "/v1/tenants/ui-usage/access/roles/usage_reader",
         json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
     )
     .await;
@@ -754,7 +754,7 @@ async fn usage_ui_journey() {
         &host,
         &token,
         reqwest::Method::POST,
-        "/v1/access/bindings",
+        "/v1/tenants/ui-usage/access/bindings",
         json!({
             "subject": { "principal": { "id": reader.id(), "kind": "service" } },
             "role": "usage_reader",
@@ -990,7 +990,7 @@ async fn seed_board(
     post(
         server,
         &token,
-        "/v1/principals/users",
+        &format!("/v1/tenants/{}/principals/users", seed.tenant),
         json!({
             "username": format!("{}-human", seed.service),
             "password": BOARD_HUMAN_PASSWORD,
@@ -1026,11 +1026,11 @@ async fn seed_board(
     let subject = post(
         server,
         &token,
-        "/v1/cards",
+        &format!("/v1/tenants/{}/cards", seed.tenant),
         json!({ "submissions": [prompt("1.0.0")] }),
     )
     .await;
-    let verifier = post(server, &token, "/v1/cards", json!({ "submissions": [
+    let verifier = post(server, &token, &format!("/v1/tenants/{}/cards", seed.tenant), json!({ "submissions": [
         { "apiVersion": "wyrd/v1", "kind": "Verifier",
           "metadata": { "name": seed.verifier, "version": "1.0.0" },
           "spec": { "inputs": { "answer": { "type": "json" } }, "requirements": [{
@@ -1041,7 +1041,7 @@ async fn seed_board(
     post(
         server,
         &token,
-        "/v1/cards",
+        &format!("/v1/tenants/{}/cards", seed.tenant),
         json!({ "submissions": [prompt("2.0.0")] }),
     )
     .await;
@@ -1053,14 +1053,14 @@ async fn seed_board(
     };
     let (subject, verifier) = (uid(subject), uid(verifier));
     for index in 0..seed.records {
-        post(server, &token, "/v1/verification/execute", json!({
+        post(server, &token, &format!("/v1/tenants/{}/verification/execute", seed.tenant), json!({
             "verifier_card_uid": verifier,
             "card_uid": subject,
             "inputs": { "answer": { "kind": "json", "value": if index % 3 == 2 { 2 } else { 1 } } },
         })).await;
     }
     // A later version of the Verifier, so an execution's Card link must pin the one it ran.
-    post(server, &token, "/v1/cards", json!({ "submissions": [
+    post(server, &token, &format!("/v1/tenants/{}/cards", seed.tenant), json!({ "submissions": [
         { "apiVersion": "wyrd/v1", "kind": "Verifier",
           "metadata": { "name": seed.verifier, "version": "2.0.0" },
           "spec": { "inputs": { "answer": { "type": "json" } }, "requirements": [{
@@ -1085,7 +1085,7 @@ async fn seed_board(
         { "id": "errors", "title": "Errors in range", "layout": { "x": 6, "y": 0, "w": 6, "h": 6 },
           "chart": stat(format!("SELECT count(*) AS records FROM bifrost.logs.records WHERE {window} AND severity_text = 'ERROR'")) },
     ]);
-    let dashboard = post(server, &token, "/v1/analytics/assets", json!({
+    let dashboard = post(server, &token, &format!("/v1/tenants/{}/analytics/assets", seed.tenant), json!({
         "title": format!("{} board", seed.service),
         "definition": { "kind": "dashboard", "spec": { "default_range": { "last": "1h" }, "panels": panels } },
     })).await;
@@ -1142,7 +1142,7 @@ async fn seed_pull_request(
     post(
         server,
         &token,
-        "/v1/cards",
+        &format!("/v1/tenants/{slug}/cards"),
         serde_json::to_value(input.to_declare_card_request()).expect("request serializes"),
     )
     .await;
@@ -1620,7 +1620,11 @@ async fn production_ui_nginx_journey() {
         "page data never carries the session"
     );
     let connections = browser
-        .go("/v1/identity/oidc/connections", None, None)
+        .go(
+            "/v1/tenants/test-tenant-1/identity/oidc/connections",
+            None,
+            None,
+        )
         .await;
     assert_eq!(
         connections.status,
@@ -1633,7 +1637,11 @@ async fn production_ui_nginx_journey() {
     // Foreign-origin mutations are refused at both owners.
     let evil = Some("http://evil.test");
     let refused = browser
-        .go("/v1/identity/oidc/candidate/test", Some(&[]), evil)
+        .go(
+            "/v1/tenants/test-tenant-1/identity/oidc/candidate/test",
+            Some(&[]),
+            evil,
+        )
         .await;
     assert_eq!(refused.status, reqwest::StatusCode::FORBIDDEN);
     assert!(
@@ -1656,7 +1664,11 @@ async fn production_ui_nginx_journey() {
         csrf.body
     );
     let kept = browser
-        .go("/v1/identity/oidc/connections", None, None)
+        .go(
+            "/v1/tenants/test-tenant-1/identity/oidc/connections",
+            None,
+            None,
+        )
         .await;
     assert_eq!(
         kept.body, connections.body,

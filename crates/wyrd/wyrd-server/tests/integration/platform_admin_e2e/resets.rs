@@ -319,7 +319,7 @@ async fn a_verified_contact_resets_a_forgotten_password() {
     for name in ["bea", "cyd"] {
         let (status, _, body) = browser(
             &srv,
-            "/v1/principals/users",
+            "/v1/tenants/quay/principals/users",
             &[&session],
             "-",
             &json!({
@@ -342,7 +342,7 @@ async fn a_verified_contact_resets_a_forgotten_password() {
     let (status, _, me) = ingress(
         &srv,
         Method::GET,
-        "/v1/principals/me",
+        "/v1/tenants/quay/principals/me",
         VISITOR,
         &[&session],
         Payload::Empty,
@@ -355,7 +355,7 @@ async fn a_verified_contact_resets_a_forgotten_password() {
         .to_owned();
     let (status, _, key) = browser(
         &srv,
-        &format!("/v1/principals/{admin}/credentials"),
+        &format!("/v1/tenants/quay/principals/{admin}/credentials"),
         &[&session],
         "-",
         &json!({ "name": "laptop", "permission_ceiling": ["cards:read"], "expires_in": 3600 }),
@@ -494,7 +494,7 @@ async fn a_reset_code_refuses_every_stale_or_foreign_use() {
     for name in ["bea", "dee"] {
         let (status, _, body) = browser(
             &srv,
-            "/v1/principals/users",
+            "/v1/tenants/pier/principals/users",
             &[&session],
             "-",
             &json!({
@@ -612,7 +612,7 @@ async fn a_reset_code_refuses_every_stale_or_foreign_use() {
     let admin_session = sign_in(&srv, "pier").await;
     let (status, _, body) = browser(
         &srv,
-        &format!("/v1/principals/users/{eve}/password-reset"),
+        &format!("/v1/tenants/pier/principals/users/{eve}/password-reset"),
         &[&admin_session],
         "-",
         &json!(null),
@@ -623,7 +623,10 @@ async fn a_reset_code_refuses_every_stale_or_foreign_use() {
     // 4. Without a relay nothing is requested, but issued codes still reset.
     let (status, _, issued) = browser(
         &srv,
-        &format!("/v1/principals/users/{}/password-reset", users["bea"]),
+        &format!(
+            "/v1/tenants/pier/principals/users/{}/password-reset",
+            users["bea"]
+        ),
         &[&admin_session],
         "-",
         &json!(null),
@@ -691,7 +694,7 @@ async fn reset_requests_are_throttled_without_locking_or_disclosing_delivery() {
     verify_contact(&srv, &api, "dock", &session, ada).await;
     let (status, _, body) = browser(
         &srv,
-        "/v1/principals/users",
+        "/v1/tenants/dock/principals/users",
         &[&session],
         "-",
         &json!({

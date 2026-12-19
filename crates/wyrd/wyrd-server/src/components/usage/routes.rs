@@ -1,4 +1,4 @@
-//! HTTP projection of the tenant usage read: `GET /v1/usage`.
+//! HTTP projection of the tenant usage read: `GET /v1/tenants/{tenantKey}/usage`.
 
 use axum::Json;
 use axum::extract::rejection::QueryRejection;

@@ -1545,7 +1545,7 @@ async fn table_patch_http_contract_refuses_invalid_requests() {
     let writer = token(tenant, &["patch_writer_reader"]).await;
     let foreign = token(neighbour, &["admin"]).await;
     let url = format!(
-        "{}/v1/bifrost/tables/bifrost.datasets/{name}",
+        "{}/v1/tenants/test-tenant-1/bifrost/tables/bifrost.datasets/{name}",
         server.base_url().expect("HTTP URL")
     );
     let http = reqwest::Client::new();

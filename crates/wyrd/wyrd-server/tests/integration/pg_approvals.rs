@@ -1,6 +1,6 @@
 //! Human approval steps over HTTP: a pull request execution parks on a
 //! pending occurrence, a person with `verifier:approve` decides it through
-//! `POST /v1/verification/executions/{execution_id}/approvals/{approval_id}`,
+//! `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/approvals/{approval_id}`,
 //! and the same execution continues to its verdict.
 
 use std::time::Duration;
@@ -85,7 +85,9 @@ impl Deployment {
     ) -> (StatusCode, Value) {
         self.post(
             jwt,
-            &format!("/v1/verification/executions/{execution}/approvals/{approval}"),
+            &format!(
+                "/v1/tenants/test-tenant-1/verification/executions/{execution}/approvals/{approval}"
+            ),
             body,
         )
         .await
@@ -801,7 +803,9 @@ async fn a_decision_outlives_its_retry_receipt() {
         .oneshot_authenticated(
             &deployment.jwt,
             axum::http::Request::builder()
-                .uri(format!("/v1/verification/executions/{waiting}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/verification/executions/{waiting}"
+                ))
                 .body(axum::body::Body::empty())
                 .expect("request builds"),
         )
@@ -1002,7 +1006,9 @@ async fn a_decision_whose_target_no_longer_resolves_is_refused() {
     conn.commit().await.expect("read commits");
     let request = axum::http::Request::builder()
         .method(axum::http::Method::DELETE)
-        .uri(format!("/v1/cards/by-uid/Repository/{subject}"))
+        .uri(format!(
+            "/v1/tenants/test-tenant-1/cards/by-uid/Repository/{subject}"
+        ))
         .body(axum::body::Body::empty())
         .expect("delete request builds");
     let response = deployment

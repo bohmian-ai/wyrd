@@ -44,10 +44,13 @@ use crate::components::usage::usage_router;
 use crate::components::verification::verification_router;
 use crate::http::error::WyrdErrorResponse;
 use crate::http::middleware::authenticate::{
-    require_authenticated, require_bifrost_authenticated, require_otlp_authenticated,
-    require_tenant_authenticated,
+    private_responses, require_authenticated, require_bifrost_authenticated,
+    require_otlp_authenticated, require_tenant_authenticated, require_tenant_route,
 };
-use crate::http::openapi::{BrowserSessionAddon, ProblemMediaAddon, SecurityAddon, WyrdApiDoc};
+use crate::http::openapi::{
+    BrowserSessionAddon, ProblemMediaAddon, SecurityAddon, TENANT_MOUNT, TenantRouteAddon,
+    WyrdApiDoc,
+};
 use crate::http::otlp::router as otlp_router;
 use crate::query::routes::router as query_router;
 use crate::state::AppState;
@@ -61,7 +64,9 @@ pub fn build_router(state: AppState) -> Router {
         crate::http::error::wyrd_panic_response,
     ));
 
-    let auth_routes = auth_router();
+    // Sign-in answers, redirects and refusals belong to one browser or client,
+    // so they are private exactly as `/v1` responses are.
+    let auth_routes = auth_router().layer(middleware::from_fn(private_responses));
 
     // Default-deny: authentication is a property of the whole /v1 nest, not any
     // single handler. Each route group carries the verification layer for its
@@ -72,9 +77,15 @@ pub fn build_router(state: AppState) -> Router {
     // before the 404 is built (no route-existence oracle). attach_request_id
     // remains outermost on `protected`, so the RequestId extension is already
     // present when these layers run.
+    //
+    // Both product groups are mounted under `/v1/tenants/{tenantKey}`, and
+    // inside each group's authentication layer `require_tenant_route` refuses
+    // a key that is not the verified caller's own tenant before any handler.
+    let tenant_route = || middleware::from_fn_with_state(state.clone(), require_tenant_route);
     let bifrost_group = OpenApiRouter::new()
         .merge(bifrost_router())
         .merge(query_router())
+        .layer(tenant_route())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_bifrost_authenticated,
@@ -99,6 +110,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(github_router())
         .merge(usage_router())
         .merge(tenant_policy_router())
+        .layer(tenant_route())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_tenant_authenticated,
@@ -109,15 +121,22 @@ pub fn build_router(state: AppState) -> Router {
     let browser_session_paths = [&tenant_group, &bifrost_group]
         .into_iter()
         .flat_map(|group| group.get_openapi().paths.paths.keys())
-        .map(|path| format!("/v1{path}"))
+        .map(|path| format!("{TENANT_MOUNT}{path}"))
         .collect();
     // GitHub's webhook authenticates by its delivery signature, verified by
-    // the handler before anything is read or routed.
-    let v1_group = tenant_group
+    // the handler before anything is read or routed. It and OTLP are protocol
+    // surfaces, so they stay outside the tenant mount. Every /v1 response,
+    // refusals and misses included, is private: `private_responses` marks it
+    // no-store unless its handler already chose a cache policy.
+    let v1_group = OpenApiRouter::new()
+        .nest(
+            TENANT_MOUNT.trim_start_matches("/v1"),
+            tenant_group.merge(bifrost_group),
+        )
         .merge(github_webhook_router())
         .merge(otlp_group)
-        .merge(bifrost_group)
-        .fallback(v1_not_found);
+        .fallback(v1_not_found)
+        .layer(middleware::from_fn(private_responses));
 
     // One MCP endpoint on the one public listener. It sits inside the same
     // protected edge as `/v1` — request-id, panic capture, load-shed,
@@ -126,10 +145,12 @@ pub fn build_router(state: AppState) -> Router {
     // not nested under `/v1`: the MCP protocol version, not the Wyrd API
     // version, governs this surface's compatibility. It speaks its own
     // protocol rather than the Wyrd HTTP contract, so it is mounted on a plain
-    // Axum router and is deliberately not an OpenAPI operation.
+    // Axum router and is deliberately not an OpenAPI operation. The check is a
+    // route layer so it guards `/mcp` alone: a path no route matches stays an
+    // ordinary miss rather than an authentication challenge.
     let mcp_route = Router::new()
         .route_service("/mcp", crate::mcp::mcp_service(&state))
-        .layer(middleware::from_fn_with_state(
+        .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_authenticated,
         ));
@@ -165,6 +186,7 @@ pub fn build_router(state: AppState) -> Router {
     }
     .modify(&mut document);
     ProblemMediaAddon.modify(&mut document);
+    TenantRouteAddon.modify(&mut document);
     let document = Arc::new(document);
 
     let protected = apply_protected_edge(routed.merge(mcp_route), &state);
@@ -322,9 +344,9 @@ fn record_response(response: &axum::response::Response, latency: std::time::Dura
 ///   2. CatchPanic — converts panics to 500 before they escape the stack
 ///   3. HandleErrorLayer — maps BoxError (Elapsed, Overloaded) → HTTP response
 ///   4. EdgeCapacity (two layers) — load-sheds requests beyond the in-flight
-///      concurrency cap; `POST /v1/query` bypasses both and waits in Oracle's bounded
+///      concurrency cap; `POST /v1/tenants/{tenantKey}/query` bypasses both and waits in Oracle's bounded
 ///      query queue instead
-///   6. EdgeTimeout — enforces the per-request deadline; `POST /v1/query`
+///   6. EdgeTimeout — enforces the per-request deadline; `POST /v1/tenants/{tenantKey}/query`
 ///      hands its remaining wait to the Oracle query deadline after admission
 ///   7. WyrdBodyLimit — enforces max body size
 ///   8. DefaultBodyLimit::disable — leaves WyrdBodyLimit as the only size

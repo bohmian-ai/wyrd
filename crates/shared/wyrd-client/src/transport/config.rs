@@ -13,23 +13,29 @@ pub const GRPC_DEFAULT_PORT: u16 = 50051;
 
 /// Derive the default gRPC endpoint from an HTTP `server_url`.
 ///
-/// Keeps the URL's scheme and host and replaces its port and path with the
-/// public gRPC port, so a client configured with only `server_url` reaches
-/// the gRPC listener of the same deployment. An unparseable or host-less
-/// `server_url` is returned unchanged so the transport reports it rather than
-/// silently dialing a different address.
+/// An HTTPS deployment serves gRPC on its one public listener, so the
+/// endpoint is the URL's authority — host and any custom port, `443` when
+/// none is written — with path, query and fragment dropped. A cleartext HTTP
+/// deployment keeps its scheme and host on the separate public gRPC port
+/// [`GRPC_DEFAULT_PORT`]. Nothing else is probed. An unparseable or
+/// host-less `server_url` is returned unchanged so the transport reports it
+/// rather than silently dialing a different address.
 ///
 /// # Arguments
 /// * `server_url` - HTTP base URL whose scheme and host the gRPC endpoint keeps.
 #[must_use]
 pub fn grpc_endpoint_for(server_url: &str) -> String {
-    match reqwest::Url::parse(server_url) {
-        Ok(url) => match url.host_str() {
-            Some(host) => format!("{}://{host}:{GRPC_DEFAULT_PORT}", url.scheme()),
-            None => server_url.to_owned(),
-        },
-        Err(_) => server_url.to_owned(),
-    }
+    let Ok(url) = reqwest::Url::parse(server_url) else {
+        return server_url.to_owned();
+    };
+    let Some(host) = url.host_str() else {
+        return server_url.to_owned();
+    };
+    let port = match url.scheme() {
+        "https" => url.port_or_known_default().unwrap_or(443),
+        _ => GRPC_DEFAULT_PORT,
+    };
+    format!("{}://{host}:{port}", url.scheme())
 }
 /// Default per-call timeout (ms) for [`GrpcConfig`].
 pub const GRPC_DEFAULT_TIMEOUT_MS: u64 = 30_000;

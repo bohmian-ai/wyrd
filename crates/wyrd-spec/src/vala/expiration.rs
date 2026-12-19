@@ -366,7 +366,7 @@ fn reaches_later(horizon: ExpirationHorizon, bound: ExpirationHorizon, now: Date
     )
 }
 
-/// `PUT /v1/bifrost/tables/{namespace}/{name}/expiration` body: the
+/// `PUT /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/expiration` body: the
 /// tenant's exact rule for one table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -389,7 +389,7 @@ pub struct TableExpirationPolicy {
 }
 
 /// The tenant default retention: the body of
-/// `PUT /v1/bifrost/expiration/default` and the reply of both its routes.
+/// `PUT /v1/tenants/{tenantKey}/bifrost/expiration/default` and the reply of both its routes.
 ///
 /// It applies to every tenant-owned table without an exact rule, ahead of the
 /// table's declared default, and never below the table's minimum. It never
@@ -474,16 +474,16 @@ impl TableExpirationView {
     }
 }
 
-/// Largest page of `GET /v1/bifrost/expiration`.
+/// Largest page of `GET /v1/tenants/{tenantKey}/bifrost/expiration`.
 pub const TABLE_EXPIRATION_PAGE_MAX: u32 = 200;
 
-/// Page size of `GET /v1/bifrost/expiration` when the query names none.
+/// Page size of `GET /v1/tenants/{tenantKey}/bifrost/expiration` when the query names none.
 pub const TABLE_EXPIRATION_PAGE_DEFAULT: u32 = 100;
 
-/// Longest `GET /v1/bifrost/expiration` continuation cursor accepted, in bytes.
+/// Longest `GET /v1/tenants/{tenantKey}/bifrost/expiration` continuation cursor accepted, in bytes.
 pub const TABLE_EXPIRATION_CURSOR_MAX_BYTES: usize = 512;
 
-/// Query of `GET /v1/bifrost/expiration`: one bounded page of the calling
+/// Query of `GET /v1/tenants/{tenantKey}/bifrost/expiration`: one bounded page of the calling
 /// tenant's expirable tables, ordered by fully-qualified name.
 ///
 /// A cursor resumes strictly after the last table of the page that issued
@@ -503,7 +503,7 @@ pub struct TableExpirationListQuery {
     pub cursor: Option<String>,
 }
 
-/// `GET /v1/bifrost/expiration` response: one page of the expirable tables
+/// `GET /v1/tenants/{tenantKey}/bifrost/expiration` response: one page of the expirable tables
 /// the calling tenant has registered, ordered by namespace and name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]

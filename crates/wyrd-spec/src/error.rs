@@ -128,7 +128,7 @@ pub mod storage {
             code = "WYRD_STORAGE_400_INVALID_UPLOAD_ID",
             status = 400,
             title = "Upload id not recognised",
-            remediation = "Use the upload_id returned by POST /v1/cards/upload/init."
+            remediation = "Use the upload_id returned by POST /v1/tenants/{tenantKey}/cards/upload/init."
         )]
         InvalidUploadId {
             /// Safe validation reason.
@@ -185,7 +185,7 @@ pub mod storage {
             code = "WYRD_STORAGE_404_UPLOAD_NOT_FOUND",
             status = 404,
             title = "Upload id not found",
-            remediation = "Use the upload_id returned by POST /v1/cards/upload/init."
+            remediation = "Use the upload_id returned by POST /v1/tenants/{tenantKey}/cards/upload/init."
         )]
         UploadNotFound,
         /// Upload was already terminal.
@@ -1043,7 +1043,7 @@ pub enum WyrdError {
         code = "WYRD_AUTH_400_HUMAN_CONNECTION_REQUIRED",
         status = 400,
         title = "Human login uses the tenant OIDC connection",
-        remediation = "Trusted issuers and `[[trusted_issuers]]` accept only `principal_kind = workload`. Configure human sign-in through the tenant OIDC connection API: PUT /v1/identity/oidc/candidate, POST /v1/identity/oidc/candidate/test, then POST /v1/identity/oidc/candidate/activate."
+        remediation = "Trusted issuers and `[[trusted_issuers]]` accept only `principal_kind = workload`. Configure human sign-in through the tenant OIDC connection API: PUT /v1/tenants/{tenantKey}/identity/oidc/candidate, POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test, then POST /v1/tenants/{tenantKey}/identity/oidc/candidate/activate."
     )]
     HumanConnectionRequired {
         /// Human-readable error message.
@@ -1057,7 +1057,7 @@ pub enum WyrdError {
         code = "WYRD_AUTH_409_CONNECTION_CONFLICT",
         status = 409,
         title = "Tenant OIDC connection conflict",
-        remediation = "Re-read GET /v1/identity/oidc/connections and retry with the current `expected_revision`. Activation also requires a valid recovery API key for a headless principal of this tenant that holds `identity_connections:write`."
+        remediation = "Re-read GET /v1/tenants/{tenantKey}/identity/oidc/connections and retry with the current `expected_revision`. Activation also requires a valid recovery API key for a headless principal of this tenant that holds `identity_connections:write`."
     )]
     ConnectionConflict {
         /// Human-readable error message.
@@ -1071,7 +1071,7 @@ pub enum WyrdError {
         code = "WYRD_AUTH_409_CONNECTION_NOT_TESTED",
         status = 409,
         title = "Tenant OIDC candidate is not freshly tested",
-        remediation = "Run POST /v1/identity/oidc/candidate/test against this exact candidate revision, complete the provider sign-in at the returned authorization_url, and activate within 15 minutes of that successful test."
+        remediation = "Run POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test against this exact candidate revision, complete the provider sign-in at the returned authorization_url, and activate within 15 minutes of that successful test."
     )]
     ConnectionNotTested {
         /// Human-readable error message.
@@ -2243,7 +2243,7 @@ pub enum WyrdError {
         code = "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND",
         status = 404,
         title = "Verification execution not found",
-        remediation = "Use the execution_id returned by POST /v1/verification/enqueue in the same tenant; a just-accepted execution may take a moment to become visible."
+        remediation = "Use the execution_id returned by POST /v1/tenants/{tenantKey}/verification/enqueue in the same tenant; a just-accepted execution may take a moment to become visible."
     )]
     VerificationExecutionNotFound {
         /// Human-readable error message.
@@ -2258,7 +2258,7 @@ pub enum WyrdError {
         code = "WYRD_VERIFICATION_404_PUBLICATION_NOT_FOUND",
         status = 404,
         title = "Verification publication not found",
-        remediation = "List GET /v1/verification/executions/{execution_id}/publications and select a listed name with its exact producer attempt, item_index, and iteration_index."
+        remediation = "List GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications and select a listed name with its exact producer attempt, item_index, and iteration_index."
     )]
     VerificationPublicationNotFound {
         /// Human-readable error message.
@@ -2626,7 +2626,7 @@ pub enum WyrdError {
         code = "WYRD_OPERATOR_404_CONNECTION_NOT_FOUND",
         status = 404,
         title = "Operator connection not found",
-        remediation = "List GET /v1/operator-connections in the same tenant and retry with one of those connection IDs."
+        remediation = "List GET /v1/tenants/{tenantKey}/operator-connections in the same tenant and retry with one of those connection IDs."
     )]
     OperatorConnectionNotFound {
         /// Human-readable error message.
@@ -2712,7 +2712,7 @@ pub enum WyrdError {
         code = "WYRD_GITHUB_404_NOT_CONNECTED",
         status = 404,
         title = "GitHub not connected",
-        remediation = "Connect the tenant with POST /v1/integrations/github/connect and complete the GitHub installation and authorization in a signed-in browser."
+        remediation = "Connect the tenant with POST /v1/tenants/{tenantKey}/integrations/github/connect and complete the GitHub installation and authorization in a signed-in browser."
     )]
     GithubNotConnected {
         /// Human-readable error message.
@@ -2726,7 +2726,7 @@ pub enum WyrdError {
         code = "WYRD_GITHUB_403_CONNECTION_REFUSED",
         status = 403,
         title = "GitHub connection refused",
-        remediation = "Begin a new connection with POST /v1/integrations/github/connect and finish it in a browser signed in to Wyrd as the same principal, authorizing a GitHub account that can access the installation; details.reason names the refused check."
+        remediation = "Begin a new connection with POST /v1/tenants/{tenantKey}/integrations/github/connect and finish it in a browser signed in to Wyrd as the same principal, authorizing a GitHub account that can access the installation; details.reason names the refused check."
     )]
     GithubConnectionRefused {
         /// Human-readable error message.

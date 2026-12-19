@@ -126,6 +126,27 @@ pub struct TokenResponse {
     /// responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued_token_type: Option<ExchangeTokenType>,
+    /// Route key of the tenant the token belongs to, resolved by the server
+    /// from the verified tenant and named as `BrowserSessionView.tenant`
+    /// names it. Every tenant grant and renewal carries it, so a client builds
+    /// `/v1/tenants/{tenantKey}/...` paths without another request; platform
+    /// tokens belong to no tenant and omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<TenantSlug>,
+}
+
+/// `GET /auth/tenant`: the route key of the tenant a presented access token
+/// belongs to, for a client that holds only an already-issued token.
+///
+/// Discovery confers nothing: the token keeps exactly the authority it had,
+/// and the key only builds the caller's own `/v1/tenants/{tenantKey}/...`
+/// paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TenantRoute {
+    /// The tenant's route key, as [`TokenResponse::tenant`] names it.
+    pub tenant: TenantSlug,
 }
 
 /// Bearer token marker.
@@ -248,7 +269,7 @@ mod tests {
         TokenRequest, TokenResponse, TokenType,
     };
     use crate::auth::SecretBearer;
-    use crate::ids::CardUid;
+    use crate::ids::{CardUid, TenantSlug};
 
     /// Decode form-shaped parameters, as the token endpoint does.
     ///
@@ -357,6 +378,7 @@ mod tests {
             expires_in: 300,
             refresh_token: None,
             issued_token_type: Some(ExchangeTokenType::AccessToken),
+            tenant: None,
         };
         assert_eq!(
             serde_json::to_value(&response).expect("serializes"),
@@ -387,6 +409,40 @@ mod tests {
         assert_eq!(OAuthClientId::WyrdCli.as_str(), "wyrd-cli");
         assert_eq!(OAuthClientId::parse("wyrd-ui"), None);
         assert_eq!(OAuthClientId::parse("other"), None);
+    }
+
+    /// A tenant grant names its route key as `tenant`; a platform response
+    /// omits the member, and both shapes read back unchanged.
+    ///
+    /// # Panics
+    /// Panics when either shape serializes or decodes differently.
+    #[test]
+    fn tenant_grants_name_their_route_key_and_platform_tokens_omit_it() {
+        let tenant = TokenResponse {
+            access_token: SecretBearer::new("access".to_owned()),
+            token_type: TokenType::Bearer,
+            expires_in: 300,
+            refresh_token: None,
+            issued_token_type: None,
+            tenant: Some(TenantSlug::new("acme").expect("valid slug")),
+        };
+        let wire = serde_json::to_value(&tenant).expect("serializes");
+        assert_eq!(wire["tenant"], "acme");
+        assert_eq!(
+            serde_json::from_value::<TokenResponse>(wire).expect("decodes"),
+            tenant
+        );
+
+        let platform = TokenResponse {
+            tenant: None,
+            ..tenant
+        };
+        let wire = serde_json::to_value(&platform).expect("serializes");
+        assert!(wire.get("tenant").is_none(), "{wire}");
+        assert_eq!(
+            serde_json::from_value::<TokenResponse>(wire).expect("decodes"),
+            platform
+        );
     }
 
     /// Secret-bearing parameters never reach `Debug`.

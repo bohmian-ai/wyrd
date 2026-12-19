@@ -1,4 +1,4 @@
-//! Tenant human OIDC connection administration: `/v1/identity/oidc/*`.
+//! Tenant human OIDC connection administration: `/v1/tenants/{tenantKey}/identity/oidc/*`.
 //!
 //! Thin HTTP adapters over [`HumanConnections`], the one owner of a tenant's
 //! human login trust. The tenant is always the bearer's tenant; no route takes
@@ -30,6 +30,7 @@ use crate::audit;
 use crate::auth::browser::RecentHumanLogin;
 use crate::auth::{RequestOrigin, auth_not_configured};
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
 
@@ -123,7 +124,7 @@ fn refuse_after_decision<T>(
     Err(WyrdErrorResponse::from(refusal))
 }
 
-/// `GET /v1/identity/oidc/connections` — the caller tenant's Active and
+/// `GET /v1/tenants/{tenantKey}/identity/oidc/connections` — the caller tenant's Active and
 /// Candidate connections, redacted, plus the callback URL to register.
 ///
 /// # Errors
@@ -162,7 +163,7 @@ async fn list_connections(
         .map_err(WyrdErrorResponse::from)
 }
 
-/// `PUT /v1/identity/oidc/candidate` — create the tenant's candidate, or
+/// `PUT /v1/tenants/{tenantKey}/identity/oidc/candidate` — create the tenant's candidate, or
 /// replace it at the next revision.
 ///
 /// This is also the rotation path for a secret or group-role map, including
@@ -226,7 +227,7 @@ async fn put_candidate(
         .map_err(WyrdErrorResponse::from)
 }
 
-/// `POST /v1/identity/oidc/candidate/test` — check the candidate at
+/// `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/test` — check the candidate at
 /// `expected_revision` against its provider and begin a real test sign-in.
 ///
 /// The allowed decision is committed before the screened provider IO starts.
@@ -301,7 +302,7 @@ async fn test_candidate(
         .map_err(WyrdErrorResponse::from)
 }
 
-/// `POST /v1/identity/oidc/candidate/activate` — make the freshly tested
+/// `POST /v1/tenants/{tenantKey}/identity/oidc/candidate/activate` — make the freshly tested
 /// candidate the tenant's Active connection, retiring the previous one in the
 /// same transaction.
 ///
@@ -352,7 +353,7 @@ async fn activate_candidate(
         .map_err(WyrdErrorResponse::from)
 }
 
-/// `POST /v1/identity/oidc/active/deactivate` — retire the Active connection;
+/// `POST /v1/tenants/{tenantKey}/identity/oidc/active/deactivate` — retire the Active connection;
 /// human login through it stops immediately on every replica.
 ///
 /// # Errors
@@ -391,7 +392,7 @@ async fn deactivate_active(
         .map_err(WyrdErrorResponse::from)
 }
 
-/// `DELETE /v1/identity/oidc/connections/{id}` — tombstone one connection: it
+/// `DELETE /v1/tenants/{tenantKey}/identity/oidc/connections/{id}` — tombstone one connection: it
 /// stops trusting logins, its secret is wiped, and its id is kept for history.
 ///
 /// # Errors
@@ -423,7 +424,7 @@ async fn deactivate_active(
 async fn remove_connection(
     State(state): State<AppState>,
     caller: Caller,
-    Path(id): Path<Uuid>,
+    Path((_, id)): Path<(TenantKey, Uuid)>,
 ) -> Result<StatusCode, WyrdErrorResponse> {
     let decision = decide(&state, &caller, "identity.oidc.connection.remove")?;
     connections(&state)?
@@ -433,7 +434,7 @@ async fn remove_connection(
         .map_err(WyrdErrorResponse::from)
 }
 
-/// `POST /v1/identity/oidc/connections/{id}/renew-encryption` — reseal one
+/// `POST /v1/tenants/{tenantKey}/identity/oidc/connections/{id}/renew-encryption` — reseal one
 /// Active or Candidate connection's unchanged client secret under a fresh
 /// data key.
 ///
@@ -478,7 +479,7 @@ async fn renew_connection_encryption(
     State(state): State<AppState>,
     RequestOrigin(origin): RequestOrigin,
     caller: Caller,
-    Path(id): Path<Uuid>,
+    Path((_, id)): Path<(TenantKey, Uuid)>,
 ) -> Result<Json<HumanConnectionView>, WyrdErrorResponse> {
     let decision = decide(&state, &caller, "identity.oidc.connection.renew_encryption")?;
     let owner = connections(&state)?;
@@ -493,7 +494,7 @@ async fn renew_connection_encryption(
         .map_err(WyrdErrorResponse::from)
 }
 
-/// `GET /v1/identity/login-policy` — whether the caller tenant requires
+/// `GET /v1/tenants/{tenantKey}/identity/login-policy` — whether the caller tenant requires
 /// company SSO, its Active company connection and readiness, and how many
 /// active Users have no identity at that connection.
 ///
@@ -531,7 +532,7 @@ async fn read_login_policy(
         .map_err(WyrdErrorResponse::from)
 }
 
-/// `PUT /v1/identity/login-policy` — require company SSO, or stop
+/// `PUT /v1/tenants/{tenantKey}/identity/login-policy` — require company SSO, or stop
 /// requiring it, at the revisions the administrator confirmed.
 ///
 /// Only a browser session created by a company sign-in through the current
@@ -1082,7 +1083,7 @@ mod pg_tests {
             State(state.clone()),
             RequestOrigin(origin()),
             caller(tenant),
-            Path(candidate.id),
+            Path((serde::de::IgnoredAny, candidate.id)),
         )
         .await
         .expect("renewal");
@@ -1130,7 +1131,7 @@ mod pg_tests {
             State(state.clone()),
             RequestOrigin(origin()),
             caller(foreign),
-            Path(candidate.id),
+            Path((serde::de::IgnoredAny, candidate.id)),
         )
         .await
         .expect_err("another tenant cannot see the connection");
@@ -1141,7 +1142,7 @@ mod pg_tests {
             State(state.clone()),
             RequestOrigin(origin()),
             caller(tenant),
-            Path(candidate.id),
+            Path((serde::de::IgnoredAny, candidate.id)),
         )
         .await
         .expect_err("a key outage refuses");
@@ -1158,7 +1159,7 @@ mod pg_tests {
             State(state.clone()),
             RequestOrigin(origin()),
             caller(tenant),
-            Path(candidate.id),
+            Path((serde::de::IgnoredAny, candidate.id)),
         );
         let deactivate = async {
             while transit.requests("encrypt").await <= encrypts {
@@ -1186,7 +1187,7 @@ mod pg_tests {
             State(state.clone()),
             RequestOrigin(origin()),
             caller(tenant),
-            Path(candidate.id),
+            Path((serde::de::IgnoredAny, candidate.id)),
         )
         .await
         .expect_err("a retired connection holds nothing to renew");
@@ -1233,7 +1234,7 @@ mod pg_tests {
             State(cut_off.clone()),
             RequestOrigin(origin()),
             caller(tenant),
-            Path(second.id),
+            Path((serde::de::IgnoredAny, second.id)),
         );
         let cut = async {
             while transit.requests("encrypt").await <= encrypts {
@@ -1276,7 +1277,7 @@ mod pg_tests {
             State(denied.clone()),
             RequestOrigin(origin()),
             caller(tenant),
-            Path(candidate.id),
+            Path((serde::de::IgnoredAny, candidate.id)),
         )
         .await
         .expect_err("an unauthorized caller is refused");

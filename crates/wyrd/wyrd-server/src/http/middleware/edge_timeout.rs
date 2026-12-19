@@ -2,8 +2,8 @@
 //! longer deadline.
 //!
 //! Every protected request is bounded by `LimitsConfig::timeout` while it holds
-//! a concurrency slot. `POST /v1/query` and `POST /v1/verification/execute` are
-//! staged: body collection, authentication, and admission stay under that
+//! a concurrency slot. `POST /v1/tenants/{tenantKey}/query` and
+//! `POST /v1/tenants/{tenantKey}/verification/execute` are staged: body collection, authentication, and admission stay under that
 //! generic timer, but once the handler hands the request to the work that
 //! carries its own deadline — Oracle dispatch for a query, the Verifier engine
 //! for a direct execution — the generic timer stops racing it. That deadline
@@ -20,19 +20,23 @@ use tokio_util::sync::CancellationToken;
 use tower::timeout::error::Elapsed;
 use tower::{BoxError, Layer, Service};
 
-/// Path of the public SQL query route.
-const QUERY_PATH: &str = "/v1/query";
+use crate::http::tenant_resource;
 
-/// Path of the direct verification route, whose engine owns a 60-second
-/// deadline.
-const EXECUTE_PATH: &str = "/v1/verification/execute";
+/// Tenant resource of the public SQL query route.
+const QUERY_PATH: &str = "query";
 
-/// Path of the queued verification route, whose runner owns admission.
-const ENQUEUE_PATH: &str = "/v1/verification/enqueue";
+/// Tenant resource of the direct verification route, whose engine owns a
+/// 60-second deadline.
+const EXECUTE_PATH: &str = "verification/execute";
 
-/// Reports whether `request` is `POST` to `path`.
-fn is_post_to<B>(request: &Request<B>, path: &str) -> bool {
-    request.method() == Method::POST && request.uri().path() == path
+/// Tenant resource of the queued verification route, whose runner owns
+/// admission.
+const ENQUEUE_PATH: &str = "verification/enqueue";
+
+/// Reports whether `request` is `POST` to the tenant resource `resource`,
+/// under any tenant key.
+fn is_post_to<B>(request: &Request<B>, resource: &str) -> bool {
+    request.method() == Method::POST && tenant_resource(request.uri().path()) == Some(resource)
 }
 
 /// Reports whether `request` waits in its owner's admission rather than the

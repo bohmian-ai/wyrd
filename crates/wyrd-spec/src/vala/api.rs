@@ -680,7 +680,7 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-/// Explicitly alter one table's definition (`PATCH /v1/bifrost/tables/{namespace}/{name}`).
+/// Explicitly alter one table's definition (`PATCH /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}`).
 ///
 /// The whole request applies atomically against `expected_table_version` and
 /// publishes exactly one new table version; a stale version changes nothing.
@@ -1037,10 +1037,10 @@ pub struct CancelRunningQueryResponse {
     pub cancellation_started: bool,
 }
 
-/// Largest predicate `POST /v1/query/predicate` accepts, in UTF-8 bytes.
+/// Largest predicate `POST /v1/tenants/{tenantKey}/query/predicate` accepts, in UTF-8 bytes.
 pub const MAX_PREDICATE_BYTES: usize = 8 * 1024;
 
-/// `POST /v1/query/predicate`: check one SQL `WHERE` expression against one table.
+/// `POST /v1/tenants/{tenantKey}/query/predicate`: check one SQL `WHERE` expression against one table.
 ///
 /// The expression is a predicate, never a statement: the server accepts only
 /// column references to the table's described columns, literals, comparisons,

@@ -39,7 +39,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use wyrd_spec::auth::{
     ExchangeTokenType, OAuthClientId, OAuthErrorCode, OAuthErrorResponse, SecretBearer,
-    TokenAudience, TokenRequest, TokenResponse, TokenType,
+    TenantRoute, TokenAudience, TokenRequest, TokenResponse, TokenType,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardUid, TenantSlug};
@@ -99,11 +99,14 @@ impl AuthError {
     }
 }
 
-/// One cached access token plus its expiry. The refresh token is never stored.
+/// One cached access token plus its expiry and, when its grant named it, its
+/// tenant route key, published together so a request never pairs a token
+/// with another credential's route. The refresh token is never stored.
 #[derive(Debug, Clone)]
 struct CachedToken {
     access_token: SecretBearer,
     expires_at: DateTime<Utc>,
+    tenant: Option<TenantSlug>,
 }
 
 impl CachedToken {
@@ -451,6 +454,40 @@ impl TokenExchange {
         .map(drop)
     }
 
+    /// The route key of the tenant `bearer` belongs to, read from
+    /// `GET /auth/tenant`.
+    ///
+    /// For a caller holding only an already-issued token. One request through
+    /// the redirect-free client, outside every product path; the token is
+    /// never decoded here, and a refusal is reported, never replaced by a
+    /// guess.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Server`] when the server refuses the token, and
+    /// [`AuthError::Client`] for a transport or decode failure.
+    pub async fn tenant(&self, bearer: &SecretBearer) -> Result<TenantSlug, AuthError> {
+        let request = oauth2::http::Request::get(format!("{}/auth/tenant", self.origin))
+            .header(ACCEPT, "application/json")
+            .header(
+                crate::transport::http::HEADER_WYRD_ACCESS_TOKEN,
+                format!("Bearer {}", bearer.expose()),
+            )
+            .body(Vec::new())
+            .map_err(|error| {
+                AuthError::Client(WyrdClientError::Config {
+                    field: "credential".to_owned(),
+                    reason: error.to_string(),
+                })
+            })?;
+        let response = self.http.send(request).await.map_err(transport_down)?;
+        if !response.status().is_success() {
+            return Err(refusal(response.body()));
+        }
+        serde_json::from_slice::<TenantRoute>(response.body())
+            .map(|route| route.tenant)
+            .map_err(|error| decode_failure(&error))
+    }
+
     /// POST `request` to one unauthenticated `/auth` token path and decode
     /// the RFC 6749 §5.1 reply.
     ///
@@ -542,6 +579,9 @@ fn token_response(token: BasicTokenResponse) -> TokenResponse {
             .refresh_token()
             .map(|refresh| SecretBearer::new(refresh.secret().to_owned())),
         issued_token_type: None,
+        // The `oauth2` response type keeps no extension fields; the device
+        // and refresh grants serve saved logins, which carry their own key.
+        tenant: None,
     }
 }
 
@@ -675,6 +715,15 @@ pub struct AuthMiddleware {
     ///
     /// [`DEPLOYMENT_ENVIRONMENT_HEADER`]: wyrd_spec::auth::DEPLOYMENT_ENVIRONMENT_HEADER
     deployment_environment: Option<String>,
+    /// The route key the caller supplied beside an already-issued access
+    /// token; the server refuses it on every request unless it is the
+    /// token's own.
+    selected_route: Option<TenantSlug>,
+    /// The route key `GET /auth/tenant` resolved for this middleware's
+    /// credential, which never changes for its lifetime. Held across the one
+    /// discovery request, so concurrent callers and every clone share it; a
+    /// failed discovery leaves it empty.
+    discovered_route: Mutex<Option<TenantSlug>>,
 }
 
 impl Debug for AuthMiddleware {
@@ -690,6 +739,7 @@ impl Debug for AuthMiddleware {
             .field("credentials", &self.credentials)
             .field("workload_uid", &self.workload_uid)
             .field("deployment_environment", &self.deployment_environment)
+            .field("selected_route", &self.selected_route)
             .finish_non_exhaustive()
     }
 }
@@ -714,7 +764,9 @@ impl AuthMiddleware {
     ///
     /// A non-empty `WYRD_WORKLOAD_UID` in [`ClientConfig::environment`] binds
     /// the middleware to that exact root, as [`Self::for_workload`] does; a
-    /// rooted middleware caches in memory only.
+    /// rooted middleware caches in memory only. Beside an access token,
+    /// [`ClientConfig::tenant`] is the token's route key, so
+    /// [`Self::route`] needs no discovery.
     ///
     /// # Arguments
     /// * `config` - Client configuration supplying the HTTP base URL, timeout, token-cache
@@ -723,7 +775,8 @@ impl AuthMiddleware {
     ///
     /// # Errors
     /// Returns [`WyrdClientError::Config`] when `WYRD_WORKLOAD_UID` is not a
-    /// UUIDv7, and [`WyrdClientError::TransportDown`] when another Rustls
+    /// UUIDv7 or a tenant selected beside an access token is not a route key,
+    /// and [`WyrdClientError::TransportDown`] when another Rustls
     /// provider already owns the process or the underlying Reqwest client
     /// cannot be constructed.
     pub fn new(
@@ -767,6 +820,20 @@ impl AuthMiddleware {
             })
             .transpose()?;
         let credentials = credentials.filter(|_| workload_uid.is_none());
+        let selected_route = match &credential {
+            ResolvedCredential::BearerToken(_) => config
+                .tenant
+                .as_deref()
+                .filter(|tenant| !tenant.is_empty())
+                .map(|tenant| {
+                    TenantSlug::new(tenant.to_owned()).map_err(|error| WyrdClientError::Config {
+                        field: "tenant".to_owned(),
+                        reason: error.to_string(),
+                    })
+                })
+                .transpose()?,
+            _ => None,
+        };
 
         let initial = match (&credentials, &credential) {
             (Some(file), ResolvedCredential::ApiKey(api_key)) => file
@@ -774,6 +841,7 @@ impl AuthMiddleware {
                 .map(|(access_token, expires_at)| CachedToken {
                     access_token,
                     expires_at,
+                    tenant: None,
                 })
                 .filter(|entry| !entry.is_stale()),
             _ => None,
@@ -789,6 +857,8 @@ impl AuthMiddleware {
             short_ttl_warned: AtomicBool::new(false),
             workload_uid,
             deployment_environment: None,
+            selected_route,
+            discovered_route: Mutex::new(None),
         }))
     }
 
@@ -838,6 +908,8 @@ impl AuthMiddleware {
             short_ttl_warned: AtomicBool::new(false),
             workload_uid: None,
             deployment_environment: None,
+            selected_route: None,
+            discovered_route: Mutex::new(None),
         })
     }
 
@@ -902,6 +974,8 @@ impl AuthMiddleware {
             short_ttl_warned: AtomicBool::new(false),
             workload_uid,
             deployment_environment,
+            selected_route: self.selected_route.clone(),
+            discovered_route: Mutex::new(None),
         })
     }
 
@@ -1029,6 +1103,50 @@ impl AuthMiddleware {
         }
     }
 
+    /// The route key of the tenant this middleware's credential belongs to,
+    /// the `{tenantKey}` of its `/v1/tenants/{tenantKey}/...` paths.
+    ///
+    /// Resolved without decoding any token, in order: the key selected beside
+    /// an access token; a browser session's cookie name; the key the current
+    /// grant named, published with its token by [`Self::bearer`]; and
+    /// otherwise one `GET /auth/tenant` with the current bearer, shared by
+    /// every concurrent caller and kept for the middleware's lifetime. A
+    /// refused discovery is returned as is and is never retried with a guess.
+    ///
+    /// # Errors
+    /// The errors of [`Self::bearer`], [`AuthError::Client`] for a session
+    /// cookie that names no route key, and the refusal or transport failure
+    /// of the discovery request.
+    pub async fn route(&self) -> Result<TenantSlug, AuthError> {
+        if let Some(route) = &self.selected_route {
+            return Ok(route.clone());
+        }
+        match &self.credential {
+            ResolvedCredential::BrowserSession(session) => return Ok(session.tenant()?),
+            ResolvedCredential::BearerToken(_) => {}
+            _ => {
+                Box::pin(self.bearer()).await?;
+                if let Some(route) = self
+                    .cache
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|entry| entry.tenant.clone())
+                {
+                    return Ok(route);
+                }
+            }
+        }
+        let mut discovered = self.discovered_route.lock().await;
+        if let Some(route) = discovered.as_ref() {
+            return Ok(route.clone());
+        }
+        let bearer = Box::pin(self.bearer()).await?;
+        let route = self.exchange.tenant(&bearer).await?;
+        *discovered = Some(route.clone());
+        Ok(route)
+    }
+
     /// Unconditionally re-exchange the credential, replacing the cache.
     ///
     /// The reactive `401` path. The replay-safe HTTP/gRPC transport calls this
@@ -1149,6 +1267,7 @@ impl AuthMiddleware {
         *cache = Some(CachedToken {
             access_token: minted.access_token,
             expires_at: minted.expires_at,
+            tenant: minted.tenant,
         });
         Ok(bearer)
     }
@@ -1269,6 +1388,7 @@ impl AuthMiddleware {
         Ok(CachedToken {
             access_token: token.access_token,
             expires_at,
+            tenant: token.tenant,
         })
     }
 
@@ -1447,12 +1567,14 @@ mod tests {
         let inside = CachedToken {
             access_token: SecretBearer::new("x".to_owned()),
             expires_at: Utc::now() + chrono::Duration::seconds(20),
+            tenant: None,
         };
         assert!(inside.is_stale(), "20s < 30s skew must be stale");
 
         let boundary = CachedToken {
             access_token: SecretBearer::new("x".to_owned()),
             expires_at: Utc::now() + chrono::Duration::seconds(30),
+            tenant: None,
         };
         assert!(boundary.is_stale(), "exactly at 30s skew boundary is stale");
     }
@@ -1462,6 +1584,7 @@ mod tests {
         let fresh = CachedToken {
             access_token: SecretBearer::new("x".to_owned()),
             expires_at: Utc::now() + chrono::Duration::seconds(120),
+            tenant: None,
         };
         assert!(!fresh.is_stale());
     }
@@ -1716,6 +1839,7 @@ mod tests {
         let entry = CachedToken {
             access_token: SecretBearer::new("top-secret-token".to_owned()),
             expires_at: Utc::now(),
+            tenant: None,
         };
         let debug = format!("{entry:?}");
         assert!(debug.contains("REDACTED"));
@@ -1846,6 +1970,7 @@ mod tests {
             Ok(MintedAccessToken {
                 access_token: SecretBearer::new(format!("minted-{ordinal}")),
                 expires_at: Utc::now() + chrono::Duration::seconds(self.ttl_seconds),
+                tenant: None,
             })
         }
     }

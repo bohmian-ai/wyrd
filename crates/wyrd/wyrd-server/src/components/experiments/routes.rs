@@ -19,6 +19,7 @@ use wyrd_spec::vala::ids::RunId;
 
 use super::service::Tracking;
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, body_rejection, path_rejection, query_rejection};
 use crate::state::AppState;
 
@@ -117,9 +118,9 @@ async fn search_runs_http(
 async fn get_run_http(
     State(state): State<AppState>,
     caller: Caller,
-    run_id: Result<Path<RunId>, PathRejection>,
+    run_id: Result<Path<(TenantKey, RunId)>, PathRejection>,
 ) -> Result<Json<RunRecord>, WyrdErrorResponse> {
-    let Path(run_id) = run_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, run_id)) = run_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(Tracking::new(&state, &caller).get(&run_id).await?))
 }
 
@@ -146,9 +147,9 @@ async fn get_run_http(
 async fn resume_run_http(
     State(state): State<AppState>,
     caller: Caller,
-    run_id: Result<Path<RunId>, PathRejection>,
+    run_id: Result<Path<(TenantKey, RunId)>, PathRejection>,
 ) -> Result<Json<RunSummary>, WyrdErrorResponse> {
-    let Path(run_id) = run_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, run_id)) = run_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(Tracking::new(&state, &caller).resume(&run_id).await?))
 }
 
@@ -178,10 +179,10 @@ async fn resume_run_http(
 async fn record_run_http(
     State(state): State<AppState>,
     caller: Caller,
-    run_id: Result<Path<RunId>, PathRejection>,
+    run_id: Result<Path<(TenantKey, RunId)>, PathRejection>,
     body: Result<Json<RecordRunRequest>, JsonRejection>,
 ) -> Result<Json<RecordRunResponse>, WyrdErrorResponse> {
-    let Path(run_id) = run_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, run_id)) = run_id.map_err(|rejection| path_rejection(&rejection))?;
     let Json(request) = body.map_err(|rejection| body_rejection(&rejection))?;
     Ok(Json(
         Tracking::new(&state, &caller)
@@ -216,10 +217,10 @@ async fn record_run_http(
 async fn end_run_http(
     State(state): State<AppState>,
     caller: Caller,
-    run_id: Result<Path<RunId>, PathRejection>,
+    run_id: Result<Path<(TenantKey, RunId)>, PathRejection>,
     body: Result<Json<EndRunRequest>, JsonRejection>,
 ) -> Result<Json<RunSummary>, WyrdErrorResponse> {
-    let Path(run_id) = run_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, run_id)) = run_id.map_err(|rejection| path_rejection(&rejection))?;
     let Json(request) = body.map_err(|rejection| body_rejection(&rejection))?;
     Ok(Json(
         Tracking::new(&state, &caller)
@@ -256,10 +257,10 @@ async fn end_run_http(
 async fn metric_history_http(
     State(state): State<AppState>,
     caller: Caller,
-    path: Result<Path<(RunId, String)>, PathRejection>,
+    path: Result<Path<(TenantKey, RunId, String)>, PathRejection>,
     query: Result<Query<MetricHistoryQuery>, QueryRejection>,
 ) -> Result<Json<Page<MetricPoint>>, WyrdErrorResponse> {
-    let Path((run_id, name)) = path.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, run_id, name)) = path.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         Tracking::new(&state, &caller)
@@ -292,10 +293,10 @@ async fn metric_history_http(
 async fn run_artifacts_http(
     State(state): State<AppState>,
     caller: Caller,
-    run_id: Result<Path<RunId>, PathRejection>,
+    run_id: Result<Path<(TenantKey, RunId)>, PathRejection>,
     query: Result<Query<RunArtifactsQuery>, QueryRejection>,
 ) -> Result<Json<Page<RunArtifact>>, WyrdErrorResponse> {
-    let Path(run_id) = run_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, run_id)) = run_id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         Tracking::new(&state, &caller)
@@ -328,10 +329,10 @@ async fn run_artifacts_http(
 async fn run_files_http(
     State(state): State<AppState>,
     caller: Caller,
-    run_id: Result<Path<RunId>, PathRejection>,
+    run_id: Result<Path<(TenantKey, RunId)>, PathRejection>,
     query: Result<Query<RunFilesQuery>, QueryRejection>,
 ) -> Result<Json<Page<RunFile>>, WyrdErrorResponse> {
-    let Path(run_id) = run_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, run_id)) = run_id.map_err(|rejection| path_rejection(&rejection))?;
     let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
     Ok(Json(
         Tracking::new(&state, &caller)

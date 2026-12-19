@@ -463,7 +463,7 @@ pub enum BifrostError {
         code = "WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED",
         status = 400,
         title = "Table does not support expiration",
-        remediation = "List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy."
+        remediation = "List expirable tables with GET /v1/tenants/{tenantKey}/bifrost/expiration; this table is retained and accepts no policy."
     )]
     ExpirationNotSupported {
         /// Fully-qualified table name.

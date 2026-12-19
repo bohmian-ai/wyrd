@@ -26,7 +26,7 @@ use wyrd_client::auth::{AuthError, TokenExchange};
 use wyrd_spec::auth::SecretBearer;
 
 /// The tenant login-policy route.
-const POLICY: &str = "/v1/identity/login-policy";
+const POLICY: &str = "/v1/tenants/test-tenant-1/identity/login-policy";
 
 /// The client id Wyrd holds at the company provider.
 const CORP_CLIENT: &str = "wyrd-corp";
@@ -118,12 +118,16 @@ impl Workspace {
     /// Panics when any step is refused.
     async fn activate(&self, provider: &wiremock::MockServer) -> Value {
         let (_, listed) = self
-            .bearer(Method::GET, "/v1/identity/oidc/connections", None)
+            .bearer(
+                Method::GET,
+                "/v1/tenants/test-tenant-1/identity/oidc/connections",
+                None,
+            )
             .await;
         let (status, candidate) = self
             .bearer(
                 Method::PUT,
-                "/v1/identity/oidc/candidate",
+                "/v1/tenants/test-tenant-1/identity/oidc/candidate",
                 Some(json!({
                     "issuer": provider.uri(),
                     "client_id": CORP_CLIENT,
@@ -145,7 +149,7 @@ impl Workspace {
         let (status, begun) = self
             .bearer(
                 Method::POST,
-                "/v1/identity/oidc/candidate/test",
+                "/v1/tenants/test-tenant-1/identity/oidc/candidate/test",
                 Some(json!({ "expected_revision": revision })),
             )
             .await;
@@ -161,7 +165,7 @@ impl Workspace {
         let (status, active) = self
             .bearer(
                 Method::POST,
-                "/v1/identity/oidc/candidate/activate",
+                "/v1/tenants/test-tenant-1/identity/oidc/candidate/activate",
                 Some(json!({
                     "expected_revision": revision,
                     "recovery_api_key": self.recovery_key.expose_secret(),
@@ -222,7 +226,7 @@ impl Workspace {
         let (status, created) = self
             .bearer(
                 Method::POST,
-                "/v1/principals/users",
+                "/v1/tenants/test-tenant-1/principals/users",
                 Some(json!({
                     "username": username,
                     "password": password_of(username),
@@ -284,7 +288,7 @@ impl Workspace {
         let (status, issued) = self
             .bearer(
                 Method::POST,
-                "/v1/principals/users/invitations",
+                "/v1/tenants/test-tenant-1/principals/users/invitations",
                 Some(json!({
                     "recipients": ["invitee@example.test"],
                     "assignments": [{ "role": "viewer", "scope": "all" }],
@@ -474,7 +478,11 @@ fn corp_token(
 async fn a_company_administrator_reads_the_policy_and_its_account_warning() {
     let workspace = Workspace::start().await;
     let (_, connections) = workspace
-        .bearer(Method::GET, "/v1/identity/oidc/connections", None)
+        .bearer(
+            Method::GET,
+            "/v1/tenants/test-tenant-1/identity/oidc/connections",
+            None,
+        )
         .await;
     let active = &connections["active"];
     let admin = workspace.company_session("corp-admin", &[ADMINS]).await;
@@ -551,7 +559,12 @@ async fn provider_sign_ins_store_and_refresh_the_display_name() {
         let workspace = &workspace;
         async move {
             let (status, profile) = workspace
-                .browser(Method::GET, "/v1/principals/me", &cookie, None)
+                .browser(
+                    Method::GET,
+                    "/v1/tenants/test-tenant-1/principals/me",
+                    &cookie,
+                    None,
+                )
                 .await;
             assert_eq!(status, StatusCode::OK, "profile reads: {profile}");
             profile
@@ -561,7 +574,11 @@ async fn provider_sign_ins_store_and_refresh_the_display_name() {
         let workspace = &workspace;
         async move {
             let (status, page) = workspace
-                .bearer(Method::GET, &format!("/v1/principals?email={email}"), None)
+                .bearer(
+                    Method::GET,
+                    &format!("/v1/tenants/test-tenant-1/principals?email={email}"),
+                    None,
+                )
                 .await;
             assert_eq!(status, StatusCode::OK, "directory reads: {page}");
             page["principals"][0].clone()
@@ -1323,7 +1340,11 @@ async fn outage_replacement_and_recovery_keep_required_sso() {
 
     // 4. No Active connection.
     let (status, body) = workspace
-        .bearer(Method::POST, "/v1/identity/oidc/active/deactivate", None)
+        .bearer(
+            Method::POST,
+            "/v1/tenants/test-tenant-1/identity/oidc/active/deactivate",
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     let (_, policy) = workspace.bearer(Method::GET, POLICY, None).await;

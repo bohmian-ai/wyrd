@@ -299,7 +299,7 @@ async fn delivered_paths_refuse_a_method_no_longer_offered() {
         &srv,
         social_request(
             Method::POST,
-            "/v1/principals/users",
+            "/v1/tenants/test-tenant-1/principals/users",
             Some(&admin),
             Some(json!({
                 "username": "ada", "password": secret,
@@ -334,7 +334,7 @@ async fn delivered_paths_refuse_a_method_no_longer_offered() {
                 srv,
                 social_request(
                     Method::POST,
-                    "/v1/principals/users/invitations",
+                    "/v1/tenants/test-tenant-1/principals/users/invitations",
                     Some(admin),
                     Some(json!({ "recipients": ["grace@example.test"], "assignments": [{ "role": "viewer", "scope": "all" }] })),
                 ),
@@ -372,7 +372,7 @@ async fn delivered_paths_refuse_a_method_no_longer_offered() {
                 srv,
                 social_request(
                     Method::POST,
-                    &format!("/v1/principals/users/{user}/password-reset"),
+                    &format!("/v1/tenants/test-tenant-1/principals/users/{user}/password-reset"),
                     Some(admin),
                     None,
                 ),

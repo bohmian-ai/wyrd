@@ -44,7 +44,9 @@ use crate::harness::{PROVIDER_KEY, api_key, exchange};
 /// Panics when the request fails or is refused.
 async fn put(http: &reqwest::Client, base: &str, admin: &str, route: &str, body: Value) {
     let response = http
-        .put(format!("{base}/v1/admin/gateway/{route}"))
+        .put(format!(
+            "{base}/v1/tenants/test-tenant-1/admin/gateway/{route}"
+        ))
         .header("x-wyrd-access-token", format!("Bearer {admin}"))
         .json(&body)
         .send()

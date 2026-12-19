@@ -136,8 +136,9 @@ impl Tenant {
             .expect("the tenant administrator authenticates")
     }
 
-    /// Send `method uri` with an optional JSON body as this tenant's
-    /// administrator, reached at the tenant's public host.
+    /// Send `method` to the tenant resource `uri` (relative to this tenant's
+    /// `/v1/tenants/{slug}` mount) with an optional JSON body as this
+    /// tenant's administrator, reached at the tenant's public host.
     ///
     /// # Panics
     /// Panics when the route does not respond or the body is not JSON.
@@ -148,7 +149,8 @@ impl Tenant {
         uri: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let mut request = tenant_request(method, uri, body);
+        let uri = format!("/v1/tenants/{}{uri}", self.slug);
+        let mut request = tenant_request(method, &uri, body);
         request.headers_mut().insert(
             "x-forwarded-host",
             format!("{}.wyrd.test", self.slug)
@@ -186,7 +188,7 @@ impl Tenant {
         self.expect_ok(
             srv,
             Method::PUT,
-            "/v1/admin/gateway/provider-credentials/managed",
+            "/admin/gateway/provider-credentials/managed",
             Some(json!({
                 "name": "managed",
                 "provider": "acme",
@@ -202,7 +204,7 @@ impl Tenant {
     /// Panics when the list is refused or holds no connection.
     async fn operator_connection(&self, srv: &WyrdTestServer) -> String {
         let (status, list) = self
-            .call(srv, Method::GET, "/v1/operator-connections", None)
+            .call(srv, Method::GET, "/operator-connections", None)
             .await;
         assert_eq!(status, StatusCode::OK, "{list}");
         list["connections"]
@@ -244,10 +246,10 @@ impl Seeded {
         for (tenant, human) in self.tenants.iter().zip(&self.human_connections) {
             let operator = tenant.operator_connection(srv).await;
             for uri in [
-                format!("/v1/identity/oidc/connections/{human}/renew-encryption"),
-                format!("/v1/admin/trusted-issuers/renew-encryption?issuer={issuer}"),
-                "/v1/admin/gateway/provider-credentials/managed/renew-encryption".to_owned(),
-                format!("/v1/operator-connections/{operator}/renew-encryption"),
+                format!("/identity/oidc/connections/{human}/renew-encryption"),
+                format!("/admin/trusted-issuers/renew-encryption?issuer={issuer}"),
+                "/admin/gateway/provider-credentials/managed/renew-encryption".to_owned(),
+                format!("/operator-connections/{operator}/renew-encryption"),
             ] {
                 let (status, body) = tenant.call(srv, Method::POST, &uri, None).await;
                 assert_eq!(status, StatusCode::OK, "{uri} opens its secret: {body}");
@@ -323,7 +325,7 @@ async fn seed(srv: &WyrdTestServer, provider: &wiremock::MockServer, slugs: &[&s
         for (method, uri, body) in [
             (
                 Method::PUT,
-                "/v1/admin/gateway/provider-credentials/managed",
+                "/admin/gateway/provider-credentials/managed",
                 json!({
                     "name": "managed",
                     "provider": "acme",
@@ -332,7 +334,7 @@ async fn seed(srv: &WyrdTestServer, provider: &wiremock::MockServer, slugs: &[&s
             ),
             (
                 Method::POST,
-                "/v1/operator-connections",
+                "/operator-connections",
                 json!({
                     "provider": "slack",
                     "name": "ops-slack",
@@ -342,7 +344,7 @@ async fn seed(srv: &WyrdTestServer, provider: &wiremock::MockServer, slugs: &[&s
             ),
             (
                 Method::POST,
-                "/v1/admin/trusted-issuers",
+                "/admin/trusted-issuers",
                 json!({
                     "issuer": provider.uri(),
                     "expected_audience": "wyrd",
@@ -361,7 +363,7 @@ async fn seed(srv: &WyrdTestServer, provider: &wiremock::MockServer, slugs: &[&s
             .call(
                 srv,
                 Method::PUT,
-                "/v1/identity/oidc/candidate",
+                "/identity/oidc/candidate",
                 Some(json!({
                     "issuer": provider.uri(),
                     "client_id": "human-client",
@@ -459,7 +461,7 @@ async fn activating_a_replacement_wrapping_key_rewrites_no_stored_secret() {
         .call(
             &srv,
             Method::PUT,
-            "/v1/admin/gateway/provider-credentials/written-after",
+            "/admin/gateway/provider-credentials/written-after",
             Some(json!({
                 "name": "written-after",
                 "provider": "acme",
@@ -960,7 +962,7 @@ async fn a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner() {
             .expect_ok(
                 &srv,
                 Method::POST,
-                "/v1/admin/gateway/provider-credentials/managed/revoke",
+                "/admin/gateway/provider-credentials/managed/revoke",
                 None,
             )
             .await;
@@ -971,7 +973,7 @@ async fn a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner() {
             .expect_ok(
                 &srv,
                 Method::PATCH,
-                &format!("/v1/operator-connections/{second_operator}"),
+                &format!("/operator-connections/{second_operator}"),
                 Some(json!({ "provider": "slack", "bot_token": "xoxb-rotated" })),
             )
             .await;
@@ -979,7 +981,7 @@ async fn a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner() {
             .expect_ok(
                 &srv,
                 Method::DELETE,
-                &format!("/v1/operator-connections/{first_operator}"),
+                &format!("/operator-connections/{first_operator}"),
                 None,
             )
             .await;
@@ -1064,7 +1066,7 @@ async fn a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner() {
         .expect_ok(
             &srv,
             Method::POST,
-            "/v1/admin/gateway/provider-credentials/managed/renew-encryption",
+            "/admin/gateway/provider-credentials/managed/renew-encryption",
             None,
         )
         .await;
@@ -1072,7 +1074,7 @@ async fn a_pass_never_overwrites_or_reenables_a_concurrently_changed_owner() {
         .call(
             &srv,
             Method::POST,
-            "/v1/admin/gateway/provider-credentials/managed/renew-encryption",
+            "/admin/gateway/provider-credentials/managed/renew-encryption",
             None,
         )
         .await;
@@ -1102,8 +1104,8 @@ async fn removing_a_key_refuses_its_envelopes_until_it_is_restored() {
     let tenant = &seeded.tenants[0];
     let human = &seeded.human_connections[0];
     for uri in [
-        format!("/v1/identity/oidc/connections/{human}/renew-encryption"),
-        "/v1/admin/gateway/provider-credentials/managed/renew-encryption".to_owned(),
+        format!("/identity/oidc/connections/{human}/renew-encryption"),
+        "/admin/gateway/provider-credentials/managed/renew-encryption".to_owned(),
     ] {
         let (status, body) = tenant.call(&srv, Method::POST, &uri, None).await;
         assert!(!status.is_success(), "{uri} refuses a removed key: {body}");
@@ -1750,7 +1752,7 @@ async fn replace_configured_secret(srv: &WyrdTestServer, issuer: &str, secret: &
         axum::http::Request::builder()
             .method(Method::PUT)
             .uri(format!(
-                "/v1/admin/trusted-issuers/client-secret?issuer={issuer}"
+                "/v1/tenants/test-tenant-1/admin/trusted-issuers/client-secret?issuer={issuer}"
             ))
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(Body::from(json!({ "client_secret": secret }).to_string()))

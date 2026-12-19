@@ -1,6 +1,6 @@
 //! Browser real-user-monitoring client.
 //!
-//! [`Rum`] projects the `/v1/rum/applications` routes onto typed `wyrd-spec`
+//! [`Rum`] projects the `/v1/tenants/{tenantKey}/rum/applications` routes onto typed `wyrd-spec`
 //! contracts: application registration, batch ingest, and private source-map
 //! artifacts. Collected events are explored over HTTP in the Wyrd UI. The server owns
 //! authorization, deduplication, storage, and source-map resolution; this

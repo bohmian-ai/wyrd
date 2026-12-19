@@ -1129,6 +1129,7 @@ mod tests {
             Ok(MintedAccessToken {
                 access_token: SecretBearer::new("held-token".to_owned()),
                 expires_at: chrono::Utc::now() + chrono::Duration::seconds(900),
+                tenant: None,
             })
         }
     }
@@ -1162,6 +1163,7 @@ mod tests {
             Ok(MintedAccessToken {
                 access_token: SecretBearer::new(format!("token-{ordinal}")),
                 expires_at: chrono::Utc::now() + chrono::Duration::seconds(900),
+                tenant: None,
             })
         }
     }

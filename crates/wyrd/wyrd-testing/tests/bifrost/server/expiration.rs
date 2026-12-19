@@ -33,7 +33,7 @@ pub(super) async fn register(
         server,
         jwt,
         "POST",
-        "/v1/bifrost/tables",
+        "/v1/tenants/test-tenant-1/bifrost/tables",
         Some(serde_json::to_value(RegisterTableRequest {
             namespace: "bifrost.datasets".to_owned(),
             name: name.to_owned(),
@@ -85,7 +85,7 @@ pub(super) async fn call(
 
 /// The route of one dataset's expiration policy.
 fn policy_uri(name: &str) -> String {
-    format!("/v1/bifrost/tables/bifrost.datasets/{name}/expiration")
+    format!("/v1/tenants/test-tenant-1/bifrost/tables/bifrost.datasets/{name}/expiration")
 }
 
 /// Published files and rows of one dataset, as `(files, rows)`.
@@ -174,7 +174,14 @@ async fn expiration_policy_survives_restart_and_deletes_nothing() -> Result<(), 
     let (status, read) = call(&server, &jwt, "GET", &policy_uri(&expiring), None).await?;
     assert_eq!(status, StatusCode::OK, "{read}");
     assert_eq!(read["policy"], stored["policy"], "the same durable policy");
-    let (status, list) = call(&server, &jwt, "GET", "/v1/bifrost/expiration", None).await?;
+    let (status, list) = call(
+        &server,
+        &jwt,
+        "GET",
+        "/v1/tenants/test-tenant-1/bifrost/expiration",
+        None,
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "{list}");
     let row = |name: &str| {
         list["tables"]
@@ -245,7 +252,7 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
             .await
             .map(|(status, body)| (status, body["code"].as_str().unwrap_or_default().to_owned()))
     };
-    let retained = "/v1/bifrost/tables/bifrost.traces/spans/expiration";
+    let retained = "/v1/tenants/test-tenant-1/bifrost/tables/bifrost.traces/spans/expiration";
     server.ensure_traces_spans_table_for_test(tenant).await?;
     for (token, method, target, body, expected) in [
         (
@@ -351,7 +358,14 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
     }
     // The outsider lists only its own tables: none of the first tenant's
     // datasets, whatever deployment-owned tables it sees for itself.
-    let (status, list) = call(&server, &outsider, "GET", "/v1/bifrost/expiration", None).await?;
+    let (status, list) = call(
+        &server,
+        &outsider,
+        "GET",
+        "/v1/tenants/test-tenant-1/bifrost/expiration",
+        None,
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert!(
         list["tables"]
@@ -426,7 +440,7 @@ async fn expiration_listing_pages_through_every_table_once() -> Result<(), Serve
     }
 
     let mut seen = Vec::new();
-    let mut uri = "/v1/bifrost/expiration?limit=2".to_owned();
+    let mut uri = "/v1/tenants/test-tenant-1/bifrost/expiration?limit=2".to_owned();
     loop {
         statements.take();
         let (status, page) = call(&server, &jwt, "GET", &uri, None).await?;
@@ -446,7 +460,10 @@ async fn expiration_listing_pages_through_every_table_once() -> Result<(), Serve
             )
         }));
         match page["next_cursor"].as_str() {
-            Some(cursor) => uri = format!("/v1/bifrost/expiration?limit=2&cursor={cursor}"),
+            Some(cursor) => {
+                uri =
+                    format!("/v1/tenants/test-tenant-1/bifrost/expiration?limit=2&cursor={cursor}");
+            }
             None => break,
         }
     }
@@ -499,7 +516,7 @@ async fn expiration_listing_pages_through_every_table_once() -> Result<(), Serve
             &server,
             &jwt,
             "GET",
-            &format!("/v1/bifrost/expiration?{query}"),
+            &format!("/v1/tenants/test-tenant-1/bifrost/expiration?{query}"),
             None,
         )
         .await?;

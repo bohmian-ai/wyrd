@@ -551,7 +551,7 @@ pub enum GatewayPayloadField {
     Response,
 }
 
-/// `PUT /v1/admin/gateway/capture-policy` body.
+/// `PUT /v1/tenants/{tenantKey}/admin/gateway/capture-policy` body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]

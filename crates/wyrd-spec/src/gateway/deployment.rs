@@ -389,7 +389,7 @@ impl ProviderDeployment {
     }
 }
 
-/// `POST /v1/admin/gateway/provider-deployments` body: credentials and the
+/// `POST /v1/tenants/{tenantKey}/admin/gateway/provider-deployments` body: credentials and the
 /// deployments that use them, committed together or not at all.
 ///
 /// Every named resource is upserted; resources absent from the body are
@@ -466,7 +466,7 @@ impl ProviderDeploymentsApply {
     }
 }
 
-/// `POST /v1/admin/gateway/provider-deployments` response: the committed
+/// `POST /v1/tenants/{tenantKey}/admin/gateway/provider-deployments` response: the committed
 /// resources, never secret material.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]

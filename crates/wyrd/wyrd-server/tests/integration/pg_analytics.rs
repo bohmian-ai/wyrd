@@ -1,6 +1,6 @@
 //! Saved analytics through the authenticated HTTP surface.
 //!
-//! Drives `/v1/analytics/*` against the in-process server and the
+//! Drives `/v1/tenants/{tenantKey}/analytics/*` against the in-process server and the
 //! repository-managed Postgres: queries, charts and dashboards saved as
 //! immutable pinned revisions, optimistic concurrency, explicit sharing that
 //! never publishes a private dependency, archive and maintainer recovery, and

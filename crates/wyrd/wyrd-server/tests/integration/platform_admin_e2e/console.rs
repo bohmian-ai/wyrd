@@ -322,7 +322,10 @@ async fn a_registered_operator_signs_in_with_a_platform_password() {
             refused.body
         );
     }
-    for uri in ["/v1/principals/me", "/auth/browser/session"] {
+    for uri in [
+        "/v1/tenants/test-tenant-1/principals/me",
+        "/auth/browser/session",
+    ] {
         let refused = browser(&srv, Method::GET, uri, &[&cookie], false, None).await;
         assert_eq!(
             refused.status,
@@ -335,7 +338,7 @@ async fn a_registered_operator_signs_in_with_a_platform_password() {
     let refused = browser(
         &srv,
         Method::GET,
-        "/v1/principals/me",
+        "/v1/tenants/test-tenant-1/principals/me",
         &[&renamed],
         false,
         None,

@@ -17,7 +17,8 @@
 //! inbound id) for a future relay caller; the helpers pass `None` today.
 //!
 //! All authenticated helpers route through `HttpTransport::authenticated_url`,
-//! which rejects absolute URLs that do not match the configured Wyrd origin.
+//! which moves tenant product paths under `/v1/tenants/{tenantKey}` and
+//! rejects absolute URLs that do not match the configured Wyrd origin.
 //! This prevents `x-wyrd-access-token` and `wyrd-request-id` from being
 //! attached to a third-party host. Cross-origin traffic (S3/GCS/Azure
 //! presigned PUT/GET) must go through
@@ -68,7 +69,7 @@ const QUERY_STREAM_CONTENT_TYPE: &str = "application/vnd.wyrd.bifrost-query-stre
 /// Wyrd access-token header. The server authenticates data-plane requests from
 /// this header only; the application's own `Authorization` header is reserved
 /// for the embedding app and is never read or written by Wyrd.
-const HEADER_WYRD_ACCESS_TOKEN: &str = "x-wyrd-access-token";
+pub(crate) const HEADER_WYRD_ACCESS_TOKEN: &str = "x-wyrd-access-token";
 
 /// The benchmark root of one logical buffered call, from its body's
 /// serialization through its answer's decoding, across every attempt and
@@ -492,7 +493,7 @@ impl HttpTransport {
     {
         let mut observation = Observation::start(HTTP_ROOT, trace::benchmark_cohort);
         let result = async {
-            let url = self.authenticated_url(path)?;
+            let url = self.authenticated_url(path).await?;
             let request_id = self.auth.request_id(None);
             let started = body.and_then(|_| observation.now());
             let body = serialize_body(body)?;
@@ -552,7 +553,7 @@ impl HttpTransport {
     {
         let mut observation = Observation::start(HTTP_ROOT, trace::benchmark_cohort);
         let result = async {
-            let url = self.authenticated_url(path)?;
+            let url = self.authenticated_url(path).await?;
             let request_id = self.auth.request_id(None);
             let started = body.and_then(|_| observation.now());
             let body = serialize_body(body)?;
@@ -611,7 +612,7 @@ impl HttpTransport {
         path: &str,
         body: reqwest::Body,
     ) -> Result<reqwest::Response, WyrdError> {
-        let url = self.authenticated_url(path)?;
+        let url = self.authenticated_url(path).await?;
         let credential = self.request_credential().await?;
         let request = self
             .authenticated(method, url, &credential, &self.auth.request_id(None))
@@ -692,7 +693,7 @@ impl HttpTransport {
         method: Method,
         path: &str,
     ) -> Result<reqwest::Response, WyrdError> {
-        let url = self.authenticated_url(path)?;
+        let url = self.authenticated_url(path).await?;
         let credential = self.request_credential().await?;
         let response = self
             .authenticated(method, url, &credential, &self.auth.request_id(None))
@@ -798,7 +799,7 @@ impl HttpTransport {
     where
         S: Serialize,
     {
-        let url = self.authenticated_url(path)?;
+        let url = self.authenticated_url(path).await?;
         let credential = self.request_credential().await?;
         let payload = serde_json::to_vec(body).map_err(|error| WyrdError::Internal {
             message: format!("request serialization failed: {error}"),
@@ -936,7 +937,7 @@ impl HttpTransport {
     {
         let mut observation = Observation::start(HTTP_ROOT, trace::benchmark_cohort);
         let result = async {
-            let url = self.authenticated_url(path)?;
+            let url = self.authenticated_url(path).await?;
             let request_id = self.auth.request_id(None);
             let generated_key;
             let idempotency_key = if let Some(key) = key {
@@ -1037,16 +1038,20 @@ impl HttpTransport {
     /// Resolve a path or absolute URL to a same-origin URL suitable for
     /// authenticated requests.
     ///
-    /// A relative path is joined to the configured origin. An absolute URL
-    /// is accepted only when [`HttpsOrigin::of_url`] gives it the exact
-    /// configured Wyrd origin; cross-origin and userinfo-carrying URLs are
-    /// rejected so that `x-wyrd-access-token` and `wyrd-request-id` never
-    /// travel to a third-party host (V-001).
+    /// A relative path is joined to the configured origin; a tenant product
+    /// path (see [`tenant_scoped`]) is first moved under
+    /// `/v1/tenants/{tenantKey}` with the credential's route key from
+    /// [`AuthMiddleware::route`], so callers name resources, never tenants.
+    /// An absolute URL is accepted only when [`HttpsOrigin::of_url`] gives it
+    /// the exact configured Wyrd origin, and is sent as given; cross-origin and
+    /// userinfo-carrying URLs are rejected so that `x-wyrd-access-token` and
+    /// `wyrd-request-id` never travel to a third-party host (V-001).
     ///
     /// # Errors
     /// Returns [`WyrdError::Validation`] when the input is an absolute URL
-    /// whose origin does not match the configured one.
-    fn authenticated_url(&self, path: &str) -> Result<String, WyrdError> {
+    /// whose origin does not match the configured one, and the middleware's
+    /// stable error when a tenant path's route key cannot be resolved.
+    async fn authenticated_url(&self, path: &str) -> Result<String, WyrdError> {
         if path.starts_with("http://") || path.starts_with("https://") {
             let origin = reqwest::Url::parse(path)
                 .ok()
@@ -1064,7 +1069,14 @@ impl HttpTransport {
                 })
             }
         } else {
-            Ok(format!("{}/{}", self.origin, path.trim_start_matches('/')))
+            let path = path.trim_start_matches('/');
+            match tenant_scoped(path) {
+                Some(resource) => {
+                    let route = self.auth.route().await.map_err(AuthError::into_wyrd)?;
+                    Ok(format!("{}/v1/tenants/{route}/{resource}", self.origin))
+                }
+                None => Ok(format!("{}/{path}", self.origin)),
+            }
         }
     }
 
@@ -1227,6 +1239,40 @@ impl HttpTransport {
     }
 }
 
+/// The first `/v1` segments that are protocol surfaces outside every tenant:
+/// OTLP export, the provider-compatible inference namespaces, and the
+/// already-scoped tenant mount itself.
+const UNSCOPED_V1: [&str; 15] = [
+    "traces",
+    "metrics",
+    "logs",
+    "chat",
+    "models",
+    "messages",
+    "responses",
+    "embeddings",
+    "images",
+    "audio",
+    "files",
+    "batches",
+    "systemone",
+    "decisions",
+    "tenants",
+];
+
+/// The resource part of `path`, a server-relative path without its leading
+/// `/`, when it names a tenant product route: a `v1/` path outside
+/// [`UNSCOPED_V1`] and the GitHub webhook. Auth, platform, health, MCP and
+/// every other non-`v1` path is not a tenant route.
+fn tenant_scoped(path: &str) -> Option<&str> {
+    let resource = path.strip_prefix("v1/")?;
+    let first = resource.split(['/', '?']).next().unwrap_or_default();
+    let protocol = UNSCOPED_V1.contains(&first)
+        || resource == "integrations/github/webhook"
+        || resource.starts_with("integrations/github/webhook?");
+    (!protocol).then_some(resource)
+}
+
 /// Builds the shared connection-bounded Reqwest client after installing Wyrd's
 /// process TLS provider.
 ///
@@ -1332,11 +1378,36 @@ mod tests {
     use reqwest::Method;
     use wyrd_spec::auth::SecretBearer;
 
-    use super::{Buffered, HttpTransport, RequestCredential};
+    use super::{Buffered, HttpTransport, RequestCredential, tenant_scoped};
     use crate::auth::AuthMiddleware;
     use crate::config::ClientConfig;
     use crate::transport::config::HttpConfig;
     use crate::transport::credential::ResolvedCredential;
+
+    /// Tenant product paths move under the tenant mount; protocol surfaces,
+    /// already-scoped paths and non-`v1` paths keep their own.
+    #[test]
+    fn only_tenant_product_paths_are_scoped() {
+        for (path, scoped) in [
+            ("v1/cards/inventory", Some("cards/inventory")),
+            ("v1/query?x=1", Some("query?x=1")),
+            ("v1/integrations/github", Some("integrations/github")),
+            (
+                "v1/cards/download/local?path=a",
+                Some("cards/download/local?path=a"),
+            ),
+            ("v1/traces", None),
+            ("v1/chat/completions", None),
+            ("v1/files/abc", None),
+            ("v1/integrations/github/webhook", None),
+            ("v1/tenants/acme/cards/inventory", None),
+            ("auth/tenant", None),
+            ("platform/tenants", None),
+            ("mcp", None),
+        ] {
+            assert_eq!(tenant_scoped(path), scoped, "{path}");
+        }
+    }
 
     /// Every attempt of a buffered request sends the serialized body's own
     /// allocation, spare capacity included, with the same bytes and length:

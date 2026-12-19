@@ -1798,6 +1798,7 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
     assert_eq!(
         parameter_names,
         BTreeSet::from([
+            "tenantKey",
             "kind",
             "name",
             "version_range",

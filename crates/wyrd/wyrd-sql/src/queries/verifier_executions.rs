@@ -857,7 +857,7 @@ async fn insert_dispatches(
 pub enum ExecutionOrigin {
     /// A due cron occurrence of a scheduled binding.
     Schedule,
-    /// A caller's `POST /v1/verification/enqueue` submission.
+    /// A caller's `POST /v1/tenants/{tenantKey}/verification/enqueue` submission.
     Manual,
     /// A `group_end` binding's judgment of one pinned group snapshot.
     Group,

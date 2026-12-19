@@ -317,7 +317,7 @@ async fn setup_creates_a_named_human_admin_without_smtp_or_an_idp() {
         &srv,
         social_request(
             Method::GET,
-            "/v1/principals/me",
+            "/v1/tenants/acme/principals/me",
             token["access_token"].as_str(),
             None,
         ),

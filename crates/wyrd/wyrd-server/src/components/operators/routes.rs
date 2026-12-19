@@ -1,6 +1,6 @@
 //! HTTP projection of Operator connection management.
 //!
-//! Six operations on `/v1/operator-connections`. Each handler parses its
+//! Six operations on `/v1/tenants/{tenantKey}/operator-connections`. Each handler parses its
 //! typed path and body, then delegates to [`OperatorConnectionControl`], which
 //! owns authorization, audit, sealing, and tenancy. A malformed body is
 //! refused by position only, so a rejected secret value is never echoed.
@@ -22,6 +22,7 @@ use wyrd_spec::operator_connection::{
 
 use super::service::OperatorConnectionControl;
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, path_rejection, query_rejection};
 use crate::state::AppState;
 
@@ -168,9 +169,9 @@ async fn list_connections(
 async fn get_connection(
     State(state): State<AppState>,
     caller: Caller,
-    connection_id: Result<Path<OperatorConnectionId>, PathRejection>,
+    connection_id: Result<Path<(TenantKey, OperatorConnectionId)>, PathRejection>,
 ) -> Result<Json<OperatorConnectionView>, WyrdErrorResponse> {
-    let Path(connection_id) = connection_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, connection_id)) = connection_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         OperatorConnectionControl::new(&state)
             .get(&caller, connection_id)
@@ -214,10 +215,10 @@ async fn get_connection(
 async fn update_connection(
     State(state): State<AppState>,
     caller: Caller,
-    connection_id: Result<Path<OperatorConnectionId>, PathRejection>,
+    connection_id: Result<Path<(TenantKey, OperatorConnectionId)>, PathRejection>,
     body: Bytes,
 ) -> Result<Json<OperatorConnectionView>, WyrdErrorResponse> {
-    let Path(connection_id) = connection_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, connection_id)) = connection_id.map_err(|rejection| path_rejection(&rejection))?;
     let request: UpdateOperatorConnectionRequest = decode_body(&body)?;
     Ok(Json(
         OperatorConnectionControl::new(&state)
@@ -256,9 +257,9 @@ async fn update_connection(
 async fn disable_connection(
     State(state): State<AppState>,
     caller: Caller,
-    connection_id: Result<Path<OperatorConnectionId>, PathRejection>,
+    connection_id: Result<Path<(TenantKey, OperatorConnectionId)>, PathRejection>,
 ) -> Result<Json<OperatorConnectionView>, WyrdErrorResponse> {
-    let Path(connection_id) = connection_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, connection_id)) = connection_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         OperatorConnectionControl::new(&state)
             .disable(&caller, connection_id)
@@ -308,9 +309,9 @@ async fn disable_connection(
 async fn renew_connection_encryption(
     State(state): State<AppState>,
     caller: Caller,
-    connection_id: Result<Path<OperatorConnectionId>, PathRejection>,
+    connection_id: Result<Path<(TenantKey, OperatorConnectionId)>, PathRejection>,
 ) -> Result<Json<OperatorConnectionView>, WyrdErrorResponse> {
-    let Path(connection_id) = connection_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, connection_id)) = connection_id.map_err(|rejection| path_rejection(&rejection))?;
     Ok(Json(
         OperatorConnectionControl::new(&state)
             .renew_encryption(&caller, connection_id)

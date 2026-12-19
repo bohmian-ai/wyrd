@@ -12,7 +12,7 @@ use crate::auth::PrincipalKindTag;
 /// the server must then refuse.
 pub const REASON_MAX_BYTES: u32 = 1_024;
 
-/// `POST /v1/principals/{id}/revoke` body.
+/// `POST /v1/tenants/{tenantKey}/principals/{id}/revoke` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]

@@ -192,10 +192,8 @@ impl GatewayApiKeys {
                         workload_uid,
                     )
                     .await?;
-                Ok((
-                    exchanged.access_token.into_secret_string(),
-                    Duration::from_secs(exchanged.expires_in),
-                ))
+                let lifetime = Duration::from_secs(exchanged.expires_in());
+                Ok((exchanged.access_token, lifetime))
             }
         };
         let verify = |token| {

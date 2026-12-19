@@ -110,7 +110,7 @@ async fn bound(verifiers: &[(&str, String)], extra: &[(&str, &str)]) -> Deployme
 struct Delivered {
     /// The Check as GitHub holds it.
     check: Value,
-    /// `GET /v1/verification/executions/{id}` of its execution.
+    /// `GET /v1/tenants/{tenantKey}/verification/executions/{id}` of its execution.
     served: Value,
 }
 
@@ -128,7 +128,7 @@ async fn delivered(deployment: &Deployment, count: usize) -> BTreeMap<String, De
             for check in &checks {
                 let served = deployment
                     .get(&format!(
-                        "/v1/verification/executions/{}",
+                        "/v1/tenants/test-tenant-1/verification/executions/{}",
                         check["external_id"].as_str().expect("external id")
                     ))
                     .await;
@@ -401,7 +401,7 @@ async fn user(deployment: &Deployment, name: &str, roles: &[&str]) -> (Principal
 /// # Panics
 /// Panics when a page, receipt or refusal differs.
 async fn feedback_keeps_its_boundaries(deployment: &Deployment, execution: &str, other: &str) {
-    let uri = format!("/v1/verification/executions/{execution}/feedback");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/feedback");
     let read = format!("{uri}?step=review&finding=F-3");
     let save = json!({"target": {"step": "review", "finding": "F-3"}, "assessment": "correct"});
     let (departing_id, departing) = user(
@@ -419,7 +419,9 @@ async fn feedback_keeps_its_boundaries(deployment: &Deployment, execution: &str,
     let (_, admin) = user(deployment, "feedback-admin", &["admin"]).await;
     let request = Request::builder()
         .method(Method::POST)
-        .uri(format!("/v1/principals/{departing_id}/revoke"))
+        .uri(format!(
+            "/v1/tenants/test-tenant-1/principals/{departing_id}/revoke"
+        ))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({"principal_kind": "user", "reason": "The assessor left."}).to_string(),
@@ -514,13 +516,25 @@ async fn feedback_keeps_its_boundaries(deployment: &Deployment, execution: &str,
         &["feedback_elsewhere"],
     )
     .await;
-    for (who, jwt) in [
-        ("a reader of only the Verifier", &verifier_only),
-        ("a reader of another Repository", &other_family),
-        ("another tenant's administrator", &foreign),
+    // Each caller reaches the execution through its own tenant's mount.
+    let home = format!(
+        "/v1/tenants/{}/",
+        deployment.server.pg_fixture().tenant_slug()
+    );
+    let elsewhere = |path: &str| path.replacen(&home, "/v1/tenants/feedback-foreign/", 1);
+    let (foreign_uri, foreign_read) = (elsewhere(&uri), elsewhere(&read));
+    for (who, jwt, uri, read) in [
+        ("a reader of only the Verifier", &verifier_only, &uri, &read),
+        ("a reader of another Repository", &other_family, &uri, &read),
+        (
+            "another tenant's administrator",
+            &foreign,
+            &foreign_uri,
+            &foreign_read,
+        ),
     ] {
         for (method, body) in [(Method::GET, None), (Method::PUT, Some(&save))] {
-            let target = if body.is_some() { &uri } else { &read };
+            let target = if body.is_some() { uri } else { read };
             let (status, refused) = send(deployment, jwt, method, target, body).await;
             assert_eq!(
                 (status, &refused["code"]),
@@ -560,7 +574,8 @@ async fn feedback_keeps_its_boundaries(deployment: &Deployment, execution: &str,
             "an empty {field} is refused: {refused}"
         );
     }
-    let elsewhere_uri = format!("/v1/verification/executions/{other}/feedback");
+    let elsewhere_uri =
+        format!("/v1/tenants/test-tenant-1/verification/executions/{other}/feedback");
     for (method, target, body) in [
         (
             Method::GET,
@@ -681,7 +696,7 @@ async fn reads_and_assesses_the_review(deployment: &Deployment, execution: &str)
     assert!(text.contains("lookupUser(id.trim())"), "{text}");
 
     let target = json!({"step": "review", "finding": "F-1"});
-    let uri = format!("/v1/verification/executions/{execution}/feedback");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/feedback");
     let (status, refused) = send(
         deployment,
         &deployment.jwt,
@@ -820,7 +835,7 @@ async fn overlapping_saves_settle_on_the_stored_feedback(deployment: &Deployment
         &["editor", "finding_assessor"],
     )
     .await;
-    let uri = format!("/v1/verification/executions/{execution}/feedback");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/feedback");
     let target = json!({"step": "review", "finding": "F-2"});
     let assertion = deployment
         .server
@@ -938,7 +953,7 @@ async fn overlapping_saves_settle_on_the_stored_feedback(deployment: &Deployment
 
 /// The details route of `execution`.
 fn details_uri(execution: &str) -> String {
-    format!("/v1/verification/executions/{execution}/details")
+    format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/details")
 }
 
 /// Each execution selects its report from its accepted final outputs: no
@@ -1062,7 +1077,7 @@ async fn each_execution_selects_its_report_from_its_accepted_final_outputs() {
         "{waiting}"
     );
     let execution = waiting["external_id"].as_str().expect("external id");
-    let uri = format!("/v1/verification/executions/{execution}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let served = loop {
         let served = deployment.get(&uri).await;
         if served["github_delivery"]["status"] != "pending" {
@@ -1168,7 +1183,7 @@ fn located() -> String {
 /// # Panics
 /// Panics when that does not happen in two minutes.
 async fn outcome(deployment: &Deployment, execution: Uuid) -> Value {
-    let uri = format!("/v1/verification/executions/{execution}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
     loop {
         let served = deployment.get(&uri).await;
@@ -1220,7 +1235,9 @@ async fn after_queue_cleanup(deployment: &Deployment, execution: Uuid, before: &
     let requests = deployment.mock.delivery_requests().len();
 
     let served = deployment
-        .get(&format!("/v1/verification/executions/{execution}"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+        ))
         .await;
     for field in ["status", "pull_request", "result", "github_delivery"] {
         assert_eq!(
@@ -1384,7 +1401,9 @@ async fn a_recorded_outcome_outlives_its_retry_receipts() {
     )
     .await;
     let served = deployment
-        .get(&format!("/v1/verification/executions/{execution}"))
+        .get(&format!(
+            "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+        ))
         .await;
     assert_eq!(served["status"], "completed", "{served}");
     assert_eq!(served["result"], delivered["result"], "{served}");
@@ -1419,7 +1438,9 @@ async fn a_recorded_outcome_outlives_its_retry_receipts() {
         .oneshot_authenticated(
             &deployment.jwt,
             axum::http::Request::builder()
-                .uri(format!("/v1/verification/executions/{execution}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+                ))
                 .body(axum::body::Body::empty())
                 .expect("request builds"),
         )
@@ -1656,7 +1677,7 @@ async fn critiqued_example(
         .expect("the example's Check");
     let details = deployment
         .get(&format!(
-            "/v1/verification/executions/{}/details",
+            "/v1/tenants/test-tenant-1/verification/executions/{}/details",
             check.check["external_id"].as_str().expect("execution id")
         ))
         .await;
@@ -2030,7 +2051,7 @@ async fn a_resumed_check_cites_the_pull_request_it_pinned() {
     )
     .await;
     let execution = deployment.admit(&sha('a'), "opened").await;
-    let uri = format!("/v1/verification/executions/{execution}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let (_, approval) = waiting_for(&deployment, execution, "hold").await;
     deployment.serve_b();
     deployment
@@ -2152,7 +2173,7 @@ fn gated(gates: &[&str]) -> String {
 /// # Panics
 /// Panics when that does not happen in two minutes.
 async fn waiting_for(deployment: &Deployment, execution: Uuid, step: &str) -> (Value, String) {
-    let uri = format!("/v1/verification/executions/{execution}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let deadline = tokio::time::Instant::now() + Duration::from_mins(2);
     loop {
         let served = deployment.get(&uri).await;
@@ -2192,7 +2213,7 @@ async fn waiting_for(deployment: &Deployment, execution: Uuid, step: &str) -> (V
 async fn a_waiting_delivery_never_updates_an_existing_check() {
     let deployment = bound(&[("gated", gated(&["first", "second"]))], &[]).await;
     let execution = deployment.admit(&sha('a'), "opened").await;
-    let uri = format!("/v1/verification/executions/{execution}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
 
     let (_, first) = waiting_for(&deployment, execution, "first").await;
     let created = deployment.mock.check_runs(REPOSITORY);
@@ -2241,7 +2262,7 @@ async fn a_waiting_delivery_never_updates_an_existing_check() {
 async fn cancelling_a_waiting_execution_completes_its_check_cancelled() {
     let deployment = bound(&[("gated", gated(&["first"]))], &[]).await;
     let execution = deployment.admit(&sha('a'), "opened").await;
-    let uri = format!("/v1/verification/executions/{execution}");
+    let uri = format!("/v1/tenants/test-tenant-1/verification/executions/{execution}");
     let (_, _) = waiting_for(&deployment, execution, "first").await;
     let waiting = deployment.mock.check_runs(REPOSITORY);
     assert_eq!(waiting[0]["status"], "in_progress");

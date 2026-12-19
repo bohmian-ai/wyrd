@@ -119,11 +119,25 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
     let viewer = user(&srv, "policy-viewer", &["viewer"]).await;
     let operator_uri = format!("/platform/tenants/{tenant_id}/policy");
 
-    let (status, body) = tenant(&srv, &viewer, Method::GET, "/v1/tenant/policy", None).await;
+    let (status, body) = tenant(
+        &srv,
+        &viewer,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/tenant/policy",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(code(&body), "WYRD_PERMISSION_403_DENIED_RBAC");
 
-    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/tenant/policy",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["tenant_id"], tenant_id.to_string());
     let first = body["revision"].clone();
@@ -132,7 +146,7 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
         &srv,
         &viewer,
         Method::PUT,
-        "/v1/tenant/policy/resources",
+        "/v1/tenants/test-tenant-1/tenant/policy/resources",
         Some(json!({ "expected_revision": first, "resources": { "member_limit": 50 } })),
     )
     .await;
@@ -146,7 +160,7 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
         &srv,
         &admin,
         Method::PUT,
-        "/v1/tenant/policy/resources",
+        "/v1/tenants/test-tenant-1/tenant/policy/resources",
         Some(json!({ "expected_revision": first, "resources": { "member_limit": 50 } })),
     )
     .await;
@@ -181,7 +195,7 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
             &srv,
             &admin,
             Method::PUT,
-            "/v1/tenant/policy/resources",
+            "/v1/tenants/test-tenant-1/tenant/policy/resources",
             Some(json!({ "expected_revision": second, "resources": resources })),
         )
         .await;
@@ -195,7 +209,7 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
         &srv,
         &admin,
         Method::PUT,
-        "/v1/tenant/policy/resources",
+        "/v1/tenants/test-tenant-1/tenant/policy/resources",
         Some(json!({
             "expected_revision": second,
             "resources": { "member_limit": 40 },
@@ -211,7 +225,14 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
         ),
         "the shared request body limit applies: {body}"
     );
-    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/tenant/policy",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["revision"], second, "a refused write changes nothing");
     assert_eq!(body["document"]["spec"]["resources"]["member_limit"], 50);
@@ -233,7 +254,7 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
             &srv,
             &admin,
             Method::PUT,
-            "/v1/tenant/policy/resources",
+            "/v1/tenants/test-tenant-1/tenant/policy/resources",
             Some(json!({ "expected_revision": expected, "resources": resources })),
         )
         .await;
@@ -294,7 +315,14 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
     assert_eq!(body["revision"], third);
     assert_eq!(body["resources"], ceilings, "the ceilings read back");
 
-    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/tenant/policy",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["revision"], third);
     let own = &body["document"]["spec"]["resources"];
@@ -305,7 +333,7 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
         &srv,
         &admin,
         Method::POST,
-        "/v1/bifrost/tables",
+        "/v1/tenants/test-tenant-1/bifrost/tables",
         Some(
             serde_json::to_value(RegisterTableRequest {
                 namespace: "bifrost.datasets".to_owned(),
@@ -325,7 +353,8 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "register {table}: {body}");
-    let rule = format!("/v1/bifrost/tables/bifrost.datasets/{table}/expiration");
+    let rule =
+        format!("/v1/tenants/test-tenant-1/bifrost/tables/bifrost.datasets/{table}/expiration");
     let sixty = json!({ "amount": 60, "unit": "days" });
     let (status, body) = tenant(
         &srv,
@@ -354,7 +383,14 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["effective"], seven, "a shorter tenant horizon applies");
 
-    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/tenant/policy",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_ne!(
         body["revision"], third,
@@ -371,7 +407,14 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
         StatusCode::UNAUTHORIZED,
         "a tenant token is not a platform session"
     );
-    let (status, _) = platform(&srv, &session, Method::GET, "/v1/tenant/policy", None).await;
+    let (status, _) = platform(
+        &srv,
+        &session,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/tenant/policy",
+        None,
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::UNAUTHORIZED,
@@ -429,7 +472,14 @@ async fn member_limit_refuses_users_and_pricing_is_operator_scheduled() {
         .expect("the administrator authenticates")
         .to_owned();
 
-    let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    let (status, body) = tenant(
+        &srv,
+        &admin,
+        Method::GET,
+        "/v1/tenants/capped/tenant/policy",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["tenant_id"], capped,
@@ -439,7 +489,7 @@ async fn member_limit_refuses_users_and_pricing_is_operator_scheduled() {
         &srv,
         &admin,
         Method::PUT,
-        "/v1/tenant/policy/resources",
+        "/v1/tenants/capped/tenant/policy/resources",
         Some(json!({ "expected_revision": body["revision"], "resources": { "member_limit": 5 } })),
     )
     .await;
@@ -465,7 +515,7 @@ async fn member_limit_refuses_users_and_pricing_is_operator_scheduled() {
         &srv,
         &admin,
         Method::POST,
-        "/v1/principals/users",
+        "/v1/tenants/capped/principals/users",
         Some(create("first")),
     )
     .await;
@@ -474,7 +524,7 @@ async fn member_limit_refuses_users_and_pricing_is_operator_scheduled() {
         &srv,
         &admin,
         Method::POST,
-        "/v1/principals/users",
+        "/v1/tenants/capped/principals/users",
         Some(create("second")),
     )
     .await;
@@ -599,13 +649,20 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
         )
         .await
         .expect("a standalone object records");
-    let (status, body) = tenant(&configuring, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    let (status, body) = tenant(
+        &configuring,
+        &admin,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/tenant/policy",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = tenant(
         &configuring,
         &admin,
         Method::PUT,
-        "/v1/tenant/policy/resources",
+        "/v1/tenants/test-tenant-1/tenant/policy/resources",
         Some(json!({
             "expected_revision": body["revision"],
             "resources": {
@@ -720,7 +777,7 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
         &srv,
         &admin,
         Method::PUT,
-        "/v1/tenant/policy/resources",
+        "/v1/tenants/test-tenant-1/tenant/policy/resources",
         Some(json!({ "expected_revision": revision, "resources": {} })),
     )
     .await;
@@ -831,13 +888,20 @@ async fn either_source_rejects_new_ingress_whatever_the_other_reports() {
 
     compose("reject", "allow_and_report").await;
     assert_eq!(refused_by(export().await), [json!("operator")]);
-    let (status, current) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+    let (status, current) = tenant(
+        &srv,
+        &admin,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/tenant/policy",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "reads stay available: {current}");
     let (status, body) = tenant(
         &srv,
         &admin,
         Method::PUT,
-        "/v1/tenant/policy/resources",
+        "/v1/tenants/test-tenant-1/tenant/policy/resources",
         Some(json!({
             "expected_revision": current["revision"],
             "resources": ingress("allow_and_report"),
@@ -908,7 +972,13 @@ async fn policy_reads_return_one_revision_while_retention_changes() {
 
     let mut writer = locked(&superuser, tenant_id, "vala.tenant_expiration_defaults").await;
     let ((status, body), revision) = tokio::join!(
-        tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None),
+        tenant(
+            &srv,
+            &admin,
+            Method::GET,
+            "/v1/tenants/test-tenant-1/tenant/policy",
+            None
+        ),
         async {
             blocked_on(&superuser, "%FROM vala.tenant_expiration_defaults WHERE%").await;
             let revision = advanced(&mut writer, tenant_id).await;
@@ -1040,12 +1110,12 @@ async fn gateway_section_writes_advance_the_policy_revision() {
     let writes = [
         (
             Method::PATCH,
-            "/v1/admin/gateway/governance-policy",
+            "/v1/tenants/test-tenant-1/admin/gateway/governance-policy",
             json!({"unknown_cost": "reject"}),
         ),
         (
             Method::POST,
-            "/v1/admin/gateway/model-prices",
+            "/v1/tenants/test-tenant-1/admin/gateway/model-prices",
             json!({
                 "model": model, "currency": "USD", "effective_at": "2027-01-01T00:00:00Z",
                 "rates": [{"dimension": "input_tokens", "unit": "1m_tokens", "price": "3.00"}],
@@ -1053,16 +1123,29 @@ async fn gateway_section_writes_advance_the_policy_revision() {
         ),
         (
             Method::POST,
-            "/v1/admin/gateway/model-prices/retire",
+            "/v1/tenants/test-tenant-1/admin/gateway/model-prices/retire",
             json!({"model": model}),
         ),
     ];
 
     for (method, uri, body) in writes {
-        let (_, before) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+        let (_, before) = tenant(
+            &srv,
+            &admin,
+            Method::GET,
+            "/v1/tenants/test-tenant-1/tenant/policy",
+            None,
+        )
+        .await;
         let stall = locked(&superuser, tenant_id, "vala.tenant_expiration_defaults").await;
         let ((status, read), (written, response)) = tokio::join!(
-            tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None),
+            tenant(
+                &srv,
+                &admin,
+                Method::GET,
+                "/v1/tenants/test-tenant-1/tenant/policy",
+                None
+            ),
             async {
                 blocked_on(&superuser, "%FROM vala.tenant_expiration_defaults WHERE%").await;
                 let written = tenant(&srv, &admin, method, uri, Some(body)).await;
@@ -1072,7 +1155,14 @@ async fn gateway_section_writes_advance_the_policy_revision() {
         );
         assert!(written.is_success(), "{uri}: {response}");
         assert_eq!(status, StatusCode::OK, "{read}");
-        let (_, after) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+        let (_, after) = tenant(
+            &srv,
+            &admin,
+            Method::GET,
+            "/v1/tenants/test-tenant-1/tenant/policy",
+            None,
+        )
+        .await;
         assert_ne!(
             after["revision"], before["revision"],
             "{uri} advances the policy revision"
@@ -1145,7 +1235,14 @@ async fn policy_reads_cost_fixed_statements_however_many_rules() {
         operator.commit().await.expect("operator rules commit");
 
         capture.take();
-        let (status, body) = tenant(&srv, &admin, Method::GET, "/v1/tenant/policy", None).await;
+        let (status, body) = tenant(
+            &srv,
+            &admin,
+            Method::GET,
+            "/v1/tenants/test-tenant-1/tenant/policy",
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let tenant_read = capture.take();
         let (status, body) = platform(&srv, &session, Method::GET, &operator_uri, None).await;

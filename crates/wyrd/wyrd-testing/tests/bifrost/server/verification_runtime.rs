@@ -2929,7 +2929,7 @@ async fn assert_verifier(
         .await?)
 }
 
-/// Body of `POST /v1/verification/enqueue` asking `verifier` to judge
+/// Body of `POST /v1/tenants/{tenantKey}/verification/enqueue` asking `verifier` to judge
 /// `subject` over the caller-supplied `inputs` declarations.
 fn enqueue_body(verifier: &CardUid, subject: &CardUid, inputs: Value) -> Value {
     json!({ "verifier_card_uid": verifier, "card_uid": subject, "inputs": inputs })
@@ -3034,7 +3034,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
     let started: Value = delegated
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
             Some(&enqueue_body(
                 &verifier,
                 &subject,
@@ -3072,7 +3072,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
     let view: Value = delegated
         .request_json::<(), _>(
             reqwest::Method::GET,
-            &format!("/v1/verification/executions/{execution}"),
+            &format!("/v1/tenants/test-tenant-1/verification/executions/{execution}"),
             None,
         )
         .await?;
@@ -3214,7 +3214,7 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
         let accepted: Value = client
             .request_json(
                 reqwest::Method::POST,
-                "/v1/verification/enqueue",
+                "/v1/tenants/test-tenant-1/verification/enqueue",
                 Some(&enqueue_body(
                     &verifier,
                     &subject,
@@ -3469,7 +3469,7 @@ impl StatusJourney {
             .client
             .request_json(
                 reqwest::Method::POST,
-                "/v1/verification/enqueue",
+                "/v1/tenants/test-tenant-1/verification/enqueue",
                 Some(&enqueue_body(
                     &self.verifier,
                     &self.subject,
@@ -3490,7 +3490,7 @@ impl StatusJourney {
             .client
             .request_json(
                 reqwest::Method::POST,
-                &format!("/v1/verification/executions/{execution}/cancel"),
+                &format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/cancel"),
                 None::<&Value>,
             )
             .await?;
@@ -3506,7 +3506,7 @@ impl StatusJourney {
             .admin
             .request_json(
                 reqwest::Method::GET,
-                &format!("/v1/verification/executions/{execution}"),
+                &format!("/v1/tenants/test-tenant-1/verification/executions/{execution}"),
                 None::<&Value>,
             )
             .await?;
@@ -4049,7 +4049,7 @@ async fn delegated_input_reads_keep_history() -> Result<(), ServerJourneyError> 
     let started: Value = delegated
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
             Some(&enqueue_body(
                 &verifier,
                 &subject,
@@ -4327,7 +4327,7 @@ async fn reloaded_authority_cannot_widen_gateway_access() -> Result<(), ServerJo
             &initiating,
             axum::http::Request::builder()
                 .method("POST")
-                .uri("/v1/verification/enqueue")
+                .uri("/v1/tenants/test-tenant-1/verification/enqueue")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(serde_json::to_vec(&enqueue_body(
                     &verifier,
@@ -4354,7 +4354,9 @@ async fn reloaded_authority_cannot_widen_gateway_access() -> Result<(), ServerJo
             .oneshot_authenticated(
                 &initiating,
                 axum::http::Request::builder()
-                    .uri(format!("/v1/verification/executions/{execution}"))
+                    .uri(format!(
+                        "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+                    ))
                     .body(axum::body::Body::empty())?,
             )
             .await?;
@@ -4561,7 +4563,7 @@ async fn shared_startup_uses_complete_injected_engines() -> Result<(), ServerJou
         .await?;
     let oversized = reqwest::Client::new()
         .post(format!(
-            "{}/v1/cards/upload/init",
+            "{}/v1/tenants/test-tenant-1/cards/upload/init",
             server.base_url().ok_or("the server is bound")?
         ))
         .header("x-wyrd-access-token", format!("Bearer {token}"))
@@ -4697,7 +4699,7 @@ impl RefreshJourney {
         let response = self
             .http
             .put(format!(
-                "{}/v1/admin/gateway/provider-deployments/acme",
+                "{}/v1/tenants/test-tenant-1/admin/gateway/provider-deployments/acme",
                 self.base
             ))
             .header("x-wyrd-access-token", format!("Bearer {admin}"))
@@ -5454,7 +5456,10 @@ async fn shared_shutdown_drains_producers_workers_and_acknowledgements()
     let metadata = json!({"mode": "metadata", "payload_fields": []});
     let policy = journey
         .http
-        .put(format!("{}/v1/admin/gateway/capture-policy", journey.base))
+        .put(format!(
+            "{}/v1/tenants/test-tenant-1/admin/gateway/capture-policy",
+            journey.base
+        ))
         .header("x-wyrd-access-token", format!("Bearer {token}"))
         .json(&metadata)
         .send()
@@ -5504,7 +5509,10 @@ async fn shared_shutdown_drains_producers_workers_and_acknowledgements()
     }
     let accepted: Value = journey
         .http
-        .post(format!("{}/v1/verification/enqueue", journey.base))
+        .post(format!(
+            "{}/v1/tenants/test-tenant-1/verification/enqueue",
+            journey.base
+        ))
         .header("x-wyrd-access-token", format!("Bearer {enqueuer}"))
         .json(&enqueue_body(
             &verifier,
@@ -6465,7 +6473,7 @@ fn trace_spec(requirements: &[(&str, &str, Value)]) -> Value {
     json!({ "inputs": { "trace": { "type": "trace" } }, "requirements": requirements })
 }
 
-/// The `POST /v1/verification/{route}` body judging `subject` with
+/// The `POST /v1/tenants/{tenantKey}/verification/{route}` body judging `subject` with
 /// `verifier` over `trace`.
 fn trace_body(verifier: &CardUid, subject: &CardUid, trace: TraceId) -> Value {
     enqueue_body(
@@ -6488,7 +6496,7 @@ async fn execute_trace(
     Ok(client
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/execute",
+            "/v1/tenants/test-tenant-1/verification/execute",
             Some(&trace_body(verifier, subject, trace)),
         )
         .await?)
@@ -6807,7 +6815,7 @@ async fn late_trace_spans_require_new_verification() -> Result<(), ServerJourney
     let accepted: Value = admin
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
             Some(&trace_body(&verifier, &checkout, trace)),
         )
         .await?;
@@ -7194,7 +7202,7 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
             &gateway_admin,
             axum::http::Request::builder()
                 .method("PUT")
-                .uri("/v1/admin/gateway/capture-policy")
+                .uri("/v1/tenants/test-tenant-1/admin/gateway/capture-policy")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     json!({ "mode": "metadata", "payload_fields": [] }).to_string(),
@@ -7889,7 +7897,7 @@ async fn completed_result_lookup_preserves_evidence() -> Result<(), ServerJourne
         let accepted: Value = admin
             .request_json(
                 reqwest::Method::POST,
-                "/v1/verification/enqueue",
+                "/v1/tenants/test-tenant-1/verification/enqueue",
                 Some(&trace_body(&verifier, &checkout, trace)),
             )
             .await?;
@@ -8202,7 +8210,7 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
         let accepted: Value = service
             .request_json(
                 reqwest::Method::POST,
-                "/v1/verification/enqueue",
+                "/v1/tenants/test-tenant-1/verification/enqueue",
                 Some(&json!({
                     "verifier_card_uid": turn_check,
                     "card_uid": agent,
@@ -8268,7 +8276,7 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
 /// holds (REQ-034).
 ///
 /// The Verify execution page reads a session execution through
-/// `GET /v1/verification/executions/{id}` once per selection, then pages its
+/// `GET /v1/tenants/{tenantKey}/verification/executions/{id}` once per selection, then pages its
 /// recorded members through one analytical read. The `support` Service
 /// enqueues one conversation of one turn and another of fifty; the
 /// production runtime judges the turns and hands each group off once. Read
@@ -8347,7 +8355,7 @@ async fn an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_me
             let accepted: Value = service
                 .request_json(
                     reqwest::Method::POST,
-                    "/v1/verification/enqueue",
+                    "/v1/tenants/test-tenant-1/verification/enqueue",
                     Some(&json!({
                         "verifier_card_uid": turn_check,
                         "card_uid": agent,
@@ -8384,7 +8392,9 @@ async fn an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_me
         let read = async {
             let request = axum::http::Request::builder()
                 .method("GET")
-                .uri(format!("/v1/verification/executions/{execution}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+                ))
                 .body(axum::body::Body::empty())?;
             let response = server.oneshot_authenticated(&jwt, request).await?;
             let status = response.status();
@@ -8933,7 +8943,7 @@ async fn scaled_outboxes_preserve_sdk_evidence() -> Result<(), ServerJourneyErro
         )?
         .request_json::<_, Value>(
             reqwest::Method::POST,
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
             Some(&enqueue_body(&verifier, &subject, inputs.clone())),
         )
         .await;
@@ -8952,7 +8962,7 @@ async fn scaled_outboxes_preserve_sdk_evidence() -> Result<(), ServerJourneyErro
             let started: Value = client
                 .request_json(
                     reqwest::Method::POST,
-                    "/v1/verification/enqueue",
+                    "/v1/tenants/test-tenant-1/verification/enqueue",
                     Some(&enqueue_body(&verifier, &subject, inputs.clone())),
                 )
                 .await?;

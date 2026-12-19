@@ -888,6 +888,7 @@ mod tests {
     fn test_client(server: &MockServer) -> crate::WyrdClient {
         crate::WyrdClient::with_config(crate::config::ClientConfig {
             credential: Some(SecretString::from("test-api-key")),
+            tenant: Some("acme".to_owned()),
             http: crate::transport::HttpConfig {
                 base_url: server.uri(),
                 ..crate::transport::HttpConfig::default()
@@ -920,7 +921,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(format!("/v1/cards/{card_uid}/artifacts")))
+            .and(path(format!("/v1/tenants/acme/cards/{card_uid}/artifacts")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "artifacts": [
                     {
@@ -940,7 +941,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/cards/download/init"))
+            .and(path("/v1/tenants/acme/cards/download/init"))
             .and(body_json(serde_json::json!({
                 "card_uid": card_uid.clone(),
                 "relative_path": "first.bin",
@@ -957,7 +958,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/cards/download/init"))
+            .and(path("/v1/tenants/acme/cards/download/init"))
             .and(body_json(serde_json::json!({
                 "card_uid": card_uid.clone(),
                 "relative_path": "nested/second.bin",
@@ -1153,7 +1154,7 @@ mod tests {
         let envelopes = supported_kind_envelopes();
         for (kind, card) in &envelopes {
             Mock::given(method("GET"))
-                .and(path("/v1/cards/by-ref"))
+                .and(path("/v1/tenants/acme/cards/by-ref"))
                 .and(query_param("kind", kind.wire_name()))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "card": card,
@@ -1220,7 +1221,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/v1/cards/by-ref"))
+            .and(path("/v1/tenants/acme/cards/by-ref"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "card": {
                     "apiVersion": "wyrd/v1",
@@ -1239,7 +1240,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(format!("/v1/cards/{uid}/artifacts")))
+            .and(path(format!("/v1/tenants/acme/cards/{uid}/artifacts")))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"artifacts": []})),
             )

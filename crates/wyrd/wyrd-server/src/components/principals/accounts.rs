@@ -50,6 +50,7 @@ use wyrd_sql::queries::auth::{
 use crate::audit;
 use crate::auth::RequestOrigin;
 use crate::components::auth::Caller;
+use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, body_rejection, internal_failure, path_rejection};
 use crate::state::AppState;
 
@@ -640,9 +641,9 @@ pub(crate) async fn resend_user_invitation(
     State(state): State<AppState>,
     caller: Caller,
     RequestOrigin(origin): RequestOrigin,
-    id: Result<Path<Uuid>, PathRejection>,
+    id: Result<Path<(TenantKey, Uuid)>, PathRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     authorize_user_admin(
         &state,
         &caller,
@@ -691,9 +692,9 @@ pub(crate) async fn resend_user_invitation(
 pub(crate) async fn revoke_user_invitation(
     State(state): State<AppState>,
     caller: Caller,
-    id: Result<Path<Uuid>, PathRejection>,
+    id: Result<Path<(TenantKey, Uuid)>, PathRejection>,
 ) -> Result<StatusCode, WyrdErrorResponse> {
-    let Path(id) = id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
     authorize_user_admin(
         &state,
         &caller,
@@ -742,9 +743,9 @@ pub(crate) async fn create_password_reset(
     State(state): State<AppState>,
     caller: Caller,
     RequestOrigin(origin): RequestOrigin,
-    principal_id: Result<Path<Uuid>, PathRejection>,
+    principal_id: Result<Path<(TenantKey, Uuid)>, PathRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
-    let Path(principal_id) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
+    let Path((_, principal_id)) = principal_id.map_err(|rejection| path_rejection(&rejection))?;
     authorize_user_admin(
         &state,
         &caller,

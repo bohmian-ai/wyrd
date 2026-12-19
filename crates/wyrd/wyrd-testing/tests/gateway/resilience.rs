@@ -285,7 +285,10 @@ async fn gateway_budgets_fall_back_and_report_per_target() {
     // The fallback's 11 input and 4 output tokens at 1000 per million.
     let status: Value = journey
         .http
-        .get(format!("{}/v1/admin/gateway/status", journey.base))
+        .get(format!(
+            "{}/v1/tenants/test-tenant-1/admin/gateway/status",
+            journey.base
+        ))
         .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
         .send()
         .await
@@ -591,7 +594,10 @@ async fn revision_after(journey: &Journey, previous: Option<&str>) -> String {
     loop {
         let status: Value = journey
             .http
-            .get(format!("{}/v1/admin/gateway/status", journey.base))
+            .get(format!(
+                "{}/v1/tenants/test-tenant-1/admin/gateway/status",
+                journey.base
+            ))
             .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
             .send()
             .await

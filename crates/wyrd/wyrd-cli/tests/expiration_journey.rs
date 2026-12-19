@@ -104,7 +104,7 @@ mod pg_tests {
                 user.jwt().expect("a user carries a token"),
                 Request::builder()
                     .method("POST")
-                    .uri("/v1/bifrost/tables")
+                    .uri("/v1/tenants/test-tenant-1/bifrost/tables")
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
@@ -275,7 +275,7 @@ mod pg_tests {
             .oneshot_authenticated(
                 jwt,
                 Request::builder()
-                    .uri("/v1/tenant/policy")
+                    .uri("/v1/tenants/test-tenant-1/tenant/policy")
                     .body(Body::empty())
                     .expect("request builds"),
             )

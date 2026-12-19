@@ -1,7 +1,7 @@
 //! Protected-edge load shedding that owner-admitted routes bypass.
 //!
 //! Every protected request is shed when the protected edge's concurrency limit
-//! is full, except `POST /v1/query` and `POST /v1/verification/{execute,enqueue}`.
+//! is full, except `POST /v1/tenants/{tenantKey}/query` and `POST /v1/tenants/{tenantKey}/verification/{execute,enqueue}`.
 //! A public query that finds Oracle's execution slots busy waits in Oracle's
 //! own bounded, tenant-fair queue under its query deadline, and a verification
 //! waits in hosted admission over process memory under its arrival deadline;
@@ -152,15 +152,15 @@ mod tests {
         tokio::task::yield_now().await;
         let shed = service
             .clone()
-            .oneshot(request(Method::GET, "/v1/cards"))
+            .oneshot(request(Method::GET, "/v1/tenants/test-tenant-1/cards"))
             .await
             .expect_err("another route is shed while the only slot is held");
         assert!(shed.is::<Overloaded>());
         for path in [
-            "/v1/query",
-            "/v1/query",
-            "/v1/verification/execute",
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/query",
+            "/v1/tenants/test-tenant-1/query",
+            "/v1/tenants/test-tenant-1/verification/execute",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
         ] {
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -172,7 +172,10 @@ mod tests {
         }
         let shed = service
             .clone()
-            .oneshot(request(Method::POST, "/v1/verification/evidence"))
+            .oneshot(request(
+                Method::POST,
+                "/v1/tenants/test-tenant-1/verification/evidence",
+            ))
             .await
             .expect_err("evidence uploads keep the limit");
         assert!(shed.is::<Overloaded>());

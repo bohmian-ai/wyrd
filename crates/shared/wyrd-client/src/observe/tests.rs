@@ -123,7 +123,7 @@ fn respond(
     }
     let line = request.lines().next().unwrap_or_default();
     let path = line.split_whitespace().nth(1).unwrap_or_default();
-    let Some(table) = path.strip_prefix("/v1/bifrost/tables/") else {
+    let Some(table) = path.strip_prefix("/v1/tenants/acme/bifrost/tables/") else {
         return not_found();
     };
     *calls
@@ -223,7 +223,7 @@ fn description(fqn: &str, fields: Vec<Field>) -> BifrostTableDescription {
 
 /// The describe route key for one fully-qualified table name.
 ///
-/// The route is `/v1/bifrost/tables/{namespace}/{name}`, and a Bifrost namespace
+/// The route is `/v1/tenants/acme/bifrost/tables/{namespace}/{name}`, and a Bifrost namespace
 /// keeps its `bifrost.` root, so the key is the FQN with its final dot replaced.
 ///
 /// # Panics
@@ -253,6 +253,7 @@ fn fixed_table_bodies() -> HashMap<String, String> {
 fn client_for(base_url: &str) -> crate::WyrdClient {
     crate::WyrdClient::with_config(crate::config::ClientConfig {
         credential: Some(secrecy::SecretString::from("test-key")),
+        tenant: Some("acme".to_owned()),
         http: crate::transport::HttpConfig {
             base_url: base_url.to_owned(),
             timeout_ms: 5_000,
@@ -740,7 +741,10 @@ fn verifier_resolution_preserves_subjects_and_binding_order() {
 /// # Panics
 /// Panics when the auth middleware or transport cannot be built.
 fn bearer_client(base_url: String, timeout_ms: u64) -> crate::WyrdClient {
-    let config = crate::config::ClientConfig::default();
+    let config = crate::config::ClientConfig {
+        tenant: Some("acme".to_owned()),
+        ..crate::config::ClientConfig::default()
+    };
     let auth = crate::auth::AuthMiddleware::new(
         &config,
         crate::transport::credential::ResolvedCredential::BearerToken(
@@ -942,7 +946,7 @@ async fn execute_pins_files_and_completes_shared_uploads() {
         required_headers: Vec::new(),
     };
     Mock::given(method("POST"))
-        .and(path("/v1/verification/evidence"))
+        .and(path("/v1/tenants/acme/verification/evidence"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(json!({ "uploads": [
             { "sha256": policy_sha, "upload_id": policy_upload, "plan": policy_plan },
@@ -959,7 +963,9 @@ async fn execute_pins_files_and_completes_shared_uploads() {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path(format!("/v1/cards/upload/{policy_upload}/part-url")))
+        .and(path(format!(
+            "/v1/tenants/acme/cards/upload/{policy_upload}/part-url"
+        )))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "url": format!("{}/bucket/{policy_sha}/1", server.uri()), "ttl_secs": 60
         })))
@@ -974,7 +980,9 @@ async fn execute_pins_files_and_completes_shared_uploads() {
         .await;
     for (upload, sha) in [(&deck_upload, &deck_sha), (&policy_upload, &policy_sha)] {
         Mock::given(method("POST"))
-            .and(path(format!("/v1/cards/upload/{upload}/complete")))
+            .and(path(format!(
+                "/v1/tenants/acme/cards/upload/{upload}/complete"
+            )))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "stored": {
                 "storage_path": format!("t/evidence/sha256/{sha}/{upload}"), "size_bytes": 1,
                 "sha256": "", "content_type": null, "sse_marker": null,
@@ -986,7 +994,7 @@ async fn execute_pins_files_and_completes_shared_uploads() {
     }
     let id = wyrd_spec::ids::ExecutionId::new_v7();
     Mock::given(method("POST"))
-        .and(path("/v1/verification/execute"))
+        .and(path("/v1/tenants/acme/verification/execute"))
         .respond_with(ResponseTemplate::new(200).set_body_json(result_body(&id)))
         .expect(1)
         .mount(&server)
@@ -1041,7 +1049,7 @@ async fn execute_pins_files_and_completes_shared_uploads() {
             .expect("route was called")
     };
     assert_eq!(
-        body("/v1/verification/evidence"),
+        body("/v1/tenants/acme/verification/evidence"),
         json!({ "files": [
             { "sha256": policy_sha, "size_bytes": 11 },
             { "sha256": deck_sha, "size_bytes": 9 },
@@ -1049,19 +1057,23 @@ async fn execute_pins_files_and_completes_shared_uploads() {
         "each distinct digest is planned once, in slot order"
     );
     assert_eq!(
-        body(&format!("/v1/cards/upload/{deck_upload}/complete")),
+        body(&format!(
+            "/v1/tenants/acme/cards/upload/{deck_upload}/complete"
+        )),
         json!({ "protocol": "single_put", "data": {} }),
         "an in-memory File completes its single PUT through the shared route"
     );
     assert_eq!(
-        body(&format!("/v1/cards/upload/{policy_upload}/complete")),
+        body(&format!(
+            "/v1/tenants/acme/cards/upload/{policy_upload}/complete"
+        )),
         json!({ "protocol": "multipart", "data": { "parts": [
             { "part_number": 1, "e_tag": "\"policy-part\"" }
         ] } }),
         "a path-backed File completes its multipart plan through the shared route"
     );
     assert_eq!(
-        body("/v1/verification/execute")["inputs"],
+        body("/v1/tenants/acme/verification/execute")["inputs"],
         json!({
             "answer": { "kind": "json", "value": { "text": "yes" } },
             "archive": { "kind": "artifact", "artifact": { "kind": "Artifact", "name": "decks", "version": "1.0.0" }, "path": "q3.pdf" },
@@ -1149,17 +1161,17 @@ async fn enqueue_replays_its_key_and_wait_returns_only_a_real_result() {
     let server = MockServer::start().await;
     let id = wyrd_spec::ids::ExecutionId::new_v7();
     Mock::given(method("POST"))
-        .and(path("/v1/verification/enqueue"))
+        .and(path("/v1/tenants/acme/verification/enqueue"))
         .respond_with(ResponseTemplate::new(503))
         .up_to_n_times(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path("/v1/verification/enqueue"))
+        .and(path("/v1/tenants/acme/verification/enqueue"))
         .respond_with(ResponseTemplate::new(202).set_body_json(json!({ "execution_id": id })))
         .mount(&server)
         .await;
-    let status = format!("/v1/verification/executions/{id}");
+    let status = format!("/v1/tenants/acme/verification/executions/{id}");
     for answer in [
         ResponseTemplate::new(404)
             .set_body_json(json!({ "code": "WYRD_SPEC_404_NOT_FOUND", "detail": "not yet" })),
@@ -1202,7 +1214,7 @@ async fn enqueue_replays_its_key_and_wait_returns_only_a_real_result() {
     let requests = server.received_requests().await.expect("requests recorded");
     let keys: Vec<_> = requests
         .iter()
-        .filter(|request| request.url.path() == "/v1/verification/enqueue")
+        .filter(|request| request.url.path() == "/v1/tenants/acme/verification/enqueue")
         .map(|request| request.headers.get("idempotency-key").cloned())
         .collect();
     assert_eq!(keys.len(), 2, "the 503 was retried once");
@@ -1253,7 +1265,7 @@ async fn wait_raises_terminal_errors_and_times_out_without_a_result() {
         ),
     ] {
         Mock::given(method("GET"))
-            .and(path(format!("/v1/verification/executions/{id}")))
+            .and(path(format!("/v1/tenants/acme/verification/executions/{id}")))
             .respond_with(answer)
             .mount(&server)
             .await;
@@ -1297,7 +1309,9 @@ async fn wait_deadline_bounds_slow_reads_and_starts_no_read_after_expiry() {
     let [late, unavailable, unread] =
         std::array::from_fn(|_| wyrd_spec::ids::ExecutionId::new_v7());
     Mock::given(method("GET"))
-        .and(path(format!("/v1/verification/executions/{late}")))
+        .and(path(format!(
+            "/v1/tenants/acme/verification/executions/{late}"
+        )))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(json!({
@@ -1308,7 +1322,9 @@ async fn wait_deadline_bounds_slow_reads_and_starts_no_read_after_expiry() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path(format!("/v1/verification/executions/{unavailable}")))
+        .and(path(format!(
+            "/v1/tenants/acme/verification/executions/{unavailable}"
+        )))
         .respond_with(ResponseTemplate::new(503))
         .mount(&server)
         .await;
@@ -1336,7 +1352,7 @@ async fn wait_deadline_bounds_slow_reads_and_starts_no_read_after_expiry() {
         .await
         .expect_err("an expired budget times out");
     assert_eq!(error.code(), "WYRD_SDK_504_VERIFICATION_WAIT_TIMEOUT");
-    let unread_path = format!("/v1/verification/executions/{unread}");
+    let unread_path = format!("/v1/tenants/acme/verification/executions/{unread}");
     assert!(
         server
             .received_requests()
@@ -1364,7 +1380,7 @@ async fn execute_outlives_the_configured_timeout() {
 
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/v1/verification/execute"))
+        .and(path("/v1/tenants/acme/verification/execute"))
         .respond_with(
             ResponseTemplate::new(504)
                 .set_delay(Duration::from_millis(200))
@@ -1383,7 +1399,7 @@ async fn execute_outlives_the_configured_timeout() {
     );
 
     Mock::given(method("POST"))
-        .and(path("/v1/ordinary"))
+        .and(path("/v1/tenants/acme/ordinary"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_delay(Duration::from_millis(200))

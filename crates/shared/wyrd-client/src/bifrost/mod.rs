@@ -5,7 +5,7 @@
 //! ingest service, and reads them back with terminal-safe SQL. It owns:
 //!
 //! - [`Bifrost`] — the client. A [`TableConfig`] binds the write target; reads
-//!   are unbound because `POST /v1/query` accepts SQL over any authorized
+//!   are unbound because `POST /v1/tenants/{tenantKey}/query` accepts SQL over any authorized
 //!   table. [`blocking::Bifrost`] is the same client for callers with no
 //!   runtime.
 //! - [`TableConfig`] — one table's identity, declared user columns, and
@@ -122,6 +122,7 @@ mod sdk {
                 ..HttpConfig::default()
             },
             credential: Some(key.to_owned().into()),
+            tenant: Some("acme".to_owned()),
             ..ClientConfig::default()
         }
     }
@@ -788,7 +789,7 @@ mod sdk {
             ("inflight", "22".repeat(16), "bb".repeat(32)),
         ] {
             Mock::given(method("POST"))
-                .and(path("/v1/bifrost/tables"))
+                .and(path("/v1/tenants/acme/bifrost/tables"))
                 .and(body_partial_json(serde_json::json!({ "name": name })))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "outcome": "Created",

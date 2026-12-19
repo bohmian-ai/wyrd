@@ -2,7 +2,7 @@
 //!
 //! Reads and writes already share one credential, one [`WyrdClient`], and one
 //! connection pool, so they share one client type here too. What differs is
-//! binding: `POST /v1/query` accepts SQL over any table the caller may see,
+//! binding: `POST /v1/tenants/{tenantKey}/query` accepts SQL over any table the caller may see,
 //! while an ingest batch carries exactly one table and one Arrow schema. That
 //! asymmetry is the server's, and it is why [`Bifrost::sql`] takes a query and
 //! [`Bifrost::insert`] takes only a row.
@@ -276,7 +276,7 @@ impl Bifrost {
 
     /// Create the active table, returning whether it was created or matched.
     ///
-    /// Idempotent: `POST /v1/bifrost/tables` answers
+    /// Idempotent: `POST /v1/tenants/{tenantKey}/bifrost/tables` answers
     /// [`RegisterOutcome::AlreadyExists`] for a matching fingerprint. On either
     /// outcome the active config is resolved in place, so
     /// `table().resolved()` reports the server's uid and fingerprint
@@ -1348,7 +1348,7 @@ impl Bifrost {
 
     /// Alter one registered table's definition at its observed table version.
     ///
-    /// Sends `PATCH /v1/bifrost/tables/{namespace}/{name}`: the server
+    /// Sends `PATCH /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}`: the server
     /// validates the whole post-edit schema and layout, commits it once at the
     /// next table version, and returns the committed description. The server
     /// owns every decision; this method only carries the request and drops

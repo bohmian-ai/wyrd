@@ -779,6 +779,7 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
         &server.state().storage,
         &StorageCaller {
             data_tenant_id: other,
+            route: None,
         },
         &foreign_sha,
         foreign.to_vec(),
@@ -807,14 +808,14 @@ async fn server_produced_files_are_reclaimed_by_explicit_deletion() {
     let used = standalone_now(&inventory, tenant).await;
     let request = Request::builder()
         .method(Method::GET)
-        .uri("/v1/tenant/policy")
+        .uri("/v1/tenants/test-tenant-1/tenant/policy")
         .body(Body::empty())
         .expect("policy request builds");
     let (status, policy) = send_json(server, &deleter, request).await;
     assert_eq!(status, StatusCode::OK, "{policy}");
     let request = Request::builder()
         .method(Method::PUT)
-        .uri("/v1/tenant/policy/resources")
+        .uri("/v1/tenants/test-tenant-1/tenant/policy/resources")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
             json!({
@@ -2964,7 +2965,7 @@ async fn terminal_selection_and_inspection_use_run_state() {
                 &jwt,
                 axum::http::Request::builder()
                     .uri(format!(
-                        "/v1/verification/executions/{}/{path}",
+                        "/v1/tenants/test-tenant-1/verification/executions/{}/{path}",
                         leased.lease.execution_id
                     ))
                     .body(axum::body::Body::empty())
@@ -3037,7 +3038,9 @@ async fn respond(
             jwt,
             axum::http::Request::builder()
                 .method(method)
-                .uri(format!("/v1/verification/executions/{path}"))
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/verification/executions/{path}"
+                ))
                 .body(axum::body::Body::empty())
                 .expect("request builds"),
         )
@@ -3335,7 +3338,7 @@ async fn only_queued_verification_keeps_run_state() {
                 &jwt,
                 axum::http::Request::builder()
                     .method(axum::http::Method::POST)
-                    .uri("/v1/verification/execute")
+                    .uri("/v1/tenants/test-tenant-1/verification/execute")
                     .header(axum::http::header::CONTENT_TYPE, "application/json")
                     .body(axum::body::Body::from(
                         json!({
@@ -3378,7 +3381,9 @@ async fn only_queued_verification_keeps_run_state() {
             .oneshot_authenticated(
                 &jwt,
                 axum::http::Request::builder()
-                    .uri(format!("/v1/verification/executions/{id}"))
+                    .uri(format!(
+                        "/v1/tenants/test-tenant-1/verification/executions/{id}"
+                    ))
                     .body(axum::body::Body::empty())
                     .expect("request builds"),
             )

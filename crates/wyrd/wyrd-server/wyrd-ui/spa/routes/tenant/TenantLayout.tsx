@@ -14,7 +14,7 @@ import { Entry } from '~/components/onboarding';
 import { Button, Notice, ProblemNotice } from '~/components/ui/core';
 import { WorkspaceShell } from '../../components/WorkspaceShell';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { profileQueryOptions, selectedSessionQueryOptions } from '../../lib/queries';
+import { profileQueryOptions, queryKeys, selectedSessionQueryOptions } from '../../lib/queries';
 import {
   consumePendingProviderLogin,
   isValidTenantKey,
@@ -110,6 +110,8 @@ export default function TenantLayout({ controller }: { controller: SessionContro
       setReconciling(true);
       setReconcileProblem(null);
       try {
+        // Never join an obsolete pre-restore session prefetch when reconciling after pageshow or manual Retry.
+        await controller.queryClient.cancelQueries({ queryKey: queryKeys.session(tenantKey) });
         const queryDefaults = controller.queryClient.getDefaultOptions().queries;
         const nextSession = await controller.queryClient.fetchQuery({
           ...selectedSessionQueryOptions(tenantKey),

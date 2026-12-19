@@ -255,7 +255,7 @@ Uncommitted working tree on `spike/platform-console`. Scope: `wyrd-spec`, `wyrd-
   2. the browser cookie label;
   3. the token exchange's `tenant`;
   4. one `/auth/tenant` discovery. Concurrent callers share it, including its failure, and a failure is then discarded so the next call retries.
-- `HttpTransport` scopes only tenant product paths and never rewrites signed or absolute URLs.
+- `HttpTransport` scopes only tenant product paths and never rewrites signed or absolute URLs. The fixed GitHub App setup, OAuth callback and webhook stay unscoped, with or without a query string.
 
 **PERF-2.** Waits added or moved:
 - the route check is a memory read once the authority is warm;
@@ -268,7 +268,7 @@ Cold accounting:
 
 Two tests measure the warm path. Each runs on a bound server with its listeners connected, warms until a request issues no statement, and then captures the next request through completion:
 - `direct_execution_judges_inline_without_enqueueing` captures no routing statement and no PostgreSQL statement during execution.
-- `console_transport_controls` captures no catalog statement and exactly one Bifrost submission.
+- `console_transport_controls` measures authentication on its own through the authenticated miss. The measured query repeats only that prefix, then issues no routing or catalog statement and submits exactly once.
 
 No hot-path write was added.
 
@@ -291,6 +291,8 @@ No hot-path write was added.
 | Review fixes: `wyrd-client -E 'not test(/pg_/)'` (typed `tenant` renewal and device-grant tests, shared failed discovery) | 364/364 |
 | Review fixes: `wyrd-auth -E 'test(/cli_logins::/)'` (directory failure consumes no device code) | 5/5 |
 | Review fixes: all `pg_openapi_contract::*` (including `the_served_inventory_is_the_pre_mount_inventory_under_the_tenant_mount` against `pre_tenant_mount_operations.txt`, 286 operations served at `72a548213`), `pg_github_connection::*`, `pg_github_pull_requests::*`, `direct_execution_judges_inline_without_enqueueing`, `console_transport_controls`, `console_bearer_discovery` | 65/66 (`retained_reads_resolve_current_and_history_membership`, below) |
+| Re-check fixes: `wyrd-client --lib -E 'test(=transport::http::tests::only_tenant_product_paths_are_scoped)'` | 1/1 |
+| Re-check fixes: `wyrd-server --test integration -E 'test(=pg_principal_roles::console_refresh_resolves_its_route_before_rotating) \| test(=pg_principal_roles::console_transport_controls)'` (a refresh refused at its route lookup leaves the same token to rotate once; authentication accounted separately) and `wyrd-auth -E 'test(=cli_logins::pg_tests::an_approved_device_code_issues_exactly_once)'` | 3/3 |
 | Review fixes: `wyrd-cli --test cli -E 'test(/card_lifecycle::/) \| test(/login/)'` | 25/25 |
 | `mise run fmt:check`; `cargo clippy --locked -p wyrd-spec -p wyrd-client -p wyrd-auth -p wyrd-server -p wyrd-cli -p wyrd-mcp -p wyrd-storage -p wyrd-testing -p wyrd-sql --all-targets -- -D warnings` | clean |
 

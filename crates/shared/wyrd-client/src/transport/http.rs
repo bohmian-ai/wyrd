@@ -1260,16 +1260,24 @@ const UNSCOPED_V1: [&str; 15] = [
     "tenants",
 ];
 
+/// The GitHub `v1/` resources served at one fixed URL outside the tenant
+/// mount: the App setup and OAuth callback a browser reaches from GitHub, and
+/// the signed webhook.
+const FIXED_GITHUB: [&str; 3] = [
+    "integrations/github/setup",
+    "integrations/github/callback",
+    "integrations/github/webhook",
+];
+
 /// The resource part of `path`, a server-relative path without its leading
 /// `/`, when it names a tenant product route: a `v1/` path outside
-/// [`UNSCOPED_V1`] and the GitHub webhook. Auth, platform, health, MCP and
+/// [`UNSCOPED_V1`] and [`FIXED_GITHUB`]. Auth, platform, health, MCP and
 /// every other non-`v1` path is not a tenant route.
 fn tenant_scoped(path: &str) -> Option<&str> {
     let resource = path.strip_prefix("v1/")?;
     let first = resource.split(['/', '?']).next().unwrap_or_default();
-    let protocol = UNSCOPED_V1.contains(&first)
-        || resource == "integrations/github/webhook"
-        || resource.starts_with("integrations/github/webhook?");
+    let route = resource.split('?').next().unwrap_or_default();
+    let protocol = UNSCOPED_V1.contains(&first) || FIXED_GITHUB.contains(&route);
     (!protocol).then_some(resource)
 }
 
@@ -1399,7 +1407,22 @@ mod tests {
             ("v1/traces", None),
             ("v1/chat/completions", None),
             ("v1/files/abc", None),
+            (
+                "v1/integrations/github/connect",
+                Some("integrations/github/connect"),
+            ),
+            (
+                "v1/integrations/github/pull-requests/reviews",
+                Some("integrations/github/pull-requests/reviews"),
+            ),
             ("v1/integrations/github/webhook", None),
+            ("v1/integrations/github/setup", None),
+            (
+                "v1/integrations/github/setup?installation_id=1&state=s",
+                None,
+            ),
+            ("v1/integrations/github/callback", None),
+            ("v1/integrations/github/callback?code=c&state=s", None),
             ("v1/tenants/acme/cards/inventory", None),
             ("auth/tenant", None),
             ("platform/tenants", None),

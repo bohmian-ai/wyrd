@@ -2701,9 +2701,10 @@ async fn assert_directory_plan(server: &WyrdTestServer, lookup: &str) {
 /// On a bound server whose notification listeners are connected, the cold
 /// query discovers the route, loads the caller's authority and reads the
 /// table's catalog cut. Once a query of the same table is served from
-/// memory, the next one through the public listener, captured through its
-/// terminal frame, issues no authentication, route-selection or catalog
-/// statement and submits exactly once.
+/// memory, authentication is measured on its own through the authenticated
+/// miss. The next query through the public listener, captured through its
+/// terminal frame, repeats only that authentication cost, issues no
+/// route-selection or catalog statement, and submits exactly once.
 ///
 /// # Panics
 /// Panics when the scoped observer misses a submission or double-counts it,
@@ -2720,7 +2721,7 @@ async fn console_transport_controls() {
         "card_inventory_http",
     ]);
     let server = WyrdTestServer::start_bound().await.expect("server");
-    let listener = TransportListener::start(&server).await;
+    let mut listener = TransportListener::start(&server).await;
     let (_, jwt) = user(&server, "transport-control", &["admin"]).await;
     let client = WyrdClient::from_environment(Environment::from([
         ("WYRD_SERVER_URL", listener.origin.as_str()),
@@ -2777,10 +2778,22 @@ async fn console_transport_controls() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    // Authentication is accounted for on its own: the authenticated miss
+    // pays exactly what verifying this bearer costs, and the measured query
+    // may repeat only that prefix before routing and Oracle work.
+    while listener.paths.try_recv().is_ok() {}
+    let authentication = authentication_cost(&mut listener, &jwt, capture).await;
     let (statements, submitted) = query().await;
+    let statements: Vec<String> = statements.into_iter().map(|(_, sql)| sql).collect();
+    let (authenticated, work) = statements.split_at(authentication.len().min(statements.len()));
+    assert_eq!(
+        authenticated,
+        authentication.as_slice(),
+        "the query authenticates as the authenticated miss does"
+    );
     assert!(
-        statements.is_empty(),
-        "a warm query adds no authentication, routing or catalog statement: {statements:?}"
+        work.is_empty(),
+        "a warm query adds no routing or catalog statement: {work:?}"
     );
     assert_eq!(submitted, 1, "the warm query submits exactly once");
     for _ in 0..2 {
@@ -2789,6 +2802,133 @@ async fn console_transport_controls() {
     assert_eq!(capture.take_submissions(), 2);
     assert_eq!(capture.take_submissions(), 0);
     listener.shutdown().await;
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// A refresh whose tenant route cannot be resolved rotates nothing.
+///
+/// A local User signs in through the CLI device login. A replica with a
+/// cold authority then refreshes while the tenant directory read finds no
+/// entry, which refuses the refresh after the rotation runs but before it
+/// commits. Once the directory answers, the same refresh token rotates once
+/// and names the tenant, and replaying it afterwards is refused.
+///
+/// # Panics
+/// Panics when the refused refresh spends the token or the retry does not
+/// rotate it.
+#[tokio::test(flavor = "multi_thread")]
+async fn console_refresh_resolves_its_route_before_rotating() {
+    use wyrd_testing::human_login::{FIXTURE_TENANT_SLUG, HumanSso};
+
+    let server = WyrdTestServer::start_bound().await.expect("server");
+    let admin = server
+        .bootstrap_service("refresh-admin", &["admin"])
+        .await
+        .expect("admin bootstraps");
+    let admin = server
+        .exchange_api_key(admin.api_key().expect("admin key"))
+        .await
+        .expect("admin key exchanges");
+    let password = "refresh harbor lantern";
+    let created = server
+        .oneshot_authenticated(
+            &admin,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/v1/tenants/{FIXTURE_TENANT_SLUG}/principals/users"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&wyrd_spec::auth::CreateUserRequest {
+                        username: "refresher".to_owned(),
+                        password: wyrd_spec::auth::SecretBearer::new(password.to_owned()),
+                        assignments: vec![wyrd_spec::auth::ScopedRoleAssignment::tenant("viewer")],
+                    })
+                    .expect("request serializes"),
+                ))
+                .expect("request builds"),
+        )
+        .await
+        .expect("user creation answers");
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let grant = HumanSso::new(server.base_url().expect("bound server has a URL"))
+        .local_cli_login(FIXTURE_TENANT_SLUG, "refresher", password)
+        .await;
+    let original = grant
+        .refresh_token
+        .expect("a human login carries a refresh token");
+    let replica = server
+        .start_replica(WyrdTestServer::builder())
+        .await
+        .expect("replica starts");
+    let refresh = |token: String| {
+        let replica = &replica;
+        async move {
+            let response = replica
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/auth/token")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "grant_type=refresh_token&client_id=wyrd-cli&refresh_token={token}"
+                        )))
+                        .expect("request builds"),
+                )
+                .await
+                .expect("token endpoint answers");
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body collects");
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).expect("JSON body"),
+            )
+        }
+    };
+    // The outage hides the tenant from the operator login's directory read
+    // only. Credential admission runs as a definer function under the app
+    // login, so the refresh is still admitted and fails at its route lookup.
+    let outage = |statement: &'static str| {
+        let server = &server;
+        async move {
+            sqlx::query(statement)
+                .execute(
+                    &server
+                        .pg_fixture()
+                        .superuser_pool()
+                        .expect("superuser pool"),
+                )
+                .await
+                .expect("directory outage changes");
+        }
+    };
+
+    outage(
+        "CREATE POLICY route_outage ON platform.tenants AS RESTRICTIVE \
+         USING (session_user <> 'wyrd_platform')",
+    )
+    .await;
+    let (status, refused) = refresh(original.expose().to_owned()).await;
+    outage("DROP POLICY route_outage ON platform.tenants").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(
+        refused["code"], "WYRD_PERMISSION_401_UNAUTHENTICATED",
+        "the route lookup refuses, not the rotation: {refused}"
+    );
+
+    let (status, rotated) = refresh(original.expose().to_owned()).await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["tenant"], FIXTURE_TENANT_SLUG);
+    let successor = rotated["refresh_token"].as_str().expect("rotated token");
+    assert_ne!(successor, original.expose(), "the retry rotates the token");
+
+    let (status, replayed) = refresh(original.expose().to_owned()).await;
+    assert_ne!(status, StatusCode::OK, "{replayed}");
+
+    replica.shutdown().await.expect("replica shuts down");
     server.shutdown().await.expect("server shuts down");
 }
 

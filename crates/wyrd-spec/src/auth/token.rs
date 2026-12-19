@@ -135,6 +135,17 @@ pub struct TokenResponse {
     pub tenant: Option<TenantSlug>,
 }
 
+/// The gRPC metadata key carrying the route key a caller explicitly selected
+/// beside an already-issued access token on native Bifrost ingest.
+///
+/// HTTP names that key in the `/v1/tenants/{tenantKey}` path; native gRPC
+/// has no path to name it in, so the client sends it here instead. Like the
+/// path key it selects nothing: the server compares it with the verified
+/// token's own tenant route key and refuses a mismatch before accepting any
+/// data. Sent only for an explicit selection; without it the token's tenant
+/// is used as is and no route is resolved.
+pub const TENANT_ROUTE_HEADER: &str = "x-wyrd-tenant";
+
 /// `GET /auth/tenant`: the route key of the tenant a presented access token
 /// belongs to, for a client that holds only an already-issued token.
 ///

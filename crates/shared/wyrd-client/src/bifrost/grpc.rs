@@ -257,8 +257,8 @@ impl BifrostGrpcTransport {
     }
 
     /// Attaches the bearer token, the middleware's workload root when it has
-    /// one, `wyrd-request-id`, and the caller's W3C trace context to one
-    /// attempt.
+    /// one, the explicitly selected tenant route key when there is one,
+    /// `wyrd-request-id`, and the caller's W3C trace context to one attempt.
     ///
     /// A supplied `request_id` is forwarded unchanged through the shared
     /// [`crate::auth::AuthMiddleware::request_id`]; otherwise one is minted.
@@ -297,6 +297,17 @@ impl BifrostGrpcTransport {
             request
                 .metadata_mut()
                 .insert(wyrd_spec::auth::WORKLOAD_UID_HEADER, uid);
+        }
+        if let Some(route) = self.connection.auth().selected_route() {
+            let route =
+                MetadataValue::try_from(route.as_str()).map_err(|_| WyrdError::Internal {
+                    message: "bifrost tenant route key cannot be represented as gRPC metadata"
+                        .to_owned(),
+                    details: serde_json::json!({}),
+                })?;
+            request
+                .metadata_mut()
+                .insert(wyrd_spec::auth::TENANT_ROUTE_HEADER, route);
         }
         if let Some(environment) = self.connection.auth().deployment_environment() {
             let environment =

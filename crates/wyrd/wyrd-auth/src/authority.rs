@@ -19,11 +19,14 @@
 //! confirmation. Requests never renew it.
 //!
 //! Beside each tenant's authority the cache keeps the tenant's route key, the
-//! slug its `/v1/tenants/{tenantKey}` paths name. The first authority load of
-//! a tenant resolves it from the tenant directory in that load's shared
-//! flight, and it survives later reloads, since a tenant's slug never
-//! changes. The key only ever refuses a request naming another workspace:
-//! every grant still comes from the verified tenant id, never from a name.
+//! slug its `/v1/tenants/{tenantKey}` paths name. Only a caller that needs the
+//! key resolves it, through [`AuthorityCache::route`]: one shared directory
+//! read per tenant, after which it survives later reloads, since a tenant's
+//! slug never changes. Loading authority never reads the directory, so a
+//! caller with no route to check (a provider gateway call, native ingest
+//! without a selected workspace) waits on the grant load alone. The key only
+//! ever refuses a request naming another workspace: every grant still comes
+//! from the verified tenant id, never from a name.
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
@@ -783,19 +786,10 @@ impl AuthorityCache {
                 .map_err(|_| WyrdError::authorization_unavailable("reload_failed"))?;
             let snapshot = TenantAuthority::load(&mut conn).await;
             drop(conn.commit().await);
-            let snapshot = snapshot.map_err(|error| {
+            snapshot.map_err(|error| {
                 tracing::warn!(%tenant, %error, "authority reload failed");
                 WyrdError::authorization_unavailable("reload_failed")
-            })?;
-            // The tenant's first load also binds its route key, so a warm
-            // request never reads the directory. Authority does not depend on
-            // the key: a failed read leaves it unbound for `route` to retry.
-            if self.bound_route(tenant).is_none()
-                && let Err(error) = self.resolve_route(postgres, tenant).await
-            {
-                tracing::warn!(%tenant, %error, "tenant route key unresolved");
-            }
-            Ok(snapshot)
+            })
         })
         .await
     }
@@ -901,9 +895,11 @@ impl AuthorityCache {
     /// The route key of `tenant`, a verified tenant id: memory once bound,
     /// otherwise one directory read through [`Self::resolve_route`].
     ///
-    /// A tenant's first authority load binds the key, so a warm request
-    /// costs no statement. The key selects nothing: a caller compares it with
-    /// the route a request names and refuses a mismatch.
+    /// The first call for a tenant reads the directory once, shared with
+    /// concurrent callers; every later call costs no statement. Authority
+    /// loads never bind it, so only a caller that needs the key waits for it.
+    /// The key selects nothing: a caller compares it with the route a request
+    /// names and refuses a mismatch.
     ///
     /// # Errors
     /// The errors of [`Self::resolve_route`].

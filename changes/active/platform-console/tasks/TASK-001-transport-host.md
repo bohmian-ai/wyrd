@@ -395,3 +395,33 @@ The whole-module server run first measured 100/108. `console_refresh_resolves_it
 - later-task acceptance `console_permission_catalog`, `console_delivery_permissions` and `console_overview_owner_costs`;
 - MCP catalog drift (`verification.execute` absent) in `bifrost_targets_refuse_all_verifier_work`, `direct_target_runs_only_direct_work` and `worker_target_runs_only_queued_work`;
 - `local_publication_downloads_redeem_under_verifier_read` from another packet.
+
+## Remediation evidence · TASK-001-R1 Rust core (Worker 1)
+
+Uncommitted working tree on `spike/platform-console` over `4c3a7b885`. Scope: `wyrd-spec`, `wyrd-client`, `wyrd-auth`, `wyrd-server`, `wyrd-testing`. No migration, no `architecture/` edit.
+
+| Finding | Owner changed | Closure test(s) |
+|---|---|---|
+| FIND-001-2 | `http/router.rs::apply_protected_edge` applies `private_responses` outermost (handler policy kept by `or_insert`) | `pg_router_smoke::console_private_responses` (operator `/platform/tenants` 200 no-store; refused platform request keeps its problem body + no-store; 413 early refusal no-store; inventory/query/download kept; `/healthz`, `/openapi.json` no cache-control) |
+| FIND-001-3 | `wyrd-spec::auth::TENANT_ROUTE_HEADER`; `wyrd-client` gRPC sends the selected route; `grpc/mod.rs::require_selected_route` compares it with the bearer's route before Gate | `write_read::native_ingest_checks_the_selected_workspace` (A/A acked, A/B `WYRD_SPEC_404_NOT_FOUND` with zero rows, A/none acked; zero HTTP contacts) |
+| FIND-001-4 | `credentials_file.rs` persists `access_origin` + `access_tenant` with the token; `auth.rs::route` re-exchanges once on a discovery 401 for API key / workload / delegated credentials | `auth::tests::{disk_cache_writes_token_beside_its_api_key, refused_restored_token_reexchanges_once, refused_replacement_issues_no_product_request, discovery_outage_does_not_reexchange, refused_bare_bearer_does_not_exchange, concurrent_failed_discovery_is_shared_then_retried}` |
+| FIND-001-5 | `AuthorityCache::reload` no longer resolves the route; `/mcp` binds it best-effort (`bind_tenant_route`); native admission runs in `grpc.native.admission` | `pg_principal_roles::console_cold_authority_routes_only_its_consumers` (cold gateway: authority load, 0 directory; 3 concurrent first scoped: 1 directory; warm: auth + handler only, 0 submissions); `write_read::cold_native_ingest_reads_no_directory` (restarted pod: authority load + write path, 0 directory, route unbound); `console_known_workspace` now pins one binding statement then zero; rows 5–7 remain `console_bearer_discovery`, `console_machine_grant`, `console_refresh_resolves_its_route_before_rotating` |
+| FIND-001-8 | none | `pg_verification_routes::scoped_callers_finish_while_recording_is_held` (3 s WAL sync hold: control pending after half the hold; verdict and scoped Oracle count return inside it with outbox pending; release settles, result counted, both decisions retained). Warm zero SQL: `direct_execution_judges_inline_without_enqueueing`, `console_transport_controls` |
+| FIND-001-9 | none (not a routing fault) | Original fails only at the `definition` actor (`cards:read` on the subject reads the publication: 200, expected 404), the TASK-002 split. `local_publication_downloads_follow_the_tenant_route` runs the same path without that actor: scoped plan URLs, nested file, exact bytes, sibling/other-Card/neither refusals |
+| FIND-001-10 | `TransportListener` holds only `/auth/tenant` and reports exact body + no-store | `pg_principal_roles::console_restricted_bifrost_bearer` (one discovery `{"tenant": …}` no-store before the query; count 0; repeat adds none; Cards read refused `WYRD_AUTH_401*` through the transport's one replay, no exchange) |
+
+Mutation check: reverting the private layer, the selected-route check, or restoring bind-on-authorize fails `console_private_responses`, `native_ingest_checks_the_selected_workspace`, `console_cold_authority_routes_only_its_consumers` and `cold_native_ingest_reads_no_directory` respectively; restored afterwards.
+
+**Wait accounting.** Removed: the directory read after a cold authority load, for unscoped gateway, native ingest and every other caller that never names a route. Moved: that one shared, indexed operator read now runs on the first route consumer per process and tenant (scoped HTTP, `/mcp`, native ingest with an explicit selection, grants and renewals), the sanctioned cache-miss statement. No Scribe, object-storage or Vault wait is added.
+
+| Command (all through `scripts/postgres/with-test-postgres.sh` + `db:migrate:all:inner` except the client lib) | Result |
+|---|---|
+| `cargo nextest run -p wyrd-client --lib` | 330/330 |
+| `cargo nextest run -p wyrd-auth --run-ignored=all` | 146/146 |
+| `-p wyrd-server --test integration --run-ignored=all -E 'test(/^pg_router_smoke::/) \| test(/^pg_principal_roles::/) \| test(/^pg_verification_routes::/) \| test(/^pg_openapi_contract::/)'` | 120/129 |
+| `WYRD_PUBLIC_URL=https://console.example.test:8443 … -E 'test(=pg_router_smoke::console_configured_origin)'` | 1/1 |
+| `-p wyrd-testing --test scribe -P journey --run-ignored=all -E 'test(/^write_read::/)'` | 11/11 |
+| `-p wyrd-mcp --test mcp -P journey`, the three named journeys + `verification::pg_tests::file_inputs_use_shared_uploads` | 4/4 |
+| `mise run fmt:check`; `cargo clippy --locked -p wyrd-spec -p wyrd-client -p wyrd-auth -p wyrd-server -p wyrd-testing --all-targets -- -D warnings`; `git diff --check` | clean |
+
+The 9 server failures are the recorded non-TASK-001 set: `console_permission_catalog`, `console_delivery_permissions` (no `/access/permissions`, TASK-002/005), `console_overview_owner_costs` (later task), `console_deep_link` (SPA), `local_publication_downloads_redeem_under_verifier_read` (TASK-002 split, above), MCP catalog drift (`unknown Wyrd MCP tool: verification.execute`) in `bifrost_targets_refuse_all_verifier_work`, `direct_target_runs_only_direct_work`, `worker_target_runs_only_queued_work`, and `console_configured_origin` without its `WYRD_PUBLIC_URL` wrapper (passes with it).

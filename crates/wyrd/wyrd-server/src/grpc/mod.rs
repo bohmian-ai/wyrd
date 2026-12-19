@@ -30,9 +30,11 @@ use std::task::{Context, Poll};
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, BodyStream, StreamBody};
 use tower::Service;
+use tracing::Instrument as _;
 use vala_bifrost_redux::gate::IngestError;
 use vala_bifrost_redux::gate::auth::{ResolvedCaller, extract_bearer};
 use wyrd_auth_verify::VerifiedToken;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_tonic::error::wyrd_error_to_status;
 use wyrd_tonic::tonic::Status;
@@ -371,6 +373,56 @@ async fn authorize_bearer(
     .into_verified())
 }
 
+/// Refuse a native request whose explicitly selected tenant route key is not
+/// `verified`'s own, before Gate accepts any of its data.
+///
+/// The gRPC counterpart of the HTTP tenant route check: the client sends the
+/// key it selected beside an issued token on
+/// [`TENANT_ROUTE_HEADER`](wyrd_spec::auth::TENANT_ROUTE_HEADER), and the
+/// key selects nothing; it is only compared with the verified tenant's route
+/// key from the authority cache, so a warm request reads nothing and a cold
+/// one reads the directory once, shared. A request that selected no key is
+/// admitted as its token's tenant without resolving any route.
+///
+/// # Errors
+/// Returns the `NOT_FOUND` status the HTTP check answers for a repeated,
+/// unreadable or mismatched key, and the status of a failed directory read,
+/// so the request fails closed.
+async fn require_selected_route(
+    state: &AppState,
+    headers: &wyrd_tonic::tonic::codegen::http::HeaderMap,
+    verified: &VerifiedToken,
+) -> Result<(), Status> {
+    let mut selected = headers.get_all(wyrd_spec::auth::TENANT_ROUTE_HEADER).iter();
+    let Some(first) = selected.next() else {
+        return Ok(());
+    };
+    let mismatch = || {
+        wyrd_error_to_status(
+            WyrdError::NotFound {
+                message: "Wyrd route not found".to_owned(),
+                details: serde_json::json!({ "reason": "tenant_mismatch" }),
+            },
+            None,
+        )
+    };
+    let key = first.to_str().map_err(|_| mismatch())?;
+    if selected.next().is_some() {
+        return Err(mismatch());
+    }
+    let route = state
+        .auth
+        .authority
+        .route(state.postgres.wyrd(), verified.principal.tenant_id)
+        .await
+        .map_err(|error| wyrd_error_to_status(error, None))?;
+    if route.as_str() == key {
+        Ok(())
+    } else {
+        Err(mismatch())
+    }
+}
+
 /// Native ingest's server-owned authorization and workload-root selection,
 /// run before Gate.
 ///
@@ -378,8 +430,11 @@ async fn authorize_bearer(
 /// every bearer request is verified, given its caller's current authority,
 /// and narrowed to any `x-wyrd-workload-uid` root here through
 /// [`authorize_bearer`]; Gate admits the result as a [`ResolvedCaller`] under
-/// its own readiness, frame, and permission rules. A refused bearer never
-/// reaches Gate. A request with no bearer or a malformed selector reaches
+/// its own readiness, frame, and permission rules. A tenant route key the
+/// client explicitly selected must be the bearer's own
+/// ([`require_selected_route`]). Admission runs in the
+/// `grpc.native.admission` span, so its statements are attributed to it. A
+/// refused bearer or selection never reaches Gate. A request with no bearer or a malformed selector reaches
 /// Gate unchanged and is refused there.
 #[derive(Clone)]
 struct NativeRootSelection<S> {
@@ -427,7 +482,14 @@ where
                 && let Ok(root) = selector
             {
                 let metadata = MetadataMap::from_headers(headers.clone());
-                match authorize_bearer(&state, &metadata, root.as_ref()).await {
+                let admitted = async {
+                    let verified = authorize_bearer(&state, &metadata, root.as_ref()).await?;
+                    require_selected_route(&state, headers, &verified).await?;
+                    Ok::<_, Status>(verified)
+                }
+                .instrument(tracing::info_span!("grpc.native.admission"))
+                .await;
+                match admitted {
                     Ok(verified) => {
                         request.extensions_mut().insert(ResolvedCaller(verified));
                     }

@@ -44,7 +44,7 @@ use crate::components::usage::usage_router;
 use crate::components::verification::verification_router;
 use crate::http::error::WyrdErrorResponse;
 use crate::http::middleware::authenticate::{
-    private_responses, require_authenticated, require_bifrost_authenticated,
+    bind_tenant_route, private_responses, require_authenticated, require_bifrost_authenticated,
     require_otlp_authenticated, require_tenant_authenticated, require_tenant_route,
 };
 use crate::http::openapi::{
@@ -64,9 +64,7 @@ pub fn build_router(state: AppState) -> Router {
         crate::http::error::wyrd_panic_response,
     ));
 
-    // Sign-in answers, redirects and refusals belong to one browser or client,
-    // so they are private exactly as `/v1` responses are.
-    let auth_routes = auth_router().layer(middleware::from_fn(private_responses));
+    let auth_routes = auth_router();
 
     // Default-deny: authentication is a property of the whole /v1 nest, not any
     // single handler. Each route group carries the verification layer for its
@@ -141,9 +139,7 @@ pub fn build_router(state: AppState) -> Router {
         .collect();
     // GitHub's webhook authenticates by its delivery signature, verified by
     // the handler before anything is read or routed. It and OTLP are protocol
-    // surfaces, so they stay outside the tenant mount. Every /v1 response,
-    // refusals and misses included, is private: `private_responses` marks it
-    // no-store unless its handler already chose a cache policy.
+    // surfaces, so they stay outside the tenant mount.
     let v1_group = OpenApiRouter::new()
         .nest(
             TENANT_MOUNT.trim_start_matches("/v1"),
@@ -152,8 +148,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(github_setup_group)
         .merge(github_webhook_router())
         .merge(otlp_group)
-        .fallback(v1_not_found)
-        .layer(middleware::from_fn(private_responses));
+        .fallback(v1_not_found);
 
     // One MCP endpoint on the one public listener. It sits inside the same
     // protected edge as `/v1` — request-id, panic capture, load-shed,
@@ -167,6 +162,10 @@ pub fn build_router(state: AppState) -> Router {
     // ordinary miss rather than an authentication challenge.
     let mcp_route = Router::new()
         .route_service("/mcp", crate::mcp::mcp_service(&state))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            bind_tenant_route,
+        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_authenticated,
@@ -343,9 +342,9 @@ fn record_response(response: &axum::response::Response, latency: std::time::Dura
     DefaultOnResponse::default().on_response(response, latency, span);
 }
 
-/// Apply the core protective edge stack to `router`: request-id propagation,
-/// panic→`WyrdError` capture, tower error mapping, load-shed, concurrency,
-/// timeout, and body limit. This is exactly what wraps core `/v1`; it is reused
+/// Apply the core protective edge stack to `router`: private caching,
+/// request-id propagation, panic→`WyrdError` capture, tower error mapping,
+/// load-shed, concurrency, timeout, and body limit. This is exactly what wraps core `/v1`; it is reused
 /// by `WyrdServer::merge_http_protected` so enterprise write routes get an
 /// identical edge. Does NOT add authentication — callers layer
 /// `require_authenticated` themselves (core does it on `v1_group`;
@@ -356,7 +355,14 @@ fn record_response(response: &axum::response::Response, latency: std::time::Dura
 /// their configuration from `state: &AppState`; the router's state parameter
 /// `S` is independent and unchanged.
 ///
+/// Every response behind this edge is private to its caller — platform,
+/// sign-in, `/v1`, MCP and gateway answers, and the edge's own refusals
+/// (load-shed, timeout, body limit, panic) — so `private_responses` marks it
+/// `Cache-Control: no-store` unless its handler already chose a policy.
+/// Public resources (`/healthz`, `/readyz`, `/openapi.json`) sit outside it.
+///
 /// Full request traversal (outermost → innermost):
+///   0. private_responses — `no-store` on every response that has no policy
 ///   1. attach_request_id — mints/propagates ID; injects instance into errors
 ///   2. CatchPanic — converts panics to 500 before they escape the stack
 ///   3. HandleErrorLayer — maps BoxError (Elapsed, Overloaded) → HTTP response
@@ -411,6 +417,7 @@ where
             state.clone(),
             crate::http::middleware::request_id::attach_request_id,
         ))
+        .layer(middleware::from_fn(private_responses))
 }
 
 /// Answer an unmatched `/v1` path with `404` — but only for an authenticated

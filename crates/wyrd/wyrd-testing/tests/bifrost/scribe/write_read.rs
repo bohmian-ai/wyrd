@@ -21,8 +21,8 @@ use wyrd_testing::bifrost::{
 };
 
 use super::support::{
-    append_values, endpoint_client, published_rows, register_table, sorted_values,
-    start_scribe_server, tenant_client, tenant_key, unique_table,
+    append_values, endpoint_client, published_rows, read_values, register_table, sorted_values,
+    start_scribe_server, tenant_client, tenant_key, unique_table, value_schema,
 };
 
 /// The complete client-to-server Scribe contract, end to end.
@@ -2167,5 +2167,241 @@ async fn learned_layout_evolution_preserves_published_evidence() {
             .is_empty(),
         "another tenant reads none of the rows"
     );
+    server.shutdown().await.expect("the server drains cleanly");
+}
+
+/// A workspace selected beside an issued bearer is checked on native ingest
+/// before any data is accepted, even through a table configuration resolved
+/// earlier, so no HTTP describe stands in for the check.
+///
+/// A Service in workspace A registers a table, and its resolved
+/// configuration is reused by three bearer clients holding A's token: one
+/// selecting A, one selecting another live workspace B, and one selecting
+/// none. Their HTTP base is a recorder that answers nothing, so every
+/// observation is the native gRPC path alone: no describe, no `/auth/tenant`
+/// discovery, and no other endpoint is ever contacted. The A and unselected
+/// appends are acknowledged and read back exactly; B's is refused with the
+/// HTTP route check's `404` and retains no row.
+///
+/// # Panics
+///
+/// Panics when a matching append is refused, the conflicting append is
+/// accepted or leaves a row, the refusal is not the tenant mismatch, or any
+/// client contacts its HTTP base.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn native_ingest_checks_the_selected_workspace() {
+    use wyrd_client::Bifrost;
+    use wyrd_client::bifrost::{BifrostOptions, Correlation, TableConfig};
+
+    let server = start_scribe_server().await;
+    let slug = server.pg_fixture().tenant_slug().to_owned();
+    let other = format!(
+        "selected-{}",
+        &uuid::Uuid::now_v7().simple().to_string()[24..]
+    );
+    server.seed_tenant(&other).await.expect("second workspace");
+    let key = tenant_key(&server, server.data_tenant_id()).await;
+    let owner = endpoint_client(&server, &key);
+    let fqn = format!("bifrost.datasets.{}", unique_table("selection"));
+    let registered = Bifrost::connect_with(
+        &owner,
+        BifrostOptions {
+            table: Some(TableConfig::from_arrow(&fqn, value_schema()).expect("declared table")),
+            ..BifrostOptions::default()
+        },
+    )
+    .await
+    .expect("the owner connects");
+    registered.register().await.expect("register the table");
+    let resolved = registered.table().expect("the registered configuration");
+    assert!(resolved.resolved().is_some(), "registration resolved it");
+    let bearer = server.exchange_api_key(&key).await.expect("A's bearer");
+
+    let recorder = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("HTTP recorder");
+    let unused_http = format!("http://{}", recorder.local_addr().expect("address"));
+    let contacted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&contacted);
+    let recording = tokio::spawn(async move {
+        while recorder.accept().await.is_ok() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let append = async |selected: Option<&str>, values: &[i64]| {
+        let client = wyrd_client::WyrdClient::with_config(ClientConfig {
+            grpc: GrpcConfig {
+                endpoint: server.grpc_url().expect("bound gRPC URL"),
+                connect_retries: 0,
+                ..GrpcConfig::default()
+            },
+            http: HttpConfig {
+                base_url: unused_http.clone(),
+                ..HttpConfig::default()
+            },
+            credential: Some(secrecy::SecretString::from(bearer.clone())),
+            tenant: selected.map(str::to_owned),
+            ..ClientConfig::default()
+        })
+        .expect("bearer client");
+        let writer = Bifrost::connect_with(&client, BifrostOptions::default())
+            .await
+            .expect("the bearer connects");
+        writer.use_table(resolved.clone());
+        for value in values {
+            writer
+                .insert(
+                    format!(r#"{{"value": {value}}}"#).into_bytes(),
+                    Correlation::default(),
+                )
+                .expect("queued");
+        }
+        let outcome = writer.flush().await;
+        drop(writer.shutdown().await);
+        outcome
+    };
+
+    append(Some(&slug), &[11, 12])
+        .await
+        .expect("the bearer's own workspace is acknowledged");
+    let refused = append(Some(&other), &[21, 22])
+        .await
+        .expect_err("another workspace is refused");
+    let refused = wyrd_spec::error::WyrdError::from(&refused);
+    assert_eq!(refused.code(), "WYRD_SPEC_404_NOT_FOUND", "{refused:?}");
+    append(None, &[31])
+        .await
+        .expect("an unselected bearer keeps its own workspace");
+
+    assert_eq!(
+        contacted.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "native ingest made no HTTP describe, discovery, or other probe"
+    );
+    recording.abort();
+    let mut values = read_values(&owner, &fqn).await;
+    values.sort_unstable();
+    assert_eq!(
+        values,
+        vec![11, 12, 31],
+        "only the accepted rows are retained"
+    );
+    server.shutdown().await.expect("the server drains cleanly");
+}
+
+/// Native ingest without a workspace selection never waits on the tenant
+/// directory, even when its caller's authority is cold.
+///
+/// A table is registered, then the pod restarts, so its authority and route
+/// state are empty. A User signed in through the production login grant
+/// appends with no selection. Its admission loads the tenant's authority,
+/// its append is acknowledged through the write path, and no statement in
+/// either reads `platform.tenants`; the route stays unbound in memory. The
+/// row reads back exactly.
+///
+/// # Panics
+///
+/// Panics when the restarted pod is not cold, the append is refused, the
+/// authorization or append work is not observed, a directory statement is
+/// issued, or the row does not read back.
+#[tokio::test]
+#[ignore = "requires Postgres and object storage"]
+async fn cold_native_ingest_reads_no_directory() {
+    use wyrd_client::Bifrost;
+    use wyrd_client::bifrost::{BifrostOptions, Correlation, TableConfig};
+    use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
+
+    let capture = StatementCapture::installed(&["grpc.native.admission", "bifrost.gate.write"]);
+    let server = start_scribe_server().await;
+    let tenant = server.data_tenant_id();
+    let key = tenant_key(&server, tenant).await;
+    let owner = endpoint_client(&server, &key);
+    let fqn = format!("bifrost.datasets.{}", unique_table("cold_native"));
+    let registered = Bifrost::connect_with(
+        &owner,
+        BifrostOptions {
+            table: Some(TableConfig::from_arrow(&fqn, value_schema()).expect("declared table")),
+            ..BifrostOptions::default()
+        },
+    )
+    .await
+    .expect("the owner connects");
+    registered.register().await.expect("register the table");
+    let resolved = registered.table().expect("the registered configuration");
+
+    let server = server
+        .restart_bound(WyrdTestServer::builder())
+        .await
+        .expect("the pod restarts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("cold-native", &["admin"])
+        .await
+        .expect("a signed-in User")
+    else {
+        panic!("user bootstrap returned a machine principal");
+    };
+    let authority = &server.state().auth.authority;
+    assert!(authority.cached(tenant).is_none(), "authority starts cold");
+    assert!(
+        authority.bound_route(tenant).is_none(),
+        "route starts unbound"
+    );
+    capture.take();
+
+    let client = wyrd_client::WyrdClient::with_config(ClientConfig {
+        grpc: GrpcConfig {
+            endpoint: server.grpc_url().expect("bound gRPC URL"),
+            connect_retries: 0,
+            ..GrpcConfig::default()
+        },
+        http: HttpConfig {
+            base_url: server.base_url().expect("bound HTTP URL").to_owned(),
+            ..HttpConfig::default()
+        },
+        credential: Some(secrecy::SecretString::from(jwt)),
+        ..ClientConfig::default()
+    })
+    .expect("bearer client");
+    let writer = Bifrost::connect_with(&client, BifrostOptions::default())
+        .await
+        .expect("the bearer connects");
+    writer.use_table(resolved);
+    writer
+        .insert(br#"{"value": 41}"#.to_vec(), Correlation::default())
+        .expect("queued");
+    writer
+        .flush()
+        .await
+        .expect("the cold append is acknowledged");
+    drop(writer.shutdown().await);
+
+    let statements = capture.take();
+    assert!(
+        statements
+            .iter()
+            .any(|(span, sql)| span == "grpc.native.admission"
+                && sql.contains("auth_authorization_revisions")),
+        "admission loads the cold authority: {statements:?}"
+    );
+    assert!(
+        statements
+            .iter()
+            .any(|(span, _)| span == "bifrost.gate.write"),
+        "the append coordinates through the write path: {statements:?}"
+    );
+    assert!(
+        !statements
+            .iter()
+            .any(|(_, sql)| sql.contains("platform.tenants")),
+        "no route-directory statement: {statements:?}"
+    );
+    assert!(
+        authority.bound_route(tenant).is_none(),
+        "no route was resolved"
+    );
+    let reader = endpoint_client(&server, &key);
+    assert_eq!(read_values(&reader, &fqn).await, vec![41]);
     server.shutdown().await.expect("the server drains cleanly");
 }

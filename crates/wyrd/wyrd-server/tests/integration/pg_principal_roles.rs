@@ -2278,8 +2278,11 @@ struct TransportListener {
     origin: String,
     /// Request paths in arrival order, without credentials or query strings.
     paths: tokio::sync::mpsc::UnboundedReceiver<String>,
-    /// Completion of a non-product request, with no token or response body retained.
-    responses: tokio::sync::mpsc::UnboundedReceiver<(StatusCode, bool, bool)>,
+    /// Completion of a discovery request, with no token or response body
+    /// retained: its status, whether it carried the expected bearer, whether
+    /// its body is exactly the expected route key, and whether it is
+    /// `no-store`.
+    responses: tokio::sync::mpsc::UnboundedReceiver<(StatusCode, bool, bool, bool)>,
     /// Release a discovery reply after checking for premature product requests.
     release: std::sync::Arc<tokio::sync::Notify>,
     /// Signal graceful shutdown.
@@ -2297,7 +2300,8 @@ impl TransportListener {
         Self::observe(server, None).await
     }
 
-    /// Hold a real authenticated response when a bearer and workspace are supplied.
+    /// Hold each real `/auth/tenant` response when a bearer and workspace are
+    /// supplied, until its `release` is notified.
     ///
     /// # Panics
     /// Panics if the listener cannot bind.
@@ -2327,9 +2331,7 @@ impl TransportListener {
                     } else {
                         tracing::info_span!("transport.lookup")
                     };
-                    let check = expected.filter(|_| {
-                        !path.ends_with("/cards/inventory") && path != "/v1/transport-control"
-                    });
+                    let check = expected.filter(|_| path == "/auth/tenant");
                     let authenticated = check.as_ref().is_some_and(|(token, _)| {
                         request
                             .headers()
@@ -2345,10 +2347,14 @@ impl TransportListener {
                     let bytes = to_bytes(body, 1 << 20)
                         .await
                         .expect("bounded identity response");
-                    let workspace =
-                        serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v["tenant"] == slug);
+                    let workspace = serde_json::from_slice::<Value>(&bytes)
+                        .is_ok_and(|v| v == json!({ "tenant": slug }));
+                    let private = parts
+                        .headers
+                        .get(header::CACHE_CONTROL)
+                        .is_some_and(|v| v == "no-store");
                     completed
-                        .send((parts.status, authenticated, workspace))
+                        .send((parts.status, authenticated, workspace, private))
                         .expect("observer");
                     gate.notified().await;
                     axum::response::Response::from_parts(parts, Body::from(bytes))
@@ -2463,7 +2469,7 @@ async fn console_bearer_discovery() {
             tokio::pin!(reads);
             tokio::select! {
                 () = &mut reads => panic!("product completed before discovery"),
-                reply = listener.responses.recv() => assert_eq!(reply, Some((StatusCode::OK,true,true))),
+                reply = listener.responses.recv() => assert_eq!(reply, Some((StatusCode::OK,true,true,true))),
                 () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no identity response"),
             }
             let first = listener.paths.try_recv().expect("identity read");
@@ -2805,6 +2811,102 @@ async fn console_transport_controls() {
     server.shutdown().await.expect("server shuts down");
 }
 
+/// Cold authority waits on the tenant directory only for a caller that needs
+/// the route.
+///
+/// On a fresh server a signed-in User's first gateway call, which names no
+/// route, loads the tenant's authority and reads no directory row. Three
+/// simultaneous first scoped reads then bind the route through one shared
+/// directory read, and a warm scoped read repeats only the measured
+/// authentication cost and the inventory handler's work, with no routing
+/// statement and no Bifrost submission.
+///
+/// # Panics
+/// Panics when the gateway call reads the directory or binds the route, the
+/// first scoped reads issue other than one directory read, or the warm read
+/// issues routing work.
+#[tokio::test]
+async fn console_cold_authority_routes_only_its_consumers() {
+    let capture = wyrd_testing::StatementCapture::installed(&[
+        "transport.lookup",
+        "transport.product",
+        "card_inventory_http",
+    ]);
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let tenant = server.data_tenant_id();
+    let slug = server.pg_fixture().tenant_slug();
+    let (_, jwt) = user(&server, "cold-route", &["admin"]).await;
+    let authority = &server.state().auth.authority;
+    assert!(authority.cached(tenant).is_none(), "authority starts cold");
+    assert!(
+        authority.bound_route(tenant).is_none(),
+        "route starts unbound"
+    );
+    let mut listener = TransportListener::start(&server).await;
+    let client = reqwest::Client::new();
+    capture.take();
+
+    let models = client
+        .get(format!("{}/v1/models", listener.origin))
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .expect("gateway call");
+    assert_eq!(models.status(), StatusCode::OK);
+    let gateway = capture.take();
+    assert!(
+        gateway
+            .iter()
+            .any(|(_, sql)| sql.contains("auth_authorization_revisions")),
+        "the cold gateway call loads authority: {gateway:?}"
+    );
+    assert!(
+        !gateway
+            .iter()
+            .any(|(_, sql)| sql.contains("platform.tenants")),
+        "the gateway call reads no directory row: {gateway:?}"
+    );
+    assert!(
+        authority.bound_route(tenant).is_none(),
+        "no route was bound"
+    );
+
+    let scoped = format!("{}/v1/tenants/{slug}/cards/inventory", listener.origin);
+    let read = || async {
+        let response = client
+            .get(&scoped)
+            .header("x-wyrd-access-token", format!("Bearer {jwt}"))
+            .send()
+            .await
+            .expect("scoped read");
+        assert_eq!(response.status(), StatusCode::OK);
+    };
+    tokio::join!(read(), read(), read());
+    let first = capture.take();
+    assert_eq!(
+        first
+            .iter()
+            .filter(|(_, sql)| sql.contains("platform.tenants"))
+            .count(),
+        1,
+        "simultaneous first scoped reads share one directory read: {first:?}"
+    );
+    assert_eq!(
+        authority
+            .bound_route(tenant)
+            .as_ref()
+            .map(wyrd_spec::ids::TenantSlug::as_str),
+        Some(slug)
+    );
+
+    while listener.paths.try_recv().is_ok() {}
+    let auth = authentication_cost(&mut listener, &jwt, capture).await;
+    read().await;
+    assert_product_work(capture, &auth, 1);
+    listener.shutdown().await;
+    server.shutdown().await.expect("server shuts down");
+}
+
 /// A refresh whose tenant route cannot be resolved rotates nothing.
 ///
 /// A local User signs in through the CLI device login. A replica with a
@@ -3000,6 +3102,177 @@ async fn console_machine_grant() {
     server.shutdown().await.expect("server shuts down");
 }
 
+/// A fresh client holding only a restricted Bifrost bearer discovers its
+/// route once and stays within that bearer's authority.
+///
+/// Service B obtains a Bifrost-audience token acting for Service A, whose
+/// only grant reads the `bifrost.traces` schema. A new client holding just
+/// that bearer, with no tenant and no scoped URL, sends exactly one
+/// authenticated `/auth/tenant` before its first query; the reply is exactly
+/// the route key and `no-store`. The query answers the empty spans count,
+/// a repeated query discovers nothing, and a Cards read with the same
+/// bearer stays refused through the transport's one replay, with no exchange
+/// or rediscovery.
+///
+/// # Panics
+/// Panics on a missing, repeated or premature discovery, a reply that is not
+/// exactly the private route key, a wrong query result, or an accepted
+/// non-Bifrost read.
+#[tokio::test]
+async fn console_restricted_bifrost_bearer() {
+    use wyrd_client::{Bifrost, WyrdClient, cards::Cards, config::ClientConfig};
+    use wyrd_spec::vala::api::BifrostQueryRequest;
+
+    let server = WyrdTestServer::start_bound().await.expect("server");
+    let tenant = server.data_tenant_id();
+    let slug = server.pg_fixture().tenant_slug();
+    server
+        .ensure_traces_spans_table_for_test(tenant)
+        .await
+        .expect("spans table");
+    let traces_read = wyrd_runtime::Permission {
+        resource: wyrd_runtime::Resource::BifrostQuery,
+        action: wyrd_runtime::Action::Read,
+        scope: wyrd_runtime::PermissionScope::Bifrost(
+            wyrd_runtime::BifrostPermissionScope::Schema(wyrd_runtime::BifrostSchemaScope {
+                catalog: "bifrost".to_owned(),
+                schema: "traces".to_owned(),
+            }),
+        ),
+    };
+    server
+        .seed_role("restricted_traces", std::slice::from_ref(&traces_read))
+        .await
+        .expect("role seeds");
+    let a = server
+        .bootstrap_service("restricted-a", &["restricted_traces"])
+        .await
+        .expect("A bootstraps");
+    let b = server
+        .bootstrap_service("restricted-b", &["restricted_traces"])
+        .await
+        .expect("B bootstraps");
+    let a_token = server
+        .exchange_api_key(a.api_key().expect("A key"))
+        .await
+        .expect("A exchanges");
+    let actor = WyrdClient::with_config(ClientConfig {
+        http: wyrd_client::transport::HttpConfig {
+            base_url: server.base_url().expect("bound URL").to_owned(),
+            ..wyrd_client::transport::HttpConfig::default()
+        },
+        credential: Some(b.api_key().expect("B key").clone()),
+        ..ClientConfig::default()
+    })
+    .expect("B client")
+    .for_workload(
+        b.card_ref()
+            .and_then(|card| card.uid.clone())
+            .expect("B fixture root"),
+    );
+    let delegated = actor
+        .on_behalf_of(
+            SecretString::from(a_token),
+            wyrd_spec::auth::TokenAudience::Bifrost,
+        )
+        .await
+        .expect("B acts for A");
+    let bearer = delegated.auth().bearer().await.expect("bearer");
+    let bearer = bearer.expose().to_owned();
+
+    let mut listener = TransportListener::observe(&server, Some((&bearer, slug))).await;
+    let client = WyrdClient::with_config(ClientConfig {
+        http: wyrd_client::transport::HttpConfig {
+            base_url: listener.origin.clone(),
+            ..wyrd_client::transport::HttpConfig::default()
+        },
+        credential: Some(SecretString::from(bearer.clone())),
+        ..ClientConfig::default()
+    })
+    .expect("restricted client");
+    let request = BifrostQueryRequest {
+        sql: "SELECT COUNT(*) AS n FROM bifrost.traces.spans".to_owned(),
+        params: Vec::new(),
+        deadline_ms: Some(30000),
+        profile: false,
+        row_limit: None,
+    };
+    let count = async || {
+        let mut stream = Bifrost::query_only(&client)
+            .query(&request)
+            .await
+            .expect("the permitted query");
+        let rows = stream
+            .next_batch()
+            .await
+            .expect("batch")
+            .expect("count row");
+        let counted = rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("integer")
+            .value(0);
+        assert!(stream.next_batch().await.expect("terminal").is_none());
+        counted
+    };
+    let first = count();
+    tokio::pin!(first);
+    tokio::select! {
+        _ = &mut first => panic!("the query completed before discovery"),
+        reply = listener.responses.recv() => {
+            assert_eq!(reply, Some((StatusCode::OK, true, true, true)));
+        }
+        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no discovery"),
+    }
+    assert_eq!(
+        listener.paths.try_recv().expect("discovery"),
+        "/auth/tenant"
+    );
+    assert!(
+        listener.paths.try_recv().is_err(),
+        "early or repeated request"
+    );
+    listener.release.notify_one();
+    assert_eq!(first.await, 0, "the empty spans table counts zero");
+    let query = format!("/v1/tenants/{slug}/query");
+    assert_eq!(
+        listener.paths.try_recv().expect("query"),
+        query,
+        "the query is scoped to the discovered route"
+    );
+    assert_eq!(count().await, 0);
+    assert_eq!(
+        listener.paths.try_recv().expect("repeated query"),
+        query,
+        "no further discovery"
+    );
+
+    let refused = Cards::connect_with(&client)
+        .await
+        .expect("cards handle")
+        .inventory()
+        .await
+        .expect_err("a Bifrost bearer cannot read Cards");
+    assert!(refused.code().starts_with("WYRD_AUTH_401"), "{refused:?}");
+    // The transport's one replay after a refusal reuses the same bearer:
+    // nothing is exchanged and the route is not rediscovered.
+    for attempt in ["cards read", "cards replay"] {
+        assert_eq!(
+            listener.paths.try_recv().expect(attempt),
+            format!("/v1/tenants/{slug}/cards/inventory")
+        );
+    }
+    let extra = listener.paths.try_recv();
+    assert!(extra.is_err(), "no exchange or rediscovery: {extra:?}");
+    assert!(
+        listener.responses.try_recv().is_err(),
+        "one discovery reply"
+    );
+    listener.shutdown().await;
+    server.shutdown().await.expect("server shuts down");
+}
+
 /// Failed discovery cannot send a product request or try an alternative tenant.
 ///
 /// # Panics
@@ -3027,7 +3300,7 @@ async fn console_rejects_undiscoverable_bearer() {
             .responses
             .try_recv()
             .expect("authentication refusal"),
-        (StatusCode::UNAUTHORIZED, true, false)
+        (StatusCode::UNAUTHORIZED, true, false, true)
     );
     let first = listener
         .paths
@@ -3040,6 +3313,9 @@ async fn console_rejects_undiscoverable_bearer() {
 }
 
 /// A supplied route key is sufficient, and an incorrect key cannot select another workspace.
+///
+/// The first scoped read binds the route with one directory statement; a
+/// repeated read adds none.
 ///
 /// # Panics
 /// Panics on extra discovery, a successful conflicting request or a misrouted read.
@@ -3070,6 +3346,21 @@ async fn console_known_workspace() {
         format!("/v1/tenants/{slug}/cards/inventory")
     );
     assert!(listener.paths.try_recv().is_err());
+    // The first scoped read binds the route with one directory statement;
+    // every other statement is the authenticated product work.
+    let mut first = capture.take();
+    let binding = first
+        .iter()
+        .position(|(_, sql)| sql.contains("platform.tenants"))
+        .expect("the first scoped read binds its route");
+    first.remove(binding);
+    assert!(product_work_matches(&first, &auth, 1), "{first:?}");
+    assert_eq!(capture.take_submissions(), 0);
+    read(slug).await.expect("warm known route");
+    assert_eq!(
+        listener.paths.try_recv().expect("warm product"),
+        format!("/v1/tenants/{slug}/cards/inventory")
+    );
     assert_product_work(capture, &auth, 1);
     server.seed_tenant("other-route").await.expect("other");
     assert!(read("other-route").await.is_err());

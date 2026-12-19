@@ -2819,6 +2819,10 @@ async fn public_stream_disconnect_releases_its_query() {
 
 /// HTML negotiation must preserve the protected API, binary query stream and their refusals.
 ///
+/// Platform directory reads and refusals and the protected edge's own early
+/// refusals are private as well, while public resources carry no private
+/// policy.
+///
 /// # Panics
 /// Panics on a fallback page, missing cache protection or an incorrect result.
 #[tokio::test]
@@ -2884,5 +2888,88 @@ async fn console_private_responses() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+
+    // Platform answers sit outside `/v1` but are just as private: the
+    // operator's tenant directory, and a refusal of the same read.
+    let root_credential = server
+        .initialize_platform_root()
+        .await
+        .expect("platform root");
+    let exchanged = http
+        .post(format!("{base}/auth/platform/token"))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            (
+                "subject_token",
+                secrecy::ExposeSecret::expose_secret(&root_credential),
+            ),
+            ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+        ])
+        .send()
+        .await
+        .expect("platform exchange");
+    assert_eq!(exchanged.status(), StatusCode::OK);
+    let session: serde_json::Value = exchanged.json().await.expect("platform token");
+    let session = session["access_token"].as_str().expect("access token");
+    let directory = http
+        .get(format!("{base}/platform/tenants"))
+        .header("x-wyrd-access-token", format!("Bearer {session}"))
+        .send()
+        .await
+        .expect("directory");
+    assert_eq!(directory.status(), StatusCode::OK);
+    assert_eq!(directory.headers()["cache-control"], "no-store");
+    let listed: serde_json::Value = directory.json().await.expect("directory body");
+    let slug = server.pg_fixture().tenant_slug();
+    assert!(
+        listed.to_string().contains(&format!("\"{slug}\"")),
+        "the operator reads the actual directory: {listed}"
+    );
+    let refused = http
+        .get(format!("{base}/platform/tenants"))
+        .send()
+        .await
+        .expect("refused directory");
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.headers()["cache-control"], "no-store");
+    assert!(
+        refused.headers()["content-type"]
+            .to_str()
+            .expect("media")
+            .starts_with("application/problem+json")
+    );
+    let problem: serde_json::Value = refused.json().await.expect("problem");
+    assert_eq!(problem["code"], "WYRD_AUTH_401_UNAUTHENTICATED");
+
+    // The edge refuses an oversized anonymous body before authentication or
+    // any handler runs (a handler would have answered 401), and that refusal
+    // is private too.
+    let oversized = http
+        .post(format!("{root}/cards"))
+        .header("content-type", "application/json")
+        .body(vec![b' '; 2 * 1_048_576])
+        .send()
+        .await
+        .expect("oversized");
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(oversized.headers()["cache-control"], "no-store");
+
+    // Public resources keep their own policy: nothing marks them private.
+    for path in ["/healthz", "/openapi.json"] {
+        let public = http
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .expect("public resource");
+        assert_eq!(public.status(), StatusCode::OK, "{path}");
+        assert!(
+            !public.headers().contains_key("cache-control"),
+            "{path}: {:?}",
+            public.headers().get("cache-control")
+        );
+    }
     server.shutdown().await.expect("shutdown");
 }

@@ -1965,6 +1965,128 @@ async fn direct_execution_judges_inline_without_enqueueing() {
     server.shutdown().await.expect("test server shuts down");
 }
 
+/// Scoped direct verification and a scoped Oracle query return to their
+/// callers while the recording they staged is still undelivered.
+///
+/// Every Scribe append acknowledgement on this server waits out a fixed WAL
+/// sync hold, so the process outbox cannot deliver while it lasts. The
+/// positive control stages a recording and observes it still pending after
+/// half the hold. A direct verification then returns its `passed` verdict
+/// with its own `verifier:run` decision pending, and a scoped Oracle count of
+/// verification results answers `0`, the result it staged not yet delivered,
+/// all before the hold ends. Once delivery is released the outbox settles,
+/// the decision is retained and the result is counted.
+///
+/// # Panics
+/// Panics when the hold control does not hold, either caller waits for
+/// delivery or answers wrongly, or the released recording is not retained.
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_callers_finish_while_recording_is_held() {
+    use wyrd_client::{Bifrost, WyrdClient, environment::Environment};
+    use wyrd_spec::vala::api::BifrostQueryRequest;
+
+    const HOLD: Duration = Duration::from_secs(3);
+    let server = WyrdTestServer::builder()
+        .with_verification_runtime_for_test()
+        .with_wal_sync_delay(HOLD)
+        .start_bound()
+        .await
+        .expect("test server starts");
+    let fixture = Fixture::seed(&server).await;
+    let (caller, jwt) = user(&server, "held-recording", &["editor"]).await;
+    let outbox = server.state().bifrost.scribe_outbox();
+    let settled = |within: Duration| outbox.settle(std::time::Instant::now() + within);
+    assert_eq!(settled(Duration::from_secs(60)).await, 0, "setup settles");
+
+    // Positive control: a staged recording is still pending halfway through
+    // the hold, so the hold delays delivery rather than dropping it.
+    let held = tokio::time::Instant::now();
+    let (status, response) = execute(
+        &server,
+        &jwt,
+        fixture.request(&fixture.assertion, json!(1)).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["outcome"]["verdict"], "passed", "{response}");
+    assert!(
+        held.elapsed() < HOLD,
+        "the control verdict waited for delivery"
+    );
+    assert!(settled(HOLD / 2).await > 0, "the hold delays delivery");
+    assert_eq!(
+        settled(Duration::from_secs(60)).await,
+        0,
+        "the control settles"
+    );
+
+    let started = tokio::time::Instant::now();
+    let (status, response) = execute(
+        &server,
+        &jwt,
+        fixture.request(&fixture.assertion, json!(1)).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["outcome"]["verdict"], "passed", "{response}");
+    assert!(
+        outbox.pending() > 0,
+        "the verdict returned before its recording"
+    );
+
+    let client = WyrdClient::from_environment(Environment::from([
+        ("WYRD_SERVER_URL", server.base_url().expect("bound URL")),
+        ("WYRD_ACCESS_TOKEN", jwt.as_str()),
+    ]))
+    .expect("client");
+    let request = BifrostQueryRequest {
+        sql: "SELECT COUNT(*) AS n FROM bifrost.verification.results".to_owned(),
+        params: Vec::new(),
+        deadline_ms: Some(30000),
+        profile: false,
+        row_limit: None,
+    };
+    let count = async || {
+        let mut stream = Bifrost::query_only(&client)
+            .query(&request)
+            .await
+            .expect("scoped query");
+        let rows = stream
+            .next_batch()
+            .await
+            .expect("batch")
+            .expect("count row");
+        let counted = rows
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("integer")
+            .value(0);
+        assert!(stream.next_batch().await.expect("terminal").is_none());
+        counted
+    };
+    let before = count().await;
+    assert!(
+        outbox.pending() > 0,
+        "the query answered before its recording"
+    );
+    assert!(
+        started.elapsed() < HOLD,
+        "both callers finished inside the hold: {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(settled(Duration::from_secs(60)).await, 0, "release settles");
+    server.flush_bifrost().await.expect("flush");
+    assert_eq!(count().await, before + 1, "the held result is retained");
+    assert_eq!(
+        decisions(&server, "verification.execute", caller).await,
+        vec![run_decision("allowed"); 2],
+        "each verdict's decision is retained"
+    );
+    server.shutdown().await.expect("test server shuts down");
+}
+
 /// Sets the fixture tenant's own ingress budget, with `on_exhaustion`, to 10
 /// bytes and publishes 10 measured bytes, exhausting it.
 ///
@@ -3028,6 +3150,33 @@ async fn custom_verdict_data_is_tenant_isolated() {
 /// Panics when a plan, its URL, its bytes, or a refusal differs.
 #[tokio::test(flavor = "multi_thread")]
 async fn local_publication_downloads_redeem_under_verifier_read() {
+    redeem_local_publications(&["sibling", "other card", "definition", "neither"]).await;
+}
+
+/// The local publication plans and redemptions follow the caller's tenant
+/// route, through the same production path as
+/// `local_publication_downloads_redeem_under_verifier_read`, without its
+/// `cards:read`-on-the-subject refusal, which the permission split decides.
+///
+/// Each plan names the scoped `/v1/tenants/{route}/…/content` URL for the
+/// report and for the directory's nested file, each redemption answers
+/// exactly the published bytes, and the sibling, other-Card and ungranted
+/// callers stay refused.
+///
+/// # Panics
+/// Panics when a plan, its URL, its bytes, or a refusal differs.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_publication_downloads_follow_the_tenant_route() {
+    redeem_local_publications(&["sibling", "other card", "neither"]).await;
+}
+
+/// Publish a file and a directory under a held execution, plan and redeem
+/// both for the two permitted callers, and refuse each caller named in
+/// `refusals`.
+///
+/// # Panics
+/// Panics when a plan, its URL, its bytes, or a named refusal differs.
+async fn redeem_local_publications(refusals: &[&str]) {
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
@@ -3145,7 +3294,10 @@ async fn local_publication_downloads_redeem_under_verifier_read() {
             ("other card", &cards),
             ("definition", &reader),
             ("neither", &neither),
-        ] {
+        ]
+        .into_iter()
+        .filter(|(actor, _)| refusals.contains(actor))
+        {
             let (expected, code) = if actor == "neither" {
                 (StatusCode::FORBIDDEN, "WYRD_PERMISSION_403_DENIED_RBAC")
             } else {

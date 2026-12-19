@@ -361,6 +361,16 @@ hide = true
 description = "Run the complete Bifrost test scope against an already-provisioned Postgres lifecycle."
 run = "bash scripts/run-bifrost-tests.sh"
 
+[tasks."test:bifrost:prerequisites"]
+hide = true
+description = "Regression test for the test:bifrost:inner runner against a controlled `mise` on PATH: a failed build:server, py:setup, ts:install, ts:build or ts:build:testing stops the runner with that prerequisite's exit status before anything later launches; with every prerequisite passing, every lane runs in order, and a failed lane fails the aggregate without stopping later lanes. Runs no build, test or Postgres."
+run = "bash scripts/test-bifrost-prerequisites.sh"
+
+[tasks."measure:bifrost:build"]
+hide = true
+description = "Measures Bifrost build-loop latency for `-- <label> [--classes a,b] [--samples N]`: one warm-up and N (default five) timed samples per selected class (default all: warm no-op check; engine, scan, fused, Scribe and Forge private-body edits to a focused unit test; an Oracle test-only edit; a server-only rebuild; complete warm test compilation; engine, scan, fused and private non-inline edits to `bench:build:release`, each with per-unit Cargo timings parsed from its `--timings` report and the effective release profile env). Runs each command in its own process group and kills it on interruption; persists the summary after every sample. Detects the unsplit vala-bifrost-redux or the five bifrost-* packages, never cleans the warm target dir, restores and SHA-256-verifies every edited source after each sample, and writes summary.json and summary.md with samples, medians, recompiled crates, toolchain, host and Cargo timing evidence under changes/active/bifrost-vortex-nextgen-olap/results/build-timings/<label>/. Opt-in measurement; part of no gate, CI or verify lane."
+run = "python3 scripts/measure-bifrost-build.py"
+
 [tasks."test:bifrost:unit:rust:inner"]
 hide = true
 description = "Run Bifrost-facing unit tests in shared server, harness, SDK, and MCP owners."
@@ -566,7 +576,7 @@ cargo build --locked --profile dist -p wyrd-server --bin wyrd-server --features 
 
 [tasks."bench:build:release"]
 hide = true
-description = "Builds release-profile (no LTO, codegen-units=16) wyrd-server and capacity driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/release for fast paired benchmark triage before dist LTO."
+description = "Builds release-profile (incremental, codegen-units=64, lto=off by default for a <=45s edit-to-binary rebuild; CARGO_PROFILE_RELEASE_INCREMENTAL, CARGO_PROFILE_RELEASE_CODEGEN_UNITS and CARGO_PROFILE_RELEASE_LTO override) wyrd-server and capacity driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/release for fast paired benchmark triage before dist LTO. WYRD_BENCH_BUILD_TIMINGS=1 adds Cargo --timings and echoes the effective profile env to stderr."
 run = """
 flags="-C force-frame-pointers=yes"
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
@@ -574,8 +584,16 @@ if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
 fi
 export RUSTFLAGS="$flags"
 export CARGO_PROFILE_RELEASE_DEBUG="line-tables-only"
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="16"
-cargo build --locked --profile release -p wyrd-server --bin wyrd-server --features bench -p wyrd-capacity --bin capacity --target-dir target/profiling
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:=64}"
+export CARGO_PROFILE_RELEASE_INCREMENTAL="${CARGO_PROFILE_RELEASE_INCREMENTAL:=true}"
+export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:=off}"
+if [ -n "${WYRD_BENCH_BUILD_TIMINGS:-}" ]; then
+  printf 'effective-env: %s\n' "RUSTFLAGS=$RUSTFLAGS" "CARGO_PROFILE_RELEASE_DEBUG=$CARGO_PROFILE_RELEASE_DEBUG" \
+    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS" \
+    "CARGO_PROFILE_RELEASE_INCREMENTAL=$CARGO_PROFILE_RELEASE_INCREMENTAL" \
+    "CARGO_PROFILE_RELEASE_LTO=$CARGO_PROFILE_RELEASE_LTO" >&2
+fi
+cargo build --locked --profile release -p wyrd-server --bin wyrd-server --features bench -p wyrd-capacity --bin capacity --target-dir target/profiling ${WYRD_BENCH_BUILD_TIMINGS:+--timings}
 """
 
 [tasks."bench:build:debug"]

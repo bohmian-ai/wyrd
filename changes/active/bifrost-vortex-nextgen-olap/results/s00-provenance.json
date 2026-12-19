@@ -1,0 +1,140 @@
+{
+  "recorded_at": "2026-12-19T02:05:46+00:00",
+  "wyrd": {
+    "head": "0233e98206a0ac5387a02f77e049616b45f0d818",
+    "branch": "wyrd-vortex",
+    "status_short": [
+      " M .agents/skills/wyrd-change-review/SKILL.md",
+      " M .agents/skills/wyrd-change-review/agents/openai.yaml",
+      " M .agents/skills/wyrd-design/SKILL.md",
+      " M .agents/skills/wyrd-design/agents/openai.yaml",
+      " M .agents/skills/wyrd-implement/SKILL.md",
+      " M .agents/skills/wyrd-implement/agents/openai.yaml",
+      " M .agents/skills/wyrd-plan/SKILL.md",
+      " M .agents/skills/wyrd-plan/agents/openai.yaml",
+      " M .agents/skills/wyrd-spec/SKILL.md",
+      " M .agents/skills/wyrd-spec/agents/openai.yaml",
+      " M .agents/skills/wyrd-task-review/SKILL.md",
+      " M .agents/skills/wyrd-task-review/agents/openai.yaml",
+      " M AGENTS.md",
+      " M benchmarks/clickbench/results/pop-os-x86_64.json",
+      " M changes/README.md",
+      " M changes/active/bifrost-vortex-nextgen-olap/spec.md",
+      " M changes/active/bifrost-vortex-nextgen-olap/specs/phase3-prepared-reader-and-fused-engine.md",
+      " M changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-003-phase-3.md",
+      " M changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-004-phase-4.md",
+      " M changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-005-phase-5.md",
+      " M changes/active/bifrost-vortex-nextgen-search/experiment-log.md",
+      " D changes/active/bifrost-vortex-nextgen-search/notes.md",
+      " M changes/active/bifrost-vortex-nextgen-search/plan.md",
+      " M changes/implementation-execution.md",
+      " M changes/spec-driven-development.md",
+      " M crates/vala/vala-bifrost-redux/src/oracle/engine/key.rs",
+      " M mise.lock",
+      " M mise.toml",
+      " M scripts/run-bifrost-tests.sh",
+      " M sdks/wyrd-sdk-ts/wyrd/src/error-codes.ts",
+      "?? benchmarks/searchbench/",
+      "?? changes/active/bifrost-vortex-nextgen-olap/results/build-timings/",
+      "?? changes/active/bifrost-vortex-nextgen-olap/results/s00/",
+      "?? changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-003-remediation-substrate-parity.md",
+      "?? changes/active/bifrost-vortex-nextgen-search/design/",
+      "?? changes/active/bifrost-vortex-nextgen-search/research/agent-telemetry-benchmarks.md",
+      "?? changes/active/bifrost-vortex-nextgen-search/research/agent-trace-content.md",
+      "?? changes/active/bifrost-vortex-nextgen-search/research/early-notes.md",
+      "?? changes/active/bifrost-vortex-nextgen-search/research/early-plan.md",
+      "?? changes/active/bifrost-vortex-nextgen-search/research/lexical-search.md",
+      "?? changes/active/bifrost-vortex-nextgen-search/research/native-search-layout.md",
+      "?? changes/active/bifrost-vortex-nextgen-search/review/",
+      "?? changes/active/bifrost-vortex-nextgen-search/spec-revision-2.md",
+      "?? changes/active/bifrost-vortex-nextgen-search/spec.md",
+      "?? changes/active/bifrost-vortex-nextgen-search/tasks/",
+      "?? scripts/measure-bifrost-build.py",
+      "?? scripts/test-bifrost-prerequisites.sh"
+    ],
+    "status_short_sha256": "8713dccac404a67391f752b81c79656b5052d20dd2dc66963265d1a6c3338e4d"
+  },
+  "vortex_fork": {
+    "path": "/home/thorrester/Documents/GitHub/vortex",
+    "head": "dffc685ce5ecfc4f80dab6f47514faaba9cffcf7",
+    "branch": "wyrd-vortex",
+    "dirty_paths": 0,
+    "cargo_toml_pinned_rev": "dffc685ce5ecfc4f80dab6f47514faaba9cffcf7"
+  },
+  "lockfiles": {
+    "Cargo.toml": {
+      "working_sha256": "c4e0016d7ccdb0aa6fbc800a67755a3723c191540955cbd130bb8ec42745b65c",
+      "head_sha256": "c4e0016d7ccdb0aa6fbc800a67755a3723c191540955cbd130bb8ec42745b65c",
+      "dirty_vs_head": false
+    },
+    "Cargo.lock": {
+      "working_sha256": "d108b22b3ab9bc3d59bb0b11a7ec8fd85e72eb1c8cfa3b297c115281e72b277f",
+      "head_sha256": "d108b22b3ab9bc3d59bb0b11a7ec8fd85e72eb1c8cfa3b297c115281e72b277f",
+      "dirty_vs_head": false
+    },
+    "mise.toml": {
+      "working_sha256": "9c330825cdb6a6fb479a070781d4fd516e4ad0968f7ef875fba1279416bdde67",
+      "head_sha256": "48ee45fce457f4d44159c9b9398c1892f5ea5726426f40a12366903a9f266d15",
+      "dirty_vs_head": true
+    },
+    "mise.lock": {
+      "working_sha256": "2385c8452f912bc7a23b93e573b47e28452eea0ef107698d43731604966e26d7",
+      "head_sha256": "ad37deb3e15d46de3f1134c519be0782b19b7983ec0484e6345fe73a78ebff8e",
+      "dirty_vs_head": true
+    }
+  },
+  "cargo_metadata_sha256": "08848568fb0a41c5b0b509b65d5d98123126b3a26f77c3017f32076687a79cf1",
+  "mise_tasks_hidden_sha256": "2404b0143f26e915c949a066e62efb5375d9da70757093168902816f0c4239b3",
+  "olap_packet": {
+    "head_blobs": {
+      "changes/active/bifrost-vortex-nextgen-olap/spec.md": "568574217692793ee00c32e6abe8e3a813fdf21a",
+      "changes/active/bifrost-vortex-nextgen-olap/specs/phase3-prepared-reader-and-fused-engine.md": "3e21ec458d53f10e69f8b391334b9b2065f4778a",
+      "changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-003-phase-3.md": "bfd09ddd778efd2d15e9cbd13a15478d6082c470",
+      "changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-004-phase-4.md": "7dee4d59b523a43741ac9d1bc0c1a70f252743df",
+      "changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-005-phase-5.md": "a1cc8a2c43e879ac18d48b6a4e369db66585331e"
+    },
+    "working_sha256_after_s00": {
+      "changes/active/bifrost-vortex-nextgen-olap/spec.md": "8de2ce252c1883125c889837c4c51f9b0066d65ca3d50e64b542b8dbb0673567",
+      "changes/active/bifrost-vortex-nextgen-olap/specs/phase3-prepared-reader-and-fused-engine.md": "13ee8de5c63c581d2de6e48ca9ea0a8d6b2b73cf9e732110837a3d8b8b3314b4",
+      "changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-003-phase-3.md": "3f39f8dff0ab5a051d152ce3d27e088f0ebb7a44908d0eb6d3d87e0d1937c14f",
+      "changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-004-phase-4.md": "e215ebd40d262904dcf4bc4020ebb14c2a6ccf69d67da2c66ae2707b8009a2b5",
+      "changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-005-phase-5.md": "07f9a30092f28e89898366e0ec92f288d2ee625afb9d57e13348fc29816dfb0a"
+    },
+    "diff_vs_head_after_s00_sha256": "12de17094077bd07e63ee437288f23cacb1f0c6c935b88a3dadd05b10fcde0e6",
+    "untracked_remediation_sha256": {
+      "changes/active/bifrost-vortex-nextgen-olap/tasks/TASK-003-remediation-substrate-parity.md": "670b11fe23cac21d3487473923f5f1348bd76bb23efb1347b430f448ad305095"
+    },
+    "note": "The pre-S00 working-tree packet edits were inspected with `git diff HEAD -- changes/active/bifrost-vortex-nextgen-olap` before the S00.1 reconciliation; no byte snapshot of that pre-S00 diff was taken. The post-S00 diff is saved beside this file as s00/packet-after-s00.diff."
+  },
+  "s00_owned_files_sha256": {
+    "scripts/run-bifrost-tests.sh": "c5c594751d0534d401129d939e6a71e295ad02931e16c76fe73803a3a16d5f8b",
+    "scripts/test-bifrost-prerequisites.sh": "ea9d7ad237216914a794762b1d35eb4813be09266e225f11ec3a6ad3ff28a70e",
+    "scripts/measure-bifrost-build.py": "e933b5443d8266dd6b9f0bc9d8152274e58306dfcde3170d67d431e2378c8355",
+    "mise.toml": "9c330825cdb6a6fb479a070781d4fd516e4ad0968f7ef875fba1279416bdde67"
+  },
+  "benchmark_results": {
+    "clickbench_host_result": {
+      "path": "benchmarks/clickbench/results/pop-os-x86_64.json",
+      "sha256": "28be05f58dc081e27998bd2b9f5b5ec78754de4c517bba2943c62e83efc0ece7",
+      "dirty_vs_head": true
+    },
+    "latest_clickbench_run": {
+      "dir": "target/benchmarks/clickbench/20261219t012204911z",
+      "result_json_sha256": "402fdf4e79c414a2552be7816956b86f9d81354dac2febe42b226a7f45d30abc"
+    },
+    "latest_l1_bifrost_reads": "benchmarks/history/l1/bifrost-reads/20261206t130822041z-4d12a268e",
+    "latest_l1_bifrost_writes": "benchmarks/history/l1/bifrost-writes/20261206t220716911z-0974fd161",
+    "packet_ledger": {
+      "path": "changes/active/bifrost-vortex-nextgen-olap/results/ledger.jsonl",
+      "sha256": "ad957407171cc263648f1409f00ad74206181ad0871dc10cbbade39864c74786",
+      "last_exp_id": "E2-Rev4"
+    }
+  },
+  "historical_control": {
+    "wyrd": "c7c693caa2 / 0bb9b36842",
+    "vortex": "50bc9d8690",
+    "compaction": "be6db90f44",
+    "source": "changes/active/bifrost-vortex-nextgen-olap/spec.md"
+  },
+  "clean_baseline_note": "The baseline build measurement runs on HEAD plus the dirty tree listed above; no tracked Rust source, Cargo manifest or Cargo.lock differs from HEAD, so the measured Rust build graph equals HEAD's."
+}

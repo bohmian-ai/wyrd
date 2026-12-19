@@ -110,8 +110,23 @@ a correct generic read path; they do not trigger a parallel decoding framework.
 grouping, distinct, ordinary aggregate riders and Top-K/LIMIT return the same
 typed SQL results and allowed error behavior as the pinned DataFusion
 contract. Preserve nulls, duplicate row multiplicity, HAVING, OFFSET and every
-ORDER BY key. Local dictionary codes never become global value identities;
-grouping hash collisions require exact value comparison. Sorted skipping and
+ORDER BY key. Grouping, distinct and merge key identity follows these rules:
+
+- A routing-hash collision is resolved by comparing the complete key image,
+  never by routing-hash equality alone.
+- An eligible dictionary-encoded string key's identity is both 64-bit words of
+  its process-seeded 128-bit SipHash-2-4 fingerprint. Eligible probes compare
+  those words without decompressing a representative; each group retains an
+  independent output representative for materialization.
+- A byte-valued key without that fingerprint keeps exact byte equality.
+- SQL NULL is distinct from every non-null key image.
+- Local dictionary codes never establish identity across dictionaries.
+
+Revision 4 deliberately supersedes the earlier guarantee that grouping hash
+collisions require exact value comparison: for eligible fingerprinted
+dictionary strings, equal 128-bit fingerprints define the same group. No claim
+of mathematically exact byte identity follows from fingerprint equality.
+Sorted skipping and
 early stopping require sound bounds/order evidence, not correlation. Scalar
 two-pass admission uses the accepted restricted rule, retaining all possible
 winners under its supported tie/null semantics; other shapes use ordinary
@@ -222,7 +237,8 @@ dead data compares live versus total data-object bytes, not active payload
 versus metadata-inclusive storage. Account for other applicable submission
 costs separately rather than declaring WAL/Postgres outside the root to be zero.
 
-Check the intermediate global threshold after phase 4, before final phase-5
+Phase 3 exit applies the Stage 1 qualification matrix in TASK-003. Check the
+intermediate global threshold after phase 4, before final phase-5
 qualification. A miss pauses advancement for diagnosis and a maintainer
 decision. Passing it alone is not completion, and missing final targets
 remains unmet acceptance. Per-query allocations/speedups are registered
@@ -352,6 +368,8 @@ Revision 2 was approved by the maintainer. Revision 3 records the maintainer’s
 decision to use Vortex as Bifrost’s only persisted data-file format and
 qualify that format in the complete L1 sweeps. Revision 4 incorporates the
 maintainer’s agreement to opt-in query work diagnostics and their proof
-boundaries. Revision 4 is **draft** pending approval of the revised text. Existing gates, numerical targets and experiment
-recording continue to apply. Phase 1–2 acceptance remains a prerequisite,
+boundaries, the 128-bit fingerprint identity contract in REQ-003, the Stage 1
+qualification matrix in TASK-003 and separate CPU and heap profiling in
+TASK-004. The maintainer approved revision 4 on 2026-12-18. Existing gates,
+numerical targets and experiment recording continue to apply. Phase 1–2 acceptance remains a prerequisite,
 and AWS qualification remains manual.

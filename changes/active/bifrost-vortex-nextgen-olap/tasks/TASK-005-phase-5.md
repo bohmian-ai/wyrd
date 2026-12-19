@@ -135,10 +135,17 @@ actual results, failures, verdict, learning and next step; retain all attempts.
 Append official full-run records to [results/ledger.jsonl](../results/ledger.jsonl).
 Close the phase entry by reconciling its parts, not reconstructing their history.
 
-Run Gate 1, Gate 2A (one file), Gate 2B (five files plus separate CPU profile),
-read-only Codex diagnostician against implementation/task/spec and profile,
-then Gate 3 (quiet-host dist100M, three repetitions, all43 verification), using
-TASK-003's existing-task commands and rules. Final local closeout also owes
+Run Gate 1, Gate 2A (one file, `--debug`), Gate 2B (five files plus separate
+CPU profile, `--debug`), read-only Codex diagnostician against
+implementation/task/spec and profile, then Gate 3 (quiet-host `dist` 100M,
+three repetitions, all43 verification, plus `32/64` phase-exit scaling check),
+using TASK-003's existing-task commands and rules — with Gate 2A and Gate 2B
+**always** using `--debug` (`bench:build:debug`:
+`mise run benchmark:bifrost:clickbench -- --debug --files 1 --runs 3 --verify`,
+`--debug --files 5 --runs 3 --verify`, and
+`--debug --files 5 --runs 3 --verify --profile cpu`) to quickly surface
+correctness/activation issues before building `dist` (`bench:build`) for
+Gate 3. Final local closeout also owes
 `mise run verify:bifrost` and complete current L1 sweeps on the final Vortex candidate:
 
 ```sh
@@ -207,3 +214,94 @@ candidate and inline scenario/gate evidence for the maintainer's
 the pre-Gate-3 diagnostician. Do not launch final change review/completion
 automatically. Agent execution ends at local closeout; AWS E5/public ranking
 proof remains manual maintainer work.
+
+---
+
+## Mandatory 4-Pillar Like-for-Like Mechanics Contract & Frozen Retirement Replay Manifest
+
+Phase 5 introduces **no new algorithms or layouts**. It retires `crates/vala/vala-bifrost-redux/src/oracle/vortex_engine/`, proves that all 13 inherited Phase 1–4 execution, cache, storage, and security families survive retirement intact across all four pillars below, qualifies the final candidate, and preserves the reproducible research record.
+
+### 0. Frozen Entry References & Comparison Discipline
+
+1. **Pin three distinct references:**
+   - **Historical execution control:** `c7c693caa2` (with recorded forks).
+   - **Immediate retirement control:** accepted post-remediation Phase 4 candidate (explicitly inheriting all 5 tracks of the accepted Phase 3 execution-parity remediation and all Phase 4 invariants).
+   - **Final Phase 5 candidate:** after complete deletion of `oracle/vortex_engine/`.
+2. **Freeze method & replay before/after deletion:** Record corpus, schema, physical layout, selected cut, cache/warmup state, build profile/features, resolved forks/dependencies, CPU/memory limits, `tuned=no`, instrumentation status, and dirty patch identities. Execute the entire 13-family replay manifest **before** deleting `oracle/vortex_engine/` and repeat the exact same unmodified assertions **after** deletion. Any weakened, skipped, or modified assertion blocks acceptance without explicit independent review.
+
+---
+
+### Pillar 1: Like-for-Like Mechanics & 13-Family Frozen Retirement Replay Manifest
+
+Every family below MUST be verified by exact test selector plus work, allocation, and concurrency evidence (work counters alone are insufficient where they cannot distinguish serial execution or redundant copying):
+
+| Family | Surviving Wyrd Owner | Valid (Required Preservation) | Violation (Automatic Reject) |
+|---|---|---|---|
+| 1. Parallel execution | `MorselScheduler` + `JoinSet` (`oracle/fused/`) | Multi-morsel eligible input runs across bounded spawned CPU workers (`W >= 2`) for scan, both two-pass passes, radix merge, and large distinct-bucket dedup; `Partial` partition filters preserved. | Sequential `for file in files` loop, unspawned CPU `.buffer_unordered()`, or futures-in-flight proxy without real parallel worker overlap. |
+| 2. Prepared decoding | Vortex `PreparedPrimitive<T>` & prepared dictionary tiles | Prepared tiles reach consumers with zero per-tile heap allocation and zero Arrow materialization on supported encodings; old-edition / unsupported fallback preserved via Vortex/DataFusion (no legacy adapter). | Re-materializing Arrow arrays per tile on supported encodings, reconstructing IO/context per tile, or retaining a legacy-engine fallback shim. |
+| 3. Group tables / radix | `GroupKeyTable` & partitioned radix merge (`oracle/fused/`) | Compact flat key/state layout, borrowed probes, cached hashes reused on merge, bounded charged partition buffers, parallel radix merge across workers. | Boxed per-row composite `Vec`/`String` keys, re-hashing strings on merge, or serial final merge on large group tables. |
+| 4. Front-light dictionaries | `oracle/fused/dictionary/front_light.rs` | Retain `(cnt, touched)` buffers across consecutive spans sharing dictionary identity; flush at dictionary boundary; clear only touched slots; cross-slice identity per spec REQ-003 (routing collisions compare the complete key image: both 128-bit fingerprint words without representative decompression for eligible dictionary strings, exact bytes for non-fingerprinted keys, NULL distinct, no cross-dictionary code identity). | Zeroing/reallocating a full dictionary-sized array on every span, resolving a routing collision by routing hash or one fingerprint word alone, or decompressing representatives during eligible probes. |
+| 5. Countwalk / expressions | `oracle/fused/dictionary/countwalk.rs` | Transform and byte-length work scales with live-code domain, not selected rows; preserve weighted multiplicity, NULL/error semantics, non-injective merging, and deferred `MIN` legality (`Q27`/`Q28`). | Per-row regex/transform evaluation when code-domain applies, approximate URL parsing, or losing unmatched/escape/NULL semantics. |
+| 6. Distinct + riders | `oracle/fused/distinct*.rs` | Zero rider stream on rider-free global/grouped distinct (`Q04`/`Q05`/`Q08`/`Q10`/`Q13`); compact null-only group presence; worker-local immediate rider folding on `Q09`; generation-based dict-code dedup before string copy/hash. | Scattering per-row tagged rider records across partitions, dropping null-only groups, or copying/hashing repeated dictionary codes per row. |
+| 7. Two-pass Top-K | `oracle/fused/top_k.rs` | Scalar-only prepared Pass 1; exact tie/NULL/`OFFSET` proof; scalar-probe-first Pass 2; explicit profitable admission AND unprofitable/cheap-fixed-key decline (`Q14`/`Q16`/`Q40`/`Q41`). | Two full composite scans, rewriting cheap fixed-key aggregation, or breaking `OFFSET`/tie completeness. |
+| 8. Unordered grouped LIMIT | `oracle/fused/` (`Q17`) | Pilot rows counted exactly once; parallel fixed-key-first (`UserID`) rejection before string lookup; complete counts for all chosen groups. | Double-counting pilot rows, unbounded serial pilot scan, or incomplete counts for emitted groups. |
+| 9. Ordered Top-K | `oracle/fused/top_k_scan.rs` | Preserve wide/narrow costing (`Q23` wide late gather admitted; `Q24`–`Q26` guarded); prepared primary sort tiles; borrowed secondary-key tie checks; payload gather limited to winning locators; full tie/NULL/`OFFSET` parity. | Forcing narrow queries through slower custom gather, materializing rejected-row payloads, or assuming global sort across overlapping parts. |
+| 10. Cache & metadata | `ImmutableFileCache`, `vortex/evidence.rs`, typed planner | Warm dictionary/condition reuse + forced hash-collision misses; `Unknown` stays incomplete (`part_total() == None`); delete/visibility refusal precedes reuse; exact metadata + scan fold once; global pre-substitution `AVG` proof (`Q02`/`Q03`/`Q06`/`Q29`). | Hash-only key equality, unconditional `part_total()`, fold-then-rescan, per-worker `AVG` qualification, or bypassing delete refusal via cache. |
+| 11. Consumer retirement | Surviving `oracle/fused/` & Oracle owners | `oracle/vortex_engine/` completely deleted; cold planner, warm template restoration (with fresh accumulators/metrics/pool/cancel state), exec recognition, Scribe follower, persisted Oracle worker, codec, and terminal owners all hit surviving owners. | Residual references to deleted types, stale task-local state surviving warm template reuse, or hidden legacy delegation. |
+| 12. Storage & maintenance | Scribe, BulkIngest, Forge, Iceberg/Vortex/Postgres | Accepted edition, sort, field-ID, exact statistics, Bloom, partition, seal, fenced atomic commit, WAL/fsync, and safe cleanup/retention policies preserved end-to-end; `0 B` dead data bytes measured safely without manual deletion or omitted metadata. | Treating `.vortex` file extension alone as format/policy proof, weakening fences/WAL for load speed, or deleting uncertain outputs to fake `0 B` dead bytes. |
+| 13. Security & resources | `bifrost-design.md` authority | Two-tenant cold/warm isolation, foreign-seal refusal before decode, authentication before plan/cache/source access, cancellation during scan/merge, follower-stream drop, eviction with live borrowers, sibling-query survival. | Cross-tenant cache hit, decoding before seal proof, or leaking reservations/handles on cancel or error. |
+
+#### Journey 5.2 — Research Custody & Reproducibility Handoff
+- Every experiment verdict justifying keeping or removing an optimization in `research/bifrost-vortex-nextgen-olap/` MUST record: principal variable, falsifier, exact candidate/control/fork/build identities, workload/layout/cache state, disclosed confounds, supported reader command, and actual per-query outcomes.
+- All required durable links and artifacts MUST resolve with the active packet removed; failed/rejected attempts remain preserved honestly.
+
+---
+
+### Pillar 2: Memory Layout & Pre-Admission Accounting
+
+Retirement MUST NOT regress or bypass any inherited memory-layout or accounting invariant across all 13 families:
+1. **Flat/compact layouts:** Zero per-row or per-group heap `Vec`/`String` bloat; chunked slab arenas with exact slab/tail/header pre-admission (`try_grow` before allocation); retained per-worker scratch and `(cnt, touched)` buffers without per-tile shrink/regrow thrash or per-span full-dictionary clearing.
+2. **Unified cache accounting:** Single CLOCK budget in `ImmutableFileCache` with zero static `%` namespace walls, zero query-lifetime pinning past borrower release, retained charge on evicted entries until the last borrower drops, and cache-refusal fallback strictly within admitted query memory.
+3. **Exact transfer & 0-settlement:** Exact byte-charge transfer on merge/handoff/publication; every operator, cache builder, and follower settles query reservations to `0` on completion, boundary OOM, cancellation, or error.
+
+---
+
+### Pillar 3: Algorithm Flow & Concurrency Design
+
+Retirement MUST preserve the shared concurrency architecture across every surviving operator:
+1. **Shared query-wide CPU worker budget:** Bounded `MorselScheduler` + `tokio::task::JoinSet` workers (`W = target_partitions.max(1).min(morsels.len())`) with zero nested `P x W` or `W x 8` thread/task explosion, zero sequential `for file in files` loops, zero unspawned CPU-bound `.buffer_unordered()`, and zero unbounded serial pilots or serial coordinator bottlenecks.
+2. **Cooperative cancellation & sibling error abort:** Every CPU scan, decode, hash, build, and merge loop polls `CancellationToken` cooperatively; first sibling worker error cancels the child token immediately so peer workers terminate cleanly and settle reservations to `0`.
+3. **Lock-free cache concurrency:** Single-flight dictionary/condition builds execute outside CLOCK/map locks; condition-cache partial publication remains monotonic and idempotent (`OnceLock` + `CAS` Release/Acquire).
+
+---
+
+### Pillar 4: Non-Cheatable Test Coverage & Qualification Honesty
+
+**Mandatory Shared Test Harness (`crates/vala/vala-bifrost-redux/src/oracle/fused/test_support.rs`):** All Phase 5 pre-deletion and post-deletion concurrency overlap, in-flight cancellation/error, boundary-OOM, and zero-work replay proofs MUST run through the shared `#[cfg(test)]` harness:
+- `ControlledObjectStore` (`with_overlap_barrier`, `with_park_gate`, `with_fail_on_read`, `with_fail_on_path`, RAII active-worker guard),
+- `PeakTrackingPool` (exact peak reserved bytes + `grow_calls`/`shrink_calls` for boundary-OOM pre-admission and zero-alloc/0-settlement proofs),
+- Zero-work and zero-fallback counters (`WorkDiagnosticCounts`),
+- SQL-level plan-admission and bound-pushdown assertions through `ProjectionExec` and real DataFusion wrappers,
+- Ordered-output parity against independent reference oracles, and
+- Live OOM + live cancellation 0-settlement on every surviving operator.
+
+Any per-file ad-hoc proxy (participation counter, pre-cancelled token, trivial fixed-byte OOM limit, or output-only SQL check) is an **automatic Codex FAIL**.
+
+### Qualification, Regression Disclosure & Stop Condition
+
+- **All-43 Per-Query Regression Disclosure:** Report all 43 paired per-query deltas against both `c7c693caa2` and the Phase 4 candidate alongside the binding fresh-load Gate 3 targets (`<= 1.39 s` hot sum, `<= 8.7 ms` raw hot geomean, `<= 7.0 GiB` total root, `0 B` dead data bytes, `<= 75 s` load). Global PASS cannot conceal an unexplained family regression. Debug diagnostics prove correctness/activation only and are never compared to `dist` timings.
+- **32c/64g Scaling Evidence (`mise run benchmark:bifrost:clickbench:32c64g -- --runs 3 --verify`):** Record actual admitted workers, effective CPU/memory limits, per-query timings, and oversubscription observations; distinguish successful completion from demonstrated scaling.
+- **L1/L2 Honesty:** Discover and run all current routine L1 cases (currently 7 reads + 12 writes in `crates/wyrd/wyrd-capacity/src/bin/capacity/cases.rs:477`) with object-correlated physical-format proof linking published Iceberg data-file records and query-correlated decoder evidence to actual Vortex objects; explicitly state **"quantitative L1 comparison unavailable"** and **"L2 `bench:l2:bifrost` performance preservation unproven"** unless explicitly run.
+- **Hard Stop Condition:** *A missing inherited mechanism, an unexplained execution/performance regression, or a weakened storage/security/resource assertion prevents retirement acceptance. Return implementation defects to the owning task for remediation. Phase 5 does not authorize a new algorithm, changed threshold, weakened proof, or unsupported performance-parity claim.*
+
+---
+
+### Hard Verifier Exit Gate
+
+Phase 5 (and each individual journey 5.1 and 5.2) is **NOT complete** until:
+0. TASK-004's maintainer-accepted end-of-phase review/remediation, its intermediate stop/go (or a recorded maintainer decision after a miss) and Phase 1–2 prerequisite acceptance are on record, AND
+1. All 13 families in the Frozen Retirement Replay Manifest pass identically **before** and **after** deleting `oracle/vortex_engine/` via `test_support.rs` (including live OOM, live cancellation 0-settlement, multi-worker overlap, zero-work counters, and persisted-plus-live `[101, 202, 303] -> [101, 202, 303, 404]` template reuse), all Gate 3 / `32c/64g` / `verify:bifrost` / L1 format proofs are recorded, and the research handoff resolves without the active packet, AND
+2. A **read-only Codex (`gpt-6.1-sol` medium) verifier** audits the pre- and post-deletion replay evidence, actual diff, all-43 regression disclosure, L1 format proofs, and durable research handoff and signs off **PASS (0 P0, 0 P1)** across all 4 pillars, AND
+3. The maintainer's end-of-plan `$wyrd-task-review` with Codex accepts the candidate; the verifier above never substitutes for it.
+
+Any P0 or P1 finding blocks Phase 5 exit until remediated and re-verified to **PASS (0 P0, 0 P1)**.

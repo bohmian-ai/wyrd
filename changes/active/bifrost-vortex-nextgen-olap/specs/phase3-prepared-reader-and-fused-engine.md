@@ -55,8 +55,9 @@ Wired behind the existing `VortexAggregateExec` / `fuse_vortex_plans` seam (`ora
 ### Required Clean-Room Safe-Rust Execution Algorithms
 1. **`code.front_light` (`Q33`, `Q34`, `Q12`, `Q14`):**
    - Per-part/slice dense `u32` counter array indexed by local dict code; track touched codes whose count transitions `0 → 1`.
-   - At slice end, emit **one compact record per touched code**: `(value_hash_64, count, file_slice_code_locator)`.
-   - Merge across slices/files by `value_hash_64` with **exact byte-equality collision resolution** (NEVER treat 64-bit or 128-bit hash equality alone as exact!).
+   - At slice end, emit **one full key-image record per touched code**: `(fp128_lo, fp128_hi, count, file_slice_code_locator)` using a process-seeded 128-bit SipHash-2-4 fingerprint; the locator is the group's independent output representative.
+   - Merge across slices/files by routing hash, resolving routing collisions by complete key-image comparison: both fingerprint words for eligible dictionary strings, with no probe-time representative decompression, and exact byte equality for non-fingerprinted byte-valued keys. SQL NULL stays distinct from every non-null image, and local dictionary codes never establish cross-dictionary identity.
+   - Fingerprint equality defines group identity for eligible keys (spec REQ-003). This supersedes the earlier exact byte-equality requirement and claims no mathematically exact byte identity.
    - Materialize UTF-8 strings only for the surviving final `LIMIT K` groups.
 2. **`countwalk` + `HAVING`-Deferred `MIN(str)` (`Q28`, `Q27`):**
    - Pass over codes: increment dense `u32` source-code counts (no regex or string length work per row).
@@ -103,7 +104,7 @@ Wired behind the existing `VortexAggregateExec` / `fuse_vortex_plans` seam (`ora
 
 ## 4. Mandatory Phase 3 Tests
 - Prepared `1,024`-tile reader parity across `BitPacked`/`BitPackedV2`/`FoR`/`RLE`/`Constant`/nulls/patches/slices + zero per-tile heap allocation assertion.
-- Forced 64-bit hash-collision test for `code.front_light` proving exact byte-equality resolution.
+- Forced routing-hash collision test for `code.front_light` proving that distinct values stay distinct: eligible dictionary strings by comparing both 128-bit fingerprint words without decompressing a representative, non-fingerprinted byte keys by exact byte equality, and NULL apart from every non-null image.
 - Two-pass scalar candidate admission tests covering: exact ties at `LIMIT K`, `NULL` keys, `HAVING` interaction, and unprofitable fallback to ordinary radix agg.
 - Inter-granule cancellation test proving cancelled queries abort cleanly within 1 granule.
 - `43/43 --verify` DataFusion parity on `--files 1` and `--files 5` + all-43 `samply` profile.

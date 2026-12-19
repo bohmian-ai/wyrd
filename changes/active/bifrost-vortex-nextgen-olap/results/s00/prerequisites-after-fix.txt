@@ -1,0 +1,10 @@
+[test:bifrost:prerequisites] $ bash scripts/test-bifrost-prerequisites.sh
+ok   prereq-build-server (exit 17, 1 tasks)
+ok   prereq-py-setup (exit 23, 2 tasks)
+ok   prereq-ts-install (exit 29, 3 tasks)
+ok   prereq-ts-build (exit 31, 4 tasks)
+ok   prereq-ts-build-testing (exit 37, 5 tasks)
+ok   all-succeed (exit 0, 13 tasks)
+ok   lane-fails (exit 1, 13 tasks)
+all bifrost prerequisite cases passed
+exit=0

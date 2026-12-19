@@ -1,0 +1,536 @@
+{
+  "label": "baseline",
+  "layout": "unsplit",
+  "packages": [
+    "vala-bifrost-redux"
+  ],
+  "git_head": "0233e98206a0ac5387a02f77e049616b45f0d818",
+  "git_dirty_paths": 47,
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.0\nLLVM version: 23.1.1",
+  "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+  "nextest": "cargo-nextest 0.9.143 (60fa45f63 2026-08-04)",
+  "host": {
+    "os": "Linux-7.1.5-76070105-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+    "logical_cpus": 32,
+    "ram_bytes": 98742128640
+  },
+  "target_dir": "/home/thorrester/Documents/GitHub/wyrd-worktrees/wyrd-vortex/target",
+  "feature_graph_sha256": "21a7ad160f3a7709799b4e85787d013202460dd4f89f525506f6650b67cef2ae",
+  "samples_per_class": 5,
+  "warmups_per_class": 1,
+  "classes": [
+    {
+      "class": "warm_noop_check",
+      "command": "cargo check --locked -p vala-bifrost-redux --lib --message-format=json --timings",
+      "edit_file": null,
+      "edit_package": null,
+      "edit_anchor": null,
+      "pre_edit_sha256": null,
+      "focused_test": null,
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 0.285,
+          "recompiled": [],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 0.285,
+          "recompiled": [],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 0.293,
+          "recompiled": [],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 0.281,
+          "recompiled": [],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 0.292,
+          "recompiled": [],
+          "source_sha256_restored": true
+        }
+      ],
+      "median_s": 0.285,
+      "min_s": 0.281,
+      "max_s": 0.293,
+      "recompiled_union": [],
+      "timing_html": "timings/warm_noop_check.html",
+      "zero_recompilation": true
+    },
+    {
+      "class": "engine_private_edit",
+      "command": "cargo nextest run --locked -p vala-bifrost-redux --lib --features vala-bifrost-redux/test-support --no-tests=fail --timings -E test(=oracle::engine::key::tests::sip128_matches_all_262_vectors)",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/oracle/engine/key.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn siphash24_128(k0: u64, k1: u64, bytes: &[u8]) -> [u64; 2] {",
+      "pre_edit_sha256": "d52c0aab74b5f2ea643053b1a6cb2a8d5c0adfcf944b3e7ca29c23adcf85e4a0",
+      "focused_test": "oracle::engine::key::tests::sip128_matches_all_262_vectors",
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 20.17,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 19.903,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 19.697,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 20.864,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 20.472,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        }
+      ],
+      "median_s": 20.17,
+      "min_s": 19.697,
+      "max_s": 20.864,
+      "recompiled_union": [
+        "vala-bifrost-redux"
+      ],
+      "timing_html": "timings/engine_private_edit.html"
+    },
+    {
+      "class": "scan_private_edit",
+      "command": "cargo nextest run --locked -p vala-bifrost-redux --lib --features vala-bifrost-redux/test-support --no-tests=fail --timings -E test(=oracle::vortex_scan::derived_dict_tests::derived_dict_builds_once_and_reuses_across_workers)",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/oracle/vortex_scan/derived_dict.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn derived_alloc_err(e: std::collections::TryReserveError) -> DataFusionError {",
+      "pre_edit_sha256": "e041bd6d82a186e3ec3be754c5b75d1610545162640aaac097b9053c18f47911",
+      "focused_test": "oracle::vortex_scan::derived_dict_tests::derived_dict_builds_once_and_reuses_across_workers",
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 16.893,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 23.559,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 21.306,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 20.55,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 16.801,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        }
+      ],
+      "median_s": 20.55,
+      "min_s": 16.801,
+      "max_s": 23.559,
+      "recompiled_union": [
+        "vala-bifrost-redux"
+      ],
+      "timing_html": "timings/scan_private_edit.html"
+    },
+    {
+      "class": "fused_private_edit",
+      "command": "cargo nextest run --locked -p vala-bifrost-redux --lib --features vala-bifrost-redux/test-support --no-tests=fail --timings -E test(=oracle::fused::top_k::tests::streaming_top_k_selects_top_counts_with_secondary_tie_order)",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/oracle/fused/top_k.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn push_arena_slice(arena: &mut Vec<u8>, bytes: &[u8]) -> DataFusionResult<u64> {",
+      "pre_edit_sha256": "010251170954fb4bf67af95ba6f2ad9dd4c9ccc66938d9189c368eeeeb021a39",
+      "focused_test": "oracle::fused::top_k::tests::streaming_top_k_selects_top_counts_with_secondary_tie_order",
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 21.468,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 20.193,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 20.042,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 18.391,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 19.787,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        }
+      ],
+      "median_s": 20.042,
+      "min_s": 18.391,
+      "max_s": 21.468,
+      "recompiled_union": [
+        "vala-bifrost-redux"
+      ],
+      "timing_html": "timings/fused_private_edit.html"
+    },
+    {
+      "class": "oracle_test_only_edit",
+      "command": "cargo nextest run --locked -p vala-bifrost-redux --lib --features vala-bifrost-redux/test-support --no-tests=fail --timings -E test(=oracle::hash_partition::tests::opened_bits_enforces_wide_floor_at_width_eight)",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/oracle/hash_partition.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn opened_bits_enforces_wide_floor_at_width_eight() {",
+      "pre_edit_sha256": "81e86c783dbe6b74e1effc06b3389dbcd4a505c0cde91ef6acbf0169a2297872",
+      "focused_test": "oracle::hash_partition::tests::opened_bits_enforces_wide_floor_at_width_eight",
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 19.617,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 17.054,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 19.66,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 19.86,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 19.516,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        }
+      ],
+      "median_s": 19.617,
+      "min_s": 17.054,
+      "max_s": 19.86,
+      "recompiled_union": [
+        "vala-bifrost-redux"
+      ],
+      "timing_html": "timings/oracle_test_only_edit.html"
+    },
+    {
+      "class": "scribe_private_edit",
+      "command": "cargo nextest run --locked -p vala-bifrost-redux --lib --features vala-bifrost-redux/test-support --no-tests=fail --timings -E test(=scribe::seal_key::tests::bucketing_is_exact_for_both_granularities)",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/scribe/seal_key.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn row_partitions<'a>(",
+      "pre_edit_sha256": "4c225cdb4724ef8e19e79ba3e10a8bb8f7c9e397a4c41e0886ecb7a90a4d4f72",
+      "focused_test": "scribe::seal_key::tests::bucketing_is_exact_for_both_granularities",
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 20.464,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 19.836,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 20.292,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 20.193,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 19.759,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        }
+      ],
+      "median_s": 20.193,
+      "min_s": 19.759,
+      "max_s": 20.464,
+      "recompiled_union": [
+        "vala-bifrost-redux"
+      ],
+      "timing_html": "timings/scribe_private_edit.html"
+    },
+    {
+      "class": "forge_private_edit",
+      "command": "cargo nextest run --locked -p vala-bifrost-redux --lib --features vala-bifrost-redux/test-support --no-tests=fail --timings -E test(=forge::leader::tests::due_rule_boundaries_match_risingwave)",
+      "edit_file": "crates/vala/vala-bifrost-redux/src/forge/leader.rs",
+      "edit_package": "vala-bifrost-redux",
+      "edit_anchor": "fn after(now: DateTime<Utc>, duration: Duration) -> DateTime<Utc> {",
+      "pre_edit_sha256": "370d5ca9a9f5e58b48b7526f02d3cf82828dd6e8cebe36001e29302c24124568",
+      "focused_test": "forge::leader::tests::due_rule_boundaries_match_risingwave",
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 19.776,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 20.146,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 21.429,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 20.018,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 16.799,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        }
+      ],
+      "median_s": 20.018,
+      "min_s": 16.799,
+      "max_s": 21.429,
+      "recompiled_union": [
+        "vala-bifrost-redux"
+      ],
+      "timing_html": "timings/forge_private_edit.html"
+    },
+    {
+      "class": "server_only_edit",
+      "command": "cargo build --locked -p wyrd-server --bin wyrd-server --timings",
+      "edit_file": "crates/wyrd/wyrd-server/src/otlp_logs_decode.rs",
+      "edit_package": "wyrd-server",
+      "edit_anchor": "fn visit_scope(bytes: &[u8], facts: &mut LogsWireFacts) -> Result<(), IngestError> {",
+      "pre_edit_sha256": "f555f792d9d2ceef0926e4a7c87ba55f025544abdd2cbbfda4b91de29a497bd2",
+      "focused_test": null,
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 16.01,
+          "recompiled": [
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 15.15,
+          "recompiled": [
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 14.987,
+          "recompiled": [
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 13.632,
+          "recompiled": [
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 20.977,
+          "recompiled": [
+            "wyrd-server"
+          ],
+          "source_sha256_restored": true
+        }
+      ],
+      "median_s": 15.15,
+      "min_s": 13.632,
+      "max_s": 20.977,
+      "recompiled_union": [
+        "wyrd-server"
+      ],
+      "timing_html": "timings/server_only_edit.html"
+    },
+    {
+      "class": "warm_test_compile",
+      "command": "cargo test --locked -p vala-bifrost-redux --features vala-bifrost-redux/test-support,vala-bifrost-redux/bench-support --no-run --timings",
+      "edit_file": null,
+      "edit_package": null,
+      "edit_anchor": null,
+      "pre_edit_sha256": null,
+      "focused_test": null,
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 20.928,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 26.747,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 20.674,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 27.444,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 22.93,
+          "recompiled": [
+            "vala-bifrost-redux"
+          ],
+          "source_sha256_restored": true
+        }
+      ],
+      "median_s": 22.93,
+      "min_s": 20.674,
+      "max_s": 27.444,
+      "recompiled_union": [
+        "vala-bifrost-redux"
+      ],
+      "timing_html": "timings/warm_test_compile.html"
+    }
+  ]
+}

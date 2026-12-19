@@ -1,0 +1,19 @@
+FAIL prereq-build-server: exit 0 (want 17)
+  launched: build:server
+  expected: build:server
+FAIL prereq-py-setup: exit 0 (want 23)
+  launched: build:server py:setup
+  expected: build:server py:setup
+FAIL prereq-ts-install: exit 0 (want 29)
+  launched: build:server py:setup ts:install
+  expected: build:server py:setup ts:install
+FAIL prereq-ts-build: exit 0 (want 31)
+  launched: build:server py:setup ts:install ts:build
+  expected: build:server py:setup ts:install ts:build
+FAIL prereq-ts-build-testing: exit 0 (want 37)
+  launched: build:server py:setup ts:install ts:build ts:build:testing
+  expected: build:server py:setup ts:install ts:build ts:build:testing
+ok   all-succeed (exit 0, 13 tasks)
+ok   lane-fails (exit 1, 13 tasks)
+5 bifrost prerequisite case(s) failed
+exit=1

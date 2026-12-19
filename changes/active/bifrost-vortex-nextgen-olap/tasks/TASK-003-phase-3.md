@@ -281,8 +281,12 @@ REQ-003, REQ-004, REQ-007, REQ-008. From journey 2's prepared source and actual
 FlatDict owners, selected slice-local codes drive front-light counts/touched
 values, then live-code countwalk transforms and eligible deferred MIN.
 DataFusion consumes exact merged aggregate states and materializes needed
-result strings. Merge cross-file values by hash plus exact bytes; local codes
-are not global identities. Counter widths cover their actual scope. Preserve
+result strings. Merge cross-file values under REQ-003's key identity: routing
+collisions compare the complete key image, eligible dictionary strings compare
+both words of their process-seeded 128-bit SipHash-2-4 fingerprint without
+decompressing a representative and keep an independent output representative,
+non-fingerprinted byte keys compare exact bytes, and NULL stays distinct from
+every non-null image. Local codes are not global identities. Counter widths cover their actual scope. Preserve
 multiplicity, coercion, AVG state, HAVING dependencies and required errors.
 
 The SDK caller groups multiple files whose same strings have different codes,
@@ -308,8 +312,8 @@ a multiset. For the `a` group, assert MIN of the original strings is `A`.
 Use selected and unselected fallible values to pin the existing DataFusion
 error versus success behavior with the same predicate/operation. Assert live
 code processing and deferred materialization on the real query. Force a hash
-collision at the value-identity owner and require distinct values to stay
-distinct. A fixture that never creates two real dictionaries fails setup.
+routing-hash collision at the value-identity owner and require distinct
+values to stay distinct on both the fingerprinted and the exact-byte paths. A fixture that never creates two real dictionaries fails setup.
 
 REQ-011. On the exact cross-slice fixture, observe selected code-domain
 rows and actual deferred materializations. Distinguish full-string fallback
@@ -449,8 +453,43 @@ measurements are verification, not extra user scenarios.
 
 Phase exit requires connected proof for all six journeys, all43 parity and
 activation evidence, resource/lifecycle/follower coverage, replaced
-responsibilities retired and explicit experiment verdicts. REQ-009's global
-intermediate check belongs after phase 4; phase 3 invents no extra numeric gate.
+responsibilities retired, explicit experiment verdicts and the Stage 1
+qualification below. REQ-009's global intermediate check still belongs after
+phase 4.
+
+### Stage 1 phase-exit qualification
+
+The phase-3 exit candidate qualifies on the official local method: 9950X, 16
+effective CPUs, 32 GiB, `tuned=no`, the official 100-file corpus of
+99,997,497 rows and all 43 queries. Use unrounded successful observations; a
+failed or missing repetition invalidates qualification.
+
+| Requirement | Stage 1 |
+|---|---:|
+| Best-hot sum | ≤ 3.00 s |
+| Raw hot geomean | Report |
+| Verified queries | 43/43 |
+| Successful official repetitions | 129/129 |
+| Complete diagnostic repetitions | 129/129 |
+| Peak process RSS | ≤ 20.90 GiB and ≤ matched reference budget |
+| Mimalloc peak committed | ≤ 15.9 GiB |
+| Mimalloc total committed | ≤ 31.8 GiB |
+| Governed/live memory parity | Required |
+| Governed shutdown balance | 0 B, explicitly settled |
+| Exact requested allocation traffic | Report separately, matched instrumentation only |
+| Total storage-root bytes, dead data-object bytes, fresh durable sorted load | Report |
+| Scaling, 32 vCPU / 64 GiB | Required |
+| Historical comparison against `c7c693caa2` with recorded fork identities | Required |
+| Matched diagnostic control | Required |
+| Independent milestone diagnosis | Required |
+
+The 15.9 GiB peak-commit ceiling is the maintainer-ratified interpretation of
+matched peak-commit parity. The scaling run demonstrates the actual resource
+configuration, absence of oversubscription, correctness and per-query scaling;
+it sets no speedup threshold. A missing required parity measurement blocks
+that parity claim and the certification that depends on it. A Stage 1 miss
+pauses advancement for diagnosis and a maintainer decision; do not weaken
+targets.
 Close its experiment entry and provide the immutable candidate/task evidence
 to the maintainer for their `$wyrd-task-review` with Codex at this plan's end.
 This is separate from pre-Gate-3 diagnosis. No automatic implementation review,
@@ -591,3 +630,118 @@ material redesign or changed contract returns to the maintainer. No JIT,
 new persistent layout, engine toggle, benchmark production branch or new
 coordination wait is authorized here.
 
+## Mandatory Closeout Gate: Orthogonal Logical-Grouping Parity Record & Dual Independent Signoff
+
+Phase 3 is **NOT complete** until a written **Orthogonal Parity Record** is completed and signed off for all 7 logical groupings below. SQL output parity alone is never sufficient, and **no qualifying benchmark run may occur until independent audits sign off**.
+
+### Required Written Closeout Record (Every Column Must Be `YES`) — Signed Off on `e5dfb5c26`
+
+| # | Logical Grouping | Bifrost Owner | Comparison Reference Owner | Algorithm | Execution | Memory | Tests | Reviewer 1 (Codex `gpt-6.1-sol` medium, Parity) | Reviewer 2 (Codex `gpt-6.1-sol` medium, Adversarial) |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | Scan Decode & Lane Publication | `vortex-fastlanes`, `oracle/fused/scan.rs`, `oracle/fused/aggregate/update.rs`, `oracle/fused/distinct_exec.rs` | Reference scan/lane decoder | YES | YES | YES | YES | PASS (0 P0, 0 P1) | PASS (0 P0, 0 P1) |
+| 2 | Work Claiming & Parallel Scheduling | `oracle/vortex_engine/morsel.rs`, `oracle/fused/top_k_scan.rs`, `oracle/fused/unordered_limit_exec.rs` | Reference claim/width/walk driver | YES | YES | YES | YES | PASS (0 P0, 0 P1) | PASS (0 P0, 0 P1) |
+| 3 | Key Identity, String Reps & Dict Fronts | `oracle/fused/keys/`, `oracle/fused/dictionary/` | Reference dict/code-front/rep layer | YES | YES | YES | YES | PASS (0 P0, 0 P1) | PASS (0 P0, 0 P1) |
+| 4 | Hash Table, Probing & Local Pre-Agg / Prefilter | `oracle/fused/keys/mod.rs`, `oracle/fused/distinct.rs`, `oracle/fused/admission.rs`, `oracle/fused/two_pass_exec.rs` | Reference table/bypass/prefilter layer | YES | YES | YES | YES | PASS (0 P0, 0 P1) | PASS (0 P0, 0 P1) |
+| 5 | Parallel Merge, Owner Regions & Bounded Top-K | `oracle/fused/grouped_exec.rs`, `oracle/fused/merge/`, `oracle/fused/two_pass_exec.rs`, `oracle/fused/top_k.rs` | Reference merge/section/top-k layer | YES | YES | YES | YES | PASS (0 P0, 0 P1) | PASS (0 P0, 0 P1) |
+| 6 | Memory Governance, Pre-Admission & Lifecycle | `oracle/fused/memory.rs`, `FusedReservation`, `RetainedBatchStream`, `oracle/fused/contract_tests.rs` | Reference memory-grant/lifecycle layer | YES | YES | YES | YES | PASS (0 P0, 0 P1) | PASS (0 P0, 0 P1) |
+| 7 | Late Materialization & Phase-4 Cache Seam | `oracle/fused/top_k_scan.rs` (Phase-2 gather), `oracle/fused/unordered_limit_exec.rs`, `storage/file_cache.rs` (Phase-3 boundary) | Reference fetch-site / cache boundary | YES | YES | YES | YES | PASS (0 P0, 0 P1) | PASS (0 P0, 0 P1) |
+
+### Hard Closeout Rules (Task 003)
+
+1. **All `YES` across all 4 dimensions:** Every grouping must score `YES` on **Algorithm**, **Execution**, **Memory**, and **Tests** (non-cheatable proofs via `oracle/fused/test_support.rs`: live barrier overlap, live in-flight cancel/error 0-settlement with park gates kept closed, boundary-OOM pre-admission, worker-scoped allocator-level zero-alloc hot-path proof, and exact zero-work / zero-copy / zero-fallback counters).
+2. **Shared Enforcement Foundation & Exhaustive Operator Registration (Required Before Phase 3 Closeout):**
+   - **Compile-Time Single-Owner Types:** Lock production invariants in shared types: `#[cfg(test)]`-gate unreserved `MorselScheduler::new`, centralize one shared `estimate_flat_tag_table_bytes` helper matching `ceil(n * 4 / 3)`, add compile-time `const _: () = assert!(...)` proving radix/subdivision hash-bit slices never overlap `FlatTagTable` H1 (`0..16`) or H2 (`57..64`), and provide one shared `RetainedBatchStream` wrapper in `oracle/fused/memory.rs` used by every fused operator so output reservation retention is enforced by construction.
+   - **Parametric `FusedOperatorContract` Harness (`oracle/fused/test_support.rs`):** Register every fused `ExecutionPlan` (`FusedScalarAggregateExec`, `FusedDictGroupExec`, `FusedDistinctRidersExec`, `FusedTwoPassGroupExec`, `VortexTopKScanExec`, `FusedUnorderedLimitExec`) into one shared parametric conformance suite proving: (a) stepped OOM boundary sweep from `0` to peak (`ResourcesExhausted`, `peak <= limit`, `0` settlement), (b) active-stream-drop cancellation at a live `Barrier` with I/O gates kept closed and no external parent cancel (`current_active == 0`, `reserved == 0`), (c) live output-batch reservation retention until next poll / EOF / drop, and (d) worker-scoped allocator instrumentation around every exercised worker hot loop, aggregated across all spawned workers, plus a self-test proving that an injected worker-thread allocation fails the assertion.
+3. **Mandatory Pre-Review Mechanical Sibling-Sweep (Zero-Hit Gate Before Review):** Before launching any closeout review round, run an automated cross-operator sweep across all of `oracle/fused/` and `oracle/vortex_engine/` proving **0 remaining instances** of:
+   - Unreserved `MorselScheduler::new` or un-admitted scheduling/seed vectors in production paths
+   - Hardcoded worker, thread, or owner concurrency caps (`MAX_THREADS`, `.clamp(1, N)`, `.min(N)` on parallelism)
+   - Hash-table byte estimators diverging from `FlatTagTable::with_capacity` (`ceil(n * 4 / 3)`) or `StringArena` slab rounding
+   - Radix/subdivision hash-bit slices overlapping `FlatTagTable` H1 (`0..16`) or H2 (`57..64`)
+   - `JoinSet`s missing shared `CancelOnDropGuard` / `abort_and_drain_join_set` or active-stream-drop tests with park gates kept closed
+   - Emitted `RecordBatch` streams dropping output `FusedReservation` before next poll or stream drop
+   - Retired duplicate operators or red `--lib` tests
+4. **Dual Independent Two-Lens Reviewer Consensus (14 Independent Reviews Total):** **2 independent read-only reviewers** must audit each of the 7 logical groupings separately using two distinct lenses and **agree (`PASS`, 0 P0, 0 P1, all 4 columns `YES`)** before Phase 3 closes:
+   - **Reviewer A (Parity Lens):** Audits algorithm, execution flow, memory layout, and test coverage against the target reference mechanics.
+   - **Reviewer B (Adversarial Invariant & Mutation-Cheatability Lens):** Audits cross-operator invariants (consuming the mechanical sweep output) and verifies that reverting any guarded invariant actually breaks its regression test.
+5. **Code Quality:** All code must be clean, maintainable, well-structured, idiomatic Rust following repository best practices (`mise run fmt`, clippy `-D warnings`, full rustdoc, zero hacks).
+6. **Scope Boundary:** This parity record adds to, and never replaces, the phase exit above: Phase 1–2 prerequisite acceptance, the Stage 1 qualification matrix, the `32 vCPU / 64 GiB` scaling run, comparison against `c7c693caa2` with recorded fork identities, matched diagnostic controls with independent milestone diagnosis, a maintainer decision after any target miss and the maintainer's end-of-phase `$wyrd-task-review` approval. Warm caching, metadata short-circuiting, REQ-009's intermediate targets and 43-query side-by-side reference profiling belong to Task 004.
+
+### Grouped distinct merge follow-up
+
+The working tree based on `b65b4b28c` covers groups 5 and 6 above. The original
+27-test selection passed before the change. The expanded
+`runtime_partition_distinct_owner_fold_100m_rows` first exposed a 48-byte plan
+for a 24-byte string-group stream. The final run verified 100 million consumed
+rows (320,000 varied rows plus 99,680,000 hot-group duplicates), one visit per
+retained pair, concurrent typed and dictionary table charges, and zero working
+bytes after completion, refusal and active cancellation. It also verified a
+single scratch construction across recursive group splits, zero refused string
+copies and one successful copy, and multiple dictionary leaves feeding a
+width-one LIMIT 1 heap over 8,192 groups. The grant matched the available
+working share. No PostgreSQL, Scribe, object storage or Vault waits changed.
+
+Formatting and strict Clippy passed. The requested selection passed 27/27 and
+the remaining distinct tests passed 43/43. The renamed grouped fold test also
+passed alone. These checks cover the local remediation only.
+
+```sh
+mise run fmt
+mise exec -- cargo clippy --locked -p vala-bifrost-redux --all-features --all-targets -- -D warnings
+mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct::tests::runtime_partition_distinct_owner_fold_100m_rows) | test(=oracle::fused::contract_tests::fused_operator_contract_work_budgets) | test(=oracle::fused::cost_contracts::cost_contract_distinct_merge_131k_groups_bounded_reservations_and_allocs) | test(/^oracle::fused::merge::/) | test(/^oracle::memory::/) | test(/^oracle::hash_partition::/)'
+mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/^oracle::fused::distinct::/) and not test(=oracle::fused::distinct::tests::runtime_partition_distinct_owner_fold_100m_rows)'
+mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct::grouped_fold_tests::grouped_distinct_single_hash_sparse_batch_fold_budget)'
+```
+
+### Output construction admission (REQ-004, P1-16)
+
+Against the staged candidate on `b65b4b28c`, the three new regressions failed
+before the fix. The plain builder retained 16,384 bytes, locked selection reached
+the key gather, and compressed output entered the decoder on a destination-only
+grant. The unstaged fix passed all seven selected debug tests, formatting and
+strict Clippy. No external waits changed.
+
+- `plain_output_sizes_payload_before_append` verifies an 8,193-byte payload
+  capacity under a 9 KiB grant and refusal before construction on a smaller grant.
+- `locked_output_refuses_before_numeric_gather` verifies refusal before reading
+  selected keys and successful decoding of 1,024 UInt32 keys with native scratch.
+- `compressed_output_refuses_before_decode` verifies refusal at 9 KiB and
+  success at 17 KiB with simultaneous scratch and destination backing.
+
+All three assert typed exhaustion and zero outstanding bytes. The format and
+Clippy commands above were unchanged. The focused selector was
+
+```sh
+mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/vortex_engine::output::|vortex_engine::unordered_limit::|variable_width_output_refuses_before_decode|sliced_output_retains_one_backing_charge|composite_views_refuse_before_build|locked_output_refuses_before_selection/)'
+```
+
+### Runtime partition memory follow-up (REQ-004)
+
+Unstaged changes over the index at `b65b4b28c`. No PostgreSQL, Scribe,
+object storage or Vault waits changed.
+
+- P1-37. `nested_row_bytes_count_admits_before_decode` reached construction
+  with 4 KiB before the fix. It now checks refusal at 4 and 96 KiB before
+  decoding and a 64 KiB List<Utf8> key with COUNT(*) at 512 KiB.
+- P2-05. `grouped_grant_keeps_only_populated_columns_and_staging` found
+  163,840 extra bytes in the first case. It checks exact grant-time backing
+  at 2,048 partitions for integer, general and dictionary groups.
+- P2-06. `consumed_block_lists_release_only_their_own_capacity` found 96
+  excess bytes after the first list dropped. It checks spare and grown lists,
+  peer payload retention and settlement across typed and dictionary routes.
+- P2-07. `global_partial_consolidates_after_worker_grant_retires` checks the
+  exact live bytes at output admission and verifies that a retained grant
+  would exceed the pool during consolidation. The first fixture failed at
+  worker growth with 1,458.8 KiB available for a 1,536 KiB replacement.
+  The corrected budget allows that overlap. The initial failure did not
+  establish a pre-fix failure at consolidation, so test-first proof for
+  this finding is incomplete.
+- P2-08. `wide_empty_string_scatter_transfers_only_live_backing` measured
+  16,405 excess bytes before the fix. It checks scratch, assembled SUM
+  blocks, a 512-byte merge grant and zero settlement at 2,048 partitions.
+
+Formatting and strict Clippy passed with the commands above. The requested
+debug selection passed 60/60, including all five regressions.
+
+```sh
+mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(/vortex_engine::output::|vortex_engine::ingest::worker::|vortex_engine::merge::|fused::distinct::owner_region_distinct_tests::|runtime_partition_distinct_owner_fold/)'
+```

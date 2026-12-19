@@ -13,10 +13,9 @@
 //! delivered. A lost response therefore leaves committed state the browser
 //! never learns of, with the consequences each owner documents: unused login
 //! state expires and a new sign-in replaces it
-//! ([`BrowserSessions::begin`]); a session undelivered from recovery or the
-//! provider callback cannot be recovered from its digest, and retrying
-//! recovery or signing in again creates a fresh one
-//! ([`BrowserSessions::recover`]); and a repeated logout is safe
+//! ([`BrowserSessions::begin`]); a session undelivered from the provider
+//! callback cannot be recovered from its digest, and signing in again creates
+//! a fresh one; and a repeated logout is safe
 //! ([`BrowserSessions::logout`]).
 
 use axum::Json;
@@ -29,11 +28,11 @@ use url::Url;
 use wyrd_auth::browser_sessions::{BROWSER_SESSION_TTL, BrowserSessions, CreatedBrowserSession};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{
-    BrowserApiKeyRequest, BrowserLoginRequest, BrowserLoginResponse, BrowserLogoutRequest,
-    BrowserSessionQuery, BrowserSessionView, BrowserSessionsResponse, ContactRequest,
-    ContactVerifyRequest, DiscoveryPage, DiscoveryQuery, DiscoveryRequest, DiscoveryVerifyRequest,
-    PasswordChangeRequest, PasswordLoginRequest, PasswordResetCodeRequest, PasswordResetRequest,
-    PasswordSignupRequest, ProofStatus, ProofStatusResponse,
+    BrowserLoginRequest, BrowserLoginResponse, BrowserLogoutRequest, BrowserSessionQuery,
+    BrowserSessionView, BrowserSessionsResponse, ContactRequest, ContactVerifyRequest,
+    DiscoveryPage, DiscoveryQuery, DiscoveryRequest, DiscoveryVerifyRequest, PasswordChangeRequest,
+    PasswordLoginRequest, PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest,
+    ProofStatus, ProofStatusResponse,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::TenantSlug;
@@ -94,6 +93,31 @@ pub(crate) fn session_cookies(headers: &HeaderMap) -> Vec<(Option<TenantSlug>, S
             ))
         })
         .collect()
+}
+
+/// Select the single browser-session cookie matching `tenant`, ignoring
+/// unrelated workspace cookies.
+///
+/// Cookie names are filtered before any opaque session value is resolved.
+///
+/// # Errors
+/// Returns [`WyrdError::Validation`] with reason `browser_session_ambiguous`
+/// when more than one cookie carries `tenant`'s name.
+pub(crate) fn select_session_cookie(
+    headers: &HeaderMap,
+    tenant: &TenantSlug,
+) -> Result<Option<String>, WyrdError> {
+    let mut matches = session_cookies(headers)
+        .into_iter()
+        .filter_map(|(label, value)| (label.as_ref() == Some(tenant)).then_some(value));
+    match (matches.next(), matches.next()) {
+        (None, _) => Ok(None),
+        (Some(value), None) => Ok(Some(value)),
+        (Some(_), Some(_)) => Err(WyrdError::Validation {
+            message: "send exactly one browser-session cookie for this workspace".to_owned(),
+            details: serde_json::json!({ "reason": "browser_session_ambiguous" }),
+        }),
+    }
 }
 
 /// Every cookie (name, value) pair a request presents, split per RFC 6265
@@ -412,54 +436,6 @@ pub(crate) fn see_other(location: &str, cookies: Vec<HeaderValue>) -> Response {
     response
 }
 
-/// `POST /auth/browser/api-key` — recover tenant access with an API key.
-///
-/// The key establishes its tenant; `tenant` must name it. On success a new
-/// session is created for the key's principal with exactly the key's
-/// authority, its cookie is set, and its metadata returned. The key is never
-/// stored or echoed.
-///
-/// # Errors
-/// `403 WYRD_AUTH_403_ORIGIN_REFUSED` without this deployment's exact
-/// `Origin`; `401 WYRD_AUTH_401_API_KEY_INVALID` for every unusable key or a
-/// mismatching tenant; `503 WYRD_AUTH_503_VERIFY_UNAVAILABLE` when the store
-/// fails.
-#[utoipa::path(
-    post,
-    path = "/auth/browser/api-key",
-    request_body = BrowserApiKeyRequest,
-    responses(
-        (status = 200, description = "Session created; its cookie is set",
-          body = BrowserSessionView,
-          headers(("Set-Cookie" = String, description = "The tenant session cookie"))),
-        (status = 401, description = "The key is unusable or belongs to another tenant \
-          (WYRD_AUTH_401_API_KEY_INVALID)", body = WyrdProblem),
-        (status = 403, description = "Origin absent or foreign \
-          (WYRD_AUTH_403_ORIGIN_REFUSED)", body = WyrdProblem),
-        (status = 503, description = "The store is unavailable \
-          (WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
-    ),
-    security(()),
-    tag = "Auth"
-)]
-#[tracing::instrument(level = "debug", skip_all)]
-pub async fn api_key(
-    State(state): State<AppState>,
-    PublicOrigin(origin): PublicOrigin,
-    headers: HeaderMap,
-    id: Option<Extension<RequestId>>,
-    request: Result<Json<BrowserApiKeyRequest>, JsonRejection>,
-) -> Result<Response, WyrdErrorResponse> {
-    let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
-    require_same_origin(&headers, &origin)?;
-    let sessions = browser_sessions(&state)?;
-    let api_key = request.api_key.into_secret_string();
-    let created = sessions
-        .recover(&request.tenant, &api_key, request_id(id).as_str())
-        .await?;
-    signed_in_view(&sessions, &origin, StatusCode::OK, &created).await
-}
-
 /// `GET /auth/browser/session` — the live sessions this browser presents.
 ///
 /// Every `wyrd_session_*` cookie (only the selected tenant's with `tenant`)
@@ -496,13 +472,19 @@ pub async fn session(
     let sessions = browser_sessions(&state)?;
     let mut live = Vec::new();
     let mut dead = Vec::new();
-    for (label, value) in session_cookies(&headers) {
-        if query.tenant.is_some() && label != query.tenant {
-            continue;
+    if let Some(ref tenant) = query.tenant {
+        if let Some(value) = select_session_cookie(&headers, tenant)? {
+            match live_view(&sessions, Some(tenant), &value).await? {
+                Some(view) => live.push(view),
+                None => dead.push(Some(tenant.clone())),
+            }
         }
-        match live_view(&sessions, label.as_ref(), &value).await? {
-            Some(view) => live.push(view),
-            None => dead.push(label),
+    } else {
+        for (label, value) in session_cookies(&headers) {
+            match live_view(&sessions, label.as_ref(), &value).await? {
+                Some(view) => live.push(view),
+                None => dead.push(label),
+            }
         }
     }
     let cleared = dead
@@ -750,18 +732,17 @@ pub async fn password_change(
     ))
 }
 
-/// The value of `tenant`'s session cookie among `headers`.
+/// The value of `tenant`'s single session cookie among `headers`.
 ///
 /// # Errors
-/// Returns [`WyrdError::InvalidToken`] when the request carries none.
+/// Returns [`WyrdError::Validation`] (`browser_session_ambiguous`) when more
+/// than one cookie carries `tenant`'s name, and [`WyrdError::InvalidToken`]
+/// when the request carries none.
 fn tenant_session(headers: &HeaderMap, tenant: &TenantSlug) -> Result<String, WyrdError> {
-    session_cookies(headers)
-        .into_iter()
-        .find_map(|(label, value)| (label.as_ref() == Some(tenant)).then_some(value))
-        .ok_or_else(|| WyrdError::InvalidToken {
-            message: "no live browser session; sign in again".to_owned(),
-            details: serde_json::json!({ "reason": "browser_session_invalid" }),
-        })
+    select_session_cookie(headers, tenant)?.ok_or_else(|| WyrdError::InvalidToken {
+        message: "no live browser session; sign in again".to_owned(),
+        details: serde_json::json!({ "reason": "browser_session_invalid" }),
+    })
 }
 
 /// Name of the cookie holding a contact verification's sealed flow.

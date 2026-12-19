@@ -150,13 +150,14 @@ impl Modify for BrowserSessionAddon {
             BROWSER_SESSION_SCHEME,
             SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::with_description(
                 "wyrd_session_{tenant}",
-                "Opaque tenant browser session set by `/auth/callback` or \
-                 `POST /auth/browser/api-key`, named by the tenant's route key. Used only \
-                 when no `X-Wyrd-Access-Token` is sent: an explicit token always wins and \
-                 never falls back to the cookie. Exactly one session cookie may be sent \
-                 (`400 WYRD_SPEC_400_VALIDATION` otherwise). Any method but GET, HEAD and \
-                 OPTIONS must carry this deployment's exact `Origin` \
-                 (`403 WYRD_AUTH_403_ORIGIN_REFUSED` otherwise). A dead session is \
+                "Opaque tenant browser session set by `/auth/callback`, \
+                 `/auth/social/{provider}/callback`, or `/auth/browser/password/login`, named by \
+                 the tenant's route key. Used only when no `X-Wyrd-Access-Token` is sent: an \
+                 explicit token always wins and never falls back to the cookie. On workspace-\
+                 scoped routes, unrelated workspace cookies are ignored and exactly one cookie \
+                 matching the requested workspace may be sent (`400 WYRD_SPEC_400_VALIDATION` \
+                 otherwise). Any method but GET, HEAD and OPTIONS must carry this deployment's \
+                 exact `Origin` (`403 WYRD_AUTH_403_ORIGIN_REFUSED` otherwise). A dead session is \
                  `401 WYRD_AUTH_401_INVALID_TOKEN`.",
             ))),
         );

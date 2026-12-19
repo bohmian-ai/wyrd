@@ -764,14 +764,27 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
         json!("WYRD_AUTH_400_BAD_TOKEN_FORMAT")
     );
 
-    // Exactly one session cookie; a dead one is refused, never anonymous.
+    // Unrelated workspace cookies are ignored; duplicate cookies for the
+    // requested workspace are refused as ambiguous; a dead cookie is refused,
+    // never anonymous.
     let both = [admin_cookie.clone(), beta_cookie.clone()].concat();
-    let ambiguous = api(
+    let selected = api(
         &server,
         Method::GET,
         "/v1/tenants/test-tenant-1/principals",
         None,
         both,
+        None,
+    )
+    .await;
+    assert_eq!(selected.status, StatusCode::OK, "{}", selected.body);
+    let duplicate = [admin_cookie.clone(), admin_cookie.clone()].concat();
+    let ambiguous = api(
+        &server,
+        Method::GET,
+        "/v1/tenants/test-tenant-1/principals",
+        None,
+        duplicate,
         None,
     )
     .await;
@@ -811,8 +824,10 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
     .await;
     assert_eq!(none.status, StatusCode::UNAUTHORIZED);
 
-    // The session's tenant and the user's least privilege still bind.
-    let foreign = api(
+    // An unrelated workspace cookie alone does not authenticate this workspace;
+    // a mislabeled cookie whose verified session belongs to another workspace
+    // is refused as mismatched.
+    let foreign_only = api(
         &server,
         Method::GET,
         &format!("/v1/tenants/test-tenant-1/principals/{target}/access"),
@@ -821,7 +836,27 @@ async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
         None,
     )
     .await;
-    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+    assert_eq!(
+        foreign_only.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        foreign_only.body
+    );
+    let mislabeled = api(
+        &server,
+        Method::GET,
+        &format!("/v1/tenants/test-tenant-1/principals/{target}/access"),
+        None,
+        vec![(cookie_name(&acme), beta_cookie[0].1.clone())],
+        None,
+    )
+    .await;
+    assert_eq!(
+        mislabeled.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        mislabeled.body
+    );
     let binding = format!(
         "/v1/tenants/test-tenant-1/access/bindings/{}",
         granted.body["id"].as_str().expect("a binding id")
@@ -2624,5 +2659,172 @@ async fn console_service_key_is_headless_only() {
         response.status.is_client_error(),
         "machine key accepted at browser entry"
     );
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// Two live workspace sessions coexist in one browser jar: unfiltered session
+/// metadata enumerates both without merging, filtered reads select only the
+/// requested workspace, duplicate cookies for the same workspace are refused
+/// across session metadata, password change, email request, and the shared
+/// permission catalog, and logout revokes only the selected workspace.
+///
+/// # Panics
+/// Panics when cookie selection merges workspaces, fails to reject duplicates,
+/// or leaks across tenants.
+#[tokio::test(flavor = "current_thread")]
+async fn browser_session_cookie_selection_on_shared_catalog_and_two_workspaces() {
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
+        .await
+        .expect("test server starts");
+    let acme = server.pg_fixture().tenant_slug().to_owned();
+    let beta_id = server.seed_tenant("beta").await.expect("tenant seeds");
+    let acme_admin = admin_bearer(&server, server.data_tenant_id()).await;
+    let beta_admin = admin_bearer(&server, beta_id).await;
+    let acme_enrolled = enroll(&server, &acme_admin, "viewer", "two-acme", &strong(1)).await;
+    let beta_enrolled = enroll_in(
+        &server,
+        &beta_admin,
+        "beta",
+        "admin",
+        "two-beta",
+        &strong(2),
+    )
+    .await;
+    let acme_cookie = (
+        cookie_name(&acme),
+        acme_enrolled.cookie_value(&cookie_name(&acme)),
+    );
+    let beta_cookie = (
+        cookie_name("beta"),
+        beta_enrolled.cookie_value(&cookie_name("beta")),
+    );
+    let both = vec![acme_cookie.clone(), beta_cookie.clone()];
+
+    // Unfiltered session metadata returns both live sessions separately.
+    let enumerated = read(&server, "", both.clone()).await;
+    assert_eq!(enumerated.status, StatusCode::OK, "{}", enumerated.body);
+    let list = enumerated.body["sessions"].as_array().expect("sessions");
+    assert_eq!(list.len(), 2, "{}", enumerated.body);
+    let tenants: BTreeSet<&str> = list.iter().filter_map(|s| s["tenant"].as_str()).collect();
+    assert_eq!(tenants, BTreeSet::from([acme.as_str(), "beta"]));
+
+    // Filtered session metadata returns only the selected workspace.
+    let filtered = read(&server, &format!("?tenant={acme}"), both.clone()).await;
+    assert_eq!(filtered.status, StatusCode::OK, "{}", filtered.body);
+    assert_eq!(filtered.body["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(filtered.body["sessions"][0]["tenant"], json!(acme));
+
+    // Shared permission catalog selects only `?tenant=<key>` and ignores the
+    // unrelated workspace cookie.
+    let catalog = api(
+        &server,
+        Method::GET,
+        &format!("/v1/access/permissions?tenant={acme}"),
+        None,
+        both.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(catalog.status, StatusCode::OK, "{}", catalog.body);
+    assert_eq!(
+        catalog
+            .headers
+            .get(header::CACHE_CONTROL)
+            .map(axum::http::HeaderValue::as_bytes),
+        Some(&b"no-store"[..])
+    );
+    let mislabeled = api(
+        &server,
+        Method::GET,
+        &format!("/v1/access/permissions?tenant={acme}"),
+        None,
+        vec![(cookie_name(&acme), beta_cookie.1.clone())],
+        None,
+    )
+    .await;
+    assert_eq!(
+        mislabeled.status,
+        StatusCode::NOT_FOUND,
+        "{}",
+        mislabeled.body
+    );
+
+    // Duplicate cookies for the requested workspace are refused everywhere.
+    let dup = vec![acme_cookie.clone(), acme_cookie.clone()];
+    for (method, uri, origin, body) in [
+        (
+            Method::GET,
+            format!("/auth/browser/session?tenant={acme}"),
+            None,
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/v1/access/permissions?tenant={acme}"),
+            None,
+            None,
+        ),
+        (
+            Method::POST,
+            "/auth/browser/password/change".to_owned(),
+            Some(ORIGIN),
+            Some(json!({
+                "tenant": acme,
+                "current_password": strong(1),
+                "new_password": strong(3),
+            })),
+        ),
+        (
+            Method::POST,
+            "/auth/browser/email/request".to_owned(),
+            Some(ORIGIN),
+            Some(json!({ "tenant": acme, "email": "ada@example.test" })),
+        ),
+    ] {
+        let refused = send(
+            &server,
+            BrowserRequest {
+                method,
+                uri: &uri,
+                origin,
+                cookies: dup.clone(),
+                body,
+            },
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::BAD_REQUEST,
+            "{uri}: {}",
+            refused.body
+        );
+        assert_eq!(
+            refused.body["details"]["reason"],
+            json!("browser_session_ambiguous"),
+            "{uri}"
+        );
+    }
+
+    // Logging out of `acme` ends only `acme` and leaves `beta` live.
+    let logout = send(
+        &server,
+        BrowserRequest {
+            method: Method::POST,
+            uri: "/auth/browser/logout",
+            origin: Some(ORIGIN),
+            cookies: both.clone(),
+            body: Some(json!({ "tenant": acme })),
+        },
+    )
+    .await;
+    assert_eq!(logout.status, StatusCode::NO_CONTENT);
+    let after = read(&server, "", both).await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.body);
+    let remaining = after.body["sessions"].as_array().expect("sessions");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["tenant"], json!("beta"));
+
     server.shutdown().await.expect("server shuts down");
 }

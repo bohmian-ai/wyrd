@@ -17,10 +17,11 @@ use wyrd_runtime::builtin_roles::BUILTIN_ROLES;
 use wyrd_runtime::{Permission, RoleRef};
 use wyrd_spec::auth::{
     ACCESS_GRANT_PAGE_SIZE, AccessCounts, AccessGrant, AccessQuery, AccessSummary, BindingSubject,
-    CreateGroupRequest, CreateRoleBindingRequest, GrantSource, GroupList, GroupMember, GroupView,
-    Operation, PermissionScope, PrincipalId, PrincipalKindTag, PrincipalStatusCounts,
-    PutRoleRequest, ROLE_PAGE_SIZE, RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList,
-    RoleQuery, RoleSource, RoleView, ScopedRoleAssignment, compile_binding,
+    BrowserSessionQuery, CreateGroupRequest, CreateRoleBindingRequest, GrantSource, GroupList,
+    GroupMember, GroupView, Operation, PermissionCatalog, PermissionScope, PrincipalId,
+    PrincipalKindTag, PrincipalStatusCounts, PutRoleRequest, ROLE_PAGE_SIZE, RoleBindingList,
+    RoleBindingQuery, RoleBindingView, RoleList, RoleQuery, RoleSource, RoleView,
+    ScopedRoleAssignment, compile_binding, permission_catalog,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{AccessGroupId, RoleBindingId};
@@ -42,6 +43,69 @@ use crate::components::auth::Caller;
 use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, body_rejection, path_rejection};
 use crate::state::AppState;
+
+/// Build the shared permission-catalog router mounted directly under `/v1`,
+/// outside `/v1/tenants/{tenantKey}`.
+pub(crate) fn permissions_catalog_router() -> utoipa_axum::router::OpenApiRouter<AppState> {
+    utoipa_axum::router::OpenApiRouter::new().routes(utoipa_axum::routes!(list_access_permissions))
+}
+
+/// Return the shared permission catalog derived from the compiler's own
+/// operation definitions.
+///
+/// Conveys no grants and issues zero product SQL statements and zero Bifrost
+/// submissions. Cookie callers may pass `?tenant=<key>` as on session metadata
+/// to select a single workspace cookie; when supplied, the resolved tenant must
+/// match. Bearer callers authenticate by their verified principal.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query,
+/// `WYRD_AUTH_401_UNAUTHENTICATED` / `WYRD_AUTH_401_INVALID_TOKEN` /
+/// `WYRD_AUTH_401_TOKEN_EXPIRED` when unauthenticated, and
+/// `WYRD_SPEC_404_NOT_FOUND` when `?tenant` names another workspace.
+#[utoipa::path(
+    get,
+    path = "/access/permissions",
+    params(BrowserSessionQuery),
+    responses(
+        (status = 200, description = "Shared permission catalog", body = PermissionCatalog),
+        (status = 400, description = "Malformed query or ambiguous workspace session cookie \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token or matching \
+          workspace browser session (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 404, description = "The requested tenant does not match the verified caller \
+          (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
+        (status = 503, description = "Authorization or verifier unavailable \
+          (WYRD_AUTH_503_VERIFY_UNAVAILABLE, WYRD_AUTH_503_AUTHORIZATION_UNAVAILABLE)",
+          body = WyrdProblem)
+    ),
+    tag = "Access"
+)]
+#[tracing::instrument(level = "debug", skip(state, caller, query))]
+pub(crate) async fn list_access_permissions(
+    State(state): State<AppState>,
+    caller: Caller,
+    query: Result<Query<BrowserSessionQuery>, QueryRejection>,
+) -> Result<Json<PermissionCatalog>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| {
+        invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
+    })?;
+    if let Some(requested) = query.tenant {
+        let route = state
+            .auth
+            .authority
+            .route(state.postgres.wyrd(), caller.data_tenant_id)
+            .await?;
+        if route != requested {
+            return Err(WyrdErrorResponse::from(WyrdError::NotFound {
+                message: "Wyrd route not found".to_owned(),
+                details: json!({ "reason": "tenant_mismatch" }),
+            }));
+        }
+    }
+    Ok(Json(permission_catalog()))
+}
 
 /// Decide and audit tenant administration for one access write, then open
 /// the write transaction.

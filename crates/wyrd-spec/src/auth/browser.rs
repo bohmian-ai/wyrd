@@ -248,22 +248,6 @@ pub struct DiscoveryPage {
     pub next_cursor: Option<String>,
 }
 
-/// Body of `POST /auth/browser/api-key`: recover tenant access with an API
-/// key.
-///
-/// The key itself establishes its tenant; `tenant` must name that same
-/// tenant or the request is refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(deny_unknown_fields)]
-pub struct BrowserApiKeyRequest {
-    /// The tenant's route key the recovery page was opened for.
-    pub tenant: TenantSlug,
-    /// The recovery API key; verified, never stored.
-    #[schemars(with = "String")]
-    pub api_key: SecretBearer,
-}
-
 /// Body of `POST /auth/browser/password/signup`: enroll a local User with a
 /// one-time invitation code.
 ///

@@ -58,10 +58,17 @@ const GITHUB_APP_PATHS: [&str; 2] = [
     "/v1/integrations/github/callback",
 ];
 
-/// Only tenant-scoped product operations and the fixed GitHub App routes may
-/// accept a browser session.
+/// The shared permission catalog carries static vocabulary only, so it stays
+/// outside the tenant mount and accepts either a bearer or a workspace-selected
+/// browser session cookie (`?tenant=<key>`).
+const SHARED_ACCESS_PATHS: [&str; 1] = ["/v1/access/permissions"];
+
+/// Only tenant-scoped product operations, the fixed GitHub App routes, and the
+/// shared permission catalog may accept a browser session.
 fn browser_session_surface(path: &str) -> bool {
-    path.starts_with("/v1/tenants/{tenantKey}/") || GITHUB_APP_PATHS.contains(&path)
+    path.starts_with("/v1/tenants/{tenantKey}/")
+        || GITHUB_APP_PATHS.contains(&path)
+        || SHARED_ACCESS_PATHS.contains(&path)
 }
 
 /// The OAuth client endpoints: each identifies its client by the public
@@ -410,6 +417,7 @@ async fn the_served_inventory_is_the_pre_mount_inventory_under_the_tenant_mount(
         .map(under_tenant_mount)
         .collect();
     expected.insert("GET /auth/tenant".to_owned());
+    expected.insert("GET /v1/access/permissions".to_owned());
 
     assert_eq!(
         served.difference(&expected).collect::<Vec<_>>(),
@@ -663,14 +671,13 @@ async fn tenant_login_operations_publish_their_contract() {
         document["paths"]["/auth/authorize"].is_null(),
         "/auth/authorize is retired"
     );
+    assert!(
+        document["paths"]["/auth/browser/api-key"].is_null(),
+        "/auth/browser/api-key is retired"
+    );
     for (path, method, statuses) in [
         (
             "/auth/browser/login",
-            "post",
-            &["200", "401", "403", "503"][..],
-        ),
-        (
-            "/auth/browser/api-key",
             "post",
             &["200", "401", "403", "503"][..],
         ),
@@ -690,11 +697,7 @@ async fn tenant_login_operations_publish_their_contract() {
             );
         }
     }
-    for path in [
-        "/auth/browser/login",
-        "/auth/browser/api-key",
-        "/auth/browser/logout",
-    ] {
+    for path in ["/auth/browser/login", "/auth/browser/logout"] {
         assert!(
             document["paths"][path]["post"]["responses"]["403"]["description"]
                 .as_str()
@@ -1140,6 +1143,7 @@ async fn every_authenticated_path_declares_the_one_wyrd_scheme() {
     ]
     .into_iter()
     .chain(GITHUB_APP_PATHS)
+    .chain(SHARED_ACCESS_PATHS)
     {
         assert!(
             cookie_paths.contains(path),
@@ -3494,6 +3498,7 @@ async fn console_live_route_inventory() {
             )
             && path != "/v1/integrations/github/webhook"
             && !GITHUB_APP_PATHS.contains(&path.as_str())
+            && !SHARED_ACCESS_PATHS.contains(&path.as_str())
         {
             errors.push(format!("unscoped {path}"));
         }

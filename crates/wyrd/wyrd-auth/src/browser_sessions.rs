@@ -4,10 +4,10 @@
 //! HttpOnly cookie as `{tenant}.{secret}`. The tenant prefix only routes the
 //! lookup; the SHA-256 of the whole value under tenant RLS is the authority,
 //! so a cookie cannot name another tenant's row. [`BrowserSessions`] creates
-//! sessions from a recovery API key ([`BrowserSessions::recover`]) or a
-//! completed provider sign-in (the common callback), resolves one on every
+//! sessions from a completed provider sign-in (the common callback) or password
+//! sign-in/signup, resolves one on every
 //! request ([`BrowserSessions::resolve`]) by re-checking the exact human
-//! connection revision or the originating API key and re-resolving the
+//! connection revision or password/social anchor and re-resolving the
 //! principal's current authority, and revokes one at logout
 //! ([`BrowserSessions::logout`]). Sessions end twelve absolute hours after
 //! creation and never slide. No API key, provider token, access token or
@@ -38,12 +38,9 @@ use wyrd_sql::queries::auth::{
 use wyrd_sql::row_types::auth::HumanLoginAnchor;
 
 use crate::audit::{LOGIN_OPERATION, principal_event};
-use crate::callback::audit_authorization_code_failure;
 use crate::connections::HumanConnections;
 use crate::error::store_error;
-use crate::exchange_api_key::{ExchangeApiKey, api_key_invalid, map_exchange_error_to_wyrd};
 use crate::issuance::{IssuanceError, TenantGrant, TenantTokenIssuer};
-use crate::issue_api_key::WyrdApiKey;
 
 /// Absolute lifetime of a browser session; it never slides.
 pub const BROWSER_SESSION_TTL: Duration = Duration::from_hours(12);
@@ -178,102 +175,6 @@ impl BrowserSessions {
             authorization_url,
             binding,
         })
-    }
-
-    /// Create a session from a recovery API key presented for
-    /// `tenant_route_key`.
-    ///
-    /// The key establishes its own tenant; a route key naming any other (or
-    /// no) tenant is refused exactly as an invalid key is. The key is then
-    /// verified and its use recorded through the API-key exchange's own
-    /// authentication, which also resolves the principal's current authority
-    /// and refuses an inactive tenant or principal. One tenant transaction
-    /// stores only the new session's digest, bound to the key's credential
-    /// id, and commits; one allowed `auth.login` event is then staged. A
-    /// refusal for a known tenant stages its denied exchange event.
-    ///
-    /// The session commits before its cookie value reaches the browser, and
-    /// only its digest is stored, so a value lost in delivery cannot be
-    /// reconstructed. The orphaned session grants nothing to anyone without
-    /// the value and expires on its absolute deadline; retrying recovery
-    /// creates a fresh session.
-    ///
-    /// # Errors
-    /// Returns [`WyrdError::ApiKeyInvalid`] for every unusable key or
-    /// mismatching route key, and [`WyrdError::AuthVerifyUnavailable`] when
-    /// the store fails.
-    pub async fn recover(
-        &self,
-        tenant_route_key: &TenantSlug,
-        api_key: &SecretString,
-        request_id: &str,
-    ) -> Result<CreatedBrowserSession, WyrdError> {
-        let parsed = WyrdApiKey::parse(api_key.expose_secret()).map_err(|_| api_key_invalid())?;
-        let result = self
-            .recover_in(tenant_route_key, &parsed, api_key, request_id)
-            .await;
-        if let Err(error) = &result {
-            audit_authorization_code_failure(
-                self.issuer.audit(),
-                parsed.tenant_id,
-                request_id,
-                error,
-            );
-        }
-        result
-    }
-
-    /// The routed part of [`Self::recover`] once the key names its tenant.
-    ///
-    /// # Errors
-    /// As [`Self::recover`].
-    async fn recover_in(
-        &self,
-        tenant_route_key: &TenantSlug,
-        parsed: &WyrdApiKey,
-        api_key: &SecretString,
-        request_id: &str,
-    ) -> Result<CreatedBrowserSession, WyrdError> {
-        let postgres = self.connections.postgres();
-        let routed = postgres
-            .resolve_tenant_slug(tenant_route_key)
-            .await
-            .map_err(store_error)?;
-        if routed != Some(parsed.tenant_id) {
-            tracing::info!("recovery key does not belong to the route's tenant");
-            return Err(api_key_invalid());
-        }
-        let mut conn = postgres
-            .tenant_conn(parsed.tenant_id)
-            .await
-            .map_err(store_error)?;
-        let exchange = ExchangeApiKey {
-            issuer: self.issuer.clone(),
-        };
-        // Rootless: browser recovery selects no workload and records no activity.
-        let verified = match exchange.authenticate(&mut conn, api_key, None).await {
-            Ok(verified) => verified,
-            Err(error) => {
-                return Err(map_exchange_error_to_wyrd(&mut conn, &parsed.prefix, error).await);
-            }
-        };
-        let credential_id =
-            verified
-                .principal
-                .credential_id
-                .ok_or_else(|| WyrdError::Internal {
-                    message: "an API-key principal carries no credential id".to_owned(),
-                    details: json!({}),
-                })?;
-        let created = create_session(
-            &mut conn,
-            verified,
-            BrowserSessionAuthority::ApiKey(credential_id),
-        )
-        .await?;
-        conn.commit().await.map_err(store_error)?;
-        self.stage_login(&created.session, request_id);
-        Ok(created)
     }
 
     /// Resolve the session a cookie value names for one request.

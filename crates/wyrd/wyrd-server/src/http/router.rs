@@ -121,6 +121,13 @@ pub fn build_router(state: AppState) -> Router {
         state.clone(),
         require_tenant_authenticated,
     ));
+    // The shared permission catalog carries static vocabulary only, so it
+    // stays outside the tenant mount: cookie calls select one workspace with
+    // `?tenant=<key>`, and bearer calls use the verified principal.
+    let shared_access_group =
+        crate::components::principals::access::permissions_catalog_router().layer(
+            middleware::from_fn_with_state(state.clone(), require_tenant_authenticated),
+        );
     // The routes whose layer also accepts a browser session, read from the
     // registrations that mount them, so the document offers the cookie there
     // and nowhere else.
@@ -134,6 +141,7 @@ pub fn build_router(state: AppState) -> Router {
                 .paths
                 .paths
                 .keys()
+                .chain(shared_access_group.get_openapi().paths.paths.keys())
                 .map(|path| format!("/v1{path}")),
         )
         .collect();
@@ -146,6 +154,7 @@ pub fn build_router(state: AppState) -> Router {
             tenant_group.merge(bifrost_group),
         )
         .merge(github_setup_group)
+        .merge(shared_access_group)
         .merge(github_webhook_router())
         .merge(otlp_group)
         .fallback(v1_not_found);

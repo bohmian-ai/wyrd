@@ -768,6 +768,26 @@ async fn usage_ui_journey() {
     )
     .await;
     let reader_key = key(reader);
+    let usage_password = "usage journey human password 2026";
+    for (username, role) in [
+        ("ui-usage-admin-human", "admin"),
+        ("ui-usage-viewer-human", "viewer"),
+        ("ui-usage-reader-human", "usage_reader"),
+    ] {
+        call(
+            &server,
+            &host,
+            &token,
+            reqwest::Method::POST,
+            "/v1/tenants/ui-usage/principals/users",
+            json!({
+                "username": username,
+                "password": usage_password,
+                "assignments": [{ "role": role, "scope": "all" }],
+            }),
+        )
+        .await;
+    }
     let admin = WyrdClient::with_config(ClientConfig {
         http: HttpConfig {
             base_url: server.clone(),
@@ -815,12 +835,16 @@ async fn usage_ui_journey() {
     let bff = start_bff(&server, &origin, None, &[]).await;
     let fixture = json!({
         "origin": origin,
+        "server": server,
         "bff": bff.url,
         "tenant": "ui-usage",
         "otherTenant": "ui-usage-other",
         "adminKey": admin_key,
         "viewerKey": viewer_key,
         "readerKey": reader_key,
+        "adminUser": { "username": "ui-usage-admin-human", "password": usage_password },
+        "viewerUser": { "username": "ui-usage-viewer-human", "password": usage_password },
+        "readerUser": { "username": "ui-usage-reader-human", "password": usage_password },
     });
     let phase = |name: &str| {
         let mut vitest = Command::new("pnpm");

@@ -1,6 +1,7 @@
-//! `wyrd principal user create|invite`: an administrator adds a local
-//! password User directly, or issues a one-time signup invitation. Each verb
-//! is one call through `wyrd_client::Principals`.
+//! `wyrd principal user create|invite|password-reset`: an administrator adds a
+//! local password User directly, issues a one-time signup invitation, or
+//! issues a one-time password reset code. Each verb is one call through
+//! `wyrd_client::Principals`.
 
 use std::io;
 use std::process::ExitCode;
@@ -9,15 +10,17 @@ use clap::{Args, Subcommand};
 use wyrd_spec::auth::{CreateUserInvitationRequest, CreateUserRequest, SecretBearer};
 
 use crate::error::WyrdCliError;
-use crate::principal::credential::TenantEndpoint;
+use crate::principal::credential::{TenantEndpoint, principal_id};
 
-/// Local User verbs; both need User management and tenant administration.
+/// Local User verbs; all need User management and tenant administration.
 #[derive(Debug, Subcommand)]
 pub enum UserCommand {
     /// Create a local User; the password is read from standard input.
     Create(CreateUserArgs),
     /// Issue a one-time signup invitation and print its code, once.
     Invite(InviteArgs),
+    /// Issue a one-time password reset code for a local User, once.
+    PasswordReset(PasswordResetArgs),
 }
 
 /// The User to create.
@@ -49,16 +52,30 @@ pub struct InviteArgs {
     pub endpoint: TenantEndpoint,
 }
 
+/// The local User whose password is being reset.
+#[derive(Debug, Args)]
+pub struct PasswordResetArgs {
+    /// Local password User id to issue a one-time reset code for.
+    #[arg(value_name = "PRINCIPAL_ID")]
+    pub principal_id: String,
+    /// Deployment; the credential comes from the ambient chain.
+    #[command(flatten)]
+    pub endpoint: TenantEndpoint,
+}
+
 /// Dispatch one local User verb.
 ///
 /// # Errors
-/// Returns [`WyrdCliError::Io`] when standard input cannot be read, and the
-/// server's stable Wyrd error when the caller is unauthorized, the username
-/// or password is outside policy or taken, or a Role does not exist.
+/// Returns [`WyrdCliError::Io`] when standard input cannot be read,
+/// [`WyrdCliError::InvalidArgument`] when a principal id is not a UUID, and
+/// the server's stable Wyrd error when the caller is unauthorized, the
+/// username or password is outside policy or taken, the User is missing, or a
+/// Role does not exist.
 pub async fn dispatch(command: UserCommand) -> Result<ExitCode, WyrdCliError> {
     match command {
         UserCommand::Create(args) => create(args).await,
         UserCommand::Invite(args) => invite(args).await,
+        UserCommand::PasswordReset(args) => password_reset(args).await,
     }
 }
 
@@ -110,5 +127,30 @@ async fn invite(args: InviteArgs) -> Result<ExitCode, WyrdCliError> {
         println!("expires_at: {}", issued.invitation.expires_at.to_rfc3339());
     }
     println!("This is the only time these links are shown. Anyone holding one can enroll once.");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Issue a one-time password reset code for a local User and print the code
+/// once, separately from the safe reset URL.
+///
+/// # Errors
+/// Returns [`WyrdCliError::InvalidArgument`] when the principal id is not a
+/// UUID, and the server's stable Wyrd error when the caller is unauthorized or
+/// the id names no local password User.
+async fn password_reset(args: PasswordResetArgs) -> Result<ExitCode, WyrdCliError> {
+    let principal_id = principal_id(&args.principal_id)?;
+    let issued = crate::client::principals(args.endpoint.server.as_str())
+        .await?
+        .password_reset(&principal_id)
+        .await
+        .map_err(|source| WyrdCliError::Server { source })?;
+    println!("principal_id: {}", issued.reset.principal_id);
+    println!("reset_id: {}", issued.reset.id);
+    println!("reset_url: {}", issued.reset_url);
+    println!("reset_code: {}", issued.reset_code.expose());
+    println!("expires_at: {}", issued.reset.expires_at.to_rfc3339());
+    println!(
+        "This is the only time this reset code is shown. Enter it manually on the reset page."
+    );
     Ok(ExitCode::SUCCESS)
 }

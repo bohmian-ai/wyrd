@@ -723,11 +723,11 @@ impl Workspace {
         status == StatusCode::OK
     }
 
-    /// A browser session recovered with the headless administrator's API key.
+    /// Prove the retired browser API-key exchange sets no cookie.
     ///
     /// # Panics
-    /// Panics when recovery is refused.
-    async fn recovery_session(&self) -> String {
+    /// Panics if the retired route issues a browser session.
+    async fn refuse_api_key_browser_session(&self) {
         let resp = self
             .srv
             .oneshot(browser_post(
@@ -737,8 +737,15 @@ impl Workspace {
             ))
             .await
             .expect("recovery responds");
-        assert_eq!(resp.status(), StatusCode::OK, "recovery sign-in");
-        session_cookie(&resp, &self.slug).expect("recovery sets a session")
+        assert!(
+            resp.status().is_client_error(),
+            "retired browser API-key route must fail: {}",
+            resp.status()
+        );
+        assert!(
+            session_cookie(&resp, &self.slug).is_none(),
+            "retired browser API-key route must not set a session cookie"
+        );
     }
 
     /// Move every browser session of the tenant past the five-minute
@@ -784,7 +791,7 @@ async fn a_company_administrator_enables_and_disables_required_sso() {
     let admin = workspace.company_session("corp-admin", &[ADMINS]).await;
     let member = workspace.company_session("corp-member", &[]).await;
     let password_admin = workspace.password_session("pat-admin", "admin").await;
-    let recovery = workspace.recovery_session().await;
+    workspace.refuse_api_key_browser_session().await;
     let read = workspace.policy(&admin).await;
     assert_eq!(read["users_without_company_identity"], 2, "{read}");
 
@@ -797,14 +804,12 @@ async fn a_company_administrator_enables_and_disables_required_sso() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "bearer: {refused}");
     assert_eq!(refused["code"], "WYRD_AUTH_403_RECENT_LOGIN_REQUIRED");
-    for (case, cookie) in [("recovery", &recovery), ("password", &password_admin)] {
-        let (status, refused) = workspace.change(cookie, true, &read).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {refused}");
-        assert_eq!(
-            refused["code"], "WYRD_AUTH_403_RECENT_LOGIN_REQUIRED",
-            "{case}"
-        );
-    }
+    let (status, refused) = workspace.change(&password_admin, true, &read).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "password: {refused}");
+    assert_eq!(
+        refused["code"], "WYRD_AUTH_403_RECENT_LOGIN_REQUIRED",
+        "password"
+    );
     let mut stale = read.clone();
     stale["revision"] = json!(7);
     let (status, refused) = workspace.change(&admin, true, &stale).await;
@@ -1311,9 +1316,11 @@ async fn outage_replacement_and_recovery_keep_required_sso() {
 
     // 2. Weaker proof, independent credentials and another tenant: the
     //    headless API key still reads, the platform root still signs in.
-    let recovery = workspace.recovery_session().await;
-    let (status, refused) = workspace.change(&recovery, false, &enabled).await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "recovery disable: {refused}");
+    workspace.refuse_api_key_browser_session().await;
+    let (status, refused) = workspace
+        .bearer(Method::PUT, POLICY, Some(change_body(false, &enabled)))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "bearer disable: {refused}");
     platform_session(&workspace.srv, workspace.root.expose_secret()).await;
     let other_methods = methods_of(&workspace.srv, other_slug).await;
     assert_eq!(other_methods["password"], true, "{other_methods}");
@@ -1361,7 +1368,9 @@ async fn outage_replacement_and_recovery_keep_required_sso() {
     let methods = methods_of(&workspace.srv, &workspace.slug).await;
     assert_eq!(methods["company_sso"], false, "{methods}");
     assert_eq!(methods["password"], false, "{methods}");
-    let (status, refused) = workspace.change(&recovery, false, &policy).await;
+    let (status, refused) = workspace
+        .bearer(Method::PUT, POLICY, Some(change_body(false, &policy)))
+        .await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["details"]["reason"], "no_active_connection");
 }

@@ -293,9 +293,7 @@ impl QueryProfile {
         let parent_reader = permissions.covers_operation(&executions.0, &executions.1);
         let mut required = Vec::new();
         for (binding, table_uid) in resolved {
-            if parent_reader
-                && binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
-            {
+            if parent_reader && super::is_parent_scoped_table(&binding.table_ref) {
                 match permissions.card_objects(&executions.0, &executions.1) {
                     None => required.push(wyrd_runtime::Permission::executions_read_any()),
                     Some(scopes) => {

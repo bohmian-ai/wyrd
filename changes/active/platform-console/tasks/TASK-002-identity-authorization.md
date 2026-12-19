@@ -102,3 +102,45 @@ R at `pg_verification_routes.rs:2814` requests the plan and content independentl
 ## Completion
 
 The same authorized subject succeeds where a denied subject cannot enumerate or read evidence. First login, recovery and revocation work without browser keys. Supply the live session operations and permission catalog to 003. Preserve historical access under explicit grants only.
+
+## Verification evidence (Worker 1 — Backend & CLI)
+
+- **Contract & permission catalog (`ADM-1`, `STORE-2`)**
+  - `crates/wyrd-spec/src/auth/access.rs`: removed implicit `executions:read` inheritance from `compile_binding`, added `PermissionScopeKind`, `PermissionCatalog`, `PermissionCatalogEntry`, `compatible_scopes`, and `permission_catalog()` (preserving `operators:*` and `triggers:write` for TASK-005).
+  - `crates/wyrd-spec/src/auth/permission.rs`: `Permission::validate` delegates to `compatible_scopes` so catalog and validator share one source of truth (preserving exact `scope`/`action`/`resource` error fields).
+  - `crates/wyrd/wyrd-server/src/components/principals/access.rs` + `http/router.rs`: served `GET /v1/access/permissions` outside `/v1/tenants/{tenantKey}`, supporting `?tenant=<key>` for cookie calls and verified principal for bearer calls, `Cache-Control: no-store`, 0 product SQL, 0 Bifrost submissions.
+  - `crates/vala/vala-bifrost-redux/src/oracle/{mod,planner,profile}.rs`: added shared `is_parent_scoped_table` covering both `bifrost.verification.*` and `bifrost.github.pull_request_reviews` so Oracle's plan cache (`VerificationRowScope::for_query`) and `record_sources` never cache an unrestricted `viewer` plan under `NotApplicable` for `table_only` or sibling-family readers.
+- **Offline CLI recovery & browser API-key retirement (`RT-6`)**
+  - `crates/shared/wyrd-client/src/principals/handle.rs`: added `Principals::password_reset`.
+  - `crates/wyrd/wyrd-cli/src/principal/user.rs`: added `wyrd principal user password-reset <principal-id>` printing `reset_code` once, separately from safe `reset_url` (no credentials in argv).
+  - `crates/wyrd/wyrd-cli/src/init.rs`: updated `disclose_admin` non-terminal notice to direct recovery via `wyrd principal list --kind user` + `wyrd principal user password-reset <principal-id>` instead of browser API-key sign-in.
+  - Removed `/auth/browser/api-key` route, `auth::browser::api_key` handler, `BrowserApiKeyRequest`, and `BrowserSessions::recover`/`recover_in` while preserving headless `/auth/token` exchange. Updated `openapi.rs`, `pre_tenant_mount_operations.txt`, `pg_openapi_contract.rs`, `pg_router_smoke.rs`, `company_sso.rs`, `wyrd-testing/src/github.rs` (`GithubBrowser::sign_in_password`), and `identity_ui_e2e.rs` (`WYRD_UI_USAGE`).
+- **Strict per-workspace browser cookie selection (`RT-4`)**
+  - `crates/wyrd/wyrd-server/src/auth/browser.rs` + `http/middleware/authenticate.rs`: shared `select_session_cookie` filters cookie names by path selector (or `?tenant=<key>` on `/v1/access/permissions`) before resolving any opaque value, ignores unrelated workspace cookies, rejects duplicates for the requested workspace (`400 browser_session_ambiguous`), and keeps unfiltered `GET /auth/browser/session` enumeration separate.
+- **Executed checks (all passing)**
+  - `wyrd-spec`: `auth::access::tests::console_independent_reads`, `auth::access::tests::compile_applies_operations_at_the_binding_scope`, and all `auth::permission::tests::*` — **30/30 passed** (rerun after `matches!` cleanup below).
+  - `wyrd-server --test integration` (with Postgres):
+    - `pg_browser_sessions::console_service_key_is_headless_only` — PASS
+    - `pg_browser_sessions::browser_session_requests_enforce_origin_and_bearer_precedence` — PASS
+    - `pg_browser_sessions::browser_session_authority_is_tenant_bound_and_revocable` — PASS
+    - `pg_browser_sessions::local_signup_login_and_password_lifecycle` — PASS
+    - `pg_browser_sessions::user_keys_preserve_owner_scope_and_credential_lifecycle` — PASS
+    - `pg_browser_sessions::scoped_invitations_enroll_exactly_their_assignments` — PASS
+    - `pg_browser_sessions::browser_session_cookie_selection_on_shared_catalog_and_two_workspaces` — PASS
+    - `pg_openapi_contract::the_served_inventory_is_the_pre_mount_inventory_under_the_tenant_mount` — PASS
+    - `pg_openapi_contract::tenant_login_operations_publish_their_contract` — PASS
+    - `pg_openapi_contract::console_live_route_inventory` — PASS
+    - `pg_principal_roles::console_permission_catalog` (with `StatementCapture` at 1 and 50 bindings: 0 product SQL, 0 Bifrost submissions, `no-store`, unchanged grant snapshots) — PASS
+    - `pg_principal_roles::console_card_execution_split_and_revocation` (Card-only, exec-only, both, neither across HTTP Card inventory & Bifrost SQL + immediate revocation) — PASS
+    - `pg_principal_roles::exact_card_grants_must_name_a_registered_version_of_their_family` — PASS
+    - `pg_principal_roles::provisioning_a_services_roles_requires_tenant_administration` — PASS
+    - `pg_verification_routes::local_publication_downloads_redeem_under_verifier_read` (`sibling` -> `404`, `other card`/`definition`/`neither` -> `403 WYRD_PERMISSION_403_DENIED_RBAC`, allowed -> exact bytes) — PASS
+    - `pg_verification_routes::local_publication_downloads_follow_the_tenant_route` — PASS
+    - `pg_github_pull_requests::retained_reads_resolve_current_and_history_membership` (allowed -> 3 generations, `elsewhere_cards` -> `403`, `executions:read` sibling -> `[]`/`0`/`404`, `table_only` -> `[]`/`0`) — PASS
+    - `platform_admin_e2e::company_sso::a_company_administrator_enables_and_disables_required_sso` — PASS
+  - `wyrd-cli --test cli`: `principal_journey::password_reset_recovers_local_admin_without_smtp` — **1/1 passed** (`4.930s`).
+  - `mise run fmt:check && cargo clippy --locked -p wyrd-spec -p wyrd-auth -p wyrd-cli -p wyrd-server -p vala-bifrost-redux -p wyrd-client -p wyrd-testing --all-targets -- -D warnings && git diff --check` — **PASS**.
+- **Follow-ups outside Worker 1's selector/write set**
+  - `GithubBrowser::sign_in` (still in `wyrd-testing/src/github.rs` for `pg_github_connection.rs`, `github_journey.rs`, `dev_github.rs`, and `wyrd-mcp/tests/bifrost/mcp/github.rs`) should be migrated to `GithubBrowser::sign_in_password` when those suites are updated.
+  - `identity_ui_e2e.rs` now exposes `server`, `adminUser`, `viewerUser`, and `readerUser` in `WYRD_UI_USAGE` for Worker 2 to switch `app/lib/server/usage.integration.test.ts` off `/login/api-key`.
+  - `pg_router_smoke::console_configured_origin` was updated to use `POST /auth/browser/password/login` (not re-run here since it requires a non-default `WYRD_PUBLIC_URL` env var in an isolated process).

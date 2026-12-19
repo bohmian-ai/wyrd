@@ -138,7 +138,6 @@ GET /v1/verification/executions/{execution_id}/publications/{step_id}/{name}/con
 PATCH /v1/admin/gateway/governance-policy
 PATCH /v1/bifrost/tables/{namespace}/{name}
 PATCH /v1/operator-connections/{connection_id}
-POST /auth/browser/api-key
 POST /auth/browser/email/request
 POST /auth/browser/email/verify
 POST /auth/browser/login

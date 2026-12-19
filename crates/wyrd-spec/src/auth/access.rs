@@ -363,16 +363,452 @@ pub struct AccessSummary {
     pub permissions: Vec<Permission>,
 }
 
+/// Kind of object scope a catalog operation accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionScopeKind {
+    /// Tenant-wide scope (`all`).
+    All,
+    /// Any registrable Card family or exact Card version.
+    Card,
+    /// A Verifier Card family or exact Verifier Card version.
+    VerifierCard,
+    /// A Service Card family or exact Service Card version.
+    ServiceCard,
+    /// One Bifrost schema or table.
+    Bifrost,
+    /// One gateway deployment or exact deployment/model pair.
+    Gateway,
+    /// One exact Agent tool.
+    Tool,
+    /// One saved analytics asset.
+    Analytics,
+    /// One GitHub connection.
+    GithubConnection,
+}
+
+/// One entry in the shared permission catalog served by
+/// `GET /v1/access/permissions`.
+///
+/// Describes an operation in the closed vocabulary without granting it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PermissionCatalogEntry {
+    /// Resource the operation acts on.
+    pub resource: Resource,
+    /// Action performed on the resource.
+    pub action: Action,
+    /// Short human-readable label for the operation.
+    pub label: String,
+    /// Concise explanation of what the operation permits.
+    pub description: String,
+    /// Object scope kinds this operation accepts in a role binding.
+    pub compatible_scopes: Vec<PermissionScopeKind>,
+    /// Whether this operation may be placed in a tenant custom role.
+    pub custom_role_eligible: bool,
+}
+
+/// The complete shared permission catalog returned by
+/// `GET /v1/access/permissions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PermissionCatalog {
+    /// Catalog entries derived from the same definitions as [`compile_binding`].
+    pub permissions: Vec<PermissionCatalogEntry>,
+}
+
+/// Static definition of one concrete catalog operation.
+struct OperationDef {
+    /// Resource the operation acts on.
+    resource: Resource,
+    /// Action performed on the resource.
+    action: Action,
+    /// Short human-readable label.
+    label: &'static str,
+    /// Concise description of what the operation allows.
+    description: &'static str,
+    /// Whether custom roles may include this operation.
+    custom_role_eligible: bool,
+}
+
+const ALL_ONLY: &[PermissionScopeKind] = &[PermissionScopeKind::All];
+const ALL_OR_CARD: &[PermissionScopeKind] = &[PermissionScopeKind::All, PermissionScopeKind::Card];
+const ALL_OR_VERIFIER_CARD: &[PermissionScopeKind] =
+    &[PermissionScopeKind::All, PermissionScopeKind::VerifierCard];
+const ALL_OR_SERVICE_CARD: &[PermissionScopeKind] =
+    &[PermissionScopeKind::All, PermissionScopeKind::ServiceCard];
+const ALL_OR_BIFROST: &[PermissionScopeKind] =
+    &[PermissionScopeKind::All, PermissionScopeKind::Bifrost];
+const ALL_OR_GATEWAY: &[PermissionScopeKind] =
+    &[PermissionScopeKind::All, PermissionScopeKind::Gateway];
+const ALL_OR_TOOL: &[PermissionScopeKind] = &[PermissionScopeKind::All, PermissionScopeKind::Tool];
+const ALL_OR_ANALYTICS: &[PermissionScopeKind] =
+    &[PermissionScopeKind::All, PermissionScopeKind::Analytics];
+const ALL_OR_GITHUB_CONNECTION: &[PermissionScopeKind] = &[
+    PermissionScopeKind::All,
+    PermissionScopeKind::GithubConnection,
+];
+
+/// Returns the object scope kinds accepted by `(resource, action)`.
+///
+/// This is the single scope-compatibility table shared by
+/// [`Permission::validate`], [`compile_binding`], and [`permission_catalog`].
+#[must_use]
+pub const fn compatible_scopes(
+    resource: &Resource,
+    action: &Action,
+) -> &'static [PermissionScopeKind] {
+    match (resource, action) {
+        (Resource::BifrostQuery, Action::Read) | (Resource::BifrostRecord, Action::Write) => {
+            ALL_OR_BIFROST
+        }
+        (Resource::Gateway, Action::Invoke) => ALL_OR_GATEWAY,
+        (Resource::Tool, Action::Invoke) => ALL_OR_TOOL,
+        (Resource::Cards, Action::Read | Action::Write | Action::Delete)
+        | (Resource::Artifacts | Resource::Executions, Action::Read | Action::Write) => ALL_OR_CARD,
+        (Resource::GithubConnections, Action::Read | Action::Write) => ALL_OR_GITHUB_CONNECTION,
+        (Resource::Analytics, Action::Read | Action::Write | Action::ManageAccess) => {
+            ALL_OR_ANALYTICS
+        }
+        (Resource::Verifier, Action::Run | Action::Approve) => ALL_OR_VERIFIER_CARD,
+        (Resource::Services, Action::Install) => ALL_OR_SERVICE_CARD,
+        _ => ALL_ONLY,
+    }
+}
+
+/// Closed list of tenant-plane catalog operations.
+///
+/// Excludes wildcards, composites, platform-plane resources, and peer-only
+/// engine operations.
+const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
+    OperationDef {
+        resource: Resource::Cards,
+        action: Action::Read,
+        label: "Read Cards",
+        description: "Read Card definitions, metadata, and bindings without execution history.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Cards,
+        action: Action::Write,
+        label: "Write Cards",
+        description: "Register and update Card versions and their bindings.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Cards,
+        action: Action::Delete,
+        label: "Delete Cards",
+        description: "Delete Card versions within the granted scope.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Executions,
+        action: Action::Read,
+        label: "Read executions",
+        description: "Read verification executions, reviews, findings, evidence, and publications under the recorded parent.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Executions,
+        action: Action::Write,
+        label: "Write execution feedback",
+        description: "Record your own feedback on executions under the granted parent.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Artifacts,
+        action: Action::Read,
+        label: "Read artifacts",
+        description: "Read artifact metadata and authorized bytes.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Artifacts,
+        action: Action::Write,
+        label: "Write artifacts",
+        description: "Upload and attach artifacts.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Verifier,
+        action: Action::Run,
+        label: "Run Verifiers",
+        description: "Execute Verifier Cards and submit manual runs.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Verifier,
+        action: Action::Approve,
+        label: "Approve Verifiers",
+        description: "Decide pending approvals on executions of the granted Verifiers.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Services,
+        action: Action::Install,
+        label: "Install Services",
+        description: "Install or deploy Service Cards.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Operators,
+        action: Action::Read,
+        label: "Read Operators",
+        description: "Read redacted Operator connection metadata.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Operators,
+        action: Action::Write,
+        label: "Write Operators",
+        description: "Create, update, rotate, and disable Operator connections.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Operators,
+        action: Action::Invoke,
+        label: "Invoke Operators",
+        description: "Invoke configured Operator connections.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Triggers,
+        action: Action::Write,
+        label: "Write Triggers",
+        description: "Create and manage Trigger activations.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Policy,
+        action: Action::Read,
+        label: "Read policy",
+        description: "Read tenant resource policy and its effective revision.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Policy,
+        action: Action::Write,
+        label: "Write policy",
+        description: "Replace tenant resource policy rules.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Policy,
+        action: Action::Lock,
+        label: "Lock policy",
+        description: "Lock Policy declarations.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Audit,
+        action: Action::Read,
+        label: "Read audit log",
+        description: "Read retained permission audit decisions for the workspace.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::BifrostTable,
+        action: Action::Read,
+        label: "Read Bifrost tables",
+        description: "List and describe Bifrost table schemas.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::BifrostTable,
+        action: Action::Write,
+        label: "Write Bifrost tables",
+        description: "Create and alter Bifrost table definitions.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::TableExpiration,
+        action: Action::Read,
+        label: "Read table expiration",
+        description: "Read per-table data expiration policies.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::TableExpiration,
+        action: Action::Write,
+        label: "Write table expiration",
+        description: "Set or clear per-table data expiration policies.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::BifrostRecord,
+        action: Action::Write,
+        label: "Write Bifrost records",
+        description: "Append records to Bifrost tables within the granted scope.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::BifrostQuery,
+        action: Action::Read,
+        label: "Query Bifrost",
+        description: "Execute read queries over Bifrost tables within the granted scope.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Gateway,
+        action: Action::Read,
+        label: "Read Gateway",
+        description: "Read Gateway deployments, redacted credentials, and policies.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Gateway,
+        action: Action::Write,
+        label: "Write Gateway",
+        description: "Configure Gateway deployments, credentials, budgets, and policies.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Gateway,
+        action: Action::Delete,
+        label: "Delete Gateway",
+        description: "Delete Gateway deployments, credentials, and policies.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Gateway,
+        action: Action::Invoke,
+        label: "Invoke Gateway",
+        description: "Invoke Gateway deployments and models within the granted scope.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::GatewayPayload,
+        action: Action::Read,
+        label: "Read Gateway payloads",
+        description: "Read captured Gateway request and response payload fields.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::RumSource,
+        action: Action::Read,
+        label: "Read RUM sources",
+        description: "Read resolved browser RUM stack frames from uploaded source maps.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::RumSource,
+        action: Action::Write,
+        label: "Write RUM sources",
+        description: "Upload and delete browser RUM source maps.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Tool,
+        action: Action::Invoke,
+        label: "Invoke Agent tools",
+        description: "Invoke built-in or external Agent tools within the granted scope.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Analytics,
+        action: Action::Read,
+        label: "Read analytics",
+        description: "Read saved queries, charts, and dashboards.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Analytics,
+        action: Action::Write,
+        label: "Write analytics",
+        description: "Save revisions and archive analytics assets.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Analytics,
+        action: Action::ManageAccess,
+        label: "Manage analytics access",
+        description: "Grant, revoke, and reassign access to saved analytics assets.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::ServiceAccounts,
+        action: Action::Write,
+        label: "Administer Service accounts",
+        description: "Create and administer Service accounts, credentials, and principal listings.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Users,
+        action: Action::Write,
+        label: "Administer Users",
+        description: "Create, invite, suspend, and reset passwords for local Users.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::IdentityConnections,
+        action: Action::Write,
+        label: "Administer SSO connections",
+        description: "Stage, test, activate, and deactivate the workspace OIDC connection.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::GithubConnections,
+        action: Action::Read,
+        label: "Read GitHub connections",
+        description: "Read GitHub connection settings and installation inventory.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::GithubConnections,
+        action: Action::Write,
+        label: "Write GitHub connections",
+        description: "Configure the workspace GitHub connection and repository selection.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Usage,
+        action: Action::Read,
+        label: "Read usage",
+        description: "Read workspace accepted-ingress usage totals and current capacity.",
+        custom_role_eligible: true,
+    },
+    OperationDef {
+        resource: Resource::Storage,
+        action: Action::Delete,
+        label: "Delete standalone files",
+        description: "Delete eligible unbound completed Files; requires an explicit grant.",
+        custom_role_eligible: true,
+    },
+];
+
+/// Builds the typed shared permission catalog from the static operation
+/// definitions and [`compatible_scopes`].
+///
+/// The catalog is static metadata only and conveys no grants.
+#[must_use]
+pub fn permission_catalog() -> PermissionCatalog {
+    PermissionCatalog {
+        permissions: TENANT_OPERATION_CATALOG
+            .iter()
+            .map(|def| PermissionCatalogEntry {
+                resource: def.resource.clone(),
+                action: def.action.clone(),
+                label: def.label.to_owned(),
+                description: def.description.to_owned(),
+                compatible_scopes: compatible_scopes(&def.resource, &def.action).to_vec(),
+                custom_role_eligible: def.custom_role_eligible,
+            })
+            .collect(),
+    }
+}
+
 /// Compiles one role's operations at one binding scope into the scoped
 /// permissions the checker evaluates.
 ///
-/// Each operation applies only where the fixed operation catalog accepts the
-/// scope; inapplicable operations are skipped, never promoted to
-/// [`PermissionScope::All`]. Reading a Card includes reading the executions
-/// and retained evidence whose trusted parent is that Card, so `cards:read`
-/// at a Card scope also yields `executions:read` at the same scope — fixed
-/// parent inheritance, independent of the role's name. The same holds at
-/// tenant scope.
+/// Each operation applies only where [`compatible_scopes`] and
+/// [`Permission::validate`] accept the scope; inapplicable operations are
+/// skipped, never promoted to [`PermissionScope::All`]. Operations are
+/// independent: `cards:read` never implies `executions:read` or `audit:read`
+/// at any scope.
 ///
 /// # Errors
 ///
@@ -383,20 +819,11 @@ pub fn compile_binding(
     scope: &PermissionScope,
 ) -> Result<Vec<Permission>, NoApplicableOperation> {
     let mut permissions: Vec<Permission> = Vec::new();
-    let mut push = |permission: Permission| {
-        if !permissions.contains(&permission) {
-            permissions.push(permission);
-        }
-    };
     for operation in operations {
-        if let Some(permission) = operation.at(scope) {
-            let inherits_executions = (scope.card().is_some() || *scope == PermissionScope::All)
-                && permission.resource == Resource::Cards
-                && permission.action == Action::Read;
-            push(permission);
-            if inherits_executions {
-                push(Permission::executions_read_any().at(scope.clone()));
-            }
+        if let Some(permission) = operation.at(scope)
+            && !permissions.contains(&permission)
+        {
+            permissions.push(permission);
         }
     }
     if permissions.is_empty() {

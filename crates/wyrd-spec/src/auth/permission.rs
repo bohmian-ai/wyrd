@@ -489,40 +489,68 @@ impl Permission {
                 value: value.unwrap_or("any_of").to_owned(),
             })
         };
-        let actions: &[Action] = match (&self.scope, &self.resource) {
-            (PermissionScope::All, _) => return Ok(()),
-            (PermissionScope::Bifrost(_), Resource::BifrostQuery) => &[Action::Read],
-            (PermissionScope::Bifrost(_), Resource::BifrostRecord) => &[Action::Write],
-            (PermissionScope::Gateway(_), Resource::Gateway)
-            | (PermissionScope::Tool(_), Resource::Tool) => &[Action::Invoke],
-            (PermissionScope::Card(_), Resource::Cards) => {
-                &[Action::Read, Action::Write, Action::Delete]
+        let allowed = crate::auth::compatible_scopes(&self.resource, &self.action);
+        let scope_kind = match &self.scope {
+            PermissionScope::All => return Ok(()),
+            PermissionScope::Bifrost(_) => crate::auth::PermissionScopeKind::Bifrost,
+            PermissionScope::Gateway(_) => crate::auth::PermissionScopeKind::Gateway,
+            PermissionScope::Tool(_) => crate::auth::PermissionScopeKind::Tool,
+            PermissionScope::GithubConnection(_) => {
+                crate::auth::PermissionScopeKind::GithubConnection
             }
-            (PermissionScope::GithubConnection(_), Resource::GithubConnections)
-            | (PermissionScope::Card(_), Resource::Artifacts | Resource::Executions) => {
-                &[Action::Read, Action::Write]
-            }
-            (PermissionScope::Analytics(_), Resource::Analytics) => {
-                &[Action::Read, Action::Write, Action::ManageAccess]
-            }
-            (PermissionScope::Card(card), Resource::Verifier) => {
-                if *card.kind() != crate::envelope::CardKind::Verifier {
+            PermissionScope::Analytics(_) => crate::auth::PermissionScopeKind::Analytics,
+            PermissionScope::Card(card) => {
+                if allowed.contains(&crate::auth::PermissionScopeKind::VerifierCard) {
+                    if *card.kind() != crate::envelope::CardKind::Verifier {
+                        return refuse("scope", Some(card.kind().wire_name()));
+                    }
+                    crate::auth::PermissionScopeKind::VerifierCard
+                } else if allowed.contains(&crate::auth::PermissionScopeKind::ServiceCard) {
+                    if *card.kind() != crate::envelope::CardKind::Service {
+                        return refuse("scope", Some(card.kind().wire_name()));
+                    }
+                    crate::auth::PermissionScopeKind::ServiceCard
+                } else if matches!(
+                    (&self.resource, card.kind()),
+                    (Resource::Verifier, _) if *card.kind() != crate::envelope::CardKind::Verifier
+                ) || matches!(
+                    (&self.resource, card.kind()),
+                    (Resource::Services, _) if *card.kind() != crate::envelope::CardKind::Service
+                ) {
                     return refuse("scope", Some(card.kind().wire_name()));
+                } else {
+                    crate::auth::PermissionScopeKind::Card
                 }
-                &[Action::Run, Action::Approve]
             }
-            (PermissionScope::Card(card), Resource::Services) => {
-                if *card.kind() != crate::envelope::CardKind::Service {
-                    return refuse("scope", Some(card.kind().wire_name()));
-                }
-                &[Action::Install]
-            }
-            (_, resource) => return refuse("resource", resource.as_str()),
         };
-        if actions.contains(&self.action) {
-            Ok(())
-        } else {
+        if allowed.contains(&scope_kind) {
+            return Ok(());
+        }
+        let owns_scope = matches!(
+            (&self.scope, &self.resource),
+            (
+                PermissionScope::Bifrost(_),
+                Resource::BifrostQuery | Resource::BifrostRecord
+            ) | (PermissionScope::Gateway(_), Resource::Gateway)
+                | (PermissionScope::Tool(_), Resource::Tool)
+                | (
+                    PermissionScope::GithubConnection(_),
+                    Resource::GithubConnections
+                )
+                | (PermissionScope::Analytics(_), Resource::Analytics)
+                | (
+                    PermissionScope::Card(_),
+                    Resource::Cards
+                        | Resource::Artifacts
+                        | Resource::Executions
+                        | Resource::Verifier
+                        | Resource::Services
+                )
+        );
+        if owns_scope {
             refuse("action", self.action.as_str())
+        } else {
+            refuse("resource", self.resource.as_str())
         }
     }
 

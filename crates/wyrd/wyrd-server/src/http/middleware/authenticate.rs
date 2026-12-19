@@ -11,9 +11,12 @@ use std::sync::Arc;
 use secrecy::SecretString;
 use wyrd_auth_verify::TokenAudience;
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::ids::TenantSlug;
 use wyrd_spec::request_id::RequestId;
 
-use crate::auth::browser::{browser_sessions, require_same_origin, session_cookies};
+use crate::auth::browser::{
+    browser_sessions, require_same_origin, select_session_cookie, session_cookies,
+};
 use crate::auth::exchange_api_key::api_key_invalid;
 use crate::components::auth::AuthenticatedPrincipal;
 use crate::components::auth::routes::TokenGrants;
@@ -73,12 +76,17 @@ pub async fn require_bifrost_authenticated(
 }
 
 /// Authenticate a tenant `/v1` request by its bearer token or, without one,
-/// by its browser session.
+/// by the single browser session matching the requested workspace.
 ///
 /// An explicit `X-Wyrd-Access-Token` always takes the bearer path, and a
-/// refused token never falls back to a cookie. A request with no session
-/// cookie takes the bearer path too, so its refusal is unchanged. More than
-/// one session cookie is refused rather than choosing one.
+/// refused token never falls back to a cookie. When the route names a tenant
+/// key (under `/v1/tenants/{tenantKey}/…`) or the shared permission catalog
+/// names `?tenant=<key>`, cookie names are filtered before resolving any opaque
+/// session value: unrelated workspace cookies are ignored, and duplicate
+/// cookies for the requested workspace are refused. On fixed routes without a
+/// workspace selector, more than one session cookie is refused rather than
+/// choosing one. A request with no matching session cookie takes the bearer
+/// path, so its refusal is unchanged.
 async fn authenticate_tenant_http(
     state: &AppState,
     request: Request<Body>,
@@ -88,17 +96,46 @@ async fn authenticate_tenant_http(
     if request.headers().contains_key(WYRD_ACCESS_TOKEN_HEADER) {
         return authenticate_on(state, request, next, surface).await;
     }
-    let mut cookies = session_cookies(request.headers());
-    let Some((_, cookie)) = cookies.pop() else {
-        return authenticate_on(state, request, next, surface).await;
+    let path = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or_else(|| request.uri().path(), |original| original.path());
+    let selector = tenant_route(path)
+        .map(|(key, _)| key.to_owned())
+        .or_else(|| {
+            (path == "/v1/access/permissions")
+                .then(|| request.uri().query())
+                .flatten()
+                .and_then(|query| {
+                    url::form_urlencoded::parse(query.as_bytes())
+                        .find(|(key, _)| key == "tenant")
+                        .map(|(_, value)| value.into_owned())
+                })
+        });
+    let cookie = if let Some(key) = selector {
+        let Ok(slug) = TenantSlug::new(key) else {
+            return authenticate_on(state, request, next, surface).await;
+        };
+        match select_session_cookie(request.headers(), &slug) {
+            Ok(Some(cookie)) => cookie,
+            Ok(None) => return authenticate_on(state, request, next, surface).await,
+            Err(error) => return WyrdErrorResponse(error).into_response(),
+        }
+    } else {
+        let mut cookies = session_cookies(request.headers());
+        let Some((_, cookie)) = cookies.pop() else {
+            return authenticate_on(state, request, next, surface).await;
+        };
+        if !cookies.is_empty() {
+            return WyrdErrorResponse(WyrdError::Validation {
+                message: "send exactly one browser-session cookie with a tenant API request"
+                    .to_owned(),
+                details: serde_json::json!({ "reason": "browser_session_ambiguous" }),
+            })
+            .into_response();
+        }
+        cookie
     };
-    if !cookies.is_empty() {
-        return WyrdErrorResponse(WyrdError::Validation {
-            message: "send exactly one browser-session cookie with a tenant API request".to_owned(),
-            details: serde_json::json!({ "reason": "browser_session_ambiguous" }),
-        })
-        .into_response();
-    }
     authenticate_browser_session(state, request, next, &cookie).await
 }
 

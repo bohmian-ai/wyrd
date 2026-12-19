@@ -24,9 +24,10 @@ pub use access::{
     ACCESS_GRANT_PAGE_SIZE, AccessCounts, AccessGrant, AccessQuery, AccessSummary, BindingSubject,
     CreateGroupRequest, CreateRoleBindingRequest, DeleteGroupArgs, DeleteRoleArgs, GrantSource,
     GroupList, GroupMember, GroupMemberArgs, GroupView, ListAccessArgs, NoApplicableOperation,
-    Operation, PrincipalAccessArgs, PutRoleArgs, PutRoleRequest, ROLE_PAGE_SIZE, RoleBindingList,
-    RoleBindingQuery, RoleBindingView, RoleList, RoleQuery, RoleView, ScopedRoleAssignment,
-    UnbindArgs, compile_binding,
+    Operation, PermissionCatalog, PermissionCatalogEntry, PermissionScopeKind, PrincipalAccessArgs,
+    PutRoleArgs, PutRoleRequest, ROLE_PAGE_SIZE, RoleBindingList, RoleBindingQuery,
+    RoleBindingView, RoleList, RoleQuery, RoleView, ScopedRoleAssignment, UnbindArgs,
+    compatible_scopes, compile_binding, permission_catalog,
 };
 pub use admin::{
     ClaimMappingPayload, ClientAuthKind, CreateTrustedIssuerRequest, CreateWorkloadBindingRequest,
@@ -35,13 +36,13 @@ pub use admin::{
 };
 pub use attribution::Attribution;
 pub use browser::{
-    BrowserApiKeyRequest, BrowserCredential, BrowserLoginRequest, BrowserLoginResponse,
-    BrowserLogoutRequest, BrowserSessionQuery, BrowserSessionView, BrowserSessionsResponse,
-    ContactRequest, ContactVerifyRequest, DiscoveredWorkspace, DiscoveryPage, DiscoveryQuery,
-    DiscoveryRequest, DiscoveryVerifyRequest, LocalCredentials, PasswordChangeRequest,
-    PasswordLoginRequest, PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest,
-    ProofStatus, ProofStatusResponse, SignupBeginRequest, SignupCompleteRequest,
-    SignupCompleteResponse, SignupProofMethod, SignupProofResponse, SignupVerifyRequest,
+    BrowserCredential, BrowserLoginRequest, BrowserLoginResponse, BrowserLogoutRequest,
+    BrowserSessionQuery, BrowserSessionView, BrowserSessionsResponse, ContactRequest,
+    ContactVerifyRequest, DiscoveredWorkspace, DiscoveryPage, DiscoveryQuery, DiscoveryRequest,
+    DiscoveryVerifyRequest, LocalCredentials, PasswordChangeRequest, PasswordLoginRequest,
+    PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest, ProofStatus,
+    ProofStatusResponse, SignupBeginRequest, SignupCompleteRequest, SignupCompleteResponse,
+    SignupProofMethod, SignupProofResponse, SignupVerifyRequest,
 };
 pub use device::{DeviceAuthorization, DeviceAuthorizationRequest, TokenRevocationRequest};
 pub use human_connection::{

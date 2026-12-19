@@ -8,10 +8,10 @@ use wyrd_spec::auth::{
     AccessQuery, AccessSummary, CreateGroupRequest, CreateRoleBindingRequest,
     CreateServicePrincipalRequest, CreateServicePrincipalResponse, CreateUserInvitationRequest,
     CreateUserRequest, CreatedUser, CredentialListQuery, CredentialListResponse,
-    CurrentUserProfile, GroupList, GroupView, IssuedCredential, IssuedUserInvitations, PrincipalId,
-    PrincipalPage, PrincipalQuery, PrincipalSummary, PutRoleRequest, RevokePrincipalRequest,
-    RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList, RoleQuery, RoleView,
-    WorkloadRestriction,
+    CurrentUserProfile, GroupList, GroupView, IssuedCredential, IssuedUserInvitations,
+    IssuedUserPasswordReset, PrincipalId, PrincipalPage, PrincipalQuery, PrincipalSummary,
+    PutRoleRequest, RevokePrincipalRequest, RoleBindingList, RoleBindingQuery, RoleBindingView,
+    RoleList, RoleQuery, RoleView, WorkloadRestriction,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{AccessGroupId, RoleBindingId};
@@ -135,6 +135,32 @@ impl Principals {
                 Method::POST,
                 "/v1/principals/users/invitations",
                 Some(request),
+            )
+            .await
+    }
+
+    /// Issue a one-use, fifteen-minute password reset for a local User.
+    ///
+    /// The returned reset code is shown once and is separate from the safe
+    /// reset URL.
+    ///
+    /// # Arguments
+    /// * `principal_id` - The local password User to issue a reset for.
+    ///
+    /// # Errors
+    /// Returns a Wyrd error when the caller lacks User management and tenant
+    /// administration, the id names no local password User in this tenant, or
+    /// the write fails.
+    pub async fn password_reset(
+        &self,
+        principal_id: &PrincipalId,
+    ) -> Result<IssuedUserPasswordReset, WyrdError> {
+        self.client
+            .http
+            .request_json::<(), _>(
+                Method::POST,
+                &format!("/v1/principals/users/{principal_id}/password-reset"),
+                None,
             )
             .await
     }

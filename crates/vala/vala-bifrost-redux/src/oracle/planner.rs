@@ -100,9 +100,9 @@ impl VerificationRowScope {
     /// over `cuts`.
     #[must_use]
     pub(super) fn for_query(context: &AuthorizedQueryContext, cuts: &[PinnedSealedTable]) -> Self {
-        let touches_verification = cuts.iter().any(|cut| {
-            cut.binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
-        });
+        let touches_verification = cuts
+            .iter()
+            .any(|cut| super::is_parent_scoped_table(&cut.binding.table_ref));
         if !touches_verification {
             return Self::NotApplicable;
         }

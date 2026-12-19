@@ -4695,10 +4695,7 @@ pub(super) fn authorize_resolved_tables(
             );
             return Err(BifrostError::QueryForbidden);
         }
-        if parent_reader
-            && (binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
-                || crate::tables::PullRequestReviewsTable::is(&binding.table_ref))
-        {
+        if parent_reader && is_parent_scoped_table(&binding.table_ref) {
             continue;
         }
         let required = Permission {
@@ -4741,10 +4738,17 @@ fn any_of(
     exprs.pop()
 }
 
+/// True for every table whose rows are gated by `executions:read` on their
+/// trusted parent: every `bifrost.verification.*` table and
+/// `bifrost.github.pull_request_reviews`.
+pub(super) fn is_parent_scoped_table(table_ref: &crate::catalog::TableRef) -> bool {
+    table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
+        || crate::tables::PullRequestReviewsTable::is(table_ref)
+}
+
 /// Limits every scan of a managed `bifrost.verification` table, and of
 /// `bifrost.github.pull_request_reviews`, to the rows whose trusted parent
-/// the principal's execution read reaches; Card read at a scope compiles to
-/// execution read at the same scope.
+/// the principal's execution read reaches.
 ///
 /// Scribe stamps each such row's `subject_kind`, `subject_name` and
 /// `subject_card_uid` from the Card registry when the row is accepted, never

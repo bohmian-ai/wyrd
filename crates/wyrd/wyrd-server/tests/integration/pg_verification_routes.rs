@@ -3158,7 +3158,9 @@ async fn custom_verdict_data_is_tenant_isolated() {
 /// directory. A caller holding only `executions:read` on the subject plans
 /// both downloads, and each plan's root-relative URL answers exactly the
 /// published bytes. The same grant on the execution's Verifier, which is not
-/// its parent, or `cards:read` on another Card, reads it as unknown there.
+/// its parent, reads it as unknown (`404`); `cards:read` on the subject or
+/// another Card confers no `executions:read` grant and is refused (`403`)
+/// identically to an ungranted caller.
 ///
 /// # Panics
 /// Panics when a plan, its URL, its bytes, or a refusal differs.
@@ -3312,13 +3314,13 @@ async fn redeem_local_publications(refusals: &[&str]) {
         .into_iter()
         .filter(|(actor, _)| refusals.contains(actor))
         {
-            let (expected, code) = if actor == "neither" {
-                (StatusCode::FORBIDDEN, "WYRD_PERMISSION_403_DENIED_RBAC")
-            } else {
+            let (expected, code) = if actor == "sibling" {
                 (
                     StatusCode::NOT_FOUND,
                     "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND",
                 )
+            } else {
+                (StatusCode::FORBIDDEN, "WYRD_PERMISSION_403_DENIED_RBAC")
             };
             let (status, problem) = post(
                 &server,

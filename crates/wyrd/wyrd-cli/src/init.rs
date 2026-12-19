@@ -1364,7 +1364,7 @@ impl DevServer {
     /// Disclose the first-use administrator's generated initial password,
     /// once, only to the invoking terminal, with the UI page it signs in at.
     /// Without a terminal the password is never shown; the notice names the
-    /// recovery that the saved tenant key still allows.
+    /// offline CLI reset that the saved tenant administrator credential allows.
     fn disclose_admin(&self, tenant: &TenantSlug, password: &SecretString) {
         let login = format!("http://{}/t/{}/login", self.inputs.ui, tenant.as_str());
         if to_terminal(&format!(
@@ -1374,7 +1374,7 @@ impl DevServer {
         .is_err()
         {
             self.diagnostics.notice(&format!(
-                "Tenant administrator `{LOCAL_ADMIN_USERNAME}` was created, but no invoking terminal received its initial password; sign in at {login} with the saved API key and issue `{LOCAL_ADMIN_USERNAME}` a password reset."
+                "Tenant administrator `{LOCAL_ADMIN_USERNAME}` was created, but no invoking terminal received its initial password; with the saved administrator credential, run `wyrd principal list --kind user` to find `{LOCAL_ADMIN_USERNAME}`'s id, then `wyrd principal user password-reset <principal-id>` and enter the one-time code at {login}."
             ));
         }
     }

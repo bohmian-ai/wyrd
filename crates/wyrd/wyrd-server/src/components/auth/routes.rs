@@ -62,7 +62,6 @@ pub fn auth_router() -> OpenApiRouter<AppState> {
             crate::auth::cli_login::device_decision
         ))
         .routes(routes!(crate::auth::cli_login::revoke))
-        .routes(routes!(crate::auth::browser::api_key))
         .routes(routes!(crate::auth::browser::session))
         .routes(routes!(crate::auth::browser::logout))
         .routes(routes!(crate::auth::browser::password_signup))

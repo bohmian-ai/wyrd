@@ -2700,24 +2700,47 @@ async fn console_public_origin() {
 /// Panics when forwarding changes a link or bypasses exact Origin verification.
 #[tokio::test]
 async fn console_configured_origin() {
-    use secrecy::ExposeSecret as _;
     let public = std::env::var("WYRD_PUBLIC_URL").expect("set the test deployment origin");
     assert_ne!(public, "http://localhost:8080");
     let server = WyrdTestServer::start_bound().await.expect("server");
     let base = server.base_url().expect("listener");
-    let (_, key) = server
-        .bootstrap_user_key("origin-reader", &["viewer"], &["cards:read"])
+    let tenant = server.pg_fixture().tenant_slug();
+    let wyrd_testing::Bootstrap::User { jwt: admin_jwt, .. } = server
+        .bootstrap_user("origin-admin", &["admin"])
         .await
-        .expect("human");
+        .expect("admin user")
+    else {
+        panic!("expected user bootstrap");
+    };
+    let password = "correct horse origin check 2026";
     let http = reqwest::Client::new();
+    let enrolled = http
+        .post(format!("{base}/v1/tenants/{tenant}/principals/users"))
+        .header("x-wyrd-access-token", format!("Bearer {admin_jwt}"))
+        .json(&serde_json::json!({
+            "username": "origin-reader",
+            "password": password,
+            "assignments": [{ "role": "viewer", "scope": "all" }]
+        }))
+        .send()
+        .await
+        .expect("user enrolled");
+    assert_eq!(enrolled.status(), StatusCode::CREATED);
     let mut results = Vec::new();
     for origin in [&public, "https://untrusted.invalid", base] {
-        let response = http.post(format!("{base}/auth/browser/api-key"))
-            .header("origin",origin)
-            .header("x-forwarded-host","untrusted.invalid")
-            .header("x-forwarded-proto","https")
-            .json(&serde_json::json!({"tenant":server.pg_fixture().tenant_slug(),"api_key":key.expose_secret()}))
-            .send().await.expect("session response");
+        let response = http
+            .post(format!("{base}/auth/browser/password/login"))
+            .header("origin", origin)
+            .header("x-forwarded-host", "untrusted.invalid")
+            .header("x-forwarded-proto", "https")
+            .json(&serde_json::json!({
+                "tenant": tenant,
+                "username": "origin-reader",
+                "password": password
+            }))
+            .send()
+            .await
+            .expect("session response");
         let cookie = response.headers().contains_key("set-cookie");
         results.push((response.status(), cookie));
     }

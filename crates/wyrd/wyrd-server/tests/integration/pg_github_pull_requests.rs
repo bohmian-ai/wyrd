@@ -11,7 +11,6 @@ use arrow::datatypes::DataType;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use chrono::Duration;
-use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use wyrd_client::Bifrost;
@@ -625,13 +624,28 @@ pub(super) async fn install(
         .await
         .expect("administrator bootstraps");
     let api_key = admin.api_key().expect("a machine principal").clone();
-    let mut browser = GithubBrowser::sign_in(
-        server.base_url().expect("bound"),
-        slug,
-        api_key.expose_secret(),
-    )
-    .await
-    .expect("browser signs in");
+    let jwt = server
+        .exchange_api_key(&api_key)
+        .await
+        .expect("admin token");
+    let base = server.base_url().expect("bound");
+    let username = format!("gh-installer-{}", uuid::Uuid::now_v7().simple());
+    let password = "github install journey password 2026";
+    let enrolled = reqwest::Client::new()
+        .post(format!("{base}/v1/tenants/{slug}/principals/users"))
+        .header("x-wyrd-access-token", format!("Bearer {jwt}"))
+        .json(&json!({
+            "username": username,
+            "password": password,
+            "assignments": [{ "role": "admin", "scope": "all" }]
+        }))
+        .send()
+        .await
+        .expect("installer user enrolls");
+    assert_eq!(enrolled.status(), StatusCode::CREATED);
+    let mut browser = GithubBrowser::sign_in_password(base, slug, &username, password)
+        .await
+        .expect("browser signs in");
     let answer = browser
         .open(&format!(
             "{}apps/wyrd-test-app/installations/new",
@@ -3586,15 +3600,49 @@ async fn retained_reads_resolve_current_and_history_membership() {
     let table_generations = generations_of(table_only.clone()).await;
     let table_counts = counted(table_only).await.expect("table-only count");
 
-    // A reader of another Repository family sees no membership and counts none.
+    // A reader of another Repository family's Cards alone holds no execution
+    // read and is refused history, generations, and counts; a reader holding
+    // `executions:read` on that sibling family sees no membership and counts
+    // none.
     let other_family =
         wyrd_runtime::PermissionScope::Card(wyrd_runtime::CardPermissionScope::family(
             wyrd_spec::envelope::CardKind::Repository,
             wyrd_spec::ids::CardName::new("other").expect("name"),
         ));
+    let elsewhere_cards = reader_of(
+        "pull_request_elsewhere_cards",
+        vec![wyrd_runtime::Permission::card_read().at(other_family.clone())],
+    )
+    .await;
+    assert_eq!(
+        refusal(
+            deployment
+                .history_as(&elsewhere_cards, 51, "TRUE")
+                .await
+                .expect_err("card-only sibling is refused history")
+        ),
+        "WYRD_PERMISSION_403_DENIED_RBAC"
+    );
+    assert_eq!(
+        refusal(
+            deployment
+                .generations_as(&elsewhere_cards, 51)
+                .await
+                .expect_err("card-only sibling is refused generations")
+        ),
+        "WYRD_PERMISSION_403_DENIED_RBAC"
+    );
+    assert_eq!(
+        refusal(
+            counted(elsewhere_cards)
+                .await
+                .expect_err("card-only sibling is refused counts")
+        ),
+        "WYRD_PERMISSION_403_DENIED_RBAC"
+    );
     let elsewhere = reader_of(
         "pull_request_elsewhere",
-        vec![wyrd_runtime::Permission::card_read().at(other_family)],
+        vec![wyrd_runtime::Permission::executions_read_any().at(other_family)],
     )
     .await;
     assert!(

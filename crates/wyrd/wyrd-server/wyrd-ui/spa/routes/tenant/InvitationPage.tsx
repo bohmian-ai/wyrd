@@ -1,0 +1,116 @@
+/** Invitation acceptance page (`/t/$tenantKey/signup`). Reads invitation code from URL fragment only. */
+import { useEffect, useState, type FormEvent } from 'react';
+import { useParams } from '@tanstack/react-router';
+import { useQuery } from '@tanstack/react-query';
+import { PROVIDERS } from '$lib/onboarding';
+import { Entry, EntryLink, Links } from '../../components/EntryLayout';
+import { Button, Field, Input, Mark, PasswordInput } from '../../components/primitives';
+import { SpaHttpError, type ShownProblem } from '../../lib/problems';
+import { methodsQueryOptions } from '../../lib/queries';
+import { isValidTenantKey, sameOriginJson, type SessionController, type SocialProvider } from '../../lib/session';
+
+export default function InvitationPage({ controller }: { controller: SessionController }) {
+  const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
+  const validTenant = isValidTenantKey(tenantKey);
+  const base = `/t/${encodeURIComponent(tenantKey)}`;
+  const [code, setCode] = useState('');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [issue, setIssue] = useState<ShownProblem | null>(null);
+
+  const methodsQuery = useQuery({ ...methodsQueryOptions(tenantKey), enabled: validTenant });
+  const providers = methodsQuery.data?.providers ?? [];
+  const loadProblem = methodsQuery.error instanceof SpaHttpError ? methodsQuery.error.problem : null;
+
+  useEffect(() => {
+    const fragment = new URLSearchParams(window.location.hash.slice(1)).get('invitation');
+    if (fragment) {
+      setCode(fragment);
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+    }
+  }, []);
+
+  async function acceptPassword(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setIssue(null);
+    try {
+      await sameOriginJson<unknown>('/auth/browser/password/signup', {
+        method: 'POST',
+        body: { tenant: tenantKey, invitation_code: code.trim(), username: username.trim(), password },
+      });
+      controller.resetForIdentityChange({ tenant: tenantKey, event: 'login', broadcast: true });
+      window.location.assign(base);
+    } catch (cause) {
+      setBusy(false);
+      setIssue(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Sign-up unavailable', remediation: 'Please try again later.' });
+    }
+  }
+
+  async function acceptProvider(provider: SocialProvider) {
+    setBusy(true);
+    setIssue(null);
+    try {
+      const begun = await sameOriginJson<{ authorization_url: string }>('/auth/browser/login', {
+        method: 'POST',
+        body: { tenant: tenantKey, provider, invitation_code: code.trim() },
+      });
+      window.location.assign(begun.authorization_url);
+    } catch (cause) {
+      setBusy(false);
+      setIssue(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Sign-up unavailable', remediation: 'Please try again later.' });
+    }
+  }
+
+  return (
+    <Entry heading={`Join ${tenantKey}`} eyebrow={`tenant · ${tenantKey}`} issue={issue ?? loadProblem}>
+      <form onSubmit={acceptPassword} className="grid gap-3">
+        <Field label="Invitation code">
+          <Input
+            className="h-9 font-mono"
+            type="password"
+            name="invitationCode"
+            required
+            autoComplete="off"
+            value={code}
+            onChange={(event) => setCode(event.currentTarget.value)}
+          />
+        </Field>
+        <Field label="Username" hint="3–64 characters: letters, digits, dot, underscore or hyphen. Stored in lowercase.">
+          <Input
+            className="h-9"
+            name="username"
+            required
+            minLength={3}
+            maxLength={64}
+            autoComplete="username"
+            value={username}
+            onChange={(event) => setUsername(event.currentTarget.value)}
+          />
+        </Field>
+        <Field label="Password" hint="15–128 characters. A passphrase works well; common passwords are refused.">
+          <PasswordInput
+            name="password"
+            required
+            autoComplete="new-password"
+            value={password}
+            onChange={(event) => setPassword(event.currentTarget.value)}
+          />
+        </Field>
+        <Button type="submit" variant="primary" size="md" className="w-full" disabled={busy}>
+          {busy ? 'Creating account…' : 'Create account'}
+        </Button>
+      </form>
+      {providers.map((provider) => (
+        <Button key={provider} type="button" size="md" className="w-full" disabled={!code || busy} onClick={() => void acceptProvider(provider)}>
+          <Mark method={provider} size={16} />
+          Join with {PROVIDERS[provider]}
+        </Button>
+      ))}
+      <Links>
+        <EntryLink href={`${base}/login`}>Back to sign-in</EntryLink>
+      </Links>
+    </Entry>
+  );
+}

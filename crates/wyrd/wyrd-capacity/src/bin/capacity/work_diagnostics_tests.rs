@@ -1944,7 +1944,9 @@ fn parses_v2_counter_families_and_preserves_missing_vs_zero() {
         Some(8)
     );
     assert_eq!(
-        v2.caches.get("range").and_then(|c| c.peak_retained_bytes),
+        v2.caches
+            .get(&super::work_diagnostics::CacheOwner::Range)
+            .and_then(|c| c.peak_retained_bytes),
         Some(8192)
     );
     assert_eq!(
@@ -1999,8 +2001,7 @@ fn parses_v2_counter_families_and_preserves_missing_vs_zero() {
 #[test]
 fn computes_work_deltas_and_parses_control_flag() {
     use super::work_diagnostics::{
-        DecodeWorkCounts, EvidenceStatus, RepetitionWorkEvidence, WorkCountsV2,
-        WorkDiagnosticsReport,
+        DecodeProfile, EvidenceStatus, RepetitionWorkEvidence, WorkCountsV2, WorkDiagnosticsReport,
     };
     use super::work_reports::{
         CounterDelta, WorkPhase, compute_work_deltas, render_work_and_memory_markdown,
@@ -2029,7 +2030,7 @@ fn computes_work_deltas_and_parses_control_flag() {
     ctrl_counts.bytes_read = Some(1000);
     ctrl_counts.scans_built = None;
     ctrl_counts.v2 = Some(WorkCountsV2 {
-        decode: Some(DecodeWorkCounts {
+        decode: Some(DecodeProfile {
             decoded_values: Some(500),
             ..Default::default()
         }),
@@ -2039,7 +2040,7 @@ fn computes_work_deltas_and_parses_control_flag() {
     cand_counts.bytes_read = Some(1400);
     cand_counts.scans_built = Some(3);
     cand_counts.v2 = Some(WorkCountsV2 {
-        decode: Some(DecodeWorkCounts {
+        decode: Some(DecodeProfile {
             decoded_values: Some(300),
             ..Default::default()
         }),

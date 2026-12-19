@@ -40,22 +40,12 @@ pub use bifrost_execution::diagnostics::{
     lock_work_diagnostics_off_for_test,
 };
 pub use bifrost_storage::profile_v2::{
-    CacheOwner, CacheOwnerCounterSnapshot, CacheOwnerCounters, CacheOwnerProfile,
-    EvidenceCompleteness, LegacyWorkCounters, ProfileFoldError, QUERY_PROFILE_SCHEMA_VERSION,
-    QueryProfileV2, SubstrateCounters, TerminalOutcome, WorkContribution,
+    CURRENT_RSS_BYTES_METRIC, CacheOwner, CacheOwnerCounterSnapshot, CacheOwnerCounters,
+    EvidenceCompleteness, LegacyWorkCounters, PEAK_RSS_BYTES_METRIC, ProfileFoldError,
+    QUERY_PROFILE_SCHEMA_VERSION, QueryProfileV2, SubstrateCounters, TerminalOutcome,
+    WORK_DIAGNOSTICS_MESSAGE, WorkContribution, fold_cache_owner_map,
 };
 use bifrost_storage::storage::BifrostStorage;
-
-/// Prefix naming the Oracle's own steps among the operator events.
-const ORACLE_EVENT: &str = "Oracle";
-
-/// Pinned process-memory diagnostic name for current resident set size in bytes
-/// sampled at query settlement.
-pub(crate) const CURRENT_RSS_BYTES_METRIC: &str = "current_rss_bytes";
-
-/// Pinned process-memory diagnostic name for process peak resident set size
-/// (high-water mark) in bytes sampled at query settlement.
-pub(crate) const PEAK_RSS_BYTES_METRIC: &str = "peak_rss_bytes";
 
 /// Portable point-in-time snapshot of process resident memory and peak resident
 /// memory high-water mark, in bytes.
@@ -137,6 +127,17 @@ pub(crate) enum SubstrateStage {
     Ingest,
     /// Cross-partition state merge stage.
     Merge,
+}
+
+/// Maps a pinned substrate stage-timing metric name to its [`SubstrateStage`].
+fn substrate_stage_for_metric(name: &str) -> Option<SubstrateStage> {
+    match name {
+        SCAN_SCHEDULE_NS_METRIC => Some(SubstrateStage::ScanSchedule),
+        DECODE_NS_METRIC => Some(SubstrateStage::Decode),
+        INGEST_NS_METRIC => Some(SubstrateStage::Ingest),
+        MERGE_NS_METRIC => Some(SubstrateStage::Merge),
+        _ => None,
+    }
 }
 
 /// Point-in-time snapshot of substrate counters and per-stage nanosecond
@@ -674,6 +675,18 @@ impl WorkDiagnostics {
         }
     }
 
+    /// Records the first [`ProfileFoldError`] observed while folding local or
+    /// remote work diagnostics so completeness degrades to `partial`.
+    fn record_fold_error(&self, err: ProfileFoldError) {
+        let mut slot = self
+            .fold_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+
     /// Synchronizes only actually observed local legacy/substrate counters,
     /// cache-owner deltas, evidence status, and terminal outcome into a fresh
     /// [`QueryProfileV2`] snapshot without coercing unobserved counters to `0`.
@@ -754,13 +767,7 @@ impl WorkDiagnostics {
                     || CacheOwnerCounters::to_profile(end),
                     |start| CacheOwnerCounters::delta_profile(start, end),
                 );
-                if v2
-                    .caches
-                    .entry(owner)
-                    .or_insert_with(CacheOwnerProfile::unavailable)
-                    .fold_from(&delta, owner)
-                    .is_err()
-                {
+                if fold_cache_owner_map(&mut v2.caches, owner, &delta).is_err() {
                     v2.evidence_status = WorkEvidenceStatus::Partial;
                 }
             }
@@ -1145,13 +1152,7 @@ impl QueryProfile {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = v2.fold_contribution(contribution_id, contribution);
         if let Err(ref err) = result {
-            let mut slot = diag
-                .fold_error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.is_none() {
-                *slot = Some(err.clone());
-            }
+            diag.record_fold_error(err.clone());
         }
         result
     }
@@ -1182,12 +1183,14 @@ impl QueryProfile {
         });
         let mut observed_total = 0_u64;
         let mut missing_total = 0_u64;
+        let mut first_fold_error = None;
         self.fold_distributed_plan(
             root,
             &mut operators,
             remote_contrib.as_mut(),
             &mut observed_total,
             &mut missing_total,
+            &mut first_fold_error,
         );
         operators.retain(|event, _| {
             !is_substrate_diagnostic_event(event)
@@ -1195,6 +1198,9 @@ impl QueryProfile {
         });
         drop(operators);
         if let (Some(diag), Some(mut contrib)) = (work_diag, remote_contrib) {
+            if let Some(err) = first_fold_error {
+                diag.record_fold_error(err);
+            }
             diag.record_work_observations(observed_total, missing_total);
             contrib.evidence_status = if observed_total == 0 && missing_total > 0 {
                 WorkEvidenceStatus::Unavailable
@@ -1313,43 +1319,58 @@ impl QueryProfile {
         });
     }
 
+    /// Returns static `(event_name, nanoseconds)` pairs for all Oracle step
+    /// and substrate stage timings.
+    fn nanosecond_oracle_events(
+        &self,
+        substrate: SubstrateDiagnosticsSnapshot,
+    ) -> [(&'static str, u64); 12] {
+        [
+            ("Oracle.cut_read", self.cut_read.value()),
+            ("Oracle.cut_materialize", self.cut_materialize.value()),
+            ("Oracle.scribe_listing", self.scribe_listing.value()),
+            ("Oracle.provider_setup", self.provider_setup.value()),
+            ("Oracle.physical_planning", self.physical_planning.value()),
+            ("Oracle.scan_sizing", self.scan_sizing.value()),
+            ("Oracle.admission", self.admission.value()),
+            ("Oracle.audit_bind", self.audit_bind.value()),
+            ("Oracle.scan_schedule_ns", substrate.scan_schedule_ns),
+            ("Oracle.decode_ns", substrate.decode_ns),
+            ("Oracle.ingest_ns", substrate.ingest_ns),
+            ("Oracle.merge_ns", substrate.merge_ns),
+        ]
+    }
+
+    /// Returns static `(event_name, count)` pairs for Oracle retries and
+    /// additive substrate counters.
+    fn count_oracle_events(
+        &self,
+        substrate: SubstrateDiagnosticsSnapshot,
+    ) -> [(&'static str, u64); 7] {
+        [
+            ("Oracle.selection_retries", self.selection_retries.value()),
+            ("Oracle.scans_built", substrate.scans_built),
+            ("Oracle.files_opened", substrate.files_opened),
+            ("Oracle.segments_scanned", substrate.segments_scanned),
+            ("Oracle.bytes_read", substrate.bytes_read),
+            ("Oracle.hashes_computed", substrate.hashes_computed),
+            (
+                "Oracle.dict_slices_materialized",
+                substrate.dict_slices_materialized,
+            ),
+        ]
+    }
+
     /// Collects every event: the Oracle's steps, substrate counters/timings,
     /// and each operator's metrics.
     fn events(&self) -> BTreeMap<String, ProfileValue> {
         let mut events = BTreeMap::new();
         let substrate = self.substrate_snapshot();
-        for (name, val) in [
-            ("cut_read", self.cut_read.value()),
-            ("cut_materialize", self.cut_materialize.value()),
-            ("scribe_listing", self.scribe_listing.value()),
-            ("provider_setup", self.provider_setup.value()),
-            ("physical_planning", self.physical_planning.value()),
-            ("scan_sizing", self.scan_sizing.value()),
-            ("admission", self.admission.value()),
-            ("audit_bind", self.audit_bind.value()),
-            (SCAN_SCHEDULE_NS_METRIC, substrate.scan_schedule_ns),
-            (DECODE_NS_METRIC, substrate.decode_ns),
-            (INGEST_NS_METRIC, substrate.ingest_ns),
-            (MERGE_NS_METRIC, substrate.merge_ns),
-        ] {
-            events.insert(
-                format!("{ORACLE_EVENT}.{name}"),
-                ProfileValue::Nanoseconds(val),
-            );
+        for (name, val) in self.nanosecond_oracle_events(substrate) {
+            events.insert(name.to_owned(), ProfileValue::Nanoseconds(val));
         }
-        for (name, val) in [
-            ("selection_retries", self.selection_retries.value()),
-            (SCANS_BUILT_METRIC, substrate.scans_built),
-            (FILES_OPENED_METRIC, substrate.files_opened),
-            (SEGMENTS_SCANNED_METRIC, substrate.segments_scanned),
-            (BYTES_READ_METRIC, substrate.bytes_read),
-            (HASHES_COMPUTED_METRIC, substrate.hashes_computed),
-            (
-                DICT_SLICES_MATERIALIZED_METRIC,
-                substrate.dict_slices_materialized,
-            ),
-        ] {
-            events.insert(format!("{ORACLE_EVENT}.{name}"), ProfileValue::Count(val));
+        for (name, val) in self.count_oracle_events(substrate) {
+            events.insert(name.to_owned(), ProfileValue::Count(val));
         }
         events.extend(
             self.operators
@@ -1401,14 +1422,23 @@ impl QueryProfile {
         mut contrib: Option<&mut WorkContribution>,
         observed_total: &mut u64,
         missing_total: &mut u64,
+        first_fold_error: &mut Option<ProfileFoldError>,
     ) {
         if let Some(metrics) = plan.metrics() {
             ProfileValue::fold(plan.name(), &metrics, events);
             self.fold_substrate_metrics(&metrics, None);
             if let Some(target) = contrib.as_deref_mut() {
-                let (obs, miss) = Self::collect_remote_metrics(plan.name(), &metrics, target);
-                *observed_total = observed_total.saturating_add(obs);
-                *missing_total = missing_total.saturating_add(miss);
+                match Self::collect_remote_metrics(plan.name(), &metrics, target) {
+                    Ok((obs, miss)) => {
+                        *observed_total = observed_total.saturating_add(obs);
+                        *missing_total = missing_total.saturating_add(miss);
+                    }
+                    Err(err) => {
+                        if first_fold_error.is_none() {
+                            *first_fold_error = Some(err);
+                        }
+                    }
+                }
             }
         } else if contrib.is_some() && is_work_diagnostic_operator(plan.name()) {
             *missing_total = missing_total.saturating_add(1);
@@ -1420,23 +1450,29 @@ impl QueryProfile {
                 contrib.as_deref_mut(),
                 observed_total,
                 missing_total,
+                first_fold_error,
             );
         }
     }
 
-    /// Extracts observed legacy, substrate, and v2 work metrics from one remote
-    /// operator node into `contrib` without fabricating `Some(0)` for absent
-    /// counters, returning `(observed_partitions, missing_partitions)`.
-    fn collect_remote_metrics(
+    /// Iterates `metrics` once, invoking `record_count` for each `Count`
+    /// metric and tracking per-partition and global observation coverage.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`ProfileFoldError`] returned by `record_count`.
+    fn collect_plan_metric_observations<F>(
         plan_name: &str,
         metrics: &datafusion::physical_plan::metrics::MetricsSet,
-        contrib: &mut WorkContribution,
-    ) -> (u64, u64) {
+        mut record_count: F,
+    ) -> Result<(u64, u64), ProfileFoldError>
+    where
+        F: FnMut(&str, u64) -> Result<bool, ProfileFoldError>,
+    {
         let mut executed_partitions = BTreeSet::new();
         let mut observed_by_partition: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
         let mut required_partition_metrics: BTreeSet<&str> = BTreeSet::new();
         let mut global_observed: BTreeSet<&str> = BTreeSet::new();
-        let mut tmp_v2 = QueryProfileV2::new(None);
         for metric in metrics.iter() {
             if let Some(partition) = metric.partition() {
                 executed_partitions.insert(partition);
@@ -1444,15 +1480,7 @@ impl QueryProfile {
             if let MetricValue::Count { name, count } = metric.value() {
                 let metric_name = name.as_ref();
                 let amount = u64::try_from(count.value()).unwrap_or(u64::MAX);
-                let matched_work =
-                    if Self::record_legacy_into(&mut contrib.legacy_work, metric_name, amount)
-                        || Self::record_substrate_into(&mut contrib.substrate, metric_name, amount)
-                    {
-                        is_work_diagnostic_metric(metric_name)
-                    } else {
-                        tmp_v2.record_metric(metric_name, amount).unwrap_or(false)
-                    };
-                if matched_work {
+                if record_count(metric_name, amount)? {
                     if let Some(partition) = metric.partition() {
                         observed_by_partition
                             .entry(partition)
@@ -1465,24 +1493,41 @@ impl QueryProfile {
                 }
             }
         }
-        let _ = contrib.sources.fold_from(&tmp_v2.sources);
-        let _ = contrib.decode.fold_from(&tmp_v2.decode);
-        let _ = contrib.dictionary.fold_from(&tmp_v2.dictionary);
-        let _ = contrib.payload.fold_from(&tmp_v2.payload);
-        let _ = contrib.spill.fold_from(&tmp_v2.spill);
-        let _ = contrib.recovery.fold_from(&tmp_v2.recovery);
-        let _ = contrib.hashing.fold_from(&tmp_v2.hashing);
-        let _ = contrib.arrow.fold_from(&tmp_v2.arrow);
-        let _ = contrib.metadata.fold_from(&tmp_v2.metadata);
-        let _ = contrib.conditions.fold_from(&tmp_v2.conditions);
-        let _ = contrib.execution.fold_from(&tmp_v2.execution);
-        partition_completeness(
+        Ok(partition_completeness(
             plan_name,
             &executed_partitions,
             &observed_by_partition,
             &required_partition_metrics,
             &global_observed,
-        )
+        ))
+    }
+
+    /// Extracts observed legacy, substrate, and v2 work metrics from one remote
+    /// operator node into `contrib` without fabricating `Some(0)` for absent
+    /// counters, returning `(observed_partitions, missing_partitions)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProfileFoldError::CounterOverflow`] if summing any additive
+    /// counter would overflow `u64`.
+    fn collect_remote_metrics(
+        plan_name: &str,
+        metrics: &datafusion::physical_plan::metrics::MetricsSet,
+        contrib: &mut WorkContribution,
+    ) -> Result<(u64, u64), ProfileFoldError> {
+        let mut tmp_v2 = QueryProfileV2::new(None);
+        let completeness =
+            Self::collect_plan_metric_observations(plan_name, metrics, |metric_name, amount| {
+                if Self::record_legacy_into(&mut contrib.legacy_work, metric_name, amount)
+                    || Self::record_substrate_into(&mut contrib.substrate, metric_name, amount)
+                {
+                    Ok(is_work_diagnostic_metric(metric_name))
+                } else {
+                    tmp_v2.record_metric(metric_name, amount)
+                }
+            })?;
+        contrib.fold_families_from(&tmp_v2.to_contribution())?;
+        Ok(completeness)
     }
 
     /// Folds substrate counters and per-stage nanosecond timings from one
@@ -1535,25 +1580,17 @@ impl QueryProfile {
                             }
                             self.record_dict_slice_materialized(amount);
                         }
-                        SCAN_SCHEDULE_NS_METRIC => {
-                            self.record_stage_ns(SubstrateStage::ScanSchedule, amount);
+                        _ => {
+                            if let Some(stage) = substrate_stage_for_metric(name.as_ref()) {
+                                self.record_stage_ns(stage, amount);
+                            }
                         }
-                        DECODE_NS_METRIC => self.record_stage_ns(SubstrateStage::Decode, amount),
-                        INGEST_NS_METRIC => self.record_stage_ns(SubstrateStage::Ingest, amount),
-                        MERGE_NS_METRIC => self.record_stage_ns(SubstrateStage::Merge, amount),
-                        _ => {}
                     }
                 }
                 MetricValue::Time { name, time } => {
                     let amount = u64::try_from(time.value()).unwrap_or(u64::MAX);
-                    match name.as_ref() {
-                        SCAN_SCHEDULE_NS_METRIC => {
-                            self.record_stage_ns(SubstrateStage::ScanSchedule, amount);
-                        }
-                        DECODE_NS_METRIC => self.record_stage_ns(SubstrateStage::Decode, amount),
-                        INGEST_NS_METRIC => self.record_stage_ns(SubstrateStage::Ingest, amount),
-                        MERGE_NS_METRIC => self.record_stage_ns(SubstrateStage::Merge, amount),
-                        _ => {}
+                    if let Some(stage) = substrate_stage_for_metric(name.as_ref()) {
+                        self.record_stage_ns(stage, amount);
                     }
                 }
                 _ => {}
@@ -1568,60 +1605,28 @@ impl QueryProfile {
         metrics: &datafusion::physical_plan::metrics::MetricsSet,
         diag: &WorkDiagnostics,
     ) {
-        let mut executed_partitions = BTreeSet::new();
-        let mut observed_by_partition: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
-        let mut required_partition_metrics: BTreeSet<&str> = BTreeSet::new();
-        let mut global_observed: BTreeSet<&str> = BTreeSet::new();
-        for metric in metrics.iter() {
-            if let Some(partition) = metric.partition() {
-                executed_partitions.insert(partition);
-            }
-            if let MetricValue::Count { name, count } = metric.value() {
-                let metric_name = name.as_ref();
-                let amount = u64::try_from(count.value()).unwrap_or(u64::MAX);
-                let matched_work =
-                    if Self::record_work_diagnostic_counter(diag, metric_name, amount) {
-                        true
-                    } else {
-                        let record_res = diag
-                            .profile_v2
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .record_metric(metric_name, amount);
-                        match record_res {
-                            Ok(matched) => matched,
-                            Err(err) => {
-                                let mut slot = diag
-                                    .fold_error
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                false
-                            }
+        let Ok((observed, missing)) =
+            Self::collect_plan_metric_observations(plan_name, metrics, |metric_name, amount| {
+                if Self::record_work_diagnostic_counter(diag, metric_name, amount) {
+                    Ok(true)
+                } else {
+                    let record_res = diag
+                        .profile_v2
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record_metric(metric_name, amount);
+                    match record_res {
+                        Ok(matched) => Ok(matched),
+                        Err(err) => {
+                            diag.record_fold_error(err);
+                            Ok(false)
                         }
-                    };
-                if matched_work {
-                    if let Some(partition) = metric.partition() {
-                        observed_by_partition
-                            .entry(partition)
-                            .or_default()
-                            .insert(metric_name);
-                        required_partition_metrics.insert(metric_name);
-                    } else {
-                        global_observed.insert(metric_name);
                     }
                 }
-            }
-        }
-        let (observed, missing) = partition_completeness(
-            plan_name,
-            &executed_partitions,
-            &observed_by_partition,
-            &required_partition_metrics,
-            &global_observed,
-        );
+            })
+        else {
+            return;
+        };
         if observed > 0 || missing > 0 {
             diag.record_work_observations(observed, missing);
         }
@@ -1707,7 +1712,7 @@ impl QueryProfile {
                 evidence_status = %evidence_status.as_str(),
                 terminal_outcome = ?profile_v2.terminal_outcome,
                 profile_v2 = %profile_v2_json,
-                "Oracle query work diagnostics"
+                "{WORK_DIAGNOSTICS_MESSAGE}"
             );
             return;
         }
@@ -1744,7 +1749,7 @@ impl QueryProfile {
             current_rss_bytes = rss.current_rss_bytes,
             peak_rss_bytes = rss.peak_rss_bytes,
             profile_v2 = %profile_v2_json,
-            "Oracle query work diagnostics"
+            "{WORK_DIAGNOSTICS_MESSAGE}"
         );
     }
 
@@ -1851,36 +1856,13 @@ impl QueryProfile {
     /// directly without allocating a `BTreeMap` or formatted keys when `DEBUG`
     /// tracing is disabled.
     fn emit_fast_path_metrics(&self, substrate: SubstrateDiagnosticsSnapshot) {
-        for (event, val) in [
-            ("Oracle.cut_read", self.cut_read.value()),
-            ("Oracle.cut_materialize", self.cut_materialize.value()),
-            ("Oracle.scribe_listing", self.scribe_listing.value()),
-            ("Oracle.provider_setup", self.provider_setup.value()),
-            ("Oracle.physical_planning", self.physical_planning.value()),
-            ("Oracle.scan_sizing", self.scan_sizing.value()),
-            ("Oracle.admission", self.admission.value()),
-            ("Oracle.audit_bind", self.audit_bind.value()),
-            ("Oracle.scan_schedule_ns", substrate.scan_schedule_ns),
-            ("Oracle.decode_ns", substrate.decode_ns),
-            ("Oracle.ingest_ns", substrate.ingest_ns),
-            ("Oracle.merge_ns", substrate.merge_ns),
-        ] {
-            metrics::counter!("oracle_query_profile_nanoseconds_total", "event" => event)
+        for (event, val) in self.nanosecond_oracle_events(substrate) {
+            metrics::counter!(ProfileFamily::ORACLE_QUERY.nanoseconds_metric(), "event" => event)
                 .increment(val);
         }
-        for (event, val) in [
-            ("Oracle.selection_retries", self.selection_retries.value()),
-            ("Oracle.scans_built", substrate.scans_built),
-            ("Oracle.files_opened", substrate.files_opened),
-            ("Oracle.segments_scanned", substrate.segments_scanned),
-            ("Oracle.bytes_read", substrate.bytes_read),
-            ("Oracle.hashes_computed", substrate.hashes_computed),
-            (
-                "Oracle.dict_slices_materialized",
-                substrate.dict_slices_materialized,
-            ),
-        ] {
-            metrics::counter!("oracle_query_profile_count_total", "event" => event).increment(val);
+        for (event, val) in self.count_oracle_events(substrate) {
+            metrics::counter!(ProfileFamily::ORACLE_QUERY.counts_metric(), "event" => event)
+                .increment(val);
         }
         let operators = self
             .operators
@@ -1890,21 +1872,21 @@ impl QueryProfile {
             match *value {
                 ProfileValue::Nanoseconds(amount) => {
                     metrics::counter!(
-                        "oracle_query_profile_nanoseconds_total",
+                        ProfileFamily::ORACLE_QUERY.nanoseconds_metric(),
                         "event" => event.clone()
                     )
                     .increment(amount);
                 }
                 ProfileValue::Count(amount) => {
                     metrics::counter!(
-                        "oracle_query_profile_count_total",
+                        ProfileFamily::ORACLE_QUERY.counts_metric(),
                         "event" => event.clone()
                     )
                     .increment(amount);
                 }
             }
         }
-        metrics::counter!("oracle_query_profiles_total").increment(1);
+        metrics::counter!(ProfileFamily::ORACLE_QUERY.profiles_metric()).increment(1);
     }
 }
 

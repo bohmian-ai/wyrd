@@ -432,6 +432,13 @@ pub struct SeriesSnapshot {
     pub negative_residual: u64,
 }
 
+impl SeriesSnapshot {
+    /// Identity tuple matching a series across cumulative snapshots.
+    pub(crate) fn identity(&self) -> (&str, &str, &str, &str) {
+        (&self.boundary, &self.outcome, &self.case, &self.phase)
+    }
+}
+
 /// One scan series in a snapshot, cumulative since the process started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanSnapshot {
@@ -453,6 +460,13 @@ pub struct ScanSnapshot {
     pub missing_bytes: u64,
     /// Facts outside the trackable range.
     pub out_of_range: u64,
+}
+
+impl ScanSnapshot {
+    /// Identity tuple matching a scan series across cumulative snapshots.
+    pub(crate) fn identity(&self) -> (&str, &str, &str) {
+        (&self.outcome, &self.case, &self.phase)
+    }
 }
 
 /// A cumulative read of one process's benchmark recorder.
@@ -806,34 +820,35 @@ impl BenchmarkSnapshot {
             .ok_or_else(|| backwards("the invalid-label count"))?;
         let mut series = Vec::new();
         for later in &self.series {
-            let prior = earlier.series.iter().find(|prior| {
-                (&prior.boundary, &prior.outcome, &prior.case, &prior.phase)
-                    == (&later.boundary, &later.outcome, &later.case, &later.phase)
-            });
+            let later_key = later.identity();
+            let prior = earlier
+                .series
+                .iter()
+                .find(|prior| prior.identity() == later_key);
             if let Some(interval) = IntervalSeries::between(later, prior)? {
                 series.push(interval);
             }
         }
         let mut scans = Vec::new();
         for later in &self.scans {
-            let prior = earlier.scans.iter().find(|prior| {
-                (&prior.outcome, &prior.case, &prior.phase)
-                    == (&later.outcome, &later.case, &later.phase)
-            });
+            let later_key = later.identity();
+            let prior = earlier
+                .scans
+                .iter()
+                .find(|prior| prior.identity() == later_key);
             if let Some(interval) = IntervalScan::between(later, prior)? {
                 scans.push(interval);
             }
         }
         let vanished = earlier.series.iter().any(|prior| {
-            !self.series.iter().any(|later| {
-                (&prior.boundary, &prior.outcome, &prior.case, &prior.phase)
-                    == (&later.boundary, &later.outcome, &later.case, &later.phase)
-            })
+            let prior_key = prior.identity();
+            !self
+                .series
+                .iter()
+                .any(|later| later.identity() == prior_key)
         }) || earlier.scans.iter().any(|prior| {
-            !self.scans.iter().any(|later| {
-                (&prior.outcome, &prior.case, &prior.phase)
-                    == (&later.outcome, &later.case, &later.phase)
-            })
+            let prior_key = prior.identity();
+            !self.scans.iter().any(|later| later.identity() == prior_key)
         });
         if vanished {
             return Err(backwards("a series"));

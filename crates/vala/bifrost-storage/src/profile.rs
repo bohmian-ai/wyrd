@@ -110,6 +110,27 @@ impl ProfileFamily {
         message: "Scribe write profile",
     };
 
+    /// Counter name for nanosecond events in this profile family.
+    #[inline]
+    #[must_use]
+    pub const fn nanoseconds_metric(self) -> &'static str {
+        self.nanoseconds
+    }
+
+    /// Counter name for count events in this profile family.
+    #[inline]
+    #[must_use]
+    pub const fn counts_metric(self) -> &'static str {
+        self.counts
+    }
+
+    /// Counter name for total emitted profiles in this family.
+    #[inline]
+    #[must_use]
+    pub const fn profiles_metric(self) -> &'static str {
+        self.profiles
+    }
+
     /// Emits one settled unit's `events`: each adds to this family's
     /// `event`-labelled counter of its kind, the profile counter increments
     /// once, and one DEBUG event renders the unit's events.

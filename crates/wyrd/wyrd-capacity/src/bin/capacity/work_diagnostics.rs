@@ -22,10 +22,19 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use wyrd_spec::trace::TraceContext;
-
-/// Environment variable that opts a launched `wyrd-server` into Oracle
-/// query-work diagnostic collection during CPU-profiled ClickBench runs.
-pub const ORACLE_WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
+pub use wyrd_spec::vala::profile::{
+    ALL_WORK_COUNTER_KEYS, ArrowProfile, BYTES_READ_METRIC, CODE_DOMAIN_ROWS_METRIC,
+    CURRENT_RSS_BYTES_METRIC, CacheOwner, CacheOwnerProfile, ConditionsProfile, DECODE_NS_METRIC,
+    DEFERRED_MATERIALIZATIONS_METRIC, DICT_SLICES_MATERIALIZED_METRIC, DecodeProfile,
+    DictionaryProfile, ExecutionProfile, FILES_OPENED_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC,
+    FUSED_DISTINCT_RIDER_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, HASHES_COMPUTED_METRIC,
+    HashingProfile, INGEST_NS_METRIC, MERGE_NS_METRIC, MetadataProfile,
+    ORACLE_WORK_DIAGNOSTICS_ENV, PEAK_RSS_BYTES_METRIC, PREPARED_TILES_CONSUMED_METRIC,
+    PayloadProfile, RecoveryProfile, SCAN_SCHEDULE_NS_METRIC, SCANS_BUILT_METRIC,
+    SEGMENTS_SCANNED_METRIC, SourcesProfile, SpillProfile, TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
+    TWO_PASS_ADMITTED_KEYS_METRIC, TWO_PASS_DECLINED_METRIC, TWO_PASS_ELIMINATED_ROWS_METRIC,
+    TerminalOutcome, UNORDERED_LIMIT_LOCKED_GROUPS_METRIC, WORK_DIAGNOSTICS_MESSAGE,
+};
 
 /// Current default schema version for `work_diagnostics.json`.
 pub const WORK_DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
@@ -33,119 +42,6 @@ pub const WORK_DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
 /// Schema v2 version for `work_diagnostics.json` carrying physical observation
 /// families (`WorkCountsV2`) alongside preserved v1 counters.
 pub const WORK_DIAGNOSTICS_SCHEMA_VERSION_V2: u32 = 2;
-
-/// Pinned metric name for `<=1,024`-value prepared tiles consumed by fused
-/// scalar execution.
-pub const PREPARED_TILES_CONSUMED_KEY: &str = "prepared_tiles_consumed";
-
-/// Pinned metric name for fallback/generic decoded spans on unsupported
-/// encodings or old editions.
-pub const GENERIC_DECODE_SPANS_KEY: &str = "generic_decode_spans";
-
-/// Pinned metric name for selected rows processed in the dictionary code domain
-/// without per-row full-string decoding.
-pub const CODE_DOMAIN_ROWS_KEY: &str = "code_domain_rows";
-
-/// Pinned metric name for deferred dictionary-entry materializations (live-code
-/// transforms and deferred `MIN`/`MAX` output).
-pub const DEFERRED_MATERIALIZATIONS_KEY: &str = "deferred_materializations";
-
-/// Pinned metric name for selected rows that fell back to full-string
-/// processing on non-dictionary or ineligible inputs.
-pub const FULL_STRING_FALLBACK_ROWS_KEY: &str = "full_string_fallback_rows";
-
-/// Pinned metric name for rows processed by fused `COUNT(DISTINCT)` riders
-/// alongside an aggregate scan.
-pub const FUSED_DISTINCT_RIDER_ROWS_KEY: &str = "fused_distinct_rider_rows";
-
-/// Pinned metric name for group keys admitted by pass 1 of two-pass Top-K
-/// grouped admission.
-pub const TWO_PASS_ADMITTED_KEYS_KEY: &str = "two_pass_admitted_keys";
-
-/// Pinned metric name for rows eliminated in pass 2 of two-pass Top-K grouped
-/// admission before payload accumulation.
-pub const TWO_PASS_ELIMINATED_ROWS_KEY: &str = "two_pass_eliminated_rows";
-
-/// Pinned metric name for two-pass Top-K admission attempts declined because
-/// selectivity or key-cardinality criteria were not met.
-pub const TWO_PASS_DECLINED_KEY: &str = "two_pass_declined";
-
-/// Pinned metric name for payload rows gathered after ordered Top-K row-index
-/// selection.
-pub const TOPK_PAYLOAD_ROWS_GATHERED_KEY: &str = "topk_payload_rows_gathered";
-
-/// Pinned metric name for groups locked early under unordered grouped `LIMIT`
-/// execution.
-pub const UNORDERED_LIMIT_LOCKED_GROUPS_KEY: &str = "unordered_limit_locked_groups";
-
-/// Pinned substrate counter name for physical scans built.
-pub const SCANS_BUILT_KEY: &str = "scans_built";
-
-/// Pinned substrate counter name for storage files opened.
-pub const FILES_OPENED_KEY: &str = "files_opened";
-
-/// Pinned substrate counter name for column segments scanned.
-pub const SEGMENTS_SCANNED_KEY: &str = "segments_scanned";
-
-/// Pinned substrate counter name for encoded bytes read.
-pub const BYTES_READ_KEY: &str = "bytes_read";
-
-/// Pinned substrate counter name for hashes computed.
-pub const HASHES_COMPUTED_KEY: &str = "hashes_computed";
-
-/// Pinned substrate counter name for dictionary slices materialized.
-pub const DICT_SLICES_MATERIALIZED_KEY: &str = "dict_slices_materialized";
-
-/// Pinned per-stage timing name for scan scheduling nanoseconds.
-pub const SCAN_SCHEDULE_NS_KEY: &str = "scan_schedule_ns";
-
-/// Pinned per-stage timing name for decode nanoseconds.
-pub const DECODE_NS_KEY: &str = "decode_ns";
-
-/// Pinned per-stage timing name for ingest nanoseconds.
-pub const INGEST_NS_KEY: &str = "ingest_ns";
-
-/// Pinned per-stage timing name for merge nanoseconds.
-pub const MERGE_NS_KEY: &str = "merge_ns";
-
-/// Pinned process-memory diagnostic name for current server RSS in bytes at
-/// query settlement.
-pub const CURRENT_RSS_BYTES_KEY: &str = "current_rss_bytes";
-
-/// Pinned process-memory diagnostic name for server peak RSS (high-water mark)
-/// in bytes at query settlement.
-pub const PEAK_RSS_BYTES_KEY: &str = "peak_rss_bytes";
-
-/// All 23 pinned work-diagnostic, substrate counter, per-stage timing, and
-/// process-memory keys.
-const ALL_WORK_COUNTER_KEYS: [&str; 23] = [
-    PREPARED_TILES_CONSUMED_KEY,
-    GENERIC_DECODE_SPANS_KEY,
-    CODE_DOMAIN_ROWS_KEY,
-    DEFERRED_MATERIALIZATIONS_KEY,
-    FULL_STRING_FALLBACK_ROWS_KEY,
-    FUSED_DISTINCT_RIDER_ROWS_KEY,
-    TWO_PASS_ADMITTED_KEYS_KEY,
-    TWO_PASS_ELIMINATED_ROWS_KEY,
-    TWO_PASS_DECLINED_KEY,
-    TOPK_PAYLOAD_ROWS_GATHERED_KEY,
-    UNORDERED_LIMIT_LOCKED_GROUPS_KEY,
-    SCANS_BUILT_KEY,
-    FILES_OPENED_KEY,
-    SEGMENTS_SCANNED_KEY,
-    BYTES_READ_KEY,
-    HASHES_COMPUTED_KEY,
-    DICT_SLICES_MATERIALIZED_KEY,
-    SCAN_SCHEDULE_NS_KEY,
-    DECODE_NS_KEY,
-    INGEST_NS_KEY,
-    MERGE_NS_KEY,
-    CURRENT_RSS_BYTES_KEY,
-    PEAK_RSS_BYTES_KEY,
-];
-
-/// Message of the one settled work-diagnostics record a query emits.
-const WORK_DIAGNOSTICS_MESSAGE: &str = "Oracle query work diagnostics";
 
 /// File name written beside CPU profile artifacts inside the profiles directory.
 pub const WORK_DIAGNOSTICS_FILENAME: &str = "work_diagnostics.json";
@@ -182,314 +78,33 @@ impl EvidenceStatus {
     }
 }
 
-/// Per-cache-owner schema v2 observation counters.
-///
-/// Every counter stays `Option<u64>` so omitted fields remain distinct from
-/// explicit zero observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CacheOwnerWorkCounts {
-    /// Total cache lookups.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lookups: Option<u64>,
-    /// Cache hits.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hits: Option<u64>,
-    /// Cache misses.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub misses: Option<u64>,
-    /// Cache admissions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admissions: Option<u64>,
-    /// Cache admission refusals.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refusals: Option<u64>,
-    /// Entry rebuilds triggered after miss or eviction.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rebuilds: Option<u64>,
-    /// Evictions performed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evictions: Option<u64>,
-    /// Retained bytes at query/window start.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retained_start_bytes: Option<u64>,
-    /// Retained bytes at query/window end.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retained_end_bytes: Option<u64>,
-    /// Peak retained bytes observed during query/window.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peak_retained_bytes: Option<u64>,
-}
-
-impl CacheOwnerWorkCounts {
-    /// Returns `true` when at least one cache observation is present.
-    #[must_use]
-    pub const fn has_any(&self) -> bool {
-        self.lookups.is_some()
-            || self.hits.is_some()
-            || self.misses.is_some()
-            || self.admissions.is_some()
-            || self.refusals.is_some()
-            || self.rebuilds.is_some()
-            || self.evictions.is_some()
-            || self.retained_start_bytes.is_some()
-            || self.retained_end_bytes.is_some()
-            || self.peak_retained_bytes.is_some()
-    }
-
-    /// Merges `incoming` cache counters into `self`, flagging `conflict` when
-    /// both records report differing additive values and taking the maximum
-    /// for `peak_retained_bytes`.
-    fn merge_from(&mut self, incoming: &Self, conflict: &mut bool) {
-        merge_counter_field(&mut self.lookups, incoming.lookups, conflict);
-        merge_counter_field(&mut self.hits, incoming.hits, conflict);
-        merge_counter_field(&mut self.misses, incoming.misses, conflict);
-        merge_counter_field(&mut self.admissions, incoming.admissions, conflict);
-        merge_counter_field(&mut self.refusals, incoming.refusals, conflict);
-        merge_counter_field(&mut self.rebuilds, incoming.rebuilds, conflict);
-        merge_counter_field(&mut self.evictions, incoming.evictions, conflict);
-        merge_counter_field(
-            &mut self.retained_start_bytes,
-            incoming.retained_start_bytes,
-            conflict,
-        );
-        merge_counter_field(
-            &mut self.retained_end_bytes,
-            incoming.retained_end_bytes,
-            conflict,
-        );
-        merge_max_field(&mut self.peak_retained_bytes, incoming.peak_retained_bytes);
-    }
-}
-
-/// Source-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourcesWorkCounts {
-    /// Source acquisitions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acquisitions: Option<u64>,
-    /// Source rebinds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rebinds: Option<u64>,
-    /// Stream builds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_builds: Option<u64>,
-    /// Stream reopens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_reopens: Option<u64>,
-    /// Cursor resets.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor_resets: Option<u64>,
-}
-
-/// Decode-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecodeWorkCounts {
-    /// Restart-block resolutions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restart_resolutions: Option<u64>,
-    /// Restart-block revisits.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restart_revisits: Option<u64>,
-    /// Decoded values.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decoded_values: Option<u64>,
-    /// Decompressed bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decompressed_bytes: Option<u64>,
-    /// Fallback rows decoded outside fast paths.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback_rows: Option<u64>,
-}
-
-/// Dictionary-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DictionaryWorkCounts {
-    /// Dictionary entries evaluated.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evaluated_entries: Option<u64>,
-    /// Dictionary expansions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expansions: Option<u64>,
-    /// Materialized dictionary bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub materialized_bytes: Option<u64>,
-    /// Dictionary code lookups.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_lookups: Option<u64>,
-    /// Dictionary reconstructions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reconstructions: Option<u64>,
-}
-
-/// Payload-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PayloadWorkCounts {
-    /// Payload rows requested.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requested_rows: Option<u64>,
-    /// Payload rows gathered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gathered_rows: Option<u64>,
-    /// Payload bytes materialized.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub materialized_bytes: Option<u64>,
-    /// Winning rows retained.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub winners: Option<u64>,
-    /// Gather batches executed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gather_batches: Option<u64>,
-}
-
-/// Spill-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpillWorkCounts {
-    /// Spill events.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub events: Option<u64>,
-    /// Bytes written to spill storage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes_written: Option<u64>,
-    /// Bytes read from spill storage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bytes_read: Option<u64>,
-    /// Spill partitions created.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partitions: Option<u64>,
-}
-
-/// Recovery-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryWorkCounts {
-    /// Rows replayed during recovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay_rows: Option<u64>,
-    /// Bytes replayed during recovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay_bytes: Option<u64>,
-    /// Subdivisions triggered.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subdivisions: Option<u64>,
-    /// Execution retries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_retries: Option<u64>,
-    /// Admission retries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub admission_retries: Option<u64>,
-}
-
-/// Hashing-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HashingWorkCounts {
-    /// Hash lookups performed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lookups: Option<u64>,
-    /// Probe steps traversed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probe_steps: Option<u64>,
-    /// Maximum probe chain length observed (maximum fold).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_chain: Option<u64>,
-    /// Routing collisions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub routing_collisions: Option<u64>,
-    /// Key-image comparisons.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_image_comparisons: Option<u64>,
-    /// Rows rehashed during resize.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rehash_rows: Option<u64>,
-}
-
-/// Arrow conversion-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArrowWorkCounts {
-    /// Cast batches.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cast_batches: Option<u64>,
-    /// Cast rows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cast_rows: Option<u64>,
-    /// Physical input bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub physical_input_bytes: Option<u64>,
-    /// Physical output bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub physical_output_bytes: Option<u64>,
-}
-
-/// Metadata-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MetadataWorkCounts {
-    /// Granules answered directly from metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answered_granules: Option<u64>,
-    /// Granules declined by metadata answering.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub declined_granules: Option<u64>,
-    /// Rows answered directly from metadata.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answered_rows: Option<u64>,
-    /// Residual rows scanned after metadata pruning.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub residual_scanned_rows: Option<u64>,
-}
-
-/// Condition-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConditionsWorkCounts {
-    /// Known-none condition evaluations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub known_none: Option<u64>,
-    /// Known-all condition evaluations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub known_all: Option<u64>,
-    /// Known-mixed condition evaluations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub known_mixed: Option<u64>,
-    /// Unknown condition evaluations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unknown: Option<u64>,
-    /// Rows reusing cached condition evaluations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reused_rows: Option<u64>,
-}
-
-/// Execution-owner schema v2 physical observations.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExecutionWorkCounts {
-    /// Physical input rows entering execution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub physical_input_rows: Option<u64>,
-    /// Rows passing selection predicates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_rows: Option<u64>,
-    /// Rows emitted by execution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub emitted_rows: Option<u64>,
-    /// Peak active workers observed (maximum fold).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_workers: Option<u64>,
-    /// Useful worker overlap observations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub useful_overlap: Option<u64>,
-}
-
-/// Terminal execution outcome emitted on a settled profile record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TerminalOutcome {
-    /// Query completed and settled successfully.
-    Succeeded,
-    /// Query settled with an execution error.
-    Failed,
-    /// Query settled due to cancellation.
-    Cancelled,
-    /// Profile was dropped before explicit settlement.
-    Abandoned,
-    /// Terminal outcome was not observed.
-    #[default]
-    Unavailable,
+/// Merges `incoming` cache counters and `evidence` into `target`, flagging
+/// `conflict` when both records report differing additive values and taking
+/// the maximum for `peak_retained_bytes`.
+fn merge_cache_owner_profile(
+    target: &mut CacheOwnerProfile,
+    incoming: &CacheOwnerProfile,
+    conflict: &mut bool,
+) {
+    target.evidence = target.evidence.merge(incoming.evidence);
+    merge_counter_field(&mut target.lookups, incoming.lookups, conflict);
+    merge_counter_field(&mut target.hits, incoming.hits, conflict);
+    merge_counter_field(&mut target.misses, incoming.misses, conflict);
+    merge_counter_field(&mut target.admissions, incoming.admissions, conflict);
+    merge_counter_field(&mut target.refusals, incoming.refusals, conflict);
+    merge_counter_field(&mut target.rebuilds, incoming.rebuilds, conflict);
+    merge_counter_field(&mut target.evictions, incoming.evictions, conflict);
+    merge_counter_field(
+        &mut target.retained_start_bytes,
+        incoming.retained_start_bytes,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.retained_end_bytes,
+        incoming.retained_end_bytes,
+        conflict,
+    );
+    target.peak_retained_bytes = target.peak_retained_bytes.max(incoming.peak_retained_bytes);
 }
 
 /// Execution provenance recorded on a [`WorkDiagnosticsReport`] so control
@@ -531,40 +146,40 @@ pub struct WorkCountsV2 {
     pub terminal_outcome: Option<TerminalOutcome>,
     /// Schema v2 source observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sources: Option<SourcesWorkCounts>,
+    pub sources: Option<SourcesProfile>,
     /// Schema v2 decode observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decode: Option<DecodeWorkCounts>,
+    pub decode: Option<DecodeProfile>,
     /// Schema v2 dictionary observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dictionary: Option<DictionaryWorkCounts>,
+    pub dictionary: Option<DictionaryProfile>,
     /// Schema v2 payload observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<PayloadWorkCounts>,
+    pub payload: Option<PayloadProfile>,
     /// Schema v2 spill observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spill: Option<SpillWorkCounts>,
+    pub spill: Option<SpillProfile>,
     /// Schema v2 recovery observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<RecoveryWorkCounts>,
+    pub recovery: Option<RecoveryProfile>,
     /// Schema v2 hashing observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hashing: Option<HashingWorkCounts>,
+    pub hashing: Option<HashingProfile>,
     /// Schema v2 Arrow conversion observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arrow: Option<ArrowWorkCounts>,
+    pub arrow: Option<ArrowProfile>,
     /// Schema v2 metadata observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<MetadataWorkCounts>,
+    pub metadata: Option<MetadataProfile>,
     /// Schema v2 condition observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conditions: Option<ConditionsWorkCounts>,
+    pub conditions: Option<ConditionsProfile>,
     /// Schema v2 execution observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution: Option<ExecutionWorkCounts>,
-    /// Per-cache-owner schema v2 observations keyed by canonical owner name.
+    pub execution: Option<ExecutionProfile>,
+    /// Per-cache-owner schema v2 observations keyed by canonical [`CacheOwner`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub caches: BTreeMap<String, CacheOwnerWorkCounts>,
+    pub caches: BTreeMap<CacheOwner, CacheOwnerProfile>,
 }
 
 impl WorkCountsV2 {
@@ -575,6 +190,7 @@ impl WorkCountsV2 {
         let mut out = Vec::new();
         self.push_scalar_families(&mut out);
         for (owner, cache) in &self.caches {
+            let owner_name = owner.as_str();
             for (name, val) in [
                 ("lookups", cache.lookups),
                 ("hits", cache.hits),
@@ -588,7 +204,7 @@ impl WorkCountsV2 {
                 ("peak_retained_bytes", cache.peak_retained_bytes),
             ] {
                 if val.is_some() {
-                    out.push((format!("caches.{owner}.{name}"), val));
+                    out.push((format!("caches.{owner_name}.{name}"), val));
                 }
             }
         }
@@ -706,7 +322,7 @@ impl WorkCountsV2 {
                 "arrow",
                 &[
                     ("cast_batches", a.cast_batches),
-                    ("cast_rows", a.cast_rows),
+                    ("rows", a.rows),
                     ("physical_input_bytes", a.physical_input_bytes),
                     ("physical_output_bytes", a.physical_output_bytes),
                 ],
@@ -755,7 +371,7 @@ impl WorkCountsV2 {
     /// Returns `true` when at least one v2 observation field is `Some(_)`.
     #[must_use]
     pub fn has_any_counter(&self) -> bool {
-        !self.named_counters().is_empty() || self.caches.values().any(CacheOwnerWorkCounts::has_any)
+        !self.named_counters().is_empty()
     }
 
     /// Merges `incoming` v2 observations into `self`, flagging `conflict` when
@@ -766,11 +382,16 @@ impl WorkCountsV2 {
         self.merge_sources_decode_dict(incoming, conflict);
         self.merge_payload_spill_recovery_hash(incoming, conflict);
         self.merge_arrow_meta_cond_exec(incoming, conflict);
-        for (owner, inc_cache) in &incoming.caches {
-            self.caches
-                .entry(owner.clone())
-                .or_default()
-                .merge_from(inc_cache, conflict);
+        for (&owner, inc_cache) in &incoming.caches {
+            let Ok(()) = wyrd_spec::vala::profile::merge_cache_owner_map_with(
+                &mut self.caches,
+                owner,
+                inc_cache,
+                |existing, inc| -> Result<(), std::convert::Infallible> {
+                    merge_cache_owner_profile(existing, inc, conflict);
+                    Ok(())
+                },
+            );
         }
     }
 
@@ -835,7 +456,7 @@ impl WorkCountsV2 {
             let t = self.hashing.get_or_insert_with(Default::default);
             merge_counter_field(&mut t.lookups, inc.lookups, conflict);
             merge_counter_field(&mut t.probe_steps, inc.probe_steps, conflict);
-            merge_max_field(&mut t.max_chain, inc.max_chain);
+            t.max_chain = t.max_chain.max(inc.max_chain);
             merge_counter_field(&mut t.routing_collisions, inc.routing_collisions, conflict);
             merge_counter_field(
                 &mut t.key_image_comparisons,
@@ -851,7 +472,7 @@ impl WorkCountsV2 {
         if let Some(inc) = &incoming.arrow {
             let t = self.arrow.get_or_insert_with(Default::default);
             merge_counter_field(&mut t.cast_batches, inc.cast_batches, conflict);
-            merge_counter_field(&mut t.cast_rows, inc.cast_rows, conflict);
+            merge_counter_field(&mut t.rows, inc.rows, conflict);
             merge_counter_field(
                 &mut t.physical_input_bytes,
                 inc.physical_input_bytes,
@@ -891,7 +512,7 @@ impl WorkCountsV2 {
             );
             merge_counter_field(&mut t.selected_rows, inc.selected_rows, conflict);
             merge_counter_field(&mut t.emitted_rows, inc.emitted_rows, conflict);
-            merge_max_field(&mut t.active_workers, inc.active_workers);
+            t.active_workers = t.active_workers.max(inc.active_workers);
             merge_counter_field(&mut t.useful_overlap, inc.useful_overlap, conflict);
         }
     }
@@ -991,44 +612,50 @@ impl WorkCounts {
     /// Returns the 21 additive producer counters (11 execution work counters,
     /// six substrate counters, four stage timings) in
     /// [`ALL_WORK_COUNTER_KEYS`] order; process RSS is excluded.
-    fn producer_counters(&self) -> [(&'static str, Option<u64>); 21] {
+    pub(super) fn producer_counters(&self) -> [(&'static str, Option<u64>); 21] {
         [
-            (PREPARED_TILES_CONSUMED_KEY, self.prepared_tiles_consumed),
-            (GENERIC_DECODE_SPANS_KEY, self.generic_decode_spans),
-            (CODE_DOMAIN_ROWS_KEY, self.code_domain_rows),
+            (PREPARED_TILES_CONSUMED_METRIC, self.prepared_tiles_consumed),
+            (GENERIC_DECODE_SPANS_METRIC, self.generic_decode_spans),
+            (CODE_DOMAIN_ROWS_METRIC, self.code_domain_rows),
             (
-                DEFERRED_MATERIALIZATIONS_KEY,
+                DEFERRED_MATERIALIZATIONS_METRIC,
                 self.deferred_materializations,
             ),
             (
-                FULL_STRING_FALLBACK_ROWS_KEY,
+                FULL_STRING_FALLBACK_ROWS_METRIC,
                 self.full_string_fallback_rows,
             ),
             (
-                FUSED_DISTINCT_RIDER_ROWS_KEY,
+                FUSED_DISTINCT_RIDER_ROWS_METRIC,
                 self.fused_distinct_rider_rows,
             ),
-            (TWO_PASS_ADMITTED_KEYS_KEY, self.two_pass_admitted_keys),
-            (TWO_PASS_ELIMINATED_ROWS_KEY, self.two_pass_eliminated_rows),
-            (TWO_PASS_DECLINED_KEY, self.two_pass_declined),
+            (TWO_PASS_ADMITTED_KEYS_METRIC, self.two_pass_admitted_keys),
             (
-                TOPK_PAYLOAD_ROWS_GATHERED_KEY,
+                TWO_PASS_ELIMINATED_ROWS_METRIC,
+                self.two_pass_eliminated_rows,
+            ),
+            (TWO_PASS_DECLINED_METRIC, self.two_pass_declined),
+            (
+                TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
                 self.topk_payload_rows_gathered,
             ),
             (
-                UNORDERED_LIMIT_LOCKED_GROUPS_KEY,
+                UNORDERED_LIMIT_LOCKED_GROUPS_METRIC,
                 self.unordered_limit_locked_groups,
             ),
-            (SCANS_BUILT_KEY, self.scans_built),
-            (FILES_OPENED_KEY, self.files_opened),
-            (SEGMENTS_SCANNED_KEY, self.segments_scanned),
-            (BYTES_READ_KEY, self.bytes_read),
-            (HASHES_COMPUTED_KEY, self.hashes_computed),
-            (DICT_SLICES_MATERIALIZED_KEY, self.dict_slices_materialized),
-            (SCAN_SCHEDULE_NS_KEY, self.scan_schedule_ns),
-            (DECODE_NS_KEY, self.decode_ns),
-            (INGEST_NS_KEY, self.ingest_ns),
-            (MERGE_NS_KEY, self.merge_ns),
+            (SCANS_BUILT_METRIC, self.scans_built),
+            (FILES_OPENED_METRIC, self.files_opened),
+            (SEGMENTS_SCANNED_METRIC, self.segments_scanned),
+            (BYTES_READ_METRIC, self.bytes_read),
+            (HASHES_COMPUTED_METRIC, self.hashes_computed),
+            (
+                DICT_SLICES_MATERIALIZED_METRIC,
+                self.dict_slices_materialized,
+            ),
+            (SCAN_SCHEDULE_NS_METRIC, self.scan_schedule_ns),
+            (DECODE_NS_METRIC, self.decode_ns),
+            (INGEST_NS_METRIC, self.ingest_ns),
+            (MERGE_NS_METRIC, self.merge_ns),
         ]
     }
 
@@ -1036,27 +663,27 @@ impl WorkCounts {
     /// `None` for process RSS and unknown names.
     fn producer_counter_mut(&mut self, key: &str) -> Option<&mut Option<u64>> {
         Some(match key {
-            PREPARED_TILES_CONSUMED_KEY => &mut self.prepared_tiles_consumed,
-            GENERIC_DECODE_SPANS_KEY => &mut self.generic_decode_spans,
-            CODE_DOMAIN_ROWS_KEY => &mut self.code_domain_rows,
-            DEFERRED_MATERIALIZATIONS_KEY => &mut self.deferred_materializations,
-            FULL_STRING_FALLBACK_ROWS_KEY => &mut self.full_string_fallback_rows,
-            FUSED_DISTINCT_RIDER_ROWS_KEY => &mut self.fused_distinct_rider_rows,
-            TWO_PASS_ADMITTED_KEYS_KEY => &mut self.two_pass_admitted_keys,
-            TWO_PASS_ELIMINATED_ROWS_KEY => &mut self.two_pass_eliminated_rows,
-            TWO_PASS_DECLINED_KEY => &mut self.two_pass_declined,
-            TOPK_PAYLOAD_ROWS_GATHERED_KEY => &mut self.topk_payload_rows_gathered,
-            UNORDERED_LIMIT_LOCKED_GROUPS_KEY => &mut self.unordered_limit_locked_groups,
-            SCANS_BUILT_KEY => &mut self.scans_built,
-            FILES_OPENED_KEY => &mut self.files_opened,
-            SEGMENTS_SCANNED_KEY => &mut self.segments_scanned,
-            BYTES_READ_KEY => &mut self.bytes_read,
-            HASHES_COMPUTED_KEY => &mut self.hashes_computed,
-            DICT_SLICES_MATERIALIZED_KEY => &mut self.dict_slices_materialized,
-            SCAN_SCHEDULE_NS_KEY => &mut self.scan_schedule_ns,
-            DECODE_NS_KEY => &mut self.decode_ns,
-            INGEST_NS_KEY => &mut self.ingest_ns,
-            MERGE_NS_KEY => &mut self.merge_ns,
+            PREPARED_TILES_CONSUMED_METRIC => &mut self.prepared_tiles_consumed,
+            GENERIC_DECODE_SPANS_METRIC => &mut self.generic_decode_spans,
+            CODE_DOMAIN_ROWS_METRIC => &mut self.code_domain_rows,
+            DEFERRED_MATERIALIZATIONS_METRIC => &mut self.deferred_materializations,
+            FULL_STRING_FALLBACK_ROWS_METRIC => &mut self.full_string_fallback_rows,
+            FUSED_DISTINCT_RIDER_ROWS_METRIC => &mut self.fused_distinct_rider_rows,
+            TWO_PASS_ADMITTED_KEYS_METRIC => &mut self.two_pass_admitted_keys,
+            TWO_PASS_ELIMINATED_ROWS_METRIC => &mut self.two_pass_eliminated_rows,
+            TWO_PASS_DECLINED_METRIC => &mut self.two_pass_declined,
+            TOPK_PAYLOAD_ROWS_GATHERED_METRIC => &mut self.topk_payload_rows_gathered,
+            UNORDERED_LIMIT_LOCKED_GROUPS_METRIC => &mut self.unordered_limit_locked_groups,
+            SCANS_BUILT_METRIC => &mut self.scans_built,
+            FILES_OPENED_METRIC => &mut self.files_opened,
+            SEGMENTS_SCANNED_METRIC => &mut self.segments_scanned,
+            BYTES_READ_METRIC => &mut self.bytes_read,
+            HASHES_COMPUTED_METRIC => &mut self.hashes_computed,
+            DICT_SLICES_MATERIALIZED_METRIC => &mut self.dict_slices_materialized,
+            SCAN_SCHEDULE_NS_METRIC => &mut self.scan_schedule_ns,
+            DECODE_NS_METRIC => &mut self.decode_ns,
+            INGEST_NS_METRIC => &mut self.ingest_ns,
+            MERGE_NS_METRIC => &mut self.merge_ns,
             _ => return None,
         })
     }
@@ -1664,6 +1291,32 @@ pub fn parse_settled_profile_line(line: &str) -> Option<SettledProfileRecord> {
     parse_text_profile_record(trimmed)
 }
 
+/// Writes a serializable profile report as pretty-printed JSON to
+/// `<profiles_dir>/<filename>`.
+///
+/// # Errors
+///
+/// Returns an error if `profiles_dir` cannot be created, serialization fails,
+/// or the file cannot be written.
+pub(super) fn write_profile_json_artifact<T: Serialize>(
+    profiles_dir: &Path,
+    filename: &str,
+    label: &str,
+    report: &T,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(profiles_dir).map_err(|error| {
+        format!(
+            "create profiles dir {} for {label}: {error}",
+            profiles_dir.display()
+        )
+    })?;
+    let path = profiles_dir.join(filename);
+    let payload = serde_json::to_string_pretty(report)
+        .map_err(|error| format!("serialize {}: {error}", path.display()))?;
+    fs::write(&path, payload).map_err(|error| format!("write {}: {error}", path.display()))?;
+    Ok(path)
+}
+
 /// Writes `report` as pretty-printed JSON to `<profiles_dir>/work_diagnostics.json`.
 ///
 /// # Errors
@@ -1674,17 +1327,12 @@ pub fn write_work_diagnostics_json(
     profiles_dir: &Path,
     report: &WorkDiagnosticsReport,
 ) -> Result<PathBuf, String> {
-    fs::create_dir_all(profiles_dir).map_err(|error| {
-        format!(
-            "create profiles dir {} for work diagnostics: {error}",
-            profiles_dir.display()
-        )
-    })?;
-    let path = profiles_dir.join(WORK_DIAGNOSTICS_FILENAME);
-    let payload = serde_json::to_string_pretty(report)
-        .map_err(|error| format!("serialize {}: {error}", path.display()))?;
-    fs::write(&path, payload).map_err(|error| format!("write {}: {error}", path.display()))?;
-    Ok(path)
+    write_profile_json_artifact(
+        profiles_dir,
+        WORK_DIAGNOSTICS_FILENAME,
+        "work diagnostics",
+        report,
+    )
 }
 
 /// Renders the concise `### Work Diagnostics` Markdown section for `summary.md`.
@@ -1854,13 +1502,7 @@ fn merge_work_counts(target: &mut WorkCounts, incoming: WorkCounts, conflict: &m
     if target.current_rss_bytes.is_none() {
         target.current_rss_bytes = incoming.current_rss_bytes;
     }
-    if let Some(incoming_peak) = incoming.peak_rss_bytes {
-        target.peak_rss_bytes = Some(
-            target
-                .peak_rss_bytes
-                .map_or(incoming_peak, |prev| prev.max(incoming_peak)),
-        );
-    }
+    target.peak_rss_bytes = target.peak_rss_bytes.max(incoming.peak_rss_bytes);
     if let Some(inc_v2) = incoming.v2 {
         target
             .v2
@@ -1875,24 +1517,6 @@ fn merge_work_counts(target: &mut WorkCounts, incoming: WorkCounts, conflict: &m
             Some(&prev) if prev == value => {}
             Some(_) => *conflict = true,
         }
-    }
-}
-
-/// Parses a `terminal_outcome` string (snake_case or Debug variant name) into
-/// [`TerminalOutcome`].
-fn parse_terminal_outcome(value: &str) -> Option<TerminalOutcome> {
-    if value.eq_ignore_ascii_case("succeeded") {
-        Some(TerminalOutcome::Succeeded)
-    } else if value.eq_ignore_ascii_case("failed") {
-        Some(TerminalOutcome::Failed)
-    } else if value.eq_ignore_ascii_case("cancelled") {
-        Some(TerminalOutcome::Cancelled)
-    } else if value.eq_ignore_ascii_case("abandoned") {
-        Some(TerminalOutcome::Abandoned)
-    } else if value.eq_ignore_ascii_case("unavailable") {
-        Some(TerminalOutcome::Unavailable)
-    } else {
-        None
     }
 }
 
@@ -1972,14 +1596,6 @@ fn push_v2_fields(
     }
 }
 
-/// Merges one optional maximum-valued counter from a secondary record sharing
-/// the same `trace_id`, retaining the larger observed value.
-fn merge_max_field(target: &mut Option<u64>, incoming: Option<u64>) {
-    if let Some(next) = incoming {
-        *target = Some(target.map_or(next, |prev| prev.max(next)));
-    }
-}
-
 /// Merges one optional counter from a secondary record sharing the same
 /// `trace_id`, flagging `conflict` when both records provide differing values.
 fn merge_counter_field(target: &mut Option<u64>, incoming: Option<u64>, conflict: &mut bool) {
@@ -1999,7 +1615,7 @@ fn parse_u64_or_ns(raw: &str) -> Option<u64> {
 /// Returns `true` if `text` identifies an Oracle query-profile or stream
 /// diagnostic log line.
 fn is_oracle_profile_marker(text: &str) -> bool {
-    text.contains("Oracle query work diagnostics")
+    text.contains(WORK_DIAGNOSTICS_MESSAGE)
         || text.contains("Oracle query profile")
         || text.contains("bifrost.oracle.stream")
         || text.contains("oracle_query_profile")
@@ -2070,8 +1686,8 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
     let evidence_status = lookup_json_str(obj, fields, "evidence_status")
         .or_else(|| lookup_json_str(obj, fields, "evidence_completeness"))
         .and_then(|s| parse_evidence_status(&s));
-    let terminal_outcome =
-        lookup_json_str(obj, fields, "terminal_outcome").and_then(|s| parse_terminal_outcome(&s));
+    let terminal_outcome = lookup_json_str(obj, fields, "terminal_outcome")
+        .and_then(|s| TerminalOutcome::parse_str(&s));
 
     let mut record = build_settled_profile_record(
         trace_id,
@@ -2204,7 +1820,7 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
     }
 
     let kvs = extract_key_values(line);
-    let has_explicit_event_marker = line.contains("Oracle query work diagnostics")
+    let has_explicit_event_marker = line.contains(WORK_DIAGNOSTICS_MESSAGE)
         || line.contains("Oracle query profile")
         || line.contains("oracle_query_profile");
     let has_diagnostic_kv = kvs.iter().any(|(k, _)| {
@@ -2243,33 +1859,6 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
                     counts.v2 = Some(parsed);
                 }
             }
-            PREPARED_TILES_CONSUMED_KEY
-            | GENERIC_DECODE_SPANS_KEY
-            | CODE_DOMAIN_ROWS_KEY
-            | DEFERRED_MATERIALIZATIONS_KEY
-            | FULL_STRING_FALLBACK_ROWS_KEY
-            | FUSED_DISTINCT_RIDER_ROWS_KEY
-            | TWO_PASS_ADMITTED_KEYS_KEY
-            | TWO_PASS_ELIMINATED_ROWS_KEY
-            | TWO_PASS_DECLINED_KEY
-            | TOPK_PAYLOAD_ROWS_GATHERED_KEY
-            | UNORDERED_LIMIT_LOCKED_GROUPS_KEY
-            | SCANS_BUILT_KEY
-            | FILES_OPENED_KEY
-            | SEGMENTS_SCANNED_KEY
-            | BYTES_READ_KEY
-            | HASHES_COMPUTED_KEY
-            | DICT_SLICES_MATERIALIZED_KEY
-            | SCAN_SCHEDULE_NS_KEY
-            | DECODE_NS_KEY
-            | INGEST_NS_KEY
-            | MERGE_NS_KEY
-            | CURRENT_RSS_BYTES_KEY
-            | PEAK_RSS_BYTES_KEY => {
-                if let Some(parsed) = parse_u64_or_ns(value) {
-                    set_named_counter(key, parsed, &mut counts);
-                }
-            }
             "remote_contribution_missing" | "remote_missing" | "remote_fold_incomplete" => {
                 if *value == "true" || *value == "1" {
                     remote_missing = true;
@@ -2281,10 +1870,15 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
             }
             "terminal_outcome" => {
                 terminal_outcome =
-                    merge_terminal_outcome(terminal_outcome, parse_terminal_outcome(value));
+                    merge_terminal_outcome(terminal_outcome, TerminalOutcome::parse_str(value));
             }
             "detail" | "reason" if !value.is_empty() => {
                 detail = Some((*value).to_owned());
+            }
+            other if ALL_WORK_COUNTER_KEYS.contains(&other) => {
+                if let Some(parsed) = parse_u64_or_ns(value) {
+                    set_named_counter(other, parsed, &mut counts);
+                }
             }
             other => {
                 apply_named_counter(other, value, &mut counts);
@@ -2322,8 +1916,8 @@ fn set_named_counter(key: &str, value: u64, counts: &mut WorkCounts) {
         return;
     }
     match key {
-        CURRENT_RSS_BYTES_KEY => counts.current_rss_bytes = Some(value),
-        PEAK_RSS_BYTES_KEY => counts.peak_rss_bytes = Some(value),
+        CURRENT_RSS_BYTES_METRIC => counts.current_rss_bytes = Some(value),
+        PEAK_RSS_BYTES_METRIC => counts.peak_rss_bytes = Some(value),
         _ => {}
     }
 }
@@ -2341,13 +1935,9 @@ fn apply_named_counter(key: &str, value: &str, counts: &mut WorkCounts) {
         return;
     }
     match metric_name {
-        CURRENT_RSS_BYTES_KEY => counts.current_rss_bytes = Some(parsed),
-        PEAK_RSS_BYTES_KEY => {
-            counts.peak_rss_bytes = Some(
-                counts
-                    .peak_rss_bytes
-                    .map_or(parsed, |prev| prev.max(parsed)),
-            );
+        CURRENT_RSS_BYTES_METRIC => counts.current_rss_bytes = Some(parsed),
+        PEAK_RSS_BYTES_METRIC => {
+            counts.peak_rss_bytes = counts.peak_rss_bytes.max(Some(parsed));
         }
         _ => {}
     }

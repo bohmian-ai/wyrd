@@ -16,12 +16,12 @@ use super::work_diagnostics::{
     EvidenceStatus, WorkDiagnosticsReport, render_work_diagnostics_markdown,
 };
 use super::work_reports::{
-    ClickBenchWorkAndMemoryReport, FourMemoryFamiliesReport, ReportProvenance,
+    self, ClickBenchWorkAndMemoryReport, FourMemoryFamiliesReport, ReportProvenance,
     build_work_and_memory_report, render_work_and_memory_markdown,
 };
 use super::{
     ClickBenchConfig, ClickBenchResultJson, HITS_TABLE, LoadMetrics, QUERY_DEADLINE_MS,
-    QueryRssMetrics, QueryTiming, TOTAL_PARTITIONS, TOTAL_QUERIES, WyrdMetadata,
+    QueryRssMetrics, QueryTiming, RESULT_FILENAME, TOTAL_PARTITIONS, TOTAL_QUERIES, WyrdMetadata,
 };
 
 /// All 43 official DataFusion ClickBench queries, one per line.
@@ -733,34 +733,24 @@ pub(super) fn merge_work_diagnostics_rss(
     timings: &mut [QueryTiming],
     report: &WorkDiagnosticsReport,
 ) {
-    let mut running_peak: Option<u64> = None;
+    let mut rss_totals = QueryRssMetrics::default();
     for timing in timings {
-        let mut diag_current: Option<u64> = None;
-        let mut diag_peak: Option<u64> = None;
+        let mut diag_rss = QueryRssMetrics::default();
         for rep in report
             .repetitions
             .iter()
             .filter(|r| r.query_id == timing.query_id)
         {
-            if let Some(curr) = rep.counts.current_rss_bytes {
-                diag_current = Some(curr);
-            }
-            if let Some(peak) = rep.counts.peak_rss_bytes {
-                diag_peak = Some(diag_peak.map_or(peak, |prev| prev.max(peak)));
-            }
+            diag_rss.observe(rep.counts.current_rss_bytes, rep.counts.peak_rss_bytes);
         }
-        if diag_current.is_some() || diag_peak.is_some() || running_peak.is_some() {
+        if diag_rss.current_rss_bytes.is_some()
+            || diag_rss.peak_rss_bytes.is_some()
+            || rss_totals.peak_rss_bytes.is_some()
+        {
             let entry = timing.rss.get_or_insert_with(QueryRssMetrics::default);
-            if diag_current.is_some() {
-                entry.current_rss_bytes = diag_current;
-            }
-            for candidate in [entry.peak_rss_bytes, entry.current_rss_bytes, diag_peak]
-                .into_iter()
-                .flatten()
-            {
-                running_peak = Some(running_peak.map_or(candidate, |prev| prev.max(candidate)));
-            }
-            entry.peak_rss_bytes = running_peak;
+            entry.observe(diag_rss.current_rss_bytes, diag_rss.peak_rss_bytes);
+            rss_totals.peak_rss_bytes = rss_totals.peak_rss_bytes.max(entry.peak_rss_bytes);
+            entry.peak_rss_bytes = rss_totals.peak_rss_bytes;
         }
     }
 }
@@ -769,25 +759,18 @@ pub(super) fn merge_work_diagnostics_rss(
 pub(crate) fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
     let mut matrix: Vec<Vec<Option<f64>>> = vec![vec![None; ctx.config.runs]; TOTAL_QUERIES];
     let mut query_rss: Vec<Option<QueryRssMetrics>> = vec![None; TOTAL_QUERIES];
-    let mut server_current_rss_bytes: Option<u64> = None;
-    let mut server_peak_rss_bytes: Option<u64> = None;
+    let mut server_rss = QueryRssMetrics::default();
     for timing in ctx.timings {
         if timing.query_id < TOTAL_QUERIES {
             matrix[timing.query_id].clone_from(&timing.run_secs);
             query_rss[timing.query_id] = timing.rss;
         }
         if let Some(rss) = timing.rss {
-            if let Some(curr) = rss.current_rss_bytes {
-                server_current_rss_bytes = Some(curr);
-                server_peak_rss_bytes =
-                    Some(server_peak_rss_bytes.map_or(curr, |prev| prev.max(curr)));
-            }
-            if let Some(peak) = rss.peak_rss_bytes {
-                server_peak_rss_bytes =
-                    Some(server_peak_rss_bytes.map_or(peak, |prev| prev.max(peak)));
-            }
+            server_rss.observe(rss.current_rss_bytes, rss.peak_rss_bytes);
         }
     }
+    let server_current_rss_bytes = server_rss.current_rss_bytes;
+    let server_peak_rss_bytes = server_rss.peak_rss_bytes;
 
     let (pod_vcpus, pod_mem_bytes) = effective_server_pod_budget(ctx.host);
     ClickBenchResultJson {
@@ -903,6 +886,36 @@ pub(super) fn render_summary_markdown_with_diagnostics(
     render_summary_markdown_with_reports(ctx, work_diagnostics, generated.as_ref())
 }
 
+/// Accumulates successful query latencies for total and geometric-mean summary lines.
+#[derive(Default)]
+struct LatencySummary {
+    sum: f64,
+    log_sum: f64,
+    ok: usize,
+}
+
+impl LatencySummary {
+    /// Records one optional latency sample in seconds.
+    fn record(&mut self, secs: Option<f64>) {
+        if let Some(s) = secs {
+            self.sum += s;
+            self.log_sum += s.max(1e-6).ln();
+            self.ok += 1;
+        }
+    }
+
+    /// Formats the Markdown summary bullet when at least one sample succeeded.
+    fn format_line(&self, label: &str, total: usize) -> Option<String> {
+        (self.ok > 0).then(|| {
+            let geomean_ms = (self.log_sum / self.ok as f64).exp() * 1_000.0;
+            format!(
+                "- **{label} ({}/{total}):** {:.2} s (geomean: {geomean_ms:.1} ms)",
+                self.ok, self.sum
+            )
+        })
+    }
+}
+
 /// Renders the human-readable Markdown summary table (`summary.md`) with
 /// optional precomputed Cold/Warm/4-Family-Memory/Delta report sections.
 pub(super) fn render_summary_markdown_with_reports(
@@ -985,32 +998,18 @@ pub(super) fn render_summary_markdown_with_reports(
     );
     let _ = writeln!(out, "|---|---:|---:|---:|---:|---:|---|");
 
-    let mut cold_sum = 0.0_f64;
-    let mut hot_sum = 0.0_f64;
-    let mut cold_log_sum = 0.0_f64;
-    let mut hot_log_sum = 0.0_f64;
-    let mut cold_ok = 0_usize;
-    let mut hot_ok = 0_usize;
+    let mut cold_summary = LatencySummary::default();
+    let mut hot_summary = LatencySummary::default();
 
     for t in ctx.timings {
         let rows = t.rows.map_or_else(|| "-".to_owned(), |r| r.to_string());
-        let fmt_ms = |opt: Option<f64>| {
-            opt.map_or_else(|| "-".to_owned(), |s| format!("{:.1}", s * 1_000.0))
-        };
+        let fmt_ms = |opt: Option<f64>| work_reports::fmt_opt_ms(opt.map(|s| s * 1_000.0));
         let cold = t.cold_secs();
         let hot1 = t.run_secs.get(1).copied().flatten();
         let hot2 = t.run_secs.get(2).copied().flatten();
         let best_hot = t.best_hot_secs();
-        if let Some(c) = cold {
-            cold_sum += c;
-            cold_log_sum += c.max(1e-6).ln();
-            cold_ok += 1;
-        }
-        if let Some(h) = best_hot {
-            hot_sum += h;
-            hot_log_sum += h.max(1e-6).ln();
-            hot_ok += 1;
-        }
+        cold_summary.record(cold);
+        hot_summary.record(best_hot);
         let status = t
             .error
             .as_ref()
@@ -1029,23 +1028,11 @@ pub(super) fn render_summary_markdown_with_reports(
     }
 
     let _ = writeln!(out);
-    if cold_ok > 0 {
-        let cold_geomean_ms = (cold_log_sum / cold_ok as f64).exp() * 1_000.0;
-        let _ = writeln!(
-            out,
-            "- **Cold total ({cold_ok}/{}):** {:.2} s (geomean: {cold_geomean_ms:.1} ms)",
-            ctx.timings.len(),
-            cold_sum
-        );
+    if let Some(line) = cold_summary.format_line("Cold total", ctx.timings.len()) {
+        let _ = writeln!(out, "{line}");
     }
-    if hot_ok > 0 {
-        let hot_geomean_ms = (hot_log_sum / hot_ok as f64).exp() * 1_000.0;
-        let _ = writeln!(
-            out,
-            "- **Best-hot total ({hot_ok}/{}):** {:.2} s (geomean: {hot_geomean_ms:.1} ms)",
-            ctx.timings.len(),
-            hot_sum
-        );
+    if let Some(line) = hot_summary.format_line("Best-hot total", ctx.timings.len()) {
+        let _ = writeln!(out, "{line}");
     }
     if !ctx.profile_note.notes.is_empty() {
         let _ = writeln!(out, "\n### Profile Notes");
@@ -1081,9 +1068,7 @@ pub(super) fn render_diagnostics_console_table(
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
     for timing in timings {
-        let best_ms = timing
-            .best_hot_secs()
-            .map_or_else(|| "-".to_owned(), |s| format!("{:.1}", s * 1_000.0));
+        let best_ms = work_reports::fmt_opt_ms(timing.best_hot_secs().map(|s| s * 1_000.0));
         let rep = timing
             .best_run_idx()
             .and_then(|run_idx| report.repetition_for_query(timing.query_id, run_idx));
@@ -1094,13 +1079,8 @@ pub(super) fn render_diagnostics_console_table(
             )
         {
             let c = &rep.counts;
-            let count = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |n| n.to_string());
-            let ms = |v: Option<u64>| {
-                v.map_or_else(
-                    || "-".to_owned(),
-                    |ns| format!("{:.2}", ns as f64 / 1_000_000.0),
-                )
-            };
+            let count = super::work_diagnostics::fmt_opt_u64;
+            let ms = work_reports::fmt_opt_ns_as_ms;
             let _ = writeln!(
                 out,
                 "| Q{:02} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
@@ -1152,7 +1132,7 @@ pub(super) fn publish_and_qualify(
     stop_error: Option<String>,
     queries_failed: bool,
 ) -> Result<u8, String> {
-    let json_path = out_dir.join("result.json");
+    let json_path = out_dir.join(RESULT_FILENAME);
     let md_path = out_dir.join("summary.md");
     let json = serde_json::to_string_pretty(result_json)
         .map_err(|error| format!("serialize result.json: {error}"))?;

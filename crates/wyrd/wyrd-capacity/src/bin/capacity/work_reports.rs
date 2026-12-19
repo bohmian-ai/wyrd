@@ -10,22 +10,24 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use wyrd_benchmark::allocation::{
-    AllocationWindowSnapshot, CLOSE_PATH as ALLOC_CLOSE_PATH, PATH as ALLOC_PATH,
+    AllocationAttribution, AllocationWindowSnapshot, CLOSE_PATH as ALLOC_CLOSE_PATH,
+    PATH as ALLOC_PATH,
 };
+use wyrd_benchmark::heap::PATH as HEAP_PATH;
 use wyrd_benchmark::{BenchmarkSnapshot, MetricValue};
 use wyrd_capacity::profile::ProfileNote;
 use wyrd_capacity::release_server::{LocalServer, metrics_port};
 
 use super::QueryTiming;
+use super::to_gib;
 use super::work_diagnostics::{
     EvidenceStatus, RepetitionWorkEvidence, TerminalOutcome, WorkCounts, WorkDiagnosticsReport,
-    fmt_opt_u64,
+    fmt_opt_u64, write_profile_json_artifact,
 };
 
 /// Filename written beside `work_diagnostics.json` in the profiles directory.
@@ -98,38 +100,17 @@ impl CompletenessSummary {
     }
 }
 
-/// Cold repetition (`run_idx == 0`, displayed as repetition `1`) for one query.
+/// One query repetition work row (cold repetition `0` or warm repetition `>= 1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ColdQueryWorkRow {
+pub struct RepetitionWorkRow {
     /// Zero-based ClickBench query index (`0..=42`).
     pub query_id: usize,
-    /// Zero-based repetition index (always `0` for cold).
-    pub run_idx: usize,
-    /// Cold latency in milliseconds, when that run succeeded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latency_ms: Option<f64>,
-    /// Evidence completeness for repetition 1.
-    pub status: EvidenceStatus,
-    /// Observed work counts (`None` fields remain unobserved, distinct from `0`).
-    pub counts: WorkCounts,
-    /// Source provenance label for this observation.
-    pub source_provenance: String,
-    /// Optional reason when `status` is not [`EvidenceStatus::Complete`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-/// One warm repetition (`run_idx >= 1`, displayed as repetition `2..=N`) for one query.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct WarmRepetitionRow {
-    /// Zero-based ClickBench query index (`0..=42`).
-    pub query_id: usize,
-    /// Zero-based repetition index (`>= 1` for warm runs).
+    /// Zero-based repetition index (`0` for cold, `>= 1` for warm runs).
     pub run_idx: usize,
     /// Repetition latency in milliseconds, when that run succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<f64>,
-    /// Evidence completeness for this warm repetition.
+    /// Evidence completeness for this repetition.
     pub status: EvidenceStatus,
     /// Observed work counts (`None` fields remain unobserved, distinct from `0`).
     pub counts: WorkCounts,
@@ -183,7 +164,7 @@ pub struct WarmQueryWorkGroup {
     /// Zero-based ClickBench query index (`0..=42`).
     pub query_id: usize,
     /// Individual warm repetitions ordered by ascending `run_idx`.
-    pub repetitions: Vec<WarmRepetitionRow>,
+    pub repetitions: Vec<RepetitionWorkRow>,
     /// Declared reductions computed over `repetitions`.
     pub reductions: WarmReductions,
 }
@@ -344,8 +325,8 @@ impl GovernedResourcesFamily {
 pub struct ExactRequestedAllocationsFamily {
     /// Completeness status (`Unavailable` when uncollected).
     pub status: EvidenceStatus,
-    /// Attribution scope (`"process_wide"` when collected; never per-query).
-    pub attribution: String,
+    /// Attribution scope (always [`AllocationAttribution::ProcessWide`]; never per-query).
+    pub attribution: AllocationAttribution,
     /// Source provenance label.
     pub source_provenance: String,
     /// Successful allocation/resize call count in the measurement window.
@@ -378,7 +359,7 @@ impl ExactRequestedAllocationsFamily {
     pub fn unavailable(reason: impl Into<String>) -> Self {
         Self {
             status: EvidenceStatus::Unavailable,
-            attribution: "process_wide".to_owned(),
+            attribution: AllocationAttribution::ProcessWide,
             source_provenance: "exact requested-allocation collector (not collected)".to_owned(),
             successful_calls: None,
             requested_bytes: None,
@@ -425,7 +406,7 @@ impl ExactRequestedAllocationsFamily {
         };
         Self {
             status,
-            attribution: "process_wide".to_owned(),
+            attribution: AllocationAttribution::ProcessWide,
             source_provenance: source_provenance.into(),
             successful_calls,
             requested_bytes,
@@ -842,7 +823,7 @@ impl FourMemoryFamiliesReport {
 
         let f3 = match capture.and_then(|c| c.allocation_window.as_ref()) {
             Some(Ok(win)) => ExactRequestedAllocationsFamily::from_snapshot(
-                "CountingMiMalloc (/benchmark/allocations)",
+                format!("CountingMiMalloc ({ALLOC_PATH})"),
                 Some(
                     win.alloc_calls
                         .saturating_add(win.alloc_zeroed_calls)
@@ -876,7 +857,7 @@ impl FourMemoryFamiliesReport {
                 });
                 if let Some(path) = artifact {
                     SampledHeapFamily::captured(
-                        "wyrd-benchmark heap sampler (/benchmark/heap)",
+                        format!("wyrd-benchmark heap sampler ({HEAP_PATH})"),
                         Some(path),
                         "sampled heap profile captured (attribution only; never used for exact byte parity)",
                         None,
@@ -1119,7 +1100,7 @@ pub struct ClickBenchWorkAndMemoryReport {
     /// Repetition completeness summary.
     pub completeness: CompletenessSummary,
     /// Cold work rows (repetition 1 individually per query).
-    pub cold: Vec<ColdQueryWorkRow>,
+    pub cold: Vec<RepetitionWorkRow>,
     /// Warm work groups (repetitions 2..=N individually plus declared reductions).
     pub warm: Vec<WarmQueryWorkGroup>,
     /// Four independent memory measurement families.
@@ -1129,19 +1110,33 @@ pub struct ClickBenchWorkAndMemoryReport {
     pub work_deltas: Option<WorkDeltaReport>,
 }
 
+/// Selects the winning warm repetition (`run_idx >= 1`) satisfying
+/// `eligible` with minimum latency, breaking ties deterministically in favor
+/// of the earliest repetition.
+#[must_use]
+pub fn select_best_hot_rep_where(
+    run_secs: &[Option<f64>],
+    eligible: impl Fn(usize) -> bool,
+) -> Option<(usize, f64)> {
+    run_secs
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(idx, &opt)| {
+            let secs = opt?;
+            eligible(idx).then_some((idx, secs))
+        })
+        .min_by(|(idx_a, secs_a), (idx_b, secs_b)| {
+            secs_a.total_cmp(secs_b).then_with(|| idx_a.cmp(idx_b))
+        })
+}
+
 /// Selects the winning warm repetition (`run_idx >= 1`) with minimum latency,
 /// breaking ties deterministically in favor of the earliest repetition
 /// (repetition 2 / `run_idx == 1` wins over later equal latencies).
 #[must_use]
 pub fn select_best_hot_rep(run_secs: &[Option<f64>]) -> Option<(usize, f64)> {
-    run_secs
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter_map(|(idx, &opt)| opt.map(|secs| (idx, secs)))
-        .min_by(|(idx_a, secs_a), (idx_b, secs_b)| {
-            secs_a.total_cmp(secs_b).then_with(|| idx_a.cmp(idx_b))
-        })
+    select_best_hot_rep_where(run_secs, |_| true)
 }
 
 /// Computes the standard median of a slice of finite values (average of the
@@ -1209,52 +1204,10 @@ const fn combine_delta_status(
     }
 }
 
-/// Extracts all 21 scalar v1 producer counters as `(key, Option<u64>)` pairs.
-fn scalar_v1_counters(counts: &WorkCounts) -> [(&'static str, Option<u64>); 21] {
-    [
-        ("prepared_tiles_consumed", counts.prepared_tiles_consumed),
-        ("generic_decode_spans", counts.generic_decode_spans),
-        ("code_domain_rows", counts.code_domain_rows),
-        (
-            "deferred_materializations",
-            counts.deferred_materializations,
-        ),
-        (
-            "full_string_fallback_rows",
-            counts.full_string_fallback_rows,
-        ),
-        (
-            "fused_distinct_rider_rows",
-            counts.fused_distinct_rider_rows,
-        ),
-        ("two_pass_admitted_keys", counts.two_pass_admitted_keys),
-        ("two_pass_eliminated_rows", counts.two_pass_eliminated_rows),
-        ("two_pass_declined", counts.two_pass_declined),
-        (
-            "topk_payload_rows_gathered",
-            counts.topk_payload_rows_gathered,
-        ),
-        (
-            "unordered_limit_locked_groups",
-            counts.unordered_limit_locked_groups,
-        ),
-        ("scans_built", counts.scans_built),
-        ("files_opened", counts.files_opened),
-        ("segments_scanned", counts.segments_scanned),
-        ("bytes_read", counts.bytes_read),
-        ("hashes_computed", counts.hashes_computed),
-        ("dict_slices_materialized", counts.dict_slices_materialized),
-        ("scan_schedule_ns", counts.scan_schedule_ns),
-        ("decode_ns", counts.decode_ns),
-        ("ingest_ns", counts.ingest_ns),
-        ("merge_ns", counts.merge_ns),
-    ]
-}
-
 /// Builds a map of all v1 and observed v2 counter names to optional values.
 fn counter_map(counts: &WorkCounts) -> BTreeMap<String, Option<u64>> {
     let mut map = BTreeMap::new();
-    for (name, val) in scalar_v1_counters(counts) {
+    for (name, val) in counts.producer_counters() {
         map.insert(name.to_owned(), val);
     }
     if let Some(v2) = &counts.v2 {
@@ -1268,24 +1221,27 @@ fn counter_map(counts: &WorkCounts) -> BTreeMap<String, Option<u64>> {
 /// Computes `(median_counts, mean_counts)` over warm repetitions for every v1
 /// counter that had at least one observed `Some(_)` value.
 fn compute_warm_counter_reductions(
-    reps: &[WarmRepetitionRow],
+    reps: &[RepetitionWorkRow],
 ) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
     let mut median_map = BTreeMap::new();
     let mut mean_map = BTreeMap::new();
     if reps.is_empty() {
         return (median_map, mean_map);
     }
-    let keys: [&'static str; 21] = scalar_v1_counters(&reps[0].counts).map(|(k, _)| k);
-    for (idx, key) in keys.iter().enumerate() {
-        let observed: Vec<f64> = reps
-            .iter()
-            .filter_map(|rep| scalar_v1_counters(&rep.counts)[idx].1.map(|v| v as f64))
-            .collect();
+    let mut observed_by_key: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
+    for rep in reps {
+        for (key, value) in rep.counts.producer_counters() {
+            if let Some(v) = value {
+                observed_by_key.entry(key).or_default().push(v as f64);
+            }
+        }
+    }
+    for (key, observed) in observed_by_key {
         if let Some(med) = compute_median(&observed) {
-            median_map.insert((*key).to_owned(), med);
+            median_map.insert(key.to_owned(), med);
         }
         if let Some(mean) = compute_mean(&observed) {
-            mean_map.insert((*key).to_owned(), mean);
+            mean_map.insert(key.to_owned(), mean);
         }
     }
     (median_map, mean_map)
@@ -1319,7 +1275,7 @@ fn build_phase_delta(
     keys.sort();
     keys.dedup();
     if keys.is_empty() {
-        for (name, _) in scalar_v1_counters(&WorkCounts::default()) {
+        for (name, _) in WorkCounts::default().producer_counters() {
             keys.push(name.to_owned());
         }
     }
@@ -1403,21 +1359,12 @@ pub fn compute_work_deltas(
                                         timing: Option<&QueryTiming>|
          -> Option<usize> {
             if let Some(t) = timing {
-                t.run_secs
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .filter_map(|(idx, &opt)| {
-                        let secs = opt?;
-                        let eligible = report
-                            .repetition_for_query(query_id, idx)
-                            .is_none_or(rep_is_eligible_warm);
-                        eligible.then_some((idx, secs))
-                    })
-                    .min_by(|(idx_a, secs_a), (idx_b, secs_b)| {
-                        secs_a.total_cmp(secs_b).then_with(|| idx_a.cmp(idx_b))
-                    })
-                    .map(|(idx, _)| idx)
+                select_best_hot_rep_where(&t.run_secs, |idx| {
+                    report
+                        .repetition_for_query(query_id, idx)
+                        .is_none_or(rep_is_eligible_warm)
+                })
+                .map(|(idx, _)| idx)
             } else {
                 report
                     .repetitions
@@ -1479,16 +1426,16 @@ pub fn compute_work_deltas(
     }
 }
 
-/// Builds a [`ColdQueryWorkRow`] for repetition 1 of `query_id`.
+/// Builds a [`RepetitionWorkRow`] for repetition 1 of `query_id`.
 fn build_cold_row(
     query_id: usize,
     rep: Option<&RepetitionWorkEvidence>,
     timings: &[QueryTiming],
     default_provenance: &str,
-) -> ColdQueryWorkRow {
+) -> RepetitionWorkRow {
     let latency_ms = timing_latency_ms(timings, query_id, 0);
     let Some(rep) = rep else {
-        return ColdQueryWorkRow {
+        return RepetitionWorkRow {
             query_id,
             run_idx: 0,
             latency_ms,
@@ -1498,7 +1445,7 @@ fn build_cold_row(
             reason: Some("repetition 1 missing from work diagnostics".to_owned()),
         };
     };
-    ColdQueryWorkRow {
+    RepetitionWorkRow {
         query_id,
         run_idx: 0,
         latency_ms,
@@ -1519,9 +1466,9 @@ fn build_warm_group(
     timings: &[QueryTiming],
     default_provenance: &str,
 ) -> WarmQueryWorkGroup {
-    let mut rows: Vec<WarmRepetitionRow> = warm_reps
+    let mut rows: Vec<RepetitionWorkRow> = warm_reps
         .iter()
-        .map(|rep| WarmRepetitionRow {
+        .map(|rep| RepetitionWorkRow {
             query_id,
             run_idx: rep.run_idx,
             latency_ms: timing_latency_ms(timings, query_id, rep.run_idx),
@@ -1658,17 +1605,12 @@ pub fn write_work_and_memory_json(
     profiles_dir: &Path,
     report: &ClickBenchWorkAndMemoryReport,
 ) -> Result<PathBuf, String> {
-    fs::create_dir_all(profiles_dir).map_err(|error| {
-        format!(
-            "create profiles dir {} for work and memory report: {error}",
-            profiles_dir.display()
-        )
-    })?;
-    let path = profiles_dir.join(WORK_AND_MEMORY_REPORT_FILENAME);
-    let payload = serde_json::to_string_pretty(report)
-        .map_err(|error| format!("serialize {}: {error}", path.display()))?;
-    fs::write(&path, payload).map_err(|error| format!("write {}: {error}", path.display()))?;
-    Ok(path)
+    write_profile_json_artifact(
+        profiles_dir,
+        WORK_AND_MEMORY_REPORT_FILENAME,
+        "work and memory report",
+        report,
+    )
 }
 
 /// Formats an optional byte count with MiB/GiB readability or `"unavailable"`.
@@ -1676,19 +1618,19 @@ pub(crate) fn fmt_bytes_opt(bytes: Option<u64>) -> String {
     match bytes {
         None => "unavailable".to_owned(),
         Some(0) => "0 B".to_owned(),
-        Some(b) if b >= (1 << 30) => format!("{:.2} GiB ({b} B)", b as f64 / (1_u64 << 30) as f64),
+        Some(b) if b >= (1 << 30) => format!("{:.2} GiB ({b} B)", to_gib(b)),
         Some(b) if b >= (1 << 20) => format!("{:.2} MiB ({b} B)", b as f64 / (1_u64 << 20) as f64),
         Some(b) => format!("{b} B"),
     }
 }
 
 /// Formats an optional latency in ms with one decimal place.
-fn fmt_opt_ms(value: Option<f64>) -> String {
+pub(super) fn fmt_opt_ms(value: Option<f64>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| format!("{v:.1}"))
 }
 
 /// Formats an optional nanosecond duration as milliseconds with two decimals.
-fn fmt_opt_ns_as_ms(value: Option<u64>) -> String {
+pub(super) fn fmt_opt_ns_as_ms(value: Option<u64>) -> String {
     value.map_or_else(
         || "-".to_owned(),
         |ns| format!("{:.2}", ns as f64 / 1_000_000.0),
@@ -1706,13 +1648,11 @@ fn fmt_opt_delta(value: Option<i128>) -> String {
     }
 }
 
-/// Renders the Cold (rep 1) table into `out`.
-fn render_cold_table(out: &mut String, cold: &[ColdQueryWorkRow]) {
-    let _ = writeln!(out, "\n### Cold Work (Repetition 1)");
-    if cold.is_empty() {
-        let _ = writeln!(out, "- **Status:** `unavailable` (no cold repetitions)");
-        return;
-    }
+/// Renders a Markdown repetition work table header and rows for cold or warm runs.
+fn render_repetition_table<'a>(
+    out: &mut String,
+    rows: impl IntoIterator<Item = &'a RepetitionWorkRow>,
+) {
     let _ = writeln!(
         out,
         "\n| Query | Rep | Status | Latency (ms) | Prepared Tiles | Generic Spans | Scans | Files | Segments | Bytes Read | Decode (ms) | Provenance |"
@@ -1721,7 +1661,7 @@ fn render_cold_table(out: &mut String, cold: &[ColdQueryWorkRow]) {
         out,
         "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
     );
-    for row in cold {
+    for row in rows {
         let c = &row.counts;
         let _ = writeln!(
             out,
@@ -1742,6 +1682,16 @@ fn render_cold_table(out: &mut String, cold: &[ColdQueryWorkRow]) {
     }
 }
 
+/// Renders the Cold (rep 1) table into `out`.
+fn render_cold_table(out: &mut String, cold: &[RepetitionWorkRow]) {
+    let _ = writeln!(out, "\n### Cold Work (Repetition 1)");
+    if cold.is_empty() {
+        let _ = writeln!(out, "- **Status:** `unavailable` (no cold repetitions)");
+        return;
+    }
+    render_repetition_table(out, cold);
+}
+
 /// Renders the Warm (reps 2..=N individually plus declared reductions) tables.
 fn render_warm_tables(out: &mut String, warm: &[WarmQueryWorkGroup]) {
     let _ = writeln!(out, "\n### Warm Work (Repetitions 2..N)");
@@ -1749,35 +1699,7 @@ fn render_warm_tables(out: &mut String, warm: &[WarmQueryWorkGroup]) {
         let _ = writeln!(out, "- **Status:** `unavailable` (no warm repetitions)");
         return;
     }
-    let _ = writeln!(
-        out,
-        "\n| Query | Rep | Status | Latency (ms) | Prepared Tiles | Generic Spans | Scans | Files | Segments | Bytes Read | Decode (ms) | Provenance |"
-    );
-    let _ = writeln!(
-        out,
-        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
-    );
-    for group in warm {
-        for row in &group.repetitions {
-            let c = &row.counts;
-            let _ = writeln!(
-                out,
-                "| Q{:02} | {} | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-                row.query_id,
-                row.run_idx + 1,
-                row.status.as_str(),
-                fmt_opt_ms(row.latency_ms),
-                fmt_opt_u64(c.prepared_tiles_consumed),
-                fmt_opt_u64(c.generic_decode_spans),
-                fmt_opt_u64(c.scans_built),
-                fmt_opt_u64(c.files_opened),
-                fmt_opt_u64(c.segments_scanned),
-                fmt_opt_u64(c.bytes_read),
-                fmt_opt_ns_as_ms(c.decode_ns),
-                row.source_provenance,
-            );
-        }
-    }
+    render_repetition_table(out, warm.iter().flat_map(|group| &group.repetitions));
 
     let _ = writeln!(out, "\n#### Warm Reductions");
     let _ = writeln!(
@@ -1892,7 +1814,9 @@ fn render_memory_families_table(out: &mut String, mem: &FourMemoryFamiliesReport
         "| Exact requested allocations | `{}` | {} | Matched allocation work ({}) | {} |",
         f3.status.as_str(),
         f3_detail,
-        f3.attribution,
+        match f3.attribution {
+            AllocationAttribution::ProcessWide => "process_wide",
+        },
         f3.source_provenance,
     );
 

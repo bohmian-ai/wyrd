@@ -127,13 +127,49 @@ pub(super) fn is_hits_metadata_path(path: &Path) -> bool {
     )
 }
 
+/// Filename suffix identifying Iceberg table metadata JSON files.
+const METADATA_JSON_SUFFIX: &str = ".metadata.json";
+
+/// Returns `true` when `path`'s filename ends with `.metadata.json`.
+fn is_metadata_json_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(METADATA_JSON_SUFFIX))
+}
+
+/// Walks `storage_dir` recursively and invokes `visit` for every file entry.
+///
+/// # Errors
+///
+/// Returns an error if any directory or entry under `storage_dir` cannot be read.
+fn walk_storage_files(
+    storage_dir: &Path,
+    mut visit: impl FnMut(&fs::DirEntry, PathBuf) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut stack = vec![storage_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|error| format!("read storage dir {}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read dir entry: {error}"))?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                visit(&entry, path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extracts the leading numeric metadata version prefix from `<version>-<uuid>.metadata.json`
 /// or `v<version>.metadata.json`, returning `0` when absent.
 pub(super) fn metadata_version_prefix(path: &Path) -> u64 {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return 0;
     };
-    let stem = name.strip_suffix(".metadata.json").unwrap_or(name);
+    let stem = name.strip_suffix(METADATA_JSON_SUFFIX).unwrap_or(name);
     let digits = stem
         .strip_prefix('v')
         .unwrap_or(stem)
@@ -229,24 +265,12 @@ pub(super) fn load_latest_table_metadata(
 /// Returns an error if any directory under `storage_dir` cannot be read.
 pub(super) fn collect_metadata_files(storage_dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut metadata_files = Vec::new();
-    let mut stack = vec![storage_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir)
-            .map_err(|error| format!("read storage dir {}: {error}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| format!("read dir entry: {error}"))?;
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".metadata.json"))
-            {
-                metadata_files.push(path);
-            }
+    walk_storage_files(storage_dir, |_entry, path| {
+        if is_metadata_json_path(&path) {
+            metadata_files.push(path);
         }
-    }
+        Ok(())
+    })?;
     Ok(metadata_files)
 }
 
@@ -355,43 +379,26 @@ pub(super) fn measure_published_storage(
     let mut total_vortex_bytes = 0_u64;
     let mut total_vortex_objects = 0_u64;
     let mut metadata_files = Vec::new();
-    let mut stack = vec![storage_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir)
-            .map_err(|error| format!("read storage dir {}: {error}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|error| format!("read dir entry: {error}"))?;
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                let meta = entry
-                    .metadata()
-                    .map_err(|error| format!("stat {}: {error}", path.display()))?;
-                let len = meta.len();
-                total_disk_bytes += len;
-                match path.extension().and_then(|e| e.to_str()) {
-                    Some("parquet") => {
-                        total_parquet_bytes += len;
-                        total_parquet_objects += 1;
-                    }
-                    Some("vortex") => {
-                        total_vortex_bytes += len;
-                        total_vortex_objects += 1;
-                    }
-                    _ => {
-                        if path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.ends_with(".metadata.json"))
-                        {
-                            metadata_files.push(path);
-                        }
-                    }
-                }
+    walk_storage_files(storage_dir, |entry, path| {
+        let meta = entry
+            .metadata()
+            .map_err(|error| format!("stat {}: {error}", path.display()))?;
+        let len = meta.len();
+        total_disk_bytes += len;
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("parquet") => {
+                total_parquet_bytes += len;
+                total_parquet_objects += 1;
             }
+            Some("vortex") => {
+                total_vortex_bytes += len;
+                total_vortex_objects += 1;
+            }
+            _ if is_metadata_json_path(&path) => metadata_files.push(path),
+            _ => {}
         }
-    }
+        Ok(())
+    })?;
 
     let live = if metadata_files.is_empty() {
         LiveSnapshotTotals {

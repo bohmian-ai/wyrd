@@ -539,3 +539,273 @@ async fn run_queries_with_cancel_stops_between_queries_and_returns_error() {
     );
     assert!(err.contains("Q01") && err.contains("cancelled"), "{err}");
 }
+
+/// Verifies a full canonical `QueryProfileV2`-shaped JSON payload (as emitted
+/// by `bifrost-oracle` settled diagnostics) round-trips losslessly through
+/// `parse_settled_profile_line`, `WorkDiagnosticsCollector`, and
+/// `write_work_diagnostics_json` / `load_work_diagnostics_json`, including
+/// preserving `CacheOwnerProfile.evidence == Complete` across single and
+/// multi-record merges, `ArrowProfile.rows`, `TerminalOutcome`, explicit
+/// zeros, and absent `None` fields.
+///
+/// # Panics
+///
+/// Panics if any field is dropped, renamed, downgraded, coerced to zero, or
+/// altered across the wire round trip.
+#[test]
+fn canonical_work_contribution_round_trips_losslessly_through_work_diagnostics() {
+    use std::collections::BTreeMap;
+
+    use wyrd_spec::vala::profile::{
+        ArrowProfile, CacheOwner, CacheOwnerProfile, ConditionsProfile, DecodeProfile,
+        DictionaryProfile, EvidenceCompleteness, ExecutionProfile, HashingProfile,
+        LegacyWorkCounters, MetadataProfile, PayloadProfile, RecoveryProfile, SourcesProfile,
+        SpillProfile, SubstrateCounters, TerminalOutcome, WORK_DIAGNOSTICS_MESSAGE,
+        WorkContribution,
+    };
+
+    use super::work_diagnostics::{
+        EvidenceStatus, WorkDiagnosticsCollector, load_work_diagnostics_json,
+        write_work_diagnostics_json,
+    };
+
+    let mut caches = BTreeMap::new();
+    caches.insert(
+        CacheOwner::Range,
+        CacheOwnerProfile {
+            evidence: EvidenceCompleteness::Complete,
+            lookups: Some(12),
+            hits: Some(10),
+            misses: Some(2),
+            admissions: Some(2),
+            refusals: Some(0),
+            rebuilds: Some(0),
+            evictions: Some(1),
+            retained_start_bytes: Some(0),
+            retained_end_bytes: Some(4096),
+            peak_retained_bytes: Some(8192),
+        },
+    );
+    caches.insert(
+        CacheOwner::Footer,
+        CacheOwnerProfile {
+            evidence: EvidenceCompleteness::Partial,
+            lookups: Some(4),
+            hits: Some(0),
+            misses: None,
+            admissions: Some(1),
+            refusals: None,
+            rebuilds: Some(0),
+            evictions: None,
+            retained_start_bytes: None,
+            retained_end_bytes: Some(512),
+            peak_retained_bytes: Some(1024),
+        },
+    );
+    let contribution = WorkContribution {
+        evidence_status: EvidenceCompleteness::Complete,
+        terminal_outcome: TerminalOutcome::Failed,
+        legacy_work: LegacyWorkCounters::default(),
+        substrate: SubstrateCounters::default(),
+        sources: SourcesProfile {
+            acquisitions: Some(3),
+            rebinds: Some(0),
+            stream_builds: Some(2),
+            stream_reopens: None,
+            cursor_resets: Some(1),
+        },
+        decode: DecodeProfile {
+            restart_resolutions: Some(5),
+            restart_revisits: Some(0),
+            decoded_values: Some(1024),
+            decompressed_bytes: Some(65536),
+            fallback_rows: None,
+        },
+        dictionary: DictionaryProfile {
+            evaluated_entries: Some(128),
+            expansions: Some(0),
+            materialized_bytes: Some(2048),
+            code_lookups: Some(512),
+            reconstructions: None,
+        },
+        payload: PayloadProfile {
+            requested_rows: Some(100),
+            gathered_rows: Some(90),
+            materialized_bytes: Some(9000),
+            winners: Some(10),
+            gather_batches: Some(0),
+        },
+        spill: SpillProfile {
+            events: Some(0),
+            bytes_written: None,
+            bytes_read: Some(0),
+            partitions: Some(1),
+        },
+        recovery: RecoveryProfile {
+            replay_rows: Some(7),
+            replay_bytes: Some(700),
+            subdivisions: Some(0),
+            execution_retries: Some(1),
+            admission_retries: None,
+        },
+        hashing: HashingProfile {
+            lookups: Some(400),
+            probe_steps: Some(420),
+            max_chain: Some(4),
+            routing_collisions: Some(0),
+            key_image_comparisons: Some(15),
+            rehash_rows: None,
+        },
+        arrow: ArrowProfile {
+            cast_batches: Some(3),
+            rows: Some(4096),
+            physical_input_bytes: Some(0),
+            physical_output_bytes: None,
+        },
+        metadata: MetadataProfile {
+            answered_granules: Some(8),
+            declined_granules: Some(0),
+            answered_rows: Some(8192),
+            residual_scanned_rows: None,
+        },
+        conditions: ConditionsProfile {
+            known_none: Some(1),
+            known_all: Some(2),
+            known_mixed: Some(3),
+            unknown: Some(0),
+            reused_rows: None,
+        },
+        execution: ExecutionProfile {
+            physical_input_rows: Some(10000),
+            selected_rows: Some(500),
+            emitted_rows: Some(100),
+            active_workers: Some(4),
+            useful_overlap: Some(0),
+        },
+        caches,
+    };
+
+    let trace_id = "abcdef0123456789abcdef0123456789";
+    let mut profile_v2 = wyrd_spec::vala::profile::QueryProfileV2::new(Some(trace_id.to_owned()));
+    profile_v2
+        .fold_contribution("local-0", &contribution)
+        .expect("fold real QueryProfileV2");
+    assert_eq!(
+        profile_v2
+            .caches
+            .get(&CacheOwner::Range)
+            .map(|c| c.evidence),
+        Some(EvidenceCompleteness::Complete)
+    );
+    assert_eq!(
+        profile_v2
+            .caches
+            .get(&CacheOwner::Footer)
+            .map(|c| c.evidence),
+        Some(EvidenceCompleteness::Partial)
+    );
+    let wire_v2 = serde_json::to_string(&profile_v2).expect("serialize real QueryProfileV2");
+
+    let log_line = serde_json::json!({
+        "target": "bifrost_oracle::oracle::profile",
+        "fields": {
+            "message": WORK_DIAGNOSTICS_MESSAGE,
+            "trace_id": trace_id,
+            "evidence_status": "complete",
+            "terminal_outcome": "failed",
+            "prepared_tiles_consumed": 1,
+            "generic_decode_spans": 0,
+            "code_domain_rows": 100,
+            "deferred_materializations": 0,
+            "full_string_fallback_rows": 0,
+            "fused_distinct_rider_rows": 0,
+            "two_pass_admitted_keys": 0,
+            "two_pass_eliminated_rows": 0,
+            "two_pass_declined": 0,
+            "topk_payload_rows_gathered": 0,
+            "unordered_limit_locked_groups": 0,
+            "scans_built": 1,
+            "files_opened": 1,
+            "segments_scanned": 2,
+            "bytes_read": 1024,
+            "hashes_computed": 50,
+            "dict_slices_materialized": 0,
+            "scan_schedule_ns": 100,
+            "decode_ns": 200,
+            "ingest_ns": 300,
+            "merge_ns": 400,
+            "profile_v2": wire_v2,
+        }
+    })
+    .to_string();
+    let merge_line = serde_json::json!({
+        "target": "bifrost_oracle::oracle::profile",
+        "fields": {
+            "message": "Oracle query profile",
+            "trace_id": trace_id,
+            "profile_v2": {
+                "caches": {
+                    "opened_file": {
+                        "evidence": "complete",
+                        "lookups": 2,
+                        "hits": 2,
+                        "misses": 0,
+                    }
+                }
+            }
+        }
+    })
+    .to_string();
+
+    let mut collector = WorkDiagnosticsCollector::new();
+    collector.register_repetition(0, 0, trace_id.to_owned());
+    collector.ingest_log_lines([log_line.as_str(), merge_line.as_str()]);
+    let report = collector.finalize();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_work_diagnostics_json(dir.path(), &report).expect("write artifact");
+    let loaded = load_work_diagnostics_json(&path).expect("reload artifact");
+    let rep = &loaded.repetitions[0];
+    assert_eq!(rep.status, EvidenceStatus::Complete);
+    assert_eq!(rep.terminal_outcome, Some(TerminalOutcome::Failed));
+
+    let v2 = rep.counts.v2.as_ref().expect("v2 present after reload");
+    assert_eq!(v2.terminal_outcome, Some(TerminalOutcome::Failed));
+    assert_eq!(v2.sources, Some(contribution.sources));
+    assert_eq!(v2.decode, Some(contribution.decode));
+    assert_eq!(v2.dictionary, Some(contribution.dictionary));
+    assert_eq!(v2.payload, Some(contribution.payload));
+    assert_eq!(v2.spill, Some(contribution.spill));
+    assert_eq!(v2.recovery, Some(contribution.recovery));
+    assert_eq!(v2.hashing, Some(contribution.hashing));
+    assert_eq!(v2.arrow, Some(contribution.arrow));
+    assert_eq!(v2.arrow.as_ref().and_then(|a| a.rows), Some(4096));
+    assert_eq!(
+        v2.arrow.as_ref().and_then(|a| a.physical_input_bytes),
+        Some(0)
+    );
+    assert_eq!(
+        v2.arrow.as_ref().and_then(|a| a.physical_output_bytes),
+        None
+    );
+    assert_eq!(v2.metadata, Some(contribution.metadata));
+    assert_eq!(v2.conditions, Some(contribution.conditions));
+    assert_eq!(v2.execution, Some(contribution.execution));
+    assert_eq!(
+        v2.caches.get(&CacheOwner::Range).map(|c| c.evidence),
+        Some(EvidenceCompleteness::Complete)
+    );
+    assert_eq!(
+        v2.caches.get(&CacheOwner::Footer).map(|c| c.evidence),
+        Some(EvidenceCompleteness::Partial)
+    );
+    assert_eq!(
+        v2.caches.get(&CacheOwner::OpenedFile).map(|c| c.evidence),
+        Some(EvidenceCompleteness::Complete),
+        "first Complete cache observation merged from a second record must stay Complete"
+    );
+    assert!(
+        v2.named_counters()
+            .iter()
+            .any(|(name, value)| name == "arrow.rows" && *value == Some(4096))
+    );
+}

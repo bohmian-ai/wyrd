@@ -493,6 +493,14 @@ impl AllocationCollector {
         }
     }
 
+    /// Resets live-byte accounting counters when starting a fresh tracking epoch.
+    fn reset_live_accounting(&self) {
+        self.live_bytes.store(0, Ordering::Relaxed);
+        self.global_peak_live_bytes.store(0, Ordering::Relaxed);
+        self.global_live_overflow.store(false, Ordering::Release);
+        self.global_live_underflow.store(false, Ordering::Release);
+    }
+
     /// Enables continuous process-wide live-byte tracking. Calling while
     /// already enabled is a no-op that preserves the current live balance.
     pub fn enable(&self) {
@@ -500,10 +508,7 @@ impl AllocationCollector {
         if self.gate.load(Ordering::Acquire) & TRACKING_BIT != 0 {
             return;
         }
-        self.live_bytes.store(0, Ordering::Relaxed);
-        self.global_peak_live_bytes.store(0, Ordering::Relaxed);
-        self.global_live_overflow.store(false, Ordering::Release);
-        self.global_live_underflow.store(false, Ordering::Release);
+        self.reset_live_accounting();
         self.gate.fetch_or(TRACKING_BIT, Ordering::Release);
     }
 
@@ -555,10 +560,7 @@ impl AllocationCollector {
 
         let (start_live_bytes, start_overflow, start_underflow) =
             if self.gate.load(Ordering::Acquire) & TRACKING_BIT == 0 {
-                self.live_bytes.store(0, Ordering::Relaxed);
-                self.global_peak_live_bytes.store(0, Ordering::Relaxed);
-                self.global_live_overflow.store(false, Ordering::Release);
-                self.global_live_underflow.store(false, Ordering::Release);
+                self.reset_live_accounting();
                 (0, false, false)
             } else {
                 let mut gate = self.gate.fetch_or(TRANSITION_BIT, Ordering::AcqRel);
@@ -940,15 +942,20 @@ fn size_to_u64(size: usize) -> Option<u64> {
     u64::try_from(size).ok()
 }
 
-/// Extracts `slot_idx`'s in-flight updater count from `gate`.
+/// Returns the bit offset for `slot_idx`'s in-flight updater count in `gate`.
 #[inline]
-const fn in_flight_count(gate: u64, slot_idx: usize) -> u64 {
-    let shift = if slot_idx == 0 {
+const fn slot_in_flight_shift(slot_idx: usize) -> u32 {
+    if slot_idx == 0 {
         SLOT0_SHIFT
     } else {
         SLOT1_SHIFT
-    };
-    (gate >> shift) & IN_FLIGHT_MASK
+    }
+}
+
+/// Extracts `slot_idx`'s in-flight updater count from `gate`.
+#[inline]
+const fn in_flight_count(gate: u64, slot_idx: usize) -> u64 {
+    (gate >> slot_in_flight_shift(slot_idx)) & IN_FLIGHT_MASK
 }
 
 /// Extracts tracking-only hooks' in-flight updater count from `gate`.
@@ -960,12 +967,7 @@ const fn tracking_in_flight_count(gate: u64) -> u64 {
 /// Returns the single-ticket increment for `slot_idx`'s in-flight field.
 #[inline]
 const fn in_flight_step(slot_idx: usize) -> u64 {
-    let shift = if slot_idx == 0 {
-        SLOT0_SHIFT
-    } else {
-        SLOT1_SHIFT
-    };
-    1_u64 << shift
+    1_u64 << slot_in_flight_shift(slot_idx)
 }
 
 /// Atomically adds `delta` to `target`, setting `overflow` and saturating at

@@ -218,7 +218,7 @@ async fn prepared_scalar_cold_warm_rebound_and_follower() {
 ///
 /// Returns cluster, ingest, compaction, SDK, or telemetry errors.
 async fn prove_cold_warm_rebound() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -363,7 +363,7 @@ async fn prepared_scalar_peer_cluster_remote_worker_reads_prepared_and_folds_onc
 ///
 /// Returns cluster, ingest, SDK, remote-work, or telemetry errors.
 async fn prove_peer_cluster_remote_fold_once() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = PeerCluster::start(&[
         ServerTarget::BifrostQuery,
         ServerTarget::BifrostQuery,
@@ -561,7 +561,7 @@ async fn prepared_scalar_in_flight_cancellation_retains_charge_and_settles() {
 ///
 /// Returns cluster, ingest, compaction, SDK, cancellation, or telemetry errors.
 async fn prove_in_flight_cancellation() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -798,7 +798,7 @@ async fn prepared_scalar_post_output_streaming_failure_is_terminal_without_resta
 /// Returns cluster, ingest, compaction, Postgres, storage, SDK, or telemetry
 /// errors.
 async fn prove_post_output_streaming_failure() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -1032,7 +1032,7 @@ async fn prepared_scalar_deadline_expiry_settles_and_subsequent_query_succeeds()
 ///
 /// Returns cluster, ingest, compaction, SDK, deadline, or telemetry errors.
 async fn prove_deadline_expiry() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -1264,7 +1264,7 @@ async fn prepared_scalar_memory_pressure_refusal_settles_and_subsequent_query_su
 /// Returns cluster, ingest, compaction, SDK, memory-pressure, or telemetry
 /// errors.
 async fn prove_memory_pressure_refusal() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -1293,7 +1293,7 @@ async fn prove_memory_pressure_refusal() -> Result<(), JourneyError> {
     let health = server
         .state()
         .bifrost_resources()
-        .and_then(vala_bifrost_redux::resources::BifrostRoleResources::oracle)
+        .and_then(bifrost_oracle::resources::BifrostRoleResources::oracle)
         .ok_or("node hosts no Oracle")?
         .health();
     let sql = format!(

@@ -17,6 +17,22 @@ use arrow::datatypes::{DataType, Field, Schema};
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderValue, Request, Response, StatusCode, header};
 use base64::Engine as _;
+use bifrost_oracle::catalog::{BifrostCatalog, TableRef, TenantTableBinding};
+use bifrost_oracle::cluster::{ClusterRegistry, RoleTiming};
+use bifrost_oracle::forge::{
+    ForgeClock, ForgeClockControl, ForgeConfig, ForgeSchedulerTrigger, ForgeWorker,
+    ForgeWorkerCompletionObserver, ForgeWorkerConfig,
+};
+use bifrost_oracle::limits::IngestLimits;
+use bifrost_oracle::maintenance::{StagingFilePublisher, staging_file_channel};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::resources::{
+    BifrostRole, BifrostRuntimeResources, ResourceSource, ScribeWorkerOverrides,
+    SystemResourceSnapshot,
+};
+use bifrost_oracle::scribe::ScribeImpl;
+use bifrost_oracle::scribe::admission::AdmissionConfig;
+use bifrost_oracle::storage::BifrostStorage;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ed25519_dalek::VerifyingKey;
 use secrecy::{ExposeSecret, SecretString};
@@ -27,22 +43,6 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::{BifrostCatalog, TableRef, TenantTableBinding};
-use vala_bifrost_redux::cluster::{ClusterRegistry, RoleTiming};
-use vala_bifrost_redux::forge::{
-    ForgeClock, ForgeClockControl, ForgeConfig, ForgeSchedulerTrigger, ForgeWorker,
-    ForgeWorkerCompletionObserver, ForgeWorkerConfig,
-};
-use vala_bifrost_redux::limits::IngestLimits;
-use vala_bifrost_redux::maintenance::{StagingFilePublisher, staging_file_channel};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::resources::{
-    BifrostRole, BifrostRuntimeResources, ResourceSource, ScribeWorkerOverrides,
-    SystemResourceSnapshot,
-};
-use vala_bifrost_redux::scribe::ScribeImpl;
-use vala_bifrost_redux::scribe::admission::AdmissionConfig;
-use vala_bifrost_redux::storage::BifrostStorage;
 use wyrd_auth::issuance::{TenantGrant, TokenExchangeSettings};
 use wyrd_auth::issue_api_key::WyrdApiKey;
 use wyrd_auth::seed::seed_builtin_roles_for_tenant;
@@ -317,7 +317,7 @@ struct WyrdTestServerInner {
 #[derive(Debug)]
 pub struct ServerShutdownInspection {
     /// Final Scribe ownership snapshot when this process hosted Scribe.
-    pub scribe: Option<vala_bifrost_redux::scribe::telemetry::ScribeInspectionSnapshot>,
+    pub scribe: Option<bifrost_oracle::scribe::telemetry::ScribeInspectionSnapshot>,
     /// Admitted append requests Scribe still owned once the serve task joined.
     ///
     /// Read after the production drain, so a nonzero count is an accepted
@@ -419,7 +419,7 @@ pub struct PublishedHotFileInspection {
     /// Lowercase SHA-256 of the published object.
     pub file_checksum: String,
     /// Typed promotion evidence committed in the same transaction.
-    pub promotion_record: vala_bifrost_redux::vortex::promotion::ScribePublishedHotFileV1,
+    pub promotion_record: bifrost_oracle::vortex::promotion::ScribePublishedHotFileV1,
     /// Inclusive lower WAL bound the publication set recorded.
     ///
     /// The bound spans every member the publishing claim merged, so it is an
@@ -492,10 +492,10 @@ pub struct WyrdTestServerBuilder {
     /// Optional `bifrost.resources.effective_cpu` cap on the injected CPU.
     effective_cpu_cap: Option<usize>,
     /// Optional projection of production Scribe rotation limits for real-server journeys.
-    scribe_geometry_for_test: Option<vala_bifrost_redux::scribe::geometry::ScribeGeometry>,
+    scribe_geometry_for_test: Option<bifrost_oracle::scribe::geometry::ScribeGeometry>,
     /// Optional faults installed in the real Scribe persistence graph for journeys.
     scribe_persistence_faults_for_test:
-        Option<vala_bifrost_redux::scribe::persistence::PersistenceFaults>,
+        Option<bifrost_oracle::scribe::persistence::PersistenceFaults>,
     /// Optional accelerated role cadence for heartbeat-specific journeys.
     role_timing: Option<RoleTiming>,
     /// Stable node identity retained when a cluster restarts this builder.
@@ -646,7 +646,7 @@ impl TestBifrostPeerTls {
     /// or the key is not PEM text.
     pub fn bifrost_peer_tls(
         &self,
-    ) -> Result<vala_bifrost_redux::cluster::BifrostPeerTls, WyrdTestServerError> {
+    ) -> Result<bifrost_oracle::cluster::BifrostPeerTls, WyrdTestServerError> {
         let bundle = wyrd_server::config::BifrostPeerConfig {
             tls_dir: Some(self.dir.clone()),
             ..wyrd_server::config::BifrostPeerConfig::default()
@@ -656,7 +656,7 @@ impl TestBifrostPeerTls {
         .ok_or_else(|| {
             WyrdTestServerError::Start("peer TLS directory enables no peer bundle".to_owned())
         })?;
-        Ok(vala_bifrost_redux::cluster::BifrostPeerTls::new(
+        Ok(bifrost_oracle::cluster::BifrostPeerTls::new(
             bundle.ca_certificate,
             self.server_name.clone(),
             bundle.certificate_chain,
@@ -1457,7 +1457,7 @@ impl WyrdTestServer {
     /// keys stay staged and their WAL stays authoritative.
     pub async fn publish_bifrost_partition_for_test(
         &self,
-        partition: vala_bifrost_redux::catalog::TimePartition,
+        partition: bifrost_oracle::catalog::TimePartition,
     ) -> Result<usize, WyrdTestServerError> {
         self.bifrost_scribe()
             .ok_or_else(|| WyrdTestServerError::Start("server owns no Scribe".to_owned()))?
@@ -1478,8 +1478,7 @@ impl WyrdTestServer {
     /// poisoned.
     pub fn bifrost_live_authorities_for_test(
         &self,
-    ) -> Result<Vec<vala_bifrost_redux::scribe::hot_source::LiveAuthority>, WyrdTestServerError>
-    {
+    ) -> Result<Vec<bifrost_oracle::scribe::hot_source::LiveAuthority>, WyrdTestServerError> {
         self.bifrost_scribe()
             .ok_or_else(|| WyrdTestServerError::Start("server owns no Scribe".to_owned()))?
             .live_authorities_for_test()
@@ -1654,7 +1653,7 @@ impl WyrdTestServer {
     /// Returns a start error when this server does not host an Oracle role.
     pub fn park_next_query_after_rows(
         &self,
-    ) -> Result<Arc<vala_bifrost_redux::resources::OracleQueryPark>, WyrdTestServerError> {
+    ) -> Result<Arc<bifrost_oracle::resources::OracleQueryPark>, WyrdTestServerError> {
         Ok(self.oracle_memory_hold()?.park_next_after_rows())
     }
 
@@ -1675,13 +1674,12 @@ impl WyrdTestServer {
     /// Returns a start error when this server composed no Oracle capability.
     fn oracle_memory_hold(
         &self,
-    ) -> Result<Arc<vala_bifrost_redux::resources::OracleQueryMemoryHold>, WyrdTestServerError>
-    {
+    ) -> Result<Arc<bifrost_oracle::resources::OracleQueryMemoryHold>, WyrdTestServerError> {
         Ok(self
             .inner
             .state
             .bifrost_resources()
-            .and_then(vala_bifrost_redux::resources::BifrostRoleResources::oracle)
+            .and_then(bifrost_oracle::resources::BifrostRoleResources::oracle)
             .ok_or_else(|| WyrdTestServerError::Start("Oracle role is not hosted".to_owned()))?
             .memory_hold())
     }
@@ -1849,7 +1847,7 @@ impl WyrdTestServer {
     fn query_resource_probe(
         &self,
         query_id: &str,
-    ) -> Result<Arc<vala_bifrost_redux::oracle::QueryResourceProbe>, WyrdTestServerError> {
+    ) -> Result<Arc<bifrost_oracle::oracle::QueryResourceProbe>, WyrdTestServerError> {
         let stalls = self
             .inner
             .query_stream_stall
@@ -1972,7 +1970,7 @@ impl WyrdTestServer {
                     file_ordinal: row.file_ordinal,
                     file_checksum: row.file_checksum.unwrap_or_default(),
                     promotion_record:
-                        vala_bifrost_redux::vortex::promotion::ScribePublishedHotFileV1::from_json(
+                        bifrost_oracle::vortex::promotion::ScribePublishedHotFileV1::from_json(
                             &row.promotion_record,
                         )
                         .map_err(|error| WyrdTestServerError::Start(error.to_string()))?,
@@ -2059,7 +2057,7 @@ impl WyrdTestServer {
                 .map_err(|error| start(&error))?;
             let copy = tempfile::NamedTempFile::new().map_err(|error| start(&error))?;
             std::fs::write(copy.path(), &bytes).map_err(|error| start(&error))?;
-            let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), tenant)
+            let run = bifrost_oracle::vortex::SealedRun::open(copy.path(), tenant)
                 .map_err(|error| start(&error))?;
             let schema = run.stored_schema().map_err(|error| start(&error))?;
             for field in schema.fields() {
@@ -2108,7 +2106,7 @@ impl WyrdTestServer {
     fn audit_inspection_context(
         &self,
         tenant: DataTenantId,
-    ) -> Result<vala_bifrost_redux::oracle::AuthorizedQueryContext, WyrdTestServerError> {
+    ) -> Result<bifrost_oracle::oracle::AuthorizedQueryContext, WyrdTestServerError> {
         let permission = Permission::bifrost_query_read();
         let principal = wyrd_runtime::Principal::new(
             PrincipalId::new(AUDIT_INSPECTION_PRINCIPAL),
@@ -2119,7 +2117,7 @@ impl WyrdTestServer {
                 Permission::executions_read_any(),
             ]),
         );
-        vala_bifrost_redux::oracle::AuthorizedQueryContext::try_new(
+        bifrost_oracle::oracle::AuthorizedQueryContext::try_new(
             principal,
             tenant,
             wyrd_spec::request_id::RequestId::now_v7(),
@@ -2200,8 +2198,8 @@ impl WyrdTestServer {
         tenant: DataTenantId,
         sql: String,
     ) -> Result<Vec<Vec<Option<String>>>, WyrdTestServerError> {
+        use bifrost_oracle::oracle::QueryIpcDecoder;
         use futures_util::StreamExt as _;
-        use vala_bifrost_redux::oracle::QueryIpcDecoder;
         use wyrd_spec::vala::api::QueryStreamFrame;
         use wyrd_spec::vala::error::BifrostError;
 
@@ -2539,7 +2537,7 @@ impl WyrdTestServer {
     pub fn scribe_staging_backlog_for_test(
         &self,
         table_name: Option<&str>,
-    ) -> Result<vala_bifrost_redux::scribe::assembly::StagingBacklog, WyrdTestServerError> {
+    ) -> Result<bifrost_oracle::scribe::assembly::StagingBacklog, WyrdTestServerError> {
         self.bifrost_scribe()
             .ok_or_else(|| WyrdTestServerError::Start("server owns no Scribe".to_owned()))?
             .staging_backlog_for_test(table_name)
@@ -2581,7 +2579,7 @@ impl WyrdTestServer {
     /// Return the server-owned Scribe snapshot used by journey inspection.
     pub fn scribe_inspection_snapshot(
         &self,
-    ) -> Result<vala_bifrost_redux::scribe::telemetry::ScribeInspectionSnapshot, WyrdTestServerError>
+    ) -> Result<bifrost_oracle::scribe::telemetry::ScribeInspectionSnapshot, WyrdTestServerError>
     {
         self.inner
             .state
@@ -2778,7 +2776,7 @@ impl WyrdTestServer {
     #[must_use]
     pub fn forge_expiry_controls_for_test(
         &self,
-    ) -> Option<vala_bifrost_redux::forge::ExpiryTestControls> {
+    ) -> Option<bifrost_oracle::forge::ExpiryTestControls> {
         self.inner
             .state
             .forge()
@@ -2842,7 +2840,7 @@ impl WyrdTestServer {
     /// committed before cancellation.
     pub async fn create_bifrost_table_for_test(
         &self,
-        request: vala_bifrost_redux::catalog::CreateTableRequest,
+        request: bifrost_oracle::catalog::CreateTableRequest,
     ) -> Result<(), WyrdTestServerError> {
         self.inner
             .bifrost_catalog
@@ -2883,7 +2881,7 @@ impl WyrdTestServer {
         name: &str,
     ) -> Result<(), WyrdTestServerError> {
         let definition =
-            vala_bifrost_redux::tables::builtin_table(namespace, name).ok_or_else(|| {
+            bifrost_oracle::tables::builtin_table(namespace, name).ok_or_else(|| {
                 WyrdTestServerError::Start(format!("missing {namespace} {name} built-in"))
             })?;
         self.inner
@@ -2998,7 +2996,7 @@ impl WyrdTestServer {
     /// Returns an error when this server was started without a Bifrost Scribe.
     pub fn stall_next_bifrost_write(
         &self,
-    ) -> Result<Arc<vala_bifrost_redux::scribe::IngestStall>, WyrdTestServerError> {
+    ) -> Result<Arc<bifrost_oracle::scribe::IngestStall>, WyrdTestServerError> {
         self.bifrost_scribe()
             .map(|scribe| scribe.stall_next_ingest_for_test())
             .ok_or_else(|| WyrdTestServerError::Start("server has no Bifrost Scribe".to_owned()))
@@ -3012,7 +3010,7 @@ impl WyrdTestServer {
     pub fn stall_next_bifrost_write_into(
         &self,
         table: &str,
-    ) -> Result<Arc<vala_bifrost_redux::scribe::IngestStall>, WyrdTestServerError> {
+    ) -> Result<Arc<bifrost_oracle::scribe::IngestStall>, WyrdTestServerError> {
         self.bifrost_scribe()
             .map(|scribe| scribe.stall_next_ingest_into_for_test(table))
             .ok_or_else(|| WyrdTestServerError::Start("server has no Bifrost Scribe".to_owned()))
@@ -5209,7 +5207,7 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_scribe_geometry_for_test(
         mut self,
-        geometry: vala_bifrost_redux::scribe::geometry::ScribeGeometry,
+        geometry: bifrost_oracle::scribe::geometry::ScribeGeometry,
     ) -> Self {
         self.scribe_geometry_for_test = Some(geometry);
         self
@@ -5222,7 +5220,7 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_scribe_persistence_faults_for_test(
         mut self,
-        faults: vala_bifrost_redux::scribe::persistence::PersistenceFaults,
+        faults: bifrost_oracle::scribe::persistence::PersistenceFaults,
     ) -> Self {
         self.scribe_persistence_faults_for_test = Some(faults);
         self
@@ -5565,7 +5563,7 @@ impl WyrdTestServerBuilder {
         // then the catalog that runs its Iceberg I/O through it.
         let mut bifrost_storage = BifrostStorage::new(
             storage.backend_config(),
-            vala_bifrost_redux::storage::BifrostStoragePolicy::resolve(
+            bifrost_oracle::storage::BifrostStoragePolicy::resolve(
                 self.bifrost_storage_io.to_storage_config(),
                 u64::try_from(bifrost_resources.plan().managed_memory_bytes).unwrap_or(u64::MAX),
                 bifrost_resources.oracle().is_some(),
@@ -5625,9 +5623,9 @@ impl WyrdTestServerBuilder {
                 .bifrost_roles
                 .contains(&BifrostRuntimeRole::ForgeWorker))
         .then(|| ForgeObjectStoreControl::new(&bifrost_storage));
-        let composed_forge_object_store = forge_object_store.as_ref().map(|control| {
-            Arc::clone(control) as Arc<dyn vala_bifrost_redux::forge::ForgeObjectStore>
-        });
+        let composed_forge_object_store = forge_object_store
+            .as_ref()
+            .map(|control| Arc::clone(control) as Arc<dyn bifrost_oracle::forge::ForgeObjectStore>);
         let test_controls = BifrostTestControls {
             forge_clock,
             forge_scheduler_trigger: forge_scheduler_trigger.clone(),
@@ -6538,8 +6536,8 @@ pub fn test_storage_owner(storage: &StorageHandle) -> Arc<BifrostStorage> {
     Arc::new(
         BifrostStorage::new(
             storage.backend_config(),
-            vala_bifrost_redux::storage::BifrostStoragePolicy::resolve(
-                vala_bifrost_redux::storage::BifrostStorageConfig::default(),
+            bifrost_oracle::storage::BifrostStoragePolicy::resolve(
+                bifrost_oracle::storage::BifrostStorageConfig::default(),
                 u64::from(u32::MAX),
                 false,
             )
@@ -6565,7 +6563,7 @@ pub fn server_postgres_from_fixture(fixture: &PgFixture) -> ServerPostgres {
 /// Proves the test server boots on the one production resource composition.
 #[cfg(test)]
 mod production_composition_tests {
-    use vala_bifrost_redux::resources::{
+    use bifrost_oracle::resources::{
         BifrostResourcePolicy, BifrostRuntimeResources, ResourceSource, SystemResourceSnapshot,
     };
 
@@ -6592,7 +6590,7 @@ mod production_composition_tests {
         let composed = BifrostRuntimeResources::from_snapshot(
             observation,
             BifrostResourcePolicy {
-                roles: [vala_bifrost_redux::resources::BifrostRole::Oracle]
+                roles: [bifrost_oracle::resources::BifrostRole::Oracle]
                     .into_iter()
                     .collect(),
                 process_memory_limit_bytes: None,
@@ -6600,7 +6598,7 @@ mod production_composition_tests {
                 bifrost_memory_limit_bytes: None,
                 scratch_limit_bytes: None,
                 effective_cpu: None,
-                scribe_workers: vala_bifrost_redux::resources::ScribeWorkerOverrides::default(),
+                scribe_workers: bifrost_oracle::resources::ScribeWorkerOverrides::default(),
                 oracle_query_slot_limit: None,
                 oracle_partition_scan_bytes: None,
                 scratch_root: Some(scratch.path().to_owned()),

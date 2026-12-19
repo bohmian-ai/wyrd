@@ -1,4 +1,4 @@
-use vala_bifrost_redux::namespaces::BifrostNamespace;
+use bifrost_oracle::namespaces::BifrostNamespace;
 
 use super::support::{
     await_persistence_drained, published_object_count, register_table, sorted_values,

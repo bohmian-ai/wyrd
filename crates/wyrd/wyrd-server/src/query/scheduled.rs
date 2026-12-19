@@ -3,8 +3,8 @@
 use std::pin::pin;
 
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::oracle::{AuthorizedQueryContext, OracleQueryStream, QueryIpcDecoder};
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::oracle::{AuthorizedQueryContext, OracleQueryStream, QueryIpcDecoder};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::vala::api::{
     BifrostQueryRequest, QueryStreamFrame, QueryTerminalFrame, QueryTerminalOutcome,

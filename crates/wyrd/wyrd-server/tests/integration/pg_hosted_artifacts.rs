@@ -971,7 +971,7 @@ async fn recovered_authority_bounds_every_agent_tool() {
     let mut uids = Vec::new();
     for (namespace, name) in [("logs", "records"), ("traces", "spans")] {
         let definition =
-            vala_bifrost_redux::tables::builtin_table(namespace, name).expect("canonical built-in");
+            bifrost_oracle::tables::builtin_table(namespace, name).expect("canonical built-in");
         uids.push(
             catalog
                 .ensure_builtin(tenant, definition, Attribution::unresolved())

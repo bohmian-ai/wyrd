@@ -1,7 +1,7 @@
 //! Describe reaches the exact stored physical schema for both table kinds.
 
 use arrow::array::Array;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use wyrd_client::Bifrost;
 use wyrd_client::bifrost::BifrostOptions;
 use wyrd_spec::vala::api::BifrostQueryRequest;
@@ -76,7 +76,7 @@ async fn described_canonical_and_dynamic_schemas_reach_exact_physical_schema() {
         .describe_table("bifrost.traces", "spans")
         .await
         .expect("describe the canonical span table");
-    let definition = vala_bifrost_redux::tables::builtin_table("traces", "spans")
+    let definition = bifrost_oracle::tables::builtin_table("traces", "spans")
         .expect("the spans built-in resolves");
     assert_eq!(
         canonical.canonical_physical_fingerprint.as_deref(),
@@ -94,8 +94,7 @@ async fn described_canonical_and_dynamic_schemas_reach_exact_physical_schema() {
         let name = stored.name().as_str();
         // Server-resolved columns are not a writer's to supply; `run_id` is the
         // one managed column a writer may still send.
-        if vala_bifrost_redux::tables::managed_columns::is_managed_column(name) && name != "run_id"
-        {
+        if bifrost_oracle::tables::managed_columns::is_managed_column(name) && name != "run_id" {
             continue;
         }
         let described = described_schema
@@ -1407,9 +1406,9 @@ async fn tenant_layout_overrides_survive_restart_and_refresh() {
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn an_edit_returns_its_own_committed_definition() {
+    use bifrost_oracle::catalog::pause_next_alter_after_publication_for_test;
     use std::sync::Arc;
     use tokio::sync::Notify;
-    use vala_bifrost_redux::catalog::pause_next_alter_after_publication_for_test;
 
     let server = start_scribe_server().await;
     let tenant = server.data_tenant_id();

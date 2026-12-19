@@ -2,7 +2,7 @@
 
 use std::mem::size_of;
 
-use vala_bifrost_redux::gate::IngestError;
+use bifrost_oracle::gate::IngestError;
 use wyrd_tonic::otlp::common::v1::{AnyValue, EntityRef, KeyValue, any_value};
 use wyrd_tonic::otlp::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use wyrd_tonic::otlp::logs_service::ExportLogsServiceRequest;
@@ -639,7 +639,7 @@ mod tests {
         }"#;
         let expected: ExportLogsServiceRequest =
             decode_json_exact(input).expect("serde-compatible logs fixture");
-        let plan = preflight_logs_json(input, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
+        let plan = preflight_logs_json(input, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
             .expect("logs JSON preflight");
         let decoded = decode_logs_json(input, plan.decode_bytes).expect("direct logs JSON fixture");
         assert_eq!(decoded, expected);
@@ -663,7 +663,7 @@ mod tests {
             "body":{"stringValue":"discarded","intValue":"7"}
           }]}]}]
         }"#;
-        let plan = preflight_logs_json(last_wins, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
+        let plan = preflight_logs_json(last_wins, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
             .expect("last-known value preflights");
         let decoded =
             decode_logs_json(last_wins, plan.decode_bytes).expect("last-known value decodes");
@@ -679,10 +679,8 @@ mod tests {
     fn direct_logs_json_enforces_value_depth_eight() {
         for (depth, accepted) in [(8, true), (9, false)] {
             let input = nested_body_request(depth);
-            let plan = preflight_logs_json(
-                input.as_bytes(),
-                vala_bifrost_redux::limits::OTLP_WIRE_LIMITS,
-            );
+            let plan =
+                preflight_logs_json(input.as_bytes(), bifrost_oracle::limits::OTLP_WIRE_LIMITS);
             let decoded = match plan {
                 Ok(plan) => decode_logs_json(input.as_bytes(), plan.decode_bytes),
                 Err(error) => Err(error),
@@ -695,7 +693,7 @@ mod tests {
     #[test]
     fn direct_logs_json_rejects_decode_owner_divergence() {
         let input = br#"{"resourceLogs":[]}"#;
-        let plan = preflight_logs_json(input, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
+        let plan = preflight_logs_json(input, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
             .expect("empty logs request preflights");
         assert!(decode_logs_json(input, plan.decode_bytes + 1).is_err());
     }
@@ -727,8 +725,8 @@ mod tests {
     }
 
     /// Builds permissive immutable limits for focused decoder tests.
-    fn test_limits() -> vala_bifrost_redux::gate::OtlpWireLimits {
-        vala_bifrost_redux::gate::OtlpWireLimits {
+    fn test_limits() -> bifrost_oracle::gate::OtlpWireLimits {
+        bifrost_oracle::gate::OtlpWireLimits {
             request_bytes: 1 << 20,
             value_depth: 8,
             time_partitions: 32,

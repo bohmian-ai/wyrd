@@ -15,10 +15,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use bifrost_oracle::tables::DomainTable;
+use bifrost_oracle::tables::staged::{Cell, StagedRow};
+use bifrost_oracle::tables::verification::ApprovalsTable;
 use tokio::sync::oneshot;
-use vala_bifrost_redux::tables::DomainTable;
-use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
-use vala_bifrost_redux::tables::verification::ApprovalsTable;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::error::WyrdError;

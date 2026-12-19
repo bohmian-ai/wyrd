@@ -306,7 +306,7 @@ impl MetricsBackend {
         #[cfg(feature = "bench")]
         {
             wyrd_benchmark::install().map_err(MetricsError::Benchmark)?;
-            vala_bifrost_redux::gate::initialize_gate_metrics();
+            bifrost_oracle::gate::initialize_gate_metrics();
             Ok(Self::Benchmark)
         }
     }
@@ -454,7 +454,7 @@ pub fn install_recorder() -> Result<PrometheusHandle, MetricsError> {
             .map_err(MetricsError::Buckets)?;
     }
     let handle = builder.install_recorder().map_err(MetricsError::Install)?;
-    vala_bifrost_redux::gate::initialize_gate_metrics();
+    bifrost_oracle::gate::initialize_gate_metrics();
     Ok(handle)
 }
 

@@ -10,9 +10,9 @@ use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use bifrost_oracle::oracle::OracleQueryStream;
 use bytes::BytesMut;
 use futures_util::StreamExt;
-use vala_bifrost_redux::oracle::OracleQueryStream;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{
@@ -730,7 +730,7 @@ mod tests {
         let owner = wyrd_spec::DataTenantId::new_v7();
         let other = wyrd_spec::DataTenantId::new_v7();
         let request_id = RequestId::now_v7();
-        let registry = vala_bifrost_redux::oracle::RunningQueryRegistry::new();
+        let registry = bifrost_oracle::oracle::RunningQueryRegistry::new();
         assert!(
             registry.insert(crate::oracle::lifecycle_service::pg_tests::running_entry(
                 owner,

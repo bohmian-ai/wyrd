@@ -21,7 +21,7 @@ if "docker ps" in (root / "mise.toml").read_text() or "docker rm" in (root / "mi
     raise SystemExit("global Docker enumeration/deletion remains")
 empty = {
     "db:migrate", "db:migrate:all", "test:sql",
-    "test:bifrost:integration:redux", "test:bifrost:integration:sql",
+    "test:bifrost:integration:oracle", "test:bifrost:integration:sql",
 }
 migrated = {"test:bifrost", "test:vala", "test:wyrd", "test:shared"}
 pre = {

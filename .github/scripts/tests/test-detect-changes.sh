@@ -137,12 +137,12 @@ check_selection "Rust-only leaf skips SDK platforms and unrelated journeys" \
   "crates/wyrd/wyrd/src/lib.rs"
 check_selection "Bifrost-only runs the capability gate" \
   "bifrost_only=true full_gate=false ci_lanes=" \
-  "crates/vala/vala-bifrost-redux/src/forge/worker.rs"
+  "crates/vala/bifrost-forge/src/forge/worker.rs"
 check_selection "Bifrost cross-crate change stays Bifrost-only" "bifrost_only=true full_gate=false" \
-  "crates/vala/vala-bifrost-redux/src/forge/worker.rs" \
+  "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/wyrd/wyrd-server/src/oracle/peer_service.rs"
 check_selection "mixed Bifrost and Rust takes the full gate" "bifrost_only=false full_gate=true rust_packages= ci_lanes=" \
-  "crates/vala/vala-bifrost-redux/src/forge/worker.rs" \
+  "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/skald/skald-agent/src/lib.rs"
 check_selection "global configuration takes the full gate" "full_gate=true" "Cargo.lock"
 check_selection "workflow change takes the full gate" "full_gate=true" ".github/workflows/lints-test.yml"
@@ -205,7 +205,7 @@ check_jobs "server change runs its lanes in parallel shard jobs" \
   "crates/wyrd/wyrd-server/src/state.rs"
 check_jobs "Rust-only leaf runs only its lanes" "checks rust:families" "crates/wyrd/wyrd/src/lib.rs"
 check_jobs "Bifrost-only runs the Bifrost gate" "bifrost" \
-  "crates/vala/vala-bifrost-redux/src/forge/worker.rs"
+  "crates/vala/bifrost-forge/src/forge/worker.rs"
 check_jobs "docs-only change runs no ci job" "" "docs/src/index.mdx"
 check_jobs "identity fixture runs only the identity journey" "rust:journeys" \
   "tests/fixtures/identity/dex-config.yaml"

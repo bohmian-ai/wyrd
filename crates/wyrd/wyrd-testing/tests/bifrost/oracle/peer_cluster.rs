@@ -19,9 +19,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bifrost_oracle::oracle::OraclePreparationPause;
+use bifrost_oracle::oracle::analytical::{AnalyticalExecutePause, AnalyticalPhysicalEvidence};
 use sha2::{Digest as _, Sha256};
-use vala_bifrost_redux::oracle::OraclePreparationPause;
-use vala_bifrost_redux::oracle::analytical::{AnalyticalExecutePause, AnalyticalPhysicalEvidence};
 use wyrd_server::config::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::request_id::RequestId;
@@ -443,10 +443,7 @@ impl PeerCluster {
     /// # Errors
     ///
     /// Returns a message when the pod is not running or composes no Oracle.
-    fn oracle(
-        &self,
-        index: usize,
-    ) -> Result<Arc<vala_bifrost_redux::oracle::Oracle>, JourneyError> {
+    fn oracle(&self, index: usize) -> Result<Arc<bifrost_oracle::oracle::Oracle>, JourneyError> {
         self.server(index)?
             .state()
             .bifrost_query()
@@ -509,7 +506,7 @@ impl PeerCluster {
             .bifrost_catalog()
             .ok_or_else(|| format!("pod {index} composes no Bifrost catalog"))?;
         catalog
-            .create_table(vala_bifrost_redux::catalog::CreateTableRequest {
+            .create_table(bifrost_oracle::catalog::CreateTableRequest {
                 table: table_ref(table),
                 user_fields,
                 tenant: self.tenant(),
@@ -603,7 +600,7 @@ impl PeerCluster {
             wyrd_runtime::PermissionSet::new(),
         );
         scribe
-            .ingest_native_for_test(vala_bifrost_redux::scribe::NativeIngressTestFrame {
+            .ingest_native_for_test(bifrost_oracle::scribe::NativeIngressTestFrame {
                 principal,
                 table: table_ref(table),
                 expected_schema_fingerprint: fingerprint,
@@ -928,7 +925,7 @@ impl PeerCluster {
     /// a pod that is not running contributes none.
     pub(crate) fn physical_build_evidence(&self, index: usize) -> PhysicalBuildEvidence {
         let (total, latest_cut_fingerprint) =
-            vala_bifrost_redux::oracle::physical_build_observation_for_test();
+            bifrost_oracle::oracle::physical_build_observation_for_test();
         let tenant = self.tenant();
         let active_cut_fingerprints = match self.oracle(index) {
             Ok(engine) => {
@@ -1052,7 +1049,7 @@ impl PeerCluster {
     /// Only the leader of a graph enters it, so in a topology with one leader
     /// it holds exactly that leader's cleanup.
     pub(crate) fn arm_cleanup_pause(&self) {
-        vala_bifrost_redux::oracle::analytical::analytical_cleanup_pause_for_test().arm();
+        bifrost_oracle::oracle::analytical::analytical_cleanup_pause_for_test().arm();
     }
 
     /// Waits until a leader's graph cleanup enters the armed pause.
@@ -1062,7 +1059,7 @@ impl PeerCluster {
     /// Returns a message when no cleanup entered it within one statement
     /// deadline.
     pub(crate) async fn await_cleanup_paused(&self) -> Result<(), JourneyError> {
-        let pause = vala_bifrost_redux::oracle::analytical::analytical_cleanup_pause_for_test();
+        let pause = bifrost_oracle::oracle::analytical::analytical_cleanup_pause_for_test();
         tokio::time::timeout(STATEMENT_DEADLINE, pause.wait_entered())
             .await
             .map_err(|_| "no graph cleanup reached the cleanup pause")?;
@@ -1071,12 +1068,12 @@ impl PeerCluster {
 
     /// Releases the process-wide Analytical cleanup pause.
     pub(crate) fn release_cleanup_pause(&self) {
-        vala_bifrost_redux::oracle::analytical::analytical_cleanup_pause_for_test().release();
+        bifrost_oracle::oracle::analytical::analytical_cleanup_pause_for_test().release();
     }
 
     /// Arms the process-wide Scribe live-production pause.
     pub(crate) fn arm_live_production_pause(&self) {
-        vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test().arm();
+        bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test().arm();
     }
 
     /// Waits until a live producer enters the armed production pause.
@@ -1086,7 +1083,7 @@ impl PeerCluster {
     /// Returns a message when no producer entered it within one statement
     /// deadline.
     pub(crate) async fn await_live_production_paused(&self) -> Result<(), JourneyError> {
-        let pause = vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test();
+        let pause = bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test();
         tokio::time::timeout(STATEMENT_DEADLINE, pause.wait_entered())
             .await
             .map_err(|_| "no live producer reached the pause")?;
@@ -1095,7 +1092,7 @@ impl PeerCluster {
 
     /// Releases the process-wide Scribe live-production pause.
     pub(crate) fn release_live_production_pause(&self) {
-        vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
+        bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
     }
 
     /// Reads the process's open live producers and pod `index`'s follower bytes.
@@ -1113,7 +1110,7 @@ impl PeerCluster {
             .resources()
             .snapshot()?;
         Ok((
-            vala_bifrost_redux::scribe::tail_rpc::open_live_producers_for_test(),
+            bifrost_oracle::scribe::tail_rpc::open_live_producers_for_test(),
             snapshot.oracle_query_memory_used_bytes,
         ))
     }
@@ -1273,9 +1270,9 @@ impl PeerCluster {
 }
 
 /// Qualifies one fixture table name in the Bifrost namespace.
-fn table_ref(table: &str) -> vala_bifrost_redux::catalog::TableRef {
-    vala_bifrost_redux::catalog::TableRef::new(
-        vala_bifrost_redux::namespaces::BifrostNamespace::Bifrost,
+fn table_ref(table: &str) -> bifrost_oracle::catalog::TableRef {
+    bifrost_oracle::catalog::TableRef::new(
+        bifrost_oracle::namespaces::BifrostNamespace::Bifrost,
         table,
     )
 }
@@ -1300,7 +1297,7 @@ impl MembershipEntry {
     ///
     /// Sorted by role then address so two pods observing the same membership
     /// produce comparable lists.
-    fn project(snapshot: &vala_bifrost_redux::cluster::ClusterSnapshot) -> Vec<Self> {
+    fn project(snapshot: &bifrost_oracle::cluster::ClusterSnapshot) -> Vec<Self> {
         let mut entries: Vec<Self> = snapshot
             .live_scribes()
             .into_iter()
@@ -1624,7 +1621,7 @@ struct QuerySlot {
 impl QuerySlot {
     /// Spawns one statement and returns immediately.
     fn start(
-        engine: Arc<vala_bifrost_redux::oracle::Oracle>,
+        engine: Arc<bifrost_oracle::oracle::Oracle>,
         tenant: DataTenantId,
         sql: String,
     ) -> Self {
@@ -1664,7 +1661,7 @@ impl QuerySlot {
 ///
 /// Returns the admission, planning, execution, decoding, or terminal failure.
 async fn drive_sql(
-    engine: Arc<vala_bifrost_redux::oracle::Oracle>,
+    engine: Arc<bifrost_oracle::oracle::Oracle>,
     tenant: DataTenantId,
     sql: String,
     fold: &mut ResultFold,
@@ -1676,7 +1673,7 @@ async fn drive_sql(
         tenant,
         wyrd_runtime::permission::PermissionSet::from_iter([permission.clone()]),
     );
-    let context = vala_bifrost_redux::oracle::AuthorizedQueryContext::try_new(
+    let context = bifrost_oracle::oracle::AuthorizedQueryContext::try_new(
         principal,
         tenant,
         RequestId::now_v7(),
@@ -1694,7 +1691,7 @@ async fn drive_sql(
             },
         )
         .await?;
-    let mut decoder = vala_bifrost_redux::oracle::QueryIpcDecoder::new();
+    let mut decoder = bifrost_oracle::oracle::QueryIpcDecoder::new();
     let mut rows = 0;
     let mut terminal = None;
     while let Some(frame) = futures_util::StreamExt::next(&mut stream.frames).await {
@@ -1728,7 +1725,7 @@ async fn drive_sql(
 fn accept_query_terminal(
     terminal: &wyrd_spec::vala::api::QueryTerminalFrame,
     emitted_rows: usize,
-    decoder: &mut vala_bifrost_redux::oracle::QueryIpcDecoder,
+    decoder: &mut bifrost_oracle::oracle::QueryIpcDecoder,
 ) -> Result<usize, JourneyError> {
     terminal.validate()?;
     terminal.validate_emitted_rows(u64::try_from(emitted_rows).unwrap_or(u64::MAX))?;
@@ -1948,13 +1945,13 @@ fn sql_terminal_rejects_failed_output_after_rows() {
         vec![Arc::new(arrow::array::Int64Array::from(vec![1_i64, 2, 3]))],
     )
     .expect("the fixture batch matches its own schema");
-    let (mut encoder, schema_frame) = vala_bifrost_redux::oracle::QueryIpcEncoder::new(&schema)
+    let (mut encoder, schema_frame) = bifrost_oracle::oracle::QueryIpcEncoder::new(&schema)
         .expect("the fixture schema opens an IPC stream");
     let batch_frame = encoder
         .write(&batch)
         .expect("the fixture batch encodes")
         .expect("a nonempty batch produces a wire frame");
-    let mut decoder = vala_bifrost_redux::oracle::QueryIpcDecoder::new();
+    let mut decoder = bifrost_oracle::oracle::QueryIpcDecoder::new();
     decoder
         .accept_schema(&schema_frame.arrow_ipc_schema)
         .expect("the decoder accepts the stream prefix");

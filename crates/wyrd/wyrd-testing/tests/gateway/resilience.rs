@@ -17,11 +17,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use bifrost_oracle::catalog::{TableRef, TenantTableBinding};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use futures_util::StreamExt as _;
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 use wyrd_spec::DataTenantId;

@@ -5,15 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use bifrost_oracle::catalog::BifrostCatalog;
+use bifrost_oracle::cluster::{ClusterRegistry, ClusterTask, RegisteredRole};
+use bifrost_oracle::oracle::Oracle as OracleEngine;
+#[cfg(feature = "test-support")]
+use bifrost_oracle::oracle::OracleRuntimeInspection;
+use bifrost_oracle::oracle::{OracleShutdownReport, RunningQueryRegistry};
+use bifrost_oracle::resources::OracleResources;
 use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::BifrostCatalog;
-use vala_bifrost_redux::cluster::{ClusterRegistry, ClusterTask, RegisteredRole};
-use vala_bifrost_redux::oracle::Oracle as OracleEngine;
-#[cfg(feature = "test-support")]
-use vala_bifrost_redux::oracle::OracleRuntimeInspection;
-use vala_bifrost_redux::oracle::{OracleShutdownReport, RunningQueryRegistry};
-use vala_bifrost_redux::resources::OracleResources;
 
 use super::{OracleBuildInputs, RoleLifecycle, stop_role_task};
 use wyrd_spec::vala::error::BifrostError;
@@ -257,7 +257,7 @@ impl Oracle {
     ///
     /// Returns the registry error when the exact Oracle fence cannot be marked
     /// unready. Local readiness still closes so the process fails closed.
-    pub async fn begin_shutdown(&self) -> Result<(), vala_bifrost_redux::cluster::ClusterError> {
+    pub async fn begin_shutdown(&self) -> Result<(), bifrost_oracle::cluster::ClusterError> {
         self.start_draining();
         self.cluster.deactivate(&self.registered_role).await
     }

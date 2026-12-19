@@ -25,7 +25,7 @@ prereqs=(build:server py:setup ts:install ts:build ts:build:testing)
 lanes=(
   test:bifrost:unit:rust:inner
   test:bifrost:unit:typescript:inner
-  test:bifrost:integration:redux:inner
+  test:bifrost:integration:oracle:inner
   test:bifrost:integration:sql:inner
   test:bifrost:integration:server:inner
   test:bifrost:journey:inner

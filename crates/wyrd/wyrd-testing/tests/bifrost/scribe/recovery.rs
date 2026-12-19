@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, AsArray as _, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
+use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_testing::WyrdTestServer;
 
 use super::support::{

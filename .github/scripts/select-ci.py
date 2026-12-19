@@ -69,7 +69,7 @@ IDENTITY = re.compile(r"^(docker-compose\.yml|tests/fixtures/identity/)")
 BIFROST_ONLY = re.compile(
     r"^(architecture/bifrost-design\.md"
     r"|\.agents/skills/wyrd-advise/references/(olap-serving|iceberg|datafusion|arrow-analytical-interop|analytical-operations-reliability)\.md"
-    r"|crates/vala/vala-bifrost-redux/"
+    r"|crates/vala/bifrost-(storage|ingest|forge|execution|oracle)/"
     r"|crates/shared/wyrd-client/(src/bifrost/|tests/integration/pg_bifrost_e2e\.rs)"
     r"|crates/vala/vala-sql/(src/(queries|row_types)/(forge|oracle|file_list|maintenance|scribe)"
     r"|tests/(oracle_admission|pg_(file_list|forge|maintenance|olap|oracle|stream)))"
@@ -94,7 +94,7 @@ LANGUAGE_PACKAGES = {
     "wyrd-rust-examples",
 }
 # Packages whose ignored Bifrost journeys test:bifrost:gate runs.
-BIFROST_JOURNEY = {"vala-bifrost-redux", "wyrd-client", "wyrd-testing", "wyrd-mcp"}
+BIFROST_JOURNEY = {"bifrost-oracle", "wyrd-client", "wyrd-testing", "wyrd-mcp"}
 # Packages whose ignored gateway journeys test:gateway:gate runs.
 GATEWAY_JOURNEY = {"wyrd-testing", "wyrd-cli", "wyrd-mcp", "wyrd-ai"}
 # Packages whose real-Vault Transit check test:kms:vault runs.

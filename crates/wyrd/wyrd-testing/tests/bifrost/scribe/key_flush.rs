@@ -1,8 +1,8 @@
 //! One tenant/table lives on one shard and flushes on its own triggers.
 
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::geometry::{DEFAULT_GENERATION_MAX_AGE, ScribeGeometry};
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::geometry::{DEFAULT_GENERATION_MAX_AGE, ScribeGeometry};
 use wyrd_testing::WyrdTestServer;
 
 use super::support::{
@@ -113,7 +113,7 @@ fn busy_values(batch: i64) -> Vec<i64> {
 fn buckets(
     server: &WyrdTestServer,
     name: &str,
-) -> Vec<vala_bifrost_redux::scribe::telemetry::ScribeBucketMemorySnapshot> {
+) -> Vec<bifrost_oracle::scribe::telemetry::ScribeBucketMemorySnapshot> {
     let table = TableRef::new(BifrostNamespace::Datasets, name);
     server
         .scribe_inspection_snapshot()

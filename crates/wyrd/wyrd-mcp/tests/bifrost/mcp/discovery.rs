@@ -12,12 +12,12 @@ use crate::connectivity::{McpJourneyError, discover, problem, refusal, structure
 mod pg_tests {
     use super::{McpJourneyError, discover, problem, refusal, structured, transport};
 
+    use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
+    use bifrost_oracle::namespaces::BifrostNamespace;
     use rmcp::ClientServiceExt as _;
     use rmcp::model::{CacheScope, CallToolRequestParams, Tool};
     use rmcp::service::{RoleClient, RunningService};
     use serde_json::{Value as JsonValue, json};
-    use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
-    use vala_bifrost_redux::namespaces::BifrostNamespace;
     use wyrd_client::transport::credential::ResolvedCredential;
     use wyrd_runtime::Permission;
     use wyrd_spec::vala::api::{AlterTableRequest, PhysicalLayoutEdit};

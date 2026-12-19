@@ -5,8 +5,8 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use url::Url;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::config::ClientConfig;
 use wyrd_client::transport::{GrpcConfig, HttpConfig};
 use wyrd_spec::vala::api::BifrostQueryRequest;
@@ -1191,7 +1191,7 @@ async fn acknowledged_rows_survive_stage_pressure_and_restart() {
     let occupant = server
         .state()
         .bifrost_resources()
-        .and_then(vala_bifrost_redux::resources::BifrostRoleResources::forge)
+        .and_then(bifrost_oracle::resources::BifrostRoleResources::forge)
         .expect("the embedded pod hosts Forge")
         .occupy_root_for_test();
     tokio::time::timeout(std::time::Duration::from_mins(1), server.flush_bifrost())
@@ -1440,7 +1440,7 @@ async fn accepted_batch_revision_survives_alteration_and_restart() {
     let tenant = server.data_tenant_id();
     let name = unique_table("accepted_revision");
     let table = register_composite_table(&server, tenant, &name).await;
-    let table_ref = vala_bifrost_redux::catalog::TableRef::new(BifrostNamespace::Datasets, &name);
+    let table_ref = bifrost_oracle::catalog::TableRef::new(BifrostNamespace::Datasets, &name);
     let key = tenant_key(&server, tenant).await;
     let client = endpoint_client(&server, &key);
     let accepted = uuid::Uuid::now_v7();
@@ -1531,7 +1531,7 @@ async fn accepted_batch_revision_survives_alteration_and_restart() {
         rows_by_order,
         std::collections::BTreeMap::from([
             (
-                vala_bifrost_redux::catalog::layout::BIFROST_SORT_ORDER_ID,
+                bifrost_oracle::catalog::layout::BIFROST_SORT_ORDER_ID,
                 COMPOSITE_ROWS as u64
             ),
             (revised, COMPOSITE_ROWS as u64),
@@ -1608,7 +1608,7 @@ async fn mixed_runtime_specifications_preserve_rows_and_pins() {
     let tenant = server.data_tenant_id();
     let name = unique_table("mixed_specs");
     let table = register_composite_table(&server, tenant, &name).await;
-    let table_ref = vala_bifrost_redux::catalog::TableRef::new(BifrostNamespace::Datasets, &name);
+    let table_ref = bifrost_oracle::catalog::TableRef::new(BifrostNamespace::Datasets, &name);
     let key = tenant_key(&server, tenant).await;
     let client = endpoint_client(&server, &key);
     super::support::append_batch(&client, &table, uuid::Uuid::now_v7(), &composite_batch())
@@ -2010,8 +2010,8 @@ async fn learned_layout_evolution_preserves_published_evidence() {
     let server = builder().start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
     let name = unique_table("learned_evolution");
-    let request = |tenant| vala_bifrost_redux::catalog::CreateTableRequest {
-        table: vala_bifrost_redux::catalog::TableRef::new(BifrostNamespace::Datasets, &name),
+    let request = |tenant| bifrost_oracle::catalog::CreateTableRequest {
+        table: bifrost_oracle::catalog::TableRef::new(BifrostNamespace::Datasets, &name),
         user_fields: vec![
             Field::new("value", DataType::Int64, false),
             wyrd_types::variant::variant_field("v", true),

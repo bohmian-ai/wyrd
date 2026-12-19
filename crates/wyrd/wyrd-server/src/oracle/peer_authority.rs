@@ -11,17 +11,15 @@
 //! The digests prove consistency between the context and the body, not origin;
 //! origin is the mTLS cluster identity.
 
-use chrono::{DateTime, Utc};
-use std::fmt;
-use std::sync::Arc;
-use vala_bifrost_redux::oracle::peer::{
+use bifrost_oracle::oracle::peer::{
     AuthorizedStage, OracleStageAuthority, PeerSecurityAudit, PeerSecurityError, PeerTicketClaims,
     PeerTicketVerifier, ReservationBinding, ReservationTicketClaims, StageBinding,
     StageTicketClaims, VerifiedClaimsBytes, reservation_body_digest, stage_body_digest,
 };
-use vala_bifrost_redux::oracle::telemetry::{
-    AnalyticalStageAuthorityOutcome, record_stage_authority,
-};
+use bifrost_oracle::oracle::telemetry::{AnalyticalStageAuthorityOutcome, record_stage_authority};
+use chrono::{DateTime, Utc};
+use std::fmt;
+use std::sync::Arc;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
     BifrostQueryRequest, BifrostSecurityViolationKind, NodeId, PeerContext,
@@ -29,12 +27,12 @@ use wyrd_spec::vala::api::{
 use wyrd_tonic::prost::Message;
 
 /// Hard cap applied before any fragment claims bytes are decoded.
-const MAX_CLAIMS_BYTES: usize = vala_bifrost_redux::oracle::peer::MAX_FRAGMENT_CONTEXT_BYTES;
+const MAX_CLAIMS_BYTES: usize = bifrost_oracle::oracle::peer::MAX_FRAGMENT_CONTEXT_BYTES;
 /// Hard cap applied to reservation claims before decoding.
 const MAX_RESERVATION_CLAIMS_BYTES: usize =
-    vala_bifrost_redux::oracle::peer::MAX_RESERVATION_CONTEXT_BYTES;
+    bifrost_oracle::oracle::peer::MAX_RESERVATION_CONTEXT_BYTES;
 /// Hard cap applied to stage claims before decoding.
-const MAX_STAGE_CLAIMS_BYTES: usize = vala_bifrost_redux::oracle::peer::MAX_STAGE_CONTEXT_BYTES;
+const MAX_STAGE_CLAIMS_BYTES: usize = bifrost_oracle::oracle::peer::MAX_STAGE_CONTEXT_BYTES;
 /// Query envelopes include the bounded public SQL request and its authenticated context.
 const MAX_FORWARD_QUERY_BYTES: usize = 128 * 1024;
 /// Maximum lifetime accepted for a newly presented context.
@@ -52,7 +50,7 @@ pub struct ForwardQueryClaims {
     /// Short envelope acceptance expiry, distinct from the query deadline.
     pub expires_at_ms: i64,
     /// Original verified public caller context without bearer credentials.
-    pub context: vala_bifrost_redux::oracle::AuthorizedQueryContext,
+    pub context: bifrost_oracle::oracle::AuthorizedQueryContext,
     /// Original validated public query request.
     pub request: BifrostQueryRequest,
     /// Exact absolute query deadline, repeated for fail-closed envelope validation.
@@ -516,11 +514,11 @@ fn stage_binding_violation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use vala_bifrost_redux::oracle::peer::{
+    use bifrost_oracle::oracle::peer::{
         PeerSecurityAudit, ReservationOperationV1, StageOperationV1,
     };
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// One captured audit call, where `None` denotes the system chain.
     type AuditCall = (Option<DataTenantId>, BifrostSecurityViolationKind);
@@ -645,7 +643,7 @@ mod tests {
         now: DateTime<Utc>,
     ) -> PeerTicketClaims {
         PeerTicketClaims {
-            protocol_version: vala_bifrost_redux::oracle::dispatcher::PEER_PROTOCOL_VERSION,
+            protocol_version: bifrost_oracle::oracle::dispatcher::PEER_PROTOCOL_VERSION,
             audience: worker.as_uuid().as_bytes().to_vec(),
             worker_fence,
             leader_node_id: uuid::Uuid::from_u128(2).as_bytes().to_vec(),
@@ -1051,7 +1049,7 @@ mod tests {
             tenant_id,
             PermissionSet::from_iter([Permission::bifrost_query_read()]),
         );
-        let context = vala_bifrost_redux::oracle::AuthorizedQueryContext::try_new(
+        let context = bifrost_oracle::oracle::AuthorizedQueryContext::try_new(
             principal,
             tenant_id,
             RequestId::now_v7(),

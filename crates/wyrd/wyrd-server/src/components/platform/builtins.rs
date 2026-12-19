@@ -9,8 +9,8 @@
 
 use std::sync::Arc;
 
-use vala_bifrost_redux::catalog::{BifrostCatalog, BifrostCatalogError};
-use vala_bifrost_redux::tables::{AuditLogTable, DomainTable, builtin_tables};
+use bifrost_oracle::catalog::{BifrostCatalog, BifrostCatalogError};
+use bifrost_oracle::tables::{AuditLogTable, DomainTable, builtin_tables};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_sql::queries::platform::tenants::list_active_tenant_ids;

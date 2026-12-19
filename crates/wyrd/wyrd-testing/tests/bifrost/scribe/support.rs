@@ -5,11 +5,11 @@
 //! and the production Oracle read path. Nothing here builds a parallel topology
 //! or writes a durable row the production path did not produce.
 
+use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::geometry::ScribeGeometry;
+use bifrost_oracle::scribe::telemetry::{ScribeBucketMemorySnapshot, ScribeInspectionSnapshot};
 use object_store::ObjectStoreExt as _;
-use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::geometry::ScribeGeometry;
-use vala_bifrost_redux::scribe::telemetry::{ScribeBucketMemorySnapshot, ScribeInspectionSnapshot};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire};
 use wyrd_testing::WyrdTestServer;
@@ -466,7 +466,7 @@ pub(super) async fn published_rows(
 /// # Panics
 ///
 /// Panics when the queue has not drained inside the case deadline.
-pub(super) async fn await_persistence_drained(scribe: &vala_bifrost_redux::scribe::ScribeImpl) {
+pub(super) async fn await_persistence_drained(scribe: &bifrost_oracle::scribe::ScribeImpl) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     while scribe.persistence_queue_depth_for_test() > 0 {
         assert!(
@@ -606,7 +606,7 @@ pub(super) fn span_batch(values: &[i64]) -> arrow::record_batch::RecordBatch {
             }
         })
         .collect();
-    let (batch, outcome) = vala_bifrost_redux::tables::traces::project_resource_spans(
+    let (batch, outcome) = bifrost_oracle::tables::traces::project_resource_spans(
         &[ResourceSpans {
             resource: Some(Resource {
                 attributes: vec![attribute("service.name", "scribe-journey")],
@@ -675,10 +675,7 @@ pub(super) async fn published_run(
     server: &WyrdTestServer,
     tenant: DataTenantId,
     object_key: &str,
-) -> (
-    vala_bifrost_redux::vortex::SealedRun,
-    tempfile::NamedTempFile,
-) {
+) -> (bifrost_oracle::vortex::SealedRun, tempfile::NamedTempFile) {
     let bytes = server
         .state()
         .bifrost_storage()
@@ -692,7 +689,7 @@ pub(super) async fn published_run(
         .expect("the published object body");
     let copy = tempfile::NamedTempFile::new().expect("the object copy opens");
     std::fs::write(copy.path(), &bytes).expect("the object copy writes");
-    let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), tenant)
+    let run = bifrost_oracle::vortex::SealedRun::open(copy.path(), tenant)
         .expect("the published object is a sealed Vortex object");
     (run, copy)
 }

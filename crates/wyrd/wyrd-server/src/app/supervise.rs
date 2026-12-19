@@ -388,7 +388,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use vala_bifrost_redux::resources::{BifrostResourceHealth, BifrostResourcePoisonReason};
+    use bifrost_oracle::resources::{BifrostResourceHealth, BifrostResourcePoisonReason};
 
     /// Resource poison becomes the first terminal worker result and cancels siblings.
     #[tokio::test]

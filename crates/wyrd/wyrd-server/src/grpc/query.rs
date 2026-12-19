@@ -2,8 +2,8 @@
 
 use std::pin::Pin;
 
+use bifrost_oracle::oracle::OracleQueryStream;
 use futures_util::Stream;
-use vala_bifrost_redux::oracle::OracleQueryStream;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::BifrostError;
@@ -23,7 +23,7 @@ pub(crate) type QueryGrpcStream =
 /// Owns one Oracle stream through terminal completion or synchronous transport drop.
 struct QueryGrpcStreamOwner {
     /// Oracle stream whose admission and renewal guards must be cancelled.
-    query: Option<vala_bifrost_redux::oracle::OracleQueryStream>,
+    query: Option<bifrost_oracle::oracle::OracleQueryStream>,
 }
 
 impl Stream for QueryGrpcStreamOwner {
@@ -99,7 +99,7 @@ async fn caller(
     Ok(Caller {
         data_tenant_id: verified.principal.tenant_id,
         principal: verified.principal,
-        request_id: vala_bifrost_redux::gate::auth::read_or_mint_request_id(metadata),
+        request_id: bifrost_oracle::gate::auth::read_or_mint_request_id(metadata),
         delegation_chain: verified.delegation_chain,
         executed_by: None,
     })
@@ -285,9 +285,9 @@ mod tests {
         BifrostQueryGrpc, BifrostQueryService, insert_request_id, proto, query_status,
         query_stream_response,
     };
+    use bifrost_oracle::oracle::OracleQueryStream;
     use futures_util::StreamExt;
     use http_body_util::BodyExt;
-    use vala_bifrost_redux::oracle::OracleQueryStream;
     use wyrd_spec::vala::BifrostError;
     use wyrd_spec::vala::api::{
         QueryBatchFrame, QuerySchemaFrame, QuerySource, QueryStreamFrame, QueryTerminalFrame,
@@ -306,7 +306,7 @@ mod tests {
         let owner = wyrd_spec::DataTenantId::new_v7();
         let other = wyrd_spec::DataTenantId::new_v7();
         let request_id = wyrd_spec::request_id::RequestId::now_v7();
-        let registry = vala_bifrost_redux::oracle::RunningQueryRegistry::new();
+        let registry = bifrost_oracle::oracle::RunningQueryRegistry::new();
         assert!(
             registry.insert(crate::oracle::lifecycle_service::pg_tests::running_entry(
                 owner,

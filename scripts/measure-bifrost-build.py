@@ -33,7 +33,6 @@ RESULTS = ROOT / "changes/active/bifrost-vortex-nextgen-olap/results/build-timin
 RELEASE_TARGET = ROOT / "target/profiling"  # `bench:build:release --target-dir`
 SAMPLES = 5
 MARKER = "// measure-bifrost-build"
-UNSPLIT = "vala-bifrost-redux"
 SPLIT = ["bifrost-storage", "bifrost-ingest", "bifrost-forge", "bifrost-execution", "bifrost-oracle"]
 COMPILING = re.compile(r"\b(?:Compiling|Checking) (\S+) v")
 RELEASE_ENV = re.compile(r"^effective-env: (\w+)=(.*)$", re.M)
@@ -45,7 +44,7 @@ class Edit:
     """A function-body edit located by its unique signature line."""
 
     anchor: str
-    root: str  # "bifrost" (every detected Bifrost package) or "server"
+    root: str  # "bifrost" (every detected Bifrost package), one Bifrost package name, or "server"
 
 
 @dataclass(frozen=True)
@@ -57,7 +56,7 @@ class Class:
 
 
 ENGINE = Edit("fn siphash24_128(k0: u64, k1: u64, bytes: &[u8]) -> [u64; 2] {", "bifrost")
-SCAN = Edit("fn derived_alloc_err(e: std::collections::TryReserveError) -> DataFusionError {", "bifrost")
+SCAN = Edit("fn derived_alloc_err(e: std::collections::TryReserveError) -> DataFusionError {", "bifrost-execution")
 FUSED = Edit("fn push_arena_slice(arena: &mut Vec<u8>, bytes: &[u8]) -> DataFusionResult<u64> {", "bifrost")
 # Private, non-`#[inline]`, non-generic: separates downstream invalidation from cross-crate inlining.
 NON_INLINE = Edit("fn is_count_rep_layout(desc: &RecordDesc) -> bool {", "bifrost")
@@ -69,8 +68,8 @@ CLASSES = [
     Class("fused_private_edit", FUSED, "streaming_top_k_selects_top_counts_with_secondary_tie_order"),
     Class(
         "oracle_test_only_edit",
-        Edit("fn opened_bits_enforces_wide_floor_at_width_eight() {", "bifrost"),
-        "opened_bits_enforces_wide_floor_at_width_eight",
+        Edit("fn oracle_peer_projection_digest_is_order_sensitive() {", "bifrost-oracle"),
+        "oracle_peer_projection_digest_is_order_sensitive",
     ),
     Class("scribe_private_edit", Edit("fn row_partitions<'a>(", "bifrost"), "bucketing_is_exact_for_both_granularities"),
     Class(
@@ -114,11 +113,10 @@ def run(cmd: list[str], *, check: bool = True, extra_env: dict[str, str] | None 
 
 def detect_packages() -> tuple[str, dict[str, Path]]:
     """Return the layout name and every present Bifrost package with its directory."""
-    candidates = [UNSPLIT, *SPLIT]
-    pkgs = {n: ROOT / "crates/vala" / n for n in candidates if (ROOT / "crates/vala" / n / "Cargo.toml").is_file()}
+    pkgs = {n: ROOT / "crates/vala" / n for n in SPLIT if (ROOT / "crates/vala" / n / "Cargo.toml").is_file()}
     if not pkgs:
         raise SystemExit("no Bifrost package found under crates/vala/")
-    layout = "unsplit" if list(pkgs) == [UNSPLIT] else "split" if sorted(pkgs) == sorted(SPLIT) else "partial"
+    layout = "split" if len(pkgs) == len(SPLIT) else "partial"
     return layout, pkgs
 
 
@@ -128,7 +126,12 @@ class SourceEdit:
     active: list["SourceEdit"] = []
 
     def __init__(self, edit: Edit, pkgs: dict[str, Path]):
-        roots = pkgs if edit.root == "bifrost" else {"wyrd-server": ROOT / "crates/wyrd/wyrd-server"}
+        if edit.root == "bifrost":
+            roots = pkgs
+        elif edit.root in pkgs:
+            roots = {edit.root: pkgs[edit.root]}
+        else:
+            roots = {"wyrd-server": ROOT / "crates/wyrd/wyrd-server"}
         hits = [
             (pkg, path)
             for pkg, crate in roots.items()
@@ -210,7 +213,7 @@ def unit_timings(report: Path) -> dict:
         raise SystemExit(f"{report} carries no UNIT_DATA")
     units = {}
     for u in json.loads(m.group(1)):
-        if u["name"] == UNSPLIT or u["name"] in SPLIT:
+        if u["name"] in SPLIT:
             key = u["name"].replace("-", "_")
         elif u["name"] == "wyrd-server" and '"bin"' in u["target"]:
             key = "wyrd_server_bin"
@@ -399,7 +402,9 @@ def measure(cls: Class, pkgs: dict[str, Path], pkg_args: list[str], target: Path
             write_summary(out, summary)
             continue
         if timing and n == n_samples:
-            shutil.copy2(timing, out / "timings" / f"{cls.name}.html")
+            # Cargo's report carries trailing whitespace; strip it so the evidence passes `git diff --check`.
+            html = "".join(line.rstrip() + "\n" for line in timing.read_text().splitlines())
+            (out / "timings" / f"{cls.name}.html").write_text(html)
             result["timing_html"] = f"timings/{cls.name}.html"
         sample = {"sample": n, "seconds": round(seconds, 3), "recompiled": recompiled,
                   "source_sha256_restored": edit is None or sha256(edit.path.read_bytes()) == edit.sha}

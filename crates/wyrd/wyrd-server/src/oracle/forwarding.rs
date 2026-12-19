@@ -6,15 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use futures_util::StreamExt;
-#[cfg(feature = "test-support")]
-use tokio::sync::watch::{Sender, error::RecvError};
-use vala_bifrost_redux::cluster::BifrostPeerTls;
-use vala_bifrost_redux::cluster::{ClusterRegistry, ClusterSnapshot};
-use vala_bifrost_redux::oracle::{
+use bifrost_oracle::cluster::BifrostPeerTls;
+use bifrost_oracle::cluster::{ClusterRegistry, ClusterSnapshot};
+use bifrost_oracle::oracle::{
     AuthorizedQueryContext, Oracle, OracleConfig, OraclePlanner, OracleQueryStream, ParsedQuery,
     QueryIpcDecoder,
 };
+use futures_util::StreamExt;
+#[cfg(feature = "test-support")]
+use tokio::sync::watch::{Sender, error::RecvError};
 use wyrd_runtime::Permission;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::vala::api::{BifrostQueryRequest, NodeId, PeerContext, QueryClass};
@@ -141,7 +141,7 @@ impl SilentForwardPeer {
 /// selection, envelope construction, fencing, and peer transport stay here, on the
 /// server tier that owns Wyrd auth, tenancy, and audit.
 #[async_trait::async_trait]
-impl vala_bifrost_redux::oracle::OracleQueryDispatch for ReadyOracleForwarder {
+impl bifrost_oracle::oracle::OracleQueryDispatch for ReadyOracleForwarder {
     /// Forwards one authorized SQL request to the selected ready Oracle.
     ///
     /// # Errors

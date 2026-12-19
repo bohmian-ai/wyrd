@@ -8,11 +8,11 @@
 
 use arrow::datatypes::Field;
 use axum::body::Body;
-use vala_bifrost_redux::bulk::BulkLoadRequest;
-use vala_bifrost_redux::catalog::{
+use bifrost_oracle::bulk::BulkLoadRequest;
+use bifrost_oracle::catalog::{
     BifrostCatalogError, CompactionRegistration, TableAlteration, TableRef,
 };
-use vala_bifrost_redux::gate::AuthContext;
+use bifrost_oracle::gate::AuthContext;
 use wyrd_runtime::Permission;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::vala::api::{
@@ -74,7 +74,7 @@ pub async fn register_table(
     )?;
 
     let ns = convert::namespace_from_wire(&body.namespace)?;
-    if ns != vala_bifrost_redux::namespaces::BifrostNamespace::Datasets {
+    if ns != bifrost_oracle::namespaces::BifrostNamespace::Datasets {
         return Err(WyrdError::Validation {
             message: "only bifrost.datasets registrations are caller-owned".to_owned(),
             details: serde_json::json!({ "table": fqn_for_audit }),
@@ -202,7 +202,7 @@ pub async fn describe_table(
 ///
 /// # Cancellation and partial progress
 ///
-/// As [`vala_bifrost_redux::catalog::BifrostCatalog::alter_table`]: the edit
+/// As [`bifrost_oracle::catalog::BifrostCatalog::alter_table`]: the edit
 /// commits or rolls back as one, so a dropped request changes nothing or
 /// leaves the whole edit committed, and a lost response can hide only a
 /// complete commit.
@@ -278,18 +278,18 @@ fn caller_auth_context(caller: &Caller) -> AuthContext {
 /// Header validation (`Content-Type` and `Idempotency-Key`) has already
 /// completed at the HTTP adapter boundary before this function runs. After
 /// resolving the namespace and verifying that the server carries a
-/// [`vala_bifrost_redux::bulk::BulkIngest`] capability, this hands off the
+/// [`bifrost_oracle::bulk::BulkIngest`] capability, this hands off the
 /// generic [`EdgeTimer`] (when present) so `BulkIngest`'s own idle-read
 /// timeout governs the rest of the stream, and delegates authorization,
 /// non-blocking audit staging, streaming Parquet/Vortex writing, and atomic
-/// Iceberg snapshot commit to [`vala_bifrost_redux::bulk::BulkIngest::ingest_stream`].
+/// Iceberg snapshot commit to [`bifrost_oracle::bulk::BulkIngest::ingest_stream`].
 ///
 /// # Errors
 ///
 /// Returns `WYRD_SPEC_400_VALIDATION` for an unknown namespace,
 /// [`wyrd_spec::vala::BifrostError::ScribeRoleUnavailable`] when this server
 /// carries no bulk-load capability, or the mapped [`WyrdError`] produced by
-/// [`vala_bifrost_redux::bulk::BulkIngestError::into_wyrd_error`].
+/// [`bifrost_oracle::bulk::BulkIngestError::into_wyrd_error`].
 #[tracing::instrument(
     name = "bifrost.service.bulk_load",
     level = "debug",
@@ -346,18 +346,18 @@ pub async fn bulk_load_table(
         .and_then(crate::state::Forge::coordinator)
         && let Some(term) = coordinator.held_leader_term()
         && let Ok(table_ident) = vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity::new(
-            vala_bifrost_redux::catalog::BIFROST_CATALOG_NAME,
+            bifrost_oracle::catalog::BIFROST_CATALOG_NAME,
             table.namespace.as_str(),
             table.name.as_str(),
         )
     {
-        let notice = vala_bifrost_redux::forge::ForgeCommitNotice {
-            key: vala_bifrost_redux::forge::ForgeTableKey {
+        let notice = bifrost_oracle::forge::ForgeCommitNotice {
+            key: bifrost_oracle::forge::ForgeTableKey {
                 tenant: caller.data_tenant_id,
                 table: table_ident,
             },
             snapshot_id: receipt.snapshot_id,
-            settings: vala_bifrost_redux::forge::ForgeTableSettings::default(),
+            settings: bifrost_oracle::forge::ForgeTableSettings::default(),
         };
         term.schedule().notify_commit(notice, chrono::Utc::now());
     }
@@ -615,10 +615,7 @@ mod pg_tests {
             .expect("default table describes");
             assert_eq!(
                 default.compaction_target_file_size_bytes,
-                Some(
-                    vala_bifrost_redux::forge::ForgeConfig::default()
-                        .default_target_file_size_bytes
-                ),
+                Some(bifrost_oracle::forge::ForgeConfig::default().default_target_file_size_bytes),
                 "an omitted target stores the deployment default resolved at creation"
             );
         });

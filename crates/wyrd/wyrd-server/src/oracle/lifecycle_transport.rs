@@ -3,10 +3,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bifrost_oracle::cluster::BifrostPeerTls;
+use bifrost_oracle::cluster::ClusterRegistry;
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use vala_bifrost_redux::cluster::BifrostPeerTls;
-use vala_bifrost_redux::cluster::ClusterRegistry;
 use wyrd_spec::vala::api::NodeId;
 use wyrd_spec::vala::api::{
     CancelOracleLifecycleRequest, CancelOracleLifecycleResponse, ListOracleLifecyclesRequest,

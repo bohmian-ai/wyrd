@@ -5,24 +5,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use bifrost_oracle::bulk::BulkIngest;
+use bifrost_oracle::catalog::BifrostCatalog;
+use bifrost_oracle::cluster::BifrostPeerTls;
+use bifrost_oracle::cluster::{ClusterRegistry, ClusterTask, RegisteredRole};
+use bifrost_oracle::forge::Forge as ForgeCoordinator;
+use bifrost_oracle::forge::ForgeWorker;
+use bifrost_oracle::gate::Gate;
+use bifrost_oracle::oracle::Oracle as OracleEngine;
+use bifrost_oracle::oracle::follower::{PhysicalPlanFollower, ScribeTailResolver};
+use bifrost_oracle::oracle::peer::{PeerSecurityAudit, PeerTicketVerifier};
+use bifrost_oracle::oracle::{AuthorizedQueryContext, OracleQueryStream};
+use bifrost_oracle::resources::{BifrostRoleResources, OracleResources, ScribeResources};
+use bifrost_oracle::scribe::ScribeImpl;
+use bifrost_oracle::scribe::tail_rpc::FetchLiveTailService;
 use tokio::sync::Mutex;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::bulk::BulkIngest;
-use vala_bifrost_redux::catalog::BifrostCatalog;
-use vala_bifrost_redux::cluster::BifrostPeerTls;
-use vala_bifrost_redux::cluster::{ClusterRegistry, ClusterTask, RegisteredRole};
-use vala_bifrost_redux::forge::Forge as ForgeCoordinator;
-use vala_bifrost_redux::forge::ForgeWorker;
-use vala_bifrost_redux::gate::Gate;
-use vala_bifrost_redux::oracle::Oracle as OracleEngine;
-use vala_bifrost_redux::oracle::follower::{PhysicalPlanFollower, ScribeTailResolver};
-use vala_bifrost_redux::oracle::peer::{PeerSecurityAudit, PeerTicketVerifier};
-use vala_bifrost_redux::oracle::{AuthorizedQueryContext, OracleQueryStream};
-use vala_bifrost_redux::resources::{BifrostRoleResources, OracleResources, ScribeResources};
-use vala_bifrost_redux::scribe::ScribeImpl;
-use vala_bifrost_redux::scribe::tail_rpc::FetchLiveTailService;
 
 use crate::scribe_outbox::{ScribeOutbox, ServerSpanSink};
 use wyrd_auth_verify::TokenVerifier;
@@ -74,7 +74,7 @@ pub struct BifrostBuildInputs {
     /// Retained so every co-located role shares one pointer-identical object
     /// store and one request ceiling, rather than each role composing its own
     /// view of the same backend.
-    pub bifrost_storage: Arc<vala_bifrost_redux::storage::BifrostStorage>,
+    pub bifrost_storage: Arc<bifrost_oracle::storage::BifrostStorage>,
     /// Shared tenant-qualified Bifrost catalog.
     pub catalog: Arc<BifrostCatalog>,
     /// One root-derived resource graph for every selected local role.
@@ -295,17 +295,17 @@ pub struct ComposedBifrost {
 #[cfg(feature = "test-support")]
 pub struct BifrostTestControls {
     /// Deterministic Forge wall clock.
-    pub forge_clock: vala_bifrost_redux::forge::ForgeClock,
+    pub forge_clock: bifrost_oracle::forge::ForgeClock,
     /// Explicit wake/observation handle for the production Forge scheduler.
-    pub forge_scheduler_trigger: vala_bifrost_redux::forge::ForgeSchedulerTrigger,
+    pub forge_scheduler_trigger: bifrost_oracle::forge::ForgeSchedulerTrigger,
     /// Optional observer of completed Forge worker tasks.
-    pub forge_completion_observer: Option<vala_bifrost_redux::forge::ForgeWorkerCompletionObserver>,
+    pub forge_completion_observer: Option<bifrost_oracle::forge::ForgeWorkerCompletionObserver>,
     /// Optional production Forge configuration override used by focused journeys.
-    pub forge_config: Option<vala_bifrost_redux::forge::ForgeConfig>,
+    pub forge_config: Option<bifrost_oracle::forge::ForgeConfig>,
     /// Optional catalog wrapper used to inject catalog uncertainty.
     pub forge_catalog: Option<Arc<dyn iceberg::Catalog>>,
     /// Optional object-store wrapper used to inject object-store behavior.
-    pub forge_object_store: Option<Arc<dyn vala_bifrost_redux::forge::ForgeObjectStore>>,
+    pub forge_object_store: Option<Arc<dyn bifrost_oracle::forge::ForgeObjectStore>>,
     /// Deterministic delay in the existing Scribe WAL IO lane.
     pub scribe_wal_sync_delay: Duration,
     /// Optional complete override of the production Scribe geometry.
@@ -313,13 +313,13 @@ pub struct BifrostTestControls {
     /// Scaled production journeys need the assembled-object target and the
     /// rotation limits moved together; a validated geometry is the one value
     /// that carries both without introducing a second policy.
-    pub scribe_geometry: Option<vala_bifrost_redux::scribe::geometry::ScribeGeometry>,
+    pub scribe_geometry: Option<bifrost_oracle::scribe::geometry::ScribeGeometry>,
     /// Existing Scribe persistence fault controls.
-    pub scribe_persistence_faults: vala_bifrost_redux::scribe::persistence::PersistenceFaults,
+    pub scribe_persistence_faults: bifrost_oracle::scribe::persistence::PersistenceFaults,
     /// Optional override of the existing Scribe admission configuration.
-    pub scribe_admission: Option<vala_bifrost_redux::scribe::admission::AdmissionConfig>,
+    pub scribe_admission: Option<bifrost_oracle::scribe::admission::AdmissionConfig>,
     /// Optional accelerated role cadence already installed on the shared registry.
-    pub role_timing: Option<vala_bifrost_redux::cluster::RoleTiming>,
+    pub role_timing: Option<bifrost_oracle::cluster::RoleTiming>,
 }
 /// The one monomorphic Bifrost Gate specialization served by this process.
 ///
@@ -778,7 +778,7 @@ impl Scribe {
     ///
     /// Returns the registry error when the exact Scribe fence cannot be marked
     /// unready. Local readiness still closes so the process fails closed.
-    pub async fn begin_shutdown(&self) -> Result<(), vala_bifrost_redux::cluster::ClusterError> {
+    pub async fn begin_shutdown(&self) -> Result<(), bifrost_oracle::cluster::ClusterError> {
         self.start_draining();
         self.cluster.deactivate(&self.registered_role).await
     }
@@ -944,7 +944,7 @@ pub enum QueryStreamFault {
 #[derive(Debug, Default)]
 pub struct QueryStreamProbeCapture {
     /// The probe of the query that claimed this capture.
-    probe: std::sync::Mutex<Option<Arc<vala_bifrost_redux::oracle::QueryResourceProbe>>>,
+    probe: std::sync::Mutex<Option<Arc<bifrost_oracle::oracle::QueryResourceProbe>>>,
     /// Wakes a waiter once the route has bound the probe.
     bound: tokio::sync::Notify,
 }
@@ -952,7 +952,7 @@ pub struct QueryStreamProbeCapture {
 #[cfg(feature = "test-support")]
 impl QueryStreamProbeCapture {
     /// Binds the claiming query's probe and wakes any waiter.
-    pub fn bind(&self, probe: Arc<vala_bifrost_redux::oracle::QueryResourceProbe>) {
+    pub fn bind(&self, probe: Arc<bifrost_oracle::oracle::QueryResourceProbe>) {
         if let Ok(mut current) = self.probe.lock() {
             *current = Some(probe);
         }
@@ -965,7 +965,7 @@ impl QueryStreamProbeCapture {
     /// [`tokio::sync::Notify::notify_waiters`] wakes only already-registered
     /// waiters; observing first would lose a binding that lands in between and
     /// park this caller forever.
-    pub async fn wait_resource_probe(&self) -> Arc<vala_bifrost_redux::oracle::QueryResourceProbe> {
+    pub async fn wait_resource_probe(&self) -> Arc<bifrost_oracle::oracle::QueryResourceProbe> {
         loop {
             let notified = self.bound.notified();
             tokio::pin!(notified);
@@ -991,13 +991,13 @@ pub struct QueryStreamStall {
     /// Wakes a waiter after stream ownership and response-body state drop.
     dropped_notify: tokio::sync::Notify,
     /// Exact lifecycle observation for the query that claimed this stall.
-    resource_probe: std::sync::Mutex<Option<Arc<vala_bifrost_redux::oracle::QueryResourceProbe>>>,
+    resource_probe: std::sync::Mutex<Option<Arc<bifrost_oracle::oracle::QueryResourceProbe>>>,
 }
 
 #[cfg(feature = "test-support")]
 impl QueryStreamStall {
     /// Binds the stall to the existing Oracle query identity before schema emission.
-    pub fn bind_resource_probe(&self, probe: Arc<vala_bifrost_redux::oracle::QueryResourceProbe>) {
+    pub fn bind_resource_probe(&self, probe: Arc<bifrost_oracle::oracle::QueryResourceProbe>) {
         if let Ok(mut current) = self.resource_probe.lock() {
             *current = Some(probe);
         }
@@ -1010,7 +1010,7 @@ impl QueryStreamStall {
     /// Returns an error when the stall has not been claimed or its lock is poisoned.
     pub fn resource_probe(
         &self,
-    ) -> Result<Arc<vala_bifrost_redux::oracle::QueryResourceProbe>, String> {
+    ) -> Result<Arc<bifrost_oracle::oracle::QueryResourceProbe>, String> {
         self.resource_probe
             .lock()
             .map_err(|_| "query resource-probe lock poisoned".to_owned())?
@@ -1168,9 +1168,9 @@ pub struct Forge {
     /// Set only after every supervised Forge task joins before the process deadline.
     supervision_drained: Arc<AtomicBool>,
     /// Coordinator readiness published by the supervised planning loop.
-    coordinator_ready: vala_bifrost_redux::forge::ForgeRoleReadiness,
+    coordinator_ready: bifrost_oracle::forge::ForgeRoleReadiness,
     /// Worker readiness published only after durable recovery completes.
-    worker_ready: vala_bifrost_redux::forge::ForgeRoleReadiness,
+    worker_ready: bifrost_oracle::forge::ForgeRoleReadiness,
 }
 
 impl Forge {
@@ -1188,20 +1188,20 @@ impl Forge {
             shutdown,
             node_id,
             supervision_drained: Arc::new(AtomicBool::new(false)),
-            coordinator_ready: vala_bifrost_redux::forge::ForgeRoleReadiness::detached(),
-            worker_ready: vala_bifrost_redux::forge::ForgeRoleReadiness::detached(),
+            coordinator_ready: bifrost_oracle::forge::ForgeRoleReadiness::detached(),
+            worker_ready: bifrost_oracle::forge::ForgeRoleReadiness::detached(),
         }
     }
 
     /// Returns the handle the supervised coordinator loop publishes into.
     #[must_use]
-    pub fn coordinator_readiness(&self) -> vala_bifrost_redux::forge::ForgeRoleReadiness {
+    pub fn coordinator_readiness(&self) -> bifrost_oracle::forge::ForgeRoleReadiness {
         self.coordinator_ready.clone()
     }
 
     /// Returns the handle the supervised worker loop publishes into.
     #[must_use]
-    pub fn worker_readiness(&self) -> vala_bifrost_redux::forge::ForgeRoleReadiness {
+    pub fn worker_readiness(&self) -> bifrost_oracle::forge::ForgeRoleReadiness {
         self.worker_ready.clone()
     }
 
@@ -1269,9 +1269,9 @@ pub struct Bifrost {
     ///
     /// `None` only for the ownerless unit-test shell, which composes no role and
     /// therefore performs no object I/O at all.
-    storage: Option<Arc<vala_bifrost_redux::storage::BifrostStorage>>,
+    storage: Option<Arc<bifrost_oracle::storage::BifrostStorage>>,
     /// Process-wide encoded-body admission shared by every transport edge.
-    transport: vala_bifrost_redux::limits::BifrostTransportAdmission,
+    transport: bifrost_oracle::limits::BifrostTransportAdmission,
     /// Verifier shared by public Gate work and the private peer service.
     token_verifier: Arc<TokenVerifier>,
     /// Retained forwarder, reachable by the private peer inbound handler.
@@ -1316,7 +1316,7 @@ pub struct Bifrost {
 fn shell_outbox() -> Arc<ScribeOutbox> {
     crate::scribe_outbox::ScribeSink::outbox(
         None,
-        vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+        bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
     )
 }
 
@@ -1338,9 +1338,9 @@ pub(crate) struct BifrostComposition {
     /// process carries a Bifrost catalog.
     pub(crate) bulk_ingest: Option<Arc<BulkIngest>>,
     /// This node's one Bifrost storage owner, shared by every co-located role.
-    pub(crate) bifrost_storage: Arc<vala_bifrost_redux::storage::BifrostStorage>,
+    pub(crate) bifrost_storage: Arc<bifrost_oracle::storage::BifrostStorage>,
     /// Process-wide encoded-body admission shared by every transport edge.
-    pub(crate) transport: vala_bifrost_redux::limits::BifrostTransportAdmission,
+    pub(crate) transport: bifrost_oracle::limits::BifrostTransportAdmission,
     /// Verifier shared by public Gate work and the private peer service.
     pub(crate) token_verifier: Arc<TokenVerifier>,
     /// Canonical ready-Oracle selector and authenticated private forwarder.
@@ -1412,16 +1412,14 @@ impl Bifrost {
         Arc::new(Self {
             storage: None,
             gate: ServerGate::without_scribe(
-                vala_bifrost_redux::gate::auth::ingest_auth_interceptor(Arc::clone(
-                    &token_verifier,
-                )),
-                vala_bifrost_redux::limits::IngestLimits::default(),
+                bifrost_oracle::gate::auth::ingest_auth_interceptor(Arc::clone(&token_verifier)),
+                bifrost_oracle::limits::IngestLimits::default(),
             ),
             scribe: None,
             forge: None,
             oracle: None,
             bulk_ingest: None,
-            transport: vala_bifrost_redux::limits::BifrostTransportAdmission::for_tests(),
+            transport: bifrost_oracle::limits::BifrostTransportAdmission::for_tests(),
             token_verifier,
             query_forwarder: None,
             query_controls: None,
@@ -1450,22 +1448,20 @@ impl Bifrost {
         let bulk_ingest = Some(Arc::new(BulkIngest::new(
             Arc::clone(&catalog),
             Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default()),
-            Arc::clone(&scribe_outbox) as Arc<dyn vala_bifrost_redux::gate::GateAudit>,
-            vala_bifrost_redux::bulk::BulkIngestConfig::default(),
+            Arc::clone(&scribe_outbox) as Arc<dyn bifrost_oracle::gate::GateAudit>,
+            bifrost_oracle::bulk::BulkIngestConfig::default(),
         )));
         Arc::new(Self {
             storage: None,
             gate: ServerGate::without_scribe(
-                vala_bifrost_redux::gate::auth::ingest_auth_interceptor(Arc::clone(
-                    &token_verifier,
-                )),
-                vala_bifrost_redux::limits::IngestLimits::default(),
+                bifrost_oracle::gate::auth::ingest_auth_interceptor(Arc::clone(&token_verifier)),
+                bifrost_oracle::limits::IngestLimits::default(),
             ),
             scribe: None,
             forge: None,
             oracle: None,
             bulk_ingest,
-            transport: vala_bifrost_redux::limits::BifrostTransportAdmission::for_tests(),
+            transport: bifrost_oracle::limits::BifrostTransportAdmission::for_tests(),
             token_verifier,
             query_forwarder: None,
             query_controls: None,
@@ -1583,10 +1579,10 @@ impl Bifrost {
     #[cfg(feature = "test-support")]
     pub async fn query_with_signed_deadline_for_test(
         &self,
-        context: vala_bifrost_redux::oracle::AuthorizedQueryContext,
+        context: bifrost_oracle::oracle::AuthorizedQueryContext,
         request: wyrd_spec::vala::api::BifrostQueryRequest,
         deadline_ms: i64,
-    ) -> Result<vala_bifrost_redux::oracle::OracleQueryStream, wyrd_spec::vala::BifrostError> {
+    ) -> Result<bifrost_oracle::oracle::OracleQueryStream, wyrd_spec::vala::BifrostError> {
         Box::pin(
             self.query_forwarder
                 .as_ref()
@@ -1677,7 +1673,7 @@ impl Bifrost {
     /// request ceiling is shared rather than per-role. Storage has no shutdown
     /// step of its own: the shared owner drops with its last role.
     #[must_use]
-    pub fn bifrost_storage(&self) -> Option<&Arc<vala_bifrost_redux::storage::BifrostStorage>> {
+    pub fn bifrost_storage(&self) -> Option<&Arc<bifrost_oracle::storage::BifrostStorage>> {
         self.storage.as_ref()
     }
 
@@ -1730,7 +1726,7 @@ impl Bifrost {
 
     /// Returns the shared transport admission owner retained by Gate.
     #[must_use]
-    pub fn transport_admission(&self) -> vala_bifrost_redux::limits::BifrostTransportAdmission {
+    pub fn transport_admission(&self) -> bifrost_oracle::limits::BifrostTransportAdmission {
         self.transport.clone()
     }
 
@@ -1739,7 +1735,7 @@ impl Bifrost {
     /// Forge is not a source here: it holds no memory or scratch capability, so
     /// a Forge-only target has no root ledger to report on.
     #[must_use]
-    pub fn resource_health(&self) -> Option<vala_bifrost_redux::resources::BifrostResourceHealth> {
+    pub fn resource_health(&self) -> Option<bifrost_oracle::resources::BifrostResourceHealth> {
         self.scribe
             .as_ref()
             .map(|scribe| scribe.resources.health())
@@ -2174,7 +2170,7 @@ impl AppState {
     /// they share the same test backend.
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub fn bifrost_storage(&self) -> Option<&Arc<vala_bifrost_redux::storage::BifrostStorage>> {
+    pub fn bifrost_storage(&self) -> Option<&Arc<bifrost_oracle::storage::BifrostStorage>> {
         self.bifrost.bifrost_storage()
     }
 
@@ -2218,9 +2214,9 @@ impl AppState {
     #[cfg(feature = "test-support")]
     pub async fn flush_scribe_for_test(
         &self,
-    ) -> Result<(), vala_bifrost_redux::contracts::ScribeError> {
+    ) -> Result<(), bifrost_oracle::contracts::ScribeError> {
         let Some(runtime) = self.bifrost.scribe() else {
-            return Err(vala_bifrost_redux::contracts::ScribeError::Internal {
+            return Err(bifrost_oracle::contracts::ScribeError::Internal {
                 detail: "Scribe is not configured".to_owned(),
             });
         };
@@ -2270,7 +2266,7 @@ impl AppState {
     #[cfg(feature = "test-support")]
     pub fn scribe_inspection_snapshot_for_test(
         &self,
-    ) -> Result<vala_bifrost_redux::scribe::telemetry::ScribeInspectionSnapshot, String> {
+    ) -> Result<bifrost_oracle::scribe::telemetry::ScribeInspectionSnapshot, String> {
         let Some(runtime) = self.bifrost.scribe() else {
             return Err("Scribe is not configured".to_owned());
         };

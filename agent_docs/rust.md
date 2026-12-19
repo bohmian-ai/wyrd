@@ -161,7 +161,7 @@ dependencies, invariants, or one responsibility. Prefer precise owners
 
 ### Recorded exception: Scribe CPU lanes
 
-`vala-bifrost-redux/src/scribe/execution_lanes.rs` runs Scribe's sustained CPU
+`bifrost-ingest/src/scribe/execution_lanes.rs` runs Scribe's sustained CPU
 and WAL work on fixed, named, semaphore-admitted Rayon lanes, because it would
 starve Tokio and `spawn_blocking` is unbounded. Do not copy the pattern; a new
 lane is a design decision recorded in `architecture/bifrost-design.md`.

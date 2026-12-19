@@ -14,11 +14,11 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
+use bifrost_oracle::oracle::{OracleQueryStream, QueryIpcDecoder};
 use futures_util::StreamExt as _;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::oracle::{OracleQueryStream, QueryIpcDecoder};
 use wyrd_queue::json_result::JsonResultBuilder;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
@@ -440,9 +440,9 @@ mod tests {
     use arrow::array::{ArrayRef, BinaryArray, Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Fields, Schema};
     use arrow::record_batch::RecordBatch;
+    use bifrost_oracle::oracle::OracleQueryStream;
     use futures_util::StreamExt as _;
     use tokio_util::sync::CancellationToken;
-    use vala_bifrost_redux::oracle::OracleQueryStream;
     use wyrd_spec::error::WyrdError;
     use wyrd_spec::vala::BifrostError;
     use wyrd_spec::vala::api::{

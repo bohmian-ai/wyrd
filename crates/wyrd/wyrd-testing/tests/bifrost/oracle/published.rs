@@ -11,10 +11,10 @@ use std::time::Duration;
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::catalog::{TableRef, TenantTableBinding};
+use bifrost_oracle::forge::ForgeConfig;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
-use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
-use vala_bifrost_redux::forge::ForgeConfig;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::WyrdClient;
 use wyrd_runtime::Permission;
 use wyrd_server::config::ServerTarget;
@@ -1524,7 +1524,7 @@ async fn prove_late_failures(
     suffix: &impl Display,
     invalid_json: &WyrdProblem,
 ) -> Result<(), JourneyError> {
-    let batch_size = vala_bifrost_redux::resources::ORACLE_BATCH_SIZE as u64;
+    let batch_size = bifrost_oracle::resources::ORACLE_BATCH_SIZE as u64;
     let interactive_rows = i64::try_from(batch_size + 2_000).expect("interactive row count");
     let analytical_cutoff = batch_size * 2;
     let analytical_delivered = analytical_cutoff * 2;
@@ -2567,7 +2567,7 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
         .map(|query| Arc::clone(query.engine()))
         .ok_or("node 1 composes no Oracle")?;
     let context = query_context(tenant)?;
-    let pause = Arc::new(vala_bifrost_redux::oracle::OraclePreparationPause::new(
+    let pause = Arc::new(bifrost_oracle::oracle::OraclePreparationPause::new(
         context.request_id.clone(),
     ));
     // Forge promotes case 1's file on the publication hint; its settlement
@@ -2584,9 +2584,9 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
     .map_err(|_| "published during acquisition: case 1's file was never promoted")??;
     tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
         loop {
-            vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+            bifrost_oracle::catalog::reset_cut_reads_for_test();
             query_ids(&reader, &fqn, None).await?;
-            if vala_bifrost_redux::catalog::reset_cut_reads_for_test() == 0 {
+            if bifrost_oracle::catalog::reset_cut_reads_for_test() == 0 {
                 return Ok::<_, JourneyError>(());
             }
         }
@@ -2611,7 +2611,7 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
     engine.bind_preparation_pause_for_test(None)?;
     published?;
     expect_exact("published during acquisition", ids?, &[1, 2, 3, 11, 12, 13])?;
-    let cut_reads = vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+    let cut_reads = bifrost_oracle::catalog::reset_cut_reads_for_test();
     if cut_reads != 1 {
         return Err(format!(
             "published during acquisition: expected the warm cut to cost no read and \
@@ -2630,7 +2630,7 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
             .await?;
     let drain = tokio::spawn(drained_ids(stream));
     writer_node.flush_bifrost().await?;
-    vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
+    bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
     expect_exact(
         "published after validation",
         drain.await??,
@@ -2664,9 +2664,9 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
     register_table(writer_node, tenant, &unrelated).await?;
     tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
         loop {
-            vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+            bifrost_oracle::catalog::reset_cut_reads_for_test();
             query_ids(&reader, &fqn, None).await?;
-            if vala_bifrost_redux::catalog::reset_cut_reads_for_test() == 0 {
+            if bifrost_oracle::catalog::reset_cut_reads_for_test() == 0 {
                 return Ok::<_, JourneyError>(());
             }
         }
@@ -2675,13 +2675,13 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
     .map_err(|_| "unrelated publication: cut never warmed")??;
     crate::distributed::append_live_row(&writer, &unrelated_fqn, 999, None).await?;
     writer_node.flush_bifrost().await?;
-    vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+    bifrost_oracle::catalog::reset_cut_reads_for_test();
     expect_exact(
         "unrelated-table publication",
         query_ids(&reader, &fqn, None).await?,
         &[1, 2, 3, 11, 12, 13, 21, 22, 23, 31, 32],
     )?;
-    let unrelated_cut_reads = vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+    let unrelated_cut_reads = bifrost_oracle::catalog::reset_cut_reads_for_test();
     if unrelated_cut_reads != 0 {
         return Err(format!(
             "unrelated-table publication evicted or reread the queried table's cut: {unrelated_cut_reads}"
@@ -2781,14 +2781,14 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
     cluster.refresh_oracle_snapshots().await?;
 
     tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
-        vala_bifrost_redux::oracle::reset_physical_template_restores_for_test();
+        bifrost_oracle::oracle::reset_physical_template_restores_for_test();
         loop {
             expect_exact(
                 "warm persisted template",
                 query_ids(&caller, &fqn, None).await?,
                 &[1, 2, 3],
             )?;
-            if vala_bifrost_redux::oracle::reset_physical_template_restores_for_test() > 0 {
+            if bifrost_oracle::oracle::reset_physical_template_restores_for_test() > 0 {
                 return Ok::<_, JourneyError>(());
             }
         }
@@ -2836,9 +2836,9 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
         .ok_or("node 0 composes no Oracle")?;
     tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
         loop {
-            vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+            bifrost_oracle::catalog::reset_cut_reads_for_test();
             query_ids(&caller, &fqn, None).await?;
-            if vala_bifrost_redux::catalog::reset_cut_reads_for_test() == 0 {
+            if bifrost_oracle::catalog::reset_cut_reads_for_test() == 0 {
                 return Ok::<_, JourneyError>(());
             }
         }
@@ -2846,7 +2846,7 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
     .await
     .map_err(|_| "empty newer capture: the cut never stayed cached")??;
     let context = query_context(tenant)?;
-    let pause = Arc::new(vala_bifrost_redux::oracle::OraclePreparationPause::new(
+    let pause = Arc::new(bifrost_oracle::oracle::OraclePreparationPause::new(
         context.request_id.clone(),
     ));
     engine.bind_preparation_pause_for_test(Some(Arc::clone(&pause)))?;
@@ -2869,7 +2869,7 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
     engine.bind_preparation_pause_for_test(None)?;
     published?;
     expect_exact("empty newer capture", ids?, &[1, 2, 3, 4, 5])?;
-    let cut_reads = vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+    let cut_reads = bifrost_oracle::catalog::reset_cut_reads_for_test();
     if cut_reads != 1 {
         return Err(format!(
             "empty newer capture: expected exactly the one repin read, saw {cut_reads}"
@@ -2946,7 +2946,7 @@ async fn prove_unvalidated_captures() -> Result<(), JourneyError> {
         .map(|query| Arc::clone(query.engine()))
         .ok_or("node 1 composes no Oracle")?;
     let context = query_context(tenant)?;
-    let pause = Arc::new(vala_bifrost_redux::oracle::OraclePreparationPause::new(
+    let pause = Arc::new(bifrost_oracle::oracle::OraclePreparationPause::new(
         context.request_id.clone(),
     ));
     engine.bind_preparation_pause_for_test(Some(Arc::clone(&pause)))?;
@@ -2998,7 +2998,7 @@ async fn prove_unvalidated_captures() -> Result<(), JourneyError> {
         return Err("cancelled read: the open query retains no capture".into());
     }
     drop(stream);
-    vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
+    bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
     captures_released(&cluster, "cancelled read").await?;
 
     // A listing failure fails over to the listing-time degrade and leaks

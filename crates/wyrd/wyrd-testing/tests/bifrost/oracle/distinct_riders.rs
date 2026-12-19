@@ -344,7 +344,7 @@ async fn distinct_with_riders_local_sdk_and_declined_shape() {
 ///
 /// Returns cluster, ingest, compaction, SDK, or telemetry errors.
 async fn prove_local_sdk_and_declined_shape() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -531,7 +531,7 @@ async fn distinct_with_riders_peer_cluster_partial_to_final() {
 ///
 /// Returns cluster, ingest, SDK, remote-work, or telemetry errors.
 async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = PeerCluster::start(&[
         ServerTarget::BifrostQuery,
         ServerTarget::BifrostQuery,

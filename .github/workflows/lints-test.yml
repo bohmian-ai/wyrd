@@ -141,7 +141,7 @@ jobs:
 
       - name: Run lanes
         env:
-          RUST_LOG: info,vala_bifrost_redux::oracle=debug,wyrd_server::http::router=debug
+          RUST_LOG: info,bifrost_oracle::oracle=debug,wyrd_server::http::router=debug
           WYRD_TEST_PACKAGES: ${{ needs.changes.outputs.rust_packages }}
           CI_LANES: ${{ matrix.job.lanes }}
         run: |

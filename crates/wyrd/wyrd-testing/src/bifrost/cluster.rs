@@ -5,17 +5,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use bifrost_oracle::catalog::BifrostCatalog;
+use bifrost_oracle::cluster::BifrostPeerTls;
+use bifrost_oracle::cluster::RoleTiming;
+use bifrost_oracle::forge::{ForgeConfig, ForgeWorkerCompletionObserver};
+use bifrost_oracle::resources::SystemResourceSnapshot;
+use bifrost_oracle::scan_sizing::ScanScope;
+use bifrost_oracle::scribe::admission::AdmissionConfig;
 use metrics_exporter_prometheus::PrometheusHandle;
 use sqlx::Row;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::BifrostCatalog;
-use vala_bifrost_redux::cluster::BifrostPeerTls;
-use vala_bifrost_redux::cluster::RoleTiming;
-use vala_bifrost_redux::forge::{ForgeConfig, ForgeWorkerCompletionObserver};
-use vala_bifrost_redux::resources::SystemResourceSnapshot;
-use vala_bifrost_redux::scan_sizing::ScanScope;
-use vala_bifrost_redux::scribe::admission::AdmissionConfig;
 use wyrd_auth::seed::seed_builtin_roles_for_tenant;
 use wyrd_dev_fixtures::pg::PgFixture;
 use wyrd_server::app::metrics::install_recorder;
@@ -112,7 +112,7 @@ pub struct TestOracleResources {
     /// `bifrost.resources.effective_cpu`, which may only lower the observed CPU.
     pub effective_cpu_cap: Option<usize>,
     /// Explicit Scribe worker counts; omitted ones derive from effective CPU.
-    pub scribe_workers: vala_bifrost_redux::resources::ScribeWorkerOverrides,
+    pub scribe_workers: bifrost_oracle::resources::ScribeWorkerOverrides,
 }
 
 /// Concrete role and identity descriptor for one Bifrost pod.
@@ -134,10 +134,10 @@ pub struct BifrostClusterSpec {
     /// Ordered node descriptors with unique stable identities.
     pub nodes: Vec<BifrostNodeSpec>,
     /// Optional projection of the production Scribe rotation inputs for journeys.
-    scribe_geometry_for_test: Option<vala_bifrost_redux::scribe::geometry::ScribeGeometry>,
+    scribe_geometry_for_test: Option<bifrost_oracle::scribe::geometry::ScribeGeometry>,
     /// Optional deterministic controls for the real Scribe publisher.
     scribe_persistence_faults_for_test:
-        Option<vala_bifrost_redux::scribe::persistence::PersistenceFaults>,
+        Option<bifrost_oracle::scribe::persistence::PersistenceFaults>,
     /// Storage I/O bounds every node in this cluster resolves its owner from.
     ///
     /// Carried on the spec rather than applied per start so a restarted node
@@ -172,7 +172,7 @@ impl BifrostClusterSpec {
     #[must_use]
     pub fn with_scribe_geometry_for_test(
         mut self,
-        geometry: vala_bifrost_redux::scribe::geometry::ScribeGeometry,
+        geometry: bifrost_oracle::scribe::geometry::ScribeGeometry,
     ) -> Self {
         self.scribe_geometry_for_test = Some(geometry);
         self
@@ -198,7 +198,7 @@ impl BifrostClusterSpec {
     #[must_use]
     pub fn with_scribe_persistence_faults_for_test(
         mut self,
-        faults: vala_bifrost_redux::scribe::persistence::PersistenceFaults,
+        faults: bifrost_oracle::scribe::persistence::PersistenceFaults,
     ) -> Self {
         self.scribe_persistence_faults_for_test = Some(faults);
         self
@@ -350,19 +350,19 @@ impl BifrostClusterSpec {
     /// Node `n` (zero-based) gets the deterministic identity `n + 1` and
     /// exactly the roles `target` selects, so a topology reads the way a
     /// deployment's pod list does. Every node boots at the Bifrost pod floor —
-    /// [`vala_bifrost_redux::resources::MIN_POD_MEMORY_BYTES`] of memory,
+    /// [`bifrost_oracle::resources::MIN_POD_MEMORY_BYTES`] of memory,
     /// four CPUs, and 4 GiB of scratch — so grants, partition counts, and
     /// spill thresholds are the same numbers on every host rather than a
     /// property of whichever machine ran the journey.
     #[must_use]
     pub fn for_targets(targets: &[ServerTarget]) -> Self {
         let pod_floor = SystemResourceSnapshot {
-            memory_limit_bytes: vala_bifrost_redux::resources::MIN_POD_MEMORY_BYTES,
+            memory_limit_bytes: bifrost_oracle::resources::MIN_POD_MEMORY_BYTES,
             effective_cpu: 4,
             scratch_capacity_bytes: 4 * 1024 * 1024 * 1024,
             scratch_available_bytes: 4 * 1024 * 1024 * 1024,
-            memory_source: vala_bifrost_redux::resources::ResourceSource::Injected,
-            cpu_source: vala_bifrost_redux::resources::ResourceSource::Injected,
+            memory_source: bifrost_oracle::resources::ResourceSource::Injected,
+            cpu_source: bifrost_oracle::resources::ResourceSource::Injected,
         };
         Self {
             nodes: (1_u128..)
@@ -871,10 +871,10 @@ pub struct WyrdTestCluster {
     /// Optional node receiving the deterministic admission override.
     scribe_admission_node: Option<NodeId>,
     /// Optional test-only production rotation projection retained across restarts.
-    scribe_geometry_for_test: Option<vala_bifrost_redux::scribe::geometry::ScribeGeometry>,
+    scribe_geometry_for_test: Option<bifrost_oracle::scribe::geometry::ScribeGeometry>,
     /// Optional test-only persistence controls retained across restarts.
     scribe_persistence_faults_for_test:
-        Option<vala_bifrost_redux::scribe::persistence::PersistenceFaults>,
+        Option<bifrost_oracle::scribe::persistence::PersistenceFaults>,
     /// Storage I/O bounds every node start and restart resolves its owner from.
     storage_io: wyrd_server::config::BifrostStorageIoConfig,
     /// Oracle runtime bounds every node start and restart boots with.
@@ -2095,7 +2095,7 @@ impl WyrdTestCluster {
     /// poisoned and cannot produce a trustworthy snapshot.
     pub fn oracle_resource_snapshots(
         &self,
-    ) -> Result<Vec<vala_bifrost_redux::resources::ResourceSnapshot>, ClusterError> {
+    ) -> Result<Vec<bifrost_oracle::resources::ResourceSnapshot>, ClusterError> {
         self.servers
             .values()
             .flatten()
@@ -2965,8 +2965,8 @@ mod tests {
             effective_cpu: 3,
             scratch_capacity_bytes: 1280 * 1024 * 1024,
             scratch_available_bytes: 1280 * 1024 * 1024,
-            memory_source: vala_bifrost_redux::resources::ResourceSource::Injected,
-            cpu_source: vala_bifrost_redux::resources::ResourceSource::Injected,
+            memory_source: bifrost_oracle::resources::ResourceSource::Injected,
+            cpu_source: bifrost_oracle::resources::ResourceSource::Injected,
         };
         let mut cluster = Box::pin(WyrdTestCluster::start_spec(
             BifrostClusterSpec::one_mixed().with_system_resources(observation),

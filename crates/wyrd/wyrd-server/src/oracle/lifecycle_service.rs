@@ -22,7 +22,7 @@ use wyrd_tonic::wyrd::v1::oracle_lifecycle_service_server::{
 /// Private generated adapter over the process-wide running-query registry.
 pub struct OracleLifecycleGrpc {
     /// Canonical process-wide owner-local active-query registry.
-    registry: Arc<vala_bifrost_redux::oracle::RunningQueryRegistry>,
+    registry: Arc<bifrost_oracle::oracle::RunningQueryRegistry>,
 }
 
 impl OracleLifecycleGrpc {
@@ -36,7 +36,7 @@ impl OracleLifecycleGrpc {
 
     /// Creates a test adapter over a populated registry.
     #[cfg(test)]
-    fn new_for_test(registry: Arc<vala_bifrost_redux::oracle::RunningQueryRegistry>) -> Self {
+    fn new_for_test(registry: Arc<bifrost_oracle::oracle::RunningQueryRegistry>) -> Self {
         Self { registry }
     }
 
@@ -126,11 +126,9 @@ impl OracleLifecycleService for OracleLifecycleGrpc {
 pub(crate) mod pg_tests {
     use std::sync::Arc;
 
+    use bifrost_oracle::cluster::ClusterSnapshot;
+    use bifrost_oracle::oracle::{OracleQueryAttemptCut, RunningQueryEntry, RunningQueryRegistry};
     use chrono::Utc;
-    use vala_bifrost_redux::cluster::ClusterSnapshot;
-    use vala_bifrost_redux::oracle::{
-        OracleQueryAttemptCut, RunningQueryEntry, RunningQueryRegistry,
-    };
     use wyrd_spec::DataTenantId;
     use wyrd_spec::request_id::RequestId;
     use wyrd_spec::vala::api::{

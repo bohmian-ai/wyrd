@@ -992,7 +992,7 @@ mod tests {
         let diagnostics = |id: usize| {
             datafusion_query();
             tracing::info!(
-                target: "vala_bifrost_redux::oracle::profile",
+                target: "bifrost_oracle::oracle::profile",
                 trace_id = id,
                 evidence_status = "complete",
                 "Oracle query work diagnostics"
@@ -1048,15 +1048,15 @@ mod tests {
         let (profile, query) =
             tracing::subscriber::with_default(tracing_subscriber::registry(), || {
                 (
-                    tracing::debug_span!(target: "vala_bifrost_redux::oracle::profile", "profile")
+                    tracing::debug_span!(target: "bifrost_oracle::oracle::profile", "profile")
                         .metadata(),
-                    tracing::info_span!(target: "vala_bifrost_redux::oracle::profile", "query")
+                    tracing::info_span!(target: "bifrost_oracle::oracle::profile", "query")
                         .metadata(),
                 )
             });
         tracing::dispatcher::with_default(&dispatch, || {
             assert!(!tracing::enabled!(
-                target: "vala_bifrost_redux::oracle::profile",
+                target: "bifrost_oracle::oracle::profile",
                 tracing::Level::DEBUG
             ));
             assert!(tracing::enabled!(target: "datafusion", tracing::Level::DEBUG));

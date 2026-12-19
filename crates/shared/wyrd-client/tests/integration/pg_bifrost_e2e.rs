@@ -353,12 +353,12 @@ mod pg_tests {
             IdValueRow::new(3, "three"),
         ];
 
-        vala_bifrost_redux::oracle::reset_physical_template_restores_for_test();
+        bifrost_oracle::oracle::reset_physical_template_restores_for_test();
         for _ in 0..2 {
             assert_eq!(select_id_values(&bifrost, &fqn).await, bulk_rows);
         }
         assert!(
-            vala_bifrost_redux::oracle::reset_physical_template_restores_for_test() > 0,
+            bifrost_oracle::oracle::reset_physical_template_restores_for_test() > 0,
             "the repeated persisted-only query must restore its physical template"
         );
 

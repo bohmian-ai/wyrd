@@ -11,7 +11,7 @@ works. **A lower tier never substitutes for a missing higher one.**
 | Tier | What it drives | Where it lives | Needs |
 |---|---|---|---|
 | 1 — user journey | the real SDK against a real server, client → server → client | `crates/wyrd/wyrd-testing/tests/`, `crates/wyrd/wyrd-mcp/tests/`, `wyrd-client`'s `pg_bifrost_e2e` | Postgres + booted server |
-| 2 — integration | one subsystem against its real dependency, no server | `crates/vala/vala-bifrost-redux/tests/`, `crates/wyrd/wyrd-sql/tests/`, … | usually Postgres |
+| 2 — integration | one subsystem against its real dependency, no server | `crates/vala/bifrost-oracle/tests/`, `crates/wyrd/wyrd-sql/tests/`, … | usually Postgres |
 | 3 — unit | one function or type, in isolation | `src/**/mod tests` | nothing |
 
 Every new user- or agent-facing capability ships a tier-1 journey. Pushing a
@@ -20,15 +20,15 @@ user-observable behavior — especially a negative flow — down to a unit test
 
 ### Why Bifrost has two test crates
 
-`vala-bifrost-redux` is a dependency of `wyrd-server`, which is a dependency of
-`wyrd-testing`. A test inside redux therefore **cannot** boot a server without a
-dependency cycle. And much of what redux asserts — DataFusion physical-plan
+`bifrost-oracle` is a dependency of `wyrd-server`, which is a dependency of
+`wyrd-testing`. A test inside Oracle therefore **cannot** boot a server without a
+dependency cycle. And much of what Oracle asserts — DataFusion physical-plan
 shape, participant cut selection, dispatcher attempt accounting — has no wire
 representation for a journey to observe through a server API. Neither tier can
 absorb the other, so both exist.
 
 **Deciding where a test goes:** does it need a booted server or the SDK? Yes →
-`wyrd-testing`. No → `vala-bifrost-redux`.
+`wyrd-testing`. No → `bifrost-oracle`.
 
 ## Layout
 
@@ -54,7 +54,7 @@ Three rules follow from it:
 2. **One compile per source.** Cargo only auto-discovers `tests/*.rs` at the top
    level, and nothing lives there, so a file cannot become a second target.
    This is enforced by structure, not by discipline — which matters, because
-   discipline previously failed: `vala-bifrost-redux` declared three files as
+   discipline previously failed: `bifrost-oracle` declared three files as
    `[[test]]` targets *and* included them as modules, and 109 tests compiled and
    ran twice on every lane invocation until it was caught.
 3. **Adding a test needs no `Cargo.toml` or `mise.toml` edit.** Lanes select
@@ -119,7 +119,7 @@ and defeats artifact reuse; lint and type-check tasks own their feature policy.
 ```bash
 mise run verify:bifrost                  # complete Bifrost checks + all test tiers
 mise run test:bifrost                    # all Bifrost tests and language surfaces
-mise run test:bifrost:integration:redux  # tier 2: the whole redux crate
+mise run test:bifrost:integration:oracle # tier 2: the five bifrost-* packages + Oracle integration
 mise run test:bifrost:journey            # tier 1: every capability, one DB lifecycle
 mise run test:bifrost:journey:oracle     # tier 1: one capability
 mise run test:bifrost:journey:scribe:production-geometry  # scheduled 512 MiB object qualification
@@ -379,7 +379,7 @@ against this checklist:
 
 - `crates/wyrd/wyrd-testing/tests/README.md` — tier-1 binaries, their modules,
   and how to add a journey.
-- `crates/vala/vala-bifrost-redux/tests/README.md` — the tier-2 rule and its
+- `crates/vala/bifrost-oracle/tests/README.md` — the tier-2 rule and its
   subsystem groups.
 - `AGENTS.md` — the normative taxonomy and verification scope.
 - `benchmarks/README.md` — the benchmark experiments, their records, and

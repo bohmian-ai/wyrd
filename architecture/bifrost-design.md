@@ -118,7 +118,7 @@ normal describe exposes the resolved immutable definition. Preserve existing
 encoding/FPP, tenant overrides, table_version and retained-file semantics.
 
 The column names, types, stable ids, and order are declared once, in
-`vala_bifrost_redux::tables::managed_columns::MANAGED_COLUMNS`; every physical
+`bifrost_storage::tables::managed_columns::MANAGED_COLUMNS`; every physical
 schema and every reserved-name check derives from that declaration.
 `wyrd_ingested_at` comes from the database clock, so it is comparable across
 replicas to within one anchor's monotonic drift, but it is the admission instant, not a commit order, and is not an

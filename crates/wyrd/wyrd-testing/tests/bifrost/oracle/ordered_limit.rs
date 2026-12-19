@@ -10,10 +10,10 @@ use std::sync::Arc;
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::catalog::{TableRef, TenantTableBinding};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::oracle::inspect_persisted_vortex_dict_values;
 use futures_util::TryStreamExt as _;
-use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::oracle::inspect_persisted_vortex_dict_values;
 use wyrd_client::WyrdClient;
 use wyrd_server::config::ServerTarget;
 use wyrd_spec::vala::api::{
@@ -250,7 +250,7 @@ async fn ordered_topk_late_payload_gather_across_overlapping_parts_and_null_orde
 ///
 /// Returns cluster, ingest, compaction, SDK, or telemetry errors.
 async fn prove_ordered_topk_overlapping_parts() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -387,7 +387,7 @@ async fn ordered_topk_single_file_multi_span_late_gather() {
 ///
 /// Returns cluster, ingest, compaction, SDK, or telemetry errors.
 async fn prove_ordered_topk_single_file_multi_span() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -538,7 +538,7 @@ async fn unordered_grouped_limit_completes_locked_group() {
 ///
 /// Returns cluster, ingest, compaction, SDK, or telemetry errors.
 async fn prove_unordered_grouped_limit() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -652,7 +652,7 @@ async fn ordered_topk_and_unordered_limit_peer_cluster_follower() {
 /// Returns cluster, ingest, compaction, SDK, remote-work, or telemetry errors.
 async fn prove_peer_cluster_follower_ordered_topk_and_unordered_limit() -> Result<(), JourneyError>
 {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::for_targets(&[
             ServerTarget::BifrostQuery,

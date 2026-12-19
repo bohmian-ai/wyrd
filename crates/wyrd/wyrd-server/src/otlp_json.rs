@@ -9,16 +9,16 @@
 use std::fmt;
 use std::mem::size_of;
 
+use bifrost_oracle::gate::{IngestError, OtlpWireLimits};
+use bifrost_oracle::tables::logs::log_row_output_bytes;
+use bifrost_oracle::tables::metrics::MetricOutputWidths;
+use bifrost_oracle::tables::traces::SpanOutputWidths;
 #[cfg(test)]
 use serde::Deserialize;
 #[cfg(test)]
 use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 #[cfg(test)]
 use std::borrow::Cow;
-use vala_bifrost_redux::gate::{IngestError, OtlpWireLimits};
-use vala_bifrost_redux::tables::logs::log_row_output_bytes;
-use vala_bifrost_redux::tables::metrics::MetricOutputWidths;
-use vala_bifrost_redux::tables::traces::SpanOutputWidths;
 use wyrd_tonic::otlp::common::v1::{
     AnyValue, ArrayValue, EntityRef, InstrumentationScope, KeyValue, KeyValueList, any_value,
 };
@@ -3149,8 +3149,8 @@ mod tests {
         JsonCursor, JsonDecodePlan, decode_json_exact, preflight_json_syntax, preflight_logs_json,
         preflight_metrics_json, preflight_trace_json,
     };
+    use bifrost_oracle::gate::{IngestError, OtlpWireLimits};
     use serde::Deserialize;
-    use vala_bifrost_redux::gate::{IngestError, OtlpWireLimits};
 
     /// One OTLP JSON preflight under test.
     type Preflight = fn(&[u8], OtlpWireLimits) -> Result<JsonDecodePlan, IngestError>;
@@ -3159,7 +3159,7 @@ mod tests {
     fn small_limits() -> OtlpWireLimits {
         OtlpWireLimits {
             request_bytes: 4096,
-            ..vala_bifrost_redux::limits::OTLP_WIRE_LIMITS
+            ..bifrost_oracle::limits::OTLP_WIRE_LIMITS
         }
     }
 

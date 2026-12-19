@@ -1,6 +1,6 @@
 //! Auth-bound adapters from Gate transports and typed plans into retained Oracle.
 
-use vala_bifrost_redux::oracle::{AuthorizedQueryContext, OracleQueryStream, QueryIpcDecodeError};
+use bifrost_oracle::oracle::{AuthorizedQueryContext, OracleQueryStream, QueryIpcDecodeError};
 use wyrd_runtime::{Action, Permission, PermissionDenyReason, PermissionVerdict, Resource};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::request_id::RequestId;
@@ -222,7 +222,7 @@ pub(crate) enum HttpQueryStream {
         frames: Vec<wyrd_spec::vala::api::QueryStreamFrame>,
         /// Resource probe preserved for test-tier passive capture and stall hooks.
         #[cfg(feature = "test-support")]
-        resource_probe: std::sync::Arc<vala_bifrost_redux::oracle::QueryResourceProbe>,
+        resource_probe: std::sync::Arc<bifrost_oracle::oracle::QueryResourceProbe>,
     },
     /// Stream still has pending frames, carries a late error, or bypassed
     /// eager settling.
@@ -418,7 +418,7 @@ async fn revalidated_http(
 /// Returns `(settled, true)` when the stream reached `Poll::Ready(None)`
 /// within that budget, or `(settled, false)` when more frames remain pending.
 async fn drain_settled_frames(
-    frames: &mut std::pin::Pin<Box<vala_bifrost_redux::oracle::OracleFrameStream>>,
+    frames: &mut std::pin::Pin<Box<bifrost_oracle::oracle::OracleFrameStream>>,
 ) -> (
     Vec<Result<wyrd_spec::vala::api::QueryStreamFrame, wyrd_spec::vala::error::BifrostError>>,
     bool,
@@ -448,8 +448,8 @@ fn wrap_revalidated_stream(
     settled: Vec<
         Result<wyrd_spec::vala::api::QueryStreamFrame, wyrd_spec::vala::error::BifrostError>,
     >,
-    mut frames: std::pin::Pin<Box<vala_bifrost_redux::oracle::OracleFrameStream>>,
-) -> std::pin::Pin<Box<vala_bifrost_redux::oracle::OracleFrameStream>> {
+    mut frames: std::pin::Pin<Box<bifrost_oracle::oracle::OracleFrameStream>>,
+) -> std::pin::Pin<Box<bifrost_oracle::oracle::OracleFrameStream>> {
     Box::pin(async_stream::stream! {
         use futures_util::StreamExt as _;
         for frame in settled {
@@ -584,8 +584,8 @@ pub async fn validate_predicate(
     caller: &Caller,
     request: ValidatePredicateRequest,
 ) -> Result<ValidatePredicateResponse, WyrdError> {
-    use vala_bifrost_redux::catalog::TableRef;
-    use vala_bifrost_redux::tables::{CallsTable, DomainTable, managed_columns};
+    use bifrost_oracle::catalog::TableRef;
+    use bifrost_oracle::tables::{CallsTable, DomainTable, managed_columns};
 
     let audit = QueryAuthority::new(state, caller, "vala.query.validate_predicate", "vala.query");
     audit.admit_capability()?;

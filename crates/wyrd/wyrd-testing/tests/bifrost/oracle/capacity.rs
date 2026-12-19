@@ -18,10 +18,10 @@ use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::oracle::{QueryIpcDecoder, QueryResourceProbe, QueryResourceSnapshot};
+use bifrost_oracle::resources::{ResourceSource, SystemResourceSnapshot};
 use futures_util::StreamExt as _;
 use tokio::task::JoinHandle;
-use vala_bifrost_redux::oracle::{QueryIpcDecoder, QueryResourceProbe, QueryResourceSnapshot};
-use vala_bifrost_redux::resources::{ResourceSource, SystemResourceSnapshot};
 use wyrd_client::Bifrost;
 use wyrd_client::WyrdClient;
 use wyrd_spec::DataTenantId;
@@ -43,7 +43,7 @@ use crate::support::*;
 /// half of which is one query's memory limit. It is an injected observation,
 /// not an OS limit, so this journey bounds what admission *accounts for* and
 /// makes no aggregate physical-memory claim.
-const ORACLE_MEMORY_FLOOR_BYTES: usize = vala_bifrost_redux::resources::MIN_POD_MEMORY_BYTES;
+const ORACLE_MEMORY_FLOOR_BYTES: usize = bifrost_oracle::resources::MIN_POD_MEMORY_BYTES;
 
 /// Effective CPU injected on every Oracle-only node.
 const ORACLE_EFFECTIVE_CPU: usize = 2;
@@ -672,12 +672,11 @@ fn expected_analytical_grant(
         .into());
     }
     let oracle = resources.oracle().ok_or("coordinator composed no Oracle")?;
-    let envelope = oracle.try_acquire_query(
-        vala_bifrost_redux::resources::OracleResourceRequest::for_class(
+    let envelope =
+        oracle.try_acquire_query(bifrost_oracle::resources::OracleResourceRequest::for_class(
             wyrd_spec::vala::api::QueryClass::Analytical,
             8,
-        ),
-    )?;
+        ))?;
     let granted = u64::try_from(envelope.execution().granted_memory_bytes())?;
     drop(envelope);
     Ok(granted)
@@ -773,12 +772,12 @@ async fn seed_fixture_table(
         .state()
         .bifrost_catalog()
         .ok_or("ingest node composed no Bifrost catalog")?;
-    let table_ref = vala_bifrost_redux::catalog::TableRef::new(
-        vala_bifrost_redux::namespaces::BifrostNamespace::Bifrost,
+    let table_ref = bifrost_oracle::catalog::TableRef::new(
+        bifrost_oracle::namespaces::BifrostNamespace::Bifrost,
         table,
     );
     catalog
-        .create_table(vala_bifrost_redux::catalog::CreateTableRequest {
+        .create_table(bifrost_oracle::catalog::CreateTableRequest {
             table: table_ref.clone(),
             user_fields: vec![
                 Field::new("id", DataType::Int64, false),
@@ -800,7 +799,7 @@ async fn seed_fixture_table(
         while start_id < end_id {
             let chunk = INGEST_CHUNK.min(end_id - start_id);
             scribe
-                .ingest_native_for_test(vala_bifrost_redux::scribe::NativeIngressTestFrame {
+                .ingest_native_for_test(bifrost_oracle::scribe::NativeIngressTestFrame {
                     principal: fixture_principal(tenant),
                     table: table_ref.clone(),
                     expected_schema_fingerprint: fingerprint,
@@ -892,7 +891,7 @@ fn fixture_rows_ipc(start_id: i64, rows: i64, groups: i64) -> Result<bytes::Byte
 ///
 /// The 4 GiB pod floor, far enough below its sibling that the two derived
 /// plans cannot coincide.
-const SMALL_ORACLE_MEMORY_BYTES: usize = vala_bifrost_redux::resources::MIN_POD_MEMORY_BYTES;
+const SMALL_ORACLE_MEMORY_BYTES: usize = bifrost_oracle::resources::MIN_POD_MEMORY_BYTES;
 
 /// Memory observation injected on the larger of the two heterogeneous Oracles.
 const LARGE_ORACLE_MEMORY_BYTES: usize = 8 * 1024 * 1024 * 1024;
@@ -1070,7 +1069,7 @@ fn derived_capacities(
             Ok((
                 plan.managed_memory_bytes,
                 plan.effective_cpu,
-                vala_bifrost_redux::resources::oracle_worker_slots(plan)
+                bifrost_oracle::resources::oracle_worker_slots(plan)
                     .map_err(|error| error.to_string())?,
             ))
         })
@@ -1527,7 +1526,7 @@ async fn prove_memory_failure_is_query_local() -> Result<(), JourneyError> {
     let health = server
         .state()
         .bifrost_resources()
-        .and_then(vala_bifrost_redux::resources::BifrostRoleResources::oracle)
+        .and_then(bifrost_oracle::resources::BifrostRoleResources::oracle)
         .ok_or("node hosts no Oracle")?
         .health();
     let reader = client(&server, "memory-failure-reader").await?;

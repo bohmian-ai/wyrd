@@ -8,21 +8,21 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
-use datafusion::error::DataFusionError;
-use futures_util::{Stream, StreamExt};
-use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::oracle::dispatcher::{
+use bifrost_oracle::oracle::dispatcher::{
     AttemptEncoder, DispatchError, EligibleSourceLossCause, LiveFrame, NativeOutputTally,
     OraclePeerTransport, PEER_PROTOCOL_VERSION, WorkerAttemptStream,
 };
-use vala_bifrost_redux::oracle::follower::{
+use bifrost_oracle::oracle::follower::{
     AuthenticatedFollowerContext, FollowerResolutionError, PhysicalPlanFollowerError,
     authenticated_preflight,
 };
-use vala_bifrost_redux::oracle::peer::{
+use bifrost_oracle::oracle::peer::{
     PeerSecurityAudit, PeerTicketClaims, PeerTicketVerifier, ReservationBinding,
     ReservationOperationV1,
 };
+use datafusion::error::DataFusionError;
+use futures_util::{Stream, StreamExt};
+use tokio_util::sync::CancellationToken;
 use wyrd_runtime::resources::Workload;
 use wyrd_spec::vala::api::BifrostSecurityViolationKind;
 use wyrd_spec::vala::api::{ClusterRole, ExecuteFragmentRequest};
@@ -446,9 +446,7 @@ impl ScribeFragmentExecutor {
         // Recomputed last, before any provider or tail I/O: the context names
         // the projection closure the leader intended, and
         // this proves it matches what this Scribe worker actually received.
-        match vala_bifrost_redux::oracle::peer::assignment_authority_digest_for(
-            &request.assignments,
-        ) {
+        match bifrost_oracle::oracle::peer::assignment_authority_digest_for(&request.assignments) {
             Ok(recomputed) if recomputed == claims.assignment_authority_digest => {}
             _ => {
                 tracing::error!("Scribe peer assignment-authority digest mismatch");
@@ -478,7 +476,7 @@ impl ScribeFragmentExecutor {
         // directory.
         let follower = scribe
             .resources()
-            .follower_execution(vala_bifrost_redux::resources::ORACLE_PARTITION_MEMORY_BYTES)
+            .follower_execution(bifrost_oracle::resources::ORACLE_PARTITION_MEMORY_BYTES)
             .map_err(|error| {
                 tracing::error!(%error, "Scribe follower execution could not be built");
                 DispatchError::Terminal
@@ -558,7 +556,7 @@ impl OraclePeerTransport for ScribeFragmentExecutor {
         _request: wyrd_spec::vala::api::ReserveNodeSlotsRequest,
     ) -> Result<
         Result<
-            vala_bifrost_redux::oracle::dispatcher::ParticipantGrant,
+            bifrost_oracle::oracle::dispatcher::ParticipantGrant,
             wyrd_spec::vala::api::ReservationRejected,
         >,
         DispatchError,
@@ -822,9 +820,9 @@ fn scribe_start_error(error: &PhysicalPlanFollowerError) -> DispatchError {
 /// a local fault rather than loss of a remote source: it is terminal at any
 /// row. Stale-object and tenant-invariant failures keep their own classes.
 fn scribe_stream_error(error: &DataFusionError) -> DispatchError {
-    if vala_bifrost_redux::oracle::is_stale_iceberg_object_error(error) {
+    if bifrost_oracle::oracle::is_stale_iceberg_object_error(error) {
         DispatchError::StaleObject
-    } else if vala_bifrost_redux::oracle::is_tenant_invariant_error(error) {
+    } else if bifrost_oracle::oracle::is_tenant_invariant_error(error) {
         DispatchError::TenantInvariant
     } else {
         DispatchError::Terminal

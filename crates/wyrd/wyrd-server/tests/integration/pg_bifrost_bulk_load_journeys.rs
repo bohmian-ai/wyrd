@@ -31,6 +31,13 @@ use arrow::ipc::CompressionType;
 use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
+use bifrost_oracle::bulk::{
+    BulkCommitFaultHook, BulkIngest, BulkIngestConfig, BulkIngestError, BulkLoadRequest,
+};
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::forge::ForgeWorkerCompletionObserver;
+use bifrost_oracle::gate::{AuthContext, GateAudit};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use bytes::Bytes;
 use datafusion::execution::memory_pool::UnboundedMemoryPool;
 use futures_util::stream;
@@ -39,13 +46,6 @@ use iceberg::{Catalog, Namespace, NamespaceIdent, TableCommit, TableCreation, Ta
 use reqwest::header::CONTENT_TYPE;
 use tokio::sync::Barrier;
 use uuid::Uuid;
-use vala_bifrost_redux::bulk::{
-    BulkCommitFaultHook, BulkIngest, BulkIngestConfig, BulkIngestError, BulkLoadRequest,
-};
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::forge::ForgeWorkerCompletionObserver;
-use vala_bifrost_redux::gate::{AuthContext, GateAudit};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::WyrdClient;
 use wyrd_client::bifrost::{Bifrost, BifrostOptions, BulkLoadOptions, TableConfig};
 use wyrd_client::config::ClientConfig;
@@ -2045,7 +2045,7 @@ fn assert_vortex_files_internally_sorted(paths: &[PathBuf]) -> u64 {
     let mut total_rows: u64 = 0;
 
     for path in paths {
-        let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
+        let run = bifrost_oracle::vortex::SealedRun::open_recovered(path)
             .expect("open committed bulk Vortex file");
         let mut keys: Vec<(i64, i64)> = Vec::new();
         for batch in run.into_batches(None, 2_048).expect("plan Vortex scan") {
@@ -2192,9 +2192,9 @@ async fn assert_committed_iceberg_sort_order(table: &Table, expected_files: &[Pa
 /// unsorted, or the committed Iceberg `SortOrder` metadata disagrees.
 #[tokio::test]
 async fn bulk_load_physical_sort_order_and_strict_file_disjointness() {
+    use bifrost_oracle::catalog::TenantTableBinding;
     use iceberg::spec::TableProperties;
     use iceberg::transaction::{ApplyTransactionAction as _, Transaction};
-    use vala_bifrost_redux::catalog::TenantTableBinding;
 
     let server = WyrdTestServer::start_bound()
         .await
@@ -2716,7 +2716,7 @@ async fn r3_front_coded_sdk_projection_predicates_and_order() {
     assert!(!files.is_empty(), "bulk_load wrote Vortex files");
     let mut category_dict_front_coded_flags = Vec::new();
     for path in &files {
-        let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
+        let run = bifrost_oracle::vortex::SealedRun::open_recovered(path)
             .expect("open committed Vortex file");
         let stored_schema = run.stored_schema().expect("read stored Vortex schema");
         let category_idx = stored_schema
@@ -2913,10 +2913,10 @@ async fn r3_front_coded_sdk_projection_predicates_and_order() {
 /// not reclaimed after delete-retry.
 #[tokio::test]
 async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
+    use bifrost_oracle::catalog::BifrostCatalog;
+    use bifrost_oracle::forge::ForgeConfig;
+    use bifrost_oracle::storage::BifrostStorage;
     use secrecy::ExposeSecret as _;
-    use vala_bifrost_redux::catalog::BifrostCatalog;
-    use vala_bifrost_redux::forge::ForgeConfig;
-    use vala_bifrost_redux::storage::BifrostStorage;
     use vala_sql::queries::oracle_reader_authority::BifrostTableMaintenanceAuthority;
     use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
 
@@ -3057,7 +3057,7 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
                 .table_uid
                 .try_into()
                 .expect("table_uid is 16 bytes"),
-            catalog_name: vala_bifrost_redux::catalog::BIFROST_CATALOG_NAME.to_owned(),
+            catalog_name: bifrost_oracle::catalog::BIFROST_CATALOG_NAME.to_owned(),
             namespace_name: ns.to_owned(),
             table_name: name.to_owned(),
         })
@@ -3205,10 +3205,10 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         .await
         .expect("inspect BifrostCatalog"),
     );
-    let table_binding = vala_bifrost_redux::catalog::TenantTableBinding::resolve((
+    let table_binding = bifrost_oracle::catalog::TenantTableBinding::resolve((
         tenant_id,
-        vala_bifrost_redux::catalog::TableRef::new(
-            vala_bifrost_redux::namespaces::BifrostNamespace::Datasets,
+        bifrost_oracle::catalog::TableRef::new(
+            bifrost_oracle::namespaces::BifrostNamespace::Datasets,
             name.to_owned(),
         ),
     ))
@@ -3529,8 +3529,8 @@ async fn query_exact_basic_rows(bifrost: &Bifrost, fqn: &str) -> Vec<(i64, Strin
 ///
 /// Panics if catalog loading or manifest reading fails.
 async fn load_iceberg_snapshot_file_sets(
-    catalog: &vala_bifrost_redux::catalog::BifrostCatalog,
-    binding: &vala_bifrost_redux::catalog::TenantTableBinding,
+    catalog: &bifrost_oracle::catalog::BifrostCatalog,
+    binding: &bifrost_oracle::catalog::TenantTableBinding,
 ) -> (Vec<String>, Vec<String>) {
     let table = catalog
         .iceberg_catalog()

@@ -207,7 +207,7 @@ async fn two_pass_topk_complete_domain_multi_file_and_singleton_tie() {
 ///
 /// Returns cluster, ingest, compaction, SDK, or telemetry errors.
 async fn prove_complete_domain_and_singleton_tie() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -376,7 +376,7 @@ async fn two_pass_topk_split_worker_peer_cluster_declines_and_wins_globally() {
 ///
 /// Returns cluster, ingest, SDK, remote-work, or telemetry errors.
 async fn prove_split_worker_peer_cluster_decline() -> Result<(), JourneyError> {
-    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let _work_diag = bifrost_oracle::oracle::enable_work_diagnostics_for_test().await;
     let cluster = PeerCluster::start(&[
         ServerTarget::BifrostQuery,
         ServerTarget::BifrostQuery,

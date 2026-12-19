@@ -9,8 +9,8 @@
 
 use std::sync::Arc;
 
-use vala_bifrost_redux::scan_sizing::ScanScope;
-use vala_bifrost_redux::scribe::tail_rpc::{FetchLiveTailService, TailReadError};
+use bifrost_oracle::scan_sizing::ScanScope;
+use bifrost_oracle::scribe::tail_rpc::{FetchLiveTailService, TailReadError};
 use wyrd_tonic::private_conversion::PrivateConversionError;
 use wyrd_tonic::tonic::{Request, Response, Status};
 use wyrd_tonic::wyrd::v1::scribe_tail_service_server::{
@@ -157,7 +157,7 @@ fn tail_status(error: TailReadError) -> Status {
 mod tests {
     use wyrd_tonic::tonic::Code;
 
-    use vala_bifrost_redux::scribe::tail_rpc::TailReadError;
+    use bifrost_oracle::scribe::tail_rpc::TailReadError;
 
     use super::tail_status;
 

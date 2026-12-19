@@ -16,6 +16,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,8 +28,6 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::FmtSpan;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 use wyrd_dev_fixtures::pg::PgFixture;
@@ -4180,10 +4180,10 @@ async fn replica_with_fixture_catalog(
         LocalSigner::new(root).expect("local signer creates"),
     ));
     let bifrost_storage = Arc::new(
-        vala_bifrost_redux::storage::BifrostStorage::new(
+        bifrost_oracle::storage::BifrostStorage::new(
             storage.backend_config(),
-            vala_bifrost_redux::storage::BifrostStoragePolicy::resolve(
-                vala_bifrost_redux::storage::BifrostStorageConfig::default(),
+            bifrost_oracle::storage::BifrostStoragePolicy::resolve(
+                bifrost_oracle::storage::BifrostStorageConfig::default(),
                 u64::from(u32::MAX),
                 false,
             )
@@ -4192,7 +4192,7 @@ async fn replica_with_fixture_catalog(
         .expect("the local Bifrost store builds"),
     );
     let catalog = Arc::new(
-        vala_bifrost_redux::catalog::BifrostCatalog::new(
+        bifrost_oracle::catalog::BifrostCatalog::new(
             secrecy::ExposeSecret::expose_secret(fixture.catalog_dsn()),
             bifrost_storage,
             fixture.vala_postgres().clone(),
@@ -4315,7 +4315,7 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
     catalog
         .ensure_builtin(
             tenant,
-            vala_bifrost_redux::tables::builtin_table("gateway", "calls").expect("built-in table"),
+            bifrost_oracle::tables::builtin_table("gateway", "calls").expect("built-in table"),
             wyrd_spec::auth::Attribution::unresolved(),
         )
         .await
@@ -4631,7 +4631,7 @@ async fn gateway_selected_speech_persists_one_retrievable_object() {
     catalog
         .ensure_builtin(
             tenant,
-            vala_bifrost_redux::tables::builtin_table("gateway", "calls").expect("built-in table"),
+            bifrost_oracle::tables::builtin_table("gateway", "calls").expect("built-in table"),
             wyrd_spec::auth::Attribution::unresolved(),
         )
         .await

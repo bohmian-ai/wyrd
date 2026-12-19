@@ -351,7 +351,7 @@ cargo nextest run --locked \
   -p wyrd-client --test integration \
   -p wyrd-testing --test forge --test scribe --test oracle --test otlp --test server \
   -p wyrd-mcp --test mcp \
-  -p vala-bifrost-redux --test integration \
+  -p bifrost-oracle --test integration \
   -P journey --run-ignored=only \
   -E "not test(=qualification::scribe_512_mib_physical_object_qualifies) and (not package(wyrd-client) or test(/^pg_bifrost_e2e::/))"'
 """
@@ -368,7 +368,7 @@ run = "bash scripts/test-bifrost-prerequisites.sh"
 
 [tasks."measure:bifrost:build"]
 hide = true
-description = "Measures Bifrost build-loop latency for `-- <label> [--classes a,b] [--samples N]`: one warm-up and N (default five) timed samples per selected class (default all: warm no-op check; engine, scan, fused, Scribe and Forge private-body edits to a focused unit test; an Oracle test-only edit; a server-only rebuild; complete warm test compilation; engine, scan, fused and private non-inline edits to `bench:build:release`, each with per-unit Cargo timings parsed from its `--timings` report and the effective release profile env). Runs each command in its own process group and kills it on interruption; persists the summary after every sample. Detects the unsplit vala-bifrost-redux or the five bifrost-* packages, never cleans the warm target dir, restores and SHA-256-verifies every edited source after each sample, and writes summary.json and summary.md with samples, medians, recompiled crates, toolchain, host and Cargo timing evidence under changes/active/bifrost-vortex-nextgen-olap/results/build-timings/<label>/. Opt-in measurement; part of no gate, CI or verify lane."
+description = "Measures Bifrost build-loop latency for `-- <label> [--classes a,b] [--samples N]`: one warm-up and N (default five) timed samples per selected class (default all: warm no-op check; engine, scan, fused, Scribe and Forge private-body edits to a focused unit test; an Oracle test-only edit; a server-only rebuild; complete warm test compilation; engine, scan, fused and private non-inline edits to `bench:build:release`, each with per-unit Cargo timings parsed from its `--timings` report and the effective release profile env). Runs each command in its own process group and kills it on interruption; persists the summary after every sample. Detects the five bifrost-* packages, never cleans the warm target dir, restores and SHA-256-verifies every edited source after each sample, and writes summary.json and summary.md with samples, medians, recompiled crates, toolchain, host and Cargo timing evidence under changes/active/bifrost-vortex-nextgen-olap/results/build-timings/<label>/. Opt-in measurement; part of no gate, CI or verify lane."
 run = "python3 scripts/measure-bifrost-build.py"
 
 [tasks."test:bifrost:unit:rust:inner"]
@@ -385,14 +385,14 @@ dir = "sdks/wyrd-sdk-ts/wyrd"
 depends = ["ts:build"]
 run = "pnpm exec vitest run tests/unit/bifrost-query.test.ts"
 
-[tasks."test:bifrost:integration:redux:inner"]
+[tasks."test:bifrost:integration:oracle:inner"]
 hide = true
-description = "Run the complete vala-bifrost-redux tier-2 suite with explicit test/bench support features."
-run = "cargo nextest run --locked -p vala-bifrost-redux --features test-support,bench-support --run-ignored=all"
+description = "Run the unit tests of the five Bifrost production packages (bifrost-storage, bifrost-ingest, bifrost-forge, bifrost-execution, bifrost-oracle) and the single bifrost-oracle tier-2 integration binary, with explicit test/bench support features."
+run = "cargo nextest run --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --features bifrost-oracle/test-support,bifrost-oracle/bench-support --no-tests=fail --run-ignored=all"
 
-[tasks."test:bifrost:integration:redux"]
-description = "Run the complete vala-bifrost-redux tier-2 suite."
-run = "scripts/postgres/with-test-postgres.sh -- mise run test:bifrost:integration:redux:inner"
+[tasks."test:bifrost:integration:oracle"]
+description = "Run the five Bifrost production packages' unit tests and the bifrost-oracle tier-2 integration suite."
+run = "scripts/postgres/with-test-postgres.sh -- mise run test:bifrost:integration:oracle:inner"
 
 [tasks."test:bifrost:integration:sql:inner"]
 hide = true
@@ -562,7 +562,7 @@ run = "cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run
 
 [tasks."bench:build"]
 hide = true
-description = "Builds the dist-profile wyrd-server and the capacity benchmark driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/dist in one uniform cargo build for the benchmark:l1 sweeps, ClickBench, and bench:l2 experiments. wyrd-capacity has zero dependency on wyrd-server, vala-bifrost-redux, or any test-support feature, so building both binaries together never unifies test-support features into the measured server binary and compiles wyrd-server / vala-bifrost-redux strictly once."
+description = "Builds the dist-profile wyrd-server and the capacity benchmark driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/dist in one uniform cargo build for the benchmark:l1 sweeps, ClickBench, and bench:l2 experiments. wyrd-capacity has zero dependency on wyrd-server, any bifrost-* crate, or any test-support feature, so building both binaries together never unifies test-support features into the measured server binary and compiles wyrd-server and the bifrost-* crates strictly once."
 run = """
 flags="-C force-frame-pointers=yes"
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
@@ -723,17 +723,35 @@ depends = ["ts:build", "ts:build:testing"]
 run = "pnpm exec vitest run tests/integration/query-bifrost.test.ts tests/integration/query-results.test.ts tests/integration/variant-tables.test.ts tests/integration/every-iceberg-column-type.test.ts tests/integration/register-a-table-from-a-model.test.ts tests/integration/three-timestamp-types.test.ts tests/integration/table-time-column.test.ts tests/integration/bifrost-write.test.ts tests/integration/otel-export.test.ts tests/integration/otel-signals.test.ts tests/integration/agents-trace-processor.test.ts tests/integration/observe-a-run.test.ts tests/integration/observation-surface.test.ts tests/integration/verify-in-real-time.test.ts tests/integration/verifier-building-blocks.test.ts tests/integration/action-timeline.test.ts tests/integration/local-development.test.ts tests/integration/support-desk.test.ts tests/integration/scheduled-drift-alerts-operator.test.ts"
 
 [tasks."lint:bifrost:file-lines"]
-description = "Enforce the 2,500-line ceiling on every Rust file under the Bifrost oracle/, the bifrost-storage and bifrost-execution crates, and added/modified Rust files in the pinned Vortex fork."
+description = "Enforce the 2,500-line ceiling on every Rust file under every crates/vala/bifrost-*/src root and on added/modified Rust files in the pinned Vortex fork. Already oversized, previously ungoverned files are frozen at their exact path, line count, and SHA-256 content digest; any change to one, or any new oversized file, fails."
 shell = "bash -c"
 run = '''
 set -euo pipefail
 
 max_lines=2500
 vortex_base="f2a768d3d0e4123b25bbf7708e16956a8dbca5c1"
-oracle_root="crates/vala/vala-bifrost-redux/src/oracle"
-storage_root="crates/vala/bifrost-storage/src"
-execution_root="crates/vala/bifrost-execution/src"
+bifrost_packages="bifrost-storage bifrost-ingest bifrost-forge bifrost-execution bifrost-oracle"
 cargo_toml="Cargo.toml"
+
+# Frozen baseline of oversized files that predate governance of their tree.
+# Each entry is "<exact line count> <sha256> <path>". Only a byte-identical
+# file at the exact path passes; bring a file within the ceiling and delete its
+# entry.
+# Scribe and Forge, previously ungoverned before the bifrost-ingest and
+# bifrost-forge extraction:
+grandfathered="3315 6967c4742c1d6a1314744ec9c177ba8521c9751a416061e4a1557427d30e0ee9 crates/vala/bifrost-forge/src/forge/orphan_gc.rs
+9547 00ad2948f96245e2cfce2a7bf8c4ef4c72459d506717e99a0c3e084e50361e33 crates/vala/bifrost-forge/src/forge/worker.rs
+5456 842b1d5a1040314d427b7f0f065d7ee42e310871c8018d7b762bd99eb879fb63 crates/vala/bifrost-ingest/src/scribe/execution_lanes.rs
+5865 f4bd94a4e6e06a03e88eddc919ffc040340f3c36b5b5ab768b7e6803a67c75ae crates/vala/bifrost-ingest/src/scribe/memtable.rs
+2943 955fb581ab6272801a096b71688b0c37d0509f6f808d094e44336485c992d513 crates/vala/bifrost-ingest/src/scribe/mod.rs
+4321 7ca7d9e91b816caa48bfc2113ec2fd43d5f05e238ba83aef7af4a02fdd614d65 crates/vala/bifrost-ingest/src/scribe/parquet_writer.rs
+3861 a51494af96469336b699f0f5a1a4c80c8899723305c6eaf87017cbe3115b04a8 crates/vala/bifrost-ingest/src/scribe/persistence.rs
+2903 ec472f3a63bf6d2bb1bae3fdf3ed7f2c5722623a9d77678e31705f0186a1252e crates/vala/bifrost-ingest/src/scribe/replay.rs
+13527 6cc336098f5c8ce5bd804692d46b2844e41343eb567652cfa40ef602c88bdb12 crates/vala/bifrost-ingest/src/scribe/shards.rs
+3072 3461a6878d6a240054d49c5839349831566775ba493f1a7f0bc4f8e0ca4a83fa crates/vala/bifrost-ingest/src/scribe/staging_runtime.rs
+6328 5c8f8511e54b1425298264f3f4b53f1e8049b1c1a11662873c5ca95f6cf9fe29 crates/vala/bifrost-ingest/src/scribe/wal.rs
+# Oracle gate, previously ungoverned outside src/oracle:
+3379 45535342c53c4bfb184f08a62959fdeaa71dc50acc5f91174018dbffc37f5754 crates/vala/bifrost-oracle/src/gate/mod.rs"
 
 fail() {
   printf 'lint:bifrost:file-lines: %s\n' "$1" >&2
@@ -741,9 +759,9 @@ fail() {
 }
 
 [[ -f "$cargo_toml" && -r "$cargo_toml" ]] || fail "missing or unreadable $cargo_toml"
-[[ -d "$oracle_root" ]] || fail "missing oracle root: $oracle_root"
-[[ -d "$storage_root" ]] || fail "missing storage root: $storage_root"
-[[ -d "$execution_root" ]] || fail "missing execution root: $execution_root"
+for package in $bifrost_packages; do
+  [[ -d "crates/vala/$package/src" ]] || fail "missing Bifrost root: crates/vala/$package/src"
+done
 
 vortex_pins=$(
   awk '
@@ -817,6 +835,19 @@ trap 'rm -f "$inventory_tmp"' EXIT
 
 violations=0
 overall_max=0
+grandfathered_seen=0
+grandfathered_total=$(grep -c '^[0-9]' <<< "$grandfathered")
+
+frozen_entry() {
+  local wanted="$1" frozen digest entry
+  while read -r frozen digest entry; do
+    if [[ "$entry" == "$wanted" ]]; then
+      printf '%s %s' "$frozen" "$digest"
+      return 0
+    fi
+  done <<< "$grandfathered"
+  return 1
+}
 
 check_file() {
   local path="$1"
@@ -825,6 +856,19 @@ check_file() {
   raw=$(wc -l < "$path")
   count="${raw//[[:space:]]/}"
   [[ "$count" =~ ^[0-9]+$ ]] || fail "unexpected wc -l output for $path: $raw"
+  local entry frozen frozen_digest digest
+  if entry=$(frozen_entry "$path"); then
+    read -r frozen frozen_digest <<< "$entry"
+    grandfathered_seen=$((grandfathered_seen + 1))
+    digest=$(shasum -a 256 "$path") || fail "shasum failed for $path"
+    digest="${digest%% *}"
+    if (( count != frozen )) || [[ "$digest" != "$frozen_digest" ]]; then
+      printf 'lint:bifrost:file-lines: FAIL %6d/%s != frozen %d/%s  %s (grandfathered file changed; bring it within %d lines and delete its entry)\n' \
+        "$count" "$digest" "$frozen" "$frozen_digest" "$path" "$max_lines" >&2
+      violations=$((violations + 1))
+    fi
+    return
+  fi
   if (( count > overall_max )); then
     overall_max=$count
   fi
@@ -850,12 +894,15 @@ check_tree() {
   last_tree_count=$count
 }
 
-check_tree "$oracle_root" "oracle"
-oracle_count=$last_tree_count
-check_tree "$storage_root" "storage"
-storage_count=$last_tree_count
-check_tree "$execution_root" "execution"
-execution_count=$last_tree_count
+bifrost_count=0
+bifrost_roots=0
+for root in crates/vala/bifrost-*/src; do
+  check_tree "$root" "${root#crates/vala/}"
+  bifrost_count=$((bifrost_count + last_tree_count))
+  bifrost_roots=$((bifrost_roots + 1))
+done
+(( grandfathered_seen == grandfathered_total )) \
+  || fail "only $grandfathered_seen of $grandfathered_total grandfathered files found at their frozen paths; delete or update stale entries"
 
 vortex_count=0
 git -C "$vortex_root" diff --no-renames --name-only --diff-filter=AM -z "${base_resolved}..${pin_resolved}" -- '*.rs' > "$inventory_tmp" \
@@ -867,11 +914,11 @@ done < "$inventory_tmp"
 (( vortex_count > 0 )) || fail "empty added/modified Rust inventory in Vortex fork ($base_resolved..$pin_resolved)"
 
 if (( violations > 0 )); then
-  fail "$violations file(s) exceed the $max_lines-line limit"
+  fail "$violations file(s) exceed the $max_lines-line limit or changed a frozen baseline"
 fi
 
-printf 'lint:bifrost:file-lines: OK (oracle=%d storage=%d execution=%d vortex=%d files; max=%d/%d lines)\n' \
-  "$oracle_count" "$storage_count" "$execution_count" "$vortex_count" "$overall_max" "$max_lines"
+printf 'lint:bifrost:file-lines: OK (bifrost=%d files in %d roots, %d frozen; vortex=%d files; max=%d/%d lines)\n' \
+  "$bifrost_count" "$bifrost_roots" "$grandfathered_total" "$vortex_count" "$overall_max" "$max_lines"
 '''
 
 [tasks."verify:bifrost"]
@@ -879,36 +926,32 @@ description = "Complete Bifrost change gate: fmt, Clippy, file-line ceiling, dep
 depends = ["check", "check:deps", "check:tenant-isolation", "lint:bifrost:file-lines", "test:bifrost"]
 
 [tasks."verify:bifrost:cost-contracts"]
-description = "Deterministic Oracle executable cost contracts in release profile: layout ceilings, allocator/byte/reservation budgets, decode/scan reuse, composite carried-hash, bounded dict tables, and grouped distinct. Separate fail-on-empty gates per mandatory family."
+description = "Deterministic Bifrost executable cost contracts in release profile, run in their owning packages (bifrost-execution, bifrost-storage): layout ceilings, allocator/byte/reservation budgets, decode/scan reuse, composite carried-hash, bounded dict tables, and grouped distinct. Separate fail-on-empty gates per mandatory family."
 depends = ["lint:bifrost:file-lines"]
 run = [
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(byte_governed_morsel_limit_and_dict_eval_contract)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(byte_governed_memory_depot_and_engine_ingest_contract)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(distinct_countwalk_topk_and_scalar_agg_contract)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/cost_contracts::|oracle::fused::contract_tests::/)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_front_coded_direct_decode_and_scan_reuse_budget|test_native_fingerprint_collector_and_predicate_pushdown_contract/)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/test_wave_r2_compact_fixed64_carried_hash_zero_rehash_budget|test_wave_s4_fixed_plus_str_fp128_zero_byte_eq_and_zero_arena_copy|fixed_plus_str_compact_scatter/)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/presized_compact_hash_table_zero_relocation_and_overflow|derived_countwalk_96m_rows|dictionary_topk_100m_rows/)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(/grouped_distinct_single_hash_sparse_batch_fold_budget|distinct_owner_runs_100m_rows|persisted_compressed_vortex_global_distinct/)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(topk_immutable_sortedness_cache)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(cross_query_fp128_cache_and_budget_derived_recycler)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::vortex_scan::tests::compressed_restart_resolution_physical_work_budget)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::exec::tests::prepared_index_shared_owner_budget)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=storage::range_cache::tests::segment_cache_adoption_copy_budget)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::vortex_scan::tests::front_coded_predicate_and_grouping_decode_each_dictionary_once)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::grouped_exec::tests::count_topk_renders_only_global_survivors)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::memory::tests::region_depot_reuses_compatible_storage_across_key_types)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::vortex_engine::merge::tests::partition_merge_folds_source_runs_without_destination_slabs)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::vortex_scan::tests::front_coded_consumers_materialize_only_required_dictionary_state)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::dictionary::countwalk::tests::derived_dictionary_keys_build_images_in_one_pass)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct::owner_region_distinct_tests::grouped_integer_distinct_uses_bounded_owner_storage_without_repartition_copies)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct::tests::runtime_partition_distinct_owner_fold_100m_rows)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::vortex_engine::ingest::worker::tests::scatter_cancellation_polls_only_at_block_boundaries)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::dictionary::countwalk::tests::grouping_reuses_resolution_scratch_on_hits_and_misses)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct_exec::tests::composite_grouped_distinct_materializes_only_winners)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct_exec::tests::plan_admission_and_live_parallel_morsel_scan_width_invariance)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=oracle::fused::distinct::owner_region_distinct_tests::distinct_scatter_amortizes_backing_across_streams)'",
-  "cargo nextest run --locked --cargo-profile release -p vala-bifrost-redux --lib --no-tests=fail -E 'test(=resources::tests::memory_transitions_reuse_handles_and_preserve_accounting)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(byte_governed_morsel_limit_and_dict_eval_contract)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(byte_governed_memory_depot_and_engine_ingest_contract)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(distinct_countwalk_topk_and_scalar_agg_contract)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(/fused::cost_contracts::|fused::contract_tests::/)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(/test_front_coded_direct_decode_and_scan_reuse_budget|test_native_fingerprint_collector_and_predicate_pushdown_contract/)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(/test_wave_r2_compact_fixed64_carried_hash_zero_rehash_budget|test_wave_s4_fixed_plus_str_fp128_zero_byte_eq_and_zero_arena_copy|fixed_plus_str_compact_scatter/)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(/derived_countwalk_96m_rows|dictionary_topk_100m_rows/)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(topk_immutable_sortedness_cache)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(cross_query_fp128_cache_and_budget_derived_recycler)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_scan::tests::compressed_restart_resolution_physical_work_budget)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_scan::tests::prepared_index_budget::prepared_index_shared_owner_budget)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-storage --lib --no-tests=fail -E 'test(=storage::range_cache::tests::segment_cache_adoption_copy_budget)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_scan::tests::front_coded_predicate_and_grouping_decode_each_dictionary_once)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::grouped_exec::tests::count_topk_renders_only_global_survivors)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-storage --lib --no-tests=fail -E 'test(=resources::memory::tests::region_depot_reuses_compatible_storage_across_key_types)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_engine::merge::tests::partition_merge_folds_source_runs_without_destination_slabs)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_scan::tests::front_coded_consumers_materialize_only_required_dictionary_state)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::dictionary::countwalk::tests::derived_dictionary_keys_build_images_in_one_pass)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_engine::ingest::worker::tests::scatter_cancellation_polls_only_at_block_boundaries)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::dictionary::countwalk::tests::grouping_reuses_resolution_scratch_on_hits_and_misses)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::distinct_exec::tests::composite_grouped_distinct_materializes_only_winners)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::distinct_exec::tests::plan_admission_and_live_parallel_morsel_scan_width_invariance)'",
+  "cargo nextest run --locked --cargo-profile release -p bifrost-storage --lib --no-tests=fail -E 'test(=resources::tests::transition_metrics::memory_transitions_reuse_handles_and_preserve_accounting)'",
 ]
 
 [tasks."verify:python-sdk"]

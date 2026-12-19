@@ -8,16 +8,16 @@
 use arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::catalog::{CreateTableRequest, TableRef, TenantTableBinding};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::oracle::analytical::AnalyticalLiveInspection;
+use bifrost_oracle::tables::managed_columns::ensure_managed_columns;
+use bifrost_oracle::vortex::{BifrostVortexWriter, VORTEX_EXTENSION};
 use chrono::Utc;
 use object_store::ObjectStoreExt as _;
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
-use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef, TenantTableBinding};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::oracle::analytical::AnalyticalLiveInspection;
-use vala_bifrost_redux::tables::managed_columns::ensure_managed_columns;
-use vala_bifrost_redux::vortex::{BifrostVortexWriter, VORTEX_EXTENSION};
 use wyrd_client::WyrdClient;
 use wyrd_client::config::ClientConfig;
 use wyrd_client::transport::{GrpcConfig, HttpConfig};
@@ -515,7 +515,7 @@ pub(crate) async fn query_rows(client: &WyrdClient, table: &str) -> Result<u64, 
 /// context its own gRPC surface would have built.
 pub(crate) fn query_context(
     tenant: DataTenantId,
-) -> Result<vala_bifrost_redux::oracle::AuthorizedQueryContext, JourneyError> {
+) -> Result<bifrost_oracle::oracle::AuthorizedQueryContext, JourneyError> {
     let permission = Permission::bifrost_query_read();
     let principal = Principal::new(
         PrincipalId::new(uuid::Uuid::now_v7()),
@@ -523,7 +523,7 @@ pub(crate) fn query_context(
         tenant,
         PermissionSet::from_iter([permission.clone()]),
     );
-    Ok(vala_bifrost_redux::oracle::AuthorizedQueryContext::try_new(
+    Ok(bifrost_oracle::oracle::AuthorizedQueryContext::try_new(
         principal,
         tenant,
         RequestId::now_v7(),

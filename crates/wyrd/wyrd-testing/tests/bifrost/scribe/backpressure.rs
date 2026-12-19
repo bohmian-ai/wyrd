@@ -1,8 +1,8 @@
 //! Disk-pressure refusal, preserved admitted work, and recovery for every tenant.
 
-use vala_bifrost_redux::namespaces::BifrostNamespace;
+use bifrost_oracle::namespaces::BifrostNamespace;
 
-use vala_bifrost_redux::scribe::geometry::{
+use bifrost_oracle::scribe::geometry::{
     DEFAULT_MEMTABLE_BUDGET_BYTES, DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES, ScribeGeometry,
 };
 

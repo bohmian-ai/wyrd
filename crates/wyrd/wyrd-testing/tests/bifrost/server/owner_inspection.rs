@@ -159,9 +159,9 @@ async fn scribe_wal_fault_is_role_local() -> Result<(), super::query::ServerJour
     super::query::await_server_ready(server.base_url().ok_or("missing HTTP URL")?).await?;
     let table = format!("wal_fault_{}", uuid::Uuid::now_v7().simple());
     server
-        .create_bifrost_table_for_test(vala_bifrost_redux::catalog::CreateTableRequest {
-            table: vala_bifrost_redux::catalog::TableRef::new(
-                vala_bifrost_redux::namespaces::BifrostNamespace::Bifrost,
+        .create_bifrost_table_for_test(bifrost_oracle::catalog::CreateTableRequest {
+            table: bifrost_oracle::catalog::TableRef::new(
+                bifrost_oracle::namespaces::BifrostNamespace::Bifrost,
                 &table,
             ),
             user_fields: vec![arrow::datatypes::Field::new(
@@ -241,7 +241,7 @@ async fn scribe_wal_fault_is_role_local() -> Result<(), super::query::ServerJour
         .bifrost
         .resource_health()
         .ok_or("a data role reports resource health")?
-        .poison(vala_bifrost_redux::resources::BifrostResourcePoisonReason::Accounting);
+        .poison(bifrost_oracle::resources::BifrostResourcePoisonReason::Accounting);
     let terminal = server
         .await_terminal_failure_for_test(std::time::Duration::from_mins(1))
         .await?;
@@ -307,9 +307,9 @@ async fn failed_wal_replay_is_role_local() -> Result<(), super::query::ServerJou
     super::query::await_server_ready(server.base_url().ok_or("missing HTTP URL")?).await?;
     let table = format!("wal_replay_{}", uuid::Uuid::now_v7().simple());
     server
-        .create_bifrost_table_for_test(vala_bifrost_redux::catalog::CreateTableRequest {
-            table: vala_bifrost_redux::catalog::TableRef::new(
-                vala_bifrost_redux::namespaces::BifrostNamespace::Bifrost,
+        .create_bifrost_table_for_test(bifrost_oracle::catalog::CreateTableRequest {
+            table: bifrost_oracle::catalog::TableRef::new(
+                bifrost_oracle::namespaces::BifrostNamespace::Bifrost,
                 &table,
             ),
             user_fields: vec![arrow::datatypes::Field::new(
@@ -398,7 +398,7 @@ async fn failed_wal_replay_is_role_local() -> Result<(), super::query::ServerJou
 #[ignore = "requires the serialized Postgres-backed journey lane"]
 async fn dedicated_forge_worker_shutdown_drains_its_claim_before_storage_settles()
 -> Result<(), super::query::ServerJourneyError> {
-    let observer = vala_bifrost_redux::forge::ForgeWorkerCompletionObserver::new();
+    let observer = bifrost_oracle::forge::ForgeWorkerCompletionObserver::new();
     observer.hold_after_claims_for_test(1);
     let worker = wyrd_testing::WyrdTestServer::builder()
         .with_forge_process_role_for_test(wyrd_server::ServerTarget::BifrostMaintenance)
@@ -542,7 +542,7 @@ async fn oracle_membership(
 #[ignore = "requires the serialized Postgres-backed journey lane"]
 async fn unready_roles_heartbeat_until_teardown_ends_membership_tasks()
 -> Result<(), super::query::ServerJourneyError> {
-    let timing = vala_bifrost_redux::cluster::RoleTiming::deterministic_test();
+    let timing = bifrost_oracle::cluster::RoleTiming::deterministic_test();
     let server = wyrd_testing::WyrdTestServer::builder()
         .with_role_timing_for_test(timing)
         .start_in_process()
@@ -590,14 +590,14 @@ async fn unready_roles_heartbeat_until_teardown_ends_membership_tasks()
 }
 
 /// Raw process observation with `cpu` effective CPUs over the pod floor.
-fn observation(cpu: usize) -> vala_bifrost_redux::resources::SystemResourceSnapshot {
-    vala_bifrost_redux::resources::SystemResourceSnapshot {
-        memory_limit_bytes: vala_bifrost_redux::resources::MIN_POD_MEMORY_BYTES,
+fn observation(cpu: usize) -> bifrost_oracle::resources::SystemResourceSnapshot {
+    bifrost_oracle::resources::SystemResourceSnapshot {
+        memory_limit_bytes: bifrost_oracle::resources::MIN_POD_MEMORY_BYTES,
         effective_cpu: cpu,
         scratch_capacity_bytes: 4 * 1024 * 1024 * 1024,
         scratch_available_bytes: 4 * 1024 * 1024 * 1024,
-        memory_source: vala_bifrost_redux::resources::ResourceSource::Injected,
-        cpu_source: vala_bifrost_redux::resources::ResourceSource::Injected,
+        memory_source: bifrost_oracle::resources::ResourceSource::Injected,
+        cpu_source: bifrost_oracle::resources::ResourceSource::Injected,
     }
 }
 
@@ -617,7 +617,7 @@ fn observation(cpu: usize) -> vala_bifrost_redux::resources::SystemResourceSnaps
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn startup_consumers_share_one_resource_configuration() {
-    use vala_bifrost_redux::resources::{ScribeWorkerOverrides, ScribeWorkers};
+    use bifrost_oracle::resources::{ScribeWorkerOverrides, ScribeWorkers};
     use wyrd_server::config::ServerTarget;
     use wyrd_testing::bifrost::TestOracleResources;
 

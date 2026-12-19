@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use wyrd_client::bifrost::{
     Bifrost, BifrostClientError, BifrostGrpcTransport, BifrostIngestSink, BifrostTransportConfig,
     Correlation, IngestTransport, TableConfig,

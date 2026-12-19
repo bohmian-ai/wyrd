@@ -1,7 +1,7 @@
 //! Generations sealed on a multi-shard pod publish their objects exactly once.
 
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::geometry::ScribeGeometry;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::geometry::ScribeGeometry;
 
 use super::support::{
     append_values, published_rows, published_run, register_table, sorted_values,

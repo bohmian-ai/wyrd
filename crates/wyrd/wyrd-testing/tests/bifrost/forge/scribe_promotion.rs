@@ -333,7 +333,7 @@ async fn scribe_promotion_revalidates_footer_and_appends_without_data_put() {
         &fixture,
         fixture.config.clone(),
         Arc::clone(&fixture.catalog),
-        Arc::clone(&object_store) as Arc<dyn vala_bifrost_redux::forge::ForgeObjectStore>,
+        Arc::clone(&object_store) as Arc<dyn bifrost_oracle::forge::ForgeObjectStore>,
     );
     forge.run_one_success().await;
     forge.shutdown().await;
@@ -402,8 +402,8 @@ async fn scribe_promotion_catalog_sql_window_preserves_exact_visibility() {
     /// a path is visible from both hot and promoted sources, or when the cut
     /// does not cover the sealed set exactly.
     async fn assert_exact_cut(
-        catalog: &vala_bifrost_redux::catalog::BifrostCatalog,
-        table: &vala_bifrost_redux::catalog::TableRef,
+        catalog: &bifrost_oracle::catalog::BifrostCatalog,
+        table: &bifrost_oracle::catalog::TableRef,
         tenant: wyrd_spec::DataTenantId,
         sealed: &BTreeSet<String>,
         label: &str,
@@ -930,7 +930,7 @@ async fn lapse_forge_claim(fixture: &ForgeFixture) {
 /// file's rows contradict its recorded partition, spec, or sort order.
 async fn assert_live_layout_truth(
     server: &wyrd_testing::WyrdTestServer,
-    binding: &vala_bifrost_redux::catalog::TenantTableBinding,
+    binding: &bifrost_oracle::catalog::TenantTableBinding,
     stage: &str,
 ) -> BTreeMap<(i32, Option<i32>), u64> {
     use arrow::array::{Array as _, AsArray as _};
@@ -969,7 +969,7 @@ async fn assert_live_layout_truth(
             .expect("live object body");
         let copy = tempfile::NamedTempFile::new().expect("live object copy opens");
         std::fs::write(copy.path(), &bytes).expect("live object copy writes");
-        let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), binding.tenant)
+        let run = bifrost_oracle::vortex::SealedRun::open(copy.path(), binding.tenant)
             .expect("live object is a sealed Vortex object");
         let run_schema = std::sync::Arc::clone(run.seal().schema());
         let batches = run
@@ -1116,18 +1116,15 @@ async fn mixed_specifications_preserve_partition_and_sort_truth() {
     let client = crate::public_support::tenant_client(server, tenant).await;
     let name = crate::public_support::unique_table("mixed_forge");
     let qualified = register_composite_table(server, tenant, &name).await;
-    let table_ref = vala_bifrost_redux::catalog::TableRef::new(
-        vala_bifrost_redux::namespaces::BifrostNamespace::Datasets,
+    let table_ref = bifrost_oracle::catalog::TableRef::new(
+        bifrost_oracle::namespaces::BifrostNamespace::Datasets,
         &name,
     );
     let table = crate::public_support::JourneyTable {
         qualified: qualified.clone(),
         name: name.clone(),
-        binding: vala_bifrost_redux::catalog::TenantTableBinding::resolve((
-            tenant,
-            table_ref.clone(),
-        ))
-        .expect("the journey table resolves to its physical binding"),
+        binding: bifrost_oracle::catalog::TenantTableBinding::resolve((tenant, table_ref.clone()))
+            .expect("the journey table resolves to its physical binding"),
     };
 
     // Two batches per layout, each flushed to its own objects, so every
@@ -1223,7 +1220,7 @@ async fn mixed_specifications_preserve_partition_and_sort_truth() {
             (
                 (
                     first_spec,
-                    Some(vala_bifrost_redux::catalog::layout::BIFROST_SORT_ORDER_ID)
+                    Some(bifrost_oracle::catalog::layout::BIFROST_SORT_ORDER_ID)
                 ),
                 rows_per_layout
             ),

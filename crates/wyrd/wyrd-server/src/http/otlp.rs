@@ -21,7 +21,7 @@
 //! `Export*ServiceResponse`, including `partial_success` when spans were
 //! rejected.
 //!
-//! Backpressure: [`vala_bifrost_redux::gate::IngestError::IngestBusy`] maps to HTTP `429`
+//! Backpressure: [`bifrost_oracle::gate::IngestError::IngestBusy`] maps to HTTP `429`
 //! (retryable), never to `partial_success` — no rows from a busy request are
 //! written. The gRPC edge maps the same condition to gRPC
 //! `RESOURCE_EXHAUSTED` (also retryable, per the OTLP spec's backpressure
@@ -34,7 +34,7 @@
 //!
 //! `/v1/metrics` and `/v1/logs` share the same three-step shape as `/v1/traces`:
 //! bounded adapter decode, owner-backed Gate routing
-//! (`vala_bifrost_redux::gate::Gate::ingest_decoded_resource_metrics` /
+//! (`bifrost_oracle::gate::Gate::ingest_decoded_resource_metrics` /
 //! `Gate::ingest_decoded_resource_logs`),
 //! then a response encoded in the request's encoding with `partial_success` for
 //! per-item rejections.
@@ -44,10 +44,10 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use bifrost_oracle::contracts::DecodedOtlp;
+use bifrost_oracle::gate::{AuthContext, IngestError, IngestOutcome, LogsOutcome};
 use serde::Serialize;
 use std::sync::Arc;
-use vala_bifrost_redux::contracts::DecodedOtlp;
-use vala_bifrost_redux::gate::{AuthContext, IngestError, IngestOutcome, LogsOutcome};
 use wyrd_tonic::otlp::logs_service::{ExportLogsServiceRequest, ExportLogsServiceResponse};
 use wyrd_tonic::otlp::metrics_service::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
@@ -583,7 +583,7 @@ fn ingest_error_to_response(error: IngestError, signal: OtlpSignal) -> WyrdError
 mod tests {
     use super::{OtlpEncoding, OtlpSignal, ingest_error_to_response};
     use axum::http::{HeaderMap, StatusCode, header};
-    use vala_bifrost_redux::gate::IngestError;
+    use bifrost_oracle::gate::IngestError;
     use wyrd_spec::vala::error::BifrostError;
 
     /// Build request headers for an encoding-selection test.

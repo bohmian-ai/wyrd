@@ -19,14 +19,14 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::json::ReaderBuilder;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bifrost_oracle::tables::DomainTable;
+use bifrost_oracle::tables::gateway::{CallsTable, REQUEST_PAYLOAD, RESPONSE_PAYLOAD};
+use bifrost_oracle::tables::signal::correlation_fields;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use uuid::Uuid;
-use vala_bifrost_redux::tables::DomainTable;
-use vala_bifrost_redux::tables::gateway::{CallsTable, REQUEST_PAYLOAD, RESPONSE_PAYLOAD};
-use vala_bifrost_redux::tables::signal::correlation_fields;
 use wyrd_gateway::{AttemptRecord, IngressDialect, MediaRequest, UploadContent};
 use wyrd_queue::variant::{EncodedVariant, VariantColumnBuilder};
 use wyrd_runtime::resources::ByteCharge;
@@ -1796,11 +1796,11 @@ pub(crate) mod recording {
 
     use arrow::array::{Array as _, AsArray as _, RecordBatch};
     use arrow::ipc::reader::StreamReader;
-    use bytes::Bytes;
-    use vala_bifrost_redux::catalog::{TableRef, TableUid};
-    use vala_bifrost_redux::contracts::{
+    use bifrost_oracle::catalog::{TableRef, TableUid};
+    use bifrost_oracle::contracts::{
         FrameAdmission, IngressPayload, Scribe, ScribeError, ScribeIngressFrame, StampedAttribution,
     };
+    use bytes::Bytes;
     use wyrd_queue::variant::variant_cell_to_json;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::{Attribution, PrincipalId};

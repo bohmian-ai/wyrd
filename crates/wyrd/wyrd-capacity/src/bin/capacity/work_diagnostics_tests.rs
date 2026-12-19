@@ -148,7 +148,7 @@ fn fill_mandatory(line: &str, supplied: &str) -> String {
 fn settled_complete(timestamp: &str, trace_id: &str, supplied: &str) -> String {
     fill_mandatory(
         &format!(
-            "{timestamp}  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} evidence_status=complete"
+            "{timestamp}  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_id} evidence_status=complete"
         ),
         supplied,
     )
@@ -222,7 +222,7 @@ fn capture_tracing(emit: impl FnOnce()) -> Vec<String> {
 /// every substrate counter and stage timing at zero.
 fn emit_settled_profile(trace_id: &str, status: &str, work: [u64; 11]) {
     tracing::info!(
-        target: "vala_bifrost_redux::oracle::profile",
+        target: "bifrost_oracle::oracle::profile",
         trace_id = %trace_id,
         evidence_status = %status,
         prepared_tiles_consumed = work[0],
@@ -622,14 +622,14 @@ fn work_diagnostics_joins_delayed_out_of_order_profiles_by_trace_id() {
         "2026-12-09T18:56:51.000001Z  INFO wyrd_server: unrelated startup line".to_owned(),
         fill_mandatory(
             &format!(
-                "2026-12-09T18:56:51.100000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=7 generic_decode_spans=0",
+                "2026-12-09T18:56:51.100000Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=7 generic_decode_spans=0",
                 trace_run_1.trace_id
             ),
             "",
         ),
         fill_mandatory(
             &format!(
-                "2026-12-09T18:56:51.250000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=2 generic_decode_spans=1",
+                "2026-12-09T18:56:51.250000Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=2 generic_decode_spans=1",
                 trace_run_0.trace_id
             ),
             "",
@@ -699,7 +699,7 @@ fn work_diagnostics_classifies_missing_partial_and_not_applicable_without_zero_c
 
     // Supplementary counters in ProfileFamily profile="..." format.
     let supplied = format!(
-        "2026-12-09T18:56:51.010Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_complete} profile=\"Oracle.cut_read=100ns FusedScanExec.prepared_tiles_consumed=5 FusedScanExec.generic_decode_spans=0\""
+        "2026-12-09T18:56:51.010Z DEBUG bifrost_oracle::oracle::profile: Oracle query profile trace_id={trace_complete} profile=\"Oracle.cut_read=100ns FusedScanExec.prepared_tiles_consumed=5 FusedScanExec.generic_decode_spans=0\""
     );
     let log_lines = [
         supplied.clone(),
@@ -710,7 +710,7 @@ fn work_diagnostics_classifies_missing_partial_and_not_applicable_without_zero_c
         ),
         // Unmatched trace ID: must NOT be assigned to the missing trace by arrival order.
         format!(
-            "2026-12-09T18:56:51.050Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_unmatched} prepared_tiles_consumed=99 generic_decode_spans=4"
+            "2026-12-09T18:56:51.050Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_unmatched} prepared_tiles_consumed=99 generic_decode_spans=4"
         ),
     ];
     collector.ingest_log_lines(log_lines.iter().map(String::as_str));
@@ -765,13 +765,13 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
     let trace_partial = "44444444444444444444444444444444";
     // Out-of-order records join by trace_id; the blob sums two operators.
     let blob = format!(
-        "2026-12-09T20:10:00.000Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=2 ScanB.prepared_tiles_consumed=3 ScanA.generic_decode_spans=1 ScanA.code_domain_rows=50 ScanB.code_domain_rows=70 ScanA.deferred_materializations=4 ScanA.full_string_fallback_rows=6 ScanA.fused_distinct_rider_rows=8 ScanA.two_pass_admitted_keys=9 ScanA.two_pass_eliminated_rows=11 ScanA.two_pass_declined=1 ScanA.topk_payload_rows_gathered=13 ScanA.unordered_limit_locked_groups=14\""
+        "2026-12-09T20:10:00.000Z DEBUG bifrost_oracle::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=2 ScanB.prepared_tiles_consumed=3 ScanA.generic_decode_spans=1 ScanA.code_domain_rows=50 ScanB.code_domain_rows=70 ScanA.deferred_materializations=4 ScanA.full_string_fallback_rows=6 ScanA.fused_distinct_rider_rows=8 ScanA.two_pass_admitted_keys=9 ScanA.two_pass_eliminated_rows=11 ScanA.two_pass_declined=1 ScanA.topk_payload_rows_gathered=13 ScanA.unordered_limit_locked_groups=14\""
     );
     let log_lines = [
         // 1. JSON log line with all 11 counters.
         fill_mandatory(
             &format!(
-                "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"prepared_tiles_consumed\":10,\"generic_decode_spans\":0,\"code_domain_rows\":1000,\"deferred_materializations\":25,\"full_string_fallback_rows\":0,\"fused_distinct_rider_rows\":500,\"two_pass_admitted_keys\":12,\"two_pass_eliminated_rows\":4000,\"two_pass_declined\":0,\"topk_payload_rows_gathered\":10,\"unordered_limit_locked_groups\":0}}}}"
+                "{{\"target\":\"bifrost_oracle::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"prepared_tiles_consumed\":10,\"generic_decode_spans\":0,\"code_domain_rows\":1000,\"deferred_materializations\":25,\"full_string_fallback_rows\":0,\"fused_distinct_rider_rows\":500,\"two_pass_admitted_keys\":12,\"two_pass_eliminated_rows\":4000,\"two_pass_declined\":0,\"topk_payload_rows_gathered\":10,\"unordered_limit_locked_groups\":0}}}}"
             ),
             "",
         ),
@@ -779,12 +779,12 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
         settled_complete("2026-12-09T20:10:00.001Z", trace_blob, &blob),
         // 3. Partial record carrying only one Phase 3 counter (no baseline prepared/generic).
         format!(
-            "2026-12-09T20:10:00.050Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_partial} two_pass_declined=1"
+            "2026-12-09T20:10:00.050Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_partial} two_pass_declined=1"
         ),
         // 4. Plain tracing::info! line matching QueryProfile::drop emission format.
         fill_mandatory(
             &format!(
-                "2026-12-09T20:10:00.100Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_text} prepared_tiles_consumed=7 generic_decode_spans=1 code_domain_rows=350 deferred_materializations=10 full_string_fallback_rows=6 fused_distinct_rider_rows=30 two_pass_admitted_keys=14 two_pass_eliminated_rows=100 two_pass_declined=2 topk_payload_rows_gathered=5 unordered_limit_locked_groups=10"
+                "2026-12-09T20:10:00.100Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_text} prepared_tiles_consumed=7 generic_decode_spans=1 code_domain_rows=350 deferred_materializations=10 full_string_fallback_rows=6 fused_distinct_rider_rows=30 two_pass_admitted_keys=14 two_pass_eliminated_rows=100 two_pass_declined=2 topk_payload_rows_gathered=5 unordered_limit_locked_groups=10"
             ),
             "",
         ),
@@ -857,26 +857,26 @@ fn work_diagnostics_honors_settled_partial_and_unavailable_evidence_status() {
     let log_lines = [
         // 1. Plain-text partial with all baseline counters present: must stay Partial (never Complete).
         format!(
-            "2026-12-09T20:15:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_partial_text} evidence_status=partial prepared_tiles_consumed=4 generic_decode_spans=1"
+            "2026-12-09T20:15:00.001Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_partial_text} evidence_status=partial prepared_tiles_consumed=4 generic_decode_spans=1"
         ),
         // 2. Plain-text unavailable appearing BEFORE numeric zero counters: must stay Unavailable with None counts.
         format!(
-            "2026-12-09T20:15:00.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_unavailable_before_zeros} evidence_status=unavailable prepared_tiles_consumed=0 generic_decode_spans=0"
+            "2026-12-09T20:15:00.002Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_unavailable_before_zeros} evidence_status=unavailable prepared_tiles_consumed=0 generic_decode_spans=0"
         ),
         // 3. Plain-text unavailable omitting numeric counters (canonical QueryProfile::drop emission).
         format!(
-            "2026-12-09T20:15:00.003Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_unavailable_omitted} evidence_status=unavailable"
+            "2026-12-09T20:15:00.003Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_unavailable_omitted} evidence_status=unavailable"
         ),
         // 4. JSON partial with baseline counters present: must stay Partial (never Complete).
         format!(
-            "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_partial_json}\",\"evidence_status\":\"partial\",\"prepared_tiles_consumed\":3,\"generic_decode_spans\":0}}}}"
+            "{{\"target\":\"bifrost_oracle::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_partial_json}\",\"evidence_status\":\"partial\",\"prepared_tiles_consumed\":3,\"generic_decode_spans\":0}}}}"
         ),
         // 5. Multi-line merge for same trace_id: DEBUG profile line with zeros followed by INFO unavailable.
         format!(
-            "2026-12-09T20:15:00.004Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_unavailable_merged} profile=\"FusedScalarAggregateExec.prepared_tiles_consumed=0 FusedScalarAggregateExec.generic_decode_spans=0\""
+            "2026-12-09T20:15:00.004Z DEBUG bifrost_oracle::oracle::profile: Oracle query profile trace_id={trace_unavailable_merged} profile=\"FusedScalarAggregateExec.prepared_tiles_consumed=0 FusedScalarAggregateExec.generic_decode_spans=0\""
         ),
         format!(
-            "2026-12-09T20:15:00.005Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_unavailable_merged} evidence_status=unavailable"
+            "2026-12-09T20:15:00.005Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_unavailable_merged} evidence_status=unavailable"
         ),
     ];
 
@@ -936,7 +936,7 @@ fn work_diagnostics_correlates_real_tracing_subscriber_output_out_of_order() {
         emit_settled_profile(&run_0, "complete", RUN_0);
         emit_settled_profile(&partial, "partial", [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         tracing::info!(
-            target: "vala_bifrost_redux::oracle::profile",
+            target: "bifrost_oracle::oracle::profile",
             trace_id = %unavailable,
             evidence_status = %"unavailable",
             "Oracle query work diagnostics"
@@ -992,20 +992,20 @@ fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timi
     let trace_blob = "cccc3333cccc3333cccc3333cccc3333";
     // 3. ProfileFamily DEBUG blob with `ns` suffixes and multi-operator accumulation.
     let blob = format!(
-        "2026-12-10T22:40:00.003Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=1 ScanA.generic_decode_spans=0 ScanA.scans_built=1 ScanB.scans_built=2 ScanA.files_opened=3 ScanB.files_opened=4 ScanA.segments_scanned=10 ScanB.segments_scanned=15 ScanA.bytes_read=1000 ScanB.bytes_read=2500 ScanA.hashes_computed=40 ScanB.hashes_computed=60 ScanA.dict_slices_materialized=2 ScanB.dict_slices_materialized=1 Oracle.scan_schedule_ns=100000ns Oracle.decode_ns=200000ns Oracle.ingest_ns=300000ns Oracle.merge_ns=400000ns\""
+        "2026-12-10T22:40:00.003Z DEBUG bifrost_oracle::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=1 ScanA.generic_decode_spans=0 ScanA.scans_built=1 ScanB.scans_built=2 ScanA.files_opened=3 ScanB.files_opened=4 ScanA.segments_scanned=10 ScanB.segments_scanned=15 ScanA.bytes_read=1000 ScanB.bytes_read=2500 ScanA.hashes_computed=40 ScanB.hashes_computed=60 ScanA.dict_slices_materialized=2 ScanB.dict_slices_materialized=1 Oracle.scan_schedule_ns=100000ns Oracle.decode_ns=200000ns Oracle.ingest_ns=300000ns Oracle.merge_ns=400000ns\""
     );
     let log_lines = [
         // 1. Plain INFO work diagnostics line carrying substrate counters + stage ns.
         fill_mandatory(
             &format!(
-                "2026-12-10T22:40:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_info} evidence_status=complete prepared_tiles_consumed=4 generic_decode_spans=0 scans_built=2 files_opened=6 segments_scanned=48 bytes_read=1048576 hashes_computed=12000 dict_slices_materialized=3 scan_schedule_ns=150000 decode_ns=1200000 ingest_ns=450000 merge_ns=200000"
+                "2026-12-10T22:40:00.001Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_info} evidence_status=complete prepared_tiles_consumed=4 generic_decode_spans=0 scans_built=2 files_opened=6 segments_scanned=48 bytes_read=1048576 hashes_computed=12000 dict_slices_materialized=3 scan_schedule_ns=150000 decode_ns=1200000 ingest_ns=450000 merge_ns=200000"
             ),
             "",
         ),
         // 2. JSON log line carrying substrate counters + stage ns.
         fill_mandatory(
             &format!(
-                "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"evidence_status\":\"complete\",\"prepared_tiles_consumed\":5,\"generic_decode_spans\":0,\"scans_built\":3,\"files_opened\":8,\"segments_scanned\":64,\"bytes_read\":2097152,\"hashes_computed\":25000,\"dict_slices_materialized\":5,\"scan_schedule_ns\":250000,\"decode_ns\":1800000,\"ingest_ns\":600000,\"merge_ns\":350000}}}}"
+                "{{\"target\":\"bifrost_oracle::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"evidence_status\":\"complete\",\"prepared_tiles_consumed\":5,\"generic_decode_spans\":0,\"scans_built\":3,\"files_opened\":8,\"segments_scanned\":64,\"bytes_read\":2097152,\"hashes_computed\":25000,\"dict_slices_materialized\":5,\"scan_schedule_ns\":250000,\"decode_ns\":1800000,\"ingest_ns\":600000,\"merge_ns\":350000}}}}"
             ),
             "",
         ),
@@ -1114,7 +1114,7 @@ fn work_diagnostics_keeps_unavailable_counters_null_and_matches_any_order()
     let mut lines = vec![
         settled_complete("2026-12-18T20:00:00.000Z", complete, ""),
         format!(
-            "2026-12-18T20:00:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={unavailable} evidence_status=unavailable"
+            "2026-12-18T20:00:00.001Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={unavailable} evidence_status=unavailable"
         ),
     ];
     let forward = collect_report(&repetitions, &lines);
@@ -1212,27 +1212,27 @@ fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatc
     collector.register_repetition(2, 1, trace_hot_missing);
 
     let fill_supplied = format!(
-        "2026-12-10T22:55:00.004Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_fill} profile=\"Oracle.scans_built=4 Oracle.decode_ns=500000ns\""
+        "2026-12-10T22:55:00.004Z DEBUG bifrost_oracle::oracle::profile: Oracle query profile trace_id={trace_fill} profile=\"Oracle.scans_built=4 Oracle.decode_ns=500000ns\""
     );
     let log_lines = [
         // 1. Conflict: record A explicitly reports scans_built=0, record B reports scans_built=100.
         format!(
-            "2026-12-10T22:55:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_conflict} evidence_status=complete prepared_tiles_consumed=2 generic_decode_spans=0 scans_built=0"
+            "2026-12-10T22:55:00.001Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_conflict} evidence_status=complete prepared_tiles_consumed=2 generic_decode_spans=0 scans_built=0"
         ),
         format!(
-            "2026-12-10T22:55:00.002Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_conflict} profile=\"Oracle.scans_built=100\""
+            "2026-12-10T22:55:00.002Z DEBUG bifrost_oracle::oracle::profile: Oracle query profile trace_id={trace_conflict} profile=\"Oracle.scans_built=100\""
         ),
         // 2. Clean fill: record A omits scans_built, record B supplies scans_built=4 -> Complete.
         fill_mandatory(
             &format!(
-                "2026-12-10T22:55:00.003Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_fill} evidence_status=complete prepared_tiles_consumed=2 generic_decode_spans=0"
+                "2026-12-10T22:55:00.003Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_fill} evidence_status=complete prepared_tiles_consumed=2 generic_decode_spans=0"
             ),
             &fill_supplied,
         ),
         fill_supplied.clone(),
         // 3. Q02 run 0 (cold) has complete diagnostics, while run 1 (hot, fastest) has none.
         format!(
-            "2026-12-10T22:55:00.005Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_cold} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=9 files_opened=12 segments_scanned=30 bytes_read=8192 hashes_computed=400 dict_slices_materialized=2 scan_schedule_ns=100000 decode_ns=200000 ingest_ns=300000 merge_ns=400000"
+            "2026-12-10T22:55:00.005Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_cold} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=9 files_opened=12 segments_scanned=30 bytes_read=8192 hashes_computed=400 dict_slices_materialized=2 scan_schedule_ns=100000 decode_ns=200000 ingest_ns=300000 merge_ns=400000"
         ),
     ];
 
@@ -1314,13 +1314,13 @@ fn settled_query_line(idx: usize, registered: &Registered) -> String {
     );
     let line = match idx % 3 {
         0 => format!(
-            "\x1b[2m2026-12-10T23:00:01.000Z\x1b[0m \x1b[32m INFO\x1b[0m vala_bifrost_redux::oracle::profile: Oracle query work diagnostics \x1b[3mtrace_id\x1b[0m={trace_id} {fields}"
+            "\x1b[2m2026-12-10T23:00:01.000Z\x1b[0m \x1b[32m INFO\x1b[0m bifrost_oracle::oracle::profile: Oracle query work diagnostics \x1b[3mtrace_id\x1b[0m={trace_id} {fields}"
         ),
         1 => format!(
-            "2026-12-10T23:00:01.001Z  INFO outer_span{{trace_id=00000000000000000000000000000001}}:bifrost.oracle.stream{{query_class=\"analytical\"}}: vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} {fields}"
+            "2026-12-10T23:00:01.001Z  INFO outer_span{{trace_id=00000000000000000000000000000001}}:bifrost.oracle.stream{{query_class=\"analytical\"}}: bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_id} {fields}"
         ),
         _ => format!(
-            "2026-12-10T23:00:01.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} {fields}"
+            "2026-12-10T23:00:01.002Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_id} {fields}"
         ),
     };
     fill_mandatory(&line, "")
@@ -1354,13 +1354,13 @@ fn work_diagnostics_matches_all_settled_query_records() {
     // Emit settled records out-of-order (interleaving reverse order, ANSI
     // escapes, enclosing span trace_id, and unrelated stream log lines).
     let mut log_lines = vec![
-        "2026-12-10T23:00:00.000Z  INFO bifrost.oracle.stream{query_class=\"interactive\"}: vala_bifrost_redux::oracle: query stream opened trace_id=99999999999999999999999999999999"
+        "2026-12-10T23:00:00.000Z  INFO bifrost.oracle.stream{query_class=\"interactive\"}: bifrost_oracle::oracle: query stream opened trace_id=99999999999999999999999999999999"
             .to_owned(),
         format!(
-            "2026-12-10T23:00:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={probe_trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=1 current_rss_bytes=900000000 peak_rss_bytes=950000000"
+            "2026-12-10T23:00:00.001Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={probe_trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=1 current_rss_bytes=900000000 peak_rss_bytes=950000000"
         ),
         format!(
-            "2026-12-10T23:00:00.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={failed_trace} evidence_status=unavailable current_rss_bytes=910000000 peak_rss_bytes=950000000"
+            "2026-12-10T23:00:00.002Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={failed_trace} evidence_status=unavailable current_rss_bytes=910000000 peak_rss_bytes=950000000"
         ),
     ];
     log_lines.extend(
@@ -1422,7 +1422,7 @@ fn reset_1a_profile_requires_complete_trace() {
     let settled = |trace: &str| {
         fill_mandatory(
             &format!(
-                "2026-12-10T23:00:01.000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=2"
+                "2026-12-10T23:00:01.000Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=2"
             ),
             "",
         )
@@ -1445,7 +1445,7 @@ fn reset_1a_profile_requires_complete_trace() {
         settled(&duplicate),
         settled(&duplicate),
         format!(
-            "2026-12-10T23:00:01.000Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={supplementary} profile=\"FusedScanExec.prepared_tiles_consumed=1 FusedScanExec.generic_decode_spans=0\""
+            "2026-12-10T23:00:01.000Z DEBUG bifrost_oracle::oracle::profile: Oracle query profile trace_id={supplementary} profile=\"FusedScanExec.prepared_tiles_consumed=1 FusedScanExec.generic_decode_spans=0\""
         ),
         settled(&shared),
         truncated_line,

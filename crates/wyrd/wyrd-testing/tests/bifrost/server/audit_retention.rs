@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use vala_bifrost_redux::oracle::peer::PeerSecurityAudit;
+use bifrost_oracle::oracle::peer::PeerSecurityAudit;
 use wyrd_runtime::Permission;
 use wyrd_runtime::audit::AuditStage;
 use wyrd_server::oracle::PostgresPeerSecurityAudit;

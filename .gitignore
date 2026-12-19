@@ -47,7 +47,7 @@ mise.local.toml
 
 # Git worktrees
 .worktrees/
-crates/vala/vala-bifrost-redux/benches/reports/*.json
+crates/vala/bifrost-oracle/benches/reports/*.json
 
 # Agent tools
 .codegraph

@@ -257,7 +257,7 @@ async fn server_main() {
     let cli = Cli::parse();
     let result = match cli.command {
         None => {
-            vala_bifrost_redux::oracle::register_process_rss_sampler(process_peak_rss_bytes);
+            bifrost_oracle::oracle::register_process_rss_sampler(process_peak_rss_bytes);
             Box::pin(run(cli.mode, committed_bytes)).await
         }
         Some(Command::Init) => init().await,

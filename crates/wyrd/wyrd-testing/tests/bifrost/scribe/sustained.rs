@@ -8,8 +8,8 @@
 
 use std::sync::Arc;
 
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::geometry::DEFAULT_SHARD_COUNT;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::geometry::DEFAULT_SHARD_COUNT;
 use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
 

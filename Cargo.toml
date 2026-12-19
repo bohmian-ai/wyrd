@@ -45,7 +45,7 @@ bifrost-storage = { path = "crates/vala/bifrost-storage" }
 bifrost-forge = { path = "crates/vala/bifrost-forge" }
 bifrost-ingest = { path = "crates/vala/bifrost-ingest" }
 bifrost-execution = { path = "crates/vala/bifrost-execution" }
-vala-bifrost-redux = { path = "crates/vala/vala-bifrost-redux" }
+bifrost-oracle = { path = "crates/vala/bifrost-oracle" }
 vala-sql = { path = "crates/vala/vala-sql", version = "0.4.2" }
 vala-ingest = { path = "crates/vala/vala-ingest", version = "0.4.2" }
 vala-drift = { path = "crates/vala/vala-drift", version = "0.4.2" }
@@ -293,7 +293,7 @@ datafusion-distributed = { git = "file:///home/thorrester/Documents/GitHub/dataf
 # Vortex 0.95.0 with the Wyrd fork's generic primitives: fallible allocation,
 # the opener validation callback, footer and segment caches, structural
 # strategy hooks and per-function expression conversion. Bifrost's own layouts
-# live in `vala-bifrost-redux`. The crates.io patches below put it on the same
+# live in `bifrost-storage`. The crates.io patches below put it on the same
 # DataFusion 56 / Arrow 60.2 graph.
 vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "dffc685ce5ecfc4f80dab6f47514faaba9cffcf7", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
 vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "dffc685ce5ecfc4f80dab6f47514faaba9cffcf7" }

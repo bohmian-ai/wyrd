@@ -16,12 +16,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use vala_bifrost_redux::cluster::BifrostPeerTls;
-use vala_bifrost_redux::oracle::{
+use bifrost_oracle::cluster::BifrostPeerTls;
+use bifrost_oracle::oracle::{
     DiscoveredTail, DiscoveredTailRoute, OracleQueryParticipant, TailStreamDiscovery,
 };
-use vala_bifrost_redux::scan_sizing::ScanScope;
-use vala_bifrost_redux::scribe::tail_rpc::{
+use bifrost_oracle::scan_sizing::ScanScope;
+use bifrost_oracle::scribe::tail_rpc::{
     ActiveTailStream, FetchLiveTailService, TailCapture, TailReadError, TonicTailReadTransport,
 };
 use wyrd_spec::vala::api::{NodeId, TenantTableBinding};
@@ -573,9 +573,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use vala_bifrost_redux::cluster::BifrostPeerTls;
-    use vala_bifrost_redux::oracle::{OracleQueryParticipant, TailStreamDiscovery as _};
-    use vala_bifrost_redux::scribe::tail_rpc::{TailCapture, TailReadError};
+    use bifrost_oracle::cluster::BifrostPeerTls;
+    use bifrost_oracle::oracle::{OracleQueryParticipant, TailStreamDiscovery as _};
+    use bifrost_oracle::scribe::tail_rpc::{TailCapture, TailReadError};
     use wyrd_spec::DataTenantId;
     use wyrd_spec::vala::api::{
         ClusterCapabilities, ClusterRole, NodeId, ScribeCapabilitiesV1, TenantTableBinding,
@@ -590,8 +590,8 @@ mod tests {
         ReleaseTailCaptureResponse,
     };
 
-    use vala_bifrost_redux::scan_sizing::ScanScope;
-    use vala_bifrost_redux::scribe::tail_rpc::FetchLiveTailService;
+    use bifrost_oracle::scan_sizing::ScanScope;
+    use bifrost_oracle::scribe::tail_rpc::FetchLiveTailService;
 
     use super::RegistryTailStreamDiscovery;
 
@@ -747,12 +747,12 @@ mod tests {
 
     /// Builds an in-process Scribe at `epoch` on `node` with an empty memtable.
     fn local_scribe(node: uuid::Uuid, epoch: i64) -> Arc<FetchLiveTailService> {
-        use vala_bifrost_redux::stream_identity::{
+        use bifrost_oracle::stream_identity::{
             NodeId as StreamNodeId, StreamIdentity, WriterEpoch,
         };
         Arc::new(FetchLiveTailService::new(
             StreamIdentity::new(StreamNodeId::new(node), WriterEpoch::new(epoch)),
-            Arc::new(vala_bifrost_redux::scribe::memtable::Memtable::new()),
+            Arc::new(bifrost_oracle::scribe::memtable::Memtable::new()),
         ))
     }
 

@@ -17,9 +17,9 @@ use crate::mcp::Mcp;
 use crate::postgres::ServerPostgres;
 use crate::state::{AppState, AppStateInner, Bifrost, LimitsConfig, ServerSettings, TestHooks};
 use crate::verification::Verification;
+use bifrost_oracle::catalog::BifrostCatalog;
 use secrecy::ExposeSecret;
 use tempfile::TempDir;
-use vala_bifrost_redux::catalog::BifrostCatalog;
 use vala_sql::ValaPostgres;
 use wyrd_auth_verify::{TokenVerifier, WyrdAuthVerifySettings};
 use wyrd_dev_fixtures::pg::PgFixture;
@@ -68,10 +68,10 @@ async fn build_shared() -> SharedCatalog {
     .expect("local storage handle");
 
     let bifrost_storage = Arc::new(
-        vala_bifrost_redux::storage::BifrostStorage::new(
+        bifrost_oracle::storage::BifrostStorage::new(
             storage.backend_config(),
-            vala_bifrost_redux::storage::BifrostStoragePolicy::resolve(
-                vala_bifrost_redux::storage::BifrostStorageConfig::default(),
+            bifrost_oracle::storage::BifrostStoragePolicy::resolve(
+                bifrost_oracle::storage::BifrostStorageConfig::default(),
                 u64::from(u32::MAX),
                 false,
             )

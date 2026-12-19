@@ -1,6 +1,6 @@
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::resources::scribe_memory::MemoryCategory;
-use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::resources::scribe_memory::MemoryCategory;
+use bifrost_oracle::scribe::persistence::PersistenceFaults;
 use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
 

@@ -7,7 +7,7 @@
 
 use std::net::SocketAddr;
 
-use vala_bifrost_redux::oracle::peer::{
+use bifrost_oracle::oracle::peer::{
     ReservationBinding, ReservationOperationV1, ReservationTicketClaims, reservation_body_digest,
 };
 use wyrd_server::config::ServerTarget;

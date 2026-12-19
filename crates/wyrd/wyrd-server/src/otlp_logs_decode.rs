@@ -3,12 +3,10 @@
 use std::borrow::Cow;
 use std::mem::size_of;
 
-use vala_bifrost_redux::gate::{
-    AuthContext, IngestError, LogsOutcome, OtlpWireLimits, PreparedExport,
-};
-use vala_bifrost_redux::tables::logs::input::{BodyInput, RecordInput};
-use vala_bifrost_redux::tables::logs::{LogInput, log_row_output_bytes};
-use vala_bifrost_redux::tables::signal::{
+use bifrost_oracle::gate::{AuthContext, IngestError, LogsOutcome, OtlpWireLimits, PreparedExport};
+use bifrost_oracle::tables::logs::input::{BodyInput, RecordInput};
+use bifrost_oracle::tables::logs::{LogInput, log_row_output_bytes};
+use bifrost_oracle::tables::signal::{
     AttributeList, AttributePool, PoolRange, ResourceInput, ScopeInput,
 };
 use wyrd_tonic::otlp::common::v1::{AnyValue, EntityRef, KeyValue};
@@ -775,7 +773,7 @@ impl<'a> LogInputDecoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vala_bifrost_redux::tables::signal::{PooledEntry, PooledValue};
+    use bifrost_oracle::tables::signal::{PooledEntry, PooledValue};
     use wyrd_tonic::otlp::common::v1::{ArrayValue, InstrumentationScope, KeyValueList, any_value};
     use wyrd_tonic::otlp::resource::v1::Resource;
     use wyrd_tonic::prost::Message;
@@ -1043,9 +1041,8 @@ mod tests {
         let mut bytes = request.encode_to_vec();
         bytes.extend_from_slice(&[0xa0, 0x06, 0x01]);
         let expected = ExportLogsServiceRequest::decode(bytes.as_slice()).expect("prost fixture");
-        let (plan, _) =
-            preflight_logs_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
-                .expect("logs preflight");
+        let (plan, _) = preflight_logs_protobuf(&bytes, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
+            .expect("logs preflight");
         let decoded = decode_logs_protobuf(&bytes).expect("fixed logs decode");
         assert_eq!(decoded, expected);
         assert_eq!(decoded, request);
@@ -1108,9 +1105,8 @@ mod tests {
         push_raw_message_field(&mut request, 1, &resource);
 
         let expected = ExportLogsServiceRequest::decode(request.as_slice()).expect("prost fixture");
-        let (plan, _) =
-            preflight_logs_protobuf(&request, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
-                .expect("logs preflight");
+        let (plan, _) = preflight_logs_protobuf(&request, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
+            .expect("logs preflight");
         let decoded = decode_logs_protobuf(&request).expect("fixed logs decode");
         assert_eq!(decoded, expected);
         assert_eq!(plan.decode_bytes, decoded_logs_capacity(&decoded));
@@ -1139,7 +1135,7 @@ mod tests {
             };
             let result = preflight_logs_protobuf(
                 &request.encode_to_vec(),
-                vala_bifrost_redux::limits::OTLP_WIRE_LIMITS,
+                bifrost_oracle::limits::OTLP_WIRE_LIMITS,
             );
             assert_eq!(result.is_ok(), accepted, "depth {depth}");
         }
@@ -1156,7 +1152,7 @@ mod tests {
             push_varint(&mut bytes, u64::from(tag) << 3 | 4);
         }
         assert!(
-            preflight_logs_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS,).is_err()
+            preflight_logs_protobuf(&bytes, bifrost_oracle::limits::OTLP_WIRE_LIMITS,).is_err()
         );
     }
 
@@ -1266,8 +1262,8 @@ mod tests {
     /// Panics when a fixture falls back or either projection differs.
     #[test]
     fn borrowed_log_decode_projects_like_generated_decode() {
-        use vala_bifrost_redux::gate::attribution::log_card_uids;
-        use vala_bifrost_redux::tables::logs::project_log_input;
+        use bifrost_oracle::gate::attribution::log_card_uids;
+        use bifrost_oracle::tables::logs::project_log_input;
         let mut rich = rich_logs_request().encode_to_vec();
         rich.extend_from_slice(&[0xa0, 0x06, 0x01]);
         let many = ExportLogsServiceRequest {
@@ -1312,7 +1308,7 @@ mod tests {
             let generated = decode_logs_protobuf(&bytes).expect("fixture decodes");
             let generated_input = LogInput::from_generated(&generated.resource_logs);
             let (plan, counts) =
-                preflight_logs_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
+                preflight_logs_protobuf(&bytes, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
                     .expect("fixture preflights");
             let borrowed = decode_log_input(&bytes, counts).expect("fixture borrows");
             assert!(

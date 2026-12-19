@@ -34,7 +34,7 @@ done
 lanes=(
   unit:rust
   unit:typescript
-  integration:redux
+  integration:oracle
   integration:sql
   integration:server
   journey

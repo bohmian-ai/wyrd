@@ -2,8 +2,8 @@
 
 use std::mem::size_of;
 
-use vala_bifrost_redux::gate::{IngestError, OtlpWireLimits};
-use vala_bifrost_redux::tables::metrics::MetricOutputWidths;
+use bifrost_oracle::gate::{IngestError, OtlpWireLimits};
+use bifrost_oracle::tables::metrics::MetricOutputWidths;
 use wyrd_tonic::otlp::common::v1::{
     AnyValue, ArrayValue, EntityRef, InstrumentationScope, KeyValue, KeyValueList, any_value,
 };
@@ -1770,7 +1770,7 @@ fn decode_zigzag_i32(value: u64) -> i32 {
 mod tests {
     use super::*;
     use crate::otlp_decode::MAX_WIRE_GROUP_DEPTH;
-    use vala_bifrost_redux::limits::OTLP_WIRE_LIMITS;
+    use bifrost_oracle::limits::OTLP_WIRE_LIMITS;
     use wyrd_tonic::prost::Message;
 
     /// Creates one recursive attribute used across all metric shapes.

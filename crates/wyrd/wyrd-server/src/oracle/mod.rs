@@ -1,7 +1,7 @@
 //! Private Oracle peer authority owned by the server boot boundary.
 
+use bifrost_oracle::oracle::dispatcher::OraclePeerWorker;
 use std::sync::Arc;
-use vala_bifrost_redux::oracle::dispatcher::OraclePeerWorker;
 
 mod forwarding;
 mod lifecycle_controls;

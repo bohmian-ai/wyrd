@@ -21,9 +21,9 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use bifrost_oracle::stream_identity::NodeId;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use vala_bifrost_redux::stream_identity::NodeId;
 
 /// File name the stable identity is stored under inside the Scribe root.
 const IDENTITY_FILE_NAME: &str = "node-identity.json";

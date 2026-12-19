@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use base64::Engine;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_runtime::{Permission, PermissionSet, Principal, PrincipalKind};
 use wyrd_semver::{VersionBlock, VersionRange, VersionSpec};
 use wyrd_spec::DataTenantId;

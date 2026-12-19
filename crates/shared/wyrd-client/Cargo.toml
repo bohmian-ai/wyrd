@@ -76,7 +76,7 @@ workspace-hack.workspace = true
 # The ambient OpenTelemetry span a gateway call propagates.
 opentelemetry_sdk = { workspace = true }
 secrecy = { workspace = true }
-vala-bifrost-redux = { workspace = true }
+bifrost-oracle = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }

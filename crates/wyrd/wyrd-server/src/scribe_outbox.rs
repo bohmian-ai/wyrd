@@ -69,6 +69,23 @@ use arrow::array::{ArrayRef, RecordBatch, StringArray};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::writer::StreamWriter;
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::cluster::BifrostPeerTls;
+use bifrost_oracle::cluster::ClusterRegistry;
+use bifrost_oracle::contracts::{
+    CanonicalIngress, IngressPayload, Scribe, ScribeError, ScribeIngressFrame, StampedAttribution,
+};
+use bifrost_oracle::gate::attribution::{CardRegistry, batch_card_uids, native_card_uids};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::audit::projection::stage_audit_event;
+use bifrost_oracle::tables::gateway::CallsTable;
+use bifrost_oracle::tables::staged::{Cell, StagedRow};
+use bifrost_oracle::tables::storage::ObjectsTable;
+use bifrost_oracle::tables::traces::project_resource_spans;
+use bifrost_oracle::tables::{
+    ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
+    ExecutionInputsTable, ExecutionOutputsTable, ResultsTable, SpansTable,
+};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt as _;
@@ -76,23 +93,6 @@ use futures_util::stream::FuturesUnordered;
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::cluster::BifrostPeerTls;
-use vala_bifrost_redux::cluster::ClusterRegistry;
-use vala_bifrost_redux::contracts::{
-    CanonicalIngress, IngressPayload, Scribe, ScribeError, ScribeIngressFrame, StampedAttribution,
-};
-use vala_bifrost_redux::gate::attribution::{CardRegistry, batch_card_uids, native_card_uids};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::tables::audit::projection::stage_audit_event;
-use vala_bifrost_redux::tables::gateway::CallsTable;
-use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
-use vala_bifrost_redux::tables::storage::ObjectsTable;
-use vala_bifrost_redux::tables::traces::project_resource_spans;
-use vala_bifrost_redux::tables::{
-    ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, ResultsTable, SpansTable,
-};
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
 use wyrd_runtime::{PermissionSet, Principal, PrincipalKind};
 use wyrd_spec::DataTenantId;
@@ -1083,7 +1083,7 @@ impl ScribeRoute {
     /// submits to the ready Scribes in `cluster` membership, whatever other
     /// roles it runs. A process with neither reaches no Scribe.
     pub(crate) fn select(
-        local: Option<&Arc<vala_bifrost_redux::scribe::ScribeImpl>>,
+        local: Option<&Arc<bifrost_oracle::scribe::ScribeImpl>>,
         cluster: &Arc<ClusterRegistry>,
         tls: Option<&BifrostPeerTls>,
         cards: Option<CardRegistry>,
@@ -1385,7 +1385,7 @@ impl ScribeSink {
                 scribe,
                 groups.clone().map(CardRegistry::new),
             )),
-            vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+            bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
             Self::DEFAULT_LIMITS,
             groups,
             None,
@@ -2326,12 +2326,12 @@ mod tests {
 
     use arrow::array::{Array as _, AsArray as _};
     use arrow::ipc::reader::StreamReader;
+    use bifrost_oracle::catalog::{TableRef, TableUid};
+    use bifrost_oracle::cluster::BifrostPeerTls;
+    use bifrost_oracle::cluster::{ClusterRegistry, ClusterSnapshot};
+    use bifrost_oracle::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
+    use bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
     use chrono::Utc;
-    use vala_bifrost_redux::catalog::{TableRef, TableUid};
-    use vala_bifrost_redux::cluster::BifrostPeerTls;
-    use vala_bifrost_redux::cluster::{ClusterRegistry, ClusterSnapshot};
-    use vala_bifrost_redux::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
-    use vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
     use wyrd_runtime::audit::AuditStage;
     use wyrd_runtime::outbox::OutboxSink as _;
     use wyrd_spec::DataTenantId;
@@ -5226,7 +5226,7 @@ mod tests {
         ];
         for (error, refusal) in cases {
             assert_eq!(ScribeRefusal::from_scribe(&error), refusal, "{error}");
-            let status = vala_bifrost_redux::gate::IngestError::from_scribe(error).into_status();
+            let status = bifrost_oracle::gate::IngestError::from_scribe(error).into_status();
             assert_eq!(ScribeRefusal::from_code(status.code()), refusal, "{status}");
         }
         for code in [Code::DeadlineExceeded, Code::Cancelled] {

@@ -357,7 +357,7 @@ pub enum DerivedLookup<'a> {
 
 /// Single-flight claim on one governed derived table, holding its election
 /// placeholder and the table's store charge. Execution prepares the entries,
-/// charging transient buffers through [`Self::reserve`] and walking
+/// charging transient buffers through [`Self::try_reserve`] and walking
 /// [`Self::stage`], then calls [`Self::publish`]. Dropping the claim
 /// unpublished aborts the flight: both charges release and the placeholder is
 /// removed so a later drain can build again.

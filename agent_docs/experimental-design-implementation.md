@@ -158,7 +158,7 @@ Save compact milestone snapshots (`result.json`, `summary.md`, and symbolized
 - Any new commit in the `vortex` or `datafusion` forks must be reviewed under
   that fork's review skill (`vortex-review` / `datafusion-review`), committed
   locally, pinned in root `Cargo.toml`, synced in
-  `crates/vala/vala-bifrost-redux/src/oracle/codec.rs`
+  `crates/vala/bifrost-oracle/src/oracle/codec.rs`
   (`ORACLE_VORTEX_REVISION` / `ORACLE_DATAFUSION_REVISION`), and verified with
   `mise exec -- cargo hakari generate`.
 - Zero `unsafe` in `wyrd-vortex`, zero `cfg(target_os)` gating, zero

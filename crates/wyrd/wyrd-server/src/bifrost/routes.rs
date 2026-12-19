@@ -361,7 +361,7 @@ fn parse_idempotency_key(headers: &HeaderMap) -> Result<uuid::Uuid, WyrdError> {
 ///
 /// Validates `Content-Type: application/vnd.apache.arrow.stream` and the
 /// required `Idempotency-Key` UUID header before handing off the staged
-/// [`EdgeTimer`] and streaming the body into [`vala_bifrost_redux::bulk::BulkIngest`].
+/// [`EdgeTimer`] and streaming the body into [`bifrost_oracle::bulk::BulkIngest`].
 ///
 /// # Errors
 ///

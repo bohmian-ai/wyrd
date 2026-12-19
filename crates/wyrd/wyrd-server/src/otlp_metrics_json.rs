@@ -2,7 +2,7 @@
 
 use std::mem::size_of;
 
-use vala_bifrost_redux::gate::IngestError;
+use bifrost_oracle::gate::IngestError;
 use wyrd_tonic::otlp::metrics::v1::{
     Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
     HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary,
@@ -849,8 +849,8 @@ mod tests {
     }
 
     /// Builds permissive immutable limits for focused decoder tests.
-    fn test_limits() -> vala_bifrost_redux::gate::OtlpWireLimits {
-        vala_bifrost_redux::gate::OtlpWireLimits {
+    fn test_limits() -> bifrost_oracle::gate::OtlpWireLimits {
+        bifrost_oracle::gate::OtlpWireLimits {
             request_bytes: 1 << 20,
             value_depth: 8,
             time_partitions: 32,

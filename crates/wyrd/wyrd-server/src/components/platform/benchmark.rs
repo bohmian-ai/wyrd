@@ -17,17 +17,15 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::routing::post;
+use bifrost_oracle::catalog::{BIFROST_CATALOG_NAME, BifrostCatalog, TableRef, TenantTableBinding};
+use bifrost_oracle::contracts::ScribeError;
+use bifrost_oracle::forge::{ForgeCommitNotice, ForgeTableKey, ForgeTableSettings};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::ScribeImpl;
 use iceberg::transaction::{ApplyTransactionAction as _, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use utoipa_axum::router::OpenApiRouter;
-use vala_bifrost_redux::catalog::{
-    BIFROST_CATALOG_NAME, BifrostCatalog, TableRef, TenantTableBinding,
-};
-use vala_bifrost_redux::contracts::ScribeError;
-use vala_bifrost_redux::forge::{ForgeCommitNotice, ForgeTableKey, ForgeTableSettings};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::ScribeImpl;
 use vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity;
 use wyrd_auth::platform_authz::{PLATFORM_TENANTS_RESOURCE, PlatformAuthorization};
 use wyrd_runtime::Permission;
@@ -442,7 +440,7 @@ async fn compaction_status(
     }))
 }
 
-/// Inspect sealed Vortex files on disk via `vala_bifrost_redux::vortex::SealedRun`.
+/// Inspect sealed Vortex files on disk via `bifrost_oracle::vortex::SealedRun`.
 ///
 /// # Errors
 /// Returns 401/403 on authz failure, or an internal error if any file cannot be
@@ -473,7 +471,7 @@ async fn inspect_vortex(
 /// Opens one sealed Vortex file and extracts its footer row count and shredded
 /// span attribute keys.
 fn inspect_one_vortex_file(path: &Path) -> Result<VortexFileInspection, String> {
-    let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
+    let run = bifrost_oracle::vortex::SealedRun::open_recovered(path)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     let row_count = run.footer().row_count();
     let schema = run

@@ -28,7 +28,7 @@ use wyrd_spec::vala::api::AuditEvent;
 
 use crate::audit;
 use crate::auth::browser::RecentHumanLogin;
-use crate::auth::{RequestOrigin, auth_not_configured};
+use crate::auth::{PublicOrigin, auth_not_configured};
 use crate::components::auth::Caller;
 use crate::http::TenantKey;
 use crate::http::error::WyrdErrorResponse;
@@ -152,7 +152,7 @@ fn refuse_after_decision<T>(
 #[tracing::instrument(skip_all, fields(operation = "identity.oidc.connections.list"))]
 async fn list_connections(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     caller: Caller,
 ) -> Result<Json<HumanConnectionsResponse>, WyrdErrorResponse> {
     let decision = decide(&state, &caller, "identity.oidc.connections.list")?;
@@ -206,7 +206,7 @@ async fn list_connections(
 #[tracing::instrument(skip_all, fields(operation = "identity.oidc.candidate.put"))]
 async fn put_candidate(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     caller: Caller,
     body: Bytes,
 ) -> Result<Json<HumanConnectionView>, WyrdErrorResponse> {
@@ -277,7 +277,7 @@ async fn put_candidate(
 #[tracing::instrument(skip_all, fields(operation = "identity.oidc.candidate.test"))]
 async fn test_candidate(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     caller: Caller,
     Json(request): Json<ConnectionTestRequest>,
 ) -> Result<Json<ConnectionTestResponse>, WyrdErrorResponse> {
@@ -341,7 +341,7 @@ async fn test_candidate(
 #[tracing::instrument(skip_all, fields(operation = "identity.oidc.candidate.activate"))]
 async fn activate_candidate(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     caller: Caller,
     Json(request): Json<ConnectionActivate>,
 ) -> Result<Json<HumanConnectionView>, WyrdErrorResponse> {
@@ -477,7 +477,7 @@ async fn remove_connection(
 )]
 async fn renew_connection_encryption(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     caller: Caller,
     Path((_, id)): Path<(TenantKey, Uuid)>,
 ) -> Result<Json<HumanConnectionView>, WyrdErrorResponse> {
@@ -855,7 +855,7 @@ mod pg_tests {
 
         let Json(begun) = test_candidate(
             State(state.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             Json(ConnectionTestRequest {
                 expected_revision: 1,
@@ -924,7 +924,7 @@ mod pg_tests {
         .await;
         let refused = put_candidate(
             State(denied.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             Bytes::from_static(b"{not json"),
         )
@@ -947,7 +947,7 @@ mod pg_tests {
         .await;
         let malformed = put_candidate(
             State(state.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             Bytes::from_static(b"{not json"),
         )
@@ -957,7 +957,7 @@ mod pg_tests {
 
         let unsupported = put_candidate(
             State(state.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             candidate_body("https://idp.example.com", "PrivateKeyJwt"),
         )
@@ -970,7 +970,7 @@ mod pg_tests {
 
         let Json(staged) = put_candidate(
             State(state.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             candidate_body("https://idp.example.com", "Public"),
         )
@@ -1081,7 +1081,7 @@ mod pg_tests {
 
         let Json(renewed) = renew_connection_encryption(
             State(state.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             Path((serde::de::IgnoredAny, candidate.id)),
         )
@@ -1129,7 +1129,7 @@ mod pg_tests {
             .expect("second tenant seeds");
         let refused = renew_connection_encryption(
             State(state.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(foreign),
             Path((serde::de::IgnoredAny, candidate.id)),
         )
@@ -1140,7 +1140,7 @@ mod pg_tests {
         transit.set_available(false);
         let outage = renew_connection_encryption(
             State(state.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             Path((serde::de::IgnoredAny, candidate.id)),
         )
@@ -1157,7 +1157,7 @@ mod pg_tests {
         let encrypts = transit.requests("encrypt").await;
         let renewal = renew_connection_encryption(
             State(state.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             Path((serde::de::IgnoredAny, candidate.id)),
         );
@@ -1185,7 +1185,7 @@ mod pg_tests {
         );
         let retired = renew_connection_encryption(
             State(state.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             Path((serde::de::IgnoredAny, candidate.id)),
         )
@@ -1232,7 +1232,7 @@ mod pg_tests {
         let encrypts = transit.requests("encrypt").await;
         let renewal = renew_connection_encryption(
             State(cut_off.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             Path((serde::de::IgnoredAny, second.id)),
         );
@@ -1275,7 +1275,7 @@ mod pg_tests {
         );
         let refused = renew_connection_encryption(
             State(denied.clone()),
-            RequestOrigin(origin()),
+            PublicOrigin(origin()),
             caller(tenant),
             Path((serde::de::IgnoredAny, candidate.id)),
         )

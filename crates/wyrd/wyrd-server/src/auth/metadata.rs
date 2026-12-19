@@ -2,8 +2,8 @@
 //! `/.well-known/oauth-authorization-server`.
 //!
 //! The metadata describes the token, device authorization, and revocation
-//! endpoints on the origin the request arrived at ([`RequestOrigin`]), so
-//! nothing is configured. Browser sign-in is not an OAuth client flow: it
+//! endpoints on the deployment's public origin ([`PublicOrigin`]), whatever
+//! host or forwarding headers a request names. Browser sign-in is not an OAuth client flow: it
 //! uses Wyrd's own browser-session operations under `/auth/browser`, so no
 //! authorization endpoint or response type is advertised.
 
@@ -13,24 +13,21 @@ use wyrd_spec::auth::{AbsoluteUrl, AuthorizationServerMetadata};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 
 use crate::auth::oauth::GRANT_TYPES;
-use crate::auth::{RequestOrigin, auth_not_configured};
+use crate::auth::{PublicOrigin, auth_not_configured};
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
 
 /// `GET /.well-known/oauth-authorization-server` — RFC 8414 §3 metadata,
-/// with every endpoint on the origin the request arrived at.
+/// with every endpoint on the deployment's public origin.
 ///
 /// # Errors
-/// Returns problem JSON when auth is not configured or the request names no
-/// usable host.
+/// Returns problem JSON when auth is not configured.
 #[utoipa::path(
     get,
     path = "/.well-known/oauth-authorization-server",
     responses(
         (status = 200, description = "Authorization server metadata",
           body = AuthorizationServerMetadata),
-        (status = 400, description = "The request names no usable host \
-          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 500, description = "Auth is not configured (WYRD_SPEC_500_INTERNAL)",
           body = WyrdProblem)
     ),
@@ -39,7 +36,7 @@ use crate::state::AppState;
 )]
 pub async fn metadata(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
 ) -> Result<Json<AuthorizationServerMetadata>, WyrdErrorResponse> {
     state
         .auth
@@ -50,7 +47,7 @@ pub async fn metadata(
     let url = |path: &str| {
         AbsoluteUrl::new(format!("{origin}{path}")).map_err(|error| {
             WyrdErrorResponse::from(WyrdError::Internal {
-                message: format!("the request origin does not form an endpoint URL: {error}"),
+                message: format!("the public origin does not form an endpoint URL: {error}"),
                 details: serde_json::json!({}),
             })
         })

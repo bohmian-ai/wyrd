@@ -27,7 +27,7 @@ use wyrd_spec::auth::{CallbackQuery, LoginMethodsQuery, LoginMethodsResponse, So
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::request_id::RequestId;
 
-use crate::auth::RequestOrigin;
+use crate::auth::PublicOrigin;
 use crate::auth::browser::{
     LOGIN_COOKIE, LOGIN_COOKIE_MAX_AGE_SECONDS, SOCIAL_LOGIN_COOKIE_PATH, browser_sessions,
     clear_login_cookie, cookie_header, cookie_pairs, login_binding, login_refused, request_id,
@@ -138,7 +138,7 @@ pub(crate) async fn available_methods(
 #[tracing::instrument(level = "info", skip(state, origin, headers, query, id))]
 pub async fn callback(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     Path(name): Path<String>,
     headers: HeaderMap,
     id: Option<Extension<RequestId>>,
@@ -276,7 +276,7 @@ const SIGNUP_COOKIE_MAX_AGE_SECONDS: u64 = 300;
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn signup(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     RequestSource(source): RequestSource,
     request: Result<Json<SignupBeginRequest>, JsonRejection>,
@@ -374,7 +374,7 @@ const SIGNUP_EMAIL_COOKIE: &str = "wyrd_signup_email";
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn signup_verify(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     request: Result<Json<SignupVerifyRequest>, JsonRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -498,7 +498,7 @@ pub async fn signup_proof(
 #[tracing::instrument(level = "info", skip_all)]
 pub async fn signup_complete(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     RequestSource(source): RequestSource,
     id: Option<Extension<RequestId>>,

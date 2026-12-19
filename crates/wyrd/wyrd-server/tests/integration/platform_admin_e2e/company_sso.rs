@@ -65,6 +65,7 @@ impl Workspace {
         let google = wiremock::MockServer::start().await;
         let corp = wiremock::MockServer::start().await;
         let srv = WyrdTestServer::builder()
+            .with_public_url_for_test(super::SOCIAL_ORIGIN)
             .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
                 google_issuer: Some(google.uri()),
                 ..Default::default()
@@ -832,7 +833,10 @@ async fn a_company_administrator_enables_and_disables_required_sso() {
     assert_eq!(enabled["revision"], 1);
     let replica = workspace
         .srv
-        .start_replica(wyrd_testing::WyrdTestServerBuilder::default())
+        .start_replica(
+            wyrd_testing::WyrdTestServerBuilder::default()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN),
+        )
         .await
         .expect("replica boots");
     let (status, replicated) = social_call(
@@ -1162,7 +1166,10 @@ async fn required_sso_ends_existing_credentials_and_disabling_revives_none() {
     let company_refresh = workspace.refresh_family(&company).await;
     let replica = workspace
         .srv
-        .start_bound_replica(wyrd_testing::WyrdTestServerBuilder::default())
+        .start_bound_replica(
+            wyrd_testing::WyrdTestServerBuilder::default()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN),
+        )
         .await
         .expect("replica boots");
     // The CLI's and SDKs' renewal client, over HTTP to the other replica.
@@ -1377,7 +1384,10 @@ async fn operator_method_disablement_ends_anchored_credentials() {
     let company = workspace.company_session("corp-member", &[]).await;
     let replica = workspace
         .srv
-        .start_replica(wyrd_testing::WyrdTestServerBuilder::default())
+        .start_replica(
+            wyrd_testing::WyrdTestServerBuilder::default()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN),
+        )
         .await
         .expect("replica boots");
     let slug = workspace.slug.clone();

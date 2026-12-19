@@ -240,7 +240,9 @@ async fn superuser(server: &WyrdTestServer, sql: &'static str, bind: Uuid) {
 /// Panics when the server fails to start or any expectation fails.
 #[tokio::test(flavor = "current_thread")]
 async fn browser_session_authority_is_tenant_bound_and_revocable() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("test server starts");
     let acme = server.pg_fixture().tenant_slug().to_owned();
@@ -672,7 +674,9 @@ async fn session_state(server: &WyrdTestServer, cookie: &str) -> (String, String
 /// Panics when the server fails to start or any expectation fails.
 #[tokio::test(flavor = "current_thread")]
 async fn browser_session_requests_enforce_origin_and_bearer_precedence() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("test server starts");
     let acme = server.pg_fixture().tenant_slug().to_owned();
@@ -1059,7 +1063,9 @@ async fn login(server: &WyrdTestServer, username: &str, secret: &str) -> Browser
 /// Panics when the server fails to start or any expectation fails.
 #[tokio::test(flavor = "current_thread")]
 async fn local_signup_login_and_password_lifecycle() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("test server starts");
     let acme = server.pg_fixture().tenant_slug().to_owned();
@@ -1320,7 +1326,9 @@ async fn local_signup_login_and_password_lifecycle() {
 /// Panics when the server fails to start or any expectation fails.
 #[tokio::test(flavor = "current_thread")]
 async fn password_routes_refuse_invalid_bodies() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("test server starts");
     let secret = "invalid-body-secret-0451";
@@ -1380,7 +1388,9 @@ async fn password_routes_refuse_invalid_bodies() {
 /// Panics when the server fails to start or any expectation fails.
 #[tokio::test(flavor = "current_thread")]
 async fn scoped_invitations_enroll_exactly_their_assignments() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("test server starts");
     let admin = admin_bearer(&server, server.data_tenant_id()).await;
@@ -1550,7 +1560,9 @@ async fn scoped_invitations_enroll_exactly_their_assignments() {
 /// Panics when the server fails to start or any expectation fails.
 #[tokio::test(flavor = "current_thread")]
 async fn local_signup_is_tenant_bound_and_rate_limited() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("test server starts");
     let acme = server.pg_fixture().tenant_slug().to_owned();
@@ -1760,6 +1772,7 @@ async fn local_signup_is_tenant_bound_and_rate_limited() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_user_key_request_within_the_configured_body_limit_is_issued() {
     let server = WyrdTestServerBuilder::default()
+        .with_public_url_for_test(ORIGIN)
         .with_limits_for_test(wyrd_server::state::LimitsConfig {
             body_bytes: 4 * 1024 * 1024,
             audio_upload_bytes: 26_214_400,
@@ -1829,7 +1842,9 @@ async fn a_user_key_request_within_the_configured_body_limit_is_issued() {
 /// Panics when the server fails to start or any expectation fails.
 #[tokio::test(flavor = "current_thread")]
 async fn user_keys_preserve_owner_scope_and_credential_lifecycle() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("test server starts");
     let acme = server.pg_fixture().tenant_slug().to_owned();
@@ -2210,7 +2225,9 @@ fn link_code(issued: &Value) -> String {
 /// Panics when the server fails to start or any expectation fails.
 #[tokio::test(flavor = "current_thread")]
 async fn an_administrator_invites_a_team_by_copied_links() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("test server starts");
     let acme = server.pg_fixture().tenant_slug().to_owned();
@@ -2448,7 +2465,9 @@ fn assert_refused(response: &BrowserResponse, case: &str, field: &str, secret: &
 /// Panics when the server fails to start or a path applies another policy.
 #[tokio::test(flavor = "current_thread")]
 async fn every_password_path_holds_the_fifteen_character_minimum() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("test server starts");
     let acme = server.pg_fixture().tenant_slug().to_owned();
@@ -2580,7 +2599,9 @@ async fn every_password_path_holds_the_fifteen_character_minimum() {
 /// Panics when the credential is unusable or the removed recovery operation issues a session.
 #[tokio::test]
 async fn console_service_key_is_headless_only() {
-    let server = WyrdTestServer::start_in_process()
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let (_, key) = service(&server, server.data_tenant_id(), "console-client").await;

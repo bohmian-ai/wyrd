@@ -29,7 +29,7 @@ use wyrd_spec::auth::{
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 
 use super::identity::{authorize, authorize_read, commit_decision, decide, operator};
-use crate::auth::RequestOrigin;
+use crate::auth::PublicOrigin;
 use crate::components::auth::PlatformCaller;
 use crate::components::platform::routes::{directory, provision_error};
 use crate::http::error::WyrdErrorResponse;
@@ -150,7 +150,7 @@ fn provider(name: &str) -> Result<SocialProvider, WyrdErrorResponse> {
 async fn read_overview(
     State(state): State<AppState>,
     caller: PlatformCaller,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
 ) -> Result<Json<PlatformOverview>, WyrdErrorResponse> {
     let pool = operator(&state)?;
     let audit = state.bifrost.scribe_outbox();
@@ -213,7 +213,7 @@ async fn read_overview(
 async fn list_providers(
     State(state): State<AppState>,
     caller: PlatformCaller,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
 ) -> Result<Json<SocialProvidersResponse>, WyrdErrorResponse> {
     let pool = operator(&state)?;
     authorize_read(
@@ -256,7 +256,7 @@ async fn list_providers(
 async fn configure_provider(
     State(state): State<AppState>,
     caller: PlatformCaller,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     Path(name): Path<String>,
     Json(request): Json<ConfigureSocialProviderRequest>,
 ) -> Result<Json<SocialProviderView>, WyrdErrorResponse> {
@@ -309,7 +309,7 @@ async fn configure_provider(
 async fn test_provider(
     State(state): State<AppState>,
     caller: PlatformCaller,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     Path(name): Path<String>,
     Json(request): Json<SocialProviderTestRequest>,
 ) -> Result<Json<SocialProviderTestResponse>, WyrdErrorResponse> {
@@ -362,7 +362,7 @@ async fn test_provider(
 async fn enable_provider(
     State(state): State<AppState>,
     caller: PlatformCaller,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     Path(name): Path<String>,
     Json(request): Json<EnableSocialProviderRequest>,
 ) -> Result<Json<SocialProviderView>, WyrdErrorResponse> {

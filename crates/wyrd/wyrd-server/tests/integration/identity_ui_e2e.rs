@@ -183,6 +183,7 @@ async fn bff_preserves_trusted_sources(srv: &WyrdTestServer, origin: &str) {
     let replica = Box::pin(
         srv.start_bound_replica(
             WyrdTestServerBuilder::default()
+                .with_public_url_for_test(origin)
                 .with_trusted_ingress_for_test(&["127.0.0.1/32", "::1/128"], CLIENT_ADDRESS_HEADER),
         ),
     )
@@ -510,13 +511,16 @@ async fn production_ui_bff_journey() {
     let host = format!("localhost:{}", free_port());
     let origin = format!("http://{host}");
     let srv = WyrdTestServerBuilder::default()
+        .with_public_url_for_test(&origin)
         .start_bound()
         .await
         .expect("server starts");
     let server = srv.base_url().expect("bound server has a URL").to_owned();
-    let replica = Box::pin(srv.start_bound_replica(WyrdTestServerBuilder::default()))
-        .await
-        .expect("server replica starts");
+    let replica = Box::pin(
+        srv.start_bound_replica(WyrdTestServerBuilder::default().with_public_url_for_test(&origin)),
+    )
+    .await
+    .expect("server replica starts");
     let replica_url = replica
         .base_url()
         .expect("bound replica has a URL")
@@ -711,6 +715,7 @@ async fn usage_ui_journey() {
     let host = format!("localhost:{}", free_port());
     let origin = format!("http://{host}");
     let srv = WyrdTestServerBuilder::default()
+        .with_public_url_for_test(&origin)
         .start_bound()
         .await
         .expect("server starts");
@@ -1192,6 +1197,7 @@ async fn board_ui_journey() {
     mock.sign_in("octo");
     mock.install_target(INSTALLATION);
     let srv = WyrdTestServerBuilder::default()
+        .with_public_url_for_test(&origin)
         .with_github_app_for_test(&mock)
         .start_bound()
         .await
@@ -1295,6 +1301,7 @@ async fn onboarding_ui_journey() {
     let google = format!("http://127.0.0.1:{}", free_port());
     let siteverify = format!("http://127.0.0.1:{}/siteverify", free_port());
     let srv = WyrdTestServerBuilder::default()
+        .with_public_url_for_test(&origin)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google.clone()),
             turnstile_siteverify_url: Some(siteverify.clone()),

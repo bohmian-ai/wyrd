@@ -52,6 +52,10 @@ shellexpand = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true, features = ["signal", "net", "fs", "io-util"] }
 tokio-util = { workspace = true }
+hyper = { workspace = true, features = ["server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["server-auto", "tokio", "service", "http1", "http2"] }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 bytes = { workspace = true }
 url = { workspace = true }
 axum = { workspace = true }

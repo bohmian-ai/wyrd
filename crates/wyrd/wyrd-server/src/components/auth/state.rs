@@ -40,7 +40,7 @@ pub struct ServerAuth {
     /// The tenant human-connection owner, built once at boot over the runtime
     /// store, facade, and screened HTTP. Human login, the callback, and
     /// connection administration all resolve human trust through it; the
-    /// callback URL comes from each request's origin.
+    /// callback URL comes from [`Self::public_origin`].
     pub human_connections: Option<HumanConnections>,
     /// The platform federated-login owner, built once at boot when the
     /// platform plane and a signing key exist. The begin and callback routes
@@ -65,11 +65,19 @@ pub struct ServerAuth {
     /// The deployment's trusted ingress, through which every per-source
     /// admission window derives a request's source.
     pub trusted_ingress: crate::auth::source::TrustedIngress,
+    /// The deployment's validated public origin (`WYRD_PUBLIC_URL`): every
+    /// sign-in callback, issuer URL, browser redirect and exact `Origin`
+    /// check uses it, whatever host a request names.
+    pub public_origin: url::Url,
 }
 
 impl Default for ServerAuth {
     /// No issuance, verification, resolvers, or logins, with RBAC permission
-    /// checks; unit-test shells start from this.
+    /// checks and the local development public origin; unit-test shells
+    /// start from this.
+    ///
+    /// # Panics
+    /// Never: the default public URL is a static valid origin.
     fn default() -> Self {
         Self {
             issuing_key: None,
@@ -86,6 +94,8 @@ impl Default for ServerAuth {
             permission_check: Arc::new(RbacCheck),
             authority: Arc::default(),
             trusted_ingress: crate::auth::source::TrustedIngress::default(),
+            public_origin: url::Url::parse(crate::config::DEFAULT_PUBLIC_URL)
+                .expect("invariant: the default public URL is a valid origin"),
         }
     }
 }

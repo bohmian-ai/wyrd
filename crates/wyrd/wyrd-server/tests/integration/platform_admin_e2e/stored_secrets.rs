@@ -399,6 +399,7 @@ async fn seed(srv: &WyrdTestServer, provider: &wiremock::MockServer, slugs: &[&s
 async fn start(transit: &TransitFixture, active: &str, retained: &[&str]) -> WyrdTestServer {
     Box::pin(
         WyrdTestServer::builder()
+            .with_public_url_for_test(super::SOCIAL_ORIGIN)
             .with_kms_for_test(transit.config(active, retained))
             .start_bound(),
     )
@@ -417,9 +418,13 @@ async fn roll_out(
     active: &str,
     retained: &[&str],
 ) -> WyrdTestServer {
-    Box::pin(srv.restart_bound(
-        WyrdTestServer::builder().with_kms_for_test(transit.config(active, retained)),
-    ))
+    Box::pin(
+        srv.restart_bound(
+            WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
+                .with_kms_for_test(transit.config(active, retained)),
+        ),
+    )
     .await
     .expect("server restarts")
 }
@@ -1180,6 +1185,7 @@ async fn roll_out_with_edge_timeout(
     Box::pin(
         srv.restart_bound(
             WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
                 .with_kms_for_test(transit.config("k2", &["k1"]))
                 .with_limits_for_test(wyrd_server::state::LimitsConfig {
                     timeout: EDGE_TIMEOUT,
@@ -1595,6 +1601,7 @@ async fn reboot_with_issuer(
     Box::pin(
         srv.restart_bound(
             WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
                 .with_kms_for_test(transit.config(active, retained))
                 .with_trusted_issuer_configs(vec![issuer]),
         ),
@@ -1678,6 +1685,7 @@ async fn activation_keeps_an_unchanged_configured_issuer_secret() {
     let configured = |auth| configured_issuer(&provider.uri(), auth);
     let srv = Box::pin(
         WyrdTestServer::builder()
+            .with_public_url_for_test(super::SOCIAL_ORIGIN)
             .with_kms_for_test(transit.config("k1", &[]))
             .with_trusted_issuer_configs(vec![configured(secret_post("configured-1"))])
             .start_bound(),
@@ -1787,6 +1795,7 @@ async fn a_restart_keeps_a_configured_issuer_secret_it_cannot_open() {
     let configured = || configured_issuer(&provider.uri(), secret_post("configured-1"));
     let srv = Box::pin(
         WyrdTestServer::builder()
+            .with_public_url_for_test(super::SOCIAL_ORIGIN)
             .with_kms_for_test(transit.config("k1", &[]))
             .with_trusted_issuer_configs(vec![configured()])
             .start_bound(),

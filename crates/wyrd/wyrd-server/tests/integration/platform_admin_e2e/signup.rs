@@ -107,6 +107,7 @@ async fn rooted_signup_server(
     social: wyrd_server::config::SocialConfig,
 ) -> (WyrdTestServer, String, secrecy::SecretString) {
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
         .with_social_endpoints_for_test(social)
         .with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER)
         .with_kms_for_test(kms(&wrapping_keys(), OLD_KEY, &[NEW_KEY]))
@@ -1668,6 +1669,7 @@ async fn the_owned_workspace_cap_holds_atomically_across_purge() {
     let twin = srv
         .start_replica(
             WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
                 .with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER)
                 .with_kms_for_test(kms(&keys, OLD_KEY, &[NEW_KEY])),
         )
@@ -1780,6 +1782,7 @@ async fn the_owned_workspace_cap_holds_atomically_across_purge() {
     let rotated = srv
         .start_replica(
             WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
                 .with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER)
                 .with_kms_for_test(kms(&keys, NEW_KEY, &[OLD_KEY])),
         )
@@ -1848,6 +1851,7 @@ async fn the_owned_workspace_cap_holds_atomically_across_purge() {
     let retired = srv
         .start_replica(
             WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
                 .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
                     google_issuer: Some(google.uri()),
                     turnstile_siteverify_url: Some(cloudflare.uri()),
@@ -2069,6 +2073,7 @@ async fn signup_refuses_without_its_derivation_key() {
     let keyless = srv
         .start_replica(
             WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
                 .with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER)
                 .with_kms_for_test(kms(&keys, FOREIGN_KEY, &[])),
         )
@@ -2325,6 +2330,7 @@ async fn sign_in_starts_are_admitted_per_source() {
     let twin = srv
         .start_replica(
             WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
                 .with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER)
                 .with_kms_for_test(srv.kms_config_for_test().clone()),
         )
@@ -2401,6 +2407,7 @@ async fn sign_in_starts_are_admitted_per_source() {
     let keyless = srv
         .start_replica(
             WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
                 .with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER)
                 .with_kms_for_test(kms(&keys, FOREIGN_KEY, &[])),
         )

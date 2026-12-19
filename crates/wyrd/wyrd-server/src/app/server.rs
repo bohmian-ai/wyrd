@@ -9,6 +9,8 @@ use std::time::Duration;
 use axum::Router;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
+use wyrd_tonic::tonic::service::Routes;
+use wyrd_tonic::tonic::transport::Server as TonicServer;
 use wyrd_tonic::tonic::transport::server::Router as TonicRouter;
 use wyrd_tonic::tonic_health::server::HealthReporter;
 
@@ -19,6 +21,7 @@ use crate::app::supervise::{
     TaskExit, TaskId, classify_first_exit_with_shutdown, drain_with_shutdown_hooks, fallible_task,
     restarting_worker, worker_task,
 };
+use crate::app::tls::{PublicServices, load_public_tls, serve_tls};
 use crate::boot::{
     ServerBootError, check_card_recovery_pool, spawn_maintenance_scheduler, spawn_storage_sweeper,
 };
@@ -26,8 +29,8 @@ use crate::components::cards::reconciler;
 use crate::components::health::readiness_loop;
 use crate::config::{BifrostRoles, BifrostRuntimeRole, ServeMode, WyrdServerConfig};
 use crate::grpc::{
-    GrpcRouterConfig, build_app_grpc, build_peer_grpc, drive_health_status, publish_initial_health,
-    serve_grpc_with_listener, serve_peer_grpc_with_listener,
+    GrpcRouterConfig, build_app_grpc_routes, build_peer_grpc, drive_health_status, grpc_server,
+    publish_initial_health, serve_grpc_with_listener, serve_peer_grpc_with_listener,
 };
 use crate::state::{AppState, BifrostShutdownReport};
 
@@ -88,7 +91,11 @@ pub struct WyrdServer {
     config: WyrdServerConfig,
     state: AppState,
     http_router: Router,
-    grpc_router: TonicRouter,
+    /// The public gRPC services, served by [`Self::grpc_server`] on the
+    /// plaintext gRPC listener or beside HTTP on the native TLS listener.
+    grpc_routes: Routes,
+    /// The public gRPC listener's transport settings.
+    grpc_server: TonicServer,
     /// Private Bifrost peer router, present only for a peer-bearing target.
     peer_router: Option<TonicRouter>,
     reporter: HealthReporter,
@@ -134,15 +141,13 @@ impl WyrdServer {
     ) -> Result<Self, ServerBootError> {
         let (reporter, health_service) = wyrd_tonic::tonic_health::server::health_reporter();
 
-        let grpc_router = build_app_grpc(
-            &state,
-            health_service,
-            GrpcRouterConfig {
-                reflection_enabled: config.grpc.reflection_enabled,
-                tls_identity: None,
-                tenant_spans: state.bifrost.tenant_span_sink(),
-            },
-        )?;
+        let grpc_routes =
+            build_app_grpc_routes(&state, health_service, config.grpc.reflection_enabled)?;
+        let grpc_server = grpc_server(GrpcRouterConfig {
+            reflection_enabled: config.grpc.reflection_enabled,
+            tls_identity: None,
+            tenant_spans: state.bifrost.tenant_span_sink(),
+        })?;
         let peer_router = match load_peer_tls(&config)? {
             Some(peer_tls) => build_peer_grpc(&state, peer_tls)?,
             None => None,
@@ -159,7 +164,8 @@ impl WyrdServer {
             config,
             state,
             http_router,
-            grpc_router,
+            grpc_routes,
+            grpc_server,
             peer_router,
             reporter,
             metrics,
@@ -205,10 +211,13 @@ impl WyrdServer {
         self
     }
 
-    /// Transform the gRPC router — typically `|r| r.add_service(svc)`.
+    /// Transform the public gRPC routes — typically `|r| r.add_service(svc)`.
+    ///
+    /// The routes are served on whichever public listener carries gRPC: the
+    /// plaintext gRPC listener, or the native TLS listener beside HTTP.
     #[must_use]
-    pub fn with_grpc(mut self, f: impl FnOnce(TonicRouter) -> TonicRouter) -> Self {
-        self.grpc_router = f(self.grpc_router);
+    pub fn with_grpc(mut self, f: impl FnOnce(Routes) -> Routes) -> Self {
+        self.grpc_routes = f(self.grpc_routes);
         self
     }
 
@@ -281,28 +290,45 @@ impl WyrdServer {
     /// installed here; that is deferred to [`BoundServer::run`] so a bound but
     /// never-run server never touches the global recorder.
     ///
+    /// With `WYRD_SERVER_TLS_DIR` configured, the public identity loads here,
+    /// so a missing, malformed or mismatched certificate and key fail startup,
+    /// and `WYRD_SERVER_BIND` becomes the one native TLS listener carrying
+    /// every HTTP and gRPC request the mode serves: no plaintext public
+    /// listener is bound, and [`BoundServer::grpc_addr`] reports that same
+    /// address.
+    ///
     /// # Errors
     /// Returns [`BootExit::Other`] when another Rustls provider already owns the
-    /// process, listener binding fails, or configured gRPC identity material
-    /// cannot be loaded. Cancellation may leave already-bound listeners open
-    /// until the returned future and its owned server state are dropped.
+    /// process, listener binding fails, or configured gRPC identity or public
+    /// TLS material cannot be loaded. Cancellation may leave already-bound
+    /// listeners open until the returned future and its owned server state are
+    /// dropped.
     pub async fn bind(self, mode: ServeMode) -> Result<BoundServer, BootExit> {
         wyrd_tls::install_crypto_provider().map_err(|error| BootExit::Other(Box::new(error)))?;
         // The Forge maintenance target opens no public listener.
         let serves_api = self.config.role.serves_api();
-        let (http_listener, http_addr) = if serves_api && mode.serves_http() {
-            let bind = self.config.http.bind;
-            let listener = TcpListener::bind(bind).await.map_err(|e| {
-                BootExit::Other(format!("HTTP listener failed to bind {bind}: {e}").into())
-            })?;
-            let addr = listener
-                .local_addr()
-                .map_err(|e| BootExit::Other(Box::new(e)))?;
-            (Some(listener), Some(addr))
-        } else {
-            (None, None)
+        let public_tls = match &self.config.http.tls_dir {
+            Some(dir) if serves_api => {
+                Some(load_public_tls(dir).map_err(|error| BootExit::Other(error.into()))?)
+            }
+            _ => None,
         };
-        let (grpc_listener, grpc_addr) = if serves_api && mode.serves_grpc() {
+        let (http_listener, http_addr) =
+            if serves_api && (mode.serves_http() || (public_tls.is_some() && mode.serves_grpc())) {
+                let bind = self.config.http.bind;
+                let listener = TcpListener::bind(bind).await.map_err(|e| {
+                    BootExit::Other(format!("HTTP listener failed to bind {bind}: {e}").into())
+                })?;
+                let addr = listener
+                    .local_addr()
+                    .map_err(|e| BootExit::Other(Box::new(e)))?;
+                (Some(listener), Some(addr))
+            } else {
+                (None, None)
+            };
+        let (grpc_listener, grpc_addr) = if public_tls.is_some() {
+            (None, http_addr.filter(|_| mode.serves_grpc()))
+        } else if serves_api && mode.serves_grpc() {
             let bind = self.config.grpc.bind;
             let listener = TcpListener::bind(bind).await.map_err(|e| {
                 BootExit::Other(format!("gRPC listener failed to bind {bind}: {e}").into())
@@ -358,7 +384,10 @@ impl WyrdServer {
             config: self.config,
             state: self.state,
             http_router: self.http_router,
-            grpc_router: self.grpc_router,
+            grpc_routes: self.grpc_routes,
+            grpc_server: self.grpc_server,
+            public_tls,
+            mode,
             peer_router: self.peer_router,
             peer_listener,
             peer_addr,
@@ -387,13 +416,22 @@ pub struct BoundServer {
     config: WyrdServerConfig,
     state: AppState,
     http_router: Router,
-    grpc_router: TonicRouter,
+    /// The public gRPC services, served by [`Self::grpc_server`] on the
+    /// plaintext gRPC listener or beside HTTP on the native TLS listener.
+    grpc_routes: Routes,
+    /// The public gRPC listener's transport settings.
+    grpc_server: TonicServer,
     /// Private Bifrost peer router, present only for a peer-bearing target.
     peer_router: Option<TonicRouter>,
     /// Pre-bound private peer listener paired with `peer_router`.
     peer_listener: Option<TcpListener>,
     /// Exact address the private peer listener holds.
     peer_addr: Option<SocketAddr>,
+    /// The native public TLS policy; with it `http_listener` is the one
+    /// public listener and serves both HTTP and gRPC.
+    public_tls: Option<Arc<rustls::ServerConfig>>,
+    /// The transport mode the listeners were bound for.
+    mode: ServeMode,
     reporter: HealthReporter,
     /// The process metrics backend installed before boot, taken once by the
     /// metrics listener; `None` installs the configured backend there, and
@@ -469,6 +507,9 @@ impl BoundServer {
     }
 
     /// The bound gRPC address, or `None` when the mode does not serve gRPC.
+    ///
+    /// Under native TLS this is [`Self::http_addr`]: the one public listener
+    /// carries gRPC beside HTTP.
     #[must_use]
     pub fn grpc_addr(&self) -> Option<SocketAddr> {
         self.grpc_addr
@@ -718,6 +759,24 @@ impl BoundServer {
         }
 
         // Transports — drive the listeners bound in `WyrdServer::bind`.
+        if let Some(tls) = self.public_tls.take()
+            && let Some(listener) = self.http_listener.take()
+        {
+            tracing::info!(addr = ?self.http_addr, "native TLS server listening for HTTP and gRPC");
+            let services = PublicServices {
+                http: if self.mode.serves_http() {
+                    self.http_router.clone()
+                } else {
+                    Router::new()
+                },
+                grpc: self.mode.serves_grpc().then(|| self.grpc_routes.clone()),
+                tenant_spans: self.state.bifrost.tenant_span_sink(),
+            };
+            set.spawn(fallible_task(
+                TaskId::Http,
+                serve_tls(services, listener, tls, shutdown.clone()),
+            ));
+        }
         if let Some(listener) = self.http_listener.take() {
             tracing::info!(addr = ?self.http_addr, "HTTP server listening");
             set.spawn(fallible_task(
@@ -727,7 +786,7 @@ impl BoundServer {
         }
         if let Some(listener) = self.grpc_listener.take() {
             tracing::info!(addr = ?self.grpc_addr, "gRPC server listening");
-            let router = self.grpc_router;
+            let router = self.grpc_server.add_routes(self.grpc_routes);
             let token = shutdown.clone();
             set.spawn(fallible_task(TaskId::Grpc, async move {
                 serve_grpc_with_listener(router, listener, token).await

@@ -144,7 +144,9 @@ async fn platform_session(srv: &WyrdTestServer, credential: &str) -> String {
 /// access after the first step.
 #[tokio::test]
 async fn operator_provisions_a_usable_tenant_without_touching_the_database() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
 
@@ -201,7 +203,9 @@ async fn operator_provisions_a_usable_tenant_without_touching_the_database() {
 /// Re-running initialization refuses rather than minting a second root.
 #[tokio::test]
 async fn initialization_happens_at_most_once() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
 
@@ -257,7 +261,9 @@ fn operator_command(subcommand: &str, database: &str) -> Command {
 /// the credential anywhere but the first run's stdout.
 #[tokio::test]
 async fn an_operator_initializes_the_deployment_through_the_shipped_binary() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let database = srv.pg_fixture().database_name().to_owned();
@@ -337,7 +343,9 @@ async fn an_operator_initializes_the_deployment_through_the_shipped_binary() {
 /// manual SQL.
 #[tokio::test]
 async fn an_operator_recovers_from_losing_every_platform_credential() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let database = srv.pg_fixture().database_name().to_owned();
@@ -501,7 +509,9 @@ fn printed_credential(stdout: &[u8]) -> String {
 /// Neither plane can act on the other, in both directions.
 #[tokio::test]
 async fn the_two_control_planes_cannot_reach_each_other() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -589,7 +599,9 @@ async fn the_two_control_planes_cannot_reach_each_other() {
 /// request against a real route can show it holds.
 #[tokio::test]
 async fn revoking_a_platform_credential_ends_its_live_sessions() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -645,7 +657,9 @@ async fn revoke_every_platform_credential(srv: &WyrdTestServer) {
 /// request after its principal is suspended. Nothing is cached to invalidate.
 #[tokio::test]
 async fn a_live_platform_session_observes_grant_withdrawal_and_suspension_on_its_next_request() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -713,7 +727,9 @@ async fn a_live_platform_session_observes_grant_withdrawal_and_suspension_on_its
 /// issues a replacement for the same principal.
 #[tokio::test]
 async fn tenant_administration_survives_losing_every_credential() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -836,7 +852,9 @@ async fn provisioned_tenant_admin(srv: &WyrdTestServer, slug: &str) -> String {
 /// between the two tokens is involved.
 #[tokio::test]
 async fn a_tenant_rotates_an_automation_credential_without_an_outage() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let admin = provisioned_tenant_admin(&srv, "rotating").await;
@@ -1000,7 +1018,9 @@ async fn a_tenant_rotates_an_automation_credential_without_an_outage() {
 /// surviving credential working.
 #[tokio::test]
 async fn replaying_a_revoke_does_not_disturb_the_surviving_credential() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let admin = provisioned_tenant_admin(&srv, "replayed").await;
@@ -1107,6 +1127,7 @@ async fn replaying_a_revoke_does_not_disturb_the_surviving_credential() {
 #[tokio::test]
 async fn a_revoked_credential_mints_nothing_and_its_token_lapses_at_expiry() {
     let srv = wyrd_testing::WyrdTestServerBuilder::default()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
         .with_access_ttl(chrono::Duration::seconds(4))
         .with_auth_verify_settings(wyrd_auth_verify::WyrdAuthVerifySettings {
             allowed_clock_skew: std::time::Duration::ZERO,
@@ -1240,7 +1261,9 @@ async fn a_revoked_credential_mints_nothing_and_its_token_lapses_at_expiry() {
 /// A credential can only be revoked through the principal that owns it.
 #[tokio::test]
 async fn a_credential_cannot_be_revoked_through_another_principal() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let admin = provisioned_tenant_admin(&srv, "misaddressed").await;
@@ -1322,7 +1345,9 @@ async fn a_credential_cannot_be_revoked_through_another_principal() {
 /// roles it was granted, so it needs a real request from a real token.
 #[tokio::test]
 async fn automation_cannot_escalate_itself_to_an_administrator() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let admin = provisioned_tenant_admin(&srv, "restricted").await;
@@ -1697,7 +1722,9 @@ async fn platform_provider_hits(server: &wiremock::MockServer, route: &str) -> u
 /// Panics when any step deviates from the contract above.
 #[tokio::test]
 async fn federated_platform_sign_in_runs_through_the_served_callback() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -2031,6 +2058,7 @@ async fn platform_sign_in_opens_its_client_secret_through_vault_transit_across_r
     let transit = wyrd_testing::kms::TransitFixture::start().await;
     let srv = Box::pin(
         WyrdTestServer::builder()
+            .with_public_url_for_test(SOCIAL_ORIGIN)
             .with_kms_for_test(transit.config("platform", &[]))
             .start_bound(),
     )
@@ -2093,9 +2121,11 @@ async fn platform_sign_in_opens_its_client_secret_through_vault_transit_across_r
     let sealed = transit.requests("encrypt").await;
 
     // 3. The restarted process opens the committed envelope again.
-    let srv = Box::pin(srv.restart_bound(WyrdTestServer::builder()))
-        .await
-        .expect("server restarts");
+    let srv = Box::pin(
+        srv.restart_bound(WyrdTestServer::builder().with_public_url_for_test(SOCIAL_ORIGIN)),
+    )
+    .await
+    .expect("server restarts");
     confidential_platform_sign_in(&srv, &provider).await;
     assert!(
         transit.requests("decrypt").await > opened,
@@ -2127,6 +2157,7 @@ async fn renewing_platform_connection_encryption_keeps_its_sign_in() {
             .await;
     let srv = Box::pin(
         WyrdTestServer::builder()
+            .with_public_url_for_test(SOCIAL_ORIGIN)
             .with_kms_for_test(transit.config("platform", &[]))
             .start_bound(),
     )
@@ -2264,7 +2295,9 @@ async fn renewing_platform_connection_encryption_keeps_its_sign_in() {
 /// operator out of their own deployment.
 #[tokio::test]
 async fn an_operator_configures_and_removes_federated_platform_sign_in() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -2522,7 +2555,9 @@ async fn an_operator_configures_and_removes_federated_platform_sign_in() {
 /// A tenant administrator cannot configure who signs in to the platform.
 #[tokio::test]
 async fn a_tenant_administrator_cannot_configure_platform_sign_in() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let admin = provisioned_tenant_admin(&srv, "outsider").await;
@@ -2554,7 +2589,9 @@ async fn a_tenant_administrator_cannot_configure_platform_sign_in() {
 /// screening this route would be an SSRF primitive.
 #[tokio::test]
 async fn a_connection_cannot_name_an_unresolvable_issuer() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -2605,7 +2642,9 @@ async fn a_connection_cannot_name_an_unresolvable_issuer() {
 /// unremovable without direct database access.
 #[tokio::test]
 async fn an_operator_lists_and_suspends_platform_administrators() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -2703,7 +2742,9 @@ async fn an_operator_lists_and_suspends_platform_administrators() {
 /// The deployment cannot be locked out of its own control plane.
 #[tokio::test]
 async fn the_last_active_platform_principal_cannot_be_suspended() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -2772,7 +2813,9 @@ async fn the_last_active_platform_principal_cannot_be_suspended() {
 /// bearing entry to a tenant converges.
 #[tokio::test]
 async fn a_suspended_tenant_admits_no_credential() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -2834,7 +2877,9 @@ async fn a_suspended_tenant_admits_no_credential() {
 /// may already have written rows under it.
 #[tokio::test]
 async fn a_failed_provisioning_can_be_retried_with_the_same_slug() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -2970,7 +3015,9 @@ async fn a_failed_provisioning_can_be_retried_with_the_same_slug() {
 /// An occupied slug is still a conflict.
 #[tokio::test]
 async fn an_active_tenant_slug_is_still_refused() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -3033,7 +3080,9 @@ fn assert_safe_problem(body: &Value, code: &str) {
 /// no business seeing; it used to serialize its source text into `details`.
 #[tokio::test]
 async fn served_platform_failures_disclose_nothing_internal() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -3077,7 +3126,9 @@ async fn served_platform_failures_disclose_nothing_internal() {
 /// while leaving the replacement's untouched.
 #[tokio::test]
 async fn an_operator_rotates_the_deployment_root_credential() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -3247,7 +3298,9 @@ async fn an_operator_rotates_the_deployment_root_credential() {
 /// before the revocation is refused as inactive at its next request.
 #[tokio::test]
 async fn a_tenant_revokes_a_compromised_principal_with_its_reason() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let admin = provisioned_tenant_admin(&srv, "compromised").await;
@@ -3446,7 +3499,9 @@ async fn a_tenant_revokes_a_compromised_principal_with_its_reason() {
 /// the same principal comes back and its grants still administer the tenant.
 #[tokio::test]
 async fn recovery_is_refused_for_every_state_but_active() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -3595,7 +3650,9 @@ async fn recovery_is_refused_for_every_state_but_active() {
 /// target exists.
 #[tokio::test]
 async fn one_tenant_cannot_reach_another_tenants_identities() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -3780,7 +3837,9 @@ async fn one_tenant_cannot_reach_another_tenants_identities() {
 /// suspension freezes a tenant rather than dismantling it.
 #[tokio::test]
 async fn an_operator_suspends_and_resumes_a_tenant_through_the_platform_plane() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -3984,7 +4043,9 @@ async fn an_operator_suspends_and_resumes_a_tenant_through_the_platform_plane() 
 /// way to fail the tenant transaction at `COMMIT` rather than at a statement.
 #[tokio::test]
 async fn every_durable_provisioning_stage_fails_closed_and_retries_clean() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -4192,7 +4253,9 @@ async fn every_durable_provisioning_stage_fails_closed_and_retries_clean() {
 /// usable credential.
 #[tokio::test]
 async fn interrupted_and_racing_provisioning_converge_on_one_tenant() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -4402,7 +4465,9 @@ async fn interrupted_and_racing_provisioning_converge_on_one_tenant() {
 /// deployment with two administrative roots, each believing it is the only one.
 #[tokio::test(flavor = "multi_thread")]
 async fn initialization_has_exactly_one_winner_under_concurrency() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
 
@@ -4460,7 +4525,9 @@ async fn a_terminal_that_cannot_take_the_credential_leaves_nothing_behind() {
             Ok(())
         }
     }
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
 
@@ -4514,7 +4581,9 @@ async fn a_terminal_that_cannot_take_the_credential_leaves_nothing_behind() {
 /// error path is tempted to print what it was holding.
 #[tokio::test]
 async fn initialization_retries_cleanly_after_a_failure_at_each_write() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let superuser = srv
@@ -4662,7 +4731,9 @@ impl Write for CaptureWriter {
 /// and the refusal is the same on the tenth attempt as on the first.
 #[tokio::test]
 async fn an_uninitialized_deployment_serves_tenants_and_refuses_the_platform_plane() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
 
@@ -4924,7 +4995,9 @@ async fn tenant_named(srv: &WyrdTestServer, slug: &str) -> DataTenantId {
 /// one, or mutates anything.
 #[tokio::test]
 async fn an_authorized_request_that_changes_nothing_still_records_the_decision() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -5233,7 +5306,9 @@ async fn an_authorized_request_that_changes_nothing_still_records_the_decision()
 /// allowance, or leaves an effect behind.
 #[tokio::test]
 async fn a_failed_platform_mutation_records_its_decision_and_no_effect() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -5447,7 +5522,9 @@ async fn a_failed_platform_mutation_records_its_decision_and_no_effect() {
 /// `identity_e2e::human_oidc_login_journey` drives end to end.
 #[tokio::test]
 async fn a_tenant_administrator_renews_by_re_exchanging_its_credential() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -5533,7 +5610,9 @@ async fn a_tenant_administrator_renews_by_re_exchanging_its_credential() {
 /// behave as an operator following the documented path would require.
 #[tokio::test]
 async fn a_trailing_slash_platform_issuer_completes_first_login() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -5708,6 +5787,7 @@ const SYSTEM_CREATOR: &str = "SELECT sub_principal_id, act_principal_id \
 #[tokio::test]
 async fn new_and_existing_tenants_receive_every_builtin() {
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
         .start_bound()
         .await
         .expect("server starts");
@@ -5781,9 +5861,11 @@ async fn new_and_existing_tenants_receive_every_builtin() {
         "a tenant that predates the inventory starts with no built-ins"
     );
 
-    let srv = Box::pin(srv.restart_bound(WyrdTestServer::builder()))
-        .await
-        .expect("server restarts");
+    let srv = Box::pin(
+        srv.restart_bound(WyrdTestServer::builder().with_public_url_for_test(SOCIAL_ORIGIN)),
+    )
+    .await
+    .expect("server restarts");
     assert_eq!(
         registered_builtins(&srv, existing).await,
         every_builtin(),
@@ -5819,7 +5901,9 @@ async fn new_and_existing_tenants_receive_every_builtin() {
 /// what it moved.
 #[tokio::test]
 async fn the_benchmark_control_exists_only_in_a_bench_build() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let root = initialize_platform_root(&srv)
@@ -5858,6 +5942,10 @@ async fn the_benchmark_control_exists_only_in_a_bench_build() {
 /// Host every shared social sign-in request names, so callbacks derive from
 /// one public origin.
 const SOCIAL_HOST: &str = "wyrd.test";
+
+/// The deployment origin every platform journey serves under, the origin a
+/// browser at [`SOCIAL_HOST`] names.
+const SOCIAL_ORIGIN: &str = "http://wyrd.test";
 
 /// Build a request at [`SOCIAL_HOST`] carrying `token`, when given.
 fn social_request(
@@ -5915,6 +6003,7 @@ async fn social_call(srv: &WyrdTestServer, request: Request<Body>) -> (StatusCod
 async fn an_operator_configures_and_tests_google_beside_company_sso() {
     let google = wiremock::MockServer::start().await;
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google.uri()),
             ..Default::default()
@@ -6120,7 +6209,7 @@ async fn an_operator_configures_and_tests_google_beside_company_sso() {
     assert_eq!(status, StatusCode::OK, "tested Google enables: {enabled}");
     assert_eq!(enabled["state"], "enabled");
     let replica = srv
-        .start_replica(WyrdTestServer::builder())
+        .start_replica(WyrdTestServer::builder().with_public_url_for_test(SOCIAL_ORIGIN))
         .await
         .expect("replica starts");
     let (status, listed) = social_call(
@@ -6436,6 +6525,7 @@ async fn local_records(pool: &PgPool) -> (i64, i64, i64, i64) {
 async fn google_proves_a_bound_login_without_admitting_a_stranger() {
     let google = wiremock::MockServer::start().await;
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google.uri()),
             ..Default::default()
@@ -6604,12 +6694,14 @@ async fn google_proves_a_bound_login_without_admitting_a_stranger() {
 
     // 6. Disabled or replaced between start and return, Google refuses everywhere.
     let replica = srv
-        .start_replica(WyrdTestServer::builder().with_social_endpoints_for_test(
-            wyrd_server::config::SocialConfig {
-                google_issuer: Some(google.uri()),
-                ..Default::default()
-            },
-        ))
+        .start_replica(
+            WyrdTestServer::builder()
+                .with_public_url_for_test(SOCIAL_ORIGIN)
+                .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
+                    google_issuer: Some(google.uri()),
+                    ..Default::default()
+                }),
+        )
         .await
         .expect("replica starts");
     let begun = begin_google_login(&srv, &slug).await;
@@ -6753,6 +6845,7 @@ async fn mail_to(api: &str, recipient: &str) -> Vec<(Vec<String>, String, String
 async fn an_operator_relays_invitations_through_smtp() {
     let (host, port, api) = mailpit();
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
         .start_in_process()
         .await
         .expect("server starts");
@@ -7157,6 +7250,7 @@ async fn browser_get(srv: &WyrdTestServer, uri: &str, cookie: &str) -> (StatusCo
 async fn an_invited_person_enrolls_with_google_and_returns() {
     let google = wiremock::MockServer::start().await;
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google.uri()),
             ..Default::default()
@@ -7679,6 +7773,7 @@ async fn enable_github(srv: &WyrdTestServer, session: &str, github: &wiremock::M
 async fn an_invited_person_enrolls_with_github_and_returns() {
     let github = wiremock::MockServer::start().await;
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: None,
             github_url: Some(github.uri()),
@@ -8117,6 +8212,7 @@ async fn tenants_named(pool: &PgPool, slug: &str) -> Vec<(uuid::Uuid, String, Op
 async fn a_visitor_creates_a_workspace_with_google() {
     let google = wiremock::MockServer::start().await;
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(SOCIAL_ORIGIN)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google.uri()),
             ..Default::default()
@@ -8290,7 +8386,7 @@ async fn a_visitor_creates_a_workspace_with_google() {
 
     // 5. One proof raced across replicas creates exactly one tenant.
     let replica = srv
-        .start_replica(WyrdTestServer::builder())
+        .start_replica(WyrdTestServer::builder().with_public_url_for_test(SOCIAL_ORIGIN))
         .await
         .expect("replica starts");
     let bea = prove_signup(&srv, &google, "google-bea").await;

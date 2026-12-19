@@ -110,7 +110,9 @@ fn code(body: &Value) -> &str {
 /// Panics when a response differs from the documented contract.
 #[tokio::test]
 async fn tenant_and_operator_sources_compose_at_one_revision() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let session = operator(&srv).await;
@@ -440,7 +442,9 @@ async fn tenant_and_operator_sources_compose_at_one_revision() {
 /// Panics when a response differs from the documented contract.
 #[tokio::test]
 async fn member_limit_refuses_users_and_pricing_is_operator_scheduled() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let session = operator(&srv).await;
@@ -615,7 +619,9 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
     use wyrd_testing::StatementCapture;
 
     let capture = StatementCapture::installed(&["tenant_policy_journey"]);
-    let configuring = WyrdTestServer::start_in_process()
+    let configuring = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let tenant_id = configuring.data_tenant_id();
@@ -692,7 +698,10 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
         "the in-process server runs no refresh, so the budget starts unmeasured"
     );
 
-    let srv = Box::pin(configuring.restart_bound(WyrdTestServer::builder()))
+    let srv =
+        Box::pin(configuring.restart_bound(
+            WyrdTestServer::builder().with_public_url_for_test(super::SOCIAL_ORIGIN),
+        ))
         .await
         .expect("the server starts over the configured tenants");
     let operator_pool = srv.operator_pool();
@@ -810,7 +819,9 @@ async fn startup_refresh_measures_budget_tenants_and_the_cache_follows_changes()
 /// Panics when a write fails or an export's admission differs.
 #[tokio::test]
 async fn either_source_rejects_new_ingress_whatever_the_other_reports() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let session = operator(&srv).await;
@@ -955,7 +966,9 @@ async fn either_source_rejects_new_ingress_whatever_the_other_reports() {
 /// Panics when a read mixes revisions or a step fails.
 #[tokio::test]
 async fn policy_reads_return_one_revision_while_retention_changes() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let session = operator(&srv).await;
@@ -1097,7 +1110,9 @@ async fn advanced(conn: &mut TenantConn<'_>, tenant: DataTenantId) -> Uuid {
 /// mixes revisions.
 #[tokio::test]
 async fn gateway_section_writes_advance_the_policy_revision() {
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let tenant_id = srv.data_tenant_id();
@@ -1187,7 +1202,9 @@ async fn policy_reads_cost_fixed_statements_however_many_rules() {
     use wyrd_testing::StatementCapture;
 
     let capture = StatementCapture::installed(&["read_policy", "read_operator_resources"]);
-    let srv = WyrdTestServer::start_in_process()
+    let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
+        .start_in_process()
         .await
         .expect("server starts");
     let session = operator(&srv).await;

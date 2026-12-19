@@ -988,10 +988,11 @@ async fn service_account_issuer_full_chain() {
 // ─── Human OIDC login journey (Keycloak) ──────────────────────────────────────
 
 /// Host every human journey's requests arrive at, sent as
-/// `X-Forwarded-Host` as a proxy in front of the server would.
+/// `X-Forwarded-Host` as a proxy in front of the server would; it never
+/// moves the server's origin.
 const PUBLIC_HOST: &str = "test-tenant-1.wyrd.test";
 
-/// Origin of [`PUBLIC_HOST`]; the server derives the tenant connection
+/// The lane's `WYRD_PUBLIC_URL`; the server derives the tenant connection
 /// callback `{origin}/auth/callback` from it, which the Keycloak fixture
 /// clients register.
 const PUBLIC_ORIGIN: &str = "http://test-tenant-1.wyrd.test";
@@ -1017,6 +1018,21 @@ struct TenantAdmin {
     token: String,
     /// The admin's own API key; activation presents it as the recovery key.
     api_key: SecretString,
+    /// Route key of the admin's tenant, whose `/v1/tenants/{slug}` mount its
+    /// token is bound to.
+    slug: String,
+}
+
+impl TenantAdmin {
+    /// `route`, one of the fixture tenant's connection routes, under this
+    /// admin's own tenant mount.
+    fn at(&self, route: &str) -> String {
+        route.replacen(
+            "/v1/tenants/test-tenant-1/",
+            &format!("/v1/tenants/{}/", self.slug),
+            1,
+        )
+    }
 }
 
 /// Bootstrap a built-in `admin` service principal in `tenant` and exchange its
@@ -1035,7 +1051,20 @@ async fn tenant_admin(srv: &WyrdTestServer, tenant: DataTenantId, name: &str) ->
         .exchange_api_key(&api_key)
         .await
         .expect("admin api key exchanges");
-    TenantAdmin { token, api_key }
+    let slug = sqlx::query_scalar("SELECT slug FROM platform.tenants WHERE data_tenant_id = $1")
+        .bind(tenant.as_uuid())
+        .fetch_one(
+            &srv.pg_fixture()
+                .superuser_pool()
+                .expect("superuser pool opens"),
+        )
+        .await
+        .expect("the tenant's slug reads");
+    TenantAdmin {
+        token,
+        api_key,
+        slug,
+    }
 }
 
 /// Call one authenticated JSON route at [`PUBLIC_HOST`] and read its status
@@ -1050,26 +1079,10 @@ async fn call_json(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    call_json_at(srv, PUBLIC_HOST, token, method, uri, body).await
-}
-
-/// Call one authenticated JSON route as reached at `host` and read its
-/// status and body.
-///
-/// # Panics
-/// Panics when the request cannot be built or the router fails.
-async fn call_json_at(
-    srv: &WyrdTestServer,
-    host: &str,
-    token: &str,
-    method: Method,
-    uri: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
-        .header("x-forwarded-host", host);
+        .header("x-forwarded-host", PUBLIC_HOST);
     let body = match body {
         Some(body) => {
             request = request.header(header::CONTENT_TYPE, "application/json");
@@ -1138,20 +1151,26 @@ async fn activate_keycloak_connection(
 /// # Panics
 /// Panics when any step does not return `200`.
 async fn activate_connection(srv: &WyrdTestServer, admin: &TenantAdmin, mut input: Value) -> Value {
-    let (_, listed) = call_json(srv, &admin.token, Method::GET, CONNECTIONS, None).await;
+    let (_, listed) = call_json(srv, &admin.token, Method::GET, &admin.at(CONNECTIONS), None).await;
     input["expected_revision"] = listed["candidate"]["revision"].clone();
-    let (status, candidate) =
-        call_json(srv, &admin.token, Method::PUT, CANDIDATE, Some(input)).await;
+    let (status, candidate) = call_json(
+        srv,
+        &admin.token,
+        Method::PUT,
+        &admin.at(CANDIDATE),
+        Some(input),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "candidate stages: {candidate}");
     let revision = candidate["revision"].as_u64().expect("candidate revision");
-    let (status, begun) = begin_test(srv, &admin.token, revision).await;
+    let (status, begun) = begin_test(srv, &admin.token, &admin.at(CANDIDATE_TEST), revision).await;
     assert_eq!(status, StatusCode::OK, "candidate test begins: {begun}");
     assert_test_completion(&finish_test_sign_in(srv, &begun).await);
     let (status, active) = call_json(
         srv,
         &admin.token,
         Method::POST,
-        CANDIDATE_ACTIVATE,
+        &admin.at(CANDIDATE_ACTIVATE),
         Some(activation(revision, &admin.api_key)),
     )
     .await;
@@ -1160,14 +1179,20 @@ async fn activate_connection(srv: &WyrdTestServer, admin: &TenantAdmin, mut inpu
     active
 }
 
-/// `POST` the candidate test for `revision` as `token`, returning the status
-/// and body; a begun test's body carries only the provider authorization URL.
-async fn begin_test(srv: &WyrdTestServer, token: &str, revision: u64) -> (StatusCode, Value) {
+/// `POST` the candidate test `route` for `revision` as `token`, returning the
+/// status and body; a begun test's body carries only the provider
+/// authorization URL.
+async fn begin_test(
+    srv: &WyrdTestServer,
+    token: &str,
+    route: &str,
+    revision: u64,
+) -> (StatusCode, Value) {
     call_json(
         srv,
         token,
         Method::POST,
-        CANDIDATE_TEST,
+        route,
         Some(serde_json::json!({ "expected_revision": revision })),
     )
     .await
@@ -2738,7 +2763,14 @@ async fn tenant_connection_admin_journey() {
         (&admin_a, tenant_a, PUBLIC_HUMAN_CLIENT),
         (&admin_b, tenant_b, CONFIDENTIAL_HUMAN_CLIENT),
     ] {
-        let (status, listed) = call_json(&srv, &admin.token, Method::GET, CONNECTIONS, None).await;
+        let (status, listed) = call_json(
+            &srv,
+            &admin.token,
+            Method::GET,
+            &admin.at(CONNECTIONS),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "admin lists: {listed}");
         assert_eq!(listed["callback_url"], callback.as_str());
         assert_eq!(listed["active"]["tenant_id"], tenant.to_string());
@@ -2773,7 +2805,7 @@ async fn tenant_connection_admin_journey() {
         &srv,
         &admin_b.token,
         Method::DELETE,
-        &format!("{CONNECTIONS}/{a_id}"),
+        &format!("{}/{a_id}", admin_b.at(CONNECTIONS)),
         None,
     )
     .await;
@@ -2882,8 +2914,9 @@ async fn tenant_connection_admin_journey() {
             "delete",
         ),
     ] {
+        let path = path.replacen("/test-tenant-1/", "/{tenantKey}/", 1);
         assert!(
-            document["paths"][path][method].is_object(),
+            document["paths"][&path][method].is_object(),
             "served OpenAPI publishes {method} {path}"
         );
     }
@@ -2921,7 +2954,14 @@ async fn tenant_connection_admin_journey() {
         listed["active"].is_null() && listed["candidate"].is_null(),
         "{listed}"
     );
-    let (_, listed_b) = call_json(&srv, &admin_b.token, Method::GET, CONNECTIONS, None).await;
+    let (_, listed_b) = call_json(
+        &srv,
+        &admin_b.token,
+        Method::GET,
+        &admin_b.at(CONNECTIONS),
+        None,
+    )
+    .await;
     assert_eq!(
         listed_b["active"]["id"], active_b["id"],
         "tenant B is untouched"
@@ -3116,7 +3156,7 @@ async fn tenant_connection_rotation_journey() {
     .await;
     assert_eq!(status, StatusCode::OK, "candidate replaces: {staged}");
     assert_eq!(staged["revision"], 2);
-    let (status, begun) = begin_test(&replica_a, token, 2).await;
+    let (status, begun) = begin_test(&replica_a, token, CANDIDATE_TEST, 2).await;
     assert_eq!(status, StatusCode::OK, "the test begins: {begun}");
     let reply = finish_test_sign_in(&replica_a, &begun).await;
     assert_refused(
@@ -3165,7 +3205,7 @@ async fn tenant_connection_rotation_journey() {
         staged["tested_until"].is_null(),
         "a replaced candidate is untested"
     );
-    let (status, begun) = begin_test(&replica_a, token, 3).await;
+    let (status, begun) = begin_test(&replica_a, token, CANDIDATE_TEST, 3).await;
     assert_eq!(status, StatusCode::OK, "the test begins: {begun}");
     let pool = replica_a
         .pg_fixture()
@@ -3430,7 +3470,7 @@ async fn tenant_connection_rotation_journey() {
     .await;
     assert_eq!(status, StatusCode::OK, "B stages the rotation: {staged}");
     let revision = staged["revision"].as_u64().expect("candidate revision");
-    let (status, begun) = begin_test(&replica_b, token, revision).await;
+    let (status, begun) = begin_test(&replica_b, token, CANDIDATE_TEST, revision).await;
     assert_eq!(status, StatusCode::OK, "the rotation test begins: {begun}");
     assert_test_completion(&finish_test_sign_in(&replica_b, &begun).await);
     let (status, rotated) = call_json(
@@ -4699,7 +4739,7 @@ async fn tenant_callback_issuer_binding_journey() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "candidate stages: {candidate}");
-    let (status, begun) = begin_test(&srv, &admin.token, 1).await;
+    let (status, begun) = begin_test(&srv, &admin.token, &admin.at(CANDIDATE_TEST), 1).await;
     assert_eq!(status, StatusCode::OK, "the test begins: {begun}");
     let test_nonce = Url::parse(begun["authorization_url"].as_str().expect("url"))
         .expect("authorization url parses")
@@ -4896,12 +4936,12 @@ fn returned_state(params: &[(String, String)]) -> &str {
 /// # Panics
 /// Panics when staging or beginning the test does not return `200`.
 async fn begin_keycloak_test(srv: &WyrdTestServer, admin: &TenantAdmin) -> (u64, Value) {
-    let (_, listed) = call_json(srv, &admin.token, Method::GET, CONNECTIONS, None).await;
+    let (_, listed) = call_json(srv, &admin.token, Method::GET, &admin.at(CONNECTIONS), None).await;
     let (status, staged) = call_json(
         srv,
         &admin.token,
         Method::PUT,
-        CANDIDATE,
+        &admin.at(CANDIDATE),
         Some(connection_input(
             PUBLIC_HUMAN_CLIENT,
             "Public",
@@ -4912,14 +4952,14 @@ async fn begin_keycloak_test(srv: &WyrdTestServer, admin: &TenantAdmin) -> (u64,
     .await;
     assert_eq!(status, StatusCode::OK, "candidate stages: {staged}");
     let revision = staged["revision"].as_u64().expect("candidate revision");
-    let (status, begun) = begin_test(srv, &admin.token, revision).await;
+    let (status, begun) = begin_test(srv, &admin.token, &admin.at(CANDIDATE_TEST), revision).await;
     assert_eq!(status, StatusCode::OK, "the test begins: {begun}");
     (revision, begun)
 }
 
 /// Whether `admin`'s tenant candidate carries an unexpired test stamp.
 async fn candidate_tested(srv: &WyrdTestServer, admin: &TenantAdmin) -> bool {
-    let (_, listed) = call_json(srv, &admin.token, Method::GET, CONNECTIONS, None).await;
+    let (_, listed) = call_json(srv, &admin.token, Method::GET, &admin.at(CONNECTIONS), None).await;
     !listed["candidate"]["tested_until"].is_null()
 }
 
@@ -4982,7 +5022,7 @@ async fn tenant_connection_refuses_a_secret_copied_between_connections() {
     .expect("the active secret copies onto the candidate");
     assert_eq!(copied.rows_affected(), 1);
 
-    let (status, begun) = begin_test(&srv, &admin.token, revision).await;
+    let (status, begun) = begin_test(&srv, &admin.token, &admin.at(CANDIDATE_TEST), revision).await;
     assert_eq!(status, StatusCode::OK, "the test begins: {begun}");
     let reply = finish_test_sign_in(&srv, &begun).await;
     assert_refused(
@@ -5026,7 +5066,7 @@ async fn tenant_connection_refuses_a_secret_copied_between_connections() {
     .await;
     assert_eq!(status, StatusCode::OK, "candidate restages: {staged}");
     let revision = staged["revision"].as_u64().expect("candidate revision");
-    let (status, begun) = begin_test(&srv, &admin.token, revision).await;
+    let (status, begun) = begin_test(&srv, &admin.token, &admin.at(CANDIDATE_TEST), revision).await;
     assert_eq!(status, StatusCode::OK, "the test begins: {begun}");
     assert_test_completion(&finish_test_sign_in(&srv, &begun).await);
 }
@@ -5151,17 +5191,18 @@ async fn tenant_connection_test_sign_in_journey() {
     );
     srv.shutdown().await.expect("server shuts down");
 
-    // 5. Wrong callback: a test begun at a host the provider does not
-    // register sends an unregistered redirect, which the provider refuses.
+    // 5. Wrong callback: a test begun on a deployment whose public origin
+    // the provider does not register sends an unregistered redirect, which
+    // the provider refuses.
     let unregistered = WyrdTestServerBuilder::default()
+        .with_public_url_for_test("http://unregistered.wyrd.test")
         .start_in_process()
         .await
         .expect("unregistered server starts");
     let admin = tenant_admin(&unregistered, unregistered.data_tenant_id(), "unregistered").await;
     let (revision, _) = begin_keycloak_test(&unregistered, &admin).await;
-    let (status, begun) = call_json_at(
+    let (status, begun) = call_json(
         &unregistered,
-        "unregistered.wyrd.test",
         &admin.token,
         Method::POST,
         CANDIDATE_TEST,

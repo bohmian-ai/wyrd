@@ -96,6 +96,10 @@ lettre = { version = "0.11", default-features = false, features = ["builder", "s
 # dependency: Wyrd does not issue certificates.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 axum = "0.8"
+# The native TLS listener serves HTTP/1.1 and HTTP/2 on one socket and
+# dispatches each request to Axum or tonic; both already run on these.
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
 # Official Rust MCP SDK. Wyrd pins one version workspace-wide and each owner
 # opts into the narrowest transport surface it serves: `wyrd-server` mounts the
 # Streamable HTTP server and connects the client to registered external

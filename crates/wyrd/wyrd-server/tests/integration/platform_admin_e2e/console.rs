@@ -102,6 +102,7 @@ async fn browser(
 /// Panics when the server or the root session cannot be set up.
 async fn console_server() -> (WyrdTestServer, String, String) {
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
         .with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER)
         .start_in_process()
         .await
@@ -503,7 +504,9 @@ async fn platform_console_sessions_end_on_every_replica() {
     let (srv, _root, api) = console_server().await;
     let replica = srv
         .start_replica(
-            WyrdTestServer::builder().with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER),
+            WyrdTestServer::builder()
+                .with_public_url_for_test(super::SOCIAL_ORIGIN)
+                .with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER),
         )
         .await
         .expect("replica starts");

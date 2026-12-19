@@ -29,7 +29,7 @@ use wyrd_sql::row_types::auth::HumanLoginAnchor;
 use crate::auth::browser::{browser_sessions, session_cookies};
 use crate::auth::oauth::{ClientForm, OAuthError, OAuthForm, no_store};
 use crate::auth::source::RequestSource;
-use crate::auth::{RequestOrigin, auth_not_configured};
+use crate::auth::{PublicOrigin, auth_not_configured};
 use crate::components::platform::social::admit_sign_in;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
@@ -94,7 +94,7 @@ pub(crate) fn cli_logins(state: &AppState) -> Result<CliLogins, WyrdError> {
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn device_authorization(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     RequestSource(source): RequestSource,
     form: OAuthForm,
@@ -211,7 +211,7 @@ pub async fn device_page(Query(query): Query<DeviceQuery>) -> Response {
 
 /// `POST /auth/device` — approve or deny a user code (RFC 8628 §3.3).
 ///
-/// Only a form posted from the origin the request arrived at is accepted, so
+/// Only a form posted from the deployment's public origin is accepted, so
 /// another site cannot approve its own code in the person's browser. Approve
 /// with a recent password or provider session for the tenant records that
 /// session's human anchor and answers `200`; without one it redirects
@@ -247,7 +247,7 @@ pub async fn device_page(Query(query): Query<DeviceQuery>) -> Response {
 #[tracing::instrument(level = "debug", skip_all, fields(tenant_route_key = %form.tenant))]
 pub async fn device_decision(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     Form(form): Form<DeviceForm>,
 ) -> Result<Response, WyrdErrorResponse> {

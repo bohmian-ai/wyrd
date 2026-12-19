@@ -172,6 +172,7 @@ async fn platform_sign_in(srv: &WyrdTestServer, password: &str) -> StatusCode {
 #[tokio::test(flavor = "multi_thread")]
 async fn setup_creates_a_named_human_admin_without_smtp_or_an_idp() {
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
         .start_bound()
         .await
         .expect("server starts");

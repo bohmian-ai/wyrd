@@ -18,6 +18,7 @@ use super::{
 /// Panics when the server or operator session fails.
 async fn methods_server(google: &wiremock::MockServer) -> (WyrdTestServer, String) {
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google.uri()),
             ..Default::default()

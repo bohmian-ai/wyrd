@@ -40,6 +40,7 @@ use wyrd_tonic::tonic::body::Body;
 use wyrd_tonic::tonic::codegen::http::{HeaderValue, Request, Response};
 use wyrd_tonic::tonic::metadata::MetadataMap;
 use wyrd_tonic::tonic::server::NamedService;
+use wyrd_tonic::tonic::service::Routes;
 use wyrd_tonic::tonic::transport::server::Router as TonicRouter;
 use wyrd_tonic::tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use wyrd_tonic::tonic_health::pb::health_server::{Health, HealthServer};
@@ -444,16 +445,13 @@ where
 /// reflection, Scribe ingest, OTLP, and the Vala/Bifrost query services. Every
 /// private peer service lives on the separate peer router built by
 /// [`build_peer_grpc`], so a peer RPC is unreachable on this listener even with
-/// a valid client token.
-///
-/// A role-absent topology returns the health-only router and does not mount
-/// Scribe ingest, OTLP, or query services. Fallible: ingest is never mounted
-/// unauthenticated, so a `None` `AppState.token_verifier` is a hard
-/// [`GrpcError::MissingTokenVerifier`].
+/// a valid client token. It is exactly [`grpc_server`] carrying
+/// [`build_app_grpc_routes`].
 ///
 /// # Errors
 /// Returns [`GrpcError::MissingTokenVerifier`] when no token verifier is
-/// configured, or a router-assembly error from [`build_grpc_router`].
+/// configured, or a router-assembly error from [`grpc_server`] or
+/// [`build_app_grpc_routes`].
 pub fn build_app_grpc<H>(
     state: &AppState,
     health_service: HealthServer<H>,
@@ -462,19 +460,45 @@ pub fn build_app_grpc<H>(
 where
     H: Health,
 {
+    let routes = build_app_grpc_routes(state, health_service, cfg.reflection_enabled)?;
+    Ok(grpc_server(cfg)?.add_routes(routes))
+}
+
+/// The public application gRPC services as unbound routes.
+///
+/// A plaintext listener serves them through [`build_app_grpc`]'s tonic
+/// server; the native TLS listener dispatches each HTTP/2 gRPC request to
+/// them beside the HTTP router, so both serve one set of services.
+///
+/// A role-absent topology returns the health-only routes and does not mount
+/// Scribe ingest, OTLP, or query services. Fallible: ingest is never mounted
+/// unauthenticated, so a `None` `AppState.token_verifier` is a hard
+/// [`GrpcError::MissingTokenVerifier`].
+///
+/// # Errors
+/// Returns [`GrpcError::MissingTokenVerifier`] when no token verifier is
+/// configured, or [`GrpcError::Reflection`] when reflection cannot be built.
+pub fn build_app_grpc_routes<H>(
+    state: &AppState,
+    health_service: HealthServer<H>,
+    reflection_enabled: bool,
+) -> Result<Routes, GrpcError>
+where
+    H: Health,
+{
     if state.auth.token_verifier.is_none() {
         return Err(GrpcError::MissingTokenVerifier);
     }
-    let router = build_grpc_router(health_service, NoopInterceptor, cfg)?;
+    let routes = grpc_routes(health_service, NoopInterceptor, reflection_enabled)?;
     if !state.bifrost.serves_api() {
-        return Ok(router);
+        return Ok(routes);
     }
     let traces = otlp::TraceOtlpGrpcService::new(state);
     let metrics = otlp::MetricsOtlpGrpcService::new(state);
     let logs = otlp::LogsOtlpGrpcService::new(state);
     let bifrost_query = query::BifrostQueryGrpc::new(state.clone());
     let transport = state.bifrost.transport_admission();
-    Ok(router
+    Ok(routes
         .add_service(GrpcTransportAdmissionService::new(
             NativeRootSelection {
                 inner: state.bifrost.gate().clone().into_server(),

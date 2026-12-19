@@ -2,7 +2,6 @@
 
 use axum::body::Body;
 use axum::extract::{OriginalUri, State};
-use axum::http::uri::Authority;
 use axum::http::{HeaderValue, Method, Request, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -14,7 +13,6 @@ use wyrd_auth_verify::TokenAudience;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
 
-use crate::auth::RequestOrigin;
 use crate::auth::browser::{browser_sessions, require_same_origin, session_cookies};
 use crate::auth::exchange_api_key::api_key_invalid;
 use crate::components::auth::AuthenticatedPrincipal;
@@ -107,7 +105,7 @@ async fn authenticate_tenant_http(
 /// Authenticate a tenant `/v1` request by the one browser session it presents.
 ///
 /// A request that may mutate (any method but `GET`, `HEAD` and `OPTIONS`)
-/// must carry the exact `Origin` it arrived at. The session is then resolved
+/// must carry the deployment's exact public `Origin`. The session is then resolved
 /// with the principal's current authority, never extending it, and the
 /// principal is inserted exactly as a verified bearer's would be, so every
 /// handler's permission checks and audit run unchanged.
@@ -121,17 +119,8 @@ async fn authenticate_browser_session(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     );
-    if !safe {
-        let authority = request.uri().authority().map(Authority::as_str);
-        let checked = RequestOrigin::from_parts(request.headers(), authority)
-            .ok_or_else(|| WyrdError::OriginRefused {
-                message: "the request names no usable Host".to_owned(),
-                details: serde_json::json!({}),
-            })
-            .and_then(|origin| require_same_origin(request.headers(), &origin));
-        if let Err(error) = checked {
-            return WyrdErrorResponse(error).into_response();
-        }
+    if !safe && let Err(error) = require_same_origin(request.headers(), &state.auth.public_origin) {
+        return WyrdErrorResponse(error).into_response();
     }
     let sessions = match browser_sessions(state) {
         Ok(sessions) => sessions,

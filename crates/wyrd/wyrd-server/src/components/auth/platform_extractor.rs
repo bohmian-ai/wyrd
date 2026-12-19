@@ -262,15 +262,7 @@ async fn browser_caller(
         }));
     };
     if !parts.method.is_safe() {
-        let origin = crate::auth::RequestOrigin::from_parts(
-            &parts.headers,
-            parts
-                .uri
-                .authority()
-                .map(axum::http::uri::Authority::as_str),
-        )
-        .ok_or_else(unauthenticated)?;
-        crate::auth::browser::require_same_origin(&parts.headers, &origin)?;
+        crate::auth::browser::require_same_origin(&parts.headers, &state.auth.public_origin)?;
     }
     let sessions = PlatformSessions::new(
         pool.clone(),

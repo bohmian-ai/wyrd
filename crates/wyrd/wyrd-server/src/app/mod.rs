@@ -17,6 +17,7 @@ pub mod serve;
 pub mod server;
 pub mod shutdown;
 pub mod supervise;
+pub mod tls;
 
 pub use serve::serve;
 pub use server::{BoundServer, WyrdServer};

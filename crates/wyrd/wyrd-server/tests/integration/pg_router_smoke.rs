@@ -2744,6 +2744,79 @@ async fn console_configured_origin() {
     server.shutdown().await.expect("shutdown");
 }
 
+/// A public query stream delivers its first chunk while the query is still
+/// running, and a client that walks away releases the query's owners without
+/// the query ever being resumed, exactly as a fully drained stream does.
+///
+/// # Panics
+/// Panics when no chunk arrives before completion, or the abandoned or the
+/// drained query is still admitted afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn public_stream_disconnect_releases_its_query() {
+    let server = WyrdTestServer::start_bound().await.expect("server");
+    let user = server
+        .bootstrap_user("stream-reader", &["admin"])
+        .await
+        .expect("user");
+    let url = format!(
+        "{}/v1/tenants/{}/query",
+        server.base_url().expect("origin"),
+        server.pg_fixture().tenant_slug()
+    );
+    let bearer = format!("Bearer {}", user.jwt().expect("jwt"));
+    let http = reqwest::Client::new();
+    let active = || {
+        server
+            .oracle_runtime_inspection()
+            .expect("Oracle inspection")
+            .active_queries
+    };
+    let mut settled = Vec::new();
+    for drained in [true, false] {
+        let park = server.park_next_query_after_rows().expect("park");
+        let mut response = http
+            .post(&url)
+            .header("x-wyrd-access-token", &bearer)
+            .json(&serde_json::json!({"sql":"SELECT COUNT(*) AS n FROM bifrost.verification.results","params":[],"profile":false}))
+            .send()
+            .await
+            .expect("stream opens");
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::timeout(std::time::Duration::from_secs(30), park.wait_entered())
+            .await
+            .expect("the query parks after its first batch");
+        let first = response.chunk().await.expect("first chunk");
+        assert!(
+            first.is_some_and(|chunk| !chunk.is_empty()),
+            "no chunk before completion"
+        );
+        assert_eq!(active(), 1, "the parked query is still running");
+        if drained {
+            park.resume();
+            while response.chunk().await.expect("stream drains").is_some() {}
+        } else {
+            drop(response);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while active() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let inspection = server
+            .oracle_runtime_inspection()
+            .expect("Oracle inspection");
+        settled.push((inspection.active_queries, inspection.reserved_memory_bytes));
+    }
+    let [drained, abandoned] = settled[..] else {
+        unreachable!("two streams ran")
+    };
+    assert_eq!(drained.0, 0, "the drained query is released");
+    assert_eq!(
+        abandoned, drained,
+        "an abandoned stream settles like a drained one"
+    );
+    server.shutdown().await.expect("shutdown");
+}
+
 /// HTML negotiation must preserve the protected API, binary query stream and their refusals.
 ///
 /// # Panics

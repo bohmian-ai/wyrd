@@ -7,6 +7,7 @@
 mod audit_retention;
 mod experiment_tracking;
 mod expiration;
+mod native_tls;
 mod observe_ingest;
 mod owner_inspection;
 mod platform_telemetry;

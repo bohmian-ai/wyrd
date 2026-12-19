@@ -1675,7 +1675,8 @@ pub async fn refuse_unopenable_secrets(
 ///
 /// # Errors
 /// Returns [`ServerBootError::SigningKey`] when production profile lacks a
-/// signing key, or when key material is invalid.
+/// signing key, or when key material is invalid, and a configuration error
+/// when `WYRD_PUBLIC_URL` is not a valid origin.
 fn install_auth(
     postgres: &ServerPostgres,
     config: &WyrdServerConfig,
@@ -1711,6 +1712,7 @@ fn install_auth(
             .http
             .trusted_ingress()
             .expect("invariant: configuration validation resolved [http] trusted ingress"),
+        public_origin: config.http.public_origin()?,
         ..ServerAuth::default()
     })
 }

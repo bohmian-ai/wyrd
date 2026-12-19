@@ -462,6 +462,8 @@ enum Mode {
         addr: std::net::SocketAddr,
         base_url: String,
         grpc_addr: std::net::SocketAddr,
+        /// `https` behind native TLS, otherwise `http`.
+        scheme: &'static str,
     },
 }
 
@@ -539,6 +541,11 @@ pub struct WyrdTestServerBuilder {
     github: Option<crate::github::GithubAppMock>,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
+    /// The deployment's public origin; `None` reads `WYRD_PUBLIC_URL` from
+    /// the test process, as the server does, and falls back to its default.
+    public_url: Option<String>,
+    /// Directory holding the native TLS `tls.crt` and `tls.key`.
+    server_tls_dir: Option<std::path::PathBuf>,
     /// Whether the server self-collects its safe platform diagnostics.
     self_collect_server_traces: bool,
     /// The platform metrics backend the server reads fleet history from,
@@ -718,6 +725,8 @@ impl Default for WyrdTestServerBuilder {
             github: None,
             social: None,
             trusted_ingress: None,
+            public_url: None,
+            server_tls_dir: None,
             self_collect_server_traces: false,
             platform_metrics: None,
             peer_tls: None,
@@ -1068,7 +1077,7 @@ impl WyrdTestServer {
         let storage_root = self.inner.storage_root.clone();
         let data_dir = Arc::clone(&self.inner.bifrost_data_dir);
         let data_path = self.inner.bifrost_data_path.clone();
-        self.inherit_kms(&mut builder);
+        self.inherit_deployment(&mut builder);
         self.shutdown().await?;
         builder.bifrost_data_dir.get_or_insert(data_dir);
         builder.bifrost_data_path.get_or_insert(data_path);
@@ -1101,7 +1110,7 @@ impl WyrdTestServer {
         &self,
         mut builder: WyrdTestServerBuilder,
     ) -> Result<WyrdTestServer, WyrdTestServerError> {
-        self.inherit_kms(&mut builder);
+        self.inherit_deployment(&mut builder);
         let fixture = Arc::clone(&self.inner.fixture);
         let storage = Arc::clone(&self.inner.state.storage);
         let storage_root = self.inner.storage_root.clone();
@@ -1151,7 +1160,7 @@ impl WyrdTestServer {
         &self,
         mut builder: WyrdTestServerBuilder,
     ) -> Result<WyrdTestServer, WyrdTestServerError> {
-        self.inherit_kms(&mut builder);
+        self.inherit_deployment(&mut builder);
         if builder.bind_addrs.is_none() {
             builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
         }
@@ -2727,6 +2736,19 @@ impl WyrdTestServer {
         }
     }
 
+    /// The deployment's public origin, without a trailing slash: every
+    /// browser mutation must name it as its `Origin`, and every issuer and
+    /// callback URL starts with it, whatever listener address serves it.
+    #[must_use]
+    pub fn public_origin(&self) -> String {
+        self.inner
+            .state
+            .auth
+            .public_origin
+            .origin()
+            .ascii_serialization()
+    }
+
     /// Return the bound socket address when in bound mode.
     #[must_use]
     pub fn bound_addr(&self) -> Option<std::net::SocketAddr> {
@@ -2743,7 +2765,9 @@ impl WyrdTestServer {
     #[must_use]
     pub fn grpc_url(&self) -> Option<String> {
         match &self.mode {
-            Mode::Bound { grpc_addr, .. } => Some(format!("http://{grpc_addr}")),
+            Mode::Bound {
+                grpc_addr, scheme, ..
+            } => Some(format!("{scheme}://{grpc_addr}")),
             Mode::InProcess => None,
         }
     }
@@ -3635,8 +3659,7 @@ impl WyrdTestServer {
         body: &serde_json::Value,
     ) -> Result<(axum::http::HeaderMap, serde_json::Value), WyrdTestServerError> {
         let mut request = Request::post(uri)
-            .header(header::HOST, "wyrd.test")
-            .header(header::ORIGIN, "http://wyrd.test")
+            .header(header::ORIGIN, self.public_origin())
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(cookie) = cookie {
             request = request.header(header::COOKIE, cookie);
@@ -4601,12 +4624,19 @@ impl WyrdTestServer {
         self.inner.kms_dir.as_deref().map(TempDir::path)
     }
 
-    /// Give `builder` this server's `[kms]` unless it names its own, so a
-    /// restart or replica opens what this server sealed.
-    fn inherit_kms(&self, builder: &mut WyrdTestServerBuilder) {
+    /// Give `builder` this server's `[kms]` and public origin unless it
+    /// names its own, so a restart or replica opens what this server sealed
+    /// and serves the same deployment origin. A GitHub App server keeps its
+    /// own listener origin.
+    fn inherit_deployment(&self, builder: &mut WyrdTestServerBuilder) {
         if builder.kms.is_none() {
             builder.kms = Some(self.inner.kms.clone());
             builder.kms_dir.clone_from(&self.inner.kms_dir);
+        }
+        // A GitHub App server's origin is its own listener, which the mock
+        // redirects back to, so it never inherits another one.
+        if builder.public_url.is_none() && builder.github.is_none() {
+            builder.public_url = Some(self.public_origin());
         }
     }
 
@@ -4889,7 +4919,12 @@ impl WyrdTestServer {
         let grpc_addr = bound
             .grpc_addr()
             .ok_or_else(|| WyrdTestServerError::Bind("no gRPC address bound".to_owned()))?;
-        let base_url = format!("http://{addr}");
+        let scheme = if self.config.http.tls_dir.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        let base_url = format!("{scheme}://{addr}");
 
         let serve_handle: JoinHandle<Result<BifrostShutdownReport, wyrd_server::BootExit>> =
             if let Some(aborted) = self.stalled_drain_for_test.take() {
@@ -4928,6 +4963,7 @@ impl WyrdTestServer {
             addr,
             base_url: base_url.clone(),
             grpc_addr,
+            scheme,
         };
 
         if self.readiness_failure {
@@ -5159,6 +5195,24 @@ impl WyrdTestServerBuilder {
         social: wyrd_server::config::SocialConfig,
     ) -> Self {
         self.social = Some(social);
+        self
+    }
+
+    /// Serve under `url` as the deployment's public origin, as
+    /// `WYRD_PUBLIC_URL` does, whatever address the listener binds.
+    #[must_use]
+    pub fn with_public_url_for_test(mut self, url: &str) -> Self {
+        self.public_url = Some(url.to_owned());
+        self
+    }
+
+    /// Serve every public HTTP and gRPC request over native TLS from `dir`,
+    /// as `WYRD_SERVER_TLS_DIR` does: the HTTP bind becomes the one listener,
+    /// and [`WyrdTestServer::base_url`] and [`WyrdTestServer::grpc_url`]
+    /// report `https` URLs for it.
+    #[must_use]
+    pub fn with_server_tls_dir_for_test(mut self, dir: &std::path::Path) -> Self {
+        self.server_tls_dir = Some(dir.to_path_buf());
         self
     }
 
@@ -6000,11 +6054,22 @@ impl WyrdTestServerBuilder {
             })?;
             let public_url = format!("http://{http}");
             mock.set_public_url(&public_url);
+            // The mock redirects the browser back to this listener, so it is
+            // also the deployment's origin unless a test chose another.
+            config.http.public_url = Some(public_url.clone());
             config.github = wyrd_server::config::GithubConfig {
                 public_url: Some(public_url),
                 ..mock.server_config()
             };
         }
+        if let Some(public_url) = self
+            .public_url
+            .clone()
+            .or_else(|| std::env::var("WYRD_PUBLIC_URL").ok())
+        {
+            config.http.public_url = Some(public_url);
+        }
+        config.http.tls_dir.clone_from(&self.server_tls_dir);
         if let Some(endpoints) = self.gateway_endpoints {
             config.gateway.endpoints = endpoints;
         }
@@ -6494,7 +6559,12 @@ fn bound_loopback_addr(port: u16) -> Result<SocketAddr, WyrdTestServerError> {
 async fn wait_for_ready(base_url: &str, state: &AppState) -> Result<(), WyrdTestServerError> {
     wyrd_tls::install_crypto_provider()
         .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
-    let client = reqwest::Client::new();
+    // The probe asks only whether this loopback listener answers; a native
+    // TLS test proves certificate trust itself with its own CA.
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(base_url.starts_with("https://"))
+        .build()
+        .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
     let url = format!("{base_url}/healthz");
     for attempt in 0..30u32 {
         if client

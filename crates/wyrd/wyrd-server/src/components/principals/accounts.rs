@@ -48,7 +48,7 @@ use wyrd_sql::queries::auth::{
 };
 
 use crate::audit;
-use crate::auth::RequestOrigin;
+use crate::auth::PublicOrigin;
 use crate::components::auth::Caller;
 use crate::http::TenantKey;
 use crate::http::error::{WyrdErrorResponse, body_rejection, internal_failure, path_rejection};
@@ -548,7 +548,7 @@ async fn email_invitations(
 pub(crate) async fn create_user_invitation(
     State(state): State<AppState>,
     caller: Caller,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     request: Result<Json<CreateUserInvitationRequest>, JsonRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
@@ -640,7 +640,7 @@ pub(crate) async fn list_user_invitations(
 pub(crate) async fn resend_user_invitation(
     State(state): State<AppState>,
     caller: Caller,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     id: Result<Path<(TenantKey, Uuid)>, PathRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
     let Path((_, id)) = id.map_err(|rejection| path_rejection(&rejection))?;
@@ -742,7 +742,7 @@ pub(crate) async fn revoke_user_invitation(
 pub(crate) async fn create_password_reset(
     State(state): State<AppState>,
     caller: Caller,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     principal_id: Result<Path<(TenantKey, Uuid)>, PathRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
     let Path((_, principal_id)) = principal_id.map_err(|rejection| path_rejection(&rejection))?;

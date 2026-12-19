@@ -20,7 +20,7 @@ use wyrd_spec::ids::{CardUid, TenantSlug};
 use wyrd_spec::request_id::RequestId;
 use wyrd_sql::TenantConn;
 
-use crate::auth::RequestOrigin;
+use crate::auth::PublicOrigin;
 use crate::auth::browser::{login_binding, login_refused, signed_in};
 use crate::auth::callback::exchange_authorization_code;
 use crate::auth::card_scope::{
@@ -617,7 +617,7 @@ Wyrd settings to activate the connection.</p></body></html>";
 #[tracing::instrument(level = "debug", skip_all)]
 async fn callback(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     request_id: Option<Extension<RequestId>>,
     Query(query): Query<CallbackQuery>,

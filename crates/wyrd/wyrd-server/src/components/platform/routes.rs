@@ -32,7 +32,7 @@ use wyrd_spec::auth::{SecretBearer, TokenRequest, TokenResponse, TokenType};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::request_id::RequestId;
 
-use crate::auth::RequestOrigin;
+use crate::auth::PublicOrigin;
 use crate::auth::oauth::{OAuthError, OAuthForm, TOKEN_EXCHANGE, no_store};
 use crate::components::auth::PlatformCaller;
 use crate::components::platform::builtins::BuiltinTables;
@@ -250,14 +250,13 @@ fn not_configured() -> WyrdErrorResponse {
 async fn create_tenant(
     State(state): State<AppState>,
     caller: PlatformCaller,
-    origin: Result<RequestOrigin, WyrdErrorResponse>,
+    PublicOrigin(origin): PublicOrigin,
     Json(request): Json<CreateTenantRequest>,
 ) -> Result<Json<CreateTenantResponse>, WyrdErrorResponse> {
     let provisioning = directory(&state)?;
     let human_admin = match &request.human_admin {
         Some(human) => {
             // Only a human administrator needs the origin it signs in at.
-            let RequestOrigin(origin) = origin?;
             let login_url = format!("{origin}t/{}/login", request.slug);
             Some(LocalAdmin::admit(human, login_url).await?)
         }

@@ -41,6 +41,7 @@ pub(super) async fn contact_server(slug: &str) -> (WyrdTestServer, String) {
 /// Panics when the server or operator session cannot be set up.
 async fn bare_server() -> (WyrdTestServer, String) {
     let srv = WyrdTestServer::builder()
+        .with_public_url_for_test(super::SOCIAL_ORIGIN)
         .with_trusted_ingress_for_test(&[INGRESS], CLIENT_HEADER)
         .start_in_process()
         .await

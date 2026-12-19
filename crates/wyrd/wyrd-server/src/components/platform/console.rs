@@ -38,7 +38,7 @@ use crate::auth::browser::{
     cookie_header, cookie_pairs, request_id, require_same_origin, with_cookies,
 };
 use crate::auth::source::RequestSource;
-use crate::auth::{RequestOrigin, auth_not_configured};
+use crate::auth::{PublicOrigin, auth_not_configured};
 use crate::components::auth::PlatformCaller;
 use crate::components::platform::identity::{login_error, login_service};
 use crate::components::platform::social::admit_sign_in;
@@ -215,7 +215,7 @@ pub(crate) fn session_error(error: PlatformSessionError) -> WyrdErrorResponse {
 #[tracing::instrument(level = "debug", skip_all)]
 async fn password_login(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     id: Option<Extension<RequestId>>,
     RequestSource(source): RequestSource,
@@ -294,7 +294,7 @@ async fn session(caller: PlatformCaller) -> Result<Response, WyrdErrorResponse> 
 #[tracing::instrument(level = "debug", skip_all)]
 async fn logout(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
 ) -> Result<Response, WyrdErrorResponse> {
     require_same_origin(&headers, &origin)?;
@@ -347,7 +347,7 @@ async fn logout(
 #[tracing::instrument(level = "debug", skip_all)]
 async fn oidc_login(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     RequestSource(source): RequestSource,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -391,7 +391,7 @@ async fn oidc_login(
 #[tracing::instrument(level = "debug", skip_all)]
 async fn oidc_callback(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     id: Option<Extension<RequestId>>,
     request: Result<Json<PlatformCallbackRequest>, JsonRejection>,
@@ -556,7 +556,7 @@ async fn password_reauth(
 async fn oidc_reauth(
     State(state): State<AppState>,
     caller: PlatformCaller,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     RequestSource(source): RequestSource,
 ) -> Result<Response, WyrdErrorResponse> {
     let session = browser_session(caller)?;

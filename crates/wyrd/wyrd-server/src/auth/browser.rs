@@ -5,7 +5,7 @@
 //! alone creates, resolves and revokes the session
 //! ([`wyrd_auth::browser_sessions::BrowserSessions`]); these handlers only
 //! move its cookie. Every cookie-only mutation requires the request's
-//! `Origin` to equal the origin the request arrived at exactly; the provider
+//! `Origin` to equal the deployment's public origin exactly; the provider
 //! callback relies on its bound one-use login transaction instead. Every
 //! response is `no-store`.
 //!
@@ -42,7 +42,7 @@ use wyrd_sql::row_types::auth::HumanLoginAnchor;
 
 use crate::auth::social::available_methods;
 use crate::auth::source::RequestSource;
-use crate::auth::{RequestOrigin, auth_not_configured};
+use crate::auth::{PublicOrigin, auth_not_configured};
 use crate::components::platform::social::{admit_sign_in, social};
 use crate::http::error::{WyrdErrorResponse, body_rejection};
 use crate::state::AppState;
@@ -109,7 +109,7 @@ pub(crate) fn cookie_pairs(headers: &HeaderMap) -> impl Iterator<Item = (&str, &
 }
 
 /// Refuse a cookie-authenticated mutation unless its `Origin` header equals
-/// the request's own origin exactly.
+/// the deployment's public origin exactly.
 ///
 /// # Errors
 /// Returns `WYRD_AUTH_403_ORIGIN_REFUSED` when `Origin` is absent, not
@@ -138,13 +138,7 @@ pub(crate) fn cookie_header(
     path: &str,
     max_age_seconds: u64,
 ) -> HeaderValue {
-    let loopback_http = origin.scheme() == "http"
-        && match origin.host() {
-            Some(url::Host::Domain(host)) => host == "localhost",
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        };
+    let loopback_http = origin.scheme() == "http" && crate::config::is_loopback_origin(origin);
     let secure = if loopback_http { "" } else { "; Secure" };
     HeaderValue::from_str(&format!(
         "{name}={value}; Path={path}; Max-Age={max_age_seconds}; HttpOnly; SameSite=Lax{secure}"
@@ -241,7 +235,7 @@ pub(crate) fn request_id(request_id: Option<Extension<RequestId>>) -> RequestId 
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn login(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     RequestSource(source): RequestSource,
     request: Result<Json<BrowserLoginRequest>, JsonRejection>,
@@ -451,7 +445,7 @@ pub(crate) fn see_other(location: &str, cookies: Vec<HeaderValue>) -> Response {
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn api_key(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     id: Option<Extension<RequestId>>,
     request: Result<Json<BrowserApiKeyRequest>, JsonRejection>,
@@ -495,7 +489,7 @@ pub async fn api_key(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn session(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     Query(query): Query<BrowserSessionQuery>,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -584,7 +578,7 @@ async fn live_view(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn logout(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     request: Result<Json<BrowserLogoutRequest>, JsonRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -635,7 +629,7 @@ pub async fn logout(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn password_signup(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     id: Option<Extension<RequestId>>,
     request: Result<Json<PasswordSignupRequest>, JsonRejection>,
@@ -682,7 +676,7 @@ pub async fn password_signup(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn password_login(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     id: Option<Extension<RequestId>>,
     RequestSource(source): RequestSource,
@@ -735,7 +729,7 @@ pub async fn password_login(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn password_change(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     RequestSource(source): RequestSource,
     request: Result<Json<PasswordChangeRequest>, JsonRejection>,
@@ -836,7 +830,7 @@ fn application_mail(state: &AppState) -> Result<&wyrd_auth::mail::ApplicationMai
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn contact_request(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     RequestSource(source): RequestSource,
     request: Result<Json<ContactRequest>, JsonRejection>,
@@ -907,7 +901,7 @@ pub async fn contact_request(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn contact_verify(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     request: Result<Json<ContactVerifyRequest>, JsonRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -1004,7 +998,7 @@ fn discovery_cookie(headers: &HeaderMap) -> Option<&str> {
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn discovery_request(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     RequestSource(source): RequestSource,
     request: Result<Json<DiscoveryRequest>, JsonRejection>,
@@ -1062,7 +1056,7 @@ pub async fn discovery_request(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn discovery_verify(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     request: Result<Json<DiscoveryVerifyRequest>, JsonRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -1114,7 +1108,7 @@ pub async fn discovery_verify(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn discovery_next(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     Query(query): Query<DiscoveryQuery>,
 ) -> Result<Json<DiscoveryPage>, WyrdErrorResponse> {
@@ -1158,7 +1152,7 @@ pub async fn discovery_next(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn password_reset(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     request: Result<Json<PasswordResetRequest>, JsonRejection>,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -1209,7 +1203,7 @@ pub async fn password_reset(
 #[tracing::instrument(level = "debug", skip_all)]
 pub async fn password_reset_request(
     State(state): State<AppState>,
-    RequestOrigin(origin): RequestOrigin,
+    PublicOrigin(origin): PublicOrigin,
     headers: HeaderMap,
     RequestSource(source): RequestSource,
     request: Result<Json<PasswordResetCodeRequest>, JsonRejection>,

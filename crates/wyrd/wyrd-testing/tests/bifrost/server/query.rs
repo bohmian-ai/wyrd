@@ -27,7 +27,7 @@ pub(super) type ServerJourneyError = Box<dyn std::error::Error + Send + Sync>;
 const FIXTURE_VALUES: [i64; 4] = [1, 2, 3, 4];
 
 /// Builds one published-only strict request with an explicit deadline.
-fn request(sql: &str) -> BifrostQueryRequest {
+pub(super) fn request(sql: &str) -> BifrostQueryRequest {
     BifrostQueryRequest {
         params: Vec::new(),
         sql: sql.to_owned(),
@@ -532,7 +532,7 @@ async fn prove_shared_query_surfaces() -> Result<(), ServerJourneyError> {
 /// # Errors
 ///
 /// Returns a status, decode, or missing-terminal error.
-async fn drain_grpc(
+pub(super) async fn drain_grpc(
     mut frames: wyrd_tonic::tonic::Streaming<proto::QueryStreamFrame>,
 ) -> Result<(usize, QueryClass), ServerJourneyError> {
     let mut decoder = QueryIpcDecoder::new();

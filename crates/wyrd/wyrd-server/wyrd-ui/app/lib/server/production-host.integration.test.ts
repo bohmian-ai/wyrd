@@ -18,7 +18,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { expect, vi } from 'vitest';
+import { afterAll, beforeAll, expect, vi } from 'vitest';
 import { Bifrost, Cards, TableConfig, WyrdClient } from 'wyrd-ai';
 import { z } from 'zod';
 import { declared, fixture, serverTest } from '../../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server.js';
@@ -40,9 +40,22 @@ function freePort(): Promise<number> {
   });
 }
 
-/** Start the built React Router production host in front of `serverUrl`. */
-async function startBff(serverUrl: string): Promise<{ origin: string; stop: () => void }> {
-  const port = await freePort();
+let bffPort = 0;
+let previousPublicUrl: string | undefined;
+
+beforeAll(async () => {
+  previousPublicUrl = process.env.WYRD_PUBLIC_URL;
+  bffPort = await freePort();
+  process.env.WYRD_PUBLIC_URL = `http://127.0.0.1:${bffPort}`;
+});
+
+afterAll(() => {
+  if (previousPublicUrl === undefined) delete process.env.WYRD_PUBLIC_URL;
+  else process.env.WYRD_PUBLIC_URL = previousPublicUrl;
+});
+
+/** Start the built React Router production host in front of `serverUrl` on `port`. */
+async function startBff(serverUrl: string, port: number): Promise<{ origin: string; stop: () => void }> {
   const origin = `http://127.0.0.1:${port}`;
   const child: ChildProcess = spawn('node', ['build/index.js'], {
     cwd: UI_ROOT,
@@ -70,6 +83,16 @@ function cookieHeader(response: Response): string {
 
 const HUMAN_PASSWORD = 'ui-host-human-password-1';
 
+/** Post local password credentials to `/t/{tenantKey}/login` on the BFF. */
+function passwordSignIn(origin: string, tenantKey: string, username: string, password: string): Promise<Response> {
+  return fetch(`${origin}/t/${tenantKey}/login`, {
+    method: 'POST',
+    headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ intent: 'password', username, password }),
+    redirect: 'manual',
+  });
+}
+
 /** Create a local human User via the tenant's headless admin key, sign in by password on the BFF, and return the session cookie header. */
 async function signIn(
   serverUrl: string,
@@ -77,7 +100,7 @@ async function signIn(
   tenantKey: string,
   adminKey: string,
   username: string,
-  assignments: Array<{ role: string; scope: string }>,
+  assignments: Array<{ role: string; scope: unknown }>,
 ): Promise<string> {
   const exchanged = await fetch(`${serverUrl}/auth/token`, {
     method: 'POST',
@@ -96,16 +119,29 @@ async function signIn(
       'content-type': 'application/json',
       'idempotency-key': crypto.randomUUID(),
     },
-    body: JSON.stringify({ username, password: HUMAN_PASSWORD, assignments }),
+    body: JSON.stringify({
+      username,
+      password: HUMAN_PASSWORD,
+      assignments: assignments.length ? assignments : [{ role: 'viewer', scope: 'all' }],
+    }),
   });
   expect(created.status, await created.clone().text()).toBeLessThan(300);
-  const body = new URLSearchParams({ intent: 'password', username, password: HUMAN_PASSWORD });
-  const response = await fetch(`${origin}/t/${tenantKey}/login`, {
-    method: 'POST',
-    headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
-    body,
-    redirect: 'manual',
-  });
+  if (!assignments.length) {
+    const { principal_id } = (await created.json()) as { principal_id: string };
+    const access = await fetch(`${serverUrl}/v1/tenants/${tenantKey}/principals/${principal_id}/access`, {
+      headers: { 'x-wyrd-access-token': `Bearer ${access_token}` },
+    });
+    expect(access.status).toBe(200);
+    const { grants } = (await access.json()) as { grants: Array<{ binding_id: string }> };
+    for (const grant of grants) {
+      const removed = await fetch(`${serverUrl}/v1/tenants/${tenantKey}/access/bindings/${grant.binding_id}`, {
+        method: 'DELETE',
+        headers: { 'x-wyrd-access-token': `Bearer ${access_token}`, 'idempotency-key': crypto.randomUUID() },
+      });
+      expect(removed.status, await removed.clone().text()).toBe(200);
+    }
+  }
+  const response = await passwordSignIn(origin, tenantKey, username, HUMAN_PASSWORD);
   expect(response.status, await response.clone().text()).toBe(303);
   const cookie = cookieHeader(response);
   expect(cookie).toContain('=');
@@ -153,7 +189,7 @@ test('merged React production host serves authenticated pages, Bifrost query, fi
   });
   server.flushBifrost();
 
-  const bff = await startBff(server.baseUrl);
+  const bff = await startBff(server.baseUrl, bffPort);
   try {
     const cookieA = await signIn(server.baseUrl, bff.origin, tenantA, adminAKey, 'ui-host-a-human-admin', [{ role: 'admin', scope: 'all' }]);
     const cookieViewerA = await signIn(server.baseUrl, bff.origin, tenantA, adminAKey, 'ui-host-a-human-none', []);
@@ -257,6 +293,59 @@ test('merged React production host serves authenticated pages, Bifrost query, fi
     });
     expect(deniedQuery.status).toBe(403);
     expect(await deniedQuery.json()).toMatchObject({ problem: { code: 'WYRD_PERMISSION_403_DENIED_RBAC' } });
+
+    // 5. Duplicate workspace cookies are forwarded to Rust and rejected without mutating either session.
+    const secondLogin = await passwordSignIn(bff.origin, tenantA, 'ui-host-a-human-admin', HUMAN_PASSWORD);
+    expect(secondLogin.status, await secondLogin.clone().text()).toBe(303);
+    const cookieA2 = cookieHeader(secondLogin);
+    expect(cookieA2).not.toBe(cookieA);
+    const ambiguousCookie = `${cookieA}; ${cookieA2}`;
+
+    const ambiguousPage = await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: ambiguousCookie }, redirect: 'manual' });
+    expect(ambiguousPage.status).toBe(400);
+    expect(await ambiguousPage.text()).not.toContain(modelCard.name);
+
+    const ambiguousDetail = await fetch(detailUrl, { headers: { cookie: ambiguousCookie }, redirect: 'manual' });
+    expect(ambiguousDetail.status).toBe(400);
+    expect(await ambiguousDetail.text()).not.toContain(modelCard.name);
+
+    const ambiguousLogout = await fetch(`${bff.origin}/t/${tenantA}/settings/account`, {
+      method: 'POST',
+      headers: { cookie: ambiguousCookie, origin: bff.origin, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ intent: 'logout' }),
+      redirect: 'manual',
+    });
+    expect(ambiguousLogout.status).toBe(400);
+
+    const newPassword = 'ui-host-human-password-2';
+    const ambiguousPassword = await fetch(`${bff.origin}/t/${tenantA}/settings/account`, {
+      method: 'POST',
+      headers: { cookie: ambiguousCookie, origin: bff.origin, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ intent: 'password', currentPassword: HUMAN_PASSWORD, newPassword }),
+      redirect: 'manual',
+    });
+    expect(ambiguousPassword.status).toBe(400);
+
+    // Password was not changed and both sessions remain independently live.
+    expect((await passwordSignIn(bff.origin, tenantA, 'ui-host-a-human-admin', newPassword)).status).toBe(401);
+    const unchangedLogin = await passwordSignIn(bff.origin, tenantA, 'ui-host-a-human-admin', HUMAN_PASSWORD);
+    expect(unchangedLogin.status).toBe(303);
+    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA } })).status).toBe(200);
+    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA2 } })).status).toBe(200);
+
+    // A valid selected workspace cookie continues to work alongside an unrelated workspace cookie.
+    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: `${cookieB}; ${cookieA}` } })).status).toBe(200);
+
+    // Ordinary single-cookie logout revokes only its selected session.
+    const singleLogout = await fetch(`${bff.origin}/t/${tenantA}/settings/account`, {
+      method: 'POST',
+      headers: { cookie: cookieA, origin: bff.origin, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ intent: 'logout' }),
+      redirect: 'manual',
+    });
+    expect(singleLogout.status).toBe(303);
+    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA }, redirect: 'manual' })).status).toBe(302);
+    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA2 } })).status).toBe(200);
   } finally {
     bff.stop();
   }

@@ -3769,6 +3769,233 @@ async fn retained_reads_resolve_current_and_history_membership() {
     );
 }
 
+/// Connected-listener cold/warm Oracle evidence and delayed-recording completion
+/// on the parent-scoped `bifrost.github.pull_request_reviews` path:
+///
+/// 1. Establishes a positive cold catalog lookup (`oracle_read_table_cut`) and
+///    populated authorized result while keeping sibling-family, table-only, and
+///    Card-only readers denied.
+/// 2. Accounts for authentication separately via the shared auth-only control
+///    and asserts a warm query submits exactly once with zero additional warm
+///    catalog statements.
+/// 3. Delays recording via `stall_next_bifrost_write_into` and proves the
+///    authorized caller still receives the exact populated result before
+///    recording resumes.
+///
+/// # Panics
+/// Panics when cold lookup is absent, warm query adds catalog SQL or deviates
+/// from 1 submission, denied controls leak rows, or delayed recording blocks
+/// the reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn retained_review_warm_query_and_delayed_recording() {
+    use wyrd_client::environment::Environment;
+    use wyrd_spec::vala::api::BifrostQueryRequest;
+
+    let capture = wyrd_testing::StatementCapture::installed(&[
+        "transport.lookup",
+        "transport.product",
+        "card_inventory_http",
+    ]);
+    let deployment = Deployment::start().await;
+    let mut listener =
+        crate::pg_principal_roles::TransportListener::start(&deployment.server).await;
+    let Bootstrap::User { jwt: reader, .. } = deployment
+        .server
+        .bootstrap_user("pull-request-warm-reader", &["viewer"])
+        .await
+        .expect("reader bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let github = deployment.github(&deployment.jwt).await;
+    deployment
+        .mock
+        .set_pull_request(REPOSITORY, 52, PullRequest::open(REPOSITORY, "b1", "h1"));
+    let first = github
+        .review_pull_request(&deployment.review(52), "warm-52-a")
+        .await
+        .expect("first review accepted");
+    let first_generation = first.generation.to_string();
+    deployment
+        .server
+        .flush_bifrost()
+        .await
+        .expect("review settles");
+
+    let sdk = wyrd_client::WyrdClient::from_environment(Environment::from([
+        ("WYRD_SERVER_URL", listener.origin.as_str()),
+        ("WYRD_ACCESS_TOKEN", reader.as_str()),
+    ]))
+    .expect("client");
+    let bifrost = Bifrost::query_only(&sdk);
+    let request = BifrostQueryRequest {
+        sql: format!(
+            "SELECT generation, execution_id FROM {REVIEWS} WHERE pr_number = 52 ORDER BY generation, execution_id"
+        ),
+        params: Vec::new(),
+        deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
+    };
+    let query_once = async || {
+        let mut stream = bifrost.query(&request).await.expect("review query");
+        let mut rows = 0usize;
+        let mut seen_gen = None;
+        while let Some(batch) = stream.next_batch().await.expect("batch") {
+            rows += batch.num_rows();
+            if seen_gen.is_none() && batch.num_rows() > 0 {
+                let col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .expect("generation utf8");
+                seen_gen = Some(col.value(0).to_owned());
+            }
+        }
+        assert_eq!(rows, 2, "expected 2 member rows for first generation");
+        assert_eq!(seen_gen.as_deref(), Some(first_generation.as_str()));
+        (capture.take(), capture.take_submissions())
+    };
+
+    // Cold read BEFORE any other query touches `bifrost.github.pull_request_reviews`:
+    // proves `oracle_read_table_cut` fires and returns the populated 2-member generation.
+    capture.take();
+    let _ = capture.take_submissions();
+    let (cold, cold_submitted) = query_once().await;
+    assert_eq!(cold_submitted, 1);
+    assert!(
+        cold.iter()
+            .any(|(_, sql)| sql.contains("oracle_read_table_cut")),
+        "expected cold catalog lookup on {REVIEWS}: {cold:?}"
+    );
+
+    // Seed sibling-family, table-only, and Card-only denied controls.
+    let make_role_user = |name: &'static str, permissions: Vec<wyrd_runtime::Permission>| {
+        let server = &deployment.server;
+        async move {
+            server
+                .seed_role(name, &permissions)
+                .await
+                .expect("role seeds");
+            let Bootstrap::User { jwt, .. } = server
+                .bootstrap_user(&name.replace('_', "-"), &[name])
+                .await
+                .expect("user bootstraps")
+            else {
+                panic!("user bootstrap returned non-user");
+            };
+            jwt
+        }
+    };
+    let table_only = make_role_user(
+        "pr_warm_table_only",
+        vec![wyrd_runtime::Permission::bifrost_query_read()],
+    )
+    .await;
+    let cards_only = make_role_user(
+        "pr_warm_cards_only",
+        vec![wyrd_runtime::Permission::card_read()],
+    )
+    .await;
+    let other_family =
+        wyrd_runtime::PermissionScope::Card(wyrd_runtime::CardPermissionScope::family(
+            wyrd_spec::envelope::CardKind::Repository,
+            wyrd_spec::ids::CardName::new("other").expect("name"),
+        ));
+    let sibling = make_role_user(
+        "pr_warm_sibling",
+        vec![wyrd_runtime::Permission::executions_read_any().at(other_family)],
+    )
+    .await;
+    assert!(
+        deployment
+            .generations_as(&table_only, 52)
+            .await
+            .expect("table_only reads")
+            .is_empty()
+    );
+    assert!(
+        deployment
+            .generations_as(&sibling, 52)
+            .await
+            .expect("sibling reads")
+            .is_empty()
+    );
+    let cards_err = deployment
+        .generations_as(&cards_only, 52)
+        .await
+        .expect_err("cards_only refused");
+    assert_eq!(
+        match cards_err {
+            wyrd_client::bifrost::BifrostClientError::Transport(e) => e.code().to_owned(),
+            other => panic!("unexpected cards_only error: {other}"),
+        },
+        "WYRD_PERMISSION_403_DENIED_RBAC"
+    );
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (statements, submitted) = query_once().await;
+        assert_eq!(submitted, 1);
+        if statements.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Oracle caches never warmed: {statements:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    while listener.paths.try_recv().is_ok() {}
+    let authentication =
+        crate::pg_principal_roles::authentication_cost(&mut listener, &reader, capture).await;
+    let (warm_stmts, warm_submitted) = query_once().await;
+    let warm_sql: Vec<String> = warm_stmts.into_iter().map(|(_, sql)| sql).collect();
+    let (authenticated, work) = warm_sql.split_at(authentication.len().min(warm_sql.len()));
+    assert_eq!(
+        authenticated,
+        authentication.as_slice(),
+        "warm query authenticates identically to auth-only baseline"
+    );
+    assert!(
+        work.is_empty(),
+        "warm query on {REVIEWS} issued extra catalog SQL: {work:?}"
+    );
+    assert_eq!(warm_submitted, 1, "warm query submits exactly once");
+
+    // Delayed recording: stall the next write into execution_inputs and prove
+    // the reader still completes with the exact populated prior result before
+    // recording resumes.
+    let held = deployment
+        .server
+        .stall_next_bifrost_write_into("bifrost.verification.execution_inputs")
+        .expect("Scribe stalls");
+    let delayed_task = {
+        let github = deployment.github(&deployment.jwt).await;
+        let review = deployment.review(52);
+        tokio::spawn(async move {
+            github
+                .review_pull_request(&review, "warm-52-b")
+                .await
+                .expect("delayed review accepted")
+        })
+    };
+    held.wait_entered().await;
+    let (during_stmts, during_submitted) = query_once().await;
+    let during_sql: Vec<String> = during_stmts.into_iter().map(|(_, sql)| sql).collect();
+    let (_, during_work) = during_sql.split_at(authentication.len().min(during_sql.len()));
+    assert!(
+        during_work.is_empty(),
+        "delayed-recording warm query issued extra SQL: {during_work:?}"
+    );
+    assert_eq!(during_submitted, 1);
+    held.release();
+    let _ = delayed_task.await.expect("delayed review joins");
+
+    listener.shutdown().await;
+}
+
 /// A review set whose handoff was lost to a restart, then superseded by a
 /// newer request before it was retried, is still retained with its complete
 /// membership when its key is retried, while the newer set stays current.

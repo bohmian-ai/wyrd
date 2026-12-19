@@ -157,8 +157,10 @@ passed+=(migration_refusal_and_retry)
 
 echo "== startup_image_journey: restart in the production profile"
 start_app production
+ui_sign_in "$api_key"
+passed+=(startup_image_journey:ui_prod)
 sdk_phase startup_image_verify
 passed+=(startup_image_journey:verify)
 
-[[ ${#passed[@]} -eq 3 ]] || fail "only ${passed[*]} ran"
+[[ ${#passed[@]} -eq 4 ]] || fail "only ${passed[*]} ran"
 echo "server startup prod lane: PASS (${passed[*]})"

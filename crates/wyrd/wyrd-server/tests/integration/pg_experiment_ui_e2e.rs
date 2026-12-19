@@ -775,6 +775,7 @@ async fn experiment_ui_journey() {
     let host = format!("localhost:{}", free_port());
     let origin = format!("http://{host}");
     let srv = WyrdTestServerBuilder::default()
+        .with_public_url_for_test(&origin)
         .start_bound()
         .await
         .expect("server starts");

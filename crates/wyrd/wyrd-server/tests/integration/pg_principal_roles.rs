@@ -2044,6 +2044,48 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
             assert_eq!(status, StatusCode::OK, "{role_name}: {bound}");
             created_bindings += 1;
         }
+        // Positive probe controls: confirm the selected `catalog.request` span
+        // sees BOTH real PostgreSQL SQL work and a real Gate/Oracle submission
+        // before draining and measuring the catalog GETs.
+        capture.take();
+        let _ = capture.take_submissions();
+        let (probe_status, _) = call(&server, &jwt, Method::GET, &path)
+            .instrument(tracing::info_span!("catalog.request"))
+            .await;
+        assert_eq!(probe_status, StatusCode::OK);
+        let sql_probe = capture.take();
+        assert!(
+            !sql_probe.is_empty(),
+            "positive SQL control at {target_bindings} bindings observed 0 SQL statements"
+        );
+        let _ = capture.take_submissions();
+        let oracle_probe = server
+            .oneshot_authenticated(
+                &admin_jwt,
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/tenants/{tenant}/query"))
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" })
+                            .to_string(),
+                    ))
+                    .expect("oracle probe request"),
+            )
+            .instrument(tracing::info_span!("catalog.request"))
+            .await
+            .expect("oracle probe responds");
+        assert_eq!(oracle_probe.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(oracle_probe.into_body(), 1 << 20)
+            .await
+            .expect("oracle probe body");
+        let oracle_subs = capture.take_submissions();
+        assert_eq!(
+            oracle_subs, 1,
+            "positive Oracle control at {target_bindings} bindings must record 1 Gate submission"
+        );
+        let _ = capture.take();
+
         // Drain setup and the before-grants read before capturing the catalog GET.
         let (status, before) = call(&server, &jwt, Method::GET, &path).await;
         assert_eq!(status, StatusCode::OK);
@@ -3145,11 +3187,11 @@ async fn concurrent_inventories(origin: &str, credential: &str) {
 }
 
 /// Observe real production requests at ingress without changing their URI or body.
-struct TransportListener {
+pub(crate) struct TransportListener {
     /// Loopback public origin.
-    origin: String,
+    pub(crate) origin: String,
     /// Request paths in arrival order, without credentials or query strings.
-    paths: tokio::sync::mpsc::UnboundedReceiver<String>,
+    pub(crate) paths: tokio::sync::mpsc::UnboundedReceiver<String>,
     /// Completion of a discovery request, with no token or response body
     /// retained: its status, whether it carried the expected bearer, whether
     /// its body is exactly the expected route key, and whether it is
@@ -3168,7 +3210,7 @@ impl TransportListener {
     ///
     /// # Panics
     /// Panics when loopback is unavailable.
-    async fn start(server: &WyrdTestServer) -> Self {
+    pub(crate) async fn start(server: &WyrdTestServer) -> Self {
         Self::observe(server, None).await
     }
 
@@ -3251,7 +3293,7 @@ impl TransportListener {
     ///
     /// # Panics
     /// Panics on listener failure or a stuck drain.
-    async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         self.stop.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(10), self.serving)
             .await
@@ -3375,7 +3417,7 @@ async fn console_bearer_discovery() {
 ///
 /// # Panics
 /// Panics if the control misses the protected fallback or submits analytical work.
-async fn authentication_cost(
+pub(crate) async fn authentication_cost(
     listener: &mut TransportListener,
     jwt: &str,
     capture: &wyrd_testing::StatementCapture,

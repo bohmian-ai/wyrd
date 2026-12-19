@@ -508,7 +508,9 @@ async function enableGoogle(): Promise<void> {
   const { revision } = (await platform('PUT', '/platform/social/providers/google', { client_id: 'wyrd-google', client_secret: 'google-secret' })) as { revision: number };
   const { authorization_url: authorize } = (await platform('POST', '/platform/social/providers/google/test', { expected_revision: revision })) as { authorization_url: string };
   const signedIn = await fetch(authorize, { redirect: 'manual' });
-  const tested = await fetch(signedIn.headers.get('location') ?? '');
+  const callback = new URL(signedIn.headers.get('location') ?? '');
+  expect(callback.origin).toBe(journey.origin);
+  const tested = await fetch(`${journey.server}${callback.pathname}${callback.search}`);
   expect(tested.status, 'the provider test passes').toBe(200);
   await platform('PUT', '/platform/social/providers/google/enabled', { enabled: true, expected_revision: revision });
   googleEnabled = true;

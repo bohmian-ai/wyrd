@@ -46,10 +46,15 @@ setup_acme() {
 serving_mounts=(-v "$volume:/var/lib/wyrd" -v "$keys:/run/wyrd:ro")
 
 start_app() {
-  docker run -d --name "$app" --network "$net" "${serving_env[@]}" "${serving_mounts[@]}" \
-    -e "APP_ENV=$1" -p 127.0.0.1::8080 -p 127.0.0.1:50051:50051 "$image" >/dev/null
+  local http_port public_url_env=()
+  http_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+  http="http://127.0.0.1:$http_port"
+  if ! printf '%s\n' "${serving_env[@]}" | grep -q '^WYRD_PUBLIC_URL='; then
+    public_url_env=(-e "WYRD_PUBLIC_URL=$http")
+  fi
+  docker run -d --name "$app" --network "$net" "${serving_env[@]}" "${public_url_env[@]}" "${serving_mounts[@]}" \
+    -e "APP_ENV=$1" -p "127.0.0.1:${http_port}:8080" -p 127.0.0.1:50051:50051 "$image" >/dev/null
   [[ "$(docker inspect -f '{{.Image}}' "$app")" == "$image" ]] || fail "app is not running $image"
-  http="http://$(docker port "$app" 8080/tcp | head -1)"
   for _ in $(seq 1 180); do
     curl -fsS "$http/readyz" >/dev/null 2>&1 && return 0
     docker inspect -f '{{.State.Running}}' "$app" | grep -q true || fail "app exited during start"

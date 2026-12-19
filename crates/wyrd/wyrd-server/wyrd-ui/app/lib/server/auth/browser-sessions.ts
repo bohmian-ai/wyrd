@@ -285,6 +285,12 @@ export class BrowserSessions {
     if (!response.ok) await refuse(response);
   }
 
+  /** All incoming cookie pairs for `name`, preserving duplicate multiplicity for Rust's selector. */
+  private selectedCookie(name: string, cookies: CookieJar): string | undefined {
+    const matches = cookies.getAll().filter((cookie) => cookie.name === name);
+    return matches.length ? matches.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ') : undefined;
+  }
+
   /**
    * Change this session's local password; the server ends every local
    * session of the User and clears this tenant's cookie.
@@ -297,10 +303,10 @@ export class BrowserSessions {
     cookies: CookieJar
   ): Promise<void> {
     const name = this.cookieName(tenantKey);
-    const value = cookies.get(name);
+    const cookie = this.selectedCookie(name, cookies);
     const response = await call('/auth/browser/password/change', url, {
       method: 'POST',
-      cookie: value ? `${name}=${value}` : undefined,
+      cookie,
       body: { tenant: tenantKey, current_password: currentPassword, new_password: newPassword }
     });
     if (!response.ok) await refuse(response);
@@ -310,13 +316,13 @@ export class BrowserSessions {
   /**
    * This tenant's session, resolved by the server from this tenant's cookie
    * alone. Returns `null` (and clears the cookie) when there is none or the
-   * server says it is not live; a server outage is the `upstream` problem.
+   * server says it is not live; a 4xx refusal (such as duplicate cookies) is
+   * preserved without clearing cookies, and a server outage is `upstream`.
    */
   async read(tenantKey: string, url: URL, cookies: CookieJar): Promise<BrowserSession | null> {
     const name = this.cookieName(tenantKey);
-    const value = cookies.get(name);
-    if (!value) return null;
-    const cookie = `${name}=${value}`;
+    const cookie = this.selectedCookie(name, cookies);
+    if (!cookie) return null;
     const response = await call(`/auth/browser/session?tenant=${tenantKey}`, url, {
       method: 'GET',
       cookie
@@ -326,6 +332,7 @@ export class BrowserSessions {
       cookies.delete(name, { path: '/' });
       return null;
     }
+    if (response.status >= 400 && response.status < 500) await refuse(response);
     if (!response.ok) reject('upstream');
     const { sessions } = (await response.json()) as { sessions: View[] };
     const view = sessions.find((session) => session.tenant === tenantKey);
@@ -340,10 +347,10 @@ export class BrowserSessions {
    */
   async logout(tenantKey: string, url: URL, cookies: CookieJar): Promise<void> {
     const name = this.cookieName(tenantKey);
-    const value = cookies.get(name);
+    const cookie = this.selectedCookie(name, cookies);
     const response = await call('/auth/browser/logout', url, {
       method: 'POST',
-      cookie: value ? `${name}=${value}` : undefined,
+      cookie,
       body: { tenant: tenantKey }
     });
     if (!response.ok) await refuse(response);

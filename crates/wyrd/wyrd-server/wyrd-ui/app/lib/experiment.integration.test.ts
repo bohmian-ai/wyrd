@@ -208,7 +208,7 @@ const uiUsers = new Map<string, Promise<string>>();
 function uiHuman(
   tenant: { key: string; adminKey: string },
   label: string,
-  assignments: Array<{ role: string; scope: string }>,
+  assignments: Array<{ role: string; scope: unknown }>,
 ): Promise<string> {
   const cacheKey = `${tenant.key}:${label}`;
   let existing = uiUsers.get(cacheKey);
@@ -232,9 +232,28 @@ function uiHuman(
           'content-type': 'application/json',
           'idempotency-key': crypto.randomUUID(),
         },
-        body: JSON.stringify({ username, password: UI_PASSWORD, assignments }),
+        body: JSON.stringify({
+          username,
+          password: UI_PASSWORD,
+          assignments: assignments.length ? assignments : [{ role: 'viewer', scope: 'all' }],
+        }),
       });
       expect(created.status, await created.clone().text()).toBeLessThan(300);
+      if (!assignments.length) {
+        const { principal_id } = (await created.json()) as { principal_id: string };
+        const access = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/principals/${principal_id}/access`, {
+          headers: { 'x-wyrd-access-token': `Bearer ${access_token}` },
+        });
+        expect(access.status).toBe(200);
+        const { grants } = (await access.json()) as { grants: Array<{ binding_id: string }> };
+        for (const grant of grants) {
+          const removed = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/access/bindings/${grant.binding_id}`, {
+            method: 'DELETE',
+            headers: { 'x-wyrd-access-token': `Bearer ${access_token}`, 'idempotency-key': crypto.randomUUID() },
+          });
+          expect(removed.status, await removed.clone().text()).toBe(200);
+        }
+      }
       return username;
     })();
     uiUsers.set(cacheKey, existing);
@@ -244,7 +263,7 @@ function uiHuman(
 
 /** Sign into one or more workspaces by local human password and track BFF Experiment/Artifact requests. */
 async function signIn(
-  credentials: Array<{ key: string; apiKey: string; label?: string; assignments?: Array<{ role: string; scope: string }> }>,
+  credentials: Array<{ key: string; apiKey: string; label?: string; assignments?: Array<{ role: string; scope: unknown }> }>,
 ): Promise<Session> {
   const context = await chrome.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();

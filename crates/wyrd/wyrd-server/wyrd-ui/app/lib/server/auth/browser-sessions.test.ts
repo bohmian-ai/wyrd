@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { afterEach, expect, test, vi } from 'vitest';
+import { createCookieJar } from '~/server/cookies';
 import { loader as tenantLayout } from '~/routes/tenant-layout';
 import { loader as account } from '~/routes/tenant-settings-account';
 import { action as login } from '~/routes/tenant-login';
@@ -355,4 +356,43 @@ test('a throttled password sign-in keeps its refusal and when to retry, and sets
   expect(headers.get('retry-after')).toBe('840');
   expect(JSON.stringify(result.data)).not.toContain('198.51.100.7');
   expect(headers.has('set-cookie')).toBe(false);
+});
+
+test('duplicate workspace cookies are preserved through the jar and forwarded to Rust without clearing on 400', async () => {
+  const duplicateRequest = new Request(url, {
+    headers: { cookie: 'wyrd_session_acme=a.1; wyrd_session_other=b.1; wyrd_session_acme=a.2' }
+  });
+  const requestJar = createCookieJar(duplicateRequest);
+  expect(requestJar.cookies.getAll()).toEqual([
+    { name: 'wyrd_session_acme', value: 'a.1' },
+    { name: 'wyrd_session_other', value: 'b.1' },
+    { name: 'wyrd_session_acme', value: 'a.2' }
+  ]);
+
+  const ambiguous = () =>
+    new Response(
+      JSON.stringify({
+        code: 'WYRD_SPEC_400_VALIDATION',
+        title: 'Invalid request',
+        status: 400,
+        details: { reason: 'browser_session_ambiguous' }
+      }),
+      { status: 400, headers: { 'content-type': 'application/problem+json' } }
+    );
+  const requests = server(ambiguous);
+  const sessions = new BrowserSessions();
+
+  await expect(sessions.read('acme', url, requestJar.cookies)).rejects.toMatchObject({ status: 400 });
+  expect(requests[0].headers.get('cookie')).toBe('wyrd_session_acme=a.1; wyrd_session_acme=a.2');
+  expect(requestJar.cookies.getAll()).toHaveLength(3);
+
+  await expect(sessions.logout('acme', url, requestJar.cookies)).rejects.toMatchObject({ status: 400 });
+  expect(requests[1].headers.get('cookie')).toBe('wyrd_session_acme=a.1; wyrd_session_acme=a.2');
+
+  await expect(sessions.changePassword('acme', 'old-password-123', 'new-password-456', url, requestJar.cookies)).rejects.toMatchObject({ status: 400 });
+  expect(requests[2].headers.get('cookie')).toBe('wyrd_session_acme=a.1; wyrd_session_acme=a.2');
+
+  // Unrelated cookies stay filtered out and deleting a name removes every duplicate.
+  requestJar.cookies.delete('wyrd_session_acme', { path: '/' });
+  expect(requestJar.cookies.getAll()).toEqual([{ name: 'wyrd_session_other', value: 'b.1' }]);
 });

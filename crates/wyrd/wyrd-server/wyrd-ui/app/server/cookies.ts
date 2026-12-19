@@ -28,31 +28,38 @@ type Scope = { jar: RequestCookies; once: Map<string, Promise<unknown>> };
 const scope = new AsyncLocalStorage<Scope>();
 
 function newJar(request: Request): RequestCookies {
-  const jar = new Map<string, string>();
+  const entries: Array<{ name: string; value: string }> = [];
   const raw = request.headers.get('cookie') ?? '';
   for (const part of raw.split(';')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const eq = trimmed.indexOf('=');
     if (eq <= 0) continue;
-    jar.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1).trim());
+    entries.push({ name: trimmed.slice(0, eq).trim(), value: trimmed.slice(eq + 1).trim() });
   }
 
   const setCookies: string[] = [];
 
+  const replace = (name: string, next?: string) => {
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      if (entries[index].name === name) entries.splice(index, 1);
+    }
+    if (next !== undefined) entries.push({ name, value: next });
+  };
+
   const cookies: CookieJar = {
     get(name) {
-      return jar.get(name);
+      return entries.find((entry) => entry.name === name)?.value;
     },
     getAll() {
-      return Array.from(jar.entries()).map(([name, value]) => ({ name, value }));
+      return entries.map((entry) => ({ ...entry }));
     },
     set(name, value, opts) {
-      jar.set(name, value);
+      replace(name, value);
       setCookies.push(serializeCookie(name, value, opts));
     },
     delete(name, opts) {
-      jar.delete(name);
+      replace(name);
       setCookies.push(serializeCookie(name, '', { ...opts, maxAge: 0 }));
     },
   };

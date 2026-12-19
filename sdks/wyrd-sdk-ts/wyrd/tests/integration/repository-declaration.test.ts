@@ -37,12 +37,13 @@ const test = serverTest({ githubApp: true, perTest: true }).extend<{
     github.addUser("octo", [101]);
     github.signIn("octo");
     github.installTarget(101);
-    const key = server.bootstrapService(["admin"], "repository_admin");
+    const username = "repository_admin";
+    const [, password, key] = server.bootstrapPasswordUserKey(["admin"], username, ["wildcard:wildcard"]);
     const admin = WyrdClient.connect({ credential: key });
     const receipt = await (await GithubConnection.connect({ client: admin })).begin();
-    expect(signInGithubBrowser(server.baseUrl, server.tenantSlug, key).open(receipt.authorization_url).status).toBe(
-      200,
-    );
+    expect(
+      signInGithubBrowser(server.baseUrl, server.tenantSlug, username, password).open(receipt.authorization_url).status,
+    ).toBe(200);
     await use(admin);
   },
   cards: async ({ admin }, use) => use(await Cards.connect({ client: admin })),

@@ -577,6 +577,80 @@ impl NativeWyrdTestServer {
         result
     }
 
+    /// Create a local password User `name` holding the built-in `roles`, sign
+    /// them in, and create one of their own keys limited to `ceiling` through
+    /// the production routes; returns `[principalId, password, key]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when the harness is closed or a route refuses.
+    #[napi]
+    pub fn bootstrap_password_user_key(
+        &self,
+        roles: Vec<String>,
+        name: String,
+        ceiling: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let result = self.with_server(|server| {
+            let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+            let ceiling: Vec<&str> = ceiling.iter().map(String::as_str).collect();
+            let (id, password, key) = wyrd_runtime::runtime()
+                .block_on(server.bootstrap_password_user_key_in_tenant(
+                    server.data_tenant_id(),
+                    server.pg_fixture().tenant_slug(),
+                    &name,
+                    &roles,
+                    &ceiling,
+                ))
+                .map_err(reason)?;
+            Ok(vec![
+                id.to_string(),
+                secrecy::ExposeSecret::expose_secret(&password).to_owned(),
+                secrecy::ExposeSecret::expose_secret(&key).to_owned(),
+            ])
+        });
+        drop((roles, name, ceiling));
+        result
+    }
+
+    /// Create a local password User `name` in tenant `tenant_id` (route slug
+    /// `slug`) holding `roles`, sign them in, and create one of their own keys
+    /// limited to `ceiling`; returns `[principalId, password, key]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when `tenant_id` is not a tenant ID, the harness
+    /// is closed, or a route refuses.
+    #[napi]
+    pub fn bootstrap_password_user_key_in_tenant(
+        &self,
+        tenant_id: String,
+        slug: String,
+        roles: Vec<String>,
+        name: String,
+        ceiling: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let tenant = tenant_id.parse::<wyrd_spec::DataTenantId>().map_err(reason);
+        let result = tenant.and_then(|tenant| {
+            self.with_server(|server| {
+                let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+                let ceiling: Vec<&str> = ceiling.iter().map(String::as_str).collect();
+                let (id, password, key) = wyrd_runtime::runtime()
+                    .block_on(server.bootstrap_password_user_key_in_tenant(
+                        tenant, &slug, &name, &roles, &ceiling,
+                    ))
+                    .map_err(reason)?;
+                Ok(vec![
+                    id.to_string(),
+                    secrecy::ExposeSecret::expose_secret(&password).to_owned(),
+                    secrecy::ExposeSecret::expose_secret(&key).to_owned(),
+                ])
+            })
+        });
+        drop((tenant_id, slug, roles, name, ceiling));
+        result
+    }
+
     /// Store `count` valid keys for User `user` sharing one creation time, so
     /// their listing pages across timestamp ties; returns their ids.
     ///

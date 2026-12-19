@@ -259,6 +259,46 @@ class WyrdTestServer:
         """
         ...
 
+    def bootstrap_password_user_key(
+        self, roles: list[str], name: str, ceiling: list[str]
+    ) -> tuple[str, str, str]:
+        """Create a local password User holding ``roles`` and a personal key.
+
+        Args:
+            roles: built-in Role names the User holds.
+            name: the User's username.
+            ceiling: the personal key's permission ceiling.
+
+        Returns:
+            The User's principal id, password, and personal API key.
+
+        Raises:
+            WyrdError: Outside the context manager, or when a route refuses.
+
+        """
+        ...
+
+    def bootstrap_password_user_key_in_tenant(
+        self, tenant_id: str, slug: str, roles: list[str], name: str, ceiling: list[str]
+    ) -> tuple[str, str, str]:
+        """Create a local password User in ``tenant_id`` (route ``slug``) and a personal key.
+
+        Args:
+            tenant_id: the target tenant's identifier.
+            slug: the target tenant's route slug.
+            roles: built-in Role names the User holds.
+            name: the User's username.
+            ceiling: the personal key's permission ceiling.
+
+        Returns:
+            The User's principal id, password, and personal API key.
+
+        Raises:
+            WyrdError: Outside the context manager, for an invalid tenant id, or when a route refuses.
+
+        """
+        ...
+
     def seed_user_keys(self, user: str, count: int) -> list[str]:
         """Store ``count`` valid keys for User ``user`` with one creation time.
 
@@ -708,13 +748,16 @@ class GithubBrowser:
     """
 
     @staticmethod
-    def sign_in(server_base: str, tenant: str, api_key: str) -> GithubBrowser:
-        """Sign a browser in through the production browser API-key sign-in.
+    def sign_in_password(
+        server_base: str, tenant: str, username: str, password: str
+    ) -> GithubBrowser:
+        """Sign a browser in as a local human password User through ``/auth/browser/password/login``.
 
         Args:
             server_base: the Wyrd server's base URL.
             tenant: the tenant slug to sign in to.
-            api_key: the principal's API key.
+            username: the User's username.
+            password: the User's password.
 
         Raises:
             WyrdError: The harness error when sign-in refuses or cannot be sent.

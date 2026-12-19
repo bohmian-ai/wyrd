@@ -57,10 +57,14 @@ def server(mock: GithubAppMock, receiver: Receiver) -> Iterator[WyrdTestServer]:
 @pytest.fixture
 def admin(server: WyrdTestServer) -> WyrdClient:
     """A tenant administrator who connected installation ``101``."""
-    key = server.bootstrap_service(["admin"], name="evidence-admin")
+    _, password, key = server.bootstrap_password_user_key(
+        ["admin"], name="evidence-admin", ceiling=["wildcard:wildcard"]
+    )
     admin = WyrdClient(server_url=server.base_url, credential=key, grpc_url=server.grpc_url)
     receipt = GithubConnection(admin).begin()
-    browser = GithubBrowser.sign_in(server.base_url, server.tenant_slug, key)
+    browser = GithubBrowser.sign_in_password(
+        server.base_url, server.tenant_slug, "evidence-admin", password
+    )
     status, view, _ = browser.open(receipt["authorization_url"])
     assert status == 200, view
     return admin

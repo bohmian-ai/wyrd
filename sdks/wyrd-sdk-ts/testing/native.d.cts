@@ -379,6 +379,27 @@ export declare class NativeWyrdTestServer {
    */
   bootstrapUserKey(roles: Array<string>, name: string, ceiling: Array<string>): Array<string>
   /**
+   * Create a local password User `name` holding the built-in `roles`, sign
+   * them in, and create one of their own keys limited to `ceiling` through
+   * the production routes; returns `[principalId, password, key]`.
+   *
+   * # Errors
+   *
+   * Returns a napi error when the harness is closed or a route refuses.
+   */
+  bootstrapPasswordUserKey(roles: Array<string>, name: string, ceiling: Array<string>): Array<string>
+  /**
+   * Create a local password User `name` in tenant `tenant_id` (route slug
+   * `slug`) holding `roles`, sign them in, and create one of their own keys
+   * limited to `ceiling`; returns `[principalId, password, key]`.
+   *
+   * # Errors
+   *
+   * Returns a napi error when `tenant_id` is not a tenant ID, the harness
+   * is closed, or a route refuses.
+   */
+  bootstrapPasswordUserKeyInTenant(tenantId: string, slug: string, roles: Array<string>, name: string, ceiling: Array<string>): Array<string>
+  /**
    * Store `count` valid keys for User `user` sharing one creation time, so
    * their listing pages across timestamp ties; returns their ids.
    *
@@ -703,15 +724,15 @@ export interface NativeTestServerOptions {
 }
 
 /**
- * Sign a browser in to tenant `tenant` at `server_base` with `api_key`
- * through the production browser API-key sign-in.
+ * Sign a browser in to tenant `tenant` at `server_base` as a local human
+ * password User through `POST /auth/browser/password/login`.
  *
  * # Errors
  *
  * Returns a napi error when sign-in refuses, sets no session cookie, or
  * cannot be sent.
  */
-export declare function signInGithubBrowser(serverBase: string, tenant: string, apiKey: string): NativeGithubBrowser
+export declare function signInGithubBrowser(serverBase: string, tenant: string, username: string, password: string): NativeGithubBrowser
 
 /**
  * Starts a real bound Wyrd test server and mints an admin access token.

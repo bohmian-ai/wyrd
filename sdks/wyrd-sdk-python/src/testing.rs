@@ -495,6 +495,82 @@ impl WyrdTestServer {
         Ok((id.to_string(), key.expose_secret().to_owned()))
     }
 
+    /// Create a local password User `name` holding the built-in `roles`, sign
+    /// them in, and create one of their own keys limited to `ceiling` through
+    /// the production routes; returns the principal id, password, and key. Must
+    /// be called inside the context manager.
+    ///
+    /// # Errors
+    /// Raises a Wyrd Python error when the context manager is inactive or a
+    /// route refuses.
+    #[pyo3(signature = (roles, name, ceiling))]
+    fn bootstrap_password_user_key(
+        &self,
+        py: Python<'_>,
+        roles: Vec<String>,
+        name: &str,
+        ceiling: Vec<String>,
+    ) -> WyrdPyResult<(String, String, String)> {
+        let server = self.started()?;
+        let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+        let ceiling: Vec<&str> = ceiling.iter().map(String::as_str).collect();
+        let (id, password, key) = py
+            .detach(|| {
+                wyrd_runtime::runtime().block_on(server.bootstrap_password_user_key_in_tenant(
+                    server.data_tenant_id(),
+                    server.pg_fixture().tenant_slug(),
+                    name,
+                    &roles,
+                    &ceiling,
+                ))
+            })
+            .map_err(py_error)?;
+        Ok((
+            id.to_string(),
+            password.expose_secret().to_owned(),
+            key.expose_secret().to_owned(),
+        ))
+    }
+
+    /// Create a local password User `name` in tenant `tenant_id` (route slug
+    /// `slug`) holding `roles`, sign them in, and create one of their own keys
+    /// limited to `ceiling`; returns the principal id, password, and key.
+    ///
+    /// # Errors
+    /// Raises a harness error when `tenant_id` does not parse, or a Wyrd
+    /// Python error when the context manager is inactive or a route refuses.
+    #[pyo3(signature = (tenant_id, slug, roles, name, ceiling))]
+    fn bootstrap_password_user_key_in_tenant(
+        &self,
+        py: Python<'_>,
+        tenant_id: &str,
+        slug: &str,
+        roles: Vec<String>,
+        name: &str,
+        ceiling: Vec<String>,
+    ) -> WyrdPyResult<(String, String, String)> {
+        let server = self.started()?;
+        let tenant_id = tenant_id
+            .parse::<DataTenantId>()
+            .map_err(|error| harness_error(format!("invalid tenant id: {error}")))?;
+        let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+        let ceiling: Vec<&str> = ceiling.iter().map(String::as_str).collect();
+        let (id, password, key) = py
+            .detach(|| {
+                wyrd_runtime::runtime().block_on(
+                    server.bootstrap_password_user_key_in_tenant(
+                        tenant_id, slug, name, &roles, &ceiling,
+                    ),
+                )
+            })
+            .map_err(py_error)?;
+        Ok((
+            id.to_string(),
+            password.expose_secret().to_owned(),
+            key.expose_secret().to_owned(),
+        ))
+    }
+
     /// Store `count` valid keys for User `user` sharing one creation time,
     /// so their listing pages across timestamp ties; returns their ids.
     ///

@@ -867,7 +867,7 @@ mod tests {
                 vec![Arc::new(Int64Array::from(values.to_vec()))],
             )
             .expect("fixture batch");
-            let bounds = crate::scribe::memtable::batch_statistics(&batch);
+            let bounds = crate::scan_sizing::batch_statistics(&batch);
             (batch, bounds)
         };
         let below = recorded(&[0, 1, 2]);

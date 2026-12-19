@@ -698,8 +698,8 @@ fn embedded_scribe_resources(config: AdmissionConfig) -> crate::resources::Scrib
 /// Panics when the embedded test resource floor cannot admit `bytes`, which
 /// indicates the fixture requested more capacity than its production-shaped
 /// Scribe root can own.
-#[cfg(test)]
-pub(crate) fn otlp_decode_owner_for_test(bytes: usize) -> crate::contracts::OtlpDecodeOwner {
+#[cfg(any(test, feature = "test-support"))]
+pub fn otlp_decode_owner_for_test(bytes: usize) -> crate::contracts::OtlpDecodeOwner {
     let resources = embedded_scribe_resources(AdmissionConfig::default());
     let memory = resources
         .try_reserve_ingress(
@@ -1150,6 +1150,56 @@ impl ScribeImpl {
         )
     }
 
+    /// Derives the fixed shard owners' start configuration from `config`,
+    /// with a fresh pod-wide hot-source registry and Variant layout cache and
+    /// no persistence owner yet.
+    ///
+    /// `config`'s execution lanes must already have joined the Scribe
+    /// workloads, so every shard receives the joined lanes.
+    fn shard_start_config(
+        config: &ScribeBuildConfig,
+        memory_ownership: memory::ScribeOwnership,
+        freeze_limit_bytes: usize,
+    ) -> shards::ScribeShardStartConfig {
+        let persistence = config.persistence.as_ref();
+        shards::ScribeShardStartConfig {
+            geometry: config.geometry,
+            seal_max_age: config.geometry.generation_max_age(),
+            wal: Arc::clone(&config.wal),
+            persistence_cpu: config.execution_pools.persistence_cpu.clone(),
+            ingress_cpu: config.execution_pools.ingress_cpu.clone(),
+            variant_layouts: Arc::<layout_cache::VariantLayoutCache>::default(),
+            wal_io: config.execution_pools.wal_io.clone(),
+            persistence: None,
+            control_postgres: persistence.map(|config| Arc::clone(&config.postgres)),
+            fence_operator: persistence.and_then(|config| config.operator_pool.clone()),
+            stream: config.stream,
+            memory_ownership,
+            freeze_limit_bytes,
+            hot_sources: Arc::new(hot_source::ScribeHotSourceRegistry::new()),
+        }
+    }
+
+    /// Derives the persistence owner's dependencies from `config`, sharing
+    /// `shards`' hot-source registry and Variant layout cache.
+    fn persistence_dependencies(
+        config: &ScribeBuildConfig,
+        shards: &shards::ScribeShardStartConfig,
+    ) -> PersistenceDependencies {
+        PersistenceDependencies {
+            operator: Arc::clone(&config.operator),
+            wal: Arc::clone(&config.wal),
+            persistence_cpu: config.execution_pools.persistence_cpu.clone(),
+            stream: config.stream,
+            memory: config.resources.clone(),
+            staging_file_publisher: config.staging_file_publisher.clone(),
+            geometry: config.geometry,
+            hot_sources: Arc::clone(&shards.hot_sources),
+            catalog: config.catalog.clone(),
+            variant_layouts: Arc::clone(&shards.variant_layouts),
+        }
+    }
+
     /// Builds the complete Scribe ownership graph from server-provisioned dependencies.
     ///
     /// This is the single internal construction path used by production and
@@ -1161,7 +1211,7 @@ impl ScribeImpl {
     ///
     /// Panics only if the configured fallback memory governor cannot represent
     /// the fixed one-gibibyte invariant or a shard WAL handle cannot be built.
-    fn build(config: ScribeBuildConfig) -> Self {
+    fn build(mut config: ScribeBuildConfig) -> Self {
         let memory = config.resources.clone();
         let memory_ownership =
             memory::ScribeOwnership::new(&memory).expect("zero-sized root ownership must be valid");
@@ -1173,88 +1223,52 @@ impl ScribeImpl {
         let freeze_limit_bytes = config.admission.immutable_limit_bytes;
         let admission =
             AdmissionController::with_cleanup(config.admission, memory.clone(), cleanup.clone());
+        let pools = &mut config.execution_pools;
+        pools.ingress_cpu.join_lanes(memory.workloads());
+        pools
+            .ingress_cpu
+            .retain_encoders(memory.clone(), config.ingest_limits.max_frame_bytes);
+        pools.persistence_cpu.join_lanes(memory.workloads());
+        let mut shard_config =
+            Self::shard_start_config(&config, memory_ownership, freeze_limit_bytes);
+        let persistence = config.persistence.take().map(|persistence| {
+            Self::start_persistence(
+                persistence,
+                Self::persistence_dependencies(&config, &shard_config),
+                &config.coordination_runtime,
+            )
+        });
+        shard_config.persistence.clone_from(&persistence);
+        let hot_sources = Arc::clone(&shard_config.hot_sources);
+        #[cfg(any(test, feature = "test-support"))]
+        let variant_layouts = Arc::clone(&shard_config.variant_layouts);
+        let control_postgres = shard_config.control_postgres.clone();
+        let fence_operator = shard_config.fence_operator.clone();
+        let shards = shards::ScribeShardRuntime::start(shard_config, &config.coordination_runtime);
+        let receipt_cleaner = cleanup.and_then(|health| {
+            Some(Self::start_receipt_cleaner(
+                &config,
+                health,
+                fence_operator.clone()?,
+                control_postgres.clone()?,
+                &shards,
+            ))
+        });
         let ScribeBuildConfig {
             catalog,
-            operator,
             wal,
             stream,
-            coordination_runtime,
             execution_pools,
-            persistence: persistence_config,
             ingest_limits,
             geometry,
-            staging_file_publisher,
             ..
         } = config;
         let seal_max_age = geometry.generation_max_age();
         let ScribeExecutionPools {
-            mut ingress_cpu,
-            mut persistence_cpu,
+            ingress_cpu,
+            persistence_cpu,
             wal_io,
         } = execution_pools;
-        ingress_cpu.join_lanes(memory.workloads());
-        ingress_cpu.retain_encoders(memory.clone(), ingest_limits.max_frame_bytes);
-        persistence_cpu.join_lanes(memory.workloads());
-        let control_postgres = persistence_config
-            .as_ref()
-            .map(|config| Arc::clone(&config.postgres));
-        let fence_operator = persistence_config
-            .as_ref()
-            .and_then(|config| config.operator_pool.clone());
-        let hot_sources = Arc::new(hot_source::ScribeHotSourceRegistry::new());
-        let variant_layouts = Arc::<layout_cache::VariantLayoutCache>::default();
-        let persistence = persistence_config.map(|config| {
-            Self::start_persistence(
-                config,
-                PersistenceDependencies {
-                    operator: Arc::clone(&operator),
-                    wal: Arc::clone(&wal),
-                    persistence_cpu: persistence_cpu.clone(),
-                    stream,
-                    memory: memory.clone(),
-                    staging_file_publisher: staging_file_publisher.clone(),
-                    geometry,
-                    hot_sources: Arc::clone(&hot_sources),
-                    catalog: catalog.clone(),
-                    variant_layouts: Arc::clone(&variant_layouts),
-                },
-                &coordination_runtime,
-            )
-        });
-        let shards = shards::ScribeShardRuntime::start(
-            shards::ScribeShardStartConfig {
-                geometry,
-                seal_max_age,
-                wal: Arc::clone(&wal),
-                persistence_cpu: persistence_cpu.clone(),
-                ingress_cpu: ingress_cpu.clone(),
-                variant_layouts: Arc::clone(&variant_layouts),
-                wal_io: wal_io.clone(),
-                persistence: persistence.clone(),
-                control_postgres: control_postgres.clone(),
-                fence_operator: fence_operator.clone(),
-                stream,
-                memory_ownership,
-                freeze_limit_bytes,
-                hot_sources: Arc::clone(&hot_sources),
-            },
-            &coordination_runtime,
-        );
-        let receipt_cleaner = cleanup.and_then(|health| {
-            let operator = fence_operator.clone()?;
-            let postgres = control_postgres.clone()?;
-            let cleaner = Arc::new(receipt_cleaner::ReceiptCleaner::new(
-                operator,
-                postgres,
-                wal.base_dir().to_path_buf(),
-                stream.node_id,
-                shards.committed(),
-                health,
-                wal.frontier_advanced(),
-            ));
-            cleaner.start(&coordination_runtime);
-            Some(cleaner)
-        });
         Self::install_boot_metrics();
         Self {
             catalog,
@@ -1297,6 +1311,28 @@ impl ScribeImpl {
             #[cfg(any(test, feature = "test-support"))]
             receipt_offset_micros_for_test: std::sync::atomic::AtomicI64::new(0),
         }
+    }
+
+    /// Starts the receipt cleaner that retires this node's committed receipts
+    /// once the WAL frontier passes them, reporting into `health`.
+    fn start_receipt_cleaner(
+        config: &ScribeBuildConfig,
+        health: Arc<receipt_cleaner::CleanupHealth>,
+        operator: vala_sql::OperatorPool,
+        postgres: Arc<vala_sql::ValaPostgres>,
+        shards: &shards::ScribeShardRuntime,
+    ) -> Arc<receipt_cleaner::ReceiptCleaner> {
+        let cleaner = Arc::new(receipt_cleaner::ReceiptCleaner::new(
+            operator,
+            postgres,
+            config.wal.base_dir().to_path_buf(),
+            config.stream.node_id,
+            shards.committed(),
+            health,
+            config.wal.frontier_advanced(),
+        ));
+        cleaner.start(&config.coordination_runtime);
+        cleaner
     }
 
     /// Publish the zero-initialized Scribe boot telemetry.
@@ -1411,13 +1447,7 @@ impl ScribeImpl {
             )
             .is_err()
         {
-            while self.shutdown_state.load(Ordering::Acquire) != SHUTDOWN_STOPPED {
-                let notified = self.shutdown_notify.notified();
-                if self.shutdown_state.load(Ordering::Acquire) == SHUTDOWN_STOPPED {
-                    break;
-                }
-                notified.await;
-            }
+            self.await_shutdown_stopped().await;
             return true;
         }
         #[cfg(any(test, feature = "test-support"))]
@@ -1458,16 +1488,7 @@ impl ScribeImpl {
         // and the publish tick settles them, so shutdown re-encodes nothing.
         self.close_lanes();
         if graceful {
-            graceful = await_shutdown_phase(deadline, self.shards.shutdown(deadline)).await;
-        }
-        if graceful {
-            graceful = await_shutdown_phase(deadline, self.persistence_cpu.drain()).await;
-        }
-        if graceful {
-            graceful = await_shutdown_phase(deadline, self.wal_io.drain()).await;
-        }
-        if graceful {
-            graceful = await_shutdown_phase(deadline, self.ingress_cpu.drain()).await;
+            graceful = self.drain_closed_owners(deadline).await;
         }
         if self
             .shutdown_state
@@ -1481,13 +1502,7 @@ impl ScribeImpl {
         {
             self.finalize_shutdown_owners();
         } else {
-            while self.shutdown_state.load(Ordering::Acquire) != SHUTDOWN_STOPPED {
-                let notified = self.shutdown_notify.notified();
-                if self.shutdown_state.load(Ordering::Acquire) == SHUTDOWN_STOPPED {
-                    break;
-                }
-                notified.await;
-            }
+            self.await_shutdown_stopped().await;
         }
         if !graceful {
             tracing::warn!("Scribe graceful cleanup was incomplete at shutdown deadline");
@@ -1496,6 +1511,29 @@ impl ScribeImpl {
             .record(started.elapsed().as_secs_f64());
         cancellation_finalizer.disarm();
         graceful
+    }
+
+    /// Waits until a concurrent shutdown reaches `SHUTDOWN_STOPPED`.
+    async fn await_shutdown_stopped(&self) {
+        while self.shutdown_state.load(Ordering::Acquire) != SHUTDOWN_STOPPED {
+            let notified = self.shutdown_notify.notified();
+            if self.shutdown_state.load(Ordering::Acquire) == SHUTDOWN_STOPPED {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    /// Runs the shutdown phases that follow closing the lanes, in order: the
+    /// shard owners, then the persistence CPU, WAL I/O, and ingress CPU lanes.
+    ///
+    /// Returns `false` at the first phase that misses `deadline`, without
+    /// starting the later ones.
+    async fn drain_closed_owners(&self, deadline: std::time::Instant) -> bool {
+        await_shutdown_phase(deadline, self.shards.shutdown(deadline)).await
+            && await_shutdown_phase(deadline, self.persistence_cpu.drain()).await
+            && await_shutdown_phase(deadline, self.wal_io.drain()).await
+            && await_shutdown_phase(deadline, self.ingress_cpu.drain()).await
     }
 
     /// Closes external admission and aborts every retained Tokio worker without waiting.
@@ -2753,29 +2791,7 @@ impl ScribeImpl {
             });
         }
         if let Some(persistence) = &self.persistence {
-            // Publications reconcile first: a direct claim that crashed after
-            // its manifest became durable is settled by whether that
-            // publication committed, which staging recovery must know before
-            // it decides the claim's WAL range.
-            let reconciled = persistence.recover_staged_publications().await?;
-            tracing::debug!(
-                recovered = reconciled.len(),
-                stream = %self.stream,
-                "Scribe staged publications reconciled before WAL replay"
-            );
-            let restored = persistence.restore_staging(&reconciled).await?;
-            tracing::debug!(
-                restored,
-                stream = %self.stream,
-                "Scribe staged members restored before WAL replay"
-            );
-            persistence.restore_publication_revisions().await?;
-            let resumed = persistence.resume_staging_claims().await?;
-            tracing::debug!(
-                resumed,
-                stream = %self.stream,
-                "Scribe durable claims resumed before WAL replay"
-            );
+            self.restore_staging_before_replay(persistence).await?;
         }
         let result = self
             .wal_io
@@ -2796,7 +2812,79 @@ impl ScribeImpl {
                 },
             )
             .await;
-        let result = match result {
+        let result = self.settle_replay(result);
+        if result.is_ok() {
+            self.recovery_ready.store(true, Ordering::Release);
+            metrics::histogram!("bifrost_scribe_replay_seconds")
+                .record(started.elapsed().as_secs_f64());
+        }
+        result
+    }
+
+    /// Settles persistence state WAL replay depends on: reconciles staged
+    /// publications, restores staged members, restores publication
+    /// revisions, and resumes durable staging claims, in that order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first reconciliation, restoration, or resumption failure.
+    async fn restore_staging_before_replay(
+        &self,
+        persistence: &persistence::PersistenceRuntime,
+    ) -> Result<(), ScribeError> {
+        let _reconciled = self.restore_staged_members(persistence).await?;
+        persistence.restore_publication_revisions().await?;
+        let resumed = persistence.resume_staging_claims().await?;
+        tracing::debug!(
+            resumed,
+            stream = %self.stream,
+            "Scribe durable claims resumed before WAL replay"
+        );
+        Ok(())
+    }
+
+    /// Reconciles staged publications, then restores the staged members the
+    /// reconciliation leaves to WAL replay, returning the reconciled set so
+    /// the caller preserves its drop lifetime across subsequent recovery steps.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reconciliation or restoration failure.
+    async fn restore_staged_members(
+        &self,
+        persistence: &persistence::PersistenceRuntime,
+    ) -> Result<std::collections::HashSet<String>, ScribeError> {
+        // Publications reconcile first: a direct claim that crashed after
+        // its manifest became durable is settled by whether that
+        // publication committed, which staging recovery must know before
+        // it decides the claim's WAL range.
+        let reconciled = persistence.recover_staged_publications().await?;
+        tracing::debug!(
+            recovered = reconciled.len(),
+            stream = %self.stream,
+            "Scribe staged publications reconciled before WAL replay"
+        );
+        let restored = persistence.restore_staging(&reconciled).await?;
+        tracing::debug!(
+            restored,
+            stream = %self.stream,
+            "Scribe staged members restored before WAL replay"
+        );
+        Ok(reconciled)
+    }
+
+    /// Projects the WAL I/O lane's replay result onto the rows restored,
+    /// logging recovery completion or failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lane's replay error, an internal error for a result of the
+    /// wrong kind, and a memtable statistics failure.
+    fn settle_replay(
+        &self,
+        result: Result<crate::scribe::execution_lanes::ScribeWalIoResult, ScribeError>,
+    ) -> Result<usize, ScribeError> {
+        match result {
             Ok(crate::scribe::execution_lanes::ScribeWalIoResult::ReplayStreamCompleted {
                 restored,
                 retirement_high_water,
@@ -2827,13 +2915,7 @@ impl ScribeImpl {
                 );
                 Err(error)
             }
-        };
-        if result.is_ok() {
-            self.recovery_ready.store(true, Ordering::Release);
-            metrics::histogram!("bifrost_scribe_replay_seconds")
-                .record(started.elapsed().as_secs_f64());
         }
-        result
     }
 
     /// Construct the pod-local typed tail reader.

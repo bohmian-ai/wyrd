@@ -1040,6 +1040,24 @@ pub(crate) struct ScribeShardStartConfig {
     pub(crate) hot_sources: Arc<crate::scribe::hot_source::ScribeHotSourceRegistry>,
 }
 
+/// Retains one task the shard runtime started, registering its abort handle
+/// before its join handle so an abort reaches every retained task.
+///
+/// # Panics
+///
+/// Panics when the abort-handle registry is poisoned at startup.
+fn retain_started_task(
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    abort_handles: &Mutex<Vec<tokio::task::AbortHandle>>,
+    task: tokio::task::JoinHandle<()>,
+) {
+    abort_handles
+        .lock()
+        .expect("Scribe shard abort-handle registry must not be poisoned at startup")
+        .push(task.abort_handle());
+    tasks.push(task);
+}
+
 impl ScribeShardRuntime {
     /// Returns every shard's memtable for one coherent live capture.
     ///
@@ -1127,26 +1145,10 @@ impl ScribeShardRuntime {
     /// invariant because geometry validation bounds the shard count by what
     /// the WAL can name.
     pub(crate) fn start(config: ScribeShardStartConfig, runtime: &Handle) -> Arc<Self> {
-        let ScribeShardStartConfig {
-            geometry,
-            seal_max_age,
-            wal,
-            persistence_cpu,
-            ingress_cpu,
-            variant_layouts,
-            wal_io,
-            persistence,
-            control_postgres,
-            fence_operator,
-            stream,
-            memory_ownership,
-            freeze_limit_bytes,
-            hot_sources,
-        } = config;
-        let wal_retained_bytes = geometry.wal_retained_bytes();
+        let wal_retained_bytes = config.geometry.wal_retained_bytes();
         let key_target_bytes =
-            usize::try_from(geometry.staging_target_file_size_bytes()).unwrap_or(usize::MAX);
-        let shard_count = geometry.shard_count();
+            usize::try_from(config.geometry.staging_target_file_size_bytes()).unwrap_or(usize::MAX);
+        let shard_count = config.geometry.shard_count();
         let mut set = ScribeShardSet::<ShardCommand>::new(shard_count);
         let receivers = set.take_receivers().unwrap_or_default();
         let senders: Vec<ScribeShard<ShardCommand>> =
@@ -1169,13 +1171,13 @@ impl ScribeShardRuntime {
             .collect::<Vec<_>>();
         let (volume, volume_writer) = VolumeWriter::new();
         for (id, receiver) in receivers.into_iter().enumerate() {
-            let wal_handle = wal.handle_for_shard(id).unwrap_or_else(|error| {
+            let wal_handle = config.wal.handle_for_shard(id).unwrap_or_else(|error| {
                 panic!("fixed shard WAL handle must be constructible: {error}")
             });
             let (_, pressure_receiver) = &pressure_channels[id];
             let memtable = Arc::new(
-                Memtable::new_with_config(key_target_bytes, seal_max_age)
-                    .with_hot_sources(id, Arc::clone(&hot_sources)),
+                Memtable::new_with_config(key_target_bytes, config.seal_max_age)
+                    .with_hot_sources(id, Arc::clone(&config.hot_sources)),
             );
             memtables.push(Arc::clone(&memtable));
             let owner = ShardOwner {
@@ -1189,7 +1191,7 @@ impl ScribeShardRuntime {
                 pending_generations: PendingGenerationsByKey::new(),
                 rotation_cohorts: VecDeque::new(),
                 wal_retained_bytes,
-                freeze_limit_bytes,
+                freeze_limit_bytes: config.freeze_limit_bytes,
                 replay_chunk: None,
                 seal_retry: HashSet::new(),
                 retained_generations: HashMap::new(),
@@ -1197,18 +1199,18 @@ impl ScribeShardRuntime {
                 pipeline: GroupPipeline::default(),
                 volume: volume.clone(),
                 memtable: Arc::clone(&memtable),
-                persistence_cpu: persistence_cpu.clone(),
-                ingress_cpu: ingress_cpu.clone(),
-                variant_layouts: Arc::clone(&variant_layouts),
-                wal_io: wal_io.clone(),
-                persistence: persistence.clone(),
-                control_postgres: control_postgres.clone(),
-                fence_operator: fence_operator.clone(),
+                persistence_cpu: config.persistence_cpu.clone(),
+                ingress_cpu: config.ingress_cpu.clone(),
+                variant_layouts: Arc::clone(&config.variant_layouts),
+                wal_io: config.wal_io.clone(),
+                persistence: config.persistence.clone(),
+                control_postgres: config.control_postgres.clone(),
+                fence_operator: config.fence_operator.clone(),
                 completion_tx: senders[id].sender.clone(),
-                stream,
-                cleanup: ScribeWalCleanup::new(wal_io.clone(), wal_handle.clone()),
+                stream: config.stream,
+                cleanup: ScribeWalCleanup::new(config.wal_io.clone(), wal_handle.clone()),
                 wal_handle,
-                memory_ownership: memory_ownership.clone(),
+                memory_ownership: config.memory_ownership.clone(),
                 snapshot: Arc::clone(&snapshots[id]),
                 pending: Arc::clone(&pending),
                 drained: Arc::clone(&drained),
@@ -1220,22 +1222,16 @@ impl ScribeShardRuntime {
                 #[cfg(test)]
                 preparation_hold: None,
             };
-            let task = runtime.spawn(owner.run());
-            abort_handles
-                .lock()
-                .expect("Scribe shard abort-handle registry must not be poisoned at startup")
-                .push(task.abort_handle());
-            tasks.push(task);
+            retain_started_task(&mut tasks, &abort_handles, runtime.spawn(owner.run()));
         }
         drop(volume);
         // Listed last: it exits once every owner dropped its sender, so a
         // graceful join reaches it after the owners.
-        let task = runtime.spawn(volume_writer.run());
-        abort_handles
-            .lock()
-            .expect("Scribe shard abort-handle registry must not be poisoned at startup")
-            .push(task.abort_handle());
-        tasks.push(task);
+        retain_started_task(
+            &mut tasks,
+            &abort_handles,
+            runtime.spawn(volume_writer.run()),
+        );
         Arc::new(Self {
             senders,
             memtables,
@@ -1533,25 +1529,8 @@ impl ShardOwner {
         let mut detached = false;
         loop {
             if self.memory_ownership.is_poisoned() {
-                if self.pipeline.is_running() {
-                    self.settle_next().await;
-                    continue;
-                }
-                if let Some(command) = self.pipeline.deferred.pop_front() {
-                    self.apply_command(command).await;
-                    continue;
-                }
-                if detached {
+                if self.poisoned_step(detached).await.is_break() {
                     break;
-                }
-                match self.receiver.recv().await {
-                    Some(ShardCommand::Shutdown) | None => break,
-                    Some(command) => {
-                        if self.handle_command(command).await {
-                            break;
-                        }
-                        self.publish_snapshot();
-                    }
                 }
                 continue;
             }
@@ -1565,16 +1544,7 @@ impl ShardOwner {
                 if detached {
                     break;
                 }
-                while let Some(command) = self.pipeline.deferred.pop_front() {
-                    self.apply_command(command).await;
-                }
-                if self.pressure_receiver.has_changed().unwrap_or(false) {
-                    let signal = self.pressure_receiver.borrow_and_update().clone();
-                    if let Some(signal) = signal {
-                        self.handle_pressure_signal(signal);
-                        self.publish_snapshot();
-                    }
-                }
+                self.service_idle().await;
             }
             if !detached {
                 self.drain_mailbox().await;
@@ -1586,12 +1556,7 @@ impl ShardOwner {
                     continue;
                 }
             }
-            if self.shutting_down
-                && self.scheduler.is_empty()
-                && self.pending.load(Ordering::Acquire) == 0
-                && self.pipeline.is_idle()
-                && self.pipeline.deferred.is_empty()
-            {
+            if self.shutdown_settled() {
                 break;
             }
             let idle = self.pipeline.is_idle();
@@ -1612,20 +1577,84 @@ impl ShardOwner {
                 () = tokio::time::sleep_until(collected.unwrap_or_else(tokio::time::Instant::now)),
                     if collected.is_some() => ShardWake::Collected,
             };
-            match wake {
-                ShardWake::Stage(slot, meta, done) => {
-                    if let Some(Err(error)) = self.finish_stage(slot, meta, done) {
-                        self.log_group_failure(&error);
-                    }
+            detached |= self.apply_wake(wake).await;
+        }
+    }
+
+    /// Takes one run-loop step while the memory ownership is poisoned: it
+    /// settles dispatched groups, then deferred commands, then mailbox
+    /// commands, and accepts no new group.
+    ///
+    /// Returns [`ControlFlow::Break`] once the owner must exit: the mailbox
+    /// is detached, closed, or shut down, or a command ends the owner.
+    async fn poisoned_step(&mut self, detached: bool) -> std::ops::ControlFlow<()> {
+        use std::ops::ControlFlow;
+        if self.pipeline.is_running() {
+            self.settle_next().await;
+            return ControlFlow::Continue(());
+        }
+        if let Some(command) = self.pipeline.deferred.pop_front() {
+            self.apply_command(command).await;
+            return ControlFlow::Continue(());
+        }
+        if detached {
+            return ControlFlow::Break(());
+        }
+        match self.receiver.recv().await {
+            Some(ShardCommand::Shutdown) | None => ControlFlow::Break(()),
+            Some(command) => {
+                if self.handle_command(command).await {
+                    return ControlFlow::Break(());
                 }
-                ShardWake::Command(Some(command)) => self.route_command(command).await,
-                ShardWake::Command(None) | ShardWake::Pressure(false) => detached = true,
-                // `changed()` marked the signal seen; keep it for the idle
-                // seal and the dispatch barrier.
-                ShardWake::Pressure(true) => self.pressure_receiver.mark_changed(),
-                ShardWake::Collected => {}
+                self.publish_snapshot();
+                ControlFlow::Continue(())
             }
         }
+    }
+
+    /// Applies the work an idle pipeline admits: every deferred command in
+    /// FIFO order, then a changed pressure signal.
+    async fn service_idle(&mut self) {
+        while let Some(command) = self.pipeline.deferred.pop_front() {
+            self.apply_command(command).await;
+        }
+        if self.pressure_receiver.has_changed().unwrap_or(false) {
+            let signal = self.pressure_receiver.borrow_and_update().clone();
+            if let Some(signal) = signal {
+                self.handle_pressure_signal(signal);
+                self.publish_snapshot();
+            }
+        }
+    }
+
+    /// Returns whether a shutting-down owner has nothing left to settle: no
+    /// scheduled or accepted item, no dispatched group, and no deferred
+    /// command.
+    fn shutdown_settled(&self) -> bool {
+        self.shutting_down
+            && self.scheduler.is_empty()
+            && self.pending.load(Ordering::Acquire) == 0
+            && self.pipeline.is_idle()
+            && self.pipeline.deferred.is_empty()
+    }
+
+    /// Applies one run-loop wake and returns whether it detached the owner
+    /// from its mailbox and pressure channel.
+    async fn apply_wake(&mut self, wake: ShardWake) -> bool {
+        match wake {
+            ShardWake::Stage(slot, meta, done) => {
+                if let Some(Err(error)) = self.finish_stage(slot, meta, done) {
+                    self.log_group_failure(&error);
+                }
+            }
+            ShardWake::Command(Some(command)) => self.route_command(command).await,
+            ShardWake::Command(None) | ShardWake::Pressure(false) => return true,
+            // `changed()` marked the signal seen; keep it for the idle
+            // seal and the dispatch barrier.
+            ShardWake::Pressure(true) => self.pressure_receiver.mark_changed(),
+            ShardWake::Collected => {}
+        }
+        false
     }
 
     /// Waits for the next dispatched stage and applies it, logging a failed
@@ -5413,11 +5442,11 @@ impl ShardOwner {
             mut prepared,
             durable_capacity,
             rows_by_append,
-            bound,
+            mut bound,
             planned,
             planned_slices,
         } = plan;
-        let mut bound = bound;
+        let ownership = &lane.ownership;
         let mut writing = Duration::ZERO;
         let mut durable = Vec::with_capacity(durable_capacity);
         let fixed_durable_capacity = durable.capacity();
@@ -5430,13 +5459,7 @@ impl ShardOwner {
         let converted = run_conversions(&lane.ingress_cpu, &mut prepared, planned).await;
         let converting = conversion.elapsed();
         match converted {
-            Ok(converted) => {
-                for (index, (rows, retained)) in planned_slices.into_iter().zip(converted) {
-                    let slice = &mut bound[index].slice;
-                    slice.rows = rows;
-                    slice.memtable_bytes = retained;
-                }
-            }
+            Ok(converted) => Self::apply_conversions(&mut bound, planned_slices, converted),
             Err(error) => {
                 Self::notify_prepared_error(&mut prepared, &error);
                 return Err(error);
@@ -5452,50 +5475,32 @@ impl ShardOwner {
                 ..
             }) = bound.next_if(|bound| bound.append == append_index)
             {
-                let staged_slice = if let Some(previous) = synced {
-                    Self::reuse_synced_slice(&lane.ownership, append, slice, &previous)
-                        .map(|(slice, _)| (slice, None))
-                } else {
-                    Self::stage_ingress_slice(&lane.ownership, append, slice)
-                        .map(|(slice, record)| (slice, Some(record)))
-                };
-                let (mut slice, record) = match staged_slice {
-                    Ok(value) => value,
-                    Err(error) => {
-                        if let Err(cleanup_error) =
-                            Self::release_active_reservations(&lane.ownership, &durable)
-                        {
-                            tracing::error!(error = %cleanup_error, "active cleanup failed after WAL error");
+                let (mut slice, record) =
+                    match Self::stage_bound_slice(ownership, append, slice, synced) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return Err(Self::fail_group(
+                                ownership,
+                                &durable,
+                                &mut prepared,
+                                error,
+                            ));
                         }
-                        Self::notify_prepared_error(&mut prepared, &error);
-                        return Err(error);
-                    }
-                };
+                    };
                 slice.layout = layout;
                 if let Some(record) = record {
                     staged.push(durable.len());
                     records.push(record);
                     writes_records = true;
                 }
-                durable.push(slice);
-                if durable.capacity() != fixed_durable_capacity {
-                    return Err(ScribeError::Internal {
-                        detail: "WAL durable slice metadata exceeded its exact capacity".to_owned(),
-                    });
-                }
+                Self::push_durable(&mut durable, slice, fixed_durable_capacity)?;
             }
             if writes_records {
                 let Some(memory) = append.memory.take() else {
                     let error = ScribeError::Internal {
                         detail: "ingress root owner missing before WAL dispatch".to_owned(),
                     };
-                    if let Err(cleanup_error) =
-                        Self::release_active_reservations(&lane.ownership, &durable)
-                    {
-                        tracing::error!(error = %cleanup_error, "active cleanup failed after WAL error");
-                    }
-                    Self::notify_prepared_error(&mut prepared, &error);
-                    return Err(error);
+                    return Err(Self::fail_group(ownership, &durable, &mut prepared, error));
                 };
                 owners.push(append_index);
                 leases.push(memory);
@@ -5503,64 +5508,18 @@ impl ShardOwner {
         }
         if !records.is_empty() {
             let submitted = Instant::now();
-            let written = lane
-                .wal_io
-                .submit(ScribeWalIoOp::WriteIngressSlices {
-                    wal: lane.wal.clone(),
-                    appends: records,
-                    memory: leases,
-                })
-                .await;
+            let written = Self::submit_records(lane, records, leases).await;
             writing = submitted.elapsed();
-            let written = match written {
-                Ok(ScribeWalIoResult::IngressSlicesWritten { results, memory })
-                    if results.len() == staged.len() && memory.len() == owners.len() =>
-                {
-                    for (index, memory) in owners.into_iter().zip(memory) {
-                        prepared[index].memory = Some(memory);
-                    }
-                    Ok(results)
+            match Self::written_results(written, staged.len(), owners, &mut prepared) {
+                Ok(results) => {
+                    Self::apply_written(&mut durable, staged, results, segments, &mut touched);
                 }
-                Ok(_) => Err(ScribeError::Internal {
-                    detail: "WAL IO lane returned the wrong shard append result".to_owned(),
-                }),
-                Err(error) => Err(error),
-            };
-            let results = match written {
-                Ok(results) => results,
                 Err(error) => {
-                    if let Err(cleanup_error) =
-                        Self::release_active_reservations(&lane.ownership, &durable)
-                    {
-                        tracing::error!(error = %cleanup_error, "active cleanup failed after WAL error");
-                    }
-                    Self::notify_prepared_error(&mut prepared, &error);
-                    return Err(error);
-                }
-            };
-            for (index, result) in staged.into_iter().zip(results) {
-                let slice = &mut durable[index];
-                slice.lsn = result.lsn;
-                slice.payload_digest = result.payload_digest;
-                slice.payload_len = result.payload_len;
-                for segment in result.touched_segments {
-                    segments.push((slice.seal_key.clone(), Arc::clone(&segment)));
-                    touched.insert(segment.path().to_path_buf(), segment);
+                    return Err(Self::fail_group(ownership, &durable, &mut prepared, error));
                 }
             }
         }
-        if wyrd_benchmark::enabled() {
-            Self::record_group_sizes(&durable);
-        }
-        record_group_stage("convert", converting);
-        record_group_stage("wal_write", writing);
-        record_group_stage(
-            "prepare",
-            started
-                .elapsed()
-                .saturating_sub(converting)
-                .saturating_sub(writing),
-        );
+        Self::record_group_stages(&durable, started, converting, writing);
         Ok(GroupWalState {
             prepared,
             durable,
@@ -5572,6 +5531,189 @@ impl ShardOwner {
             inserted_batch_ids: HashSet::new(),
             fenced: Vec::new(),
         })
+    }
+
+    /// Pushes one durable slice onto the group's metadata, which is sized
+    /// exactly up front and must never reallocate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the push grew `durable` past
+    /// `capacity`.
+    fn push_durable(
+        durable: &mut Vec<DurableSlice>,
+        slice: DurableSlice,
+        capacity: usize,
+    ) -> Result<(), ScribeError> {
+        durable.push(slice);
+        if durable.capacity() != capacity {
+            return Err(ScribeError::Internal {
+                detail: "WAL durable slice metadata exceeded its exact capacity".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Submits one group's staged WAL records, with the root leases that own
+    /// them, to the lane's WAL IO owner and waits for its answer.
+    ///
+    /// # Errors
+    ///
+    /// Returns the WAL IO lane's submission or write failure.
+    async fn submit_records(
+        lane: &GroupWalLane,
+        appends: Vec<crate::scribe::wal::PreparedWalAppend>,
+        memory: Vec<crate::resources::ScribeMemoryLease>,
+    ) -> Result<ScribeWalIoResult, ScribeError> {
+        lane.wal_io
+            .submit(ScribeWalIoOp::WriteIngressSlices {
+                wal: lane.wal.clone(),
+                appends,
+                memory,
+            })
+            .await
+    }
+
+    /// Moves each finished conversion's retained rows and memtable bytes into
+    /// the bound slice `planned_slices` names for it, in planning order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a planned index is outside `bound`; planning only names
+    /// slices of this group.
+    fn apply_conversions(
+        bound: &mut [BoundSlice],
+        planned_slices: Vec<usize>,
+        converted: Vec<(RecordBatch, usize)>,
+    ) {
+        for (index, (rows, retained)) in planned_slices.into_iter().zip(converted) {
+            let slice = &mut bound[index].slice;
+            slice.rows = rows;
+            slice.memtable_bytes = retained;
+        }
+    }
+
+    /// Stamps each staged durable slice with its WAL record identity and
+    /// records every WAL segment the group's write touched, keyed by the
+    /// slice's seal key in `segments` and by path in `touched`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a staged index is outside `durable`; staging only records
+    /// indexes of slices it pushed.
+    fn apply_written(
+        durable: &mut [DurableSlice],
+        staged: Vec<usize>,
+        results: Vec<crate::scribe::wal::WalAppendResult>,
+        segments: &mut KeyedSegments,
+        touched: &mut HashMap<std::path::PathBuf, Arc<crate::scribe::wal::WalSegment>>,
+    ) {
+        for (index, result) in staged.into_iter().zip(results) {
+            let slice = &mut durable[index];
+            slice.lsn = result.lsn;
+            slice.payload_digest = result.payload_digest;
+            slice.payload_len = result.payload_len;
+            for segment in result.touched_segments {
+                segments.push((slice.seal_key.clone(), Arc::clone(&segment)));
+                touched.insert(segment.path().to_path_buf(), segment);
+            }
+        }
+    }
+
+    /// Records one group's slice sizes, when benchmarking, and its convert,
+    /// WAL-write, and remaining prepare stage durations since `started`.
+    fn record_group_stages(
+        durable: &[DurableSlice],
+        started: Instant,
+        converting: Duration,
+        writing: Duration,
+    ) {
+        if wyrd_benchmark::enabled() {
+            Self::record_group_sizes(durable);
+        }
+        record_group_stage("convert", converting);
+        record_group_stage("wal_write", writing);
+        record_group_stage(
+            "prepare",
+            started
+                .elapsed()
+                .saturating_sub(converting)
+                .saturating_sub(writing),
+        );
+    }
+
+    /// Stages one bound slice for the group's WAL write: reuses the record of
+    /// an earlier attempt that `synced` it, or stages a new WAL record for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the staging or reuse failure of
+    /// [`Self::stage_ingress_slice`] or [`Self::reuse_synced_slice`].
+    fn stage_bound_slice(
+        ownership: &ScribeOwnership,
+        append: &mut PreparedAppend,
+        slice: PreparedSlice,
+        synced: Option<WalSliceState>,
+    ) -> Result<(DurableSlice, Option<crate::scribe::wal::PreparedWalAppend>), ScribeError> {
+        if let Some(previous) = synced {
+            Self::reuse_synced_slice(ownership, append, slice, &previous)
+                .map(|(slice, _)| (slice, None))
+        } else {
+            Self::stage_ingress_slice(ownership, append, slice)
+                .map(|(slice, record)| (slice, Some(record)))
+        }
+    }
+
+    /// Fails a group whose WAL write cannot complete: releases the active
+    /// reservations of its `durable` slices, logging a failed release, sends
+    /// `error` to every waiter in `prepared`, and returns `error`.
+    fn fail_group(
+        ownership: &ScribeOwnership,
+        durable: &[DurableSlice],
+        prepared: &mut [PreparedAppend],
+        error: ScribeError,
+    ) -> ScribeError {
+        if let Err(cleanup_error) = Self::release_active_reservations(ownership, durable) {
+            tracing::error!(error = %cleanup_error, "active cleanup failed after WAL error");
+        }
+        Self::notify_prepared_error(prepared, &error);
+        error
+    }
+
+    /// Checks the WAL IO lane's answer to one group's slice write and returns
+    /// each record's append identity in submission order, handing every
+    /// returned root lease back to its owning append.
+    ///
+    /// # Errors
+    ///
+    /// Returns the lane's WAL error, and an internal error for an answer of the
+    /// wrong kind or with a record or lease count that differs from what was
+    /// submitted.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an owner index is outside `prepared`; owners only name
+    /// appends of this group.
+    fn written_results(
+        written: Result<ScribeWalIoResult, ScribeError>,
+        records: usize,
+        owners: Vec<usize>,
+        prepared: &mut [PreparedAppend],
+    ) -> Result<Vec<crate::scribe::wal::WalAppendResult>, ScribeError> {
+        match written {
+            Ok(ScribeWalIoResult::IngressSlicesWritten { results, memory })
+                if results.len() == records && memory.len() == owners.len() =>
+            {
+                for (index, memory) in owners.into_iter().zip(memory) {
+                    prepared[index].memory = Some(memory);
+                }
+                Ok(results)
+            }
+            Ok(_) => Err(ScribeError::Internal {
+                detail: "WAL IO lane returned the wrong shard append result".to_owned(),
+            }),
+            Err(error) => Err(error),
+        }
     }
 
     /// Chooses the Variant layout one slice's rows are retained in: the
@@ -6757,19 +6899,7 @@ mod tests {
                 memtable.freeze(&key).expect("owner freeze")
             })
             .collect::<Vec<_>>();
-        let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
-        let wal = Arc::new(
-            WalWriter::new(
-                wal_root.path(),
-                *node.as_bytes(),
-                1,
-                crate::scribe::wal::WalConfig::default(),
-            )
-            .expect("WAL writer"),
-        );
-        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
+        let (_wal_root, stream, wal, wal_handle) = retirement_wal_fixture();
         let generations = frozen
             .iter()
             .map(|frozen| owner_generation(&key, frozen, stream, wal_handle.clone()))
@@ -6783,15 +6913,7 @@ mod tests {
             key.clone(),
             generations
                 .iter()
-                .map(|generation| PendingGeneration {
-                    generation: Arc::clone(generation),
-                    binding: binding.clone(),
-                    submitted: false,
-                    retry_scheduled: false,
-                    replay_response: None,
-                    replay_owned: false,
-                    successor: None,
-                })
+                .map(|generation| queued_generation(generation, binding.clone(), false))
                 .collect(),
         );
 
@@ -6888,19 +7010,7 @@ mod tests {
             .insert(&key, owner_meta(&key), owner_batch())
             .expect("owner insert");
         let frozen = memtable.freeze(&key).expect("owner freeze");
-        let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
-        let wal = Arc::new(
-            WalWriter::new(
-                wal_root.path(),
-                *node.as_bytes(),
-                1,
-                crate::scribe::wal::WalConfig::default(),
-            )
-            .expect("WAL writer"),
-        );
-        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
+        let (_wal_root, stream, wal, wal_handle) = retirement_wal_fixture();
         let generation = owner_generation(&key, &frozen, stream, wal_handle.clone());
         let (mut owner, budget) =
             owner_for_completion_test_with_budget(memtable, &wal, wal_handle, stream);
@@ -6927,15 +7037,7 @@ mod tests {
         owner.persistence = Some(Arc::clone(&persistence));
         owner.pending_generations.insert(
             key.clone(),
-            VecDeque::from([PendingGeneration {
-                generation: Arc::clone(&generation),
-                binding,
-                submitted: false,
-                retry_scheduled: false,
-                replay_response: None,
-                replay_owned: true,
-                successor: None,
-            }]),
+            VecDeque::from([queued_generation(&generation, binding, true)]),
         );
         let (response, response_rx) = tokio::sync::oneshot::channel();
         owner.replay_chunk = Some(ReplayChunkOwner {
@@ -7669,6 +7771,24 @@ mod tests {
             TableRef::new(BifrostNamespace::Bifrost, "owner-test"),
             crate::test_support::day_partition(2026, 7, 24),
         )
+    }
+
+    /// Queues `generation` unsubmitted under `binding`, owned by replay when
+    /// `replay_owned`.
+    fn queued_generation(
+        generation: &Arc<ImmutableGeneration>,
+        binding: crate::catalog::TenantTableBinding,
+        replay_owned: bool,
+    ) -> PendingGeneration {
+        PendingGeneration {
+            generation: Arc::clone(generation),
+            binding,
+            submitted: false,
+            retry_scheduled: false,
+            replay_response: None,
+            replay_owned,
+            successor: None,
+        }
     }
 
     /// Suppressed attempts are removed by batch id and WAL range, so a
@@ -9284,45 +9404,13 @@ mod tests {
     /// reconstructed.
     #[tokio::test]
     async fn generation_layout_binding_keeps_canonical_wal_and_bounded_memory() {
-        let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
-        let wal = Arc::new(
-            WalWriter::new(
-                wal_root.path(),
-                *node.as_bytes(),
-                1,
-                crate::scribe::wal::WalConfig::default(),
-            )
-            .expect("WAL writer"),
-        );
-        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
+        let (_wal_root, stream, wal, wal_handle) = retirement_wal_fixture();
         let (mut owner, budget) =
             owner_for_completion_test_with_budget(Memtable::new(), &wal, wal_handle, stream);
         let cold = owner_key();
         let json = [r#"{"a":1}"#, r#"{"a":2,"b":"x"}"#];
         let rows = owner_variant_batch(24, &json);
         let logical = rows.schema();
-        let wal_identity = |append: &PreparedAppend| {
-            let PreparedSliceSet::Materialized(slices) = &append.slices;
-            slices
-                .iter()
-                .map(|slice| {
-                    (
-                        slice.wal_append.schema_fingerprint,
-                        slice.wal_append.logical_data_digest,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let settle = |owner: &ShardOwner, budget: &crate::resources::ScribeResources| {
-            assert_eq!(budget.category_bytes(MemoryCategory::Prepared), 0);
-            assert_eq!(budget.category_bytes(MemoryCategory::Raw), 0);
-            assert_eq!(
-                owner.memory_ownership.active_bytes(),
-                budget.category_bytes(MemoryCategory::Active),
-            );
-        };
 
         let append =
             prepared_append_with_rows(&budget, cold.clone(), uuid::Uuid::now_v7(), rows.clone());
@@ -9336,23 +9424,9 @@ mod tests {
                 .is_none(),
             "a cold process opens a canonical generation"
         );
-        settle(&owner, &budget);
+        assert_group_memory_settled(&owner, &budget);
 
-        let mut sampler = iceberg::writer::file_writer::variant_shredding::VariantSampler::new(
-            &logical,
-            crate::parquet::writer_properties::BIFROST_VARIANT_SHREDDING,
-            0,
-            &[rows.num_rows()],
-        );
-        sampler.offer(&rows, &[0, 0], 0).expect("sample offer");
-        let learned = sampler.layout();
-        assert!(!learned.is_unshredded(), "the sample shreds `attrs`");
-        owner.variant_layouts.install(
-            &budget,
-            (cold.tenant, cold.table.clone(), cold.table_version),
-            Arc::clone(&logical),
-            learned,
-        );
+        install_learned_layout(&owner, &budget, &cold, &rows);
 
         let late =
             prepared_append_with_rows(&budget, cold.clone(), uuid::Uuid::now_v7(), rows.clone());
@@ -9366,7 +9440,7 @@ mod tests {
                 .is_none(),
             "a refresh never changes an open generation"
         );
-        settle(&owner, &budget);
+        assert_group_memory_settled(&owner, &budget);
 
         let fresh = SealKey::new(
             cold.tenant,
@@ -9405,7 +9479,7 @@ mod tests {
             .get(fresh.tenant, &fresh.table, fresh.table_version)
             .expect("cached layout");
         assert!(Arc::ptr_eq(&pinned, &cached));
-        settle(&owner, &budget);
+        assert_group_memory_settled(&owner, &budget);
 
         assert_eq!(readable_attrs(&owner.memtable, &fresh), json);
         assert_eq!(
@@ -9428,9 +9502,87 @@ mod tests {
             [json.as_slice(), json.as_slice()].concat()
         );
 
-        let retained = owner.memtable.freeze(&fresh).expect("freeze fresh");
+        assert_generation_layouts(&owner.memtable, &fresh, &cold, &logical, &next_wal);
+    }
+
+    /// Each WAL slice's logical schema fingerprint and data digest, in order.
+    fn wal_identity(
+        append: &PreparedAppend,
+    ) -> Vec<([u8; 32], crate::tables::identity::ContentDigest)> {
+        let PreparedSliceSet::Materialized(slices) = &append.slices;
+        slices
+            .iter()
+            .map(|slice| {
+                (
+                    slice.wal_append.schema_fingerprint,
+                    slice.wal_append.logical_data_digest,
+                )
+            })
+            .collect()
+    }
+
+    /// Asserts a processed group left no prepared or raw bytes and that the
+    /// owner's active ledger matches the root's active category.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any of those charges diverge.
+    fn assert_group_memory_settled(owner: &ShardOwner, budget: &crate::resources::ScribeResources) {
+        assert_eq!(budget.category_bytes(MemoryCategory::Prepared), 0);
+        assert_eq!(budget.category_bytes(MemoryCategory::Raw), 0);
         assert_eq!(
-            retained.schema, logical,
+            owner.memory_ownership.active_bytes(),
+            budget.category_bytes(MemoryCategory::Active),
+        );
+    }
+
+    /// Learns a shredding layout from `rows` and installs it for `key`'s
+    /// table definition.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the sample cannot be offered or does not shred `attrs`.
+    fn install_learned_layout(
+        owner: &ShardOwner,
+        budget: &crate::resources::ScribeResources,
+        key: &SealKey,
+        rows: &RecordBatch,
+    ) {
+        let logical = rows.schema();
+        let mut sampler = iceberg::writer::file_writer::variant_shredding::VariantSampler::new(
+            &logical,
+            crate::parquet::writer_properties::BIFROST_VARIANT_SHREDDING,
+            0,
+            &[rows.num_rows()],
+        );
+        sampler.offer(rows, &[0, 0], 0).expect("sample offer");
+        let learned = sampler.layout();
+        assert!(!learned.is_unshredded(), "the sample shreds `attrs`");
+        owner.variant_layouts.install(
+            budget,
+            (key.tenant, key.table.clone(), key.table_version),
+            Arc::clone(&logical),
+            learned,
+        );
+    }
+
+    /// Asserts the `fresh` generation retains shredded rows under its
+    /// canonical WAL identity and the `cold` generation stays canonical.
+    ///
+    /// # Panics
+    ///
+    /// Panics when either generation cannot freeze or retains another layout
+    /// or WAL identity.
+    fn assert_generation_layouts(
+        memtable: &Memtable,
+        fresh: &SealKey,
+        cold: &SealKey,
+        logical: &arrow::datatypes::SchemaRef,
+        next_wal: &[([u8; 32], crate::tables::identity::ContentDigest)],
+    ) {
+        let retained = memtable.freeze(fresh).expect("freeze fresh");
+        assert_eq!(
+            retained.schema, *logical,
             "the generation's schema is logical"
         );
         for batch in retained.batches.iter() {
@@ -9452,11 +9604,11 @@ mod tests {
                 "the retained slice keeps its canonical WAL identity"
             );
         }
-        let canonical = owner.memtable.freeze(&cold).expect("freeze cold");
+        let canonical = memtable.freeze(cold).expect("freeze cold");
         for batch in canonical.batches.iter() {
             assert_eq!(
                 batch.schema(),
-                logical,
+                *logical,
                 "the cold generation stays canonical"
             );
         }
@@ -9880,42 +10032,14 @@ mod tests {
             }
         };
         for proved in [false, true] {
-            let wal_root = tempfile::tempdir().expect("WAL directory");
-            let node = crate::stream_identity::NodeId::generate();
-            let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
-            let wal = Arc::new(
-                WalWriter::new(
-                    wal_root.path(),
-                    *node.as_bytes(),
-                    1,
-                    crate::scribe::wal::WalConfig::default(),
-                )
-                .expect("WAL writer"),
-            );
-            let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
+            let (_wal_root, stream, wal, wal_handle) = retirement_wal_fixture();
             let (mut owner, budget) =
                 owner_for_completion_test_with_budget(Memtable::new(), &wal, wal_handle, stream);
             owner.control_postgres = Some(Arc::clone(&postgres));
             owner.fence_operator = Some(database.operator_pool().clone());
             let spent = uuid::Uuid::now_v7();
             let fresh = vec![uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
-            sqlx::query(
-                "INSERT INTO vala.scribe_batch_commits (data_tenant_id, logical_table_fqn, \
-                 batch_id, table_version, slice_set_digest, slice_count, wal_node_id, \
-                 wal_writer_epoch, wal_shard_id, wal_segment_sequence, wal_lsn_min, \
-                 wal_lsn_max, request_id, ingested_at) \
-                 VALUES ($1, $2, $3, $4, $5, 1, $6, 1, 0, 0, 0, 0, $7, statement_timestamp())",
-            )
-            .bind(key.tenant.as_uuid())
-            .bind(key.table.fqn())
-            .bind(spent)
-            .bind(accepted_version.get())
-            .bind([0xEE_u8; 16].as_slice())
-            .bind(uuid::Uuid::now_v7())
-            .bind(uuid::Uuid::now_v7())
-            .execute(&superuser)
-            .await
-            .expect("fence the spent batch under version 2");
+            fence_spent_batch(&superuser, &key, spent, accepted_version).await;
             let (group, mut acks) =
                 acked_group_for_key(&budget, &key, &[fresh[0], spent, fresh[1]]);
             let spent_ack = acks.remove(1);
@@ -9975,6 +10099,37 @@ mod tests {
                 assert_eq!(visible, 0, "no row becomes visible");
             }
         }
+    }
+
+    /// Fences `spent` for `key` under `version` with a slice-set digest no
+    /// retry in the test matches.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fence row cannot be inserted.
+    async fn fence_spent_batch(
+        superuser: &sqlx::PgPool,
+        key: &SealKey,
+        spent: uuid::Uuid,
+        version: wyrd_spec::vala::ids::TableVersion,
+    ) {
+        sqlx::query(
+            "INSERT INTO vala.scribe_batch_commits (data_tenant_id, logical_table_fqn, \
+             batch_id, table_version, slice_set_digest, slice_count, wal_node_id, \
+             wal_writer_epoch, wal_shard_id, wal_segment_sequence, wal_lsn_min, \
+             wal_lsn_max, request_id, ingested_at) \
+             VALUES ($1, $2, $3, $4, $5, 1, $6, 1, 0, 0, 0, 0, $7, statement_timestamp())",
+        )
+        .bind(key.tenant.as_uuid())
+        .bind(key.table.fqn())
+        .bind(spent)
+        .bind(version.get())
+        .bind([0xEE_u8; 16].as_slice())
+        .bind(uuid::Uuid::now_v7())
+        .bind(uuid::Uuid::now_v7())
+        .execute(superuser)
+        .await
+        .expect("fence the spent batch under version 2");
     }
 
     /// Proves accepted mailbox material remains charged until query visibility permits ACK.
@@ -11161,19 +11316,7 @@ mod tests {
         let frozen = memtable.freeze(&key).expect("owner freeze");
         let (seal_id, arrow_bytes) = (frozen.seal_id, frozen.arrow_bytes);
         drop(frozen);
-        let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
-        let wal = Arc::new(
-            WalWriter::new(
-                wal_root.path(),
-                *node.as_bytes(),
-                1,
-                crate::scribe::wal::WalConfig::default(),
-            )
-            .expect("WAL writer"),
-        );
-        let wal_handle = wal.handle_for_shard(0).expect("WAL handle");
+        let (_wal_root, stream, wal, wal_handle) = retirement_wal_fixture();
         let (mut owner, budget) =
             owner_for_completion_test_with_budget(memtable, &wal, wal_handle.clone(), stream);
         let pending = crate::scribe::memtable::LiveCapture::take(
@@ -11187,7 +11330,7 @@ mod tests {
         let read = active
             .read(
                 &(key.partition.time()..=key.partition.time()),
-                &crate::scribe::tail_rpc::tests::named_fields(["value"]),
+                &crate::scribe::tail_rpc::fixtures::named_fields(["value"]),
                 None,
                 None,
                 &crate::scribe::memtable::tests::unbounded_pool(),
@@ -11287,7 +11430,7 @@ mod tests {
         let read = capture
             .read(
                 &(key.partition.time()..=key.partition.time()),
-                &crate::scribe::tail_rpc::tests::named_fields(["value"]),
+                &crate::scribe::tail_rpc::fixtures::named_fields(["value"]),
                 None,
                 None,
                 &crate::scribe::memtable::tests::unbounded_pool(),
@@ -12208,19 +12351,7 @@ mod tests {
             let (fixture, mut owner, budget, _) = PipelineFixture::start().await;
             let (command_tx, receiver) = mpsc::channel(SHARD_COMMAND_CAPACITY);
             owner.receiver = receiver;
-            let other_tenant = fixture
-                .database
-                .seed_additional_tenant("pipeline-tenants")
-                .await
-                .expect("second tenant");
-            let partition = || crate::test_support::day_partition(2026, 7, 24);
-            let other_table = TableRef::new(BifrostNamespace::Bifrost, "owner-test-other");
-            let keys = [
-                fixture.key.clone(),
-                SealKey::new(fixture.key.tenant, other_table.clone(), partition()),
-                SealKey::new(other_tenant, fixture.key.table.clone(), partition()),
-                SealKey::new(other_tenant, other_table, partition()),
-            ];
+            let keys = interleaved_keys(&fixture).await;
             let ids: Vec<Vec<uuid::Uuid>> = (0..WAVES)
                 .map(|_| {
                     (0..keys.len() * PER_KEY)
@@ -12228,20 +12359,7 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            let mut waves = Vec::new();
-            let mut acks = Vec::new();
-            for wave in &ids {
-                let mut appends = Vec::new();
-                let mut wave_acks = Vec::new();
-                for (index, batch_id) in wave.iter().enumerate() {
-                    let (append, ack) =
-                        acked_group_for_key(&budget, &keys[index % keys.len()], &[*batch_id]);
-                    appends.extend(append);
-                    wave_acks.extend(ack);
-                }
-                waves.push(appends);
-                acks.push(wave_acks);
-            }
+            let (mut waves, mut acks) = queued_waves(&budget, &keys, &ids);
             // The first append of each wave is under the fixture key, whose
             // fence key the fixture can hold.
             let held = |wave: usize| ids[wave][0];
@@ -12263,9 +12381,6 @@ mod tests {
                         .expect("the mailbox holds the whole wave");
                 }
             };
-            let fenced_waves = |range: std::ops::Range<usize>| {
-                ids[range].iter().flatten().copied().collect::<Vec<_>>()
-            };
 
             let wal_bytes = || crate::scribe::wal::wal_file_bytes_for_test(fixture.wal_root.path());
 
@@ -12286,52 +12401,19 @@ mod tests {
                     "wave {wave} is still fencing"
                 );
                 assert_eq!(
-                    fixture.fenced(&fenced_waves(wave + 1..WAVES)).await,
+                    fixture.fenced(&wave_ids(&ids, wave + 1..WAVES)).await,
                     0,
                     "no later wave fences before wave {wave} settles"
                 );
 
                 blocker.rollback().await.expect("release this wave's fence");
-                for ack in &mut acks[wave] {
-                    let completion = settled(ack, "this wave's append")
-                        .await
-                        .expect("this wave's append commits");
-                    assert!(completion.first_commit);
-                }
-                assert!(
-                    acks[wave + 1].iter_mut().all(ack_pending),
-                    "the next wave's IO is held"
-                );
-                for key in &keys {
-                    assert_eq!(
-                        live.row_count(key).expect("row count"),
-                        (wave + 1) * PER_KEY,
-                        "each tenant and table holds exactly its own acknowledged rows"
-                    );
-                }
-                assert_eq!(
-                    fixture.fenced(&fenced_waves(0..wave + 1)).await,
-                    i64::try_from((wave + 1) * keys.len() * PER_KEY).expect("fits i64"),
-                    "every settled wave is fenced"
-                );
-                assert_eq!(
-                    fixture.fenced(&fenced_waves(wave + 1..WAVES)).await,
-                    0,
-                    "only the oldest wave fences"
-                );
+                assert_wave_settled(&fixture, &live, &keys, &ids, &mut acks, wave, PER_KEY).await;
 
                 blocker = fixture.hold_fence(held(wave + 1)).await;
                 drop(release_io);
                 fixture.fence_blocked().await;
             }
-            let wave_bytes: Vec<u64> = synced_bytes
-                .windows(2)
-                .map(|pair| pair[1] - pair[0])
-                .collect();
-            assert!(
-                wave_bytes.iter().all(|bytes| *bytes == wave_bytes[0]),
-                "every wave writes the same records; the last wave's group holds no retry copy: {wave_bytes:?}"
-            );
+            assert_uniform_wave_bytes(&synced_bytes);
             assert!(
                 ack_pending(&mut retry_ack[0]),
                 "the retry waits for its first attempt's slot"
@@ -12354,7 +12436,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                fixture.fenced(&fenced_waves(0..WAVES)).await,
+                fixture.fenced(&wave_ids(&ids, 0..WAVES)).await,
                 i64::try_from(WAVES * keys.len() * PER_KEY).expect("fits i64"),
                 "every batch, the retried one included, is fenced once"
             );
@@ -12363,6 +12445,150 @@ mod tests {
                 u64::try_from(WAVES).expect("fits u64"),
                 "each wave synced as one mixed group and the retry synced nothing"
             );
+            shutdown_drained(&command_tx, task, &budget, &pending).await;
+        }
+
+        /// A durable ACK waiter for one admitted batch.
+        type DurableAck = tokio::sync::oneshot::Receiver<
+            Result<crate::scribe::preprocess::DurableCompletion, ScribeError>,
+        >;
+
+        /// The fixture key, the fixture tenant's second table, and both tables
+        /// under a freshly seeded second tenant.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the second tenant cannot be seeded.
+        async fn interleaved_keys(fixture: &PipelineFixture) -> [SealKey; 4] {
+            let other_tenant = fixture
+                .database
+                .seed_additional_tenant("pipeline-tenants")
+                .await
+                .expect("second tenant");
+            let partition = || crate::test_support::day_partition(2026, 7, 24);
+            let other_table = TableRef::new(BifrostNamespace::Bifrost, "owner-test-other");
+            [
+                fixture.key.clone(),
+                SealKey::new(fixture.key.tenant, other_table.clone(), partition()),
+                SealKey::new(other_tenant, fixture.key.table.clone(), partition()),
+                SealKey::new(other_tenant, other_table, partition()),
+            ]
+        }
+
+        /// One acked single-batch append per id, `ids[wave][index]` under
+        /// `keys[index % keys.len()]`, grouped per wave with its waiters.
+        ///
+        /// # Panics
+        ///
+        /// Panics under the same conditions as `acked_group_for_key`.
+        fn queued_waves(
+            budget: &crate::resources::ScribeResources,
+            keys: &[SealKey],
+            ids: &[Vec<uuid::Uuid>],
+        ) -> (Vec<Vec<PreparedAppend>>, Vec<Vec<DurableAck>>) {
+            let mut waves = Vec::new();
+            let mut acks = Vec::new();
+            for wave in ids {
+                let mut appends = Vec::new();
+                let mut wave_acks = Vec::new();
+                for (index, batch_id) in wave.iter().enumerate() {
+                    let (append, ack) =
+                        acked_group_for_key(budget, &keys[index % keys.len()], &[*batch_id]);
+                    appends.extend(append);
+                    wave_acks.extend(ack);
+                }
+                waves.push(appends);
+                acks.push(wave_acks);
+            }
+            (waves, acks)
+        }
+
+        /// Every batch id of the waves in `range`.
+        ///
+        /// # Panics
+        ///
+        /// Panics when `range` reaches past the last wave.
+        fn wave_ids(ids: &[Vec<uuid::Uuid>], range: std::ops::Range<usize>) -> Vec<uuid::Uuid> {
+            ids[range].iter().flatten().copied().collect()
+        }
+
+        /// Asserts `wave` committed once its fence released: each of its
+        /// appends is a first commit, the next wave's IO is still held, every
+        /// key holds exactly its acknowledged rows, and only settled waves are
+        /// fenced.
+        ///
+        /// # Panics
+        ///
+        /// Panics when any of those observations diverges.
+        async fn assert_wave_settled(
+            fixture: &PipelineFixture,
+            live: &Memtable,
+            keys: &[SealKey],
+            ids: &[Vec<uuid::Uuid>],
+            acks: &mut [Vec<DurableAck>],
+            wave: usize,
+            per_key: usize,
+        ) {
+            let waves = ids.len();
+            for ack in &mut acks[wave] {
+                let completion = settled(ack, "this wave's append")
+                    .await
+                    .expect("this wave's append commits");
+                assert!(completion.first_commit);
+            }
+            assert!(
+                acks[wave + 1].iter_mut().all(ack_pending),
+                "the next wave's IO is held"
+            );
+            for key in keys {
+                assert_eq!(
+                    live.row_count(key).expect("row count"),
+                    (wave + 1) * per_key,
+                    "each tenant and table holds exactly its own acknowledged rows"
+                );
+            }
+            assert_eq!(
+                fixture.fenced(&wave_ids(ids, 0..wave + 1)).await,
+                i64::try_from((wave + 1) * keys.len() * per_key).expect("fits i64"),
+                "every settled wave is fenced"
+            );
+            assert_eq!(
+                fixture.fenced(&wave_ids(ids, wave + 1..waves)).await,
+                0,
+                "only the oldest wave fences"
+            );
+        }
+
+        /// Asserts every wave grew the WAL by the same bytes, so the last
+        /// wave's group holds no retry copy.
+        ///
+        /// # Panics
+        ///
+        /// Panics when two waves wrote different byte counts.
+        fn assert_uniform_wave_bytes(synced_bytes: &[u64]) {
+            let wave_bytes: Vec<u64> = synced_bytes
+                .windows(2)
+                .map(|pair| pair[1] - pair[0])
+                .collect();
+            assert!(
+                wave_bytes.iter().all(|bytes| *bytes == wave_bytes[0]),
+                "every wave writes the same records; the last wave's group holds no retry copy: {wave_bytes:?}"
+            );
+        }
+
+        /// Shuts the owner down, waits for it to drain, and asserts every
+        /// request's charge was released and it left the drain count.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the owner does not stop within the deadlock bound or a
+        /// charge or pending request survives it.
+        async fn shutdown_drained(
+            command_tx: &mpsc::Sender<ShardCommand>,
+            task: tokio::task::JoinHandle<()>,
+            budget: &crate::resources::ScribeResources,
+            pending: &AtomicUsize,
+        ) {
             command_tx
                 .send(ShardCommand::Shutdown)
                 .await
@@ -12372,7 +12598,7 @@ mod tests {
                 .expect("owner drains and stops")
                 .expect("owner task");
             assert_eq!(
-                transient_bytes(&budget),
+                transient_bytes(budget),
                 0,
                 "every request's charge was released or moved into the memtable"
             );
@@ -12513,39 +12739,8 @@ mod tests {
             const COMMIT_GATE: i64 = 7_017;
             let (mut fixture, owner, budget, command_tx) = PipelineFixture::start().await;
             let (older_id, younger_id) = (uuid::Uuid::now_v7(), uuid::Uuid::now_v7());
-            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "CREATE FUNCTION public.fail_commit() RETURNS trigger \
-                 LANGUAGE plpgsql SECURITY DEFINER AS $body$ BEGIN \
-                 PERFORM pg_advisory_xact_lock({COMMIT_GATE}); \
-                 RAISE EXCEPTION 'injected ambiguous COMMIT'; END $body$; \
-                 CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT \
-                 ON vala.scribe_batch_commits DEFERRABLE INITIALLY DEFERRED \
-                 FOR EACH ROW WHEN (NEW.batch_id = '{older_id}') \
-                 EXECUTE FUNCTION public.fail_commit();"
-            )))
-            .execute(&fixture.superuser)
-            .await
-            .expect("install the ambiguous COMMIT");
-            let readers: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT grantee::text FROM information_schema.role_table_grants \
-                 WHERE table_schema = 'vala' AND table_name = 'scribe_batch_commits' \
-                 AND privilege_type = 'SELECT'",
-            )
-            .fetch_all(&fixture.superuser)
-            .await
-            .expect("fence table readers");
-            let set_readers = |verb: &str| {
-                readers
-                    .iter()
-                    .map(|reader| {
-                        format!(
-                            "{verb} SELECT ON vala.scribe_batch_commits {} \"{reader}\";",
-                            if verb == "GRANT" { "TO" } else { "FROM" }
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            };
+            install_ambiguous_commit(&fixture.superuser, COMMIT_GATE, older_id).await;
+            let readers = fence_table_readers(&fixture.superuser).await;
             let mut gate = fixture.superuser.begin().await.expect("COMMIT gate");
             sqlx::query("SELECT pg_advisory_xact_lock($1)")
                 .bind(COMMIT_GATE)
@@ -12568,7 +12763,7 @@ mod tests {
                 .await
                 .expect("the younger group syncs while the older group fences")
                 .expect("the held sync reports");
-            sqlx::raw_sql(sqlx::AssertSqlSafe(set_readers("REVOKE")))
+            sqlx::raw_sql(sqlx::AssertSqlSafe(reader_grants(&readers, "REVOKE")))
                 .execute(&fixture.superuser)
                 .await
                 .expect("make the fence lookup unavailable");
@@ -12617,18 +12812,7 @@ mod tests {
                 .await
                 .expect("the owner drains its submitted IO and exits")
                 .expect("owner task");
-            for (name, ack) in [
-                ("uncertain", &mut older_ack[0]),
-                ("younger", &mut younger_ack[0]),
-            ] {
-                assert!(
-                    matches!(
-                        ack.try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-                    ),
-                    "the {name} batch's waiter is left for restart recovery"
-                );
-            }
+            assert_left_for_restart(&mut older_ack[0], &mut younger_ack[0]);
             assert_eq!(
                 fixture.fenced(&[older_id, younger_id]).await,
                 0,
@@ -12637,7 +12821,7 @@ mod tests {
 
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "DROP TRIGGER fail_commit ON vala.scribe_batch_commits; {}",
-                set_readers("GRANT")
+                reader_grants(&readers, "GRANT")
             )))
             .execute(&fixture.superuser)
             .await
@@ -12649,6 +12833,81 @@ mod tests {
                 0,
                 "restart restores neither provisional batch"
             );
+        }
+
+        /// Installs a deferred trigger that holds `older_id`'s fence COMMIT on
+        /// advisory lock `gate` and then fails it.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the trigger cannot be installed.
+        async fn install_ambiguous_commit(
+            superuser: &sqlx::PgPool,
+            gate: i64,
+            older_id: uuid::Uuid,
+        ) {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE FUNCTION public.fail_commit() RETURNS trigger \
+                 LANGUAGE plpgsql SECURITY DEFINER AS $body$ BEGIN \
+                 PERFORM pg_advisory_xact_lock({gate}); \
+                 RAISE EXCEPTION 'injected ambiguous COMMIT'; END $body$; \
+                 CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT \
+                 ON vala.scribe_batch_commits DEFERRABLE INITIALLY DEFERRED \
+                 FOR EACH ROW WHEN (NEW.batch_id = '{older_id}') \
+                 EXECUTE FUNCTION public.fail_commit();"
+            )))
+            .execute(superuser)
+            .await
+            .expect("install the ambiguous COMMIT");
+        }
+
+        /// Every role granted SELECT on the fence table.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the grants cannot be read.
+        async fn fence_table_readers(superuser: &sqlx::PgPool) -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT DISTINCT grantee::text FROM information_schema.role_table_grants \
+                 WHERE table_schema = 'vala' AND table_name = 'scribe_batch_commits' \
+                 AND privilege_type = 'SELECT'",
+            )
+            .fetch_all(superuser)
+            .await
+            .expect("fence table readers")
+        }
+
+        /// The `verb` (`GRANT` or `REVOKE`) statements for every fence table
+        /// reader's SELECT privilege.
+        fn reader_grants(readers: &[String], verb: &str) -> String {
+            readers
+                .iter()
+                .map(|reader| {
+                    format!(
+                        "{verb} SELECT ON vala.scribe_batch_commits {} \"{reader}\";",
+                        if verb == "GRANT" { "TO" } else { "FROM" }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        /// Asserts both batches' waiters were dropped unanswered, left for
+        /// restart recovery.
+        ///
+        /// # Panics
+        ///
+        /// Panics when either waiter was answered or is still pending.
+        fn assert_left_for_restart(older: &mut DurableAck, younger: &mut DurableAck) {
+            for (name, ack) in [("uncertain", older), ("younger", younger)] {
+                assert!(
+                    matches!(
+                        ack.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                    ),
+                    "the {name} batch's waiter is left for restart recovery"
+                );
+            }
         }
 
         /// A younger group whose WAL sync fails is refused while the older

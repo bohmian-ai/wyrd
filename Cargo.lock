@@ -1039,6 +1039,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "bifrost-ingest"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "arrow-schema",
+ "async-stream",
+ "async-trait",
+ "bifrost-storage",
+ "blake3",
+ "bohmian-parquet-variant-compute",
+ "bytes",
+ "chrono",
+ "crc32c",
+ "datafusion",
+ "futures-util",
+ "hex",
+ "iceberg",
+ "metrics",
+ "num-traits",
+ "object_store",
+ "parquet",
+ "rand 0.8.7",
+ "rayon",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "ulid",
+ "uuid",
+ "vala-sql",
+ "vortex",
+ "workspace-hack",
+ "wyrd-bench",
+ "wyrd-benchmark",
+ "wyrd-dev-fixtures",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-spec",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
 name = "bifrost-storage"
 version = "0.4.2"
 dependencies = [
@@ -1054,6 +1103,7 @@ dependencies = [
  "bytes",
  "chrono",
  "datafusion",
+ "datafusion-proto",
  "futures-util",
  "hex",
  "iceberg",
@@ -10120,6 +10170,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bifrost-forge",
+ "bifrost-ingest",
  "bifrost-storage",
  "blake3",
  "bohmian-parquet-variant-compute",
@@ -11580,7 +11631,6 @@ dependencies = [
  "datafusion-physical-expr",
  "datafusion-physical-expr-common",
  "datafusion-physical-plan",
- "datafusion-proto",
  "digest 0.10.7",
  "digest 0.11.3",
  "either",

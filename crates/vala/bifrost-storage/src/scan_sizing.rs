@@ -17,7 +17,46 @@
 
 use std::sync::Arc;
 
+use arrow::array::RecordBatch;
+use datafusion::common::Statistics;
+use datafusion::common::stats::Precision;
+use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
+use datafusion::logical_expr::Accumulator as _;
+
 use crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES;
+
+/// Process-wide `DataFusion` default session state and matching task context
+/// (default function registry), built once on first use; holds no tables and
+/// never changes.
+static DEFAULT_SESSION: std::sync::LazyLock<(
+    datafusion::execution::SessionState,
+    datafusion::execution::TaskContext,
+)> = std::sync::LazyLock::new(|| {
+    let state = datafusion::execution::SessionStateBuilder::new()
+        .with_default_features()
+        .build();
+    let functions = datafusion::execution::TaskContext::from(&state);
+    (state, functions)
+});
+
+/// Returns the process-wide default-featured `DataFusion` [`SessionState`]
+/// template shared by Oracle planning and wire-scope decoding.
+///
+/// The returned state holds no tables and is never mutated; callers clone it
+/// and install their own [`SessionConfig`](datafusion::execution::context::SessionConfig)
+/// and catalog list.
+#[must_use]
+pub fn default_session_state() -> &'static datafusion::execution::SessionState {
+    &DEFAULT_SESSION.0
+}
+
+/// Returns the default function registry as a [`TaskContext`](datafusion::execution::TaskContext),
+/// derived from [`default_session_state`] so wire decoding and Oracle share
+/// one process-wide initialization.
+#[must_use]
+pub fn default_task_context() -> &'static datafusion::execution::TaskContext {
+    &DEFAULT_SESSION.1
+}
 
 /// What one scan reads from a table: the columns it projects and the filter
 /// conjuncts that reach it.
@@ -54,15 +93,15 @@ impl ScanScope {
 
     /// Decodes a scope received on the private listing RPC.
     ///
-    /// Conjuncts decode against Oracle's default function registry; one that
-    /// does not decode is dropped.
+    /// Conjuncts decode against `DataFusion`'s default function registry, the
+    /// one Oracle plans with; one that does not decode is dropped.
     #[must_use]
     pub fn from_wire(columns: Vec<String>, filters: &[Vec<u8>]) -> Self {
+        use datafusion_proto::bytes::Serializeable as _;
         let filters = filters
             .iter()
             .filter_map(|bytes| {
-                crate::oracle::session::OracleSessionTemplate::shared()
-                    .decode_expr(bytes)
+                datafusion::logical_expr::Expr::from_bytes_with_ctx(bytes, default_task_context())
                     .ok()
             })
             .collect();
@@ -115,7 +154,7 @@ impl ScanScope {
     /// Parquet column chunk whose top-level column is covered, and a memtable
     /// batch's covered columns.
     #[must_use]
-    pub(crate) fn covers(&self, column: &str) -> bool {
+    pub fn covers(&self, column: &str) -> bool {
         self.columns.is_empty() || self.columns.iter().any(|name| name == column)
     }
 }
@@ -132,7 +171,7 @@ impl ScanScope {
 /// on every tier. Oracle sizes published and hot files with it, the Scribe
 /// listing its memtable batches and staged runs, and the Scribe follower its
 /// memtable leaf.
-pub(crate) struct ScanSizer<'scope> {
+pub struct ScanSizer<'scope> {
     /// Columns and filters of the scan being sized.
     scope: &'scope ScanScope,
     /// The scope's filters planned once against the table schema.
@@ -146,7 +185,7 @@ impl<'scope> ScanSizer<'scope> {
     /// Plans `scope`'s filters against `schema`, the schema the sized batches
     /// or files were written under.
     #[must_use]
-    pub(crate) fn new(scope: &'scope ScanScope, schema: &arrow::datatypes::SchemaRef) -> Self {
+    pub fn new(scope: &'scope ScanScope, schema: &arrow::datatypes::SchemaRef) -> Self {
         Self {
             scope,
             pruning: scope.pruning(schema),
@@ -162,7 +201,7 @@ impl<'scope> ScanSizer<'scope> {
 
     /// Returns whether this sizer has any planned pruning predicate.
     #[must_use]
-    pub(crate) const fn has_pruning(&self) -> bool {
+    pub const fn has_pruning(&self) -> bool {
         self.pruning.is_some()
     }
 
@@ -173,7 +212,7 @@ impl<'scope> ScanSizer<'scope> {
     /// to skip per-file `LayoutReader` construction on single-zone files whose
     /// predicates do not reference any Bloom or Variant column.
     #[must_use]
-    pub(crate) fn filter_columns(&self) -> Vec<String> {
+    pub fn filter_columns(&self) -> Vec<String> {
         if !self.has_pruning() {
             return Vec::new();
         }
@@ -195,7 +234,7 @@ impl<'scope> ScanSizer<'scope> {
     /// (such as the table's time column) use this to skip per-file statistics
     /// construction when no filter can prune on that column.
     #[must_use]
-    pub(crate) fn prunes_column(&self, column: &str) -> bool {
+    pub fn prunes_column(&self, column: &str) -> bool {
         self.pruning.is_some()
             && self
                 .scope
@@ -207,7 +246,7 @@ impl<'scope> ScanSizer<'scope> {
     /// Returns, per container of `statistics`, whether its bounds leave it
     /// possibly matching the sizer's filters.
     #[must_use]
-    pub(crate) fn keep_with(
+    pub fn keep_with(
         &self,
         statistics: &impl datafusion::common::pruning::PruningStatistics,
     ) -> Vec<bool> {
@@ -224,7 +263,7 @@ impl<'scope> ScanSizer<'scope> {
     /// no plannable filter, or statistics not index-aligned with the units,
     /// keeps every unit.
     #[must_use]
-    pub(crate) fn keep(
+    pub fn keep(
         &self,
         statistics: &[Arc<datafusion::common::Statistics>],
         units: usize,
@@ -244,7 +283,7 @@ impl<'scope> ScanSizer<'scope> {
     /// `split_pruning_evaluation`). Performs zero `LayoutReader` allocations,
     /// zero `RangeCache` lookups, zero footer tree walks, and zero async polls.
     #[must_use]
-    pub(crate) fn size_vortex_file_with_summary_sync(
+    pub fn size_vortex_file_with_summary_sync(
         &self,
         file: Option<&vortex::file::VortexFile>,
         summary: Option<&crate::vortex::evidence::VortexFileSizingSummary>,
@@ -320,7 +359,7 @@ impl<'scope> ScanSizer<'scope> {
     /// [`VortexFileSizingSummary`] and pre-converted Vortex `filter`,
     /// running `split_pruning_evaluation` only after `VortexFile::can_prune`
     /// keeps the file.
-    pub(crate) async fn size_vortex_file_with_summary(
+    pub async fn size_vortex_file_with_summary(
         &self,
         file: &vortex::file::VortexFile,
         summary: &crate::vortex::evidence::VortexFileSizingSummary,
@@ -420,7 +459,7 @@ impl<'scope> ScanSizer<'scope> {
     /// or `None` when no conjunct converts. A conjunct that does not convert
     /// is dropped, recorded as [`SizingFallback::DroppedConjunct`].
     #[must_use]
-    pub(crate) fn vortex_filter_with_converter(
+    pub fn vortex_filter_with_converter(
         &self,
         converter: &dyn vortex_datafusion::convert::ExpressionConverter,
     ) -> Option<vortex::expr::Expression> {
@@ -450,7 +489,7 @@ impl<'scope> ScanSizer<'scope> {
     /// recorded as [`SizingFallback::DroppedConjunct`].
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn vortex_filter(
+    pub fn vortex_filter(
         &self,
         session: &vortex::session::VortexSession,
     ) -> Option<vortex::expr::Expression> {
@@ -469,7 +508,7 @@ impl<'scope> ScanSizer<'scope> {
     ///
     /// [`ColumnStatistics::byte_size`]: datafusion::common::ColumnStatistics::byte_size
     #[must_use]
-    pub(crate) fn batch_bytes(&self, statistics: &[Arc<datafusion::common::Statistics>]) -> u64 {
+    pub fn batch_bytes(&self, statistics: &[Arc<datafusion::common::Statistics>]) -> u64 {
         statistics
             .iter()
             .zip(self.keep(statistics, statistics.len()))
@@ -501,16 +540,16 @@ impl<'scope> ScanSizer<'scope> {
 /// Oracle counts them beside the scan's to show where sizing kept more than
 /// the scan read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ScanSize {
+pub struct ScanSize {
     /// Uncompressed bytes of the covered column chunks.
-    pub(crate) bytes: u64,
+    pub bytes: u64,
     /// Row groups or splits the filters could not rule out.
-    pub(crate) row_groups: u64,
+    pub row_groups: u64,
 }
 
 /// Mechanism that ruled out an entire Vortex file during single-pass sizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FilePrunedBy {
+pub enum FilePrunedBy {
     /// File-level or zone-map statistics ruled out every row.
     Statistics,
     /// Statistics kept rows, and the Bloom filter alone ruled them all out.
@@ -519,27 +558,27 @@ pub(crate) enum FilePrunedBy {
 
 /// Result of sizing and pruning one Vortex file in a single pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct VortexFileSizing {
+pub struct VortexFileSizing {
     /// Estimated uncompressed bytes and kept split count for this file.
-    pub(crate) size: ScanSize,
+    pub size: ScanSize,
     /// Projected compressed segment bytes for this surviving file (not scaled
     /// by the surviving-row fraction, since compressed sizes vary across
     /// pruning regions), used to gate `RangeCache` admission.
-    pub(crate) compressed_bytes: u64,
+    pub compressed_bytes: u64,
     /// Whether this file has at least one surviving row (or could not be
     /// pruned because its footer or filter segments were unavailable).
-    pub(crate) keep: bool,
+    pub keep: bool,
     /// Mechanism that ruled out this file when `keep == false`.
-    pub(crate) pruned_by: Option<FilePrunedBy>,
+    pub pruned_by: Option<FilePrunedBy>,
     /// Whether sizing fell back because a footer or cached segment was
     /// unavailable (used by callers to discard a cold `LayoutReader`).
-    pub(crate) fell_back: bool,
+    pub fell_back: bool,
 }
 
 impl ScanSize {
     /// Adds `other` into this size, saturating.
     #[must_use]
-    pub(crate) const fn plus(self, other: Self) -> Self {
+    pub const fn plus(self, other: Self) -> Self {
         Self {
             bytes: self.bytes.saturating_add(other.bytes),
             row_groups: self.row_groups.saturating_add(other.row_groups),
@@ -599,7 +638,7 @@ impl BatchPruning {
     /// Plans `predicate` against `schema`, or `None` when it does not plan
     /// as a pruning predicate.
     #[must_use]
-    pub(crate) fn try_new(
+    pub fn try_new(
         schema: &arrow::datatypes::SchemaRef,
         predicate: Arc<dyn datafusion::physical_expr::PhysicalExpr>,
     ) -> Option<Self> {
@@ -624,7 +663,7 @@ impl BatchPruning {
     /// that cannot themselves produce a null. Anything else is evaluated row
     /// by row.
     #[must_use]
-    pub(crate) fn fully_matching(
+    pub fn fully_matching(
         schema: &arrow::datatypes::SchemaRef,
         filter: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
         partitions: &[Vec<Arc<datafusion::common::Statistics>>],
@@ -663,9 +702,7 @@ impl BatchPruning {
 
     /// Returns the planned predicate.
     #[must_use]
-    pub(crate) const fn predicate(
-        &self,
-    ) -> &datafusion::physical_optimizer::pruning::PruningPredicate {
+    pub const fn predicate(&self) -> &datafusion::physical_optimizer::pruning::PruningPredicate {
         &self.0
     }
 
@@ -677,7 +714,7 @@ impl BatchPruning {
     /// batches, as in a hand-built test generation, or bounds that cannot be
     /// evaluated keep every batch.
     #[must_use]
-    pub(crate) fn keep(
+    pub fn keep(
         &self,
         statistics: &[Arc<datafusion::common::Statistics>],
         batches: usize,
@@ -695,7 +732,7 @@ impl BatchPruning {
     /// possibly matching; bounds that cannot be evaluated keep every
     /// container.
     #[must_use]
-    pub(crate) fn keep_with(
+    pub fn keep_with(
         &self,
         statistics: &impl datafusion::common::pruning::PruningStatistics,
     ) -> Vec<bool> {
@@ -759,6 +796,53 @@ fn null_free(side: &Arc<dyn datafusion::physical_expr::PhysicalExpr>) -> bool {
         .is_some_and(|cast| cast.expr().downcast_ref::<Column>().is_some())
 }
 
+/// Computes one append batch's exact row count, every column's byte size,
+/// and primitive-column bounds.
+///
+/// This is the one producer of memtable batch statistics, at append and at
+/// replay; projection and the follower carry them unchanged.
+///
+/// Each column's byte size is its Arrow data, sliced to the batch, as
+/// [`arrow::array::ArrayData::get_slice_memory_size`] counts it: the decoded
+/// bytes a scan of that column reads, independent of how many columns share
+/// one received allocation. Recorded once here, it lets
+/// [`ScanSizer::batch_bytes`] size every query by adding
+/// numbers. A size Arrow cannot compute stays unknown, which sizing counts
+/// as a fallback.
+///
+/// Only primitive columns (integers, floats, decimals, dates, times,
+/// timestamps) get a minimum and maximum: they cost one vectorized pass at
+/// insert, which a live read then saves on every query that can rule the
+/// batch out. Other columns, and a primitive column whose bound cannot be
+/// computed, stay unknown, which never prunes.
+pub fn batch_statistics(batch: &RecordBatch) -> Arc<Statistics> {
+    let mut statistics = Statistics::new_unknown(batch.schema_ref());
+    statistics.num_rows = Precision::Exact(batch.num_rows());
+    for (column, bounds) in batch
+        .columns()
+        .iter()
+        .zip(statistics.column_statistics.iter_mut())
+    {
+        bounds.null_count = Precision::Exact(column.null_count());
+        if let Ok(bytes) = column.to_data().get_slice_memory_size() {
+            bounds.byte_size = Precision::Exact(bytes);
+        }
+        if !column.data_type().is_primitive() {
+            continue;
+        }
+        let values = std::slice::from_ref(column);
+        let min = MinAccumulator::try_new(column.data_type())
+            .and_then(|mut min| min.update_batch(values).and_then(|()| min.evaluate()));
+        let max = MaxAccumulator::try_new(column.data_type())
+            .and_then(|mut max| max.update_batch(values).and_then(|()| max.evaluate()));
+        if let (Ok(min), Ok(max)) = (min, max) {
+            bounds.min_value = Precision::Exact(min);
+            bounds.max_value = Precision::Exact(max);
+        }
+    }
+    Arc::new(statistics)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,7 +869,7 @@ mod tests {
             Field::new("payload", DataType::Utf8, false),
         ]));
         let statistics = |start: i64| {
-            crate::scribe::memtable::batch_statistics(
+            batch_statistics(
                 &RecordBatch::try_new(
                     Arc::clone(&schema),
                     vec![
@@ -1062,7 +1146,7 @@ mod tests {
             false,
         )]));
         let batch = |nanos: Vec<i64>| {
-            crate::scribe::memtable::batch_statistics(
+            batch_statistics(
                 &RecordBatch::try_new(
                     Arc::clone(&schema),
                     vec![Arc::new(
@@ -1073,8 +1157,19 @@ mod tests {
                 .expect("time batch"),
             )
         };
+        // A staged run's exact bounds for the inclusive 10..=20 microsecond
+        // interval, widened to the nanoseconds it covers.
         let mut staged = datafusion::common::Statistics::new_unknown(&schema);
-        crate::oracle::exec::set_time_bounds(&mut staged, &schema, "start_time_unix_nano", 10, 20);
+        let instant_bound = |nanos| {
+            datafusion::common::stats::Precision::Exact(
+                datafusion::scalar::ScalarValue::TimestampNanosecond(
+                    Some(nanos),
+                    Some(iceberg::arrow::UTC_TIME_ZONE.into()),
+                ),
+            )
+        };
+        staged.column_statistics[0].min_value = instant_bound(10_000);
+        staged.column_statistics[0].max_value = instant_bound(20_999);
         let statistics = vec![
             batch(vec![1_000, 2_000]),
             Arc::new(datafusion::common::Statistics::new_unknown(&schema)),
@@ -1537,5 +1632,45 @@ mod tests {
                 "Bloom column must still require split pruning"
             );
         }
+    }
+
+    /// An append batch's bounds are exact for a primitive column and unknown
+    /// for any other, so a string predicate never prunes on a guess.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a bound or the row count differs from the batch.
+    #[test]
+    fn batch_statistics_bound_primitive_columns_only() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::DataType;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![7, 3, 9])),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .expect("bounds fixture batch");
+
+        let statistics = batch_statistics(&batch);
+
+        let id = &statistics.column_statistics[0];
+        let payload = &statistics.column_statistics[1];
+        assert_eq!(statistics.num_rows, Precision::Exact(3));
+        assert_eq!(
+            id.min_value,
+            Precision::Exact(datafusion::common::ScalarValue::Int64(Some(3)))
+        );
+        assert_eq!(
+            id.max_value,
+            Precision::Exact(datafusion::common::ScalarValue::Int64(Some(9)))
+        );
+        assert_eq!(payload.min_value, Precision::Absent);
+        assert_eq!(payload.null_count, Precision::Exact(0));
     }
 }

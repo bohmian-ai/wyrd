@@ -88,6 +88,44 @@ pub(crate) const PERSIST_STAGES: [&str; 9] = [
     "assemble_claim",
 ];
 
+/// Sends one persistence completion to the owning shard's mailbox, recording
+/// the `completion_send` stage, and returns whether the shard received it.
+///
+/// A completion the shard can no longer receive increments the
+/// dropped-completion counter and warns, because that shard can no longer
+/// retire the generation.
+///
+/// Only the completion waiter moves out of `job`; the caller keeps the rest of
+/// the job, including its shard mailbox sender, alive across the visibility
+/// acknowledgement that follows.
+async fn send_persistence_completion(
+    job: &mut PersistenceJob,
+    completion: PersistenceCompletion,
+    visibility_result_tx: oneshot::Sender<Result<(), String>>,
+) -> bool {
+    let generation_id = job.generation.generation_id.0;
+    let send_started = std::time::Instant::now();
+    let completion_delivered = job
+        .completion_tx
+        .send(crate::scribe::shards::ShardCommand::PersistenceComplete {
+            completion: Box::new(completion),
+            waiter: job.completion_waiter.take(),
+            visibility_result: visibility_result_tx,
+        })
+        .await
+        .is_ok();
+    record_persist_stage("completion_send", send_started);
+    if !completion_delivered {
+        metrics::counter!("bifrost_scribe_persistence_completion_dropped_total").increment(1);
+        tracing::warn!(
+            generation_id,
+            seal_key = %job.generation.seal_key,
+            "persistence completion dropped: shard owner is gone"
+        );
+    }
+    completion_delivered
+}
+
 /// Record the elapsed seconds for one persistence stage (D84).
 ///
 /// The end-to-end `bifrost_scribe_persistence_publication_seconds` histogram
@@ -2165,7 +2203,7 @@ impl PersistenceWorker {
     /// cancelled by [`finish_visibility_publication`].
     async fn deliver_completion(
         &self,
-        job: PersistenceJob,
+        mut job: PersistenceJob,
         completion: PersistenceCompletion,
         visibility: VisibilityPublishGuard,
         publication_succeeded: bool,
@@ -2177,25 +2215,8 @@ impl PersistenceWorker {
             stage = "completion_send",
             "persist stage start"
         );
-        let send_started = std::time::Instant::now();
-        let completion_delivered = job
-            .completion_tx
-            .send(crate::scribe::shards::ShardCommand::PersistenceComplete {
-                completion: Box::new(completion),
-                waiter: job.completion_waiter,
-                visibility_result: visibility_result_tx,
-            })
-            .await
-            .is_ok();
-        record_persist_stage("completion_send", send_started);
-        if !completion_delivered {
-            metrics::counter!("bifrost_scribe_persistence_completion_dropped_total").increment(1);
-            tracing::warn!(
-                generation_id,
-                seal_key = %job.generation.seal_key,
-                "persistence completion dropped: shard owner is gone"
-            );
-        }
+        let completion_delivered =
+            send_persistence_completion(&mut job, completion, visibility_result_tx).await;
         tracing::debug!(
             generation_id,
             stage = "visibility_ack",

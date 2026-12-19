@@ -347,7 +347,7 @@ enum RemoteSinkLease {
 /// A sink dropped before [`Self::complete`] aborts its upload, so a failed or
 /// cancelled encode leaves no object; the key is unpublished until the
 /// fenced commit, so a retry simply writes it again.
-pub(crate) struct RemoteObjectSink {
+pub struct RemoteObjectSink {
     /// The open upload; taken by completion or abort.
     upload: Option<Box<dyn object_store::MultipartUpload>>,
     /// Store the completed object is confirmed against.
@@ -399,7 +399,7 @@ impl RemoteObjectSink {
     ///
     /// Returns [`ScribeError::IngestBusy`] when `pool` cannot reserve the part
     /// buffers and [`ScribeError::Internal`] when the upload cannot start.
-    pub(crate) fn open_with_pool(
+    pub fn open_with_pool(
         objects: Arc<dyn object_store::ObjectStore>,
         runtime: tokio::runtime::Handle,
         object_identity: &str,
@@ -501,7 +501,7 @@ impl RemoteObjectSink {
     /// Returns [`ScribeError::Internal`] when a part, the completion, or the
     /// length check fails. A failed completion is not retried here: the
     /// claim's attempt fails and its retry writes the unpublished key again.
-    pub(crate) fn complete(&mut self) -> Result<(String, u64), ScribeError> {
+    pub fn complete(&mut self) -> Result<(String, u64), ScribeError> {
         let location = self.location.to_string();
         let failed = |error: &dyn std::fmt::Display| ScribeError::Internal {
             detail: format!("complete the upload of Scribe object {location}: {error}"),
@@ -2669,18 +2669,13 @@ mod tests {
             .collect()
     }
 
-    /// Every resolved Bloom set — empty, partial, complete, and reordered —
-    /// encodes the same rows in the resolved scalar sort, Blooms exactly the
-    /// declared columns, in the table's canonical Bloom order.
+    /// Six `service`, nullable `environment`, and `event_time` rows with
+    /// Iceberg field ids, in an order no sort under test keeps.
     ///
     /// # Panics
     ///
-    /// Panics when a layout does not resolve, encoding fails, the file's
-    /// order differs from the declared keys, or its Bloom set differs from the
-    /// declared one.
-    #[test]
-    fn resolved_sort_and_blooms_preserve_exact_reads() {
-        let tenant = DataTenantId::new_v7();
+    /// Panics when the fixture batch does not build.
+    fn service_environment_time_batch() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             with_field_id(Field::new("service", DataType::Utf8, false), 1),
             with_field_id(Field::new("environment", DataType::Utf8, true), 2),
@@ -2693,8 +2688,8 @@ mod tests {
                 3,
             ),
         ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+        RecordBatch::try_new(
+            schema,
             vec![
                 Arc::new(StringArray::from(vec![
                     "api", "web", "api", "db", "web", "api",
@@ -2713,7 +2708,103 @@ mod tests {
                 ),
             ],
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// Reads every `(service, environment, event_time)` row of the sealed run
+    /// at `path`, in file order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the run does not read or a column is missing or mistyped.
+    fn service_environment_time_rows(path: &Path) -> Vec<(String, Option<String>, i64)> {
+        read_sealed(path)
+            .into_iter()
+            .flat_map(|batch| {
+                let column = |name| {
+                    batch
+                        .column_by_name(name)
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap()
+                        .clone()
+                };
+                let (service, environment) = (column("service"), column("environment"));
+                let time = batch
+                    .column_by_name("event_time")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .clone();
+                (0..batch.num_rows())
+                    .map(|row| {
+                        (
+                            service.value(row).to_owned(),
+                            arrow::array::Array::is_valid(&environment, row)
+                                .then(|| environment.value(row).to_owned()),
+                            time.value(row),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    }
+
+    /// Returns, sorted, the key columns of the sealed run at `path` whose
+    /// physical units carry a Bloom, asserting each such Bloom admits every
+    /// value `rows` holds in that column.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the run does not open, a column or probe fails, or a Bloom
+    /// rules out a held value.
+    fn probed_bloom_columns(
+        path: &Path,
+        blooms: &[&str],
+        rows: &[(String, Option<String>, i64)],
+    ) -> Vec<String> {
+        let run = sealed(path);
+        let mut physical = Vec::new();
+        for name in ["service", "environment"] {
+            if !run.column_units(name).expect("column").bloom {
+                continue;
+            }
+            for (service, environment, _) in rows {
+                let held = if name == "service" {
+                    Some(service)
+                } else {
+                    environment.as_ref()
+                };
+                if let Some(value) = held {
+                    assert!(
+                        run.bloom_may_contain(name, value.as_bytes())
+                            .expect("bloom probe"),
+                        "blooms {blooms:?}: {name} never rules out held value {value}"
+                    );
+                }
+            }
+            physical.push(name.to_owned());
+        }
+        physical.sort_unstable();
+        physical
+    }
+
+    /// Every resolved Bloom set — empty, partial, complete, and reordered —
+    /// encodes the same rows in the resolved scalar sort, Blooms exactly the
+    /// declared columns, in the table's canonical Bloom order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a layout does not resolve, encoding fails, the file's
+    /// order differs from the declared keys, or its Bloom set differs from the
+    /// declared one.
+    #[test]
+    fn resolved_sort_and_blooms_preserve_exact_reads() {
+        let tenant = DataTenantId::new_v7();
+        let batch = service_environment_time_batch();
+        let schema = batch.schema();
         let frozen = frozen_from_batch(
             crate::test_support::day_partition(2026, 7, 14),
             tenant,
@@ -2765,38 +2856,7 @@ mod tests {
             .expect("Scribe Parquet encode");
             let path = encoded.artifacts[0].local_file().expect("local artifact");
 
-            let rows = read_sealed(path)
-                .into_iter()
-                .flat_map(|batch| {
-                    let column = |name| {
-                        batch
-                            .column_by_name(name)
-                            .unwrap()
-                            .as_any()
-                            .downcast_ref::<StringArray>()
-                            .unwrap()
-                            .clone()
-                    };
-                    let (service, environment) = (column("service"), column("environment"));
-                    let time = batch
-                        .column_by_name("event_time")
-                        .unwrap()
-                        .as_any()
-                        .downcast_ref::<TimestampMicrosecondArray>()
-                        .unwrap()
-                        .clone();
-                    (0..batch.num_rows())
-                        .map(|row| {
-                            (
-                                service.value(row).to_owned(),
-                                arrow::array::Array::is_valid(&environment, row)
-                                    .then(|| environment.value(row).to_owned()),
-                                time.value(row),
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
+            let rows = service_environment_time_rows(path);
             assert_eq!(
                 rows,
                 expected
@@ -2822,29 +2882,7 @@ mod tests {
                 "blooms {blooms:?}: exactly the declared columns carry Blooms"
             );
 
-            let run = sealed(path);
-            let mut physical = Vec::new();
-            for name in ["service", "environment"] {
-                if !run.column_units(name).expect("column").bloom {
-                    continue;
-                }
-                for (service, environment, _) in &rows {
-                    let held = if name == "service" {
-                        Some(service)
-                    } else {
-                        environment.as_ref()
-                    };
-                    if let Some(value) = held {
-                        assert!(
-                            run.bloom_may_contain(name, value.as_bytes())
-                                .expect("bloom probe"),
-                            "blooms {blooms:?}: {name} never rules out held value {value}"
-                        );
-                    }
-                }
-                physical.push(name.to_owned());
-            }
-            physical.sort_unstable();
+            let physical = probed_bloom_columns(path, blooms, &rows);
             assert_eq!(
                 physical, declared,
                 "blooms {blooms:?}: exactly the declared columns carry Blooms"
@@ -2962,6 +3000,73 @@ mod tests {
         .expect("reference batch")
     }
 
+    /// One gathered-sort fixture row's `service`, `tag`, and `event_time` keys.
+    type FixtureKeys = (Option<&'static str>, Option<&'static str>, i64);
+
+    /// Builds one stored batch of [`gather_fixture`] from its row keys.
+    ///
+    /// Every row advances `ordinal`, which names the row's distinct Variant
+    /// object; every third row's Variant and list are null.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the Variant or the batch does not build.
+    fn gather_fixture_batch(
+        schema: &Arc<Schema>,
+        rows: &[FixtureKeys],
+        ordinal: &mut i32,
+    ) -> RecordBatch {
+        let json = rows
+            .iter()
+            .map(|_| {
+                *ordinal += 1;
+                (*ordinal % 3 != 0).then(|| format!(r#"{{"row":{0},"n":{{"k":[{0}]}}}}"#, *ordinal))
+            })
+            .collect::<Vec<_>>();
+        let items = json
+            .iter()
+            .enumerate()
+            .map(|(at, value)| {
+                value.as_ref().map(|_| {
+                    vec![
+                        Some(*ordinal),
+                        None,
+                        Some(i32::try_from(at).expect("small")),
+                    ]
+                })
+            })
+            .collect::<Vec<_>>();
+        let json: arrow::array::ArrayRef = Arc::new(StringArray::from(json));
+        let variant: arrow::array::ArrayRef = parquet_variant_compute::json_to_variant(&json)
+            .expect("valid JSON")
+            .into();
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(StringArray::from(
+                    rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(
+                    TimestampMicrosecondArray::from(
+                        rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+                    )
+                    .with_timezone("+00:00"),
+                ),
+                arrow::compute::cast(&variant, &wyrd_types::variant::variant_storage_type())
+                    .expect("Variant storage casts to the stored shape"),
+                Arc::new(arrow::array::ListArray::from_iter_primitive::<
+                    arrow::datatypes::Int32Type,
+                    _,
+                    _,
+                >(items)),
+            ],
+        )
+        .expect("fixture batch")
+    }
+
     /// A frozen member of four stored batches for the gathered-sort tests.
     ///
     /// The layout sorts `service` descending, `tag` ascending with nulls first,
@@ -2974,9 +3079,6 @@ mod tests {
     ///
     /// Panics when the fixture does not assemble.
     fn gather_fixture() -> (FrozenMemtable, PhysicalLayout) {
-        /// One fixture row's `service`, `tag`, and `event_time` keys.
-        type FixtureKeys = (Option<&'static str>, Option<&'static str>, i64);
-
         let hour = 3_600_000_000_i64;
         let rows: [&[FixtureKeys]; 4] = [
             &[
@@ -3010,58 +3112,7 @@ mod tests {
         let mut ordinal = 0_i32;
         let batches = rows
             .iter()
-            .map(|rows| {
-                let json = rows
-                    .iter()
-                    .map(|_| {
-                        ordinal += 1;
-                        (ordinal % 3 != 0)
-                            .then(|| format!(r#"{{"row":{ordinal},"n":{{"k":[{ordinal}]}}}}"#))
-                    })
-                    .collect::<Vec<_>>();
-                let items = json
-                    .iter()
-                    .enumerate()
-                    .map(|(at, value)| {
-                        value.as_ref().map(|_| {
-                            vec![Some(ordinal), None, Some(i32::try_from(at).expect("small"))]
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let json: arrow::array::ArrayRef = Arc::new(StringArray::from(json));
-                let variant: arrow::array::ArrayRef =
-                    parquet_variant_compute::json_to_variant(&json)
-                        .expect("valid JSON")
-                        .into();
-                RecordBatch::try_new(
-                    Arc::clone(&schema),
-                    vec![
-                        Arc::new(StringArray::from(
-                            rows.iter().map(|row| row.0).collect::<Vec<_>>(),
-                        )),
-                        Arc::new(StringArray::from(
-                            rows.iter().map(|row| row.1).collect::<Vec<_>>(),
-                        )),
-                        Arc::new(
-                            TimestampMicrosecondArray::from(
-                                rows.iter().map(|row| row.2).collect::<Vec<_>>(),
-                            )
-                            .with_timezone("+00:00"),
-                        ),
-                        arrow::compute::cast(
-                            &variant,
-                            &wyrd_types::variant::variant_storage_type(),
-                        )
-                        .expect("Variant storage casts to the stored shape"),
-                        Arc::new(arrow::array::ListArray::from_iter_primitive::<
-                            arrow::datatypes::Int32Type,
-                            _,
-                            _,
-                        >(items)),
-                    ],
-                )
-                .expect("fixture batch")
-            })
+            .map(|rows| gather_fixture_batch(&schema, rows, &mut ordinal))
             .collect::<Vec<_>>();
         let layout = PhysicalLayout::resolve(
             "bifrost.bifrost.test",
@@ -3168,7 +3219,7 @@ mod tests {
         frozen.statistics = frozen
             .batches
             .iter()
-            .map(crate::scribe::memtable::batch_statistics)
+            .map(crate::scan_sizing::batch_statistics)
             .collect();
         let memory = crate::resources::ScribeResources::for_test();
         let used = || {
@@ -3890,6 +3941,48 @@ mod tests {
         }
     }
 
+    /// Samples the layout of one 64-row run whose only Variant path is `a`,
+    /// staged under `root`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the run does not stage or the sample fails.
+    fn a_only_layout(tenant: DataTenantId, schema: &Arc<Schema>, root: &Path) -> VariantLayout {
+        sampled_layout(
+            tenant,
+            &[physical_run(
+                &variant_run(1, &[r#"{"a":1}"#; 64]),
+                schema,
+                &root.join("a-only"),
+                tenant,
+            )],
+            schema,
+        )
+    }
+
+    /// Scribe resources under a root of `limit` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the composed resources hold no Scribe capability.
+    fn scribe_resources_within(limit: usize) -> crate::resources::ScribeResources {
+        crate::resources::BifrostRuntimeResources::composed_for_test(
+            limit,
+            512 * 1024 * 1024,
+            [crate::resources::BifrostRole::Scribe],
+        )
+        .scribe()
+        .expect("Scribe capability")
+    }
+
+    /// Returns each artifact's checksum, in artifact order.
+    fn artifact_checksums(artifacts: &BoundedParquetArtifactSet) -> Vec<String> {
+        artifacts
+            .iter()
+            .map(|artifact| artifact.checksum.clone())
+            .collect()
+    }
+
     /// A claim of wide rows converting one run holds only what it reserves.
     ///
     /// Two runs of 64 KiB payload rows, one staged in the claim's layout and
@@ -3920,16 +4013,7 @@ mod tests {
             ],
             &schema,
         );
-        let other = sampled_layout(
-            tenant,
-            &[physical_run(
-                &variant_run(1, &[r#"{"a":1}"#; 64]),
-                &schema,
-                &root.join("a-only"),
-                tenant,
-            )],
-            &schema,
-        );
+        let other = a_only_layout(tenant, &schema, root);
         assert_ne!(selected, other);
         let runs = vec![
             physical_run(
@@ -3945,15 +4029,7 @@ mod tests {
                 tenant,
             ),
         ];
-        let resources = |limit: usize| {
-            crate::resources::BifrostRuntimeResources::composed_for_test(
-                limit,
-                512 * 1024 * 1024,
-                [crate::resources::BifrostRole::Scribe],
-            )
-            .scribe()
-            .expect("Scribe capability")
-        };
+        let resources = scribe_resources_within;
         let used = |memory: &crate::resources::ScribeResources| {
             memory.memory_snapshot().scribe_total_bytes
         };
@@ -4095,12 +4171,7 @@ mod tests {
             converted, 6_000,
             "cold runs are converted to the selected layout"
         );
-        let checksums = |artifacts: &BoundedParquetArtifactSet| {
-            artifacts
-                .iter()
-                .map(|artifact| artifact.checksum.clone())
-                .collect::<Vec<_>>()
-        };
+        let checksums = artifact_checksums;
         let (shredded, values) =
             read_variant_artifact(cold[0].local_file().expect("local artifact"));
         assert_eq!(shredded, shredded_names(&selected, &schema));
@@ -4148,16 +4219,7 @@ mod tests {
             "a retry writes the same bytes"
         );
 
-        let a_only = sampled_layout(
-            tenant,
-            &[physical_run(
-                &variant_run(1, &[r#"{"a":1}"#; 64]),
-                &schema,
-                &root.join("a-only"),
-                tenant,
-            )],
-            &schema,
-        );
+        let a_only = a_only_layout(tenant, &schema, root);
         assert_ne!(a_only, selected);
         let mixed_runs = vec![
             learned_runs[0].clone(),

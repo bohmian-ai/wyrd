@@ -650,6 +650,86 @@ mod tests {
         .expect("the fixture scheme is valid")
     }
 
+    /// Asserts `identity` alone plans 32 distinct tuples and refuses a 33rd.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the cap plans a different count or admits the 33rd tuple.
+    fn assert_partition_cap(identity: wyrd_spec::vala::api::PartitionFieldWire) {
+        let names: Vec<String> = (0..=MAX_PHYSICAL_PARTITIONS)
+            .map(|index| format!("c{index}"))
+            .collect();
+        let customers = |count: usize| {
+            names[..count]
+                .iter()
+                .map(|name| Some(name.as_str()))
+                .collect()
+        };
+        let identity_only = composite_scheme(vec![identity]);
+        assert_eq!(
+            plan_partitions(&composite_batch(customers(32), vec![0; 32]), &identity_only)
+                .expect("32 tuples plan")
+                .len(),
+            MAX_PHYSICAL_PARTITIONS
+        );
+        assert!(matches!(
+            plan_partitions(&composite_batch(customers(33), vec![0; 33]), &identity_only),
+            Err(ScribeError::InvalidFrame)
+        ));
+    }
+
+    /// Asserts the partition codec refuses `encoded` truncated, with a
+    /// trailing byte, and with an unknown value tag at byte 15.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any corrupted encoding decodes.
+    fn assert_codec_fails_closed(encoded: &[u8]) {
+        assert!(PhysicalPartition::decode(&encoded[..encoded.len() - 1]).is_err());
+        assert!(PhysicalPartition::decode(&[encoded, &[0]].concat()).is_err());
+        let mut unknown = encoded.to_vec();
+        unknown[15] = 9;
+        assert!(matches!(
+            PhysicalPartition::decode(&unknown),
+            Err(crate::catalog::PhysicalPartitionError::UnknownValueTag(9))
+        ));
+    }
+
+    /// Asserts every partition in `distinct` survives a real WAL append,
+    /// commit, and replay onto its own seal key.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the WAL cannot be written or replayed, or a replayed key
+    /// differs.
+    fn assert_wal_round_trip(distinct: &[PhysicalPartition]) {
+        let temp_dir = tempfile::TempDir::new().expect("temp WAL directory");
+        let wal = crate::scribe::wal::WalWriter::new(
+            temp_dir.path(),
+            *uuid::Uuid::now_v7().as_bytes(),
+            1,
+            crate::scribe::wal::WalConfig::default(),
+        )
+        .expect("WAL writer");
+        let tenant = crate::test_support::tenant();
+        let table = TableRef::new(BifrostNamespace::Bifrost, "events");
+        let keys: Vec<SealKey> = distinct
+            .iter()
+            .map(|partition| SealKey::new(tenant, table.clone(), partition.clone()))
+            .collect();
+        for (index, key) in keys.iter().enumerate() {
+            let byte = u8::try_from(index).expect("fixture index fits u8");
+            wal.append_and_commit_for_replay_test(key, [byte; 16], &[byte])
+                .expect("append and commit");
+        }
+        let replayed = crate::scribe::replay::replay_wal_directory(temp_dir.path())
+            .expect("replay the WAL directory");
+        assert_eq!(replayed.len(), keys.len());
+        for key in &keys {
+            assert_eq!(replayed[&key.canonical_key()].seal_key, *key);
+        }
+    }
+
     /// Composite identities keep typed nulls and spec identity distinct and
     /// round-trip through the WAL slice payload.
     ///
@@ -659,7 +739,6 @@ mod tests {
     /// trip changes one.
     #[test]
     fn composite_partition_identity_and_wal() {
-        use crate::catalog::PhysicalPartitionError;
         use wyrd_spec::vala::api::{
             PartitionFieldWire, PartitionTransformWire, PartitionValueWire,
         };
@@ -719,26 +798,7 @@ mod tests {
         );
 
         // 32 distinct tuples plan; a 33rd refuses the whole batch.
-        let names: Vec<String> = (0..=MAX_PHYSICAL_PARTITIONS)
-            .map(|index| format!("c{index}"))
-            .collect();
-        let customers = |count: usize| {
-            names[..count]
-                .iter()
-                .map(|name| Some(name.as_str()))
-                .collect()
-        };
-        let identity_only = composite_scheme(vec![identity]);
-        assert_eq!(
-            plan_partitions(&composite_batch(customers(32), vec![0; 32]), &identity_only)
-                .expect("32 tuples plan")
-                .len(),
-            MAX_PHYSICAL_PARTITIONS
-        );
-        assert!(matches!(
-            plan_partitions(&composite_batch(customers(33), vec![0; 33]), &identity_only),
-            Err(ScribeError::InvalidFrame)
-        ));
+        assert_partition_cap(identity);
 
         // Null, literal, type, and spec are each part of the identity.
         let with = |spec_id, value| {
@@ -770,41 +830,9 @@ mod tests {
 
         // The codec fails closed on truncation, trailing bytes, and an
         // unknown value tag.
-        let encoded = distinct[2].to_bytes();
-        assert!(PhysicalPartition::decode(&encoded[..encoded.len() - 1]).is_err());
-        assert!(PhysicalPartition::decode(&[encoded.as_slice(), &[0]].concat()).is_err());
-        let mut unknown = encoded.clone();
-        unknown[15] = 9;
-        assert!(matches!(
-            PhysicalPartition::decode(&unknown),
-            Err(PhysicalPartitionError::UnknownValueTag(9))
-        ));
+        assert_codec_fails_closed(&distinct[2].to_bytes());
 
         // Every identity survives a real WAL round trip onto its own cohort.
-        let temp_dir = tempfile::TempDir::new().expect("temp WAL directory");
-        let wal = crate::scribe::wal::WalWriter::new(
-            temp_dir.path(),
-            *uuid::Uuid::now_v7().as_bytes(),
-            1,
-            crate::scribe::wal::WalConfig::default(),
-        )
-        .expect("WAL writer");
-        let tenant = crate::test_support::tenant();
-        let table = TableRef::new(BifrostNamespace::Bifrost, "events");
-        let keys: Vec<SealKey> = distinct
-            .iter()
-            .map(|partition| SealKey::new(tenant, table.clone(), partition.clone()))
-            .collect();
-        for (index, key) in keys.iter().enumerate() {
-            let byte = u8::try_from(index).expect("fixture index fits u8");
-            wal.append_and_commit_for_replay_test(key, [byte; 16], &[byte])
-                .expect("append and commit");
-        }
-        let replayed = crate::scribe::replay::replay_wal_directory(temp_dir.path())
-            .expect("replay the WAL directory");
-        assert_eq!(replayed.len(), keys.len());
-        for key in &keys {
-            assert_eq!(replayed[&key.canonical_key()].seal_key, *key);
-        }
+        assert_wal_round_trip(&distinct);
     }
 }

@@ -14,7 +14,7 @@ use datafusion::physical_plan::metrics::{MetricValue, MetricsSet};
 
 /// One profile event's accumulated value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProfileValue {
+pub enum ProfileValue {
     /// Summed time, in nanoseconds.
     Nanoseconds(u64),
     /// Summed count.
@@ -41,7 +41,7 @@ impl ProfileValue {
     }
 
     /// Adds every additive metric of one operator under `<operator>.<metric>`.
-    pub(crate) fn fold(operator: &str, metrics: &MetricsSet, events: &mut BTreeMap<String, Self>) {
+    pub fn fold(operator: &str, metrics: &MetricsSet, events: &mut BTreeMap<String, Self>) {
         for metric in metrics.iter() {
             let value = metric.value();
             let Some(addition) = Self::of(value) else {
@@ -68,7 +68,7 @@ impl ProfileValue {
 
 /// The metric names one kind of profile is emitted under.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ProfileFamily {
+pub struct ProfileFamily {
     /// Counter of nanosecond events, labelled by `event`.
     nanoseconds: &'static str,
     /// Counter of count events, labelled by `event`.
@@ -82,7 +82,7 @@ pub(crate) struct ProfileFamily {
 
 impl ProfileFamily {
     /// Oracle query profiles, one per settled query attempt.
-    pub(crate) const ORACLE_QUERY: Self = Self {
+    pub const ORACLE_QUERY: Self = Self {
         nanoseconds: "oracle_query_profile_nanoseconds_total",
         counts: "oracle_query_profile_count_total",
         profiles: "oracle_query_profiles_total",
@@ -90,7 +90,7 @@ impl ProfileFamily {
     };
 
     /// Scribe write profiles, one per settled write request.
-    pub(crate) const SCRIBE_WRITE: Self = Self {
+    pub const SCRIBE_WRITE: Self = Self {
         nanoseconds: "scribe_write_profile_nanoseconds_total",
         counts: "scribe_write_profile_count_total",
         profiles: "scribe_write_profiles_total",
@@ -103,7 +103,7 @@ impl ProfileFamily {
     ///
     /// The events are rendered only when that DEBUG event is enabled, so a
     /// unit settled with DEBUG off pays for the counters alone.
-    pub(crate) fn emit(self, events: &BTreeMap<String, ProfileValue>) {
+    pub fn emit(self, events: &BTreeMap<String, ProfileValue>) {
         let render = tracing::enabled!(tracing::Level::DEBUG);
         let mut rendered = String::new();
         for (event, value) in events {

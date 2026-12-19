@@ -2692,6 +2692,33 @@ mod pg_tests {
         conn.commit().await.expect("commit the fixture control row");
     }
 
+    /// Recovers `stage` and returns its durable members' count and encoded
+    /// bytes, ready and claimed alike.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the stage does not recover.
+    async fn durable_member_totals(stage: &ScribeHotStage) -> (usize, u64) {
+        let durable = stage
+            .recover(&HashSet::new())
+            .await
+            .expect("durable members");
+        let durable = durable
+            .values()
+            .flat_map(|recovered| {
+                recovered
+                    .ready
+                    .iter()
+                    .chain(recovered.claims.iter().flat_map(|claim| &claim.members))
+            })
+            .collect::<Vec<_>>();
+        let bytes = durable
+            .iter()
+            .map(|member| member.encoded_bytes())
+            .sum::<u64>();
+        (durable.len(), bytes)
+    }
+
     /// Restoration publishes the recovered staged backlog before Scribe serves.
     ///
     /// Two members are claimed durably and two more stay ready. A replacement
@@ -2747,24 +2774,7 @@ mod pg_tests {
         .await;
         drop(runtime);
 
-        let durable = stage
-            .recover(&HashSet::new())
-            .await
-            .expect("durable members");
-        let durable = durable
-            .values()
-            .flat_map(|recovered| {
-                recovered
-                    .ready
-                    .iter()
-                    .chain(recovered.claims.iter().flat_map(|claim| &claim.members))
-            })
-            .collect::<Vec<_>>();
-        let durable_bytes = durable
-            .iter()
-            .map(|member| member.encoded_bytes())
-            .sum::<u64>();
-        let durable_members = durable.len();
+        let (durable_members, durable_bytes) = durable_member_totals(&stage).await;
         assert_eq!(durable_members, 4);
 
         let replacement = ScribeStagingRuntime::new(

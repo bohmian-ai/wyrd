@@ -14,9 +14,7 @@ use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::context::SessionConfig;
-use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
-use datafusion::logical_expr::Expr;
-use datafusion_proto::bytes::Serializeable as _;
+use datafusion::execution::{SessionState, TaskContext};
 
 use crate::resources::OracleExecution;
 
@@ -159,25 +157,19 @@ impl CatalogProviderList for QueryCatalogList {
 }
 
 /// The process-wide template; it holds no tables and never changes.
-static SHARED: LazyLock<OracleSessionTemplate> = LazyLock::new(|| {
-    let template = SessionStateBuilder::new().with_default_features().build();
-    OracleSessionTemplate {
-        functions: TaskContext::from(&template),
-        template,
-    }
+static SHARED: LazyLock<OracleSessionTemplate> = LazyLock::new(|| OracleSessionTemplate {
+    template: bifrost_storage::scan_sizing::default_session_state(),
 });
 
 /// A default-featured session state every Oracle session is cloned from.
 #[derive(Debug)]
 pub(crate) struct OracleSessionTemplate {
-    /// `DataFusion`'s default features, built once.
+    /// `DataFusion`'s default features, shared with wire-scope decoding and
+    /// built once per process in `bifrost-storage`.
     ///
     /// It is never wrapped in a context and never holds a table: its catalog
     /// list is replaced in every session built from it.
-    template: SessionState,
-    /// The template's function registry as a task context, the shape
-    /// `datafusion-proto` resolves a decoded expression's functions against.
-    functions: TaskContext,
+    template: &'static SessionState,
 }
 
 impl OracleSessionTemplate {
@@ -193,17 +185,6 @@ impl OracleSessionTemplate {
     #[must_use]
     pub(crate) fn session_id(&self) -> &str {
         self.template.session_id()
-    }
-
-    /// Decodes one `datafusion-proto` logical expression, resolving its
-    /// functions against Oracle's default registry.
-    ///
-    /// # Errors
-    ///
-    /// Returns the `DataFusion` error of malformed bytes or a function the
-    /// registry lacks.
-    pub(crate) fn decode_expr(&self, bytes: &[u8]) -> datafusion::error::Result<Expr> {
-        Expr::from_bytes_with_ctx(bytes, &self.functions)
     }
 
     /// Returns one Oracle session state under `config` with an empty immutable

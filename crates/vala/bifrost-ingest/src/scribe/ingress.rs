@@ -711,20 +711,12 @@ impl ScribeImpl {
             binding,
             reservation,
         } = self.admit_transport_frame(&mut frame).await?;
-        let retry_only = if verify {
-            retry_only.or(frame.table_version)
-        } else {
-            retry_only
-        };
+        let retry_only = retry_only.or(frame.table_version.filter(|_| verify));
         admission.done();
         let decode = profile.decode.timer();
         let tenant = frame.principal.tenant_id;
         let builtin_definition = Self::builtin_definition(&frame.table);
-        let request_id = uuid::Uuid::parse_str(frame.request_id.as_str()).map_err(|error| {
-            ScribeError::Internal {
-                detail: format!("Scribe request identity is not a UUID: {error}"),
-            }
-        })?;
+        let request_id = request_uuid(&frame.request_id)?;
         let series = super::series_index::SeriesFrame::for_points(&frame);
         let rows = match self
             .prepare_admitted_rows(
@@ -775,10 +767,80 @@ impl ScribeImpl {
             Err(error) if is_contract_refusal(&error) => return Ok(Dispatched::Refused(error)),
             prepared => prepared?,
         };
-        let mut duplicate_rows = self.shards.committed_duplicate_rows(&prepared);
+        let duplicate_rows = self
+            .duplicate_or_charge(&mut prepared, retry_only, retained)
+            .await?;
+        preprocess.done();
+        if let Some(rows) = duplicate_rows {
+            // An honest retry of a fenced, visible batch: answer it now. The
+            // append and its reservations drop here, and nothing is rewritten.
+            drop(prepared);
+            return Ok(answer_retry(
+                frame.batch_id,
+                rows,
+                receipt_micros,
+                append_started,
+            ));
+        }
+        if let Some(series) = series {
+            self.admit_series_first(series, &prepared).await?;
+        }
+        let completion = self.send_and_await_durable(prepared, durable_rx).await?;
+        Ok(answer_durable(
+            completion,
+            frame.batch_id,
+            receipt_micros,
+            append_started,
+            &profile,
+        ))
+    }
+
+    /// Queues `prepared` on its shard and waits for its durable completion:
+    /// the WAL fsync and the batch fence commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shard queue's refusal, recorded as a `queue` rejection, the
+    /// shard's durable failure, and an internal error when the shard owner
+    /// drops the completion.
+    async fn send_and_await_durable(
+        &self,
+        prepared: PreparedAppend,
+        durable_rx: tokio::sync::oneshot::Receiver<
+            Result<super::preprocess::DurableCompletion, ScribeError>,
+        >,
+    ) -> Result<super::preprocess::DurableCompletion, ScribeError> {
+        self.shards
+            .try_send(prepared)
+            .inspect_err(|_| super::record_scribe_rejection("queue"))?;
+        durable_rx.await.map_err(|_| ScribeError::Internal {
+            detail: "shard owner dropped durable batch completion".to_owned(),
+        })?
+    }
+
+    /// Returns the rows of `prepared` when it is a retry of an accepted batch,
+    /// or charges a new batch's prepared bytes and returns `None`.
+    ///
+    /// A batch the committed index holds is a duplicate. A `retry_only` batch
+    /// the index no longer holds is answered from its durable fence, or
+    /// refused as a table-version conflict. A new batch is charged before
+    /// dispatch, with a `retained` source charged for every allocation the
+    /// prepared slices do not alias.
+    ///
+    /// # Errors
+    ///
+    /// Returns the table-version conflict of an unaccepted `retry_only` batch,
+    /// a failed fence read, and a failed memory charge.
+    async fn duplicate_or_charge(
+        &self,
+        prepared: &mut PreparedAppend,
+        retry_only: Option<TableVersion>,
+        retained: Option<&mut RetainedSource>,
+    ) -> Result<Option<u64>, ScribeError> {
+        let mut duplicate_rows = self.shards.committed_duplicate_rows(prepared);
         if let (None, Some(current)) = (duplicate_rows, retry_only) {
             duplicate_rows = Some(
-                self.accepted_retry_rows(&prepared)
+                self.accepted_retry_rows(prepared)
                     .await?
                     .ok_or_else(|| table_version_conflict(&prepared.table, current))?,
             );
@@ -786,52 +848,15 @@ impl ScribeImpl {
         if duplicate_rows.is_none() {
             match retained {
                 Some(retained) => {
-                    let bytes = retained.unshared_bytes(&prepared);
-                    retained.memory = self.charge_prepared(&mut prepared, bytes)?;
+                    let bytes = retained.unshared_bytes(prepared);
+                    retained.memory = self.charge_prepared(prepared, bytes)?;
                 }
                 None => {
-                    self.charge_prepared(&mut prepared, 0)?;
+                    self.charge_prepared(prepared, 0)?;
                 }
             }
         }
-        preprocess.done();
-        if let Some(rows) = duplicate_rows {
-            // An honest retry of a fenced, visible batch: answer it now. The
-            // append and its reservations drop here, and nothing is rewritten.
-            drop(prepared);
-            metrics::histogram!("bifrost_scribe_ack_seconds")
-                .record(append_started.elapsed().as_secs_f64());
-            return Ok(Dispatched::Admitted(FrameAdmission {
-                batch_id: frame.batch_id,
-                rows_accepted: rows,
-                receipt_micros,
-                first_commit: false,
-            }));
-        }
-        if let Some(series) = series {
-            self.admit_series_first(series, &prepared).await?;
-        }
-        self.shards
-            .try_send(prepared)
-            .inspect_err(|_| super::record_scribe_rejection("queue"))?;
-        let completion = durable_rx.await.map_err(|_| ScribeError::Internal {
-            detail: "shard owner dropped durable batch completion".to_owned(),
-        })??;
-        if let Some(accepted) = completion.accepted_under {
-            return Ok(Dispatched::AcceptedUnder(accepted));
-        }
-        let elapsed = append_started.elapsed();
-        // A benchmark keeps this acknowledgement as the write timing alone.
-        if !wyrd_benchmark::enabled() {
-            metrics::histogram!("bifrost_scribe_ack_seconds").record(elapsed.as_secs_f64());
-        }
-        profile.record_timing(elapsed, completion.sent.elapsed());
-        Ok(Dispatched::Admitted(FrameAdmission {
-            batch_id: frame.batch_id,
-            rows_accepted: completion.rows,
-            receipt_micros,
-            first_commit: completion.first_commit,
-        }))
+        Ok(duplicate_rows)
     }
 
     /// Rows of `append` when its durable fence accepted exactly this batch
@@ -1214,6 +1239,63 @@ fn unclaimed_retry(frame: &ScribeIngressFrame) -> ScribeIngressFrame {
             }
         },
     }
+}
+
+/// Answers a dispatched append from its durable completion: a batch another
+/// table version already spent is answered as accepted under that version;
+/// otherwise the admission is acknowledged and its latency since
+/// `append_started` recorded.
+fn answer_durable(
+    completion: super::preprocess::DurableCompletion,
+    batch_id: uuid::Uuid,
+    receipt_micros: i64,
+    append_started: Instant,
+    profile: &WriteProfile,
+) -> Dispatched {
+    if let Some(accepted) = completion.accepted_under {
+        return Dispatched::AcceptedUnder(accepted);
+    }
+    let elapsed = append_started.elapsed();
+    // A benchmark keeps this acknowledgement as the write timing alone.
+    if !wyrd_benchmark::enabled() {
+        metrics::histogram!("bifrost_scribe_ack_seconds").record(elapsed.as_secs_f64());
+    }
+    profile.record_timing(elapsed, completion.sent.elapsed());
+    Dispatched::Admitted(FrameAdmission {
+        batch_id,
+        rows_accepted: completion.rows,
+        receipt_micros,
+        first_commit: completion.first_commit,
+    })
+}
+
+/// Answers an honest retry of a fenced, visible batch with its accepted rows,
+/// recording the acknowledgement latency since `append_started`.
+fn answer_retry(
+    batch_id: uuid::Uuid,
+    rows: u64,
+    receipt_micros: i64,
+    append_started: Instant,
+) -> Dispatched {
+    metrics::histogram!("bifrost_scribe_ack_seconds")
+        .record(append_started.elapsed().as_secs_f64());
+    Dispatched::Admitted(FrameAdmission {
+        batch_id,
+        rows_accepted: rows,
+        receipt_micros,
+        first_commit: false,
+    })
+}
+
+/// Parses a frame's request identity as the UUID the append carries.
+///
+/// # Errors
+///
+/// Returns [`ScribeError::Internal`] when the identity is not a UUID.
+fn request_uuid(request_id: &wyrd_spec::request_id::RequestId) -> Result<uuid::Uuid, ScribeError> {
+    uuid::Uuid::parse_str(request_id.as_str()).map_err(|error| ScribeError::Internal {
+        detail: format!("Scribe request identity is not a UUID: {error}"),
+    })
 }
 
 /// The typed refusal for a frame whose table version is not the table's

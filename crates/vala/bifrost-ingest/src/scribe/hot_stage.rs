@@ -1226,51 +1226,8 @@ impl ScribeHotStage {
         reconciled: &HashSet<String>,
         recovered: &mut HashMap<ScribeAssemblyKey, RecoveredKey>,
     ) -> Result<(), HotStageError> {
-        let mut claims = Vec::new();
-        let mut scans = HashMap::new();
-        let mut entries = tokio::fs::read_dir(directory)
-            .await
-            .map_err(stage_io("open a staged key directory"))?;
-        while let Some(entry) = entries
-            .next_entry()
-            .await
-            .map_err(stage_io("read a staged key directory"))?
-        {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if is_directory(&entry).await? {
-                if name.ends_with(PENDING_MEMBER_SUFFIX) {
-                    remove_directory(&path).await?;
-                    continue;
-                }
-                let member = parse_member_directory(&name)?;
-                scans.insert(member, (path.clone(), scan_member_blocking(path).await?));
-            } else if name.ends_with(CLAIM_TEMPORARY_SUFFIX) {
-                remove_file(&path).await?;
-            } else if name.starts_with(CLAIM_RECORD_PREFIX) && name.ends_with(CLAIM_RECORD_SUFFIX) {
-                claims.push(read_claim_record(&path).await?);
-            } else {
-                return Err(HotStageError::Invalid {
-                    name,
-                    detail: "the staged key directory holds an unknown file".to_owned(),
-                });
-            }
-        }
-        let mut owner = HashMap::new();
-        for record in &claims {
-            for member in record.members() {
-                if owner.insert(member, record.claim_id.clone()).is_some() {
-                    return Err(HotStageError::Invalid {
-                        name: format!("{CLAIM_RECORD_PREFIX}{}", record.claim_id),
-                        detail: format!(
-                            "member {}-{} is named by two claims",
-                            member.shard(),
-                            member.generation()
-                        ),
-                    });
-                }
-            }
-        }
+        let (claims, mut scans) = read_key_directory(directory).await?;
+        let owner = claim_owners(&claims)?;
         let mut retired = Vec::new();
         let mut published_direct = Vec::new();
         let mut direct_floors = Vec::new();
@@ -1327,47 +1284,7 @@ impl ScribeHotStage {
             }
             kept.claims.push(RecoveredClaim { claim, members });
         }
-        // A generation encodes while its predecessor still stages and only
-        // registers once that predecessor did, so a complete member can sit
-        // behind a torn one on its shard. Neither registered, so the WAL still
-        // holds both; keeping the later one would fold a watermark past the
-        // torn one's rows and replay would skip them.
-        let mut torn_floor: HashMap<u16, u64> = HashMap::new();
-        let torn = scans
-            .iter()
-            .filter(|(member, (_, scan))| {
-                !owner.contains_key(*member) && matches!(scan, MemberScan::Torn { .. })
-            })
-            .map(|(member, _)| *member);
-        for member in torn.chain(direct_floors) {
-            let floor = torn_floor.entry(member.shard()).or_insert(u64::MAX);
-            *floor = (*floor).min(member.generation());
-        }
-        let behind_torn = |member: &StagedMemberId| {
-            torn_floor
-                .get(&member.shard())
-                .is_some_and(|floor| member.generation() > *floor)
-        };
-        let mut retiring = Vec::new();
-        let mut discarded = Vec::new();
-        for (member, (path, scan)) in scans {
-            match (owner.contains_key(&member), scan) {
-                (false, MemberScan::Complete(_)) if behind_torn(&member) => {
-                    discarded.push((member, path));
-                }
-                (false, MemberScan::Complete(staged)) => kept.ready.push(staged),
-                (false, MemberScan::Torn { .. }) => discarded.push((member, path)),
-                (true, scan) => {
-                    retiring.extend(scan.facts());
-                    discarded.push((member, path));
-                }
-            }
-        }
-        // Latest generation first: a crash partway through must never leave a
-        // later member without the torn floor that discarded it.
-        discarded.sort_unstable_by_key(|(member, _)| {
-            std::cmp::Reverse((member.shard(), member.generation()))
-        });
+        let (retiring, discarded) = partition_member_scans(scans, &owner, direct_floors, &mut kept);
         let key = self.key_of(directory, &kept)?;
         if let Some(key) = &key {
             // The fold below lets replay skip the kept members' rows, so their
@@ -1446,6 +1363,144 @@ impl MemberScan {
             Self::Torn { facts } => facts,
         }
     }
+}
+
+/// Every member directory a staged key directory holds, scanned, keyed by
+/// member: its path and what the scan found.
+type MemberScans = HashMap<StagedMemberId, (PathBuf, MemberScan)>;
+
+/// A key directory's member scans once sorted: the facts claimed members
+/// retire, and the member directories to discard in removal order.
+type SortedMemberScans = (
+    Vec<(ScribeAssemblyKey, StagedMemberFacts)>,
+    Vec<(StagedMemberId, PathBuf)>,
+);
+
+/// Reads one staged key directory: its claim records and a scan of every
+/// member directory, removing pending member directories and temporary claim
+/// files as it goes.
+///
+/// # Errors
+///
+/// Returns [`HotStageError::Io`] when the directory cannot be read or a
+/// leftover cannot be removed, and [`HotStageError::Invalid`] when it holds a
+/// file the staging layout does not name or a member directory or claim record
+/// that does not parse.
+async fn read_key_directory(
+    directory: &Path,
+) -> Result<(Vec<ClaimRecord>, MemberScans), HotStageError> {
+    let mut claims = Vec::new();
+    let mut scans = HashMap::new();
+    let mut entries = tokio::fs::read_dir(directory)
+        .await
+        .map_err(stage_io("open a staged key directory"))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(stage_io("read a staged key directory"))?
+    {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_directory(&entry).await? {
+            if name.ends_with(PENDING_MEMBER_SUFFIX) {
+                remove_directory(&path).await?;
+                continue;
+            }
+            let member = parse_member_directory(&name)?;
+            scans.insert(member, (path.clone(), scan_member_blocking(path).await?));
+        } else if name.ends_with(CLAIM_TEMPORARY_SUFFIX) {
+            remove_file(&path).await?;
+        } else if name.starts_with(CLAIM_RECORD_PREFIX) && name.ends_with(CLAIM_RECORD_SUFFIX) {
+            claims.push(read_claim_record(&path).await?);
+        } else {
+            return Err(HotStageError::Invalid {
+                name,
+                detail: "the staged key directory holds an unknown file".to_owned(),
+            });
+        }
+    }
+    Ok((claims, scans))
+}
+
+/// Maps every member a claim names to the one claim naming it.
+///
+/// # Errors
+///
+/// Returns [`HotStageError::Invalid`] when two claims name the same member.
+fn claim_owners(claims: &[ClaimRecord]) -> Result<HashMap<StagedMemberId, String>, HotStageError> {
+    let mut owner = HashMap::new();
+    for record in claims {
+        for member in record.members() {
+            if owner.insert(member, record.claim_id.clone()).is_some() {
+                return Err(HotStageError::Invalid {
+                    name: format!("{CLAIM_RECORD_PREFIX}{}", record.claim_id),
+                    detail: format!(
+                        "member {}-{} is named by two claims",
+                        member.shard(),
+                        member.generation()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(owner)
+}
+
+/// Sorts a key directory's member scans into kept, retiring, and discarded
+/// members.
+///
+/// Unclaimed complete members are kept in `kept.ready` unless they sit
+/// behind a torn member or a direct claim's floor on their shard; claimed
+/// members retire their facts. The returned discarded members are ordered
+/// latest generation first, the order they must be removed in.
+fn partition_member_scans(
+    scans: MemberScans,
+    owner: &HashMap<StagedMemberId, String>,
+    direct_floors: Vec<StagedMemberId>,
+    kept: &mut RecoveredKey,
+) -> SortedMemberScans {
+    // A generation encodes while its predecessor still stages and only
+    // registers once that predecessor did, so a complete member can sit
+    // behind a torn one on its shard. Neither registered, so the WAL still
+    // holds both; keeping the later one would fold a watermark past the
+    // torn one's rows and replay would skip them.
+    let mut torn_floor: HashMap<u16, u64> = HashMap::new();
+    let torn = scans
+        .iter()
+        .filter(|(member, (_, scan))| {
+            !owner.contains_key(*member) && matches!(scan, MemberScan::Torn { .. })
+        })
+        .map(|(member, _)| *member);
+    for member in torn.chain(direct_floors) {
+        let floor = torn_floor.entry(member.shard()).or_insert(u64::MAX);
+        *floor = (*floor).min(member.generation());
+    }
+    let behind_torn = |member: &StagedMemberId| {
+        torn_floor
+            .get(&member.shard())
+            .is_some_and(|floor| member.generation() > *floor)
+    };
+    let mut retiring = Vec::new();
+    let mut discarded = Vec::new();
+    for (member, (path, scan)) in scans {
+        match (owner.contains_key(&member), scan) {
+            (false, MemberScan::Complete(_)) if behind_torn(&member) => {
+                discarded.push((member, path));
+            }
+            (false, MemberScan::Complete(staged)) => kept.ready.push(staged),
+            (false, MemberScan::Torn { .. }) => discarded.push((member, path)),
+            (true, scan) => {
+                retiring.extend(scan.facts());
+                discarded.push((member, path));
+            }
+        }
+    }
+    // Latest generation first: a crash partway through must never leave a
+    // later member without the torn floor that discarded it.
+    discarded.sort_unstable_by_key(|(member, _)| {
+        std::cmp::Reverse((member.shard(), member.generation()))
+    });
+    (retiring, discarded)
 }
 
 /// Scans one member directory off the async runtime.

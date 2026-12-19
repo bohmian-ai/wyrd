@@ -191,7 +191,7 @@ pub async fn acquire_on_boot(
             detail: "stream identity exists only for the Scribe role".to_owned(),
         });
     }
-    let registry = crate::cluster::ClusterRegistry::new(
+    let registry = bifrost_storage::cluster::ClusterRegistry::new(
         postgres.clone(),
         wyrd_spec::vala::api::NodeId::new(node_id.as_uuid()),
     );

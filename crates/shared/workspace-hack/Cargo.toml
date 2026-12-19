@@ -63,7 +63,6 @@ datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/d
 datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825", default-features = false, features = ["proto", "recursive_protection"] }
 datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825", features = ["proto"] }
 datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825", default-features = false, features = ["proto"] }
-datafusion-proto = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["serde", "use_std"] }
@@ -231,7 +230,6 @@ datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/d
 datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825", default-features = false, features = ["proto", "recursive_protection"] }
 datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825", features = ["proto"] }
 datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825", default-features = false, features = ["proto"] }
-datafusion-proto = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["serde", "use_std"] }

@@ -83,7 +83,7 @@ pub(crate) const LIVE_ROWS_EXAMINED_TOTAL: &str = "bifrost_scribe_live_rows_exam
 /// read from storage.
 pub(crate) const LIVE_BYTES_EXAMINED_TOTAL: &str = "bifrost_scribe_live_bytes_examined_total";
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Rows and bytes [`record_live_scan`] counted on this thread, mirrored
     /// for tests: per thread, so one test's reads never count another's.
@@ -95,7 +95,7 @@ thread_local! {
 /// [`LIVE_ROWS_EXAMINED_TOTAL`] and [`LIVE_BYTES_EXAMINED_TOTAL`], only while
 /// benchmarking.
 pub(crate) fn record_live_scan(rows: u64, bytes: u64) {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     {
         LIVE_SCAN.with(|counted| {
             let (counted_rows, counted_bytes) = counted.get();

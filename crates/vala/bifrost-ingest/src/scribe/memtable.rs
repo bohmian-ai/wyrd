@@ -16,12 +16,11 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
 use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
-use datafusion::functions_aggregate::min_max::{MaxAccumulator, MinAccumulator};
-use datafusion::logical_expr::Accumulator as _;
 use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 
 use crate::contracts::ScribeError;
+use crate::scan_sizing::batch_statistics;
 use crate::scribe::seal_key::SealKey;
 use crate::scribe::wal::ScribeAppendMeta;
 use crate::tables::fields::PARQUET_FIELD_ID;
@@ -2131,7 +2130,7 @@ impl CapturedRead {
 /// however many reads share them, and only what a read allocated for its
 /// query is reserved from that query's pool.
 #[derive(Debug, Default)]
-pub(crate) struct LiveReadOwners {
+pub struct LiveReadOwners {
     /// Charges of the captured generations the batches share buffers with.
     pub(crate) _sources: Vec<Arc<crate::scribe::memory::RetainedArrowCharge>>,
     /// The querying session's reservation of the buffers the read allocated
@@ -2380,6 +2379,85 @@ impl ReadableSource {
             .fold(0_u64, u64::saturating_add)
     }
 
+    /// Returns which batches `pruning` may match by their recorded bounds,
+    /// read through the projection to `schema`, in batch order.
+    fn keep_recorded(
+        &self,
+        pruning: &crate::scan_sizing::BatchPruning,
+        schema: &SchemaRef,
+        kept: &[Option<usize>],
+    ) -> Vec<bool> {
+        let unknown = Arc::new(Statistics::new_unknown(&self.schema));
+        let recorded = self
+            .runs
+            .iter()
+            .flat_map(|run| (0..run.batches.len()).map(|index| run.statistics.get(index)))
+            .map(|bounds| Arc::clone(bounds.unwrap_or(&unknown)))
+            .collect();
+        pruning.keep_with(&RecordedBounds {
+            recorded: datafusion::common::pruning::PrunableStatistics::new(
+                recorded,
+                Arc::clone(&self.schema),
+            ),
+            projected: schema,
+            source: &self.schema,
+            kept,
+        })
+    }
+
+    /// Returns every batch's bounds read through one projection, in batch
+    /// order.
+    ///
+    /// A batch `recorded` already rules out gets unknown bounds; a `whole`
+    /// projection shares each batch's recorded bounds; otherwise a column
+    /// `kept` from its source keeps that source column's bounds and every
+    /// other column's are unknown.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `recorded` or a batch's statistics are not index-aligned
+    /// with this memtable's batches and source columns, an invariant every
+    /// append and replay preserves.
+    fn projected_statistics(
+        &self,
+        schema: &SchemaRef,
+        kept: &[Option<usize>],
+        whole: bool,
+        recorded: Option<&[bool]>,
+        pruned: &Arc<Statistics>,
+    ) -> Vec<Arc<Statistics>> {
+        self.runs
+            .iter()
+            .flat_map(|run| (0..run.batches.len()).map(|index| run.statistics.get(index)))
+            .enumerate()
+            .map(|(index, bounds)| {
+                if recorded.is_some_and(|keep| !keep[index]) {
+                    return Arc::clone(pruned);
+                }
+                match bounds {
+                    Some(bounds) if whole => Arc::clone(bounds),
+                    Some(bounds) => {
+                        #[cfg(test)]
+                        PROJECTED_BOUNDS.with(|built| built.set(built.get() + 1));
+                        Arc::new(Statistics {
+                            num_rows: bounds.num_rows,
+                            total_byte_size: Precision::Absent,
+                            column_statistics: kept
+                                .iter()
+                                .map(|column| {
+                                    column.map_or_else(ColumnStatistics::new_unknown, |column| {
+                                        bounds.column_statistics[column].clone()
+                                    })
+                                })
+                                .collect(),
+                        })
+                    }
+                    None => Arc::new(Statistics::new_unknown(schema)),
+                }
+            })
+            .collect()
+    }
+
     /// Retains each captured batch `pruning` keeps for a read of `required`,
     /// appending one [`LiveBatch`] per kept batch to `output` with its bounds
     /// projected like its columns, and evaluating none of its rows: each
@@ -2442,56 +2520,10 @@ impl ReadableSource {
         // Prune first on each batch's recorded bounds, read through the
         // projection, so only a batch the predicate may match pays for its
         // projected bounds below.
-        let recorded = pruning.map(|pruning| {
-            let unknown = Arc::new(Statistics::new_unknown(&self.schema));
-            let recorded = self
-                .runs
-                .iter()
-                .flat_map(|run| (0..run.batches.len()).map(|index| run.statistics.get(index)))
-                .map(|bounds| Arc::clone(bounds.unwrap_or(&unknown)))
-                .collect();
-            pruning.keep_with(&RecordedBounds {
-                recorded: datafusion::common::pruning::PrunableStatistics::new(
-                    recorded,
-                    Arc::clone(&self.schema),
-                ),
-                projected: &schema,
-                source: &self.schema,
-                kept: &kept,
-            })
-        });
+        let recorded = pruning.map(|pruning| self.keep_recorded(pruning, &schema, &kept));
         let pruned = Arc::new(Statistics::new_unknown(&schema));
-        let mut statistics: Vec<Arc<Statistics>> = self
-            .runs
-            .iter()
-            .flat_map(|run| (0..run.batches.len()).map(|index| run.statistics.get(index)))
-            .enumerate()
-            .map(|(index, bounds)| {
-                if recorded.as_ref().is_some_and(|keep| !keep[index]) {
-                    return Arc::clone(&pruned);
-                }
-                match bounds {
-                    Some(bounds) if whole => Arc::clone(bounds),
-                    Some(bounds) => {
-                        #[cfg(test)]
-                        PROJECTED_BOUNDS.with(|built| built.set(built.get() + 1));
-                        Arc::new(Statistics {
-                            num_rows: bounds.num_rows,
-                            total_byte_size: Precision::Absent,
-                            column_statistics: kept
-                                .iter()
-                                .map(|column| {
-                                    column.map_or_else(ColumnStatistics::new_unknown, |column| {
-                                        bounds.column_statistics[column].clone()
-                                    })
-                                })
-                                .collect(),
-                        })
-                    }
-                    None => Arc::new(Statistics::new_unknown(&schema)),
-                }
-            })
-            .collect();
+        let mut statistics =
+            self.projected_statistics(&schema, &kept, whole, recorded.as_deref(), &pruned);
         let keep = pruning.zip(recorded).map(|(pruning, keep)| {
             if self.bound_identities(pruning, &schema, &kept, &keep, &mut statistics) {
                 pruning
@@ -2657,7 +2689,7 @@ impl ReadableSource {
         let Some(source) = source else {
             return Ok(Arc::clone(stored));
         };
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if stored.data_type() != self.schema.field(*source).data_type() {
             VARIANT_RECONSTRUCTIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
@@ -2710,7 +2742,7 @@ impl ReadableSource {
 
 /// Shredded Variant columns this process's live reads have reconstructed into
 /// their logical storage, across every read.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 static VARIANT_RECONSTRUCTIONS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -2720,7 +2752,7 @@ static VARIANT_RECONSTRUCTIONS: std::sync::atomic::AtomicUsize =
 /// A read that serves a covered path from typed leaves adds nothing, so a
 /// journey can tell leaf execution from a whole-root reconstruction that
 /// happens to return the same answer.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn variant_reconstructions_for_test() -> usize {
     VARIANT_RECONSTRUCTIONS.load(std::sync::atomic::Ordering::Acquire)
@@ -2729,7 +2761,7 @@ pub fn variant_reconstructions_for_test() -> usize {
 /// Returns the rows and decoded bytes of the captured batches live reads on
 /// this thread examined, as [`crate::scribe::profile::record_live_scan`]
 /// counts them.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn live_scan_for_test() -> (u64, u64) {
     crate::scribe::profile::LIVE_SCAN.with(std::cell::Cell::get)
@@ -2744,11 +2776,11 @@ pub fn live_scan_for_test() -> (u64, u64) {
 /// reads never reaches the output, and an empty `outputs` returns each kept
 /// batch's row count with no column.
 #[derive(Debug, Clone)]
-pub(crate) struct ReadRequirements {
+pub struct ReadRequirements {
     /// Predicate every returned row satisfies, or `None` to keep every row.
-    pub(crate) filter: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+    pub filter: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
     /// Expressions the read returns, in order, under their aliases.
-    pub(crate) outputs: datafusion::physical_expr::projection::ProjectionExprs,
+    pub outputs: datafusion::physical_expr::projection::ProjectionExprs,
 }
 
 impl ReadRequirements {
@@ -2858,12 +2890,6 @@ impl AdaptedRequirements {
         column: impl Fn(&RecordBatch, usize) -> Result<arrow::array::ArrayRef, ScribeError>,
         hold: impl Fn(&[RecordBatch]) -> Result<(), ScribeError>,
     ) -> Result<Option<(RecordBatch, Arc<Statistics>)>, ScribeError> {
-        let internal = |error: datafusion::error::DataFusionError| ScribeError::Internal {
-            detail: format!("live-tail requirement evaluation failed: {error}"),
-        };
-        let arrow_internal = |error: arrow::error::ArrowError| ScribeError::Internal {
-            detail: format!("live-tail requirement evaluation failed: {error}"),
-        };
         let mask = |expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
                     batch: &RecordBatch| {
             expr.evaluate(batch)
@@ -2882,17 +2908,17 @@ impl AdaptedRequirements {
             } else {
                 let rows = logical(&physical)?;
                 hold(&[physical.clone(), rows.clone()])?;
-                let kept = mask(filter, &rows).map_err(internal)?;
+                let kept = mask(filter, &rows).map_err(requirement_failed)?;
                 restored = Some(rows);
                 kept
             };
             let rows = physical.num_rows();
-            physical =
-                arrow::compute::filter_record_batch(&physical, &kept).map_err(arrow_internal)?;
+            physical = arrow::compute::filter_record_batch(&physical, &kept)
+                .map_err(requirement_failed)?;
             restored = restored
                 .map(|rows| arrow::compute::filter_record_batch(&rows, &kept))
                 .transpose()
-                .map_err(arrow_internal)?;
+                .map_err(requirement_failed)?;
             hold(
                 &[Some(physical.clone()), restored.clone()]
                     .into_iter()
@@ -2945,19 +2971,19 @@ impl AdaptedRequirements {
                     .expr
                     .evaluate(rows_batch)
                     .and_then(|value| value.into_array(rows))
-                    .map_err(internal)?,
+                    .map_err(requirement_failed)?,
             );
         }
         let statistics = requirements
             .outputs
             .project_statistics(statistics, &self.schema)
-            .map_err(internal)?;
+            .map_err(requirement_failed)?;
         let batch = RecordBatch::try_new_with_options(
             Arc::clone(&self.schema),
             columns,
             &arrow::array::RecordBatchOptions::new().with_row_count(Some(rows)),
         )
-        .map_err(arrow_internal)?;
+        .map_err(requirement_failed)?;
         Ok(Some((batch, Arc::new(statistics))))
     }
 }
@@ -3027,9 +3053,7 @@ impl PreparedSource {
                 .outputs
                 .project_statistics(bounds, &adapted.schema)
                 .map(Arc::new)
-                .map_err(|error| ScribeError::Internal {
-                    detail: format!("live-tail requirement evaluation failed: {error}"),
-                });
+                .map_err(requirement_failed);
         }
         Ok(if self.predicate.is_some() && self.shredded(batch) {
             Arc::new(Statistics::clone(bounds).to_inexact())
@@ -3088,9 +3112,6 @@ impl PreparedSource {
             );
         }
         let batch = &appends.batches[ats[0]];
-        let refused = |error: datafusion::error::DataFusionError| ScribeError::Internal {
-            detail: format!("live-tail query memory refused: {error}"),
-        };
         // Every batch the output keeps derives from the source columns the
         // projection reads, so only their allocations can be shared with it;
         // they are collected once for every charge against these batches.
@@ -3123,7 +3144,7 @@ impl PreparedSource {
                     std::slice::from_ref(&physical),
                     captured.clone(),
                 ))
-                .map_err(refused)?;
+                .map_err(query_memory_refused)?;
             // `joined` charges the concatenation, so a batch held below
             // shares its allocations as it shares the captured ones.
             let mut held = captured.clone();
@@ -3139,7 +3160,7 @@ impl PreparedSource {
                     batches,
                     held.clone(),
                 ))
-                .map_err(refused)
+                .map_err(query_memory_refused)
         };
         let batch = if let Some((requirements, adapted)) = &self.requirements {
             let Some((batch, evaluated)) = adapted.evaluate(
@@ -3184,7 +3205,7 @@ impl PreparedSource {
                 std::slice::from_ref(&batch),
                 captured,
             ))
-            .map_err(refused)?;
+            .map_err(query_memory_refused)?;
         Ok(Some((batch, statistics)))
     }
 }
@@ -3196,7 +3217,7 @@ impl PreparedSource {
 /// until [`Self::evaluate`] runs, and each evaluation works from the exact
 /// captured snapshot, never from the memtable's current state.
 #[derive(Debug, Clone)]
-pub(crate) struct LiveBatch {
+pub struct LiveBatch {
     /// The prepared read of the source holding the batch.
     source: Arc<PreparedSource>,
     /// The append run holding the batch.
@@ -3212,12 +3233,12 @@ pub(crate) struct LiveBatch {
 impl LiveBatch {
     /// Returns the bounds of the rows [`Self::evaluate`] emits, column for
     /// column with its output; inexact when evaluation may drop rows.
-    pub(crate) fn statistics(&self) -> &Arc<Statistics> {
+    pub fn statistics(&self) -> &Arc<Statistics> {
         &self.statistics
     }
 
     /// Returns the rows the captured batch holds before evaluation.
-    pub(crate) fn rows(&self) -> usize {
+    pub fn rows(&self) -> usize {
         self.source.source.runs[self.run].batches[self.at].num_rows()
     }
 
@@ -3225,7 +3246,7 @@ impl LiveBatch {
     /// this batch: both are batches of one prepared read and append run, and
     /// both store the read's columns in its physical layout, so their
     /// physical projections concatenate.
-    pub(crate) fn joins(&self, other: &Self) -> bool {
+    pub fn joins(&self, other: &Self) -> bool {
         let stores_like = |batch: &Self| {
             stores_like(
                 &self.source.source.runs[batch.run].batches[batch.at],
@@ -3249,7 +3270,7 @@ impl LiveBatch {
     /// Returns an internal error when one of several batches does not join
     /// the first, or
     /// [`Self::evaluate`]'s error.
-    pub(crate) fn evaluate_joined(batches: &[Self]) -> Result<Option<RecordBatch>, ScribeError> {
+    pub fn evaluate_joined(batches: &[Self]) -> Result<Option<RecordBatch>, ScribeError> {
         let Some(first) = batches.first() else {
             return Ok(None);
         };
@@ -3273,7 +3294,7 @@ impl LiveBatch {
     /// Returns an internal error when evaluation fails or the query's pool
     /// refuses what it allocates (see [`PreparedSource::evaluate`]).
     #[cfg(test)]
-    pub(crate) fn evaluate(&self) -> Result<Option<RecordBatch>, ScribeError> {
+    pub fn evaluate(&self) -> Result<Option<RecordBatch>, ScribeError> {
         Ok(self
             .source
             .evaluate(self.run, &[self.at], Arc::clone(&self.bounds))?
@@ -3287,7 +3308,7 @@ impl LiveBatch {
     ///
     /// Returns [`Self::evaluate`]'s error.
     #[cfg(test)]
-    pub(crate) fn readable(&self) -> Result<Option<ReadableBatch>, ScribeError> {
+    pub fn readable(&self) -> Result<Option<ReadableBatch>, ScribeError> {
         let source = &self.source.source;
         Ok(self
             .source
@@ -3299,6 +3320,20 @@ impl LiveBatch {
                 statistics,
                 generation: source.generation,
             }))
+    }
+}
+
+/// The internal error of a live read's requirement evaluation failing.
+fn requirement_failed(error: impl std::fmt::Display) -> ScribeError {
+    ScribeError::Internal {
+        detail: format!("live-tail requirement evaluation failed: {error}"),
+    }
+}
+
+/// The internal error of a live read's query memory pool refusing a charge.
+fn query_memory_refused(error: datafusion::error::DataFusionError) -> ScribeError {
+    ScribeError::Internal {
+        detail: format!("live-tail query memory refused: {error}"),
     }
 }
 
@@ -3404,53 +3439,6 @@ fn stores_like(
                     && stored.metadata() == field.metadata()
             })
         })
-}
-
-/// Computes one append batch's exact row count, every column's byte size,
-/// and primitive-column bounds.
-///
-/// This is the one producer of memtable batch statistics, at append and at
-/// replay; projection and the follower carry them unchanged.
-///
-/// Each column's byte size is its Arrow data, sliced to the batch, as
-/// [`arrow::array::ArrayData::get_slice_memory_size`] counts it: the decoded
-/// bytes a scan of that column reads, independent of how many columns share
-/// one received allocation. Recorded once here, it lets
-/// [`crate::scan_sizing::ScanSizer::batch_bytes`] size every query by adding
-/// numbers. A size Arrow cannot compute stays unknown, which sizing counts
-/// as a fallback.
-///
-/// Only primitive columns (integers, floats, decimals, dates, times,
-/// timestamps) get a minimum and maximum: they cost one vectorized pass at
-/// insert, which a live read then saves on every query that can rule the
-/// batch out. Other columns, and a primitive column whose bound cannot be
-/// computed, stay unknown, which never prunes.
-pub(crate) fn batch_statistics(batch: &RecordBatch) -> Arc<Statistics> {
-    let mut statistics = Statistics::new_unknown(batch.schema_ref());
-    statistics.num_rows = Precision::Exact(batch.num_rows());
-    for (column, bounds) in batch
-        .columns()
-        .iter()
-        .zip(statistics.column_statistics.iter_mut())
-    {
-        bounds.null_count = Precision::Exact(column.null_count());
-        if let Ok(bytes) = column.to_data().get_slice_memory_size() {
-            bounds.byte_size = Precision::Exact(bytes);
-        }
-        if !column.data_type().is_primitive() {
-            continue;
-        }
-        let values = std::slice::from_ref(column);
-        let min = MinAccumulator::try_new(column.data_type())
-            .and_then(|mut min| min.update_batch(values).and_then(|()| min.evaluate()));
-        let max = MaxAccumulator::try_new(column.data_type())
-            .and_then(|mut max| max.update_batch(values).and_then(|()| max.evaluate()));
-        if let (Ok(min), Ok(max)) = (min, max) {
-            bounds.min_value = Precision::Exact(min);
-            bounds.max_value = Precision::Exact(max);
-        }
-    }
-    Arc::new(statistics)
 }
 
 /// Longest identity value, in bytes, a query-time bound holds.
@@ -3667,8 +3655,7 @@ pub(crate) mod tests {
     /// fails, a value or schema differs, or a covered path reconstructs.
     #[test]
     fn covered_variant_paths_avoid_unrelated_reconstruction() {
-        use arrow::array::{Array as _, AsArray as _};
-        use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+        use arrow::array::Array as _;
 
         let documents = [
             Some(r#"{"region":"eu-west","nested":{"k":"a"},"tags":["x","y"]}"#),
@@ -3678,137 +3665,11 @@ pub(crate) mod tests {
             None,
             Some(r#"{"region":7,"nested":{"k":"d"},"tags":["v"]}"#),
         ];
-        let text: arrow::array::ArrayRef =
-            Arc::new(arrow::array::StringArray::from(documents.to_vec()));
-        let attrs: arrow::array::ArrayRef = parquet_variant_compute::json_to_variant(&text)
-            .expect("valid JSON")
-            .into();
-        let attrs = arrow::compute::cast(&attrs, &wyrd_types::variant::variant_storage_type())
-            .expect("Variant storage casts to the stored shape");
-        let rows = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("value", DataType::Int64, false),
-                wyrd_types::variant::variant_field("attrs", true),
-            ])),
-            vec![Arc::new(Int64Array::from_iter_values(0..6)), attrs],
-        )
-        .expect("logical rows");
+        let rows = variant_document_rows(&documents);
         let logical = rows.schema();
-
-        let learned_key = make_test_seal_key();
-        let canonical_key = SealKey::new(
-            learned_key.tenant,
-            learned_key.table.clone(),
-            crate::test_support::day_partition(2026, 7, 15),
-        );
-        let resources = crate::resources::ScribeResources::for_test();
-        let mut sampler = iceberg::writer::file_writer::variant_shredding::VariantSampler::new(
-            &logical,
-            crate::parquet::writer_properties::BIFROST_VARIANT_SHREDDING,
-            0,
-            &[rows.num_rows()],
-        );
-        sampler
-            .offer(&rows, &vec![0; rows.num_rows()], 0)
-            .expect("sample offer");
-        let variant_layouts = crate::scribe::layout_cache::VariantLayoutCache::default();
-        variant_layouts.install(
-            &resources,
-            (
-                learned_key.tenant,
-                learned_key.table.clone(),
-                learned_key.table_version,
-            ),
-            Arc::clone(&logical),
-            sampler.layout(),
-        );
-        let layout = variant_layouts
-            .get(
-                learned_key.tenant,
-                &learned_key.table,
-                learned_key.table_version,
-            )
-            .expect("the sample shreds `attrs`");
-        let memtable = Memtable::new();
-        memtable
-            .insert_with_layout(
-                &learned_key,
-                make_test_meta(1),
-                layout.shred(&rows).expect("shredded rows"),
-                Some(layout),
-            )
-            .expect("learned insert");
-        memtable
-            .insert(&canonical_key, make_test_meta(2), rows.clone())
-            .expect("canonical insert");
-        let capture = LiveCapture::take([&memtable], learned_key.tenant, &learned_key.table, None)
-            .expect("locks")
-            .expect("no registry to wait on");
-        let partitions = learned_key.partition.time()..=canonical_key.partition.time();
-
-        let context = datafusion::prelude::SessionContext::new();
-        let df_schema =
-            datafusion::common::DFSchema::try_from(Arc::clone(&logical)).expect("logical schema");
-        let plan = |sql: &str| {
-            context
-                .create_physical_expr(
-                    context
-                        .parse_sql_expr(sql, &df_schema)
-                        .expect("expression parses"),
-                    &df_schema,
-                )
-                .expect("expression plans")
-        };
-        // Reads both generations and returns each batch with the shredded
-        // columns the read reconstructed.
+        let (_memtable, capture, partitions) = learned_and_canonical_capture(&rows);
         let read = |filter: Option<&str>, outputs: &[(&str, &str)]| {
-            let requirements = ReadRequirements {
-                filter: filter.map(plan),
-                outputs: ProjectionExprs::new(
-                    outputs
-                        .iter()
-                        .map(|(sql, alias)| ProjectionExpr::new(plan(sql), *alias)),
-                ),
-            };
-            let before = variant_reconstructions_for_test();
-            let read = capture
-                .read(
-                    &partitions,
-                    logical.fields(),
-                    None,
-                    Some(&requirements),
-                    &unbounded_pool(),
-                )
-                .expect("capture read");
-            let batches = read
-                .evaluated()
-                .expect("batches evaluate")
-                .into_iter()
-                .map(|readable| readable.batch)
-                .collect::<Vec<_>>();
-            assert_eq!(batches.len(), 2, "one batch per generation");
-            (batches, variant_reconstructions_for_test() - before)
-        };
-        let texts = |batch: &RecordBatch, column: usize| {
-            batch
-                .column(column)
-                .as_string::<i32>()
-                .iter()
-                .map(|value| value.map(str::to_owned))
-                .collect::<Vec<_>>()
-        };
-        let values = |batch: &RecordBatch, column: usize| {
-            batch
-                .column(column)
-                .as_primitive::<arrow::datatypes::Int64Type>()
-                .values()
-                .to_vec()
-        };
-        let owned = |values: &[Option<&str>]| {
-            values
-                .iter()
-                .map(|value| value.map(str::to_owned))
-                .collect::<Vec<_>>()
+            read_generations(&capture, &partitions, &logical, filter, outputs)
         };
 
         let (batches, reconstructed) = read(None, &[("attrs ->> 'region'", "r")]);
@@ -3816,8 +3677,8 @@ pub(crate) mod tests {
             assert_eq!(batch.schema().field(0).name(), "r");
             assert_eq!(batch.schema().field(0).data_type(), &DataType::Utf8);
             assert_eq!(
-                texts(batch, 0),
-                owned(&[
+                utf8_column(batch, 0),
+                owned_texts(&[
                     Some("eu-west"),
                     Some("us-east"),
                     Some("eu-west"),
@@ -3852,9 +3713,9 @@ pub(crate) mod tests {
                 ["v", "r", "v"],
                 "outputs keep their order and repeats"
             );
-            assert_eq!(values(batch, 0), [3, 4]);
-            assert_eq!(texts(batch, 1), owned(&[None, None]));
-            assert_eq!(values(batch, 2), [3, 4]);
+            assert_eq!(int64_column(batch, 0), [3, 4]);
+            assert_eq!(utf8_column(batch, 1), owned_texts(&[None, None]));
+            assert_eq!(int64_column(batch, 2), [3, 4]);
         }
         assert_eq!(reconstructed, 0, "a null test reads its leaf");
 
@@ -3866,8 +3727,8 @@ pub(crate) mod tests {
             ],
         );
         for batch in &batches {
-            assert_eq!(texts(batch, 0), owned(&[Some("b"), Some("d")]));
-            assert_eq!(texts(batch, 1), owned(&[Some("z"), Some("v")]));
+            assert_eq!(utf8_column(batch, 0), owned_texts(&[Some("b"), Some("d")]));
+            assert_eq!(utf8_column(batch, 1), owned_texts(&[Some("z"), Some("v")]));
         }
         assert_eq!(reconstructed, 0, "nested, list, and IN paths read leaves");
 
@@ -3895,6 +3756,222 @@ pub(crate) mod tests {
             assert_eq!(parsed, expected, "residual fields survive");
         }
         assert_eq!(reconstructed, 1, "only the learned whole root reconstructs");
+    }
+
+    /// Plans `sql` as a physical expression over `schema`, the way a query
+    /// hands a live read its filter and outputs.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `sql` does not parse or plan over `schema`.
+    fn plan_sql(schema: &SchemaRef, sql: &str) -> Arc<dyn datafusion::physical_expr::PhysicalExpr> {
+        let context = datafusion::prelude::SessionContext::new();
+        let df_schema =
+            datafusion::common::DFSchema::try_from(Arc::clone(schema)).expect("logical schema");
+        context
+            .create_physical_expr(
+                context
+                    .parse_sql_expr(sql, &df_schema)
+                    .expect("expression parses"),
+                &df_schema,
+            )
+            .expect("expression plans")
+    }
+
+    /// Builds the read requirements of an optional SQL `filter` and each
+    /// `(expression, alias)` output, in order and with repeats kept.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an expression does not plan over `schema`.
+    fn sql_requirements(
+        schema: &SchemaRef,
+        filter: Option<&str>,
+        outputs: &[(&str, &str)],
+    ) -> ReadRequirements {
+        use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+
+        ReadRequirements {
+            filter: filter.map(|sql| plan_sql(schema, sql)),
+            outputs: ProjectionExprs::new(
+                outputs
+                    .iter()
+                    .map(|(sql, alias)| ProjectionExpr::new(plan_sql(schema, sql), *alias)),
+            ),
+        }
+    }
+
+    /// Builds rows of an `Int64` `value` counting from zero beside a nullable
+    /// Variant `attrs` parsed from each JSON document.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a document is not JSON or the Variant does not cast to
+    /// its stored shape.
+    fn variant_document_rows(documents: &[Option<&str>]) -> RecordBatch {
+        let text: arrow::array::ArrayRef =
+            Arc::new(arrow::array::StringArray::from(documents.to_vec()));
+        let attrs: arrow::array::ArrayRef = parquet_variant_compute::json_to_variant(&text)
+            .expect("valid JSON")
+            .into();
+        let attrs = arrow::compute::cast(&attrs, &wyrd_types::variant::variant_storage_type())
+            .expect("Variant storage casts to the stored shape");
+        let count = i64::try_from(documents.len()).expect("document count");
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("value", DataType::Int64, false),
+                wyrd_types::variant::variant_field("attrs", true),
+            ])),
+            vec![Arc::new(Int64Array::from_iter_values(0..count)), attrs],
+        )
+        .expect("logical rows")
+    }
+
+    /// Captures `rows` twice from one memtable: once as a generation whose
+    /// learned layout shreds `attrs`, and once canonical on a later day.
+    ///
+    /// Returns the memtable with the capture so the generations outlive
+    /// every read, and the partitions spanning both generations.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the sample cannot learn a layout that shreds `attrs`, an
+    /// insert fails, or the capture cannot be taken.
+    fn learned_and_canonical_capture(
+        rows: &RecordBatch,
+    ) -> (
+        Memtable,
+        LiveCapture,
+        std::ops::RangeInclusive<crate::catalog::layout::TimePartition>,
+    ) {
+        let logical = rows.schema();
+        let learned_key = make_test_seal_key();
+        let canonical_key = SealKey::new(
+            learned_key.tenant,
+            learned_key.table.clone(),
+            crate::test_support::day_partition(2026, 7, 15),
+        );
+        let resources = crate::resources::ScribeResources::for_test();
+        let mut sampler = iceberg::writer::file_writer::variant_shredding::VariantSampler::new(
+            &logical,
+            crate::parquet::writer_properties::BIFROST_VARIANT_SHREDDING,
+            0,
+            &[rows.num_rows()],
+        );
+        sampler
+            .offer(rows, &vec![0; rows.num_rows()], 0)
+            .expect("sample offer");
+        let variant_layouts = crate::scribe::layout_cache::VariantLayoutCache::default();
+        variant_layouts.install(
+            &resources,
+            (
+                learned_key.tenant,
+                learned_key.table.clone(),
+                learned_key.table_version,
+            ),
+            Arc::clone(&logical),
+            sampler.layout(),
+        );
+        let layout = variant_layouts
+            .get(
+                learned_key.tenant,
+                &learned_key.table,
+                learned_key.table_version,
+            )
+            .expect("the sample shreds `attrs`");
+        let memtable = Memtable::new();
+        memtable
+            .insert_with_layout(
+                &learned_key,
+                make_test_meta(1),
+                layout.shred(rows).expect("shredded rows"),
+                Some(layout),
+            )
+            .expect("learned insert");
+        memtable
+            .insert(&canonical_key, make_test_meta(2), rows.clone())
+            .expect("canonical insert");
+        let capture = LiveCapture::take([&memtable], learned_key.tenant, &learned_key.table, None)
+            .expect("locks")
+            .expect("no registry to wait on");
+        let partitions = learned_key.partition.time()..=canonical_key.partition.time();
+        (memtable, capture, partitions)
+    }
+
+    /// Reads both generations of `capture` under a SQL `filter` and
+    /// `outputs`, returning each batch with the number of shredded columns
+    /// the read reconstructed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an expression does not plan, the read or its evaluation
+    /// fails, or the read does not return one batch per generation.
+    fn read_generations(
+        capture: &LiveCapture,
+        partitions: &std::ops::RangeInclusive<crate::catalog::layout::TimePartition>,
+        logical: &SchemaRef,
+        filter: Option<&str>,
+        outputs: &[(&str, &str)],
+    ) -> (Vec<RecordBatch>, usize) {
+        let requirements = sql_requirements(logical, filter, outputs);
+        let before = variant_reconstructions_for_test();
+        let read = capture
+            .read(
+                partitions,
+                logical.fields(),
+                None,
+                Some(&requirements),
+                &unbounded_pool(),
+            )
+            .expect("capture read");
+        let batches = read
+            .evaluated()
+            .expect("batches evaluate")
+            .into_iter()
+            .map(|readable| readable.batch)
+            .collect::<Vec<_>>();
+        assert_eq!(batches.len(), 2, "one batch per generation");
+        (batches, variant_reconstructions_for_test() - before)
+    }
+
+    /// Returns the `Utf8` column at `column` as owned optional strings.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the column is not `Utf8`.
+    fn utf8_column(batch: &RecordBatch, column: usize) -> Vec<Option<String>> {
+        use arrow::array::AsArray as _;
+
+        batch
+            .column(column)
+            .as_string::<i32>()
+            .iter()
+            .map(|value| value.map(str::to_owned))
+            .collect()
+    }
+
+    /// Returns the `Int64` column at `column` as its values.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the column is not `Int64`.
+    fn int64_column(batch: &RecordBatch, column: usize) -> Vec<i64> {
+        use arrow::array::AsArray as _;
+
+        batch
+            .column(column)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .values()
+            .to_vec()
+    }
+
+    /// Returns `values` as owned optional strings, the shape
+    /// [`utf8_column`] reads.
+    fn owned_texts(values: &[Option<&str>]) -> Vec<Option<String>> {
+        values
+            .iter()
+            .map(|value| value.map(str::to_owned))
+            .collect()
     }
 
     /// A capture read prunes its memory batches by the query's predicate,
@@ -4197,51 +4274,7 @@ pub(crate) mod tests {
         use datafusion::physical_expr::PhysicalExpr;
         use datafusion::physical_expr::expressions::{BinaryExpr, IsNullExpr, col, lit};
 
-        let memtable = Memtable::new();
-        let key = make_test_seal_key();
-        let with_id = |field: Field, id: &str| {
-            field.with_metadata([(PARQUET_FIELD_ID.to_owned(), id.to_owned())])
-        };
-        let id = with_id(Field::new("id", DataType::Utf8, true), "1");
-        let time = with_id(Field::new("time", DataType::Int64, false), "2");
-        let parent = with_id(
-            Field::new("parent_id", DataType::FixedSizeBinary(8), true),
-            "3",
-        );
-        let older = Arc::new(Schema::new(vec![id.clone(), time.clone()]));
-        let current = Arc::new(Schema::new(vec![id.clone(), time.clone(), parent.clone()]));
-        let row = |lsn: u64, id: Option<&str>, at: i64, parent_id: Option<u8>| {
-            let mut columns: Vec<arrow::array::ArrayRef> = vec![
-                Arc::new(arrow::array::StringArray::from(vec![id])),
-                Arc::new(Int64Array::from(vec![at])),
-            ];
-            let schema = match parent_id {
-                Some(byte) => {
-                    columns.push(Arc::new(
-                        arrow::array::FixedSizeBinaryArray::try_from_iter(std::iter::once(
-                            [byte; 8],
-                        ))
-                        .expect("parent ids"),
-                    ));
-                    Arc::clone(&current)
-                }
-                None => Arc::clone(&older),
-            };
-            let batch = RecordBatch::try_new(schema, columns).expect("row batch");
-            memtable
-                .insert(&key, make_test_meta(lsn), batch)
-                .expect("insert");
-        };
-        row(1, Some("m1"), 40, None);
-        memtable.freeze(&key).expect("older generation");
-        row(2, Some("a1"), 10, Some(1));
-        row(3, Some("m1"), 20, Some(2));
-        row(4, None, 30, Some(3));
-
-        let partitions = key.partition.time()..=key.partition.time();
-        let capture = LiveCapture::take([&memtable], key.tenant, &key.table, None)
-            .expect("locks")
-            .expect("no registry to wait on");
+        let (_memtable, current, capture, partitions) = child_lookup_capture();
         let kept = |schema: &SchemaRef, predicate: Arc<dyn PhysicalExpr>| {
             let pruning = crate::scan_sizing::BatchPruning::try_new(schema, predicate)
                 .expect("pruning plans");
@@ -4310,7 +4343,7 @@ pub(crate) mod tests {
             vec![4],
             "IS NULL keeps exactly the batch holding a null id"
         );
-        let adapted = Arc::new(Schema::new(vec![with_id(
+        let adapted = Arc::new(Schema::new(vec![with_field_id(
             Field::new("id", DataType::Utf8View, true),
             "1",
         )]));
@@ -4327,6 +4360,74 @@ pub(crate) mod tests {
             vec![1, 2, 3, 4],
             "a cast column's bounds are unknown, so nothing is pruned"
         );
+    }
+
+    /// Returns `field` carrying the Parquet field `id`, as catalog columns do.
+    fn with_field_id(field: Field, id: &str) -> Field {
+        field.with_metadata([(PARQUET_FIELD_ID.to_owned(), id.to_owned())])
+    }
+
+    /// Captures one row per append over `id`, `time` and `parent_id` with
+    /// field ids 1 to 3: LSN 1 (`m1`, 40) in a frozen generation that
+    /// predates `parent_id`, then LSN 2 (`a1`, 10), LSN 3 (`m1`, 20) and
+    /// LSN 4 (null, 30) whose parent ids repeat bytes 1, 2 and 3.
+    ///
+    /// Returns the memtable with the current schema, the capture, and its
+    /// one partition.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a row cannot be built, inserted, or frozen, or the capture
+    /// cannot be taken.
+    fn child_lookup_capture() -> (
+        Memtable,
+        SchemaRef,
+        LiveCapture,
+        std::ops::RangeInclusive<crate::catalog::layout::TimePartition>,
+    ) {
+        let memtable = Memtable::new();
+        let key = make_test_seal_key();
+        let id = with_field_id(Field::new("id", DataType::Utf8, true), "1");
+        let time = with_field_id(Field::new("time", DataType::Int64, false), "2");
+        let parent = with_field_id(
+            Field::new("parent_id", DataType::FixedSizeBinary(8), true),
+            "3",
+        );
+        let older = Arc::new(Schema::new(vec![id.clone(), time.clone()]));
+        let current = Arc::new(Schema::new(vec![id.clone(), time.clone(), parent.clone()]));
+        let row = |lsn: u64, id: Option<&str>, at: i64, parent_id: Option<u8>| {
+            let mut columns: Vec<arrow::array::ArrayRef> = vec![
+                Arc::new(arrow::array::StringArray::from(vec![id])),
+                Arc::new(Int64Array::from(vec![at])),
+            ];
+            let schema = match parent_id {
+                Some(byte) => {
+                    columns.push(Arc::new(
+                        arrow::array::FixedSizeBinaryArray::try_from_iter(std::iter::once(
+                            [byte; 8],
+                        ))
+                        .expect("parent ids"),
+                    ));
+                    Arc::clone(&current)
+                }
+                None => Arc::clone(&older),
+            };
+            let batch = RecordBatch::try_new(schema, columns).expect("row batch");
+            memtable
+                .insert(&key, make_test_meta(lsn), batch)
+                .expect("insert");
+        };
+        row(1, Some("m1"), 40, None);
+        memtable.freeze(&key).expect("older generation");
+        row(2, Some("a1"), 10, Some(1));
+        row(3, Some("m1"), 20, Some(2));
+        row(4, None, 30, Some(3));
+
+        let partitions = key.partition.time()..=key.partition.time();
+        let capture = LiveCapture::take([&memtable], key.tenant, &key.table, None)
+            .expect("locks")
+            .expect("no registry to wait on");
+        (memtable, current, capture, partitions)
     }
 
     /// A live read counts the rows and decoded bytes of exactly the captured
@@ -4412,8 +4513,6 @@ pub(crate) mod tests {
     /// read, prune, or freeze loses, reorders, or misaligns an append.
     #[test]
     fn captures_share_sealed_runs_and_frozen_generations() {
-        use arrow::array::Array as _;
-
         let memtable = Memtable::new();
         let key = make_test_seal_key();
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
@@ -4431,36 +4530,8 @@ pub(crate) mod tests {
             }
         };
         let partitions = key.partition.time()..=key.partition.time();
-        let lsns = |capture: &LiveCapture, pruning| -> Vec<u64> {
-            capture
-                .read(
-                    &partitions,
-                    schema.fields(),
-                    pruning,
-                    None,
-                    &unbounded_pool(),
-                )
-                .expect("capture read")
-                .evaluated()
-                .expect("batches evaluate")
-                .iter()
-                .map(|readable| {
-                    let lsn = readable.wal_lsn_max.as_u64();
-                    let ids = readable
-                        .batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .expect("id column");
-                    assert_eq!(ids.len(), 1);
-                    assert_eq!(
-                        u64::try_from(ids.value(0)).ok(),
-                        Some(lsn),
-                        "rows follow their LSN"
-                    );
-                    lsn
-                })
-                .collect()
+        let lsns = |capture: &LiveCapture, pruning: Option<&crate::scan_sizing::BatchPruning>| {
+            aligned_lsns(capture, &partitions, &schema, pruning)
         };
         let take = || {
             LiveCapture::take([&memtable], key.tenant, &key.table, None)
@@ -4502,24 +4573,7 @@ pub(crate) mod tests {
             "an earlier capture keeps its rows"
         );
 
-        let bound = |operator, value: u64| {
-            Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
-                datafusion::physical_expr::expressions::col("id", &schema).expect("id column"),
-                operator,
-                datafusion::physical_expr::expressions::lit(
-                    i64::try_from(value).expect("bound value"),
-                ),
-            ))
-        };
-        let pruning = crate::scan_sizing::BatchPruning::try_new(
-            &schema,
-            Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
-                bound(datafusion::logical_expr::Operator::GtEq, full - 2),
-                datafusion::logical_expr::Operator::And,
-                bound(datafusion::logical_expr::Operator::LtEq, full + 3),
-            )),
-        )
-        .expect("pruning plans");
+        let pruning = id_window_pruning(&schema, full - 2, full + 3);
         assert_eq!(
             lsns(&active, Some(&pruning)),
             (full - 2..=full + 3).collect::<Vec<_>>(),
@@ -4542,6 +4596,83 @@ pub(crate) mod tests {
         );
         assert_eq!(lsns(&active, None), (1..=total).collect::<Vec<_>>());
         assert_eq!(lsns(&exact, None), (1..=full).collect::<Vec<_>>());
+    }
+
+    /// Reads `capture` and returns each batch's WAL position, in read order,
+    /// after checking that the batch's one `id` row equals that position.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the read or its evaluation fails, or a batch does not
+    /// hold exactly one `id` equal to its LSN.
+    fn aligned_lsns(
+        capture: &LiveCapture,
+        partitions: &std::ops::RangeInclusive<crate::catalog::layout::TimePartition>,
+        schema: &SchemaRef,
+        pruning: Option<&crate::scan_sizing::BatchPruning>,
+    ) -> Vec<u64> {
+        use arrow::array::Array as _;
+
+        capture
+            .read(
+                partitions,
+                schema.fields(),
+                pruning,
+                None,
+                &unbounded_pool(),
+            )
+            .expect("capture read")
+            .evaluated()
+            .expect("batches evaluate")
+            .iter()
+            .map(|readable| {
+                let lsn = readable.wal_lsn_max.as_u64();
+                let ids = readable
+                    .batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id column");
+                assert_eq!(ids.len(), 1);
+                assert_eq!(
+                    u64::try_from(ids.value(0)).ok(),
+                    Some(lsn),
+                    "rows follow their LSN"
+                );
+                lsn
+            })
+            .collect()
+    }
+
+    /// Plans batch pruning for `low <= id AND id <= high` over `schema`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a bound does not fit `i64` or the predicate does not plan.
+    fn id_window_pruning(
+        schema: &SchemaRef,
+        low: u64,
+        high: u64,
+    ) -> crate::scan_sizing::BatchPruning {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, col, lit};
+
+        let bound = |operator, value: u64| {
+            Arc::new(BinaryExpr::new(
+                col("id", schema).expect("id column"),
+                operator,
+                lit(i64::try_from(value).expect("bound value")),
+            ))
+        };
+        crate::scan_sizing::BatchPruning::try_new(
+            schema,
+            Arc::new(BinaryExpr::new(
+                bound(Operator::GtEq, low),
+                Operator::And,
+                bound(Operator::LtEq, high),
+            )),
+        )
+        .expect("pruning plans")
     }
 
     /// A capture read that projects every written column, in order and
@@ -4592,44 +4723,6 @@ pub(crate) mod tests {
         assert_eq!(narrow.column_statistics.len(), 1);
     }
 
-    /// An append batch's bounds are exact for a primitive column and unknown
-    /// for any other, so a string predicate never prunes on a guess.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a bound or the row count differs from the batch.
-    #[test]
-    fn batch_statistics_bound_primitive_columns_only() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("payload", DataType::Utf8, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int64Array::from(vec![7, 3, 9])),
-                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
-            ],
-        )
-        .expect("bounds fixture batch");
-
-        let statistics = batch_statistics(&batch);
-
-        let id = &statistics.column_statistics[0];
-        let payload = &statistics.column_statistics[1];
-        assert_eq!(statistics.num_rows, Precision::Exact(3));
-        assert_eq!(
-            id.min_value,
-            Precision::Exact(datafusion::common::ScalarValue::Int64(Some(3)))
-        );
-        assert_eq!(
-            id.max_value,
-            Precision::Exact(datafusion::common::ScalarValue::Int64(Some(9)))
-        );
-        assert_eq!(payload.min_value, Precision::Absent);
-        assert_eq!(payload.null_count, Precision::Exact(0));
-    }
-
     /// Buffers a live read computes for its query are reserved from the
     /// querying session's core-backed pool as each batch is produced, and
     /// nowhere else.
@@ -4656,87 +4749,30 @@ pub(crate) mod tests {
     /// root's attribution or a refusal differs from the above.
     #[test]
     fn computed_live_outputs_respect_query_memory_budget() {
-        use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-
         /// Rows in each captured batch.
         const ROWS: i64 = 1024;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "value",
-            DataType::Int64,
-            false,
-        )]));
-        let key = make_test_seal_key();
-        let memtable = Memtable::new();
-        for (lsn, start) in [(1, 0), (2, ROWS), (3, 2 * ROWS)] {
-            memtable
-                .insert(
-                    &key,
-                    make_test_meta(lsn),
-                    RecordBatch::try_new(
-                        Arc::clone(&schema),
-                        vec![Arc::new(Int64Array::from_iter_values(start..start + ROWS))],
-                    )
-                    .expect("rows"),
-                )
-                .expect("insert");
-        }
-        let capture = LiveCapture::take([&memtable], key.tenant, &key.table, None)
-            .expect("locks")
-            .expect("no registry to wait on");
-        let partitions = key.partition.time()..=key.partition.time();
-        let roles = crate::resources::BifrostRuntimeResources::composed_for_test(
-            768 * 1024 * 1024,
-            512 * 1024 * 1024,
-            [
-                crate::resources::BifrostRole::Scribe,
-                crate::resources::BifrostRole::Oracle,
-            ],
-        );
+        let (_memtable, schema, capture, partitions) = consecutive_value_capture(ROWS);
+        let roles = scribe_and_oracle_roles();
         let scribe = roles.scribe().expect("Scribe capability");
         let held = || {
             let snapshot = scribe.memory_snapshot();
             (snapshot.oracle_total_bytes, snapshot.scribe_total_bytes)
         };
         let (_, scribe_before) = held();
-        let context = datafusion::prelude::SessionContext::new();
-        let df_schema =
-            datafusion::common::DFSchema::try_from(Arc::clone(&schema)).expect("schema");
-        let plan = |sql: &str| {
-            context
-                .create_physical_expr(
-                    context.parse_sql_expr(sql, &df_schema).expect("parses"),
-                    &df_schema,
-                )
-                .expect("plans")
-        };
-        let requirements = |sql: &str| ReadRequirements {
-            filter: None,
-            outputs: ProjectionExprs::new([ProjectionExpr::new(plan(sql), "out")]),
-        };
+        let read =
+            |requirements: &ReadRequirements,
+             pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>| {
+                capture.read(&partitions, schema.fields(), None, Some(requirements), pool)
+            };
+        let requirements = |sql: &str| sql_requirements(&schema, None, &[(sql, "out")]);
         let column_bytes = 3 * usize::try_from(ROWS).expect("rows fit") * size_of::<i64>();
         let execution = scribe
             .follower_execution(crate::resources::ORACLE_PARTITION_MEMORY_BYTES)
             .expect("follower execution");
         let pool = execution.memory_pool();
 
-        let computed = capture
-            .read(
-                &partitions,
-                schema.fields(),
-                None,
-                Some(&requirements("value + 1")),
-                pool,
-            )
-            .expect("a fitting computed read");
-        let fresh = crate::scribe::memory::unshared_arrow_bytes(
-            &computed
-                .evaluated()
-                .expect("batches evaluate")
-                .iter()
-                .map(|readable| readable.batch.clone())
-                .collect::<Vec<_>>(),
-            &[],
-        );
+        let computed = read(&requirements("value + 1"), pool).expect("a fitting computed read");
+        let fresh = evaluated_unshared_bytes(&computed);
         assert!(fresh >= column_bytes, "the computed column is new memory");
         assert_eq!(pool.reserved(), fresh, "exactly the computed allocations");
         assert_eq!(held(), (fresh, scribe_before), "attributed to Oracle only");
@@ -4744,15 +4780,7 @@ pub(crate) mod tests {
         assert_eq!(pool.reserved(), 0, "dropping the read releases it");
         assert_eq!(held(), (0, scribe_before));
 
-        let bare = capture
-            .read(
-                &partitions,
-                schema.fields(),
-                None,
-                Some(&requirements("value")),
-                pool,
-            )
-            .expect("a bare read");
+        let bare = read(&requirements("value"), pool).expect("a bare read");
         assert!(
             pool.reserved() < column_bytes,
             "shared captured buffers are not charged again"
@@ -4766,17 +4794,7 @@ pub(crate) mod tests {
             .follower_execution(one_batch + one_batch / 2)
             .expect("follower execution");
         assert!(
-            capture
-                .read(
-                    &partitions,
-                    schema.fields(),
-                    None,
-                    Some(&requirements("value + 1")),
-                    tight.memory_pool(),
-                )
-                .expect("opening reserves nothing")
-                .evaluated()
-                .is_err(),
+            evaluation_refused(read(&requirements("value + 1"), tight.memory_pool())),
             "growth beyond the ceiling refuses the evaluation"
         );
         assert_eq!(tight.memory_pool().reserved(), 0, "no residue in the pool");
@@ -4785,25 +4803,11 @@ pub(crate) mod tests {
         // An even-value filter keeps half of every batch, so evaluating it
         // copies the survivors into a batch the read holds while it derives
         // the outputs.
-        let even = |outputs: &[&str]| ReadRequirements {
-            filter: Some(plan("value % 2 = 0")),
-            outputs: ProjectionExprs::new(
-                outputs
-                    .iter()
-                    .map(|sql| ProjectionExpr::new(plan(sql), *sql)),
-            ),
-        };
+        let even =
+            |outputs: &[(&str, &str)]| sql_requirements(&schema, Some("value % 2 = 0"), outputs);
         let survivors = usize::try_from(ROWS / 2).expect("rows fit") * size_of::<i64>();
         let count = PeakPool::over(pool);
-        let counted = capture
-            .read(
-                &partitions,
-                schema.fields(),
-                None,
-                Some(&even(&[])),
-                &count.pool(),
-            )
-            .expect("a fitting filtered count");
+        let counted = read(&even(&[]), &count.pool()).expect("a fitting filtered count");
         assert_eq!(
             counted
                 .evaluated()
@@ -4823,24 +4827,9 @@ pub(crate) mod tests {
         assert_eq!(held(), (0, scribe_before));
 
         let kept = PeakPool::over(pool);
-        let survived = capture
-            .read(
-                &partitions,
-                schema.fields(),
-                None,
-                Some(&even(&["value"])),
-                &kept.pool(),
-            )
-            .expect("a fitting filtered read");
-        let retained = crate::scribe::memory::unshared_arrow_bytes(
-            &survived
-                .evaluated()
-                .expect("batches evaluate")
-                .iter()
-                .map(|readable| readable.batch.clone())
-                .collect::<Vec<_>>(),
-            &[],
-        );
+        let survived =
+            read(&even(&[("value", "value")]), &kept.pool()).expect("a fitting filtered read");
+        let retained = evaluated_unshared_bytes(&survived);
         assert!(retained >= 3 * survivors, "the survivors are copies");
         assert_eq!(pool.reserved(), retained, "each survivor once");
         assert_eq!(
@@ -4856,17 +4845,7 @@ pub(crate) mod tests {
             .follower_execution(survivors / 2)
             .expect("follower execution");
         assert!(
-            capture
-                .read(
-                    &partitions,
-                    schema.fields(),
-                    None,
-                    Some(&even(&[])),
-                    starved.memory_pool(),
-                )
-                .expect("opening reserves nothing")
-                .evaluated()
-                .is_err(),
+            evaluation_refused(read(&even(&[]), starved.memory_pool())),
             "filter workspace beyond the ceiling refuses the count"
         );
         assert_eq!(
@@ -4875,6 +4854,96 @@ pub(crate) mod tests {
             "no residue in the pool"
         );
         assert_eq!(held(), (0, scribe_before), "no residue at the root");
+    }
+
+    /// Captures three `value` batches of `rows` consecutive integers each,
+    /// counting from zero at LSNs 1 to 3, from one fresh memtable.
+    ///
+    /// Returns the memtable with the schema, the capture, and its one
+    /// partition.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a batch cannot be built or inserted, or the capture
+    /// cannot be taken.
+    fn consecutive_value_capture(
+        rows: i64,
+    ) -> (
+        Memtable,
+        SchemaRef,
+        LiveCapture,
+        std::ops::RangeInclusive<crate::catalog::layout::TimePartition>,
+    ) {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let key = make_test_seal_key();
+        let memtable = Memtable::new();
+        for (lsn, start) in [(1, 0), (2, rows), (3, 2 * rows)] {
+            memtable
+                .insert(
+                    &key,
+                    make_test_meta(lsn),
+                    RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![Arc::new(Int64Array::from_iter_values(start..start + rows))],
+                    )
+                    .expect("rows"),
+                )
+                .expect("insert");
+        }
+        let capture = LiveCapture::take([&memtable], key.tenant, &key.table, None)
+            .expect("locks")
+            .expect("no registry to wait on");
+        let partitions = key.partition.time()..=key.partition.time();
+        (memtable, schema, capture, partitions)
+    }
+
+    /// Composes Scribe and Oracle over one shared memory root, so a test can
+    /// see which holder a follower read's reservations land on.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the injected scratch observation overflows.
+    fn scribe_and_oracle_roles() -> crate::resources::BifrostRoleResources {
+        crate::resources::BifrostRuntimeResources::composed_for_test(
+            768 * 1024 * 1024,
+            512 * 1024 * 1024,
+            [
+                crate::resources::BifrostRole::Scribe,
+                crate::resources::BifrostRole::Oracle,
+            ],
+        )
+    }
+
+    /// Reports whether a read that opens without reserving anything refuses
+    /// to evaluate.
+    ///
+    /// # Panics
+    ///
+    /// Panics when opening the read fails.
+    fn evaluation_refused(read: Result<CapturedRead, ScribeError>) -> bool {
+        read.expect("opening reserves nothing").evaluated().is_err()
+    }
+
+    /// Returns the distinct Arrow bytes an evaluated read's batches keep
+    /// alive.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the read's batches do not evaluate.
+    fn evaluated_unshared_bytes(read: &CapturedRead) -> usize {
+        crate::scribe::memory::unshared_arrow_bytes(
+            &read
+                .evaluated()
+                .expect("batches evaluate")
+                .iter()
+                .map(|readable| readable.batch.clone())
+                .collect::<Vec<_>>(),
+            &[],
+        )
     }
 
     /// A pass-through view of a real pool that records the most it held

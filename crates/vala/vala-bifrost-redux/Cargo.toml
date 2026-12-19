@@ -21,13 +21,18 @@ required-features = ["test-support"]
 
 [features]
 default = []
-bench-support = []
-test-support = ["bifrost-storage/test-support", "bifrost-forge/test-support"]
+bench-support = ["bifrost-ingest/bench-support"]
+test-support = [
+    "bifrost-storage/test-support",
+    "bifrost-forge/test-support",
+    "bifrost-ingest/test-support",
+]
 # Cloud object stores, enabled with `wyrd-storage/cloud` by the server.
 cloud = ["wyrd-storage/cloud", "bifrost-storage/cloud"]
 
 [dependencies]
 bifrost-forge = { workspace = true }
+bifrost-ingest = { workspace = true }
 bifrost-storage = { workspace = true }
 wyrd-benchmark = { workspace = true }
 metrics.workspace = true
@@ -98,6 +103,7 @@ tempfile = { workspace = true }
 [dev-dependencies]
 workspace-hack.workspace = true
 bifrost-storage = { workspace = true, features = ["test-support"] }
+bifrost-ingest = { workspace = true, features = ["test-support"] }
 wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
 wyrd-sql = { workspace = true, features = ["test-support"] }
 # The benchmark scan and timing tests install the recorder.

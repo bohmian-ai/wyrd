@@ -329,17 +329,7 @@ async fn canonical_nested_batches_share_one_managed_wal_path() {
     let canonical_request_id = RequestId::now_v7();
     let arrow_request_id = RequestId::now_v7();
     let temp_dir = TempDir::new().expect("WAL temp dir");
-    let operator = Arc::new(object_store::memory::InMemory::new());
-    let wal = Arc::new(
-        WalWriter::new(
-            temp_dir.path(),
-            *Uuid::nil().as_bytes(),
-            1,
-            WalConfig::default(),
-        )
-        .expect("WAL writer"),
-    );
-    let scribe = ScribeImpl::new_for_embedded_with_deps(operator, wal, &Uuid::nil().to_string(), 1);
+    let scribe = embedded_scribe(temp_dir.path());
 
     let fingerprint = projected_source_schema_fingerprint(rows.schema().as_ref());
     let frame = |request_id: &RequestId, payload: IngressPayload| {
@@ -404,7 +394,7 @@ async fn canonical_nested_batches_share_one_managed_wal_path() {
             target_stream: StreamIdentity::new(NodeId::new(Uuid::nil()), WriterEpoch::new(1)),
             start_partition: day,
             end_partition: day,
-            required_fields: crate::scribe::tail_rpc::tests::named_fields(
+            required_fields: crate::scribe::tail_rpc::fixtures::named_fields(
                 MANAGED_COLUMNS
                     .iter()
                     .copied()
@@ -431,25 +421,14 @@ async fn canonical_nested_batches_share_one_managed_wal_path() {
         .await;
 }
 
-/// Assert the dense row-attributed audit rows the server's Scribe outbox
-/// builds take the same managed WAL path in both payload modes: one dense
-/// canonical batch and the same rows as a two-batch Arrow IPC stream are each
-/// accepted whole and read back as identical decisions, while an IPC stream
-/// whose Variant detail bytes are corrupt is still refused by the full
-/// receiver-side validation.
+/// Three dense row-attributed audit decisions, staged at `decided_at` the way
+/// the server's Scribe outbox stages them: one with a typed detail, one with a
+/// non-ASCII operation, and one with an empty operation.
 ///
 /// # Panics
 ///
-/// Panics when a frame's admission differs, a decision is not stored once
-/// per payload mode, or the corrupt stream is accepted.
-async fn assert_producer_rows_share_the_wal_path(scribe: &ScribeImpl, tenant: DataTenantId) {
-    use arrow::array::{BinaryArray, StructArray};
-    use arrow::util::display::array_value_to_string;
-
-    let definition =
-        crate::tables::builtin_table("system", "audit_log").expect("audit_log is built in");
-    let table = TableRef::new(BifrostNamespace::Audit, "audit_log");
-    let decided_at = chrono::Utc::now();
+/// Panics when a decision does not stage or the rows do not build.
+fn dense_audit_decisions(decided_at: chrono::DateTime<chrono::Utc>) -> RecordBatch {
     let decision = |operation: &str, detail| {
         let mut event = wyrd_spec::vala::api::AuditEvent::new(
             RequestId::now_v7(),
@@ -469,7 +448,7 @@ async fn assert_producer_rows_share_the_wal_path(scribe: &ScribeImpl, tenant: Da
         crate::tables::audit::projection::stage_audit_event(event, decided_at)
             .expect("the decision stages")
     };
-    let rows = crate::tables::staged::StagedRow::project(&[
+    crate::tables::staged::StagedRow::project(&[
         decision(
             "cards.read",
             Some(wyrd_spec::vala::AuditDetail::OracleAdmissionRecovery {
@@ -483,7 +462,63 @@ async fn assert_producer_rows_share_the_wal_path(scribe: &ScribeImpl, tenant: Da
         decision("cartes.lire \u{e9}", None),
         decision("", None),
     ])
-    .expect("the decisions build densely");
+    .expect("the decisions build densely")
+}
+
+/// Returns `rows` with every `detail` Variant replaced by invalid bytes, which
+/// receiver-side validation must refuse.
+///
+/// # Panics
+///
+/// Panics when `rows` has no `detail` column or the batch does not assemble.
+fn corrupt_audit_detail(rows: &RecordBatch) -> RecordBatch {
+    use arrow::array::{BinaryArray, StructArray};
+
+    let detail = rows.schema().index_of("detail").expect("detail column");
+    RecordBatch::try_new(
+        rows.schema(),
+        rows.columns()
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                if index != detail {
+                    return Arc::clone(column);
+                }
+                let invalid = || {
+                    Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(
+                        [0xff_u8].as_slice(),
+                        rows.num_rows(),
+                    ))) as ArrayRef
+                };
+                let DataType::Struct(children) = wyrd_types::variant::variant_storage_type() else {
+                    panic!("Variant storage is a struct");
+                };
+                Arc::new(StructArray::new(children, vec![invalid(), invalid()], None)) as ArrayRef
+            })
+            .collect(),
+    )
+    .expect("the corrupt batch assembles")
+}
+
+/// Assert the dense row-attributed audit rows the server's Scribe outbox
+/// builds take the same managed WAL path in both payload modes: one dense
+/// canonical batch and the same rows as a two-batch Arrow IPC stream are each
+/// accepted whole and read back as identical decisions, while an IPC stream
+/// whose Variant detail bytes are corrupt is still refused by the full
+/// receiver-side validation.
+///
+/// # Panics
+///
+/// Panics when a frame's admission differs, a decision is not stored once
+/// per payload mode, or the corrupt stream is accepted.
+async fn assert_producer_rows_share_the_wal_path(scribe: &ScribeImpl, tenant: DataTenantId) {
+    use arrow::util::display::array_value_to_string;
+
+    let definition =
+        crate::tables::builtin_table("system", "audit_log").expect("audit_log is built in");
+    let table = TableRef::new(BifrostNamespace::Audit, "audit_log");
+    let decided_at = chrono::Utc::now();
+    let rows = dense_audit_decisions(decided_at);
     let fingerprint =
         crate::schema::fingerprint::SchemaFingerprint((definition.schema_fingerprint)());
     let frame = |payload: IngressPayload, wire: usize| ScribeIngressFrame {
@@ -518,31 +553,7 @@ async fn assert_producer_rows_share_the_wal_path(scribe: &ScribeImpl, tenant: Da
         );
     }
 
-    let detail = rows.schema().index_of("detail").expect("detail column");
-    let corrupt = RecordBatch::try_new(
-        rows.schema(),
-        rows.columns()
-            .iter()
-            .enumerate()
-            .map(|(index, column)| {
-                if index != detail {
-                    return Arc::clone(column);
-                }
-                let invalid = || {
-                    Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(
-                        [0xff_u8].as_slice(),
-                        rows.num_rows(),
-                    ))) as ArrayRef
-                };
-                let DataType::Struct(children) = wyrd_types::variant::variant_storage_type() else {
-                    panic!("Variant storage is a struct");
-                };
-                Arc::new(StructArray::new(children, vec![invalid(), invalid()], None)) as ArrayRef
-            })
-            .collect(),
-    )
-    .expect("the corrupt batch assembles");
-    let corrupt = ipc_stream(&[corrupt]);
+    let corrupt = ipc_stream(&[corrupt_audit_detail(&rows)]);
     let refused = Scribe::ingest_frame(
         scribe,
         frame(
@@ -571,7 +582,7 @@ async fn assert_producer_rows_share_the_wal_path(scribe: &ScribeImpl, tenant: Da
             target_stream: StreamIdentity::new(NodeId::new(Uuid::nil()), WriterEpoch::new(1)),
             start_partition: day,
             end_partition: day,
-            required_fields: crate::scribe::tail_rpc::tests::named_fields(fields),
+            required_fields: crate::scribe::tail_rpc::fixtures::named_fields(fields),
             query_id: Uuid::new_v4(),
             capture_id: Uuid::nil(),
         },
@@ -690,7 +701,7 @@ async fn production_shard_snapshot_serves_exact_projection_and_lsn_range() {
         target_stream: stream,
         start_partition,
         end_partition,
-        required_fields: crate::scribe::tail_rpc::tests::named_fields(["value"]),
+        required_fields: crate::scribe::tail_rpc::fixtures::named_fields(["value"]),
         query_id: Uuid::new_v4(),
         capture_id: Uuid::nil(),
     };
@@ -815,7 +826,7 @@ fn value_read(
         target_stream: stream,
         start_partition,
         end_partition,
-        required_fields: crate::scribe::tail_rpc::tests::named_fields(["value"]),
+        required_fields: crate::scribe::tail_rpc::fixtures::named_fields(["value"]),
         query_id: Uuid::new_v4(),
         capture_id: Uuid::nil(),
     }
@@ -891,7 +902,7 @@ async fn live_rows(
     context: &str,
 ) -> Vec<RecordBatch> {
     let service = scribe.tail_service().expect("tail service");
-    let request = crate::scribe::tail_rpc::tests::captured(&service, request).await;
+    let request = crate::scribe::tail_rpc::fixtures::captured(&service, request).await;
     let (rows, _charges, runs, _lease) =
         service.open_capture(&request).expect(context).into_parts();
     assert!(runs.is_empty(), "{context}: the fixture staged no run");
@@ -1010,7 +1021,7 @@ mod pg_tests {
         let catalog = Arc::new(
             crate::catalog::BifrostCatalog::new(
                 fixture.catalog_dsn().expose_secret(),
-                crate::storage::BifrostStorage::for_test(warehouse.path(), false),
+                bifrost_storage::storage::BifrostStorage::for_test(warehouse.path(), false),
                 fixture.vala_postgres().clone(),
             )
             .await
@@ -1186,7 +1197,7 @@ async fn series_keys(
             target_stream: StreamIdentity::new(NodeId::new(Uuid::nil()), WriterEpoch::new(1)),
             start_partition: hour(first_hour_nanos),
             end_partition: hour(last_hour_nanos),
-            required_fields: crate::scribe::tail_rpc::tests::named_fields([
+            required_fields: crate::scribe::tail_rpc::fixtures::named_fields([
                 "series_id",
                 time_column,
             ]),
@@ -1341,7 +1352,7 @@ async fn series_contexts(
             target_stream: StreamIdentity::new(NodeId::new(Uuid::nil()), WriterEpoch::new(epoch)),
             start_partition: hour(first_hour_nanos),
             end_partition: hour(last_hour_nanos),
-            required_fields: crate::scribe::tail_rpc::tests::named_fields(
+            required_fields: crate::scribe::tail_rpc::fixtures::named_fields(
                 std::iter::once("series_id").chain(CONTEXT),
             ),
             query_id: Uuid::new_v4(),

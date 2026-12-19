@@ -399,6 +399,51 @@ fn artifact_row_id(object_identity: &str) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+/// Inserts one writer-v2 artifact row inside the publication transaction,
+/// returning how many rows it added: 1 for a fresh row, 0 for a replay.
+///
+/// # Errors
+/// Returns a SQL invariant error when the promotion record does not encode and
+/// the SQL error for a failed insert.
+async fn insert_artifact_row(
+    connection: &mut sqlx::PgConnection,
+    row: &FileListArtifactInsert,
+) -> Result<u64, SqlError> {
+    Ok(sqlx::query(
+        "INSERT INTO vala.file_list \
+         (id,data_tenant_id,namespace,table_name,file_path,file_size,row_count,min_event_time,max_event_time,partition_granularity,partition_start,node_id,writer_epoch,wal_lsn_min,wal_lsn_max,file_ordinal,file_checksum,promotion_record,partition_dimensions) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
+         ON CONFLICT (data_tenant_id,node_id,writer_epoch,wal_lsn_min,wal_lsn_max,file_ordinal) DO NOTHING",
+    )
+    .bind(row.id)
+    .bind(row.data_tenant_id.as_uuid())
+    .bind(&row.namespace)
+    .bind(&row.table_name)
+    .bind(&row.file_path)
+    .bind(row.file_size)
+    .bind(row.row_count)
+    .bind(row.min_event_time)
+    .bind(row.max_event_time)
+    .bind(row.partition.time().granularity_str())
+    .bind(row.partition.time().start_utc())
+    .bind(row.node_id)
+    .bind(row.writer_epoch)
+    .bind(row.wal_lsn_min)
+    .bind(row.wal_lsn_max)
+    .bind(row.file_ordinal)
+    .bind(&row.file_checksum)
+    .bind(row.promotion_record.to_json().map_err(|error| {
+        SqlError::InvariantViolation {
+            detail: format!("writer-v2 promotion record does not encode: {error}"),
+        }
+    })?)
+    .bind(row.partition.dimension_bytes())
+    .execute(&mut *connection)
+    .await
+    .map_err(SqlError::from)?
+    .rows_affected())
+}
+
 /// Atomically publishes a complete writer-v2 artifact set under one actor fence.
 ///
 /// Either every contiguous row commits, or none do. Replays succeed only when
@@ -442,39 +487,7 @@ pub async fn insert_artifact_set_fenced(
     }
     let mut inserted = 0_u64;
     for row in rows {
-        inserted += sqlx::query(
-            "INSERT INTO vala.file_list \
-             (id,data_tenant_id,namespace,table_name,file_path,file_size,row_count,min_event_time,max_event_time,partition_granularity,partition_start,node_id,writer_epoch,wal_lsn_min,wal_lsn_max,file_ordinal,file_checksum,promotion_record,partition_dimensions) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) \
-             ON CONFLICT (data_tenant_id,node_id,writer_epoch,wal_lsn_min,wal_lsn_max,file_ordinal) DO NOTHING",
-        )
-        .bind(row.id)
-        .bind(row.data_tenant_id.as_uuid())
-        .bind(&row.namespace)
-        .bind(&row.table_name)
-        .bind(&row.file_path)
-        .bind(row.file_size)
-        .bind(row.row_count)
-        .bind(row.min_event_time)
-        .bind(row.max_event_time)
-        .bind(row.partition.time().granularity_str())
-        .bind(row.partition.time().start_utc())
-        .bind(row.node_id)
-        .bind(row.writer_epoch)
-        .bind(row.wal_lsn_min)
-        .bind(row.wal_lsn_max)
-        .bind(row.file_ordinal)
-        .bind(&row.file_checksum)
-        .bind(row.promotion_record.to_json().map_err(|error| {
-            SqlError::InvariantViolation {
-                detail: format!("writer-v2 promotion record does not encode: {error}"),
-            }
-        })?)
-        .bind(row.partition.dimension_bytes())
-        .execute(&mut *transaction)
-        .await
-        .map_err(SqlError::from)?
-        .rows_affected();
+        inserted += insert_artifact_row(&mut transaction, row).await?;
     }
     if inserted != 0 && inserted != u64::try_from(rows.len()).unwrap_or(u64::MAX) {
         return Err(SqlError::InvariantViolation {

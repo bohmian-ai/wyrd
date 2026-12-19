@@ -277,10 +277,7 @@ impl ScribeIngressCpuPool {
     ///
     /// Returns [`ScribeError::IngestBusy`] while pressure pauses new Bifrost
     /// work.
-    pub(crate) fn admit(
-        &self,
-        tenant: Option<DataTenantId>,
-    ) -> Result<Option<Operation>, ScribeError> {
+    pub fn admit(&self, tenant: Option<DataTenantId>) -> Result<Option<Operation>, ScribeError> {
         let Some(workloads) = &self.workloads else {
             return Ok(None);
         };
@@ -654,41 +651,41 @@ pub(crate) struct IngressDecodeInputs {
 /// Native persistence preprocessing builds one of these per record batch of a
 /// request; every batch of one request stamps the same request identity and
 /// admission instant.
-pub(crate) struct DecodeContext<'a> {
+pub struct DecodeContext<'a> {
     /// Source of the trusted subject/actor pair stamped on every row.
-    pub(crate) attribution: StampedAttribution,
+    pub attribution: StampedAttribution,
     /// Verified workload Service release a frame-attributed write stamps as
     /// `workload_card_uid`; ignored for row attribution.
-    pub(crate) workload: Option<&'a CardUid>,
+    pub workload: Option<&'a CardUid>,
     /// Card UIDs every row's `subject_card_uid` is authorized against: the
     /// frame's attributed UIDs, or the principal's signed scope.
-    pub(crate) card_scope: Option<&'a [CardUid]>,
+    pub card_scope: Option<&'a [CardUid]>,
     /// Accepted context the shared Service, environment, and subject
     /// dimensions are stamped from; `None` keeps each row's own values.
-    pub(crate) dimensions: Option<&'a crate::tables::FrameDimensions>,
+    pub dimensions: Option<&'a crate::tables::FrameDimensions>,
     /// Caller-supplied fingerprint required of the caller-owned source
     /// schema; `None` leaves conformance to the registered schema as the only
     /// schema authority.
-    pub(crate) expected_schema_fingerprint: Option<SchemaFingerprint>,
+    pub expected_schema_fingerprint: Option<SchemaFingerprint>,
     /// Stable request identity stamped into every accepted row.
-    pub(crate) request_id: &'a RequestId,
+    pub request_id: &'a RequestId,
     /// Admission instant in epoch microseconds, read once per batch and
     /// stamped as `wyrd_ingested_at`.
-    pub(crate) receipt_micros: i64,
+    pub receipt_micros: i64,
     /// Canonical built-in whose physical identity this decode must preserve.
     ///
     /// `Some` only for a canonical signal table. A dynamic or pre-declared
     /// table leaves this `None` and keeps the existing catalog-fingerprint
     /// check.
-    pub(crate) definition: Option<&'static crate::tables::BuiltinTableDefinition>,
+    pub definition: Option<&'static crate::tables::BuiltinTableDefinition>,
     /// Registered Iceberg schema whose field ids every stamped batch carries.
     ///
     /// `None` only for the embedded engine seam, which has no catalog owner
     /// and writes objects that no registered table promotes.
-    pub(crate) registered_schema: Option<&'a Arc<IcebergSchema>>,
+    pub registered_schema: Option<&'a Arc<IcebergSchema>>,
     /// The ingress lane's remembered conform plans; `None` builds the plan
     /// for every batch.
-    pub(crate) conform: Option<&'a ConformPlans>,
+    pub conform: Option<&'a ConformPlans>,
 }
 
 /// Applies source-contract validation and server-managed stamping to one batch.
@@ -857,7 +854,7 @@ pub(crate) fn conform_to_registered(
 /// [`Self::build`] and then applied to each batch of that shape by
 /// [`Self::apply`], which only moves or casts columns.
 #[derive(Debug)]
-pub(crate) struct ConformPlan {
+pub struct ConformPlan {
     /// The conformed schema every applied batch carries.
     schema: SchemaRef,
     /// Each output column's sent index, with the registered type it is cast
@@ -876,7 +873,7 @@ impl ConformPlan {
     /// [`ScribeError::FingerprintMismatch`] for a column the registered schema
     /// does not accept, a missing registered column, or a registered schema
     /// with no Arrow form.
-    pub(crate) fn build(sent: &Schema, registered: &IcebergSchema) -> Result<Self, ScribeError> {
+    pub fn build(sent: &Schema, registered: &IcebergSchema) -> Result<Self, ScribeError> {
         let mismatch = || ScribeError::FingerprintMismatch {
             table: "resolved ingress table".to_owned(),
         };
@@ -945,7 +942,7 @@ impl ConformPlan {
     /// Returns [`ScribeError::FingerprintMismatch`] when Arrow cannot cast an
     /// equivalent column and [`ScribeError::InvalidFrame`] when Arrow refuses
     /// the conformed batch, such as a null in a required registered column.
-    pub(crate) fn apply(&self, rows: &RecordBatch) -> Result<RecordBatch, ScribeError> {
+    pub fn apply(&self, rows: &RecordBatch) -> Result<RecordBatch, ScribeError> {
         let columns = self
             .columns
             .iter()
@@ -975,7 +972,7 @@ impl ConformPlan {
 /// shape replaces the remembered plan, so alternating shapes only rebuild.
 /// A refusal is never remembered.
 #[derive(Debug, Default)]
-pub(crate) struct ConformPlans {
+pub struct ConformPlans {
     /// Plans keyed by the registered schema's address; each entry holds that
     /// `Arc`, so the address cannot be reused while the entry exists.
     plans: std::sync::RwLock<std::collections::HashMap<usize, RememberedPlan>>,
@@ -1072,7 +1069,7 @@ fn layout(data_type: &DataType) -> SchemaFingerprint {
 /// Returns [`ScribeError::FingerprintMismatch`] when the registered schema
 /// has no Arrow form, and [`ScribeError::ContractViolation`] carrying the
 /// Variant refusal for the first failing value in row, then field, order.
-pub(crate) fn enforce_dynamic_variants(
+pub fn enforce_dynamic_variants(
     rows: &RecordBatch,
     registered: &IcebergSchema,
 ) -> Result<(), ScribeError> {
@@ -1403,7 +1400,7 @@ fn caller_run_id_column(rows: &RecordBatch) -> Result<Option<ArrayRef>, ScribeEr
 /// subject or actor column is missing or malformed, and a typed Scribe error
 /// when timestamp construction, managed-array construction, or final batch
 /// validation fails.
-pub(crate) fn stamp_correlation_columns(
+pub fn stamp_correlation_columns(
     rows: &RecordBatch,
     context: &DecodeContext<'_>,
 ) -> Result<RecordBatch, ScribeError> {
@@ -3594,6 +3591,72 @@ mod tests {
         );
     }
 
+    /// Doubles `projected` into two rows whose shared dimensions are all the
+    /// forged label `"forged"`, then appends each row's workload and subject
+    /// Card uid from `origins`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a column cannot be doubled or the batch does not build.
+    fn forged_dimension_rows(
+        projected: &RecordBatch,
+        origins: [(Option<&str>, Option<&str>); 2],
+    ) -> RecordBatch {
+        let schema = projected.schema();
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let mut columns: Vec<ArrayRef> = fields
+            .iter()
+            .zip(projected.columns())
+            .map(|(field, column)| {
+                if crate::tables::SHARED_DIMENSIONS.contains(&field.name().as_str()) {
+                    Arc::new(StringArray::from(vec!["forged"; 2])) as ArrayRef
+                } else {
+                    arrow::compute::concat(&[column.as_ref(), column.as_ref()]).expect("two rows")
+                }
+            })
+            .collect();
+        for (name, column) in [
+            (WORKLOAD_CARD_UID, origins.map(|(workload, _)| workload)),
+            (SUBJECT_CARD_UID, origins.map(|(_, subject)| subject)),
+        ] {
+            fields.push(Field::new(name, DataType::Utf8, true));
+            columns.push(Arc::new(StringArray::from(column.to_vec())));
+        }
+        batch(fields, columns)
+    }
+
+    /// Frame dimensions in `prod` describing `subject` as the Agent `planner`
+    /// and `checkout` and `billing` as the Services of those names, all at
+    /// version `2`.
+    fn planner_checkout_billing_dimensions(
+        subject: &CardUid,
+        checkout: &CardUid,
+        billing: &CardUid,
+    ) -> crate::tables::FrameDimensions {
+        let descriptor = |kind, name: &str| crate::tables::CardDescriptor {
+            kind,
+            name: name.to_owned(),
+            version: "2".to_owned(),
+        };
+        crate::tables::FrameDimensions {
+            environment: Some("prod".to_owned()),
+            cards: vec![
+                (
+                    subject.clone(),
+                    descriptor(wyrd_spec::envelope::CardKind::Agent, "planner"),
+                ),
+                (
+                    checkout.clone(),
+                    descriptor(wyrd_spec::envelope::CardKind::Service, "checkout"),
+                ),
+                (
+                    billing.clone(),
+                    descriptor(wyrd_spec::envelope::CardKind::Service, "billing"),
+                ),
+            ],
+        }
+    }
+
     /// A built-in table's shared dimensions are stamped from the frame's
     /// accepted context over whatever the rows carried: each row's Service
     /// from its own workload, so a mixed-origin frame keeps every origin, a
@@ -3628,53 +3691,8 @@ mod tests {
         let (subject, checkout, billing) = (uid(), uid(), uid());
         // Two rows, each naming its own workload and subject; every other
         // dimension the rows carry is a forged label.
-        let rows = |origins: [(Option<&str>, Option<&str>); 2]| {
-            let schema = projected.schema();
-            let mut fields: Vec<Field> =
-                schema.fields().iter().map(|f| f.as_ref().clone()).collect();
-            let mut columns: Vec<ArrayRef> = fields
-                .iter()
-                .zip(projected.columns())
-                .map(|(field, column)| {
-                    if crate::tables::SHARED_DIMENSIONS.contains(&field.name().as_str()) {
-                        Arc::new(StringArray::from(vec!["forged"; 2])) as ArrayRef
-                    } else {
-                        arrow::compute::concat(&[column.as_ref(), column.as_ref()])
-                            .expect("two rows")
-                    }
-                })
-                .collect();
-            for (name, column) in [
-                (WORKLOAD_CARD_UID, origins.map(|(workload, _)| workload)),
-                (SUBJECT_CARD_UID, origins.map(|(_, subject)| subject)),
-            ] {
-                fields.push(Field::new(name, DataType::Utf8, true));
-                columns.push(Arc::new(StringArray::from(column.to_vec())));
-            }
-            batch(fields, columns)
-        };
-        let descriptor = |kind, name: &str| crate::tables::CardDescriptor {
-            kind,
-            name: name.to_owned(),
-            version: "2".to_owned(),
-        };
-        let mut dimensions = crate::tables::FrameDimensions {
-            environment: Some("prod".to_owned()),
-            cards: vec![
-                (
-                    subject.clone(),
-                    descriptor(wyrd_spec::envelope::CardKind::Agent, "planner"),
-                ),
-                (
-                    checkout.clone(),
-                    descriptor(wyrd_spec::envelope::CardKind::Service, "checkout"),
-                ),
-                (
-                    billing.clone(),
-                    descriptor(wyrd_spec::envelope::CardKind::Service, "billing"),
-                ),
-            ],
-        };
+        let rows = |origins| forged_dimension_rows(&projected, origins);
+        let mut dimensions = planner_checkout_billing_dimensions(&subject, &checkout, &billing);
         let scope = [subject.clone()];
         let request_id = RequestId::now_v7();
         let principal = principal();

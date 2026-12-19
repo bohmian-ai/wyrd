@@ -450,7 +450,7 @@ pub(crate) struct PreparedSlice {
 /// Such an id is the content, so its slices carry an empty logical identity
 /// (zero digest and length) on the live path and in replay alike, and a retry
 /// is recognised by id alone.
-pub(crate) fn is_content_derived(batch_id: Uuid) -> bool {
+pub fn is_content_derived(batch_id: Uuid) -> bool {
     batch_id.get_version() == Some(uuid::Version::Custom)
 }
 
@@ -1428,6 +1428,54 @@ mod tests {
         }
     }
 
+    /// Three independent encoder streams: a dictionary column, an integer
+    /// column, and a text column, each a distinct schema.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a stream's batch does not build.
+    fn alternating_encoder_streams() -> [RecordBatch; 3] {
+        use arrow::array::{DictionaryArray, StringArray};
+        use arrow::datatypes::Int32Type;
+
+        let dictionary: DictionaryArray<Int32Type> =
+            (0..512).map(|row| ["x", "y", "z"][row % 3]).collect();
+        [
+            RecordBatch::try_from_iter(vec![("dictionary", Arc::new(dictionary) as ArrayRef)])
+                .expect("dictionary rows"),
+            RecordBatch::try_from_iter(vec![(
+                "value",
+                Arc::new(Int64Array::from_iter_values(0..2048)) as ArrayRef,
+            )])
+            .expect("integer rows"),
+            RecordBatch::try_from_iter(vec![(
+                "text",
+                Arc::new(StringArray::from_iter_values(
+                    (0..512).map(|row| format!("t{row}")),
+                )) as ArrayRef,
+            )])
+            .expect("text rows"),
+        ]
+    }
+
+    /// One row of a dictionary-of-dictionary column, which the IPC encoder
+    /// refuses.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the batch does not build.
+    fn dictionary_of_dictionary_rows() -> RecordBatch {
+        let nested = DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Utf8),
+            )),
+        );
+        RecordBatch::try_from_iter(vec![("nested", arrow::array::new_null_array(&nested, 1))])
+            .expect("dictionary-of-dictionary rows")
+    }
+
     /// A lane worker reuses one charged encoder context across independent
     /// streams of alternating tenants, schemas and dictionaries, while every
     /// earlier stream's output stays live: each stream is byte for byte the
@@ -1437,8 +1485,6 @@ mod tests {
     #[test]
     fn lane_workers_reuse_charged_encoder_contexts() {
         use crate::resources::{BifrostRole, BifrostRuntimeResources, ScribeMemoryCategory};
-        use arrow::array::{DictionaryArray, StringArray};
-        use arrow::datatypes::Int32Type;
 
         let roles =
             BifrostRuntimeResources::composed_for_test(1 << 30, 1 << 30, [BifrostRole::Scribe]);
@@ -1454,24 +1500,7 @@ mod tests {
             .start_handler(super::mark_ingress_worker)
             .build()
             .expect("one worker");
-        let dictionary: DictionaryArray<Int32Type> =
-            (0..512).map(|row| ["x", "y", "z"][row % 3]).collect();
-        let streams = [
-            RecordBatch::try_from_iter(vec![("dictionary", Arc::new(dictionary) as ArrayRef)])
-                .expect("dictionary rows"),
-            RecordBatch::try_from_iter(vec![(
-                "value",
-                Arc::new(Int64Array::from_iter_values(0..2048)) as ArrayRef,
-            )])
-            .expect("integer rows"),
-            RecordBatch::try_from_iter(vec![(
-                "text",
-                Arc::new(StringArray::from_iter_values(
-                    (0..512).map(|row| format!("t{row}")),
-                )) as ArrayRef,
-            )])
-            .expect("text rows"),
-        ];
+        let streams = alternating_encoder_streams();
 
         let encoders = EncoderContexts::new(1, scribe.clone(), usize::MAX);
         let mut outputs = Vec::new();
@@ -1487,16 +1516,7 @@ mod tests {
                 "a retained context is worker metadata, not a request's prepared slice"
             );
         }
-        let nested = DataType::Dictionary(
-            Box::new(DataType::Int32),
-            Box::new(DataType::Dictionary(
-                Box::new(DataType::Int32),
-                Box::new(DataType::Utf8),
-            )),
-        );
-        let unencodable =
-            RecordBatch::try_from_iter(vec![("nested", arrow::array::new_null_array(&nested, 1))])
-                .expect("dictionary-of-dictionary rows");
+        let unencodable = dictionary_of_dictionary_rows();
         assert!(worker.install(|| encoders.encode(&unencodable)).is_err());
         assert_eq!(
             (encoders.charged_bytes(), charged()),

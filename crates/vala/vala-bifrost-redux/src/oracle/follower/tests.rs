@@ -1,6 +1,6 @@
 //! Authenticated preflight and role-local provider behavior proofs.
 
-use crate::scribe::tail_rpc::tests::StagedGenerationFixture;
+use crate::scribe::tail_rpc::fixtures::StagedGenerationFixture;
 use crate::scribe::wal::WalLsn;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1591,7 +1591,7 @@ async fn resolve_staged_fixture(
         namespace: "bifrost.bifrost".to_owned(),
         table: "events".to_owned(),
     };
-    let request = crate::scribe::tail_rpc::tests::captured(
+    let request = crate::scribe::tail_rpc::fixtures::captured(
         &service,
         &FetchLiveTailRequest {
             query_id: test_query_id(),
@@ -1644,7 +1644,7 @@ async fn resolve_staged_fixture(
 async fn scribe_staged_scan_prunes_non_matching_row_groups() {
     use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
 
-    let fixture = crate::scribe::tail_rpc::tests::staged_generation_fixture_with_runs(1);
+    let fixture = crate::scribe::tail_rpc::fixtures::staged_generation_fixture_with_runs(1);
     let service = Arc::clone(&fixture.service);
     let session = SessionContext::new_with_config(
         crate::resources::OracleSessionShape::for_test().session_config(),
@@ -1717,7 +1717,7 @@ async fn scribe_staged_scan_prunes_non_matching_row_groups() {
 /// Panics when the stream fails or the lease outlives the dropped read.
 #[tokio::test]
 async fn a_dropped_staged_scan_releases_its_lease_immediately() {
-    let fixture = crate::scribe::tail_rpc::tests::staged_generation_fixture_with_runs(2);
+    let fixture = crate::scribe::tail_rpc::fixtures::staged_generation_fixture_with_runs(2);
     let service = Arc::clone(&fixture.service);
     // One partition, so the stream is the leaf's own rather than a
     // coalescing stream whose spawned partition tasks end asynchronously.
@@ -1905,7 +1905,7 @@ async fn scribe_live_sources_read_every_row_once_at_their_partition_count() {
     assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
 
     // A mixed cut: staged runs `[1, 2, 3]` plus one newer memtable batch.
-    let fixture = crate::scribe::tail_rpc::tests::staged_generation_fixture_with_runs(1);
+    let fixture = crate::scribe::tail_rpc::fixtures::staged_generation_fixture_with_runs(1);
     let newer = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new(
             "value",

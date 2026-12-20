@@ -74,127 +74,6 @@ impl Ord for DeferredDictSegment {
     }
 }
 
-/// Computes bytes added by growing a `Vec` from `cap` (with `len == cap`) by
-/// doubling, returning `0` when spare capacity exists.
-fn growth_bytes_for(len: usize, cap: usize, elem_size: usize) -> usize {
-    if len == cap { cap.saturating_add(cap.max(2)).saturating_mul(elem_size) } else { 0 }
-}
-
-/// Decodes strictly ascending front-coded dictionary `codes_asc` through
-/// restart blocks, charging `tracked` before allocating the output vector and
-/// each copied key payload. Reverses the result when `descending` so entries
-/// are ordered best-first.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] if decoding fails, an entry is NULL, or
-/// `tracked` refuses memory admission.
-fn decode_ordered_dict_keys(
-    dict: &crate::vortex_scan::DeferredFrontCoded,
-    codes_asc: &[u32],
-    descending: bool,
-    (ctx, decode): (&mut ExecutionCtx, &MemoryReservation),
-    (tracked, live_base): (&mut FusedReservation, usize),
-) -> DataFusionResult<(Vec<(u32, SortVal)>, usize)> {
-    let vec_bytes = codes_asc.len().saturating_mul(size_of::<(u32, SortVal)>());
-    tracked.sync(live_base.saturating_add(vec_bytes))?;
-    let (mut out, mut key_bytes) = (Vec::with_capacity(codes_asc.len()), 0_usize);
-    dict.visit_codes(codes_asc, ctx, decode, |code, entry| {
-        let bytes = entry.ok_or_else(|| {
-            DataFusionError::Internal("sorted front-coded dictionary holds a NULL".to_owned())
-        })?;
-        key_bytes = key_bytes.saturating_add(bytes.len());
-        tracked.sync(live_base.saturating_add(vec_bytes).saturating_add(key_bytes))?;
-        out.push((code, SortVal::Bytes(bytes.to_vec())));
-        Ok(())
-    })?;
-    if descending { out.reverse(); }
-    Ok((out, key_bytes))
-}
-
-/// Proven full-domain lazy front-coded dictionary suspended in
-/// [`DeferredDictHeads`] until global merge proves its entries survive.
-struct DeferredDomainRecord {
-    /// Whole-dictionary identity and backing slice handle.
-    dict: crate::vortex_scan::DeferredFrontCoded,
-    /// Physical file index containing this domain's batch.
-    file_idx: u32,
-    /// Constituent code segments covering every delivered row of this domain.
-    segments: Vec<DomainCodeSeg>,
-    /// Winning `(code, key)` entries ordered best-first (at most `fetch + skip`).
-    entries: Vec<(u32, SortVal)>,
-    /// Primary sort options `entries` are ordered under.
-    opts: SortOptions,
-    /// Arrival position within the store.
-    seq: usize,
-    /// Charged bytes for segments, entries, and keys (`values` charged separately).
-    bytes: usize,
-    /// Shared charge token for this dictionary's values array.
-    values: Arc<usize>,
-}
-
-impl DeferredDomainRecord {
-    /// Best key this domain can contribute.
-    #[inline] fn best(&self) -> &SortVal { &self.entries[0].1 }
-
-    /// Computes bytes charged for `segments` (capacity + code arrays + validity bitmaps).
-    fn segment_bytes(segments: &[DomainCodeSeg]) -> usize {
-        segments.iter().fold(segments.len().saturating_mul(size_of::<DomainCodeSeg>()), |acc, (codes, mask, _, _)| {
-            let v = if matches!(mask, Mask::Values(_)) { mask.len().div_ceil(8) } else { 0 };
-            acc.saturating_add(usize::try_from(codes.to_array_ref().nbytes()).unwrap_or(usize::MAX))
-                .saturating_add(v)
-        })
-    }
-
-    /// Computes bytes charged for `entries` (capacity + key payloads).
-    fn entry_bytes(entries: &[(u32, SortVal)]) -> usize {
-        entries.iter().fold(entries.len().saturating_mul(size_of::<(u32, SortVal)>()), |acc, (_, k)| acc.saturating_add(k.heap_bytes()))
-    }
-
-    /// Computes exact owned bytes of `segments` and `entries` using vector capacities.
-    fn owned_bytes(segments: &Vec<DomainCodeSeg>, entries: &Vec<(u32, SortVal)>) -> usize {
-        Self::segment_bytes(segments)
-            .saturating_add(segments.capacity().saturating_sub(segments.len()).saturating_mul(size_of::<DomainCodeSeg>()))
-            .saturating_add(Self::entry_bytes(entries))
-            .saturating_add(entries.capacity().saturating_sub(entries.len()).saturating_mul(size_of::<(u32, SortVal)>()))
-    }
-}
-
-impl PartialEq for DeferredDomainRecord { fn eq(&self, o: &Self) -> bool { self.cmp(o) == Ordering::Equal } }
-impl Eq for DeferredDomainRecord {}
-impl PartialOrd for DeferredDomainRecord { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
-impl Ord for DeferredDomainRecord {
-    fn cmp(&self, o: &Self) -> Ordering { self.best().cmp_with(o.best(), self.opts).then(self.seq.cmp(&o.seq)) }
-}
-
-/// One suspended item merged globally best-key-first in [`PendingDictHeads::drain`].
-enum PendingItem {
-    /// Ordinary ranked dictionary-head segment.
-    Seg(DeferredDictSegment),
-    /// Proven full-domain lazy dictionary.
-    Domain(DeferredDomainRecord),
-}
-
-impl PendingItem {
-    /// Ordering key triple `(best, opts, seq)`.
-    fn key(&self) -> (&SortVal, SortOptions, usize) {
-        match self {
-            Self::Seg(s) => (&s.best, s.opts, s.seq),
-            Self::Domain(d) => (d.best(), d.opts, d.seq),
-        }
-    }
-}
-
-impl PartialEq for PendingItem { fn eq(&self, o: &Self) -> bool { self.cmp(o) == Ordering::Equal } }
-impl Eq for PendingItem {}
-impl PartialOrd for PendingItem { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
-impl Ord for PendingItem {
-    fn cmp(&self, o: &Self) -> Ordering {
-        let ((ba, oa, sa), (bb, _, sb)) = (self.key(), o.key());
-        ba.cmp_with(bb, oa).then(sa.cmp(&sb))
-    }
-}
-
 /// Worker-local store of suspended key-only dictionary-head segments.
 ///
 /// Ranking reads no code, so a segment whose entries still compete is
@@ -217,8 +96,6 @@ impl Ord for PendingItem {
 struct DeferredDictHeads {
     /// Suspended segments, most displaceable on top.
     segments: BinaryHeap<DeferredDictSegment>,
-    /// Suspended proven full-domain lazy dictionaries, most displaceable on top.
-    domains: BinaryHeap<DeferredDomainRecord>,
     /// Address and charge token of the most recently suspended values array,
     /// so consecutive segments of one dictionary share one charge in O(1).
     last_values: Option<(usize, Weak<usize>)>,
@@ -305,20 +182,15 @@ impl DeferredDictHeads {
         }
     }
 
-    /// Releases `record_bytes` and, if `token` is the last holder, `*token`.
-    fn release_record(&mut self, record_bytes: usize, token: &Arc<usize>) {
-        let values = if Arc::strong_count(token) == 1 { **token } else { 0 };
-        self.charged = self.charged.saturating_sub(record_bytes.saturating_add(values));
-    }
-
-    /// Drops `seg`, releasing its record and (when last) dictionary values charges.
+    /// Drops `seg`, releasing its record charge and, when it is the last
+    /// record retaining them, its dictionary values' charge.
     fn release(&mut self, seg: DeferredDictSegment) {
-        self.release_record(seg.bytes, &seg.values);
-    }
-
-    /// Drops `dom`, releasing its record and (when last) dictionary values charges.
-    fn release_domain(&mut self, dom: DeferredDomainRecord) {
-        self.release_record(dom.bytes, &dom.values);
+        let values = if Arc::strong_count(&seg.values) == 1 {
+            *seg.values
+        } else {
+            0
+        };
+        self.charged = self.charged.saturating_sub(seg.bytes.saturating_add(values));
     }
 
     /// Drops, without ranking or reading a code, every suspended segment
@@ -334,16 +206,6 @@ impl DeferredDictHeads {
         {
             if let Some(seg) = self.segments.pop() {
                 self.release(seg);
-            }
-        }
-        while self
-            .domains
-            .peek()
-            .is_some_and(|d| d.best().cmp_with(worst, d.opts) != Ordering::Less)
-        {
-            if let Some(dom) = self.domains.pop() {
-                #[cfg(test)] FULL_DOMAIN_SKIPPED_DOMAINS.fetch_add(1, AtomicOrdering::Relaxed);
-                self.release_domain(dom);
             }
         }
     }
@@ -387,8 +249,9 @@ impl DeferredDictHeads {
 struct PendingStore {
     /// The worker's suspended segments, most displaceable on top.
     heads: DeferredDictHeads,
-    /// `heads`' segments and domains best key last, filled when global drain starts.
-    sorted: Vec<PendingItem>,
+    /// `heads`' segments best key last, filled when the global drain starts;
+    /// it reuses the store's backing allocation, already charged.
+    sorted: Vec<DeferredDictSegment>,
     /// Reservation holding `heads`' charge.
     res: FusedReservation,
 }
@@ -459,7 +322,7 @@ impl PendingDictHeads {
             store.heads.prune(worst);
             store.settle()?;
         }
-        if store.heads.segments.is_empty() && store.heads.domains.is_empty() {
+        if store.heads.segments.is_empty() {
             return Ok(());
         }
         self.dir.reserve_list(&mut self.stores, 1)?;
@@ -490,30 +353,16 @@ impl PendingDictHeads {
         let mut heads = Vec::new();
         self.dir.reserve_list(&mut heads, self.stores.len())?;
         for (idx, store) in self.stores.iter_mut().enumerate() {
-            let count = store.heads.segments.len().saturating_add(store.heads.domains.len());
-            self.dir.reserve_list(&mut store.sorted, count)?;
-            store.sorted.clear();
-            store.sorted.extend(std::mem::take(&mut store.heads.segments).into_iter().map(PendingItem::Seg));
-            store.sorted.extend(std::mem::take(&mut store.heads.domains).into_iter().map(PendingItem::Domain));
-            store.sorted.sort_unstable();
-            store.sorted.reverse();
-            heads.extend(store.sorted.pop().map(|item| Reverse((item, idx))));
+            let mut sorted = std::mem::take(&mut store.heads.segments).into_sorted_vec();
+            sorted.reverse();
+            store.sorted = sorted;
+            heads.extend(store.sorted.pop().map(|seg| Reverse((seg, idx))));
         }
         let mut heads = BinaryHeap::from(heads);
-        while let Some(Reverse((item, idx))) = heads.pop() {
+        while let Some(Reverse((seg, idx))) = heads.pop() {
             let store = &mut self.stores[idx];
-            let resumed = match item {
-                PendingItem::Seg(seg) => {
-                    let r = ingestor.resume_deferred_dict_heads(&seg, 0);
-                    store.heads.release(seg);
-                    r
-                }
-                PendingItem::Domain(dom) => {
-                    let r = ingestor.resume_full_domain(&dom, 0);
-                    store.heads.release_domain(dom);
-                    r
-                }
-            };
+            let resumed = ingestor.resume_deferred_dict_heads(&seg, 0);
+            store.heads.release(seg);
             resumed?;
             store.settle()?;
             heads.extend(store.sorted.pop().map(|next| Reverse((next, idx))));
@@ -630,8 +479,7 @@ impl Phase1SegmentIngestor<'_> {
             .charged
             .saturating_add(record)
             .saturating_add(values_charge);
-        deferred.backing = deferred.segments.capacity() * size_of::<DeferredDictSegment>()
-            + deferred.domains.capacity() * size_of::<DeferredDomainRecord>();
+        deferred.backing = deferred.segments.capacity() * size_of::<DeferredDictSegment>();
         deferred.arrivals += 1;
         deferred.resume_reserve = reserve;
         Ok(())
@@ -662,24 +510,13 @@ impl Phase1SegmentIngestor<'_> {
     /// failure, or [`DataFusionError::Internal`] if a suspended segment no
     /// longer takes the dictionary-head path.
     fn drain_deferred_dict_heads(&mut self, extra_scratch_bytes: usize) -> DataFusionResult<()> {
-        let count = self.deferred.segments.len().saturating_add(self.deferred.domains.len());
-        self.tracked.sync(self.live_heap_bytes(extra_scratch_bytes.saturating_add(count.saturating_mul(size_of::<PendingItem>()))))?;
-        let mut items = Vec::with_capacity(count);
-        items.extend(std::mem::take(&mut self.deferred.segments).into_iter().map(PendingItem::Seg));
-        items.extend(std::mem::take(&mut self.deferred.domains).into_iter().map(PendingItem::Domain));
-        items.sort_unstable();
+        let pending = std::mem::take(&mut self.deferred.segments).into_sorted_vec();
         let mut drained = Ok(());
-        for item in items {
-            match item {
-                PendingItem::Seg(seg) => {
-                    if drained.is_ok() { drained = self.resume_deferred_dict_heads(&seg, extra_scratch_bytes); }
-                    self.deferred.release(seg);
-                }
-                PendingItem::Domain(dom) => {
-                    if drained.is_ok() { drained = self.resume_full_domain(&dom, extra_scratch_bytes); }
-                    self.deferred.release_domain(dom);
-                }
+        for seg in pending {
+            if drained.is_ok() {
+                drained = self.resume_deferred_dict_heads(&seg, extra_scratch_bytes);
             }
+            self.deferred.release(seg);
         }
         self.deferred.charged = 0;
         self.deferred.backing = 0;
@@ -687,86 +524,6 @@ impl Phase1SegmentIngestor<'_> {
         self.deferred.arrivals = 0;
         self.deferred.resume_reserve = 0;
         drained
-    }
-
-    /// Resumes one suspended proven full-domain dictionary against the current
-    /// heap, skipping it with zero code visits if the full heap already beats
-    /// its best key; otherwise counting multiplicity once across all constituent
-    /// segments with cancellation polling and expanding winners best-first.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on cancellation, out-of-range code, or
-    /// memory reservation failure.
-    fn resume_full_domain(
-        &mut self,
-        dom: &DeferredDomainRecord,
-        extra_scratch_bytes: usize,
-    ) -> DataFusionResult<()> {
-        check_cancelled(self.cancel)?;
-        if self.full_heap_worst_primary().is_some_and(|w| dom.best().cmp_with(w, dom.opts) != Ordering::Less) {
-            #[cfg(test)] FULL_DOMAIN_SKIPPED_DOMAINS.fetch_add(1, AtomicOrdering::Relaxed);
-            return Ok(());
-        }
-        let mut heads = Vec::new();
-        let heads_bytes = dom.entries.len().saturating_mul(size_of::<(u32, u32)>());
-        let mut extra = extra_scratch_bytes.saturating_add(heads_bytes);
-        self.tracked.sync(self.live_heap_bytes(extra))?;
-        heads.reserve_exact(dom.entries.len());
-        if dom.opts.descending { heads.extend(dom.entries.iter().rev().map(|&(c, _)| (c, 0))); }
-        else { heads.extend(dom.entries.iter().map(|&(c, _)| (c, 0))); }
-        let table_len = head_table_len(&heads);
-        extra = extra.saturating_add(table_len.saturating_mul(size_of::<u32>()));
-        self.tracked.sync(self.live_heap_bytes(extra))?;
-        let mut table = Vec::new();
-        push_head_table(&heads, &mut table);
-        #[cfg(test)] FULL_DOMAIN_COUNTED_DOMAINS.fetch_add(1, AtomicOrdering::Relaxed);
-        for (codes, mask, offset, len) in &dom.segments {
-            check_cancelled(self.cancel)?;
-            count_dict_heads((codes, mask, *offset, *len), (None, dom.dict.len()), None, (self.ctx, self.cancel), &mut heads, &table, (|_| false, |_| false))?;
-            #[cfg(test)] FULL_DOMAIN_COUNT_VISITS.fetch_add(*len, AtomicOrdering::Relaxed);
-        }
-        let dummy = DecodedSegment { len: 0, columns: Vec::new() };
-        let rows = SegmentRows { seg: &dummy, row_indices: None, file_idx: dom.file_idx, selected: None, extra_scratch_bytes: extra };
-        for step in 0..heads.len() {
-            let (code, count) = heads[if dom.opts.descending { heads.len() - 1 - step } else { step }];
-            if count > 0 && !self.admit_key_copies(rows, (u64::from(code), &dom.entries[step].1), count as usize)? {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    /// Suspends one proven full-domain lazy dictionary in `self.deferred`
-    /// after charging its segments, entries, values, and backing growth.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `self.tracked`
-    /// refuses the reservation; `self.deferred` is then unchanged.
-    fn suspend_full_domain(
-        &mut self,
-        dom: (crate::vortex_scan::DeferredFrontCoded, u32, Vec<DomainCodeSeg>, Vec<(u32, SortVal)>, usize),
-        extra_scratch_bytes: usize,
-    ) -> DataFusionResult<()> {
-        let (dict, file_idx, segments, entries, values_bytes) = dom;
-        let record_bytes = DeferredDomainRecord::owned_bytes(&segments, &entries);
-        let cap = self.deferred.domains.capacity();
-        let growth = growth_bytes_for(self.deferred.domains.len(), cap, size_of::<DeferredDomainRecord>());
-        let live = self.live_heap_bytes(extra_scratch_bytes);
-        self.tracked.sync(live.saturating_add(record_bytes).saturating_add(values_bytes).saturating_add(growth))?;
-        let d = &mut *self.deferred;
-        if growth > 0 { d.domains.reserve_exact(cap.max(2)); }
-        let seq = d.arrivals;
-        d.arrivals += 1;
-        d.charged = d.charged.saturating_add(record_bytes).saturating_add(values_bytes);
-        d.domains.push(DeferredDomainRecord {
-            dict, file_idx, segments, entries, opts: self.spec.sort_options[0],
-            seq, bytes: record_bytes, values: Arc::new(values_bytes),
-        });
-        d.backing = d.segments.capacity().saturating_mul(size_of::<DeferredDictSegment>())
-            .saturating_add(d.domains.capacity().saturating_mul(size_of::<DeferredDomainRecord>()));
-        Ok(())
     }
 
     /// Resumes suspended segment `seg` for [`Self::drain_deferred_dict_heads`]

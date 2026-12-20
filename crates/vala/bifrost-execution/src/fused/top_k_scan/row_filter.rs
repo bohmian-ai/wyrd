@@ -80,98 +80,6 @@ struct LiteralMatch<'a> {
     finder: Option<memchr::memmem::Finder<'a>>,
 }
 
-/// Direct zero-copy UTF-8 dictionary storage (`VarBin` or `VarBinView`) for
-/// checked per-entry byte access without whole-value conversion.
-enum DirectDictValues {
-    /// Flat `VarBin` with primitive offsets and contiguous payload bytes.
-    VarBin { offsets: vortex::array::arrays::PrimitiveArray, bytes: vortex::buffer::ByteBuffer, mask: Mask },
-    /// Flat `VarBinView` sharing its view buffers.
-    VarBinView { view: VarBinViewArray, mask: Mask },
-}
-
-impl DirectDictValues {
-    /// Opens `values` for direct checked access, returning `Ok(None)` for
-    /// unsupported encodings (or non-primitive `VarBin` offsets when
-    /// `!allow_decode_offsets`). Calls `charge` before allocating buffers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if `charge`, offset decode, or validity fails.
-    fn try_open(
-        values: &VortexArrayRef,
-        ctx: &mut ExecutionCtx,
-        allow_decode_offsets: bool,
-        mut charge: impl FnMut(usize) -> DataFusionResult<()>,
-    ) -> DataFusionResult<Option<Self>> {
-        use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
-        use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};
-        let ext = |e| DataFusionError::External(Box::new(e));
-        let len = values.len();
-        if let Some(vb) = values.as_opt::<VarBin>() {
-            let decode = !vb.offsets().is::<Primitive>();
-            if decode && !allow_decode_offsets { return Ok(None); }
-            charge(len.div_ceil(8).saturating_add(usize::from(decode) * len.saturating_add(1).saturating_mul(8)))?;
-            let offsets = vb.offsets().clone().execute::<PrimitiveArray>(ctx).map_err(ext)?;
-            let mask = vb.validity().map_err(ext)?.execute_mask(len, ctx).map_err(ext)?;
-            Ok(Some(Self::VarBin { offsets, bytes: vb.bytes().clone(), mask }))
-        } else if let Some(view) = values.as_opt::<VarBinView>() {
-            charge(len.div_ceil(8))?;
-            let view = view.into_owned();
-            let mask = view.validity().map_err(ext)?.execute_mask(len, ctx).map_err(ext)?;
-            Ok(Some(Self::VarBinView { view, mask }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    /// Returns the dictionary entry count.
-    #[inline] fn len(&self) -> usize { self.mask().len() }
-
-    /// Returns the entry validity mask.
-    #[inline] const fn mask(&self) -> &Mask {
-        match self { Self::VarBin { mask, .. } | Self::VarBinView { mask, .. } => mask }
-    }
-
-    /// Returns heap bytes held by a materialized validity bitmap, if any.
-    #[inline] fn mask_bytes(&self) -> usize {
-        if matches!(self.mask(), Mask::Values(_)) { self.len().div_ceil(8) } else { 0 }
-    }
-
-    /// Returns the byte slice of valid entry `i` after bounds checking.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] if `i` or its offsets are out of bounds.
-    #[inline] fn bytes_at(&self, i: usize) -> DataFusionResult<&[u8]> {
-        use crate::storage::dictionary::onpair::varbinview_bytes_at;
-        use num_traits::ToPrimitive;
-        match self {
-            Self::VarBin { offsets, bytes, .. } => vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
-                let offs = offsets.as_slice::<P>();
-                let (s, e) = (offs.get(i).and_then(ToPrimitive::to_usize), offs.get(i + 1).and_then(ToPrimitive::to_usize));
-                s.zip(e).and_then(|(s, e)| bytes.as_slice().get(s..e))
-                    .ok_or_else(|| DataFusionError::Execution(format!("dictionary entry {i}: offsets out of bounds")))
-            }),
-            Self::VarBinView { view, .. } if i < view.len() => Ok(varbinview_bytes_at(view, i)),
-            Self::VarBinView { view, .. } => Err(DataFusionError::Execution(format!(
-                "dictionary entry {i}: index out of bounds for {}-entry dictionary", view.len()
-            ))),
-        }
-    }
-
-    /// Returns entry `i` (`None` for NULL) after checking bounds and validity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] if `i` or its offsets are out of bounds.
-    #[inline] fn entry(&self, i: usize) -> DataFusionResult<Option<&[u8]>> {
-        if i >= self.len() {
-            return Err(DataFusionError::Execution(format!("dictionary code {i} out of range for {}-entry dictionary", self.len())));
-        }
-        if self.mask().all_true() || self.mask().value(i) { self.bytes_at(i).map(Some) } else { Ok(None) }
-    }
-}
-
 impl<'a> LiteralMatch<'a> {
     /// Builds a matcher for `needle`, compiling a borrowed substring searcher
     /// only for nonempty [`LiteralShape::Contains`] patterns.
@@ -310,25 +218,41 @@ impl<'a> LiteralMatch<'a> {
         work: Option<&mut TopKWork>,
     ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
         use crate::storage::dictionary::onpair::varbinview_bytes_at;
-        use vortex::array::arrays::PrimitiveArray;
+        use num_traits::ToPrimitive;
+        use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
+        use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};
         let external = |e| DataFusionError::External(Box::new(e));
         let len = values.len();
-        let (lane, is_direct) = if let Some(direct) =
-            DirectDictValues::try_open(values, ctx, true, |b| reservation.try_grow(b))?
-        {
-            let lane = self.verdict_lane(direct.mask(), reservation, |i| direct.bytes_at(i))?;
-            (lane, true)
-        } else {
-            let view = Self::rebuild_view(values, ctx, reservation)?;
-            let mask = view
-                .validity()
-                .map_err(external)?
-                .execute_mask(len, ctx)
-                .map_err(external)?;
-            let lane =
-                self.verdict_lane(&mask, reservation, |i| Ok(varbinview_bytes_at(&view, i)))?;
-            (lane, false)
-        };
+        let (lane, is_direct) =
+            if let Some(vb) = values.as_opt::<VarBin>() {
+                let decoded_offsets = (!vb.offsets().is::<Primitive>()).then(|| len.saturating_add(1).saturating_mul(8));
+                reservation.try_grow(len.div_ceil(8).saturating_add(decoded_offsets.unwrap_or(0)))?;
+                let offsets = vb.offsets().clone().execute::<PrimitiveArray>(ctx).map_err(external)?;
+                let mask = vb.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
+                let bytes = vb.bytes().as_slice();
+                let lane = vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
+                    let offsets = offsets.as_slice::<P>();
+                    self.verdict_lane(&mask, reservation, |i| {
+                        let start = offsets.get(i).and_then(ToPrimitive::to_usize);
+                        let end = offsets.get(i + 1).and_then(ToPrimitive::to_usize);
+                        start.zip(end).and_then(|(s, e)| bytes.get(s..e)).ok_or_else(|| {
+                            DataFusionError::Execution(format!("dictionary entry {i}: offsets out of bounds"))
+                        })
+                    })?
+                });
+                (lane, true)
+            } else {
+                let (view, is_direct) = match values.as_opt::<VarBinView>() {
+                    Some(view) => {
+                        reservation.try_grow(len.div_ceil(8))?;
+                        (view.into_owned(), true)
+                    }
+                    None => (Self::rebuild_view(values, ctx, reservation)?, false),
+                };
+                let mask = view.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
+                let lane = self.verdict_lane(&mask, reservation, |i| Ok(varbinview_bytes_at(&view, i)))?;
+                (lane, is_direct)
+            };
         if let Some(w) = work {
             if is_direct {
                 w.direct_entries = w.direct_entries.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));

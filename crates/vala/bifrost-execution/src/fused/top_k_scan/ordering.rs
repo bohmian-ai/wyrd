@@ -891,44 +891,7 @@ fn admit_deferred_rank(
 /// `n`-th best eligible code (`None` when fewer than `n` are eligible).
 type FullDomainSlice = (crate::storage::file_cache::FlatDictKey, Option<Option<usize>>);
 
-/// Process-wide test counter of candidate-first primitive-order segments.
-#[cfg(test)]
-static CANDIDATE_FIRST_SEGMENTS: AtomicUsize = AtomicUsize::new(0);
-/// Process-wide test counter of direct dictionary checks in candidate-first mode.
-#[cfg(test)]
-static CANDIDATE_FIRST_CHECKS: AtomicUsize = AtomicUsize::new(0);
-/// Process-wide test counter of proven full-domain dictionaries counted.
-#[cfg(test)]
-static FULL_DOMAIN_COUNTED_DOMAINS: AtomicUsize = AtomicUsize::new(0);
-/// Process-wide test counter of row-code visits during full-domain counting.
-#[cfg(test)]
-static FULL_DOMAIN_COUNT_VISITS: AtomicUsize = AtomicUsize::new(0);
-/// Process-wide test counter of proven full-domain dictionaries skipped without counting.
-#[cfg(test)]
-static FULL_DOMAIN_SKIPPED_DOMAINS: AtomicUsize = AtomicUsize::new(0);
-
-/// One constituent code segment of a proven full-domain dictionary.
-type DomainCodeSeg = (crate::vortex_engine::vector::DictCodes, Mask, usize, usize);
-
-/// Non-empty batch segments grouped by proven full-domain dictionary identity.
-struct DomainGroup<'a> {
-    /// Whole-dictionary identity and slice handle.
-    dict: crate::vortex_scan::DeferredFrontCoded,
-    /// Values handle for lane resolution and byte accounting.
-    values: &'a VortexArrayRef,
-    /// First segment carrying this domain (passed to `resolve_lane`).
-    first_seg: &'a DecodedSegment,
-    /// Constituent code segments covering every delivered row of this domain.
-    segments: Vec<DomainCodeSeg>,
-}
-
 impl SpanProbeDictResolver {
-    /// Returns `true` when `key` was proven fully referenced in the current
-    /// scan batch by [`Self::record_full_domain`].
-    fn has_full_domain(&self, key: &crate::storage::file_cache::FlatDictKey) -> bool {
-        self.full_domain.iter().any(|(slice, _)| slice == key)
-    }
-
     /// Seed rank for the [`PartCutTable`] cut of dictionary slice `key`
     /// (`len` is `(dict_len, n)` with `n = LIMIT + OFFSET`): the rank of its
     /// `n`-th best code `rows` delivers, inverted when `descending`, when every

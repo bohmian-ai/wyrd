@@ -23,7 +23,6 @@ use crate::engine::distinct::{
 };
 use crate::engine::resident::{T1StorageGuard, WorkerPartitions};
 use crate::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1PhasePlan, T1Plan, T1State, T1Writer};
-use crate::engine::t1_batch::UNLIFTED;
 use crate::fused::memory::FusedReservation;
 use crate::resources::memory::{RegionDepot, TrackedReservation};
 use crate::storage::dictionary::key::FingerprintKeys;
@@ -35,6 +34,9 @@ use crate::vortex_scan::prepared_lanes::{
     PreparedLaneStorage, PreparedPrimitiveAny, TILE_ROWS, df_vortex_err,
 };
 
+#[cfg(test)]
+use self::grouped_int::PairEmitCounters;
+use self::grouped_int::{CarryAdmission, RunState};
 use super::extract::{
     ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, TileColView,
     TileViews, extract_resolved_distinct_arg, extract_resolved_group_value,
@@ -109,9 +111,9 @@ pub(crate) struct WorkerIngestResult {
     /// Identities appended straight into `T1`'s pool without a table probe.
     #[cfg(test)]
     pub(crate) direct_appends: usize,
-    /// Fixed-batch pushes: `[grouped_int, rider_runs, dict_group_pairs]`.
+    /// Observed grouped-pair direct/staging/physical push counters.
     #[cfg(test)]
-    pub(crate) fixed_batch_pushes: [usize; 3],
+    pub(crate) pair_emit: PairEmitCounters,
 }
 
 impl WorkerIngestResult {
@@ -268,6 +270,10 @@ struct TileIngestSink<'a> {
     scratch_wide_views: &'a mut Vec<TileColView<'static>>,
     carried_pair: &'a mut [u64; 16],
     carried_key: &'a mut Option<(u64, u64, u64)>,
+    carried_state: &'a mut RunState,
+    const_col_mask: u64,
+    carry_admission: CarryAdmission,
+    identity_domains: bool,
     typed_pair_run: &'a mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
     pub(super) input_rows: &'a mut usize,
     pub(super) qualifying_rows: &'a mut usize,
@@ -286,7 +292,42 @@ struct TileIngestSink<'a> {
     #[cfg(any(test, feature = "test-support"))]
     dict_int_pushes: &'a mut usize,
     #[cfg(test)]
-    pub(super) fixed_batch_pushes: &'a mut [usize; 3],
+    pub(super) pair_emit: &'a mut PairEmitCounters,
+}
+
+/// Closes any open carried pair on worker `$w` through the shared
+/// [`grouped_int::close_carry_record`] owner with cancellation polling.
+macro_rules! close_worker_carry {
+    ($w:ident, $t1:expr) => {
+        grouped_int::close_carry_record(
+            &$w.carried_pair,
+            $w.layout.fold.record.words(),
+            &mut $w.carried_key,
+            &mut $w.carried_state,
+            |rec| {
+                $t1.push_cancellable(rec, &mut $w.block_store, Some(&$w.cancel))?;
+                #[cfg(test)]
+                {
+                    $w.pair_emit.physical_t1_pushes += 1;
+                }
+                Ok(())
+            },
+        )
+    };
+}
+
+/// Accumulates `T1::fixed_batch_calls()` into `pair_emit.staged_pair_records`
+/// and `T1::fixed_push_calls()` into `pair_emit.physical_t1_pushes`, then
+/// suspends `$t1` on worker `$w`.
+macro_rules! suspend_worker_t1 {
+    ($w:ident, $t1:expr) => {{
+        #[cfg(test)]
+        {
+            $w.pair_emit.staged_pair_records += $t1.fixed_batch_calls();
+            $w.pair_emit.physical_t1_pushes += $t1.fixed_push_calls();
+        }
+        $t1.suspend()
+    }};
 }
 
 /// Builds a [`TileIngestSink`] over disjoint field borrows of the worker `$w`.
@@ -312,6 +353,10 @@ macro_rules! tile_ingest_sink {
             scratch_wide_views: &mut $w.scratch_wide_views,
             carried_pair: &mut $w.carried_pair,
             carried_key: &mut $w.carried_key,
+            carried_state: &mut $w.carried_state,
+            const_col_mask: 0,
+            carry_admission: CarryAdmission::default(),
+            identity_domains: $w.identity_domains,
             typed_pair_run: &mut $w.typed_pair_run,
             input_rows: &mut $w.input_rows,
             qualifying_rows: &mut $w.qualifying_rows,
@@ -330,7 +375,7 @@ macro_rules! tile_ingest_sink {
             #[cfg(any(test, feature = "test-support"))]
             dict_int_pushes: &mut $w.dict_int_pushes,
             #[cfg(test)]
-            fixed_batch_pushes: &mut $w.fixed_batch_pushes,
+            pair_emit: &mut $w.pair_emit,
         }
     };
 }
@@ -441,6 +486,7 @@ pub(crate) struct EngineIngestWorker {
     _scratch_res: FusedReservation,
     carried_pair: [u64; 16],
     carried_key: Option<(u64, u64, u64)>,
+    carried_state: RunState,
     /// Last pair a typed pair tile pushed, retained across compatible tiles
     /// so a run crossing a tile boundary is not pushed twice.
     typed_pair_run: Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
@@ -475,9 +521,8 @@ pub(crate) struct EngineIngestWorker {
     /// Identities appended straight into `T1`'s pool without a table probe.
     #[cfg(test)]
     direct_appends: usize,
-    /// Fixed-batch pushes: `[grouped_int, rider_runs, dict_group_pairs]`.
     #[cfg(test)]
-    fixed_batch_pushes: [usize; 3],
+    pair_emit: PairEmitCounters,
 }
 
 impl EngineIngestWorker {
@@ -602,7 +647,7 @@ impl EngineIngestWorker {
             pool,
         )?;
 
-        let needed_cols = collect_needed_cols(&layout);
+        let needed_cols = grouped_int::collect_needed_cols(&layout);
         let col_storages = (0..needed_cols.len())
             .map(|_| {
                 PreparedLaneStorage::new(Some(FusedReservation::new(
@@ -614,7 +659,7 @@ impl EngineIngestWorker {
 
         let worker_u32 = u32::try_from(worker_idx)
             .map_err(|_| DataFusionError::Execution("worker index exceeds u32".to_owned()))?;
-        let col_pos = resolve_col_positions(&layout, &needed_cols)?;
+        let col_pos = grouped_int::resolve_col_positions(&layout, &needed_cols)?;
         let (scratch_res, mut scratch) =
             WorkerScratch::admit(&layout, needed_cols.len(), worker_idx, pool)?;
         let identity_domains = entry_runs::admits(&layout, pbits)
@@ -634,6 +679,7 @@ impl EngineIngestWorker {
             _scratch_res: scratch_res,
             carried_pair: [0_u64; 16],
             carried_key: None,
+            carried_state: RunState::Closed,
             typed_pair_run: None,
             layout,
             worker_idx,
@@ -684,7 +730,7 @@ impl EngineIngestWorker {
             #[cfg(test)]
             direct_appends: 0,
             #[cfg(test)]
-            fixed_batch_pushes: [0; 3],
+            pair_emit: PairEmitCounters::default(),
         })
     }
 
@@ -843,14 +889,7 @@ impl EngineIngestWorker {
             return Err(DataFusionError::Internal("missing T1State".to_owned()));
         };
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
-        if self.carried_key.take().is_some() {
-            let pair_rw = self.layout.fold.record.words();
-            t1.push_cancellable(
-                &self.carried_pair[..pair_rw],
-                &mut self.block_store,
-                Some(&self.cancel),
-            )?;
-        }
+        close_worker_carry!(self, t1)?;
         let template = global_text_pair_template(&self.layout.fold, &mut self.scratch_pair);
         let res = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
             let mut t1 = t1.writer(Some(&self.cancel));
@@ -904,7 +943,7 @@ impl EngineIngestWorker {
             self.qualifying_rows += qualifying?;
             Ok(())
         });
-        self.t1_state = Some(t1.suspend());
+        self.t1_state = Some(suspend_worker_t1!(self, t1));
         res
     }
 
@@ -957,6 +996,11 @@ impl EngineIngestWorker {
         let ancestor_valid = [true; TILE_ROWS];
         let mut cols: Vec<TileColView<'_>> = Vec::with_capacity(self.needed_cols.len());
         let mut sink = tile_ingest_sink!(self);
+        let need_partial_rep =
+            sink.layout.spec.output_mode.is_partial() && sink.layout.has_bytes_distinct;
+        sink.const_col_mask = grouped_int::arrow_const_col_mask(batch, &self.needed_cols);
+        sink.carry_admission =
+            CarryAdmission::evaluate(sink.layout, sink.identity_domains, need_partial_rep);
         let res = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
             let mut t1 = t1.writer(Some(&self.cancel));
             let mut row_off = 0_usize;
@@ -976,9 +1020,9 @@ impl EngineIngestWorker {
                 ingest_and_record_tile(&mut sink, TileViews::Slice(&cols), tile_len, &mut t1, 0)?;
                 row_off += tile_len;
             }
-            Ok(())
+            flush_carried_pair(&mut sink, &mut t1)
         });
-        self.t1_state = Some(t1.suspend());
+        self.t1_state = Some(suspend_worker_t1!(self, t1));
         if res.is_ok() && has_non_dict_key_col {
             self.hashes_computed += num_rows;
         }
@@ -1013,7 +1057,8 @@ impl EngineIngestWorker {
             .as_ref()
             .validity()
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let sub_spans = collect_leaf_sub_spans(&struct_arr, &self.needed_cols, base_len);
+        let sub_spans =
+            grouped_int::collect_leaf_sub_spans(&struct_arr, &self.needed_cols, base_len);
         for (sub_off, sub_len) in sub_spans {
             let sub_ancestor_val = if sub_off == 0 && sub_len == base_len {
                 parent_val.clone()
@@ -1036,20 +1081,59 @@ impl EngineIngestWorker {
                 )
             };
 
-            let mut prepared_cols = Vec::with_capacity(self.needed_cols.len());
-            for idx in 0..self.needed_cols.len() {
-                let col_idx = self.needed_cols[idx];
-                let peeled_field =
-                    peel_single_field_span(struct_arr.unmasked_field(col_idx), sub_off, sub_len)?;
-                let col =
-                    self.prepare_span_col(col_idx, &peeled_field, &ancestors, session, ctx)?;
-                prepared_cols.push(col);
-            }
-            self.ingest_prepared_sub_span(&prepared_cols, sub_len, ancestor_mask.as_ref())?;
+            let (prepared_cols, const_col_mask) = self.prepare_sub_span_cols(
+                &struct_arr,
+                sub_off,
+                sub_len,
+                &ancestors,
+                session,
+                ctx,
+            )?;
+            self.ingest_prepared_sub_span(
+                &prepared_cols,
+                sub_len,
+                ancestor_mask.as_ref(),
+                const_col_mask,
+            )?;
             drop(prepared_cols);
             self.span_fallback_res.sync_exact(0)?;
         }
         Ok(())
+    }
+
+    /// Prepares all needed columns of `struct_arr` over `sub_off..sub_off+sub_len`
+    /// and returns their exact O(1) constant-column bitmask.
+    ///
+    /// # Errors
+    ///
+    /// Propagates field-peeling and column-preparation errors.
+    fn prepare_sub_span_cols(
+        &mut self,
+        struct_arr: &vortex::array::arrays::StructArray,
+        sub_off: usize,
+        sub_len: usize,
+        ancestors: &[Validity],
+        session: &VortexSession,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<(Vec<SpanCol>, u64)> {
+        let mut prepared_cols = Vec::with_capacity(self.needed_cols.len());
+        let mut const_col_mask = 0_u64;
+        for idx in 0..self.needed_cols.len() {
+            let col_idx = self.needed_cols[idx];
+            let peeled_field =
+                peel_single_field_span(struct_arr.unmasked_field(col_idx), sub_off, sub_len)?;
+            if idx < 64 && grouped_int::span_col_is_constant(&peeled_field, ancestors) {
+                const_col_mask |= 1_u64 << idx;
+            }
+            prepared_cols.push(self.prepare_span_col(
+                col_idx,
+                &peeled_field,
+                ancestors,
+                session,
+                ctx,
+            )?);
+        }
+        Ok((prepared_cols, const_col_mask))
     }
 
     /// Prepares one column of a leaf span onto `PreparedPrimitiveAny`,
@@ -1291,6 +1375,7 @@ impl EngineIngestWorker {
         prepared_cols: &[SpanCol],
         sub_len: usize,
         ancestor_mask: Option<&vortex::mask::Mask>,
+        const_col_mask: u64,
     ) -> DataFusionResult<()> {
         let need_partial_rep =
             self.layout.spec.output_mode.is_partial() && self.layout.has_bytes_distinct;
@@ -1317,6 +1402,9 @@ impl EngineIngestWorker {
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         let mut ancestor_tile_valid = [true; TILE_ROWS];
         let mut sink = tile_ingest_sink!(self);
+        sink.const_col_mask = const_col_mask;
+        sink.carry_admission =
+            CarryAdmission::evaluate(sink.layout, sink.identity_domains, need_partial_rep);
         let res = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
             let mut t1 = t1.writer(Some(&self.cancel));
             let mut tile_off = 0_usize;
@@ -1355,9 +1443,9 @@ impl EngineIngestWorker {
                 }
                 tile_off = tile_end;
             }
-            Ok(())
+            flush_carried_pair(&mut sink, &mut t1)
         });
-        self.t1_state = Some(t1.suspend());
+        self.t1_state = Some(suspend_worker_t1!(self, t1));
         if res.is_ok() && has_non_dict_key_col {
             self.hashes_computed += sub_len;
         }
@@ -1390,15 +1478,8 @@ impl EngineIngestWorker {
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1State on finish".to_owned()))?;
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
-        if self.carried_key.take().is_some() {
-            let pair_rw = self.layout.fold.record.words();
-            t1.push_cancellable(
-                &self.carried_pair[..pair_rw],
-                &mut self.block_store,
-                Some(&self.cancel),
-            )?;
-        }
-        let state = t1.suspend();
+        close_worker_carry!(self, t1)?;
+        let state = suspend_worker_t1!(self, t1);
         let spilled_bytes = self.block_store.reserved_bytes();
         let spilled = self.block_store.total_records();
         let storage = T1StorageGuard {
@@ -1452,7 +1533,7 @@ impl EngineIngestWorker {
             #[cfg(test)]
             direct_appends: self.direct_appends,
             #[cfg(test)]
-            fixed_batch_pushes: self.fixed_batch_pushes,
+            pair_emit: self.pair_emit,
         })
     }
 }
@@ -1926,16 +2007,17 @@ fn extract_tile_row_to_carried(
 /// Folds riders for `row` directly into `carried[..pair_rw]` in place without
 /// constructing or copying intermediate pair records.
 fn fold_adjacent_riders_into_carried(
-    sink: &mut TileIngestSink<'_>,
+    layout: &DistinctEngineLayout,
+    rider_v_pos: &[Option<usize>],
     resolved: &ResolvedTileCols<'_>,
     row: usize,
     all_count_star: bool,
     carried: &mut [u64],
 ) -> DataFusionResult<()> {
-    let pair_desc = &sink.layout.fold.record;
+    let pair_desc = &layout.fold.record;
     let key_w = pair_desc.key_words;
     if all_count_star {
-        for rider in sink.layout.carried_riders() {
+        for rider in layout.carried_riders() {
             carried[key_w + rider.rider_word_off] =
                 carried[key_w + rider.rider_word_off].wrapping_add(1);
         }
@@ -1943,11 +2025,11 @@ fn fold_adjacent_riders_into_carried(
     }
     let v_off = pair_desc.validity.expect("validity when riders > 0");
     let mut rider_null_seen = false;
-    for (r_idx, rider) in sink.layout.carried_riders().iter().enumerate() {
+    for (r_idx, rider) in layout.carried_riders().iter().enumerate() {
         let v_word_idx = v_off + (rider.valid_bit / 64);
         let v_bit_mask = 1_u64 << (rider.valid_bit % 64);
         let d_valid = (carried[v_word_idx] & v_bit_mask) != 0;
-        let col = sink.rider_v_pos[r_idx].map(|v_pos| resolved.get(v_pos));
+        let col = rider_v_pos[r_idx].map(|v_pos| resolved.get(v_pos));
         let dst_off = key_w + rider.rider_word_off;
         let valid = fold_resolved_rider_in_place(
             &rider.kind,
@@ -2029,7 +2111,9 @@ fn extract_tile_row_to_scratch(
     Ok((group_flags, rider_null_seen))
 }
 
-/// Flushes any carried grouped-integer run in `sink` to `t1`.
+/// Flushes any open carried grouped-integer run in `sink` to `t1`, selecting
+/// the fixed-width [`T1Writer::push_fixed`] path for widths `3..=8` and
+/// clearing carry state only after acceptance.
 ///
 /// # Errors
 ///
@@ -2038,11 +2122,7 @@ fn flush_carried_pair(
     sink: &mut TileIngestSink<'_>,
     t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
-    if sink.carried_key.take().is_some() {
-        let pair_rw = sink.layout.fold.record.words();
-        t1.push_lifted::<UNLIFTED>(&sink.carried_pair[..pair_rw], sink.block_store)?;
-    }
-    Ok(())
+    grouped_int::flush_carried_pair_dispatch(sink, t1)
 }
 
 /// Accumulates separated group-local ordinary riders for `0..tile_len` rows.
@@ -2145,7 +2225,8 @@ fn ingest_tile_rows(
             }
             if has_carried {
                 fold_adjacent_riders_into_carried(
-                    sink,
+                    sink.layout,
+                    sink.rider_v_pos,
                     &resolved,
                     row,
                     all_count_star,
@@ -2340,120 +2421,6 @@ impl WorkerScratch {
             wide_views,
         })
     }
-}
-
-/// Precomputed tile view column positions for an [`EngineIngestWorker`].
-struct ResolvedColPositions {
-    groups: Vec<usize>,
-    riders: Vec<Option<usize>>,
-    distincts: Vec<usize>,
-}
-
-/// Precomputes tile view column positions once for an [`EngineIngestWorker`].
-fn resolve_col_positions(
-    layout: &DistinctEngineLayout,
-    needed_cols: &[usize],
-) -> DataFusionResult<ResolvedColPositions> {
-    let groups = layout
-        .group_cols
-        .iter()
-        .map(|g| find_col_pos(needed_cols, g.col_idx()))
-        .collect::<DataFusionResult<Vec<_>>>()?;
-    let riders = layout
-        .effective_riders()
-        .iter()
-        .map(|r| r.col_idx.map(|c| find_col_pos(needed_cols, c)).transpose())
-        .collect::<DataFusionResult<Vec<_>>>()?;
-    let distincts = layout
-        .spec
-        .distincts
-        .iter()
-        .map(|d| find_col_pos(needed_cols, d.col_idx))
-        .collect::<DataFusionResult<Vec<_>>>()?;
-    Ok(ResolvedColPositions {
-        groups,
-        riders,
-        distincts,
-    })
-}
-
-/// Collects deduplicated input column indices needed by `layout`.
-fn collect_needed_cols(layout: &DistinctEngineLayout) -> Vec<usize> {
-    let mut cols = Vec::new();
-    let mut push_uniq = |c| {
-        if !cols.contains(&c) {
-            cols.push(c);
-        }
-    };
-    for g in &layout.group_cols {
-        push_uniq(g.col_idx());
-    }
-    for d in &layout.spec.distincts {
-        push_uniq(d.col_idx);
-    }
-    for r in layout.effective_riders() {
-        if let Some(c) = r.col_idx {
-            push_uniq(c);
-        }
-    }
-    cols
-}
-
-/// Finds the position of `col_idx` inside `needed_cols`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Internal`] if `col_idx` is absent from `needed_cols`.
-#[inline]
-fn find_col_pos(needed_cols: &[usize], col_idx: usize) -> DataFusionResult<usize> {
-    needed_cols
-        .iter()
-        .position(|&c| c == col_idx)
-        .ok_or_else(|| DataFusionError::Internal(format!("missing column {col_idx} in tile")))
-}
-
-/// Splits `0..base_len` along any multi-chunk field boundaries inside
-/// `struct_arr` so every sub-span aligns to single-leaf primitive or dict arrays.
-fn collect_leaf_sub_spans(
-    struct_arr: &vortex::array::arrays::StructArray,
-    needed_cols: &[usize],
-    base_len: usize,
-) -> Vec<(usize, usize)> {
-    let mut bounds = Vec::new();
-    for &col_idx in needed_cols {
-        let mut peeled = Vec::new();
-        peel_chunked_and_slice(
-            struct_arr.unmasked_field(col_idx),
-            0,
-            base_len,
-            0,
-            &mut peeled,
-        );
-        if peeled.len() > 1 {
-            if bounds.is_empty() {
-                bounds.push(0);
-                bounds.push(base_len);
-            }
-            for (_, _, slen, local_start) in peeled {
-                if slen > 0 {
-                    bounds.push(local_start);
-                    bounds.push(local_start.saturating_add(slen).min(base_len));
-                }
-            }
-        }
-    }
-    if bounds.is_empty() {
-        return vec![(0, base_len)];
-    }
-    bounds.sort_unstable();
-    bounds.dedup();
-    bounds
-        .windows(2)
-        .filter_map(|w| {
-            let len = w[1].saturating_sub(w[0]);
-            (len > 0).then_some((w[0], len))
-        })
-        .collect()
 }
 
 /// Extracts the single underlying leaf sliced to `sub_off..sub_off+sub_len`.

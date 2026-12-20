@@ -39,7 +39,37 @@ fn ingest_int_distinct(
     Ok(ingest_int_distinct_with_pushes(grouped, riders, batches)?.0)
 }
 
-/// Exact output records and worker-owned fixed-batch push counters for one
+/// Collects every resident and spilled record of `res` under `desc`, verifying
+/// partition routing and returning them sorted per partition.
+///
+/// # Errors
+///
+/// Propagates partition-visit errors.
+///
+/// # Panics
+///
+/// Panics if any stored record lies outside its routed partition.
+fn collect_partition_records(
+    res: &WorkerIngestResult,
+    desc: &crate::engine::RecordDesc,
+) -> DataFusionResult<Stored> {
+    let (rw, route) = (desc.words(), desc.route_words.min(desc.key_words));
+    let mut stored = Stored::new();
+    for part in 0..1_u32 << res.pbits {
+        let recs = stored.entry(part).or_default();
+        let mut f = |s: &[u64]| {
+            recs.extend(s.chunks_exact(rw).map(<[u64]>::to_vec));
+            Ok(ControlFlow::Continue(()))
+        };
+        res.visit_partition(desc, part, &mut f)?;
+        recs.sort_unstable();
+        let routed = |r: &Vec<u64>| KeyHash::of(&r[..route]).partition(res.pbits.into());
+        assert!(recs.iter().all(|r| routed(r) == part), "partition {part}");
+    }
+    Ok(stored)
+}
+
+/// Exact output records and worker-owned direct-push counters for one
 /// integer distinct run.
 ///
 /// # Errors
@@ -65,7 +95,6 @@ fn ingest_int_distinct_with_pushes(
     };
     let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
     let d = layout.fold.record.clone();
-    let (rw, route) = (d.words(), d.route_words.min(d.key_words));
     let mut worker =
         EngineIngestWorker::try_new(layout, 0, 300, 0, 1, &pool, CancellationToken::new())?;
     let schema = Arc::new(Schema::new(vec![
@@ -80,19 +109,12 @@ fn ingest_int_distinct_with_pushes(
     }
     let res = worker.finish()?;
     assert_eq!(res.input_rows, rows);
-    let pushes = res.fixed_batch_pushes;
-    let mut stored = Stored::new();
-    for part in 0..1_u32 << res.pbits {
-        let recs = stored.entry(part).or_default();
-        let mut f = |s: &[u64]| {
-            recs.extend(s.chunks_exact(rw).map(<[u64]>::to_vec));
-            Ok(ControlFlow::Continue(()))
-        };
-        res.visit_partition(&d, part, &mut f)?;
-        recs.sort_unstable();
-        let routed = |r: &Vec<u64>| KeyHash::of(&r[..route]).partition(res.pbits.into());
-        assert!(recs.iter().all(|r| routed(r) == part), "partition {part}");
-    }
+    let pushes = res.pair_emit.direct_pair_pushes;
+    assert_eq!(
+        res.pair_emit.staged_pair_records, 0,
+        "no tile-local fixed pair staging"
+    );
+    let stored = collect_partition_records(&res, &d)?;
     drop(res);
     assert_eq!(pool.reserved(), 0, "dropped result releases the pool");
     Ok((stored, pushes))
@@ -621,10 +643,10 @@ fn make_dict_int_chunk(
     .into_array()
 }
 
-/// Verifies `15/16/17` and `31/32/33` closed-record counts flush partial and
-/// full `T1FixedBatch` chunks identically to the reference set for no-rider
-/// grouped integer tiles, mid-batch `T1` bypass preserves every suffix record,
-/// and global integer distinct stays outside the fixed batcher.
+/// Verifies `15/16/17` and `31/32/33` closed-record counts push directly via
+/// `T1Writer::push_fixed` with zero staging for no-rider grouped integer
+/// tiles, mid-stream `T1` bypass preserves every suffix record, and global
+/// integer distinct stays outside the grouped direct counter.
 ///
 /// # Errors
 ///
@@ -632,8 +654,7 @@ fn make_dict_int_chunk(
 ///
 /// # Panics
 ///
-/// Panics if stored records, bypass parity, or batch participation counters
-/// diverge from expected.
+/// Panics if stored records, bypass parity, or direct push counters diverge.
 #[test]
 fn batched_grouped_int_boundaries_bypass_and_excluded_global() -> DataFusionResult<()> {
     for &n in &[15_usize, 16, 17, 31, 32, 33, 64] {
@@ -661,7 +682,7 @@ fn batched_grouped_int_boundaries_bypass_and_excluded_global() -> DataFusionResu
             .collect();
         expect.sort_unstable();
         assert_eq!(actual, expect, "n={n}");
-        assert_eq!(pushes, [n, 0, 0], "grouped int n={n} must batch");
+        assert_eq!(pushes, [n, 0, 0], "grouped int n={n} pushes directly");
     }
 
     // Trigger T1 bypass mid-chunk with many distinct keys.
@@ -690,20 +711,19 @@ fn batched_grouped_int_boundaries_bypass_and_excluded_global() -> DataFusionResu
         .collect();
     expect.sort_unstable();
     assert_eq!(actual, expect);
-    assert_eq!(pushes[0], n, "mid-batch bypass keeps batching contract");
+    assert_eq!(pushes[0], n, "mid-stream bypass keeps direct push contract");
 
-    // Global integer distinct is intentionally excluded from T1FixedBatch.
+    // Global integer distinct stays outside grouped direct pair counters.
     let nulls = vec![None; 33];
     let v33: ArrayRef = Arc::new(Int64Array::from((0..33_i64).map(Some).collect::<Vec<_>>()));
     let (_, global_pushes) = ingest_int_distinct_with_pushes(false, &[], &[(&nulls, &v33)])?;
-    assert_eq!(global_pushes, [0, 0, 0], "global int stays unbatched");
+    assert_eq!(global_pushes, [0, 0, 0], "global int stays separate");
     Ok(())
 }
 
-/// Verifies batched closed rider runs across `15/16/17` and `31/32/33`
-/// boundaries, cross-tile carried pairs (never flushed early at tile end),
-/// widened `SUM`/`AVG`/`COUNT(*)` folding, `SUM` overflow error propagation,
-/// and unlifted (`> 8` word) exclusion.
+/// Verifies direct closed rider runs across `15/16/17` and `31/32/33`
+/// boundaries, window-end carry close, widened `SUM`/`AVG`/`COUNT(*)` folding,
+/// `SUM` overflow wrapping, and unlifted (`> 8` word) exclusion.
 ///
 /// # Errors
 ///
@@ -711,8 +731,8 @@ fn batched_grouped_int_boundaries_bypass_and_excluded_global() -> DataFusionResu
 ///
 /// # Panics
 ///
-/// Panics if run counts, rider sums/counts, overflow refusal, or batch
-/// participation counters diverge.
+/// Panics if run counts, rider sums/counts, overflow parity, or direct push
+/// counters diverge.
 #[test]
 fn batched_grouped_int_riders_carry_boundaries_and_overflow() -> DataFusionResult<()> {
     let sum_count = [
@@ -753,14 +773,15 @@ fn batched_grouped_int_riders_carry_boundaries_and_overflow() -> DataFusionResul
             let (got, pushes) = ingest_int_distinct_with_pushes(true, riders, &[(&g, &v)])?;
             assert_eq!(got.values().map(Vec::len).sum::<usize>(), total_runs);
             assert_eq!(
-                pushes[1], closed,
-                "closed={closed} stages only closed runs, never open carry"
+                pushes[1], total_runs,
+                "closed={closed}: key-change closes plus window-end close push directly"
             );
         }
     }
 
-    // Cross-tile repeated pair with SUM + COUNT(*) (width 7) and AVG + COUNT(*) (width 8):
-    // tile 1 ends with (7, 70), tile 2 continues (7, 70) for 3 more rows then (8, 80).
+    // Two-window repeated pair with SUM + COUNT(*) (width 7) and AVG + COUNT(*) (width 8):
+    // window 1 closes (1, 10) on change and (7, 70) at window end; window 2 folds (7, 70)
+    // and (8, 80) into T1's table identically.
     let g1 = [Some(1), Some(7), Some(7)];
     let d1: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), Some(70), Some(70)]));
     let g2 = [Some(7), Some(7), Some(7), Some(8)];
@@ -773,14 +794,14 @@ fn batched_grouped_int_riders_carry_boundaries_and_overflow() -> DataFusionResul
     let (got, pushes) =
         ingest_int_distinct_with_pushes(true, &sum_count, &[(&g1, &d1), (&g2, &d2)])?;
     let all: Vec<Vec<u64>> = got.into_values().flatten().collect();
-    assert_eq!(all.len(), 3, "cross-tile pair folds to one record");
+    assert_eq!(all.len(), 3, "repeated pair folds to one record");
     let rec7 = all
         .iter()
         .find(|r| r[0] == 7 && r[1] == 70)
         .expect("pair (7,70)");
-    assert_eq!(rec7[3], 350, "SUM across both tiles");
-    assert_eq!(rec7[4], 5, "COUNT(*) across both tiles");
-    assert_eq!(pushes[1], 2, "only (1,10) and (7,70) closed via batch");
+    assert_eq!(rec7[3], 350, "SUM across both windows");
+    assert_eq!(rec7[4], 5, "COUNT(*) across both windows");
+    assert_eq!(pushes[1], 4, "two window-end closes plus two key changes");
 
     let (got_avg, avg_pushes) =
         ingest_int_distinct_with_pushes(true, &avg_count, &[(&g1, &d1), (&g2, &d2)])?;
@@ -790,7 +811,7 @@ fn batched_grouped_int_riders_carry_boundaries_and_overflow() -> DataFusionResul
         .find(|r| r[0] == 7 && r[1] == 70)
         .expect("avg pair (7,70)");
     assert_eq!(f64::from_bits(avg7[3]).to_bits(), 350.0_f64.to_bits());
-    assert_eq!((avg7[4], avg7[5], avg_pushes[1]), (5, 5, 2));
+    assert_eq!((avg7[4], avg7[5], avg_pushes[1]), (5, 5, 4));
 
     // SUM(i64) overflow wraps identically to the scalar rider fold.
     let g_ov = [Some(1), Some(1), Some(2)];
@@ -807,7 +828,7 @@ fn batched_grouped_int_riders_carry_boundaries_and_overflow() -> DataFusionResul
         .expect("overflow pair");
     assert_eq!(ov_rec[3], i64::MAX.wrapping_add(i64::MAX).cast_unsigned());
 
-    // Unlifted (> 8 word) rider record (SUM + AVG + COUNT(*)) stays off T1FixedBatch.
+    // Unlifted (> 8 word) rider record (SUM + AVG + COUNT(*)) stays off fixed push.
     let wide_riders = [
         sum_count[0].clone(),
         avg_count[0].clone(),
@@ -817,11 +838,11 @@ fn batched_grouped_int_riders_carry_boundaries_and_overflow() -> DataFusionResul
     let d_w: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), Some(20), Some(30)]));
     let (got_w, pushes_w) = ingest_int_distinct_with_pushes(true, &wide_riders, &[(&g_w, &d_w)])?;
     assert_eq!(got_w.values().map(Vec::len).sum::<usize>(), 3);
-    assert_eq!(pushes_w[1], 0, "unlifted width stays off T1FixedBatch");
+    assert_eq!(pushes_w[1], 0, "unlifted width stays off push_fixed");
     Ok(())
 }
 
-/// Verifies `TypedPairTile::push_batched` over `15/16/17` and `31/32/33`
+/// Verifies `TypedPairTile::push_direct` over `15/16/17` and `31/32/33`
 /// distinct pairs, forced hash collisions, cross-part equal strings with
 /// different dictionary codes, and nullable group/argument flags.
 ///
@@ -831,7 +852,7 @@ fn batched_grouped_int_riders_carry_boundaries_and_overflow() -> DataFusionResul
 ///
 /// # Panics
 ///
-/// Panics if stored records, representative counts, or batch pushes diverge.
+/// Panics if stored records, representative counts, or direct pushes diverge.
 #[test]
 fn batched_dict_group_pairs_collisions_reps_and_boundaries() -> DataFusionResult<()> {
     use vortex::array::VortexSessionExecute as _;
@@ -847,7 +868,6 @@ fn batched_dict_group_pairs_collisions_reps_and_boundaries() -> DataFusionResult
         output_mode: AggregateOutputMode::Single,
     };
     let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
-    let rw = layout.fold.record.words();
     let kw = layout.fold.record.key_words;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let session = VortexSession::empty();
@@ -873,16 +893,17 @@ fn batched_dict_group_pairs_collisions_reps_and_boundaries() -> DataFusionResult
         )?;
         w.consume_vortex_chunk(chunk, &session, &mut ctx)?;
         let res = w.finish()?;
-        let pushes = res.fixed_batch_pushes;
-        let mut count = 0_usize;
-        for p in 0..1_u32 << res.pbits {
-            res.visit_partition(&layout.fold.record, p, &mut |s| {
-                count += s.chunks_exact(rw).len();
-                Ok(ControlFlow::Continue(()))
-            })?;
-        }
+        let pushes = res.pair_emit.direct_pair_pushes;
+        assert_eq!(
+            res.pair_emit.staged_pair_records, 0,
+            "no fixed pair staging"
+        );
+        let count: usize = collect_partition_records(&res, &layout.fold.record)?
+            .values()
+            .map(Vec::len)
+            .sum();
         assert_eq!(count, n, "n={n}");
-        assert_eq!(pushes[2], n, "dict pair n={n} must batch");
+        assert_eq!(pushes[2], n, "dict pair n={n} pushes directly");
     }
 
     // Forced hash collision + equal strings under reversed dictionary codes + nulls.
@@ -911,18 +932,18 @@ fn batched_dict_group_pairs_collisions_reps_and_boundaries() -> DataFusionResult
     w.consume_vortex_chunk(c1, &session, &mut ctx)?;
     w.consume_vortex_chunk(c2, &session, &mut ctx)?;
     let res = w.finish()?;
-    let pushes = res.fixed_batch_pushes;
-    let mut keys = BTreeSet::new();
-    for p in 0..1_u32 << res.pbits {
-        res.visit_partition(&layout.fold.record, p, &mut |s| {
-            for r in s.chunks_exact(rw) {
-                keys.insert(r[..kw].to_vec());
-            }
-            Ok(ControlFlow::Continue(()))
-        })?;
-    }
+    let pushes = res.pair_emit.direct_pair_pushes;
+    assert_eq!(
+        res.pair_emit.staged_pair_records, 0,
+        "no fixed pair staging"
+    );
+    let keys: BTreeSet<Vec<u64>> = collect_partition_records(&res, &layout.fold.record)?
+        .into_values()
+        .flatten()
+        .map(|r| r[..kw].to_vec())
+        .collect();
     assert_eq!(keys.len(), 5, "distinct (fp, arg, flags) under collision");
-    assert!(pushes[2] >= 5, "dict collision path must batch");
+    assert!(pushes[2] >= 5, "dict collision path pushes directly");
     drop(res);
     assert_eq!(pool.reserved(), 0);
     Ok(())
@@ -1151,5 +1172,589 @@ async fn assert_sparse_resplit_and_fallback(
     assert_eq!(collect_store_records(&out_fb, 2_048, rw), expect_recs);
     drop((out_sparse, out_fb, stores));
     assert_eq!((refuse_pool.reserved(), base_pool.reserved()), (0, 0));
+    Ok(())
+}
+
+/// Builds a Vortex chunk of `(g: Int32, d: DictArray<u32, VarBinView>, uid: Int64)`.
+fn make_int_dict_int_chunk(
+    gs: &[i32],
+    codes: &[u32],
+    dict: &[&str],
+    uids: &[i64],
+) -> VortexArrayRef {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::dtype::FieldNames;
+
+    let g_arr = PrimitiveArray::new(Buffer::from_iter(gs.iter().copied()), Validity::NonNullable)
+        .into_array();
+    let d_arr = DictArray::try_new(
+        PrimitiveArray::new(
+            Buffer::from_iter(codes.iter().copied()),
+            Validity::NonNullable,
+        )
+        .into_array(),
+        VarBinViewArray::from_iter_str(dict.iter().copied()).into_array(),
+    )
+    .expect("dict")
+    .into_array();
+    let u_arr = PrimitiveArray::new(
+        Buffer::from_iter(uids.iter().copied()),
+        Validity::NonNullable,
+    )
+    .into_array();
+    StructArray::try_new(
+        FieldNames::from(["g", "d", "uid"]),
+        vec![g_arr, d_arr, u_arr],
+        gs.len(),
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array()
+}
+
+/// Builds the integer/integer + `SUM` + `COUNT(*)` test layout and batch.
+///
+/// # Errors
+///
+/// Propagates layout compilation or batch construction errors.
+fn make_int_rider_layout_and_batch() -> DataFusionResult<(Arc<DistinctEngineLayout>, RecordBatch)> {
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int32)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: vec![
+            RiderColSpec {
+                col_idx: Some(2),
+                kind: RiderKind::Sum {
+                    input_type: DataType::Int64,
+                    output_type: DataType::Int64,
+                },
+            },
+            RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            },
+        ],
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, true),
+        Field::new("d", DataType::Int64, true),
+        Field::new("r", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![
+                Some(0),
+                Some(0),
+                None,
+                None,
+                Some(1),
+                Some(1),
+                Some(1),
+                Some(7),
+                Some(7),
+                Some(8),
+                Some(8),
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(0),
+                None,
+                Some(0),
+                None,
+                Some(10),
+                Some(10),
+                Some(20),
+                Some(100),
+                Some(100),
+                Some(200),
+                Some(200),
+            ])),
+            Arc::new(Int64Array::from(vec![
+                Some(5),
+                Some(6),
+                Some(7),
+                Some(8),
+                Some(11),
+                Some(13),
+                Some(17),
+                Some(99),
+                Some(99),
+                Some(i64::MAX),
+                Some(i64::MAX),
+            ])),
+        ],
+    )?;
+    Ok((layout, batch))
+}
+
+/// Canonical `(g, d, flags) -> (sum, count)` map for integer rider assertions.
+type IntRiderMap = BTreeMap<(u64, u64, u64), (u64, u64)>;
+
+/// Verifies [`CarryAdmission::evaluate`] reflects real execution capabilities
+/// (strategy eligibility and carry layout limits) without cardinality proxies.
+///
+/// # Panics
+///
+/// Panics if any capability gate returns an unexpected admission verdict.
+fn assert_carry_admission_gates(carried: &DistinctEngineLayout, wide: &DistinctEngineLayout) {
+    assert_eq!(
+        CarryAdmission::evaluate(carried, false, false),
+        CarryAdmission::Admitted
+    );
+    assert_eq!(
+        CarryAdmission::evaluate(carried, true, false),
+        CarryAdmission::StrategyIneligible
+    );
+    assert_eq!(
+        CarryAdmission::evaluate(carried, false, true),
+        CarryAdmission::StrategyIneligible
+    );
+    assert_eq!(
+        CarryAdmission::evaluate(wide, false, false),
+        CarryAdmission::CarryIneligible
+    );
+}
+
+/// Verifies reachable carried integer/integer riders (canonical null flags,
+/// group-prefix separation, checked wrapping overflow, immediate window-end
+/// close) and cross-tile integer no-rider run identity across `TILE_ROWS + 1`.
+///
+/// # Errors
+///
+/// Propagates layout, ingest, finish, or partition-visit failures.
+///
+/// # Panics
+///
+/// Panics if any record, rider total, window-end close, or push count diverges.
+fn assert_int_riders_carry_and_direct(pool: &Arc<dyn MemoryPool>) -> DataFusionResult<()> {
+    let (layout, batch) = make_int_rider_layout_and_batch()?;
+    let key_map = |res: &WorkerIngestResult,
+                   desc: &crate::engine::RecordDesc|
+     -> DataFusionResult<IntRiderMap> {
+        Ok(collect_partition_records(res, desc)?
+            .into_values()
+            .flatten()
+            .map(|r| ((r[0], r[1], r[2]), (r[3], r[4])))
+            .collect())
+    };
+    let mut w = EngineIngestWorker::try_new(
+        Arc::clone(&layout),
+        0,
+        64,
+        0,
+        1,
+        pool,
+        CancellationToken::new(),
+    )?;
+    w.consume_arrow_batch(&batch)?;
+    assert_eq!(w.carried_key, None, "window end must close open carry");
+    assert_eq!(w.carried_state, RunState::Closed, "window end resets state");
+    let res = w.finish()?;
+    assert_eq!(res.pair_emit.staged_pair_records, 0);
+    assert_eq!(res.pair_emit.direct_pair_pushes[1], 8);
+    assert_eq!(res.pair_emit.physical_t1_pushes, 8);
+    let recs = key_map(&res, &layout.fold.record)?;
+    assert_eq!(recs.len(), 8, "distinct canonical (g, d, flags) keys");
+    assert_eq!(recs.get(&(0, 0, 0)), Some(&(5, 1)), "valid (0, 0)");
+    assert_eq!(recs.get(&(0, 0, 2)), Some(&(6, 1)), "null arg bit");
+    assert_eq!(recs.get(&(0, 0, 1)), Some(&(7, 1)), "null group bit");
+    assert_eq!(recs.get(&(0, 0, 3)), Some(&(8, 1)), "both null bits");
+    assert_eq!(recs.get(&(1, 10, 0)), Some(&(24, 2)), "rider sum+count");
+    assert_eq!(recs.get(&(1, 20, 0)), Some(&(17, 1)), "group-prefix split");
+    assert_eq!(recs.get(&(7, 100, 0)), Some(&(198, 2)), "carried run 7");
+    assert_eq!(
+        recs.get(&(8, 200, 0)),
+        Some(&(i64::MAX.wrapping_add(i64::MAX).cast_unsigned(), 2)),
+        "checked wrapping sum overflow"
+    );
+    drop(res);
+
+    let n = TILE_ROWS + 1;
+    let g = vec![Some(5_i32); n];
+    let v: ArrayRef = Arc::new(Int64Array::from(vec![Some(99_i64); n]));
+    let (got, pushes) = ingest_int_distinct_with_pushes(true, &[], &[(&g, &v)])?;
+    assert_eq!(got.values().map(Vec::len).sum::<usize>(), 1);
+    assert_eq!(pushes, [1, 0, 0], "TILE_ROWS+1 equal run pushes once");
+    Ok(())
+}
+
+/// Verifies dictionary/integer and composite dictionary layouts preserve
+/// distinct canonical keys under forced route-hash collisions.
+///
+/// # Errors
+///
+/// Propagates layout, ingest, finish, or partition-visit failures.
+///
+/// # Panics
+///
+/// Panics if forced collisions merge distinct keys or any staging occurs.
+fn assert_dict_and_composite_collisions(pool: &Arc<dyn MemoryPool>) -> DataFusionResult<()> {
+    use vortex::array::VortexSessionExecute as _;
+
+    let session = VortexSession::empty();
+    let mut ctx = session.create_execution_ctx();
+    let count_keys =
+        |res: &WorkerIngestResult, layout: &DistinctEngineLayout| -> DataFusionResult<usize> {
+            let kw = layout.fold.record.key_words;
+            Ok(collect_partition_records(res, &layout.fold.record)?
+                .into_values()
+                .flatten()
+                .map(|r| r[..kw].to_vec())
+                .collect::<BTreeSet<_>>()
+                .len())
+        };
+    let di_spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Utf8)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let di_layout = Arc::new(DistinctEngineLayout::try_new(&di_spec, None, false)?);
+    let mut w_di = EngineIngestWorker::try_new(
+        Arc::clone(&di_layout),
+        0,
+        64,
+        0,
+        1,
+        pool,
+        CancellationToken::new(),
+    )?;
+    w_di.set_forced_composite_hash(Some(0xDEAD_BEEF));
+    let di_chunk = make_dict_int_chunk(
+        &[0, 1, 0, 2],
+        &["a", "b", "c"],
+        &[true, true, false, true],
+        &[Some(1), Some(1), Some(2), None],
+    );
+    w_di.consume_vortex_chunk(di_chunk, &session, &mut ctx)?;
+    let res_di = w_di.finish()?;
+    assert_eq!(res_di.pair_emit.staged_pair_records, 0);
+    assert_eq!(
+        count_keys(&res_di, &di_layout)?,
+        4,
+        "forced collision preserves distinct keys"
+    );
+    drop(res_di);
+
+    let comp_spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int32), (1, DataType::Utf8)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 2,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let comp_layout = Arc::new(DistinctEngineLayout::try_new(&comp_spec, None, false)?);
+    let mut w_c = EngineIngestWorker::try_new(
+        Arc::clone(&comp_layout),
+        0,
+        64,
+        0,
+        1,
+        pool,
+        CancellationToken::new(),
+    )?;
+    w_c.set_forced_composite_hash(Some(0xCAFE_BABE));
+    let comp_chunk =
+        make_int_dict_int_chunk(&[10, 10, 10, 11], &[0, 1, 0, 0], &["x", "y"], &[5, 5, 6, 5]);
+    w_c.consume_vortex_chunk(comp_chunk, &session, &mut ctx)?;
+    let res_c = w_c.finish()?;
+    assert_eq!(res_c.pair_emit.staged_pair_records, 0);
+    assert_eq!(
+        count_keys(&res_c, &comp_layout)?,
+        4,
+        "composite forced collision keeps all pairs"
+    );
+    Ok(())
+}
+
+/// Verifies wide unlifted (`> 8` word) rider records stay off `push_fixed`
+/// while preserving exact rider sums.
+///
+/// # Errors
+///
+/// Propagates layout, ingest, finish, or partition-visit failures.
+///
+/// # Panics
+///
+/// Panics if wide records use fixed pushes, stage records, or corrupt sums.
+fn assert_wide_unlifted_riders(pool: &Arc<dyn MemoryPool>) -> DataFusionResult<()> {
+    let wide_spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int32)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: vec![
+            RiderColSpec {
+                col_idx: Some(2),
+                kind: RiderKind::Sum {
+                    input_type: DataType::Int64,
+                    output_type: DataType::Int64,
+                },
+            },
+            RiderColSpec {
+                col_idx: Some(2),
+                kind: RiderKind::Avg {
+                    input_type: DataType::Int64,
+                },
+            },
+            RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            },
+        ],
+        output_mode: AggregateOutputMode::Single,
+    };
+    let wide_layout = Arc::new(DistinctEngineLayout::try_new(&wide_spec, None, false)?);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, true),
+        Field::new("d", DataType::Int64, true),
+        Field::new("r", DataType::Int64, true),
+    ]));
+    let mut w_wide = EngineIngestWorker::try_new(
+        Arc::clone(&wide_layout),
+        0,
+        64,
+        0,
+        1,
+        pool,
+        CancellationToken::new(),
+    )?;
+    let wb = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![Some(3), Some(3)])),
+            Arc::new(Int64Array::from(vec![Some(9), Some(9)])),
+            Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
+        ],
+    )?;
+    w_wide.consume_arrow_batch(&wb)?;
+    let res_wide = w_wide.finish()?;
+    assert_eq!(res_wide.pair_emit.direct_pair_pushes[1], 0);
+    assert_eq!(res_wide.pair_emit.staged_pair_records, 0);
+    let wide_recs: Vec<_> = collect_partition_records(&res_wide, &wide_layout.fold.record)?
+        .into_values()
+        .flatten()
+        .collect();
+    assert_eq!(wide_recs.len(), 1);
+    assert_eq!(wide_recs[0][3], 30);
+    Ok(())
+}
+
+/// Verifies valid `>= 17`-word generic records ingest cleanly through the
+/// direct route and never panic during empty-worker `finish()`.
+///
+/// # Errors
+///
+/// Propagates layout, ingest, finish, or partition-visit failures.
+///
+/// # Panics
+///
+/// Panics if the layout is under 17 words, admission admits carry, empty
+/// finish fails, or rider totals diverge.
+fn assert_wide_17_word_generic_and_empty_finish(
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<()> {
+    let (carried_layout, _) = make_int_rider_layout_and_batch()?;
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int32)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: (0..7)
+            .map(|_| RiderColSpec {
+                col_idx: Some(2),
+                kind: RiderKind::Avg {
+                    input_type: DataType::Int64,
+                },
+            })
+            .collect(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let wide = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
+    assert!(
+        wide.fold.record.words() > 16,
+        "layout must exceed 16-word carry buffer: {}",
+        wide.fold.record.words()
+    );
+    assert_carry_admission_gates(&carried_layout, &wide);
+
+    // Empty-worker finish must never slice the 16-word carry buffer to rw > 16.
+    let empty = EngineIngestWorker::try_new(
+        Arc::clone(&wide),
+        0,
+        16,
+        0,
+        1,
+        pool,
+        CancellationToken::new(),
+    )?
+    .finish()?;
+    assert_eq!(empty.emitted_pairs, 0);
+    drop(empty);
+
+    // Nonempty ingestion routes through direct generic push without panic.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, true),
+        Field::new("d", DataType::Int64, true),
+        Field::new("r", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![Some(1), Some(1), Some(2)])),
+            Arc::new(Int64Array::from(vec![Some(10), Some(10), Some(20)])),
+            Arc::new(Int64Array::from(vec![Some(4), Some(6), Some(9)])),
+        ],
+    )?;
+    let mut w = EngineIngestWorker::try_new(
+        Arc::clone(&wide),
+        0,
+        16,
+        0,
+        1,
+        pool,
+        CancellationToken::new(),
+    )?;
+    w.consume_arrow_batch(&batch)?;
+    let res = w.finish()?;
+    assert_eq!(res.pair_emit.direct_pair_pushes[1], 0);
+    assert_eq!(res.pair_emit.staged_pair_records, 0);
+    let recs: Vec<_> = collect_partition_records(&res, &wide.fold.record)?
+        .into_values()
+        .flatten()
+        .collect();
+    assert_eq!(recs.len(), 2);
+    Ok(())
+}
+
+/// Streams 100M rows through a constant-key Vortex window prepared via
+/// production [`EngineIngestWorker::prepare_sub_span_cols`], asserting exact
+/// `100_000_000.div_ceil(TILE_ROWS)` direct and physical pushes, zero staged
+/// pair records, and zero per-row heap allocations during steady-state tiles.
+///
+/// # Errors
+///
+/// Propagates layout, preparation, ingest, finish, or partition-visit failures.
+///
+/// # Panics
+///
+/// Panics if constant metadata, allocation count, push count, or result diverges.
+fn assert_const_window_100m_zero_alloc(pool: &Arc<dyn MemoryPool>) -> DataFusionResult<()> {
+    use vortex::array::IntoArray as _;
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::{ConstantArray, PrimitiveArray, StructArray};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::dtype::FieldNames;
+
+    let (int_layout, _) = make_int_rider_layout_and_batch()?;
+    let tile_len = TILE_ROWS;
+    let total_rows = 100_000_000_usize;
+    let (full_tiles, tail_len) = (total_rows / tile_len, total_rows % tile_len);
+    let expect_windows = total_rows.div_ceil(tile_len);
+    let r_vals = PrimitiveArray::new(
+        Buffer::from_iter((0..tile_len).map(|i| i64::try_from(i % 7).expect("i64"))),
+        Validity::NonNullable,
+    )
+    .into_array();
+    let tile_sum: u64 = (0..tile_len).map(|i| (i % 7) as u64).sum();
+    let tail_sum: u64 = (0..tail_len).map(|i| (i % 7) as u64).sum();
+    let chunk = StructArray::try_new(
+        FieldNames::from(["g", "d", "r"]),
+        vec![
+            ConstantArray::new(42_i32, tile_len).into_array(),
+            ConstantArray::new(777_i64, tile_len).into_array(),
+            r_vals,
+        ],
+        tile_len,
+        Validity::NonNullable,
+    )
+    .expect("const struct")
+    .into_array();
+    let session = VortexSession::empty();
+    let mut ctx = session.create_execution_ctx();
+    let mut w100 = EngineIngestWorker::try_new(
+        Arc::clone(&int_layout),
+        0,
+        64,
+        0,
+        1,
+        pool,
+        CancellationToken::new(),
+    )?;
+    let struct_arr = chunk.execute::<StructArray>(&mut ctx).expect("struct");
+    let (prepared, const_mask) =
+        w100.prepare_sub_span_cols(&struct_arr, 0, tile_len, &[], &session, &mut ctx)?;
+    assert_eq!(const_mask, 0b011_u64, "g and d proven constant, r varying");
+    w100.ingest_prepared_sub_span(&prepared, tile_len, None, const_mask)?;
+    let (stream_res, allocs) = crate::fused::test_support::count_thread_allocations(|| {
+        for _ in 1..full_tiles {
+            w100.ingest_prepared_sub_span(&prepared, tile_len, None, const_mask)?;
+        }
+        if tail_len > 0 {
+            w100.ingest_prepared_sub_span(&prepared, tail_len, None, const_mask)?;
+        }
+        Ok::<(), DataFusionError>(())
+    });
+    stream_res?;
+    assert_eq!(
+        allocs, 0,
+        "zero per-row/per-tile heap allocs in 100M stream"
+    );
+    let res100 = w100.finish()?;
+    assert_eq!(res100.input_rows, total_rows);
+    assert_eq!(res100.rider_contributions, total_rows * 2);
+    assert_eq!(res100.pair_emit.staged_pair_records, 0);
+    assert_eq!(res100.pair_emit.direct_pair_pushes[1], expect_windows);
+    assert_eq!(res100.pair_emit.physical_t1_pushes, expect_windows);
+    let expect_sum = tile_sum * (full_tiles as u64) + tail_sum;
+    let recs100: Vec<_> = collect_partition_records(&res100, &int_layout.fold.record)?
+        .into_values()
+        .flatten()
+        .collect();
+    assert_eq!(recs100.len(), 1);
+    assert_eq!(recs100[0][..5], [42, 777, 0, expect_sum, total_rows as u64]);
+    Ok(())
+}
+
+/// Realistic-scale direct grouped-`DISTINCT` pair and rider contract test.
+///
+/// # Errors
+///
+/// Propagates fixture, layout, ingest, finish, or partition-visit failures.
+///
+/// # Panics
+///
+/// Panics if any admission, record, rider, collision, window-end close,
+/// push-count, staging, allocation, or pool release invariant fails.
+#[test]
+fn grouped_distinct_pair_riders_100m() -> DataFusionResult<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    assert_int_riders_carry_and_direct(&pool)?;
+    assert_dict_and_composite_collisions(&pool)?;
+    assert_wide_unlifted_riders(&pool)?;
+    assert_wide_17_word_generic_and_empty_finish(&pool)?;
+    assert_const_window_100m_zero_alloc(&pool)?;
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }

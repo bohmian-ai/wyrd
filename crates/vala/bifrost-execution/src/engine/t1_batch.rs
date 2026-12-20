@@ -518,10 +518,18 @@ impl T1Writer<'_, '_> {
         rec: [u64; W],
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<()> {
-        if !self.bypass || W != self.rw {
-            return self.push_by_value(rec, sink);
+        let res = if !self.bypass || W != self.rw {
+            self.push_by_value(rec, sink)
+        } else {
+            self.append_open_fixed(rec, sink)
+        };
+        #[cfg(test)]
+        if res.is_ok() {
+            self.t1
+                .fixed_push_calls
+                .set(self.t1.fixed_push_calls.get() + 1);
         }
-        self.append_open_fixed(rec, sink)
+        res
     }
 
     /// Bypass body of [`Self::push_fixed`] for a writer already known to be
@@ -766,6 +774,7 @@ impl T1Writer<'_, '_> {
     /// # Panics
     ///
     /// Panics if `*done > recs.len()`.
+    #[cfg(test)]
     fn push_fixed_batch<const W: usize>(
         &mut self,
         recs: &[[u64; W]],
@@ -806,6 +815,7 @@ impl T1Writer<'_, '_> {
     ///
     /// Panics if `recs` holds more than [`T1_FIXED_BATCH`] records or `W` is
     /// not the record width, whose key words it would overrun.
+    #[cfg(test)]
     fn probe_fixed_chunk<const W: usize>(
         &mut self,
         recs: &[[u64; W]],
@@ -847,6 +857,7 @@ const T1_FIXED_BATCH: usize = 16;
 /// [`T1Writer::push_fixed`] would deliver it, so `T1`'s adaptive bypass sees
 /// the same inserts and evictions. Staged records are not yet counted by
 /// `T1`: callers [`Self::flush`] before dropping a batch.
+#[cfg(test)]
 pub(crate) struct T1FixedBatch<const W: usize> {
     /// Staged records; `recs[..len]` are not yet written.
     recs: [[u64; W]; T1_FIXED_BATCH],
@@ -854,6 +865,7 @@ pub(crate) struct T1FixedBatch<const W: usize> {
     len: usize,
 }
 
+#[cfg(test)]
 impl<const W: usize> T1FixedBatch<W> {
     /// Returns an empty batch.
     #[must_use]
@@ -930,6 +942,20 @@ impl Drop for T1Bypass4Writer<'_, '_> {
 }
 
 impl<'a> T1<'a> {
+    /// Returns test count of `T1FixedBatch::{push, flush}` calls.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn fixed_batch_calls(&self) -> usize {
+        self.fixed_batch_calls
+    }
+
+    /// Returns test count of successful [`T1Writer::push_fixed`] calls.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn fixed_push_calls(&self) -> usize {
+        self.fixed_push_calls.get()
+    }
+
     /// Opens a [`T1Writer`] for one span of appends, hoisting record width,
     /// route width, partition bits, block geometry, and
     /// bypass state; every general push and block rollover it issues polls

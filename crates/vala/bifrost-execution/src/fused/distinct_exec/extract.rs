@@ -2316,8 +2316,35 @@ impl<'a> RunRiders<'a> {
         })
     }
 
+    /// Folds the single row `row` into `pair` through each rider's typed
+    /// [`HoistedRider::fold_row`], updating validity and `null_seen` in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on floating-point overflow or rider lane
+    /// mismatch.
+    #[inline]
+    pub(super) fn fold_row(&self, row: usize, pair: &mut [u64]) -> DataFusionResult<()> {
+        let mut valid_word = pair[self.v_off];
+        let mut saw_null = false;
+        for r in self.riders.iter().flatten() {
+            let was_valid = valid_word & r.v_bit_mask != 0;
+            let row_valid = r.fold_row(row, pair, was_valid)?;
+            if row_valid {
+                valid_word |= r.v_bit_mask;
+            } else {
+                saw_null = true;
+            }
+        }
+        if saw_null {
+            valid_word |= self.null_seen_mask;
+        }
+        pair[self.v_off] = valid_word;
+        Ok(())
+    }
+
     /// Folds every row of `rows` (one run of identical record keys) into `pair`:
-    /// a single row through the typed [`HoistedRider::fold_row`], an actual run
+    /// a single row through the typed [`Self::fold_row`], an actual run
     /// through the range fold [`HoistedRider::fold_rows`].
     ///
     /// # Errors
@@ -2325,17 +2352,14 @@ impl<'a> RunRiders<'a> {
     /// Returns [`DataFusionError`] on floating-point overflow or rider lane
     /// mismatch.
     pub(super) fn fold_run(&self, rows: Range<usize>, pair: &mut [u64]) -> DataFusionResult<()> {
+        if rows.len() == 1 {
+            return self.fold_row(rows.start, pair);
+        }
         let mut valid_word = pair[self.v_off];
         let mut saw_null = false;
-        let single = rows.len() == 1;
         for r in self.riders.iter().flatten() {
             let was_valid = valid_word & r.v_bit_mask != 0;
-            let (valid, nulls) = if single {
-                let row_valid = r.fold_row(rows.start, pair, was_valid)?;
-                (was_valid || row_valid, !row_valid)
-            } else {
-                r.fold_rows(rows.clone(), pair, was_valid)?
-            };
+            let (valid, nulls) = r.fold_rows(rows.clone(), pair, was_valid)?;
             if valid {
                 valid_word |= r.v_bit_mask;
             }

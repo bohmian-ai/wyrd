@@ -1406,6 +1406,9 @@ pub(crate) struct T1<'a> {
     /// Test-only count of `T1::prefetch_home` calls on this table.
     #[cfg(test)]
     pub(super) prefetch_home_calls: std::cell::Cell<usize>,
+    /// Test-only count of successful `T1Writer::push_fixed` calls on this table.
+    #[cfg(test)]
+    pub(super) fixed_push_calls: std::cell::Cell<usize>,
 }
 
 impl<'a> T1<'a> {
@@ -1521,6 +1524,8 @@ impl<'a> T1<'a> {
             fixed_batch_calls: 0,
             #[cfg(test)]
             prefetch_home_calls: std::cell::Cell::new(0),
+            #[cfg(test)]
+            fixed_push_calls: std::cell::Cell::new(0),
         })
     }
 
@@ -2424,12 +2429,6 @@ impl<'a> T1<'a> {
         self.flushes
     }
 
-    /// Returns test count of `T1FixedBatch::{push, flush}` calls.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn fixed_batch_calls(&self) -> usize {
-        self.fixed_batch_calls
-    }
     /// Returns test count of `T1::prefetch_home` calls.
     #[cfg(test)]
     #[must_use]

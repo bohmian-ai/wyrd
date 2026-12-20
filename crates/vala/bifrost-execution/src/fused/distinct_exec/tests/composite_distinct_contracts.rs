@@ -906,6 +906,36 @@ async fn typed_pair_equal_values_under_alternating_codes_push_once() -> TestResu
     assert_eq!((typed_rows, pushes, dict_int), (3_100, 1, 1));
     let rows = super::owner_reuse_and_riders::collect_q11_or_text_rows(vec![batch]);
     assert_eq!(rows, [["a", "1"]]);
+
+    // Both singleton directions (1 -> 600 and 600 -> 1) under shifted codes
+    // retain canonical identity and push once for both layouts.
+    let single: MixedCols = (vec![Some(7)], vec![Some(0)], vec![Some(42)]);
+    let shifted600 = (vec![Some(7); 600], vec![Some(1); 600], vec![Some(42); 600]);
+    for forward in [true, false] {
+        let chunks = if forward {
+            [
+                mixed_dict_chunk(["a", "x", "y"], single.clone())?,
+                mixed_dict_chunk(["c", "a", "b"], shifted600.clone())?,
+            ]
+        } else {
+            [
+                mixed_dict_chunk(["c", "a", "b"], shifted600.clone())?,
+                mixed_dict_chunk(["a", "x", "y"], single.clone())?,
+            ]
+        };
+        let (batch, typed_rows, pushes, dict_int) =
+            run_mixed_engine(&mixed_layout(Some(DataType::Int16))?, &chunks, true, None).await?;
+        assert_eq!((typed_rows, pushes, dict_int), (601, 1, 1), "{forward}");
+        assert_eq!(
+            collect_mixed_rows(&[batch])?,
+            vec![(Some(7), Some("a".to_owned()), 1)]
+        );
+        let (batch, typed_rows, pushes, dict_int) =
+            run_mixed_engine(&mixed_layout(None)?, &chunks, true, None).await?;
+        assert_eq!((typed_rows, pushes, dict_int), (601, 1, 1), "{forward}");
+        let rows = super::owner_reuse_and_riders::collect_q11_or_text_rows(vec![batch]);
+        assert_eq!(rows, [["a", "1"]]);
+    }
     Ok(())
 }
 

@@ -3,14 +3,21 @@
 //! or proven non-null identity `[g, d, ..]` records, and [`TypedPairTile`]
 //! for any mix of integer and dictionary group keys without riders.
 
+use arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use vortex::array::ArrayRef as VortexArrayRef;
+use vortex::array::arrays::dict::DictArraySlotsExt as _;
+use vortex::array::arrays::struct_::StructArrayExt as _;
+use vortex::array::arrays::{Constant, Dict};
+use vortex::array::validity::Validity;
 
 use crate::engine::MINCODE_NONE;
 use crate::engine::block_store::BlockStore;
 use crate::engine::distinct::{SINGLE_ARG_PAIR_MAX_WORDS, SingleArgPairLayout};
 use crate::engine::key::CodeRepresentative;
 use crate::engine::t1::T1Writer;
-use crate::engine::t1_batch::T1FixedBatch;
+use crate::engine::t1_batch::UNLIFTED;
+use crate::vortex_engine::vector::peel_chunked_and_slice;
 use crate::vortex_scan::prepared_lanes::dict::PreparedDictLane;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -23,25 +30,277 @@ use super::super::plan::{DistinctEngineLayout, GroupColRep};
 use super::super::spec::DistinctValKind;
 use super::{TileIngestSink, flush_carried_pair, fold_adjacent_riders_into_carried};
 
-/// Stages one fixed-width record into `batch`, counting test participation
-/// only on the batched path so reverting to scalar `T1Writer` pushes fails.
+/// State of the carried grouped-`DISTINCT` run inside [`TileIngestSink`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RunState {
+    /// No run is currently open.
+    #[default]
+    Closed,
+    /// An open run resides in `carried_pair` and steps matching rows.
+    Open,
+}
+
+/// Real per-window run-carry admission decision evaluated once before entering
+/// the source window's row loop from execution capabilities.
+///
+/// Source-only loops qualify unconditionally for end rate (`END_RATE_NONE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CarryAdmission {
+    /// Strategy, record layout, and frame permit carried run collapse.
+    Admitted,
+    /// Strategy forbids run carry (identity domain, partial bytes, or multi-distinct).
+    StrategyIneligible,
+    /// Record or rider layout exceeds carried storage or single-validity-word limits.
+    CarryIneligible,
+    /// Not yet evaluated for a window.
+    #[default]
+    Pending,
+}
+
+impl CarryAdmission {
+    /// Evaluates run-carry admission once per source window from real layout
+    /// and worker execution capabilities (zero cardinality or length proxies).
+    pub(super) fn evaluate(
+        layout: &DistinctEngineLayout,
+        identity_domains: bool,
+        need_partial_rep: bool,
+    ) -> Self {
+        if identity_domains || need_partial_rep || layout.spec.distincts.len() != 1 {
+            return Self::StrategyIneligible;
+        }
+        let record = &layout.fold.record;
+        let riders = layout.carried_riders();
+        let carry_ok = record.words() <= 16
+            && (riders.is_empty()
+                || (riders.len() <= 8
+                    && record
+                        .validity
+                        .is_some_and(|v_off| record.words() == v_off + 1)));
+        if !carry_ok {
+            return Self::CarryIneligible;
+        }
+        Self::Admitted
+    }
+
+    /// Returns `true` when execution capabilities permit carried execution.
+    #[inline]
+    pub(super) const fn admits_carry(self) -> bool {
+        matches!(self, Self::Admitted)
+    }
+}
+
+/// Pre-loop route decision for one window of grouped-`DISTINCT` rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowRunRoute {
+    /// Emit every row straight into [`T1Writer::push_fixed`] without
+    /// run-carry comparison.
+    Direct,
+    /// Carry the open run in [`TileIngestSink`]'s carried-pair storage and
+    /// close on key change and at window end.
+    Carried {
+        /// Proven by exact window metadata to hold one canonical key image
+        /// across every row of the window.
+        const_key: bool,
+    },
+}
+
+/// Observed grouped-pair emission counters for one worker (test builds only).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PairEmitCounters {
+    /// Direct `T1Writer::push_fixed` calls: `[grouped_int, rider_closed_runs, dict_group_pairs]`.
+    pub(crate) direct_pair_pushes: [usize; 3],
+    /// `T1FixedBatch::{push, flush}` calls observed via `T1::fixed_batch_calls()`.
+    pub(crate) staged_pair_records: usize,
+    /// Total successful physical `T1` push calls (fixed pushes observed via
+    /// `T1::fixed_push_calls()`, plus runtime-width pushes).
+    pub(crate) physical_t1_pushes: usize,
+}
+
+/// Records one successful direct fixed-width push in test builds.
+#[inline]
+const fn count_direct_push(#[cfg(test)] counter: &mut PairEmitCounters, #[cfg(test)] slot: usize) {
+    #[cfg(test)]
+    {
+        counter.direct_pair_pushes[slot] += 1;
+    }
+}
+
+/// Records one successful runtime-width physical push in test builds.
+#[inline]
+const fn count_physical_push(#[cfg(test)] counter: &mut PairEmitCounters) {
+    #[cfg(test)]
+    {
+        counter.physical_t1_pushes += 1;
+    }
+}
+
+/// Pushes one lifted carried-run record of width `W` (or runtime width for
+/// [`UNLIFTED`]) into `t1` and records the matching test counter.
 ///
 /// # Errors
 ///
-/// Propagates [`T1FixedBatch::push`] errors.
+/// Propagates errors from [`T1Writer::push_lifted`].
 #[inline]
-fn push_batched_rec<const W: usize>(
-    batch: &mut T1FixedBatch<W>,
-    rec: [u64; W],
+fn emit_lifted_carried_pair<const W: usize>(
     t1: &mut T1Writer<'_, '_>,
-    store: &mut BlockStore,
-    #[cfg(test)] counter: &mut usize,
+    rec: &[u64],
+    bs: &mut BlockStore,
+    #[cfg(test)] emit_counters: &mut PairEmitCounters,
 ) -> DataFusionResult<()> {
-    #[cfg(test)]
-    {
-        *counter += 1;
+    t1.push_lifted::<W>(rec, bs)?;
+    if W == UNLIFTED {
+        count_physical_push(
+            #[cfg(test)]
+            emit_counters,
+        );
+    } else {
+        count_direct_push(
+            #[cfg(test)]
+            emit_counters,
+            #[cfg(test)]
+            1,
+        );
     }
-    batch.push(rec, t1, store)
+    Ok(())
+}
+
+/// Returns whether column position `pos` is set in `const_col_mask`.
+#[inline]
+const fn is_const_col(const_col_mask: u64, pos: usize) -> bool {
+    pos < 64 && (const_col_mask & (1_u64 << pos)) != 0
+}
+
+/// Returns `true` when O(1) Vortex metadata proves `field_arr` holds one
+/// canonical value (or all SQL `NULL`s) across all rows with no partial
+/// ancestor nulls.
+pub(super) fn span_col_is_constant(field_arr: &VortexArrayRef, ancestors: &[Validity]) -> bool {
+    if field_arr.len() <= 1 || ancestors.iter().any(|v| matches!(v, Validity::AllInvalid)) {
+        return true;
+    }
+    if !ancestors
+        .iter()
+        .all(|v| matches!(v, Validity::NonNullable | Validity::AllValid))
+    {
+        return false;
+    }
+    if field_arr.as_opt::<Constant>().is_some() {
+        return true;
+    }
+    let unwrapped = crate::vortex_engine::vector::unwrap_prim_extension(
+        crate::vortex_engine::vector::unwrap_shared(field_arr.clone()),
+    );
+    if unwrapped.as_opt::<Constant>().is_some() {
+        return true;
+    }
+    unwrapped
+        .as_opt::<Dict>()
+        .is_some_and(|dict| dict.codes().as_opt::<Constant>().is_some())
+}
+
+/// Computes the O(1) constant-column bitmask for an Arrow `batch` over
+/// `needed_cols` (only rows `<= 1` or cached all-null columns).
+pub(super) fn arrow_const_col_mask(batch: &RecordBatch, needed_cols: &[usize]) -> u64 {
+    let n = batch.num_rows();
+    let mut mask = 0_u64;
+    for (pos, &col_idx) in needed_cols.iter().enumerate().take(64) {
+        if n <= 1 || batch.column(col_idx).null_count() == n {
+            mask |= 1_u64 << pos;
+        }
+    }
+    mask
+}
+
+/// Selects [`WindowRunRoute`] once before entering a window's row loop from
+/// the real per-window [`CarryAdmission`] decision and tile `const_key` proof.
+#[inline]
+const fn select_window_route(admission: CarryAdmission, const_key: bool) -> WindowRunRoute {
+    if !admission.admits_carry() {
+        return WindowRunRoute::Direct;
+    }
+    WindowRunRoute::Carried { const_key }
+}
+
+/// Single shared owner for closing an open carried record: slices
+/// `carried[..pair_rw]` only inside the `Open && key.is_some()` guard (so
+/// valid `> 16`-word layouts never panic when closed or empty), and clears
+/// `(key, state)` only after `emit` succeeds so a refused push retries cleanly.
+///
+/// # Errors
+///
+/// Propagates errors returned by `emit`, or [`DataFusionError::Internal`] if
+/// an open carry's `pair_rw` exceeds `carried.len()`.
+pub(super) fn close_carry_record(
+    carried: &[u64; 16],
+    pair_rw: usize,
+    key: &mut Option<(u64, u64, u64)>,
+    state: &mut RunState,
+    mut emit: impl FnMut(&[u64]) -> DataFusionResult<()>,
+) -> DataFusionResult<()> {
+    if *state == RunState::Open && key.is_some() {
+        let rec = carried.get(..pair_rw).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "open carried pair width {pair_rw} exceeds {} words",
+                carried.len()
+            ))
+        })?;
+        emit(rec)?;
+    }
+    (*key, *state) = (None, RunState::Closed);
+    Ok(())
+}
+
+/// Flushes any open carried run in `sink` at fixed width `W` (or runtime
+/// width for [`UNLIFTED`]), clearing carry state only after acceptance.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `t1` insertion fails or an open carry
+/// exceeds the fixed carry buffer.
+pub(super) fn flush_carried_pair_w<const W: usize>(
+    sink: &mut TileIngestSink<'_>,
+    t1: &mut T1Writer<'_, '_>,
+) -> DataFusionResult<()> {
+    let pair_rw = sink.layout.fold.record.words();
+    let bs = &mut *sink.block_store;
+    #[cfg(test)]
+    let emit_counters = &mut *sink.pair_emit;
+    close_carry_record(
+        sink.carried_pair,
+        pair_rw,
+        sink.carried_key,
+        sink.carried_state,
+        |rec| {
+            emit_lifted_carried_pair::<W>(
+                t1,
+                rec,
+                bs,
+                #[cfg(test)]
+                emit_counters,
+            )
+        },
+    )
+}
+
+/// Dispatches [`flush_carried_pair_w`] at the layout's fixed width for
+/// `3..=8`, or [`UNLIFTED`] for wider records.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `t1` insertion fails.
+pub(super) fn flush_carried_pair_dispatch(
+    sink: &mut TileIngestSink<'_>,
+    t1: &mut T1Writer<'_, '_>,
+) -> DataFusionResult<()> {
+    match sink.layout.fold.record.words() {
+        3 => flush_carried_pair_w::<3>(sink, t1),
+        4 => flush_carried_pair_w::<4>(sink, t1),
+        5 => flush_carried_pair_w::<5>(sink, t1),
+        6 => flush_carried_pair_w::<6>(sink, t1),
+        7 => flush_carried_pair_w::<7>(sink, t1),
+        8 => flush_carried_pair_w::<8>(sink, t1),
+        _ => flush_carried_pair_w::<UNLIFTED>(sink, t1),
+    }
 }
 
 /// Reads canonical `(group, distinct, flags)` words for one integer tile row, zeroing nulls.
@@ -90,116 +349,117 @@ const fn grouped_pair<const W: usize>(g: u64, d: u64, flags: u64) -> [u64; W] {
     rec
 }
 
-/// Stages an all-valid `(group, distinct)` typed slice pair into a tile-local
-/// [`T1FixedBatch`]`::<W>` as [`grouped_pair`]`::<W>` records with adjacent
-/// duplicate collapse and zero per-row slice enum dispatch, flushing once at
-/// successful tile exit.
-///
-/// `tile_len` rows are read from each slice, and `W` is the pair record
-/// width the writer's descriptor declares.
+/// Emits no-rider grouped integer pairs straight into `t1` via
+/// [`T1Writer::push_fixed`] with cross-tile run identity retained in `last`
+/// and updated only after `push_fixed` succeeds.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`](datafusion::error::DataFusionError) if `t1` insertion or flush fails.
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) if `t1` insertion fails.
 ///
 /// # Panics
 ///
-/// Panics if `tile_len` exceeds either slice or `W < 3`.
-fn push_grouped_int_all_valid_slices<const W: usize, G: Copy, D: Copy>(
-    (g_slice, d_slice, tile_len): (&[G], &[D], usize),
-    to_g: impl Fn(G) -> u64,
-    to_d: impl Fn(D) -> u64,
+/// Panics if `W < 3`.
+fn emit_no_rider_int_pairs<const W: usize>(
+    tile_len: usize,
+    route: WindowRunRoute,
+    key_at: impl Fn(usize) -> (u64, u64, u64),
+    last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
     t1: &mut T1Writer<'_, '_>,
-    block_store: &mut BlockStore,
-    #[cfg(test)] counter: &mut usize,
+    bs: &mut BlockStore,
+    #[cfg(test)] emit_counters: &mut PairEmitCounters,
 ) -> DataFusionResult<()> {
-    let mut batch = T1FixedBatch::<W>::new();
-    let mut prev: Option<(u64, u64)> = None;
-    for (&gr, &dr) in g_slice[..tile_len].iter().zip(&d_slice[..tile_len]) {
-        let g = to_g(gr);
-        let d = to_d(dr);
-        if prev == Some((g, d)) {
+    let mut prev = last.map(|r| (r[0], r[1], if W == 4 { r[2] } else { 0 }));
+    let (direct, const_key) = match route {
+        WindowRunRoute::Direct => (true, false),
+        WindowRunRoute::Carried { const_key } => (false, const_key),
+    };
+    let len = if const_key { tile_len.min(1) } else { tile_len };
+    let mut pushed = false;
+    let mut last_rec = [0_u64; SINGLE_ARG_PAIR_MAX_WORDS];
+    for row in 0..len {
+        let k = key_at(row);
+        if !direct && prev == Some(k) {
             continue;
         }
-        prev = Some((g, d));
-        push_batched_rec(
-            &mut batch,
-            grouped_pair::<W>(g, d, 0),
-            t1,
-            block_store,
+        let rec = grouped_pair::<W>(k.0, k.1, k.2);
+        t1.push_fixed(rec, bs)?;
+        prev = Some(k);
+        last_rec[..W].copy_from_slice(&rec);
+        pushed = true;
+        count_direct_push(
             #[cfg(test)]
-            counter,
-        )?;
+            emit_counters,
+            #[cfg(test)]
+            0,
+        );
     }
-    batch.flush(t1, block_store)
+    if pushed {
+        *last = Some(last_rec);
+    }
+    Ok(())
 }
 
-/// Pushes one no-rider grouped integer tile into `t1` through a tile-local
-/// [`T1FixedBatch`]`::<W>` as [`grouped_pair`]`::<W>` records with adjacent
-/// duplicate collapse: typed slice loops for all-valid `I32`/`I64` groups over
-/// `I64` arguments, otherwise per-row lane reads with null flags.
+/// Pushes one no-rider grouped integer tile straight into `t1` via
+/// [`emit_no_rider_int_pairs`]: typed slice loops for all-valid `I32`/`I64`
+/// groups over `I64` arguments, otherwise per-row lane reads with null flags.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`](datafusion::error::DataFusionError) if `t1` insertion or flush fails.
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) if `t1` insertion fails.
 ///
 /// # Panics
 ///
 /// Panics if `tile_len` exceeds a lane or `W < 3`.
 fn push_grouped_int_pairs<const W: usize>(
-    group_lane: GroupedIntLane<'_>,
-    distinct_lane: GroupedIntLane<'_>,
+    (group_lane, distinct_lane): (GroupedIntLane<'_>, GroupedIntLane<'_>),
     tile_len: usize,
+    route: WindowRunRoute,
+    last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
     t1: &mut T1Writer<'_, '_>,
     bs: &mut BlockStore,
-    #[cfg(test)] counter: &mut usize,
+    #[cfg(test)] emit_counters: &mut PairEmitCounters,
 ) -> DataFusionResult<()> {
     let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
         && matches!(distinct_lane.1, ResolvedValidity::AllValid);
-    let s32 = |v: i32| i64::from(v).cast_unsigned();
     let s64 = i64::cast_unsigned;
     match (group_lane.0, distinct_lane.0) {
         (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) if all_valid => {
-            push_grouped_int_all_valid_slices::<W, _, _>(
-                (g, d, tile_len),
-                s32,
-                s64,
+            let (g, d) = (&g[..tile_len], &d[..tile_len]);
+            emit_no_rider_int_pairs::<W>(
+                tile_len,
+                route,
+                |r| (s64(i64::from(g[r])), s64(d[r]), 0),
+                last,
                 t1,
                 bs,
                 #[cfg(test)]
-                counter,
+                emit_counters,
             )
         }
         (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) if all_valid => {
-            push_grouped_int_all_valid_slices::<W, _, _>(
-                (g, d, tile_len),
-                s64,
-                s64,
+            let (g, d) = (&g[..tile_len], &d[..tile_len]);
+            emit_no_rider_int_pairs::<W>(
+                tile_len,
+                route,
+                |r| (s64(g[r]), s64(d[r]), 0),
+                last,
                 t1,
                 bs,
                 #[cfg(test)]
-                counter,
+                emit_counters,
             )
         }
-        _ => {
-            let mut batch = T1FixedBatch::<W>::new();
-            let mut prev: Option<(u64, u64, u64)> = None;
-            for row in 0..tile_len {
-                let k = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
-                if prev != Some(k) {
-                    prev = Some(k);
-                    push_batched_rec(
-                        &mut batch,
-                        grouped_pair::<W>(k.0, k.1, k.2),
-                        t1,
-                        bs,
-                        #[cfg(test)]
-                        counter,
-                    )?;
-                }
-            }
-            batch.flush(t1, bs)
-        }
+        _ => emit_no_rider_int_pairs::<W>(
+            tile_len,
+            route,
+            |r| read_grouped_int_keys(group_lane, distinct_lane, r, all_valid),
+            last,
+            t1,
+            bs,
+            #[cfg(test)]
+            emit_counters,
+        ),
     }
 }
 
@@ -294,29 +554,38 @@ pub(super) fn try_ingest_grouped_int_distinct_tile(
     let pair_rw = pair_desc.words();
     let num_riders = sink.layout.carried_riders().len();
     let key_words = pair_desc.key_words;
+    let g_const = is_const_col(sink.const_col_mask, sink.group_v_pos[0])
+        || matches!(group_lane.1, ResolvedValidity::AllNull);
+    let d_const = is_const_col(sink.const_col_mask, sink.distinct_v_pos[0])
+        || matches!(distinct_lane.1, ResolvedValidity::AllNull);
+    let route = select_window_route(sink.carry_admission, tile_len <= 1 || (g_const && d_const));
     if num_riders == 0 && pair_rw == key_words + 1 && pair_desc.sentinel() == key_words {
         flush_carried_pair(sink, t1)?;
         // `resolve_grouped_int_lanes` admits only 2- or 3-word keys here.
-        let bs = &mut *sink.block_store;
+        let (bs, last) = (&mut *sink.block_store, &mut *sink.typed_pair_run);
+        #[cfg(test)]
+        let cnt = &mut *sink.pair_emit;
         if pair_rw == 3 {
             push_grouped_int_pairs::<3>(
-                group_lane,
-                distinct_lane,
+                (group_lane, distinct_lane),
                 tile_len,
+                route,
+                last,
                 t1,
                 bs,
                 #[cfg(test)]
-                &mut sink.fixed_batch_pushes[0],
+                cnt,
             )?;
         } else {
             push_grouped_int_pairs::<4>(
-                group_lane,
-                distinct_lane,
+                (group_lane, distinct_lane),
                 tile_len,
+                route,
+                last,
                 t1,
                 bs,
                 #[cfg(test)]
-                &mut sink.fixed_batch_pushes[0],
+                cnt,
             )?;
         }
         *sink.input_rows += tile_len;
@@ -325,88 +594,27 @@ pub(super) fn try_ingest_grouped_int_distinct_tile(
         return Ok(true);
     }
 
+    *sink.typed_pair_run = None;
     if num_riders == 0 {
         flush_carried_pair(sink, t1)?;
         return Ok(false);
     }
-    ingest_grouped_int_with_riders(sink, resolved, group_lane, distinct_lane, tile_len, t1)?;
-    Ok(true)
-}
-
-/// Stages the completed carried pair in `sink` into `batch` for fixed width
-/// `W`, clearing `sink.carried_key` once after staging succeeds so a refused
-/// push or flush leaves the carry untouched.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] if staging or flushing a full batch fails.
-///
-/// # Panics
-///
-/// Panics if `W` does not equal the layout's pair record width or if
-/// `sink.carried_pair` is shorter than `W`.
-fn stage_closed_pair<const W: usize>(
-    sink: &mut TileIngestSink<'_>,
-    t1: &mut T1Writer<'_, '_>,
-    batch: &mut T1FixedBatch<W>,
-) -> DataFusionResult<()> {
-    if sink.carried_key.is_some() {
-        let pair_rw = sink.layout.fold.record.words();
-        assert_eq!(W, pair_rw, "fixed rider batch width mismatch");
-        let mut rec = [0_u64; W];
-        rec.copy_from_slice(&sink.carried_pair[..W]);
-        push_batched_rec(
-            batch,
-            rec,
-            t1,
-            sink.block_store,
-            #[cfg(test)]
-            &mut sink.fixed_batch_pushes[1],
-        )?;
-        *sink.carried_key = None;
-    }
-    Ok(())
-}
-
-/// Folds grouped integer distinct tiles one run of identical
-/// `(group, distinct, flags)` keys at a time through tile-bound `riders`,
-/// staging each closed run in a tile-local [`T1FixedBatch`]`::<W>` that
-/// flushes once on successful exit while keeping the open pair carried
-/// across tile boundaries.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`](datafusion::error::DataFusionError) on rider fold, `T1` insertion, or batch flush failure.
-///
-/// # Panics
-///
-/// Panics if `tile_len` exceeds a lane, `W` does not equal the layout's pair
-/// record width, or `sink.carried_pair` is shorter than the pair record.
-fn ingest_grouped_int_runs<const W: usize>(
-    sink: &mut TileIngestSink<'_>,
-    riders: &RunRiders<'_>,
-    group_lane: GroupedIntLane<'_>,
-    distinct_lane: GroupedIntLane<'_>,
-    tile_len: usize,
-    t1: &mut T1Writer<'_, '_>,
-) -> DataFusionResult<()> {
-    let mut batch = T1FixedBatch::<W>::new();
-    dispatch_grouped_int_runs(
+    ingest_grouped_int_with_riders(
         sink,
-        riders,
+        resolved,
         group_lane,
         distinct_lane,
         tile_len,
+        route,
         t1,
-        |s, w| stage_closed_pair(s, w, &mut batch),
     )?;
-    batch.flush(t1, sink.block_store)
+    Ok(true)
 }
 
-/// Selects the lane-specialized key reader for one tile and drives
-/// [`fold_grouped_int_runs`] with `close_pair`. Keeping `close_pair` generic
-/// lets variable-width layouts call [`flush_carried_pair`] without
-/// instantiating a fixed-width [`T1FixedBatch`].
+/// Selects the lane-specialized key reader for one tile and drives the
+/// single-pass [`fold_grouped_int_runs`] state machine with fixed width `W`
+/// (or [`UNLIFTED`] for wider records), closing accepted carries via
+/// `close_pair`.
 ///
 /// # Errors
 ///
@@ -416,12 +624,12 @@ fn ingest_grouped_int_runs<const W: usize>(
 ///
 /// Panics if `tile_len` exceeds a lane or `sink.carried_pair` is shorter
 /// than the pair record.
-fn dispatch_grouped_int_runs(
+fn dispatch_grouped_int_runs<const W: usize>(
     sink: &mut TileIngestSink<'_>,
     riders: &RunRiders<'_>,
-    group_lane: GroupedIntLane<'_>,
-    distinct_lane: GroupedIntLane<'_>,
+    (group_lane, distinct_lane): (GroupedIntLane<'_>, GroupedIntLane<'_>),
     tile_len: usize,
+    route: WindowRunRoute,
     t1: &mut T1Writer<'_, '_>,
     close_pair: impl FnMut(&mut TileIngestSink<'_>, &mut T1Writer<'_, '_>) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
@@ -432,69 +640,225 @@ fn dispatch_grouped_int_runs(
         (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) if all_valid => {
             let (g, d) = (&g[..tile_len], &d[..tile_len]);
             let key_at = |row: usize| (s64(i64::from(g[row])), s64(d[row]), 0);
-            fold_grouped_int_runs(sink, riders, key_at, tile_len, t1, close_pair)
+            fold_grouped_int_runs::<W>(sink, riders, key_at, tile_len, route, t1, close_pair)
         }
         (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) if all_valid => {
             let (g, d) = (&g[..tile_len], &d[..tile_len]);
             let key_at = |row: usize| (s64(g[row]), s64(d[row]), 0);
-            fold_grouped_int_runs(sink, riders, key_at, tile_len, t1, close_pair)
+            fold_grouped_int_runs::<W>(sink, riders, key_at, tile_len, route, t1, close_pair)
         }
         _ => {
             let key_at = |row| read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
-            fold_grouped_int_runs(sink, riders, key_at, tile_len, t1, close_pair)
+            fold_grouped_int_runs::<W>(sink, riders, key_at, tile_len, route, t1, close_pair)
         }
     }
 }
 
-/// Run loop of [`dispatch_grouped_int_runs`] over one tile whose canonical
-/// `(group, distinct, flags)` row keys come from `key_at`: each maximal run
-/// of equal keys opens (or extends) the carried pair and folds every run row
-/// into its riders, closing any prior carried pair via `close_pair`.
+/// Initializes `carried[..pair_rw]` for canonical `key`.
+#[inline]
+fn init_carried_pair(carried: &mut [u64], key: (u64, u64, u64), key_words: usize, sentinel: usize) {
+    carried.fill(0);
+    (carried[0], carried[1]) = (key.0, key.1);
+    if key_words == 3 {
+        carried[2] = key.2;
+    }
+    carried[sentinel] = 1;
+}
+
+/// Single shared carry-transition owner for both typed [`RunRiders`] and
+/// fallback riders: selects [`WindowRunRoute::Direct`] vs
+/// [`WindowRunRoute::Carried`], closes open carries on key change via
+/// `close_pair`, skips key reads/compares on rows `1..tile_len` when
+/// `const_key` is true, and folds every row exactly once.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`](datafusion::error::DataFusionError) on rider fold or `close_pair` failure.
-///
-/// # Panics
-///
-/// Panics if `key_at` panics for a row below `tile_len` or
-/// `sink.carried_pair` is shorter than the pair record.
-fn fold_grouped_int_runs(
+/// Propagates errors from `open_row`, `step_row`, `close_pair`, or `emit_row`.
+fn run_carry_loop(
     sink: &mut TileIngestSink<'_>,
-    riders: &RunRiders<'_>,
-    key_at: impl Fn(usize) -> (u64, u64, u64),
-    tile_len: usize,
+    (tile_len, route): (usize, WindowRunRoute),
     t1: &mut T1Writer<'_, '_>,
-    mut close_pair: impl FnMut(&mut TileIngestSink<'_>, &mut T1Writer<'_, '_>) -> DataFusionResult<()>,
+    key_at: impl Fn(usize) -> (u64, u64, u64),
+    (mut open_row, mut step_row): (
+        impl FnMut(&mut TileIngestSink<'_>, usize, (u64, u64, u64)) -> DataFusionResult<()>,
+        impl FnMut(&mut TileIngestSink<'_>, usize) -> DataFusionResult<()>,
+    ),
+    (mut close_pair, mut emit_row): (
+        impl FnMut(&mut TileIngestSink<'_>, &mut T1Writer<'_, '_>) -> DataFusionResult<()>,
+        impl FnMut(&mut TileIngestSink<'_>, &mut T1Writer<'_, '_>) -> DataFusionResult<()>,
+    ),
 ) -> DataFusionResult<()> {
-    let pair_desc = &sink.layout.fold.record;
-    let (pair_rw, sentinel) = (pair_desc.words(), pair_desc.sentinel());
-    let mut row = 0;
-    while row < tile_len {
+    if matches!(route, WindowRunRoute::Direct) {
+        close_pair(sink, t1)?;
+        for row in 0..tile_len {
+            let key = key_at(row);
+            open_row(sink, row, key)?;
+            emit_row(sink, t1)?;
+        }
+        return Ok(());
+    }
+    let const_key = matches!(route, WindowRunRoute::Carried { const_key: true });
+    for row in 0..tile_len {
+        if const_key && row > 0 && *sink.carried_state == RunState::Open {
+            step_row(sink, row)?;
+            continue;
+        }
         let key = key_at(row);
-        let mut end = row + 1;
-        while end < tile_len && key_at(end) == key {
-            end += 1;
+        if *sink.carried_key == Some(key) && *sink.carried_state == RunState::Open {
+            step_row(sink, row)?;
+            continue;
         }
-        if *sink.carried_key != Some(key) {
-            close_pair(sink, t1)?;
-            let carried = &mut sink.carried_pair[..pair_rw];
-            carried.fill(0);
-            (carried[0], carried[1]) = (key.0, key.1);
-            if pair_desc.key_words == 3 {
-                carried[2] = key.2;
-            }
-            carried[sentinel] = 1;
-            *sink.carried_key = Some(key);
-        }
-        riders.fold_run(row..end, &mut sink.carried_pair[..pair_rw])?;
-        row = end;
+        close_pair(sink, t1)?;
+        open_row(sink, row, key)?;
+        *sink.carried_key = Some(key);
+        *sink.carried_state = RunState::Open;
     }
     Ok(())
 }
 
-/// Ingests a single-int group + single-int distinct tile with riders directly into `t1`,
-/// folding adjacent `(group, distinct, flags)` pairs in place and carrying runs across tiles.
+/// Drives [`run_carry_loop`] over typed [`RunRiders`] at fixed width `W` (or
+/// [`UNLIFTED`] for wider records).
+///
+/// # Errors
+///
+/// Propagates rider fold, `close_pair`, or `t1` push errors.
+fn fold_grouped_int_runs<const W: usize>(
+    sink: &mut TileIngestSink<'_>,
+    riders: &RunRiders<'_>,
+    key_at: impl Fn(usize) -> (u64, u64, u64),
+    tile_len: usize,
+    route: WindowRunRoute,
+    t1: &mut T1Writer<'_, '_>,
+    close_pair: impl FnMut(&mut TileIngestSink<'_>, &mut T1Writer<'_, '_>) -> DataFusionResult<()>,
+) -> DataFusionResult<()> {
+    let pair_desc = &sink.layout.fold.record;
+    let (pair_rw, key_words, sentinel) =
+        (pair_desc.words(), pair_desc.key_words, pair_desc.sentinel());
+    run_carry_loop(
+        sink,
+        (tile_len, route),
+        t1,
+        key_at,
+        (
+            |s, row, key| {
+                init_carried_pair(&mut s.carried_pair[..pair_rw], key, key_words, sentinel);
+                riders.fold_row(row, &mut s.carried_pair[..pair_rw])
+            },
+            |s, row| riders.fold_row(row, &mut s.carried_pair[..pair_rw]),
+        ),
+        (close_pair, |s, w| {
+            emit_lifted_carried_pair::<W>(
+                w,
+                &s.carried_pair[..pair_rw],
+                s.block_store,
+                #[cfg(test)]
+                s.pair_emit,
+            )
+        }),
+    )
+}
+
+/// Initializes `carried[..pair_rw]` and folds `row`'s riders for the
+/// non-[`RunRiders`] fallback path of [`ingest_grouped_int_with_riders`].
+///
+/// # Errors
+///
+/// Propagates rider extraction errors.
+fn init_and_fold_fallback_row(
+    sink: &mut TileIngestSink<'_>,
+    resolved: &ResolvedTileCols<'_>,
+    row: usize,
+    key: (u64, u64, u64),
+    v_off: usize,
+) -> DataFusionResult<()> {
+    let pair_desc = &sink.layout.fold.record;
+    let (pair_rw, key_words, sentinel) =
+        (pair_desc.words(), pair_desc.key_words, pair_desc.sentinel());
+    let carried_riders = sink.layout.carried_riders();
+    let carried = &mut sink.carried_pair[..pair_rw];
+    init_carried_pair(carried, key, key_words, sentinel);
+    let mut rider_null_seen = false;
+    for (r_idx, rider) in carried_riders.iter().enumerate() {
+        let dst_off = key_words + rider.rider_word_off;
+        let valid = match sink.rider_v_pos[r_idx] {
+            None => {
+                carried[dst_off] = 1;
+                true
+            }
+            Some(v_pos) => extract_resolved_rider_value(
+                &rider.kind,
+                resolved.get(v_pos),
+                row,
+                &mut carried[dst_off..dst_off + rider.word_len],
+            )?,
+        };
+        if valid {
+            carried[v_off + (rider.valid_bit / 64)] |= 1_u64 << (rider.valid_bit % 64);
+        } else {
+            rider_null_seen = true;
+        }
+    }
+    if rider_null_seen {
+        crate::engine::set_record_null_seen(pair_desc, carried);
+    }
+    Ok(())
+}
+
+/// Fallback single-pass run-carry loop for riders that [`RunRiders::bind`]
+/// does not lift into typed lanes.
+///
+/// # Errors
+///
+/// Propagates rider extraction, fold, or carried-pair flush errors.
+fn ingest_grouped_int_fallback_riders(
+    sink: &mut TileIngestSink<'_>,
+    resolved: &ResolvedTileCols<'_>,
+    (group_lane, distinct_lane): (GroupedIntLane<'_>, GroupedIntLane<'_>),
+    tile_len: usize,
+    route: WindowRunRoute,
+    v_off: usize,
+    t1: &mut T1Writer<'_, '_>,
+) -> DataFusionResult<()> {
+    let pair_rw = sink.layout.fold.record.words();
+    let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
+        && matches!(distinct_lane.1, ResolvedValidity::AllValid);
+    let all_count_star = sink
+        .layout
+        .carried_riders()
+        .iter()
+        .all(|r| matches!(r.kind, crate::fused::merge::RiderKind::CountStar));
+    run_carry_loop(
+        sink,
+        (tile_len, route),
+        t1,
+        |row| read_grouped_int_keys(group_lane, distinct_lane, row, all_valid),
+        (
+            |s, row, key| init_and_fold_fallback_row(s, resolved, row, key, v_off),
+            |s, row| {
+                fold_adjacent_riders_into_carried(
+                    s.layout,
+                    s.rider_v_pos,
+                    resolved,
+                    row,
+                    all_count_star,
+                    &mut s.carried_pair[..pair_rw],
+                )
+            },
+        ),
+        (flush_carried_pair, |s, w| {
+            w.push(&s.carried_pair[..pair_rw], s.block_store)?;
+            count_physical_push(
+                #[cfg(test)]
+                s.pair_emit,
+            );
+            Ok(())
+        }),
+    )
+}
+
+/// Ingests a single-int group + single-int distinct tile with riders directly
+/// into `t1`, reusing `sink.carried_pair` under [`RunState`] and folding
+/// adjacent `(group, distinct, flags)` pairs in one pass.
 ///
 /// # Errors
 ///
@@ -510,93 +874,70 @@ fn ingest_grouped_int_with_riders(
     group_lane: GroupedIntLane<'_>,
     distinct_lane: GroupedIntLane<'_>,
     tile_len: usize,
+    route: WindowRunRoute,
     t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
     let pair_desc = &sink.layout.fold.record;
-    let (pair_rw, key_words) = (pair_desc.words(), pair_desc.key_words);
+    let pair_rw = pair_desc.words();
     let carried_riders = sink.layout.carried_riders();
     let num_riders = carried_riders.len();
     let v_off = pair_desc.validity.expect("validity when riders > 0");
+    let lanes = (group_lane, distinct_lane);
     if let Some(runs) = RunRiders::bind(
         carried_riders,
         sink.rider_v_pos,
         |pos| resolved.get(pos),
         pair_desc,
     ) {
-        let lanes = (group_lane, distinct_lane);
         match pair_rw {
-            5 => ingest_grouped_int_runs::<5>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
-            6 => ingest_grouped_int_runs::<6>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
-            7 => ingest_grouped_int_runs::<7>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
-            8 => ingest_grouped_int_runs::<8>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
-            _ => dispatch_grouped_int_runs(
+            5 => dispatch_grouped_int_runs::<5>(
                 sink,
                 &runs,
-                lanes.0,
-                lanes.1,
+                lanes,
                 tile_len,
+                route,
                 t1,
-                flush_carried_pair,
+                flush_carried_pair_w::<5>,
+            )?,
+            6 => dispatch_grouped_int_runs::<6>(
+                sink,
+                &runs,
+                lanes,
+                tile_len,
+                route,
+                t1,
+                flush_carried_pair_w::<6>,
+            )?,
+            7 => dispatch_grouped_int_runs::<7>(
+                sink,
+                &runs,
+                lanes,
+                tile_len,
+                route,
+                t1,
+                flush_carried_pair_w::<7>,
+            )?,
+            8 => dispatch_grouped_int_runs::<8>(
+                sink,
+                &runs,
+                lanes,
+                tile_len,
+                route,
+                t1,
+                flush_carried_pair_w::<8>,
+            )?,
+            _ => dispatch_grouped_int_runs::<UNLIFTED>(
+                sink,
+                &runs,
+                lanes,
+                tile_len,
+                route,
+                t1,
+                flush_carried_pair_w::<UNLIFTED>,
             )?,
         }
     } else {
-        let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
-            && matches!(distinct_lane.1, ResolvedValidity::AllValid);
-        let sentinel = pair_desc.sentinel();
-        let all_count_star = carried_riders
-            .iter()
-            .all(|r| matches!(r.kind, crate::fused::merge::RiderKind::CountStar));
-        let mut carried = *sink.carried_pair;
-        let mut prev = *sink.carried_key;
-        for row in 0..tile_len {
-            let (g, d, flags) = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
-            if prev == Some((g, d, flags)) {
-                fold_adjacent_riders_into_carried(
-                    sink,
-                    resolved,
-                    row,
-                    all_count_star,
-                    &mut carried[..pair_rw],
-                )?;
-                continue;
-            }
-            if prev.is_some() {
-                t1.push(&carried[..pair_rw], sink.block_store)?;
-            }
-            prev = Some((g, d, flags));
-            carried[..pair_rw].fill(0);
-            (carried[0], carried[1]) = (g, d);
-            if key_words == 3 {
-                carried[2] = flags;
-            }
-            carried[sentinel] = 1;
-            let mut rider_null_seen = false;
-            for (r_idx, rider) in carried_riders.iter().enumerate() {
-                let dst_off = key_words + rider.rider_word_off;
-                let valid = match sink.rider_v_pos[r_idx] {
-                    None => {
-                        carried[dst_off] = 1;
-                        true
-                    }
-                    Some(v_pos) => extract_resolved_rider_value(
-                        &rider.kind,
-                        resolved.get(v_pos),
-                        row,
-                        &mut carried[dst_off..dst_off + rider.word_len],
-                    )?,
-                };
-                if valid {
-                    carried[v_off + (rider.valid_bit / 64)] |= 1_u64 << (rider.valid_bit % 64);
-                } else {
-                    rider_null_seen = true;
-                }
-            }
-            if rider_null_seen {
-                crate::engine::set_record_null_seen(pair_desc, &mut carried[..pair_rw]);
-            }
-        }
-        *sink.carried_pair = carried;
-        *sink.carried_key = prev;
+        ingest_grouped_int_fallback_riders(sink, resolved, lanes, tile_len, route, v_off, t1)?;
     }
     *sink.input_rows += tile_len;
     *sink.qualifying_rows += tile_len;
@@ -1033,27 +1374,34 @@ impl<'a> TypedPairTile<'a> {
     fn push_pairs(
         &mut self,
         tile_len: usize,
+        route: WindowRunRoute,
         last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
         mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
+        let len = if matches!(route, WindowRunRoute::Carried { const_key: true }) {
+            tile_len.min(1)
+        } else {
+            tile_len
+        };
+        let direct = matches!(route, WindowRunRoute::Direct);
         if let Some(fast) = self.dict_int {
-            return self.push_dict_int_pairs(fast, tile_len, last, push);
+            return self.push_dict_int_pairs(fast, len, direct, last, push);
         }
         match self.int_dict_int.map(|fast| (fast, fast.groups)) {
             Some((fast, ResolvedNumSlice::I16(g))) => {
                 let to_g = |v: i16| i64::from(v).cast_unsigned();
-                return self.push_int_dict_int_pairs(fast, g, to_g, tile_len, last, push);
+                return self.push_int_dict_int_pairs(fast, g, to_g, (len, direct), last, push);
             }
             Some((fast, ResolvedNumSlice::I32(g))) => {
                 let to_g = |v: i32| i64::from(v).cast_unsigned();
-                return self.push_int_dict_int_pairs(fast, g, to_g, tile_len, last, push);
+                return self.push_int_dict_int_pairs(fast, g, to_g, (len, direct), last, push);
             }
             Some((fast, ResolvedNumSlice::I64(g))) => {
                 return self.push_int_dict_int_pairs(
                     fast,
                     g,
                     i64::cast_unsigned,
-                    tile_len,
+                    (len, direct),
                     last,
                     push,
                 );
@@ -1062,12 +1410,12 @@ impl<'a> TypedPairTile<'a> {
         }
         let mut pair = self.pair.template();
         let (words, key) = (self.pair.words(), self.key_words);
-        for row in 0..tile_len {
-            if row > 0 && self.same_raw(row, row - 1) {
+        for row in 0..len {
+            if !direct && row > 0 && self.same_raw(row, row - 1) {
                 continue;
             }
             self.write_row(row, &mut pair)?;
-            if last.is_some_and(|l| l[..key] == pair[..key]) {
+            if !direct && last.is_some_and(|l| l[..key] == pair[..key]) {
                 continue;
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -1103,6 +1451,7 @@ impl<'a> TypedPairTile<'a> {
         &mut self,
         fast: DictIntPair<'_>,
         tile_len: usize,
+        direct: bool,
         last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
         mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
@@ -1118,16 +1467,19 @@ impl<'a> TypedPairTile<'a> {
             fast.lane.binding().valid_fingerprints(),
         )
         else {
-            return self.push_dict_int_pairs_general(fast, tile_len, last, push);
+            return self.push_dict_int_pairs_general(fast, tile_len, direct, last, push);
         };
         let mut pair = self.pair.template();
         self.pair
             .write(&mut pair, &[0, 0], 0, Some(&[0]), &[0], 1)?;
         let (words, rep_at) = (self.pair.words(), self.key_words);
-        let mut last_key = last.map(|l| (l[0], l[1], l[2], fast.flags_word.map_or(0, |fw| l[fw])));
+        let mut last_key = (!direct)
+            .then_some(*last)
+            .flatten()
+            .map(|l| (l[0], l[1], l[2], fast.flags_word.map_or(0, |fw| l[fw])));
         let (mut prev, mut pushed) = (None, false);
         for (&code, &val) in fast.codes[..tile_len].iter().zip(&vals[..tile_len]) {
-            if prev == Some((code, val)) {
+            if !direct && prev == Some((code, val)) {
                 continue;
             }
             prev = Some((code, val));
@@ -1137,7 +1489,7 @@ impl<'a> TypedPairTile<'a> {
             #[cfg(any(test, feature = "test-support"))]
             let fp = self.force_group(fp, 0);
             let key = (fp[0], fp[1], val.cast_unsigned(), 0);
-            if last_key == Some(key) {
+            if !direct && last_key == Some(key) {
                 continue;
             }
             (pair[0], pair[1], pair[2]) = (key.0, key.1, key.2);
@@ -1174,7 +1526,7 @@ impl<'a> TypedPairTile<'a> {
         fast: IntDictIntPair<'_>,
         groups: &[G],
         to_g: impl Fn(G) -> u64,
-        tile_len: usize,
+        (tile_len, direct): (usize, bool),
         last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
         mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
@@ -1183,7 +1535,10 @@ impl<'a> TypedPairTile<'a> {
             .write(&mut pair, &[0, 0, 0], 0, Some(&[0]), &[0], 1)?;
         let (words, rep_at) = (self.pair.words(), self.key_words);
         let flags_at = |l: &[u64; SINGLE_ARG_PAIR_MAX_WORDS]| fast.flags_word.map_or(0, |fw| l[fw]);
-        let mut last_key = last.map(|l| ([l[0], l[1], l[2], l[3]], flags_at(&l)));
+        let mut last_key = (!direct)
+            .then_some(*last)
+            .flatten()
+            .map(|l| ([l[0], l[1], l[2], l[3]], flags_at(&l)));
         let (mut prev, mut pushed) = (None, false);
         let rows = groups[..tile_len]
             .iter()
@@ -1191,7 +1546,7 @@ impl<'a> TypedPairTile<'a> {
             .zip(&fast.values[..tile_len]);
         for ((&g, &code), &val) in rows {
             let g = to_g(g);
-            if prev == Some((g, code, val)) {
+            if !direct && prev == Some((g, code, val)) {
                 continue;
             }
             prev = Some((g, code, val));
@@ -1203,7 +1558,7 @@ impl<'a> TypedPairTile<'a> {
             #[cfg(not(any(test, feature = "test-support")))]
             let [fp0, fp1] = fp;
             let key = ([g, fp0, fp1, val.cast_unsigned()], 0);
-            if last_key == Some(key) {
+            if !direct && last_key == Some(key) {
                 continue;
             }
             pair[..4].copy_from_slice(&key.0);
@@ -1240,13 +1595,17 @@ impl<'a> TypedPairTile<'a> {
         &mut self,
         fast: DictIntPair<'_>,
         tile_len: usize,
+        direct: bool,
         last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
         mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
         let mut pair = self.pair.template();
         let words = self.pair.words();
         let flags_at = |l: &[u64; SINGLE_ARG_PAIR_MAX_WORDS]| fast.flags_word.map_or(0, |fw| l[fw]);
-        let mut last_key = last.map(|l| (l[0], l[1], l[2], flags_at(&l)));
+        let mut last_key = (!direct)
+            .then_some(*last)
+            .flatten()
+            .map(|l| (l[0], l[1], l[2], flags_at(&l)));
         let mut pushed = false;
         let mut prev = None;
         for row in 0..tile_len {
@@ -1255,7 +1614,7 @@ impl<'a> TypedPairTile<'a> {
                 .arg_validity
                 .is_valid(row)
                 .then(|| read_int_slice_word(fast.values, row));
-            if prev == Some((code, arg)) {
+            if !direct && prev == Some((code, arg)) {
                 continue;
             }
             prev = Some((code, arg));
@@ -1273,7 +1632,7 @@ impl<'a> TypedPairTile<'a> {
             let group_null = u64::from(code.is_none());
             let flags = group_null | arg.map_or(fast.null_argument_mask, |_| 0);
             let key = (fp[0], fp[1], arg.unwrap_or(0), flags);
-            if last_key == Some(key) {
+            if !direct && last_key == Some(key) {
                 continue;
             }
             let arg_words = arg.as_ref().map(std::slice::from_ref);
@@ -1333,50 +1692,255 @@ impl<'a> TypedPairTile<'a> {
         }
     }
 
-    /// Pushes this tile's pairs through a tile-local [`T1FixedBatch`]`::<W>`,
-    /// validating each record width against `W` and flushing before returning
-    /// on success.
+    /// Pushes this tile's pairs straight into `t1` via [`T1Writer::push_fixed`]
+    /// with zero intermediate staging, validating each record width against `W`.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] when a record's width does not match `W`,
     /// on a missing fingerprint, on a SQL `NULL` reaching a non-null identity
-    /// layout, or if `t1` insertion or flush fails.
+    /// layout, or if `t1` insertion fails.
     ///
     /// # Panics
     ///
     /// Panics if `tile_len` exceeds any bound lane length.
-    fn push_batched<const W: usize>(
+    fn push_direct<const W: usize>(
         &mut self,
         tile_len: usize,
+        route: WindowRunRoute,
         last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
         t1: &mut T1Writer<'_, '_>,
         store: &mut BlockStore,
-        #[cfg(test)] counter: &mut usize,
+        #[cfg(test)] emit_counters: &mut PairEmitCounters,
     ) -> DataFusionResult<()> {
-        let mut batch = T1FixedBatch::<W>::new();
-        self.push_pairs(tile_len, last, |rec| {
+        self.push_pairs(tile_len, route, last, |rec| {
             let fixed = <[u64; W]>::try_from(rec).map_err(|_| {
                 DataFusionError::Internal(format!(
-                    "typed pair record width {} != batch width {W}",
+                    "typed pair record width {} != fixed width {W}",
                     rec.len()
                 ))
             })?;
-            push_batched_rec(
-                &mut batch,
-                fixed,
-                t1,
-                store,
+            t1.push_fixed(fixed, store)?;
+            count_direct_push(
                 #[cfg(test)]
-                counter,
-            )
-        })?;
-        batch.flush(t1, store)
+                emit_counters,
+                #[cfg(test)]
+                2,
+            );
+            Ok(())
+        })
+    }
+
+    /// Pushes this tile's pairs straight into `t1`, selecting fixed-width
+    /// [`T1Writer::push_fixed`] for widths `2..=8` and runtime `push` above.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::push_direct`] and [`Self::push_pairs`] errors.
+    fn push_for_width(
+        &mut self,
+        (width, tile_len, route): (usize, usize, WindowRunRoute),
+        last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
+        t1: &mut T1Writer<'_, '_>,
+        bs: &mut BlockStore,
+        #[cfg(test)] cnt: &mut PairEmitCounters,
+    ) -> DataFusionResult<()> {
+        match width {
+            2 => self.push_direct::<2>(
+                tile_len,
+                route,
+                last,
+                t1,
+                bs,
+                #[cfg(test)]
+                cnt,
+            ),
+            3 => self.push_direct::<3>(
+                tile_len,
+                route,
+                last,
+                t1,
+                bs,
+                #[cfg(test)]
+                cnt,
+            ),
+            4 => self.push_direct::<4>(
+                tile_len,
+                route,
+                last,
+                t1,
+                bs,
+                #[cfg(test)]
+                cnt,
+            ),
+            5 => self.push_direct::<5>(
+                tile_len,
+                route,
+                last,
+                t1,
+                bs,
+                #[cfg(test)]
+                cnt,
+            ),
+            6 => self.push_direct::<6>(
+                tile_len,
+                route,
+                last,
+                t1,
+                bs,
+                #[cfg(test)]
+                cnt,
+            ),
+            7 => self.push_direct::<7>(
+                tile_len,
+                route,
+                last,
+                t1,
+                bs,
+                #[cfg(test)]
+                cnt,
+            ),
+            8 => self.push_direct::<8>(
+                tile_len,
+                route,
+                last,
+                t1,
+                bs,
+                #[cfg(test)]
+                cnt,
+            ),
+            _ => self.push_pairs(tile_len, route, last, |rec| {
+                t1.push(rec, bs)?;
+                count_physical_push(
+                    #[cfg(test)]
+                    cnt,
+                );
+                Ok(())
+            }),
+        }
     }
 }
 
+/// Precomputed tile view column positions for an ingest worker.
+pub(super) struct ResolvedColPositions {
+    pub(super) groups: Vec<usize>,
+    pub(super) riders: Vec<Option<usize>>,
+    pub(super) distincts: Vec<usize>,
+}
+
+/// Precomputes tile view column positions once for an ingest worker.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] if a required column is absent from `needed_cols`.
+pub(super) fn resolve_col_positions(
+    layout: &DistinctEngineLayout,
+    needed_cols: &[usize],
+) -> DataFusionResult<ResolvedColPositions> {
+    let groups = layout
+        .group_cols
+        .iter()
+        .map(|g| find_col_pos(needed_cols, g.col_idx()))
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    let riders = layout
+        .effective_riders()
+        .iter()
+        .map(|r| r.col_idx.map(|c| find_col_pos(needed_cols, c)).transpose())
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    let distincts = layout
+        .spec
+        .distincts
+        .iter()
+        .map(|d| find_col_pos(needed_cols, d.col_idx))
+        .collect::<DataFusionResult<Vec<_>>>()?;
+    Ok(ResolvedColPositions {
+        groups,
+        riders,
+        distincts,
+    })
+}
+
+/// Collects deduplicated input column indices needed by `layout`.
+pub(super) fn collect_needed_cols(layout: &DistinctEngineLayout) -> Vec<usize> {
+    let mut cols = Vec::new();
+    let mut push_uniq = |c| {
+        if !cols.contains(&c) {
+            cols.push(c);
+        }
+    };
+    for g in &layout.group_cols {
+        push_uniq(g.col_idx());
+    }
+    for d in &layout.spec.distincts {
+        push_uniq(d.col_idx);
+    }
+    for r in layout.effective_riders() {
+        if let Some(c) = r.col_idx {
+            push_uniq(c);
+        }
+    }
+    cols
+}
+
+/// Finds the position of `col_idx` inside `needed_cols`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] if `col_idx` is absent from `needed_cols`.
+#[inline]
+fn find_col_pos(needed_cols: &[usize], col_idx: usize) -> DataFusionResult<usize> {
+    needed_cols
+        .iter()
+        .position(|&c| c == col_idx)
+        .ok_or_else(|| DataFusionError::Internal(format!("missing column {col_idx} in tile")))
+}
+
+/// Splits `0..base_len` along any multi-chunk field boundaries inside
+/// `struct_arr` so every sub-span aligns to single-leaf primitive or dict arrays.
+pub(super) fn collect_leaf_sub_spans(
+    struct_arr: &vortex::array::arrays::StructArray,
+    needed_cols: &[usize],
+    base_len: usize,
+) -> Vec<(usize, usize)> {
+    let mut bounds = Vec::new();
+    for &col_idx in needed_cols {
+        let mut peeled = Vec::new();
+        peel_chunked_and_slice(
+            struct_arr.unmasked_field(col_idx),
+            0,
+            base_len,
+            0,
+            &mut peeled,
+        );
+        if peeled.len() > 1 {
+            if bounds.is_empty() {
+                bounds.push(0);
+                bounds.push(base_len);
+            }
+            for (_, _, slen, local_start) in peeled {
+                if slen > 0 {
+                    bounds.push(local_start);
+                    bounds.push(local_start.saturating_add(slen).min(base_len));
+                }
+            }
+        }
+    }
+    if bounds.is_empty() {
+        return vec![(0, base_len)];
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds
+        .windows(2)
+        .filter_map(|w| {
+            let len = w[1].saturating_sub(w[0]);
+            (len > 0).then_some((w[0], len))
+        })
+        .collect()
+}
+
 /// Pushes a [`TypedPairTile`]-shaped tile's pairs straight into `t1` through
-/// [`TypedPairTile::push_batched`] for widths `2..=8`, retaining the last pair
+/// [`TypedPairTile::push_direct`] for widths `2..=8`, retaining the last pair
 /// across compatible tiles. Returns `false` (nothing ingested, retained run
 /// dropped) when the tile does not bind. Test builds credit the pushes of both
 /// specialized loops, [`DictIntPair`] and [`IntDictIntPair`], to the sink's
@@ -1385,7 +1949,7 @@ impl<'a> TypedPairTile<'a> {
 /// # Errors
 ///
 /// Returns [`DataFusionError`] on a missing fingerprint, a SQL `NULL`
-/// reaching a non-null identity layout, or `T1` insertion or flush failure.
+/// reaching a non-null identity layout, or `T1` insertion failure.
 ///
 /// # Panics
 ///
@@ -1406,72 +1970,30 @@ pub(super) fn try_ingest_dict_group_pairs(
         *sink.typed_pair_run = None;
         return Ok(false);
     };
+    let const_key = tile_len <= 1
+        || (sink
+            .group_v_pos
+            .iter()
+            .all(|&p| is_const_col(sink.const_col_mask, p))
+            && sink
+                .distinct_v_pos
+                .first()
+                .is_some_and(|&p| is_const_col(sink.const_col_mask, p)));
+    let route = select_window_route(sink.carry_admission, const_key);
     #[cfg(any(test, feature = "test-support"))]
     {
         tile.forced_hash = sink.forced_composite_hash;
     }
+    let width = sink.layout.fold.record.words();
     let (bs, last) = (&mut *sink.block_store, &mut *sink.typed_pair_run);
-    #[cfg(test)]
-    let cnt = &mut sink.fixed_batch_pushes[2];
-    match sink.layout.fold.record.words() {
-        2 => tile.push_batched::<2>(
-            tile_len,
-            last,
-            t1,
-            bs,
-            #[cfg(test)]
-            cnt,
-        ),
-        3 => tile.push_batched::<3>(
-            tile_len,
-            last,
-            t1,
-            bs,
-            #[cfg(test)]
-            cnt,
-        ),
-        4 => tile.push_batched::<4>(
-            tile_len,
-            last,
-            t1,
-            bs,
-            #[cfg(test)]
-            cnt,
-        ),
-        5 => tile.push_batched::<5>(
-            tile_len,
-            last,
-            t1,
-            bs,
-            #[cfg(test)]
-            cnt,
-        ),
-        6 => tile.push_batched::<6>(
-            tile_len,
-            last,
-            t1,
-            bs,
-            #[cfg(test)]
-            cnt,
-        ),
-        7 => tile.push_batched::<7>(
-            tile_len,
-            last,
-            t1,
-            bs,
-            #[cfg(test)]
-            cnt,
-        ),
-        8 => tile.push_batched::<8>(
-            tile_len,
-            last,
-            t1,
-            bs,
-            #[cfg(test)]
-            cnt,
-        ),
-        _ => tile.push_pairs(tile_len, last, |rec| t1.push(rec, bs)),
-    }?;
+    tile.push_for_width(
+        (width, tile_len, route),
+        last,
+        t1,
+        bs,
+        #[cfg(test)]
+        &mut *sink.pair_emit,
+    )?;
     #[cfg(any(test, feature = "test-support"))]
     {
         *sink.dict_pair_rows += tile_len;

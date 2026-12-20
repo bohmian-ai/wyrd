@@ -188,10 +188,14 @@ export function createSpaRouter(controller: SessionController) {
   const tenantLayoutRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/t/$tenantKey',
-    // Start selected-session lookup BEFORE awaiting the lazy chunk so session
-    // verification and route-module download always overlap in parallel.
+    // Start selected-session lookup BEFORE awaiting the lazy chunk on cold entry
+    // or tenant change so session verification and route-module download overlap.
+    // Reuse the already-confirmed session on ordinary same-tenant navigation.
     beforeLoad: ({ params }) => {
-      if (isValidTenantKey(params.tenantKey)) {
+      if (
+        isValidTenantKey(params.tenantKey) &&
+        (controller.activeTenant !== params.tenantKey || !controller.activeViewer || controller.hidden)
+      ) {
         void controller.queryClient.prefetchQuery(selectedSessionQueryOptions(params.tenantKey));
       }
       return tenantLayoutEntry.guard();

@@ -286,7 +286,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
   return (
     <>
       <PageHeader title="Your account" description={`How you sign in to ${session.tenant_name}.`} />
-      <div className="grid max-w-[920px] gap-4 p-6">
+      <div className="grid max-w-[1120px] gap-4 p-6">
         {actionProblem && <ProblemNotice problem={actionProblem} />}
 
         {profileProblem?.status === 403 ? (
@@ -446,7 +446,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
               <table aria-label="API keys" className="w-full min-w-[780px] border-collapse">
                 <thead>
                   <tr>
-                    {['Name', 'Prefix', 'Permissions', 'Created', 'Expires', 'Last used', 'Status', ''].map((col) => (
+                    {['Name / prefix', 'Permissions', 'Created', 'Expires', 'Last used', 'Status', ''].map((col) => (
                       <th key={col} className="px-3 font-medium">
                         {col}
                       </th>
@@ -456,9 +456,17 @@ export default function AccountPage({ controller }: { controller: SessionControl
                 <tbody>
                   {keys.credentials.map((key) => (
                     <tr key={key.id}>
-                      <td className={cn(TD, 'font-medium')}>{key.name ?? '—'}</td>
-                      <td className={cn(TD, MONO)}>{key.prefix}</td>
-                      <td className={cn(TD, MONO, '[overflow-wrap:anywhere]')}>{key.permission_ceiling?.join(', ') ?? '—'}</td>
+                      <td className={TD}>
+                        <div className="font-medium text-[var(--text)]">{key.name ?? '—'}</div>
+                        <div title={key.prefix} className={cn(MONO, 'max-w-[220px] truncate text-[11px] text-[var(--muted)]')}>
+                          {key.prefix}
+                        </div>
+                      </td>
+                      <td className={cn(TD, MONO, 'whitespace-nowrap')}>
+                        {key.permission_ceiling && key.permission_ceiling.length > 0
+                          ? key.permission_ceiling.map((scope) => <div key={scope}>{scope}</div>)
+                          : '—'}
+                      </td>
                       <td className={STAMP}>{formatAccountTimestamp(key.created_at)}</td>
                       <td className={STAMP}>{formatAccountTimestamp(key.expires_at)}</td>
                       <td className={STAMP}>{formatAccountTimestamp(key.last_used_at)}</td>

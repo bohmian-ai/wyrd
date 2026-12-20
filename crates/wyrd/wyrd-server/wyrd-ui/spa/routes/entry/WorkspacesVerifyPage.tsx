@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { verifyWorkspaceDiscovery, type DiscoveryPage, type DiscoveryWorkspace } from '$lib/onboarding';
 import { EntryLink, Links, NOTE, Proof } from '~/components/onboarding';
-import { Button } from '~/components/ui/core';
+import { Button, ProblemNotice } from '~/components/ui/core';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { discoveryPageQueryOptions } from '../../lib/queries';
 
@@ -42,12 +42,14 @@ export default function WorkspacesVerifyPage() {
     return null;
   }
 
-  const issue: ShownProblem | null = moreQuery.error instanceof SpaHttpError ? moreQuery.error.problem : null;
-  const transientIssue = Boolean(issue && (issue.status ?? 0) >= 500);
+  // Keep continuation errors inside Proof's children so Entry never hides the
+  // already-accepted first page of workspaces or the manual Retry control on 5xx.
+  const moreIssue: ShownProblem | null = moreQuery.error instanceof SpaHttpError ? moreQuery.error.problem : null;
+  const transientIssue = Boolean(moreIssue && (moreIssue.status ?? 0) >= 500);
   const loading = moreQuery.isFetching;
 
   return (
-    <Proof heading="Find your workspaces" doneHeading="Your workspaces" verify={verify} restart={['/workspaces', 'Request a new link']} problem={issue}>
+    <Proof heading="Find your workspaces" doneHeading="Your workspaces" verify={verify} restart={['/workspaces', 'Request a new link']}>
       {shown.length ? (
         <>
           <p className={NOTE}>Sign in to each workspace on its own page. This list stays readable for five minutes.</p>
@@ -64,7 +66,17 @@ export default function WorkspacesVerifyPage() {
               </li>
             ))}
           </ul>
-          {cursor && !issue && (
+          {moreIssue && (
+            <div className="grid gap-2">
+              <ProblemNotice problem={moreIssue} />
+              {transientIssue && requestedCursor && (
+                <Button type="button" size="md" className="w-full" onClick={() => void moreQuery.refetch()} disabled={loading}>
+                  Retry
+                </Button>
+              )}
+            </div>
+          )}
+          {cursor && !moreIssue && (
             <Button
               type="button"
               size="md"
@@ -76,11 +88,6 @@ export default function WorkspacesVerifyPage() {
               {loading ? 'Loading…' : 'More workspaces'}
             </Button>
           )}
-          {transientIssue && requestedCursor && (
-            <Button type="button" size="md" className="w-full" onClick={() => void moreQuery.refetch()} disabled={loading}>
-              Retry
-            </Button>
-          )}
         </>
       ) : (
         <p role="status" className={NOTE}>
@@ -89,7 +96,7 @@ export default function WorkspacesVerifyPage() {
       )}
       <Links>
         <EntryLink href="/">Enter a workspace URL</EntryLink>
-        {issue && <EntryLink href="/workspaces">Request a new link</EntryLink>}
+        {moreIssue && <EntryLink href="/workspaces">Request a new link</EntryLink>}
       </Links>
     </Proof>
   );

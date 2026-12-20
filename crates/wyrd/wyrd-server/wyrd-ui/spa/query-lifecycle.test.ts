@@ -16,103 +16,122 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test('RT-4 production settings queryOptions coalesce preload+observer, reuse fresh data, refresh stale data, respect 1h gcTime, and ignore focus/reconnect', async () => {
+test('RT-4 mounted QueryClient coalesces preload+observer, reuses fresh data, serves retained stale data on return, respects 1h gcTime, and ignores focus/reconnect', async () => {
   vi.useFakeTimers();
   const client = createSessionQueryClient();
+  client.mount();
   const fetchMock = vi.fn<typeof fetch>();
   vi.stubGlobal('fetch', fetchMock);
 
-  let resolveFirst!: (res: Response) => void;
-  fetchMock.mockImplementationOnce(
-    () =>
-      new Promise<Response>((resolve) => {
-        resolveFirst = resolve;
-      }),
-  );
+  try {
+    let resolveFirst!: (res: Response) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
 
-  const opts = profileQueryOptions('board-a', 'user-1');
-  expect(opts.staleTime).toBe(CACHE_TIERS.settings.staleTime);
-  expect(opts.gcTime).toBe(CACHE_TIERS.settings.gcTime);
+    const opts = profileQueryOptions('board-a', 'user-1');
+    expect(opts.staleTime).toBe(CACHE_TIERS.settings.staleTime);
+    expect(opts.gcTime).toBe(CACHE_TIERS.settings.gcTime);
 
-  // Pending preload + mounted QueryObserver share ONE request.
-  const preload = client.prefetchQuery(opts);
-  const observer = new QueryObserver(client, opts);
-  const unsubscribe = observer.subscribe(() => {});
-  expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Pending preload + mounted QueryObserver share ONE request.
+    const preload = client.prefetchQuery(opts);
+    const observer1 = new QueryObserver(client, opts);
+    const unsubscribe1 = observer1.subscribe(() => {});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
-  resolveFirst(
-    new Response(
-      JSON.stringify({
-        tenant: 'board-a',
-        tenant_id: 't1',
-        principal_id: 'user-1',
-        principal_kind: 'user',
-        username: 'alpha-human',
-        display_name: null,
-        email: null,
-        authentication: 'password',
-        permissions: ['cards:read'],
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    ),
-  );
-  await preload;
-  expect(observer.getCurrentResult().data?.username).toBe('alpha-human');
+    resolveFirst(
+      new Response(
+        JSON.stringify({
+          tenant: 'board-a',
+          tenant_id: 't1',
+          principal_id: 'user-1',
+          principal_kind: 'user',
+          username: 'alpha-human',
+          display_name: null,
+          email: null,
+          authentication: 'password',
+          permissions: ['cards:read'],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    await preload;
+    expect(observer1.getCurrentResult().data?.username).toBe('alpha-human');
 
-  // Fresh return reuses cached result without another request.
-  const fresh = await client.fetchQuery(opts);
-  expect(fresh.username).toBe('alpha-human');
-  expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Fresh return reuses cached result without another request.
+    const fresh = await client.fetchQuery(opts);
+    expect(fresh.username).toBe('alpha-human');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
-  // Advance past 1-hour staleTime: prior data stays visible during 1 background refresh.
-  vi.advanceTimersByTime(3_600_001);
-  // Focus and reconnect with an active stale observer trigger ZERO automatic network calls.
-  focusManager.setFocused(false);
-  focusManager.setFocused(true);
-  onlineManager.setOnline(false);
-  onlineManager.setOnline(true);
-  await vi.advanceTimersByTimeAsync(10);
-  expect(fetchMock).toHaveBeenCalledTimes(1);
+    // Advance past 1-hour staleTime while observer1 stays active (stale, NOT GC'd).
+    // Focus and reconnect on the mounted QueryClient issue ZERO automatic calls.
+    await vi.advanceTimersByTimeAsync(3_600_001);
+    expect(client.getQueryCache().find({ queryKey: opts.queryKey })?.isStaleByTime(3_600_000)).toBe(true);
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+    onlineManager.setOnline(false);
+    onlineManager.setOnline(true);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
-  fetchMock.mockResolvedValueOnce(
-    new Response(
-      JSON.stringify({
-        tenant: 'board-a',
-        tenant_id: 't1',
-        principal_id: 'user-1',
-        principal_kind: 'user',
-        username: 'alpha-human-v2',
-        display_name: null,
-        email: null,
-        authentication: 'password',
-        permissions: ['cards:read'],
-      }),
-      { status: 200, headers: { 'content-type': 'application/json' } },
-    ),
-  );
-  const refresh = client.fetchQuery(opts);
-  // Previous data remains visible while refresh runs.
-  expect(client.getQueryData(opts.queryKey)?.username).toBe('alpha-human');
-  expect((await refresh).username).toBe('alpha-human-v2');
-  expect(fetchMock).toHaveBeenCalledTimes(2);
+    // Leave page (unsubscribe) while query is stale, stay inside 1-hour inactive gcTime:
+    // returning mounts observer2 which sees retained stale settings data IMMEDIATELY while
+    // 1 background refresh runs and resolves to v2.
+    unsubscribe1();
+    await vi.advanceTimersByTimeAsync(1_000);
+    let resolveRefresh!: (res: Response) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        }),
+    );
+    const observer2 = new QueryObserver(client, opts);
+    const unsubscribe2 = observer2.subscribe(() => {});
+    expect(observer2.getCurrentResult().data?.username).toBe('alpha-human');
+    expect(observer2.getCurrentResult().isFetching).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    resolveRefresh(
+      new Response(
+        JSON.stringify({
+          tenant: 'board-a',
+          tenant_id: 't1',
+          principal_id: 'user-1',
+          principal_kind: 'user',
+          username: 'alpha-human-v2',
+          display_name: null,
+          email: null,
+          authentication: 'password',
+          permissions: ['cards:read'],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observer2.getCurrentResult().data?.username).toBe('alpha-human-v2');
+    unsubscribe2();
 
-  // Unsubscribe and advance past 1-hour inactive gcTime: entry is evicted.
-  unsubscribe();
-  await vi.advanceTimersByTimeAsync(3_600_001);
-  expect(client.getQueryData(opts.queryKey)).toBeUndefined();
+    // Advance past 1-hour inactive gcTime: settings entry is evicted.
+    await vi.advanceTimersByTimeAsync(3_600_001);
+    expect(client.getQueryData(opts.queryKey)).toBeUndefined();
 
-  // Cursor change only fetches the new credentials key without touching profile.
-  const credPage1 = credentialsQueryOptions('board-a', 'user-1', null);
-  const credPage2 = credentialsQueryOptions('board-a', 'user-1', 'cursor-2');
-  fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ credentials: [], next_cursor: 'cursor-2' }), { status: 200 }));
-  fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ credentials: [] }), { status: 200 }));
-  await client.fetchQuery(credPage1);
-  await client.fetchQuery(credPage2);
-  expect(fetchMock).toHaveBeenCalledTimes(4);
-  expect(String(fetchMock.mock.calls[2][0])).toContain('/credentials?limit=50');
-  expect(String(fetchMock.mock.calls[3][0])).toContain('/credentials?limit=50&cursor=cursor-2');
-
-  client.clear();
+    // Cursor change only fetches the new credentials key without touching profile.
+    const credPage1 = credentialsQueryOptions('board-a', 'user-1', null);
+    const credPage2 = credentialsQueryOptions('board-a', 'user-1', 'cursor-2');
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ credentials: [], next_cursor: 'cursor-2' }), { status: 200 }));
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ credentials: [] }), { status: 200 }));
+    await client.fetchQuery(credPage1);
+    await client.fetchQuery(credPage2);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(String(fetchMock.mock.calls[2][0])).toContain('/credentials?limit=50');
+    expect(String(fetchMock.mock.calls[3][0])).toContain('/credentials?limit=50&cursor=cursor-2');
+  } finally {
+    client.unmount();
+    client.clear();
+  }
 });
 
 test('RT-4 QueryClient retries transient reads with exact backoff (250ms, 500ms), stops after 2 retries, and cancels cleanly', async () => {
@@ -296,4 +315,58 @@ test('pending provider login marker requires fixed return, clears on abandonment
   // Stale marker (>10 min) never emits a false login notification.
   markPendingProviderLogin('board-a', 1_000);
   expect(consumePendingProviderLogin('board-a', { isFixedReturn: true, now: 1_000 + 11 * 60 * 1000 })).toBe(false);
+});
+
+test('FIND-003-20 same-tenant navigation guard keeps cumulative selected-session fetches at 1', async () => {
+  const { createMemoryHistory } = await import('@tanstack/react-router');
+  const { createSpaRouter } = await import('./router');
+  const fetchMock = vi.fn<typeof fetch>(async (input) => {
+    const url = String(input);
+    if (url.includes('/auth/browser/session?tenant=board-a')) {
+      return new Response(
+        JSON.stringify({
+          sessions: [
+            {
+              tenant: 'board-a',
+              tenant_id: 't1',
+              tenant_name: 'Board A',
+              principal_id: 'user-1',
+              principal_kind: 'user',
+              username: 'alpha-human',
+              permissions: ['cards:read'],
+              expires_at: '2030-01-01T00:00:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  const controller = new SessionController();
+  const router = createSpaRouter(controller);
+  const history = createMemoryHistory({ initialEntries: ['/t/board-a/settings/account'] });
+  router.update({ history });
+
+  const sessionCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/auth/browser/session?tenant=board-a')).length;
+
+  await router.load();
+  expect(sessionCalls()).toBe(1);
+
+  // Confirm active identity as TenantLayout does on mount.
+  controller.bindIdentity('board-a', 'user-1');
+
+  // Cursor paging, Home, and Account return must issue ZERO extra selected-session requests.
+  await router.navigate({ to: '/t/$tenantKey/settings/account', params: { tenantKey: 'board-a' }, search: { after: 'c1' } });
+  expect(sessionCalls()).toBe(1);
+
+  await router.navigate({ to: '/t/$tenantKey', params: { tenantKey: 'board-a' } });
+  expect(sessionCalls()).toBe(1);
+
+  await router.navigate({ to: '/t/$tenantKey/settings/account', params: { tenantKey: 'board-a' }, search: { after: undefined } });
+  expect(sessionCalls()).toBe(1);
+
+  controller.dispose();
 });

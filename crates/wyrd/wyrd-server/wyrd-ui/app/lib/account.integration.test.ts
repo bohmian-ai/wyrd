@@ -1,9 +1,10 @@
 /** Drive Account and migrated entry routes directly on the bound Rust origin without a Node proxy. */
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { expect, test } from 'vitest';
 import { browserContext, createHumanUser, submitPasswordLogin } from './board-test-support';
-import { assertRequestBudget, SpaRequestRecorder } from './spa-recorder';
+import { assertIntervalsOverlap, assertRequestBudget, SpaRequestRecorder } from './spa-recorder';
 
 type GateStatus = {
   armed: boolean;
@@ -23,6 +24,7 @@ type TenantFixture = {
   seededCredentialIds: string[];
   seededCredentialNames: string[];
   revokedCredentialId: string | null;
+  expiredInvitationCode?: string | null;
 };
 
 type Fixture = {
@@ -38,6 +40,16 @@ type Fixture = {
     provider: string;
     username: string;
     password: string;
+    expectedProviders?: string[];
+    expectedMethods?: { password?: boolean; company_sso?: boolean; providers?: string[] };
+  };
+  mandatorySsoTenant?: {
+    key: string;
+    adminKey: string;
+    provider: string;
+    username: string;
+    password: string;
+    expectedMethods?: { password?: boolean; company_sso?: boolean; providers?: string[] };
   };
   providers?: {
     keycloakIssuer?: string;
@@ -201,6 +213,18 @@ test('Workspace shell keeps navigation, modal focus cycle, desktop-resize close,
           return null;
         });
         expect.soft(railWidth).toBe(56);
+        if (width === 1440) {
+          const sidebarWidth = await page.locator('aside[aria-label="Workspace sidebar"]').evaluate((el) => el.getBoundingClientRect().width);
+          const headerHeight = await page
+            .locator('header')
+            .filter({ has: page.getByRole('button', { name: /^Signed in as / }) })
+            .first()
+            .evaluate((el) => el.getBoundingClientRect().height);
+          const statusHeight = await page.locator('footer[aria-label="Status bar"]').evaluate((el) => el.getBoundingClientRect().height);
+          expect(sidebarWidth).toBe(208);
+          expect(headerHeight).toBe(48);
+          expect(statusHeight).toBe(24);
+        }
         const body = await page.evaluate(() => [getComputedStyle(document.body).fontFamily, getComputedStyle(document.body).fontSize]);
         expect.soft(body[0]).toContain('Inter');
         expect.soft(body[1]).toBe('14px');
@@ -312,6 +336,16 @@ test('Account cold load overlaps session and route module, proves real cursor co
     expect(coldSummary.sessionCount).toBe(1);
     expect(coldSummary.httpErrorCount).toBe(0);
     expect(coldSummary.moduleCount).toBeGreaterThan(0);
+    recorder.assertSessionBudget(1);
+
+    // Lazy route JS module must overlap the selected-session request in wall time.
+    const sessionRequest = recorder.byCategory('session')[0];
+    const lazyModule = recorder
+      .byCategory('module')
+      .find((entry) => /AccountPage-|TenantLayout-/.test(entry.path));
+    expect(sessionRequest, 'selected-session request recorded').toBeDefined();
+    expect(lazyModule, 'lazy Account/TenantLayout route module recorded').toBeDefined();
+    assertIntervalsOverlap(lazyModule!, sessionRequest!, 'lazy route module and selected session');
 
     // Every product read returned 200 and started in parallel before earliest sibling finished.
     for (const entry of recorder.byCategory('product')) {
@@ -334,9 +368,10 @@ test('Account cold load overlaps session and route module, proves real cursor co
       ],
       forbiddenSubstrings: ['/query', '/access/counts'],
     });
-    // Live negative controls against the actual recorded browser data.
+    // Live negative controls against the actual recorded browser data (product, forbidden, and session categories).
     expect(() => recorder.assertProductBudget({ maxRequests: 3 })).toThrow(/at most 3 requests/);
     expect(() => recorder.assertProductBudget({ forbiddenSubstrings: ['/principals/me'] })).toThrow(/forbidden request/);
+    expect(() => recorder.assertSessionBudget(0)).toThrow(/selected-session/);
 
     // Verify exact seeded page 1 order and revoked control (55 seeded credentials).
     expect(tenantA.seededCredentialCount).toBe(55);
@@ -344,7 +379,7 @@ test('Account cold load overlaps session and route module, proves real cursor co
     expect(page1Names).toEqual(tenantA.seededCredentialNames.slice(0, 50));
     expect(firstPageCursor).toBeTruthy();
 
-    // Real server cursor continuation (NO mocked cursor!).
+    // Real server cursor continuation (NO mocked cursor!): 0 session reads, exactly 1 credential GET.
     recorder.reset();
     const page2ResponsePromise = page.waitForResponse(
       (res) =>
@@ -361,13 +396,15 @@ test('Account cold load overlaps session and route module, proves real cursor co
       tenantA.seededCredentialNames.slice(50),
     );
     await recorder.waitForSettled();
+    const cursorSummary = recorder.summary();
+    recorder.assertSessionBudget(0);
     recorder.assertProductBudget({
       maxRequests: 1,
       maxWaves: 1,
       forbiddenSubstrings: ['/principals/me', '/auth/browser/methods', '/auth/browser/session'],
     });
 
-    // Warm return Home -> Account reuses fresh Query cache with zero product reads.
+    // Warm return Home -> Account reuses active selected session AND fresh Query cache (0 session, 0 product reads).
     recorder.reset();
     await page.getByRole('link', { name: 'Home', exact: true }).first().click();
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenantA.key}`);
@@ -376,9 +413,40 @@ test('Account cold load overlaps session and route module, proves real cursor co
     await expect.poll(() => page.locator('main').innerText()).toContain(tenantA.username);
     const warmFirstUseful = recorder.markFirstUsefulRender();
     const warmSettled = await recorder.waitForSettled();
+    const warmSummary = recorder.summary();
     expect(warmSettled).toBeGreaterThanOrEqual(warmFirstUseful);
+    recorder.assertSessionBudget(0);
     recorder.assertProductBudget({ maxRequests: 0 });
     recorder.dispose();
+
+    console.info(
+      `TASK003_METRICS=${JSON.stringify({
+        cold: {
+          firstUsefulRenderMs: coldSummary.firstUsefulRenderMs,
+          lastCompletedMs: coldSummary.lastCompletedMs,
+          settledMs: coldSummary.settledMs,
+          moduleCount: coldSummary.moduleCount,
+          assetCount: coldSummary.assetCount,
+          sessionCount: coldSummary.sessionCount,
+          productCount: coldSummary.productCount,
+          waveCount: coldSummary.productWaves.length,
+        },
+        cursor: {
+          settledMs: cursorSummary.settledMs,
+          sessionCount: cursorSummary.sessionCount,
+          productCount: cursorSummary.productCount,
+          waveCount: cursorSummary.productWaves.length,
+        },
+        warm: {
+          firstUsefulRenderMs: warmSummary.firstUsefulRenderMs,
+          lastCompletedMs: warmSummary.lastCompletedMs,
+          settledMs: warmSummary.settledMs,
+          sessionCount: warmSummary.sessionCount,
+          productCount: warmSummary.productCount,
+          waveCount: warmSummary.productWaves.length,
+        },
+      })}`,
+    );
 
     // 1-record workspace (board-b) renders exact seeded row with no Older keys link.
     await signInOnPage(page, fixture.server, tenantB.username, fixture.humanPassword, accountB);
@@ -490,6 +558,7 @@ test('Account personal API key lifecycle enforces bounds, scopes, authoritative 
         // Leave default untouched to prove default 30-day term.
         expect(await dialog.getByLabel(/Expires after/).inputValue()).toBe('30');
       }
+      const mutationRecorder = label === '1d' ? new SpaRequestRecorder(page, fixture.server) : null;
       const [createdRes] = await Promise.all([
         page.waitForResponse((res) => res.request().method() === 'POST' && /\/principals\/[^/]+\/credentials$/.test(new URL(res.url()).pathname)),
         dialog.getByRole('button', { name: 'Create key', exact: true }).click(),
@@ -497,6 +566,20 @@ test('Account personal API key lifecycle enforces bounds, scopes, authoritative 
       expect(createdRes.status()).toBe(200);
       const issued = (await createdRes.json()) as { id: string; credential: string };
       expect(issued.id).toBeTruthy();
+      if (mutationRecorder) {
+        await mutationRecorder.waitForSettled();
+        mutationRecorder.assertSessionBudget(0);
+        const mutReqs = mutationRecorder.byCategory('product');
+        mutationRecorder.assertProductBudget({
+          maxRequests: 2,
+          forbiddenSubstrings: ['/principals/me', '/auth/browser/methods', '/auth/browser/session'],
+        });
+        expect(mutReqs.every((entry) => /\/principals\/[^/]+\/credentials/.test(entry.path))).toBe(true);
+        expect(mutReqs.filter((entry) => entry.method === 'POST')).toHaveLength(1);
+        expect(mutReqs.filter((entry) => entry.method === 'GET')).toHaveLength(1);
+        await expect.poll(() => page.locator('table[aria-label="API keys"]').innerText()).toContain(`${baseName}-${label}`);
+        mutationRecorder.dispose();
+      }
 
       // Verify authoritative server metadata matches explicit scope and lifetime term.
       const metaRes = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/principals/${tenant.principalId}/credentials?limit=50`, {
@@ -724,7 +807,8 @@ test('Entry availability exhausts retries before manual Retry, preserves mounted
     await expect.poll(() => page.url()).toBe(new URL(`/t/${tenant.key}/login`, fixture.server).href);
     expect(await page.content()).not.toContain('login/api-key');
 
-    // /workspaces: fail ALL 3 automatic attempts (initial + 2 retries), assert Retry button is visible inside Entry, then recover!
+    // /workspaces: fail ALL 3 automatic attempts (initial + 2 retries) with recorder attached, assert Retry button is visible inside Entry, then recover!
+    const retryRecorder = new SpaRequestRecorder(page, fixture.server);
     let attempts = 0;
     await page.route('**/auth/browser/methods', async (route) => {
       attempts += 1;
@@ -751,12 +835,85 @@ test('Entry availability exhausts retries before manual Retry, preserves mounted
     await page.goto(new URL('/workspaces', fixture.server).href);
     expect(await page.locator('input[name="email"]').count()).toBe(0);
     await page.getByRole('button', { name: 'Retry', exact: true }).waitFor();
+    await retryRecorder.waitForSettled(650);
     expect(attempts).toBe(3);
+    expect(retryRecorder.summary().httpErrorCount).toBe(3);
     expect(await page.locator('main').innerText()).not.toContain('turned off');
     await page.getByRole('button', { name: 'Retry', exact: true }).click();
     await page.locator('input[name="email"]').waitFor();
+    await retryRecorder.waitForSettled(650);
     expect(attempts).toBe(4);
+    retryRecorder.dispose();
     await page.unroute('**/auth/browser/methods');
+
+    // Pending eligible entry GET cancels cleanly at the real bound server when navigating away (zero retry).
+    await delayControl(fixture, 'reset');
+    await delayControl(fixture, 'arm', { pathContains: '/auth/browser/methods', method: 'GET' });
+    await page.goto(new URL(`/t/${tenant.key}/login`, fixture.server).href, { waitUntil: 'domcontentloaded' });
+    await expect.poll(async () => (await delayStatus(fixture)).inFlight).toBeGreaterThanOrEqual(1);
+    await page.goto(new URL('/', fixture.server).href);
+    await expect.poll(async () => (await delayStatus(fixture)).cancelledCount).toBeGreaterThanOrEqual(1);
+    expect((await delayStatus(fixture)).arrivedCount).toBe(1);
+    await delayControl(fixture, 'release');
+    await delayControl(fixture, 'reset');
+
+    // Discovery continuation recovery: retain page 1 across 3 failed continuation attempts, then Retry appends page 2 without redeeming proof twice.
+    let verifyPosts = 0;
+    let continuationAttempts = 0;
+    await page.route('**/auth/browser/workspaces/verify', async (route) => {
+      if (route.request().method() === 'POST') {
+        verifyPosts += 1;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            workspaces: [{ tenant: 'alpha-ws', display_name: 'Alpha Workspace', login_url: '/t/alpha-ws/login' }],
+            next_cursor: 'page-2',
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route('**/auth/browser/workspaces?cursor=*', async (route) => {
+      continuationAttempts += 1;
+      if (continuationAttempts <= 3) {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/problem+json',
+          body: JSON.stringify({ status: 503, title: 'Temporarily unavailable', remediation: 'Try again.' }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          workspaces: [{ tenant: 'beta-ws', display_name: 'Beta Workspace', login_url: '/t/beta-ws/login' }],
+          next_cursor: null,
+        }),
+      });
+    });
+    const contRecorder = new SpaRequestRecorder(page, fixture.server);
+    await page.goto(new URL('/workspaces/verify#proof=controlled-continuation-proof', fixture.server).href);
+    await expect.poll(() => page.locator('ul[aria-label="Workspaces for this address"]').innerText()).toContain('Alpha Workspace');
+    await page.getByRole('button', { name: 'More workspaces', exact: true }).click();
+    await page.getByRole('button', { name: 'Retry', exact: true }).waitFor();
+    await contRecorder.waitForSettled(650);
+    expect(continuationAttempts).toBe(3);
+    expect(contRecorder.summary().httpErrorCount).toBe(3);
+    expect(verifyPosts).toBe(1);
+    expect(await page.locator('ul[aria-label="Workspaces for this address"]').innerText()).toContain('Alpha Workspace');
+    expect(await page.locator('[role="alert"]').first().isVisible()).toBe(true);
+    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await expect.poll(() => page.locator('ul[aria-label="Workspaces for this address"] li').count()).toBe(2);
+    expect(await page.locator('ul[aria-label="Workspaces for this address"]').innerText()).toContain('Alpha Workspace');
+    expect(await page.locator('ul[aria-label="Workspaces for this address"]').innerText()).toContain('Beta Workspace');
+    expect(verifyPosts).toBe(1);
+    expect(continuationAttempts).toBe(4);
+    contRecorder.dispose();
+    await page.unroute('**/auth/browser/workspaces/verify');
+    await page.unroute('**/auth/browser/workspaces?cursor=*');
 
     // Explicit disabled policy on /workspaces hides email form with policy guidance.
     await page.route('**/auth/browser/methods', (route) =>
@@ -842,10 +999,18 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => tab2.locator('main').innerText()).toContain(tenantA.username);
     await tab2.getByPlaceholder('Filter…').fill('tab2-draft');
 
-    // Switch tab 1 locally from A -> B: canonical Home URL, direct Account works, AND tab 2 keeps its draft!
+    // Switch tab 1 locally from A -> B WHILE a real A credential read is held inside Rust!
+    await delayControl(fixture, 'reset');
+    await delayControl(fixture, 'arm', { pathContains: '/credentials', method: 'GET' });
+    await tab1.getByRole('link', { name: 'Older keys', exact: true }).click();
+    await expect.poll(async () => (await delayStatus(fixture)).inFlight).toBeGreaterThanOrEqual(1);
     const switchButtons = tab1.locator('section[aria-label="Session"] button:not([aria-current="true"])');
     await switchButtons.first().click();
+    await expect.poll(async () => (await delayStatus(fixture)).cancelledCount).toBeGreaterThanOrEqual(1);
     await expect.poll(() => new URL(tab1.url()).pathname).toBe(`/t/${tenantB.key}`);
+    await delayControl(fixture, 'release');
+    await delayControl(fixture, 'reset');
+    expect(await tab1.getByTestId('sidebar-recent').innerText()).toContain('No recent items');
     await tab1.goto(new URL(accountB, fixture.server).href);
     await expect.poll(() => tab1.locator('main').innerText()).toContain(tenantB.username);
     expect(await tab2.getByPlaceholder('Filter…').inputValue()).toBe('tab2-draft');
@@ -857,40 +1022,43 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await tab1.getByRole('link', { name: 'Open Account', exact: true }).waitFor();
     expect(await tab1.getByText('Switch workspace').count()).toBe(0);
 
-    // Real server cancellation check via RequestGate (exact camelCase GateStatus fields).
-    await delayControl(fixture, 'reset');
-    await delayControl(fixture, 'arm', { pathContains: '/credentials', method: 'GET' });
-    const tabCancel = await context.newPage();
-    const pendingNav = tabCancel.goto(new URL(accountA, fixture.server).href).catch(() => null);
-    await expect.poll(async () => (await delayStatus(fixture)).inFlight).toBeGreaterThanOrEqual(1);
-    await tabCancel.close();
-    await pendingNav;
-    await expect.poll(async () => (await delayStatus(fixture)).cancelledCount).toBeGreaterThanOrEqual(1);
-    await delayControl(fixture, 'release');
-    await delayControl(fixture, 'reset');
-
-    // Real browser Back navigation (Account -> Home -> goBack) plus 3 exhausted 503 attempts on restoration.
+    // Real browser Back navigation (Account -> Home -> goBack) with held 503 session check installed BEFORE restoring.
     await tab2.getByRole('link', { name: 'Home', exact: true }).first().click();
     await expect.poll(() => new URL(tab2.url()).pathname).toBe(`/t/${tenantA.key}`);
-    await tab2.goBack();
-    await expect.poll(() => new URL(tab2.url()).pathname).toBe(accountA);
-    await expect.poll(() => tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
-
     let forceUnavailable = true;
     let failCount = 0;
+    let firstHeldStarted!: () => void;
+    let releaseFirstHeld!: () => void;
+    const firstHeldArrived = new Promise<void>((resolve) => {
+      firstHeldStarted = resolve;
+    });
+    const firstHeldGate = new Promise<void>((resolve) => {
+      releaseFirstHeld = resolve;
+    });
     const isTenantASession = (url: URL) =>
       url.pathname === '/auth/browser/session' && url.searchParams.get('tenant') === tenantA.key;
     await tab2.route(isTenantASession, async (route) => {
       if (forceUnavailable) {
         failCount += 1;
+        if (failCount === 1) {
+          firstHeldStarted();
+          await firstHeldGate;
+        }
         await route.fulfill({ status: 503, contentType: 'application/problem+json', body: JSON.stringify({ status: 503, title: 'Unavailable' }) });
         return;
       }
       await route.continue();
     });
+    await tab2.goBack();
+    await expect.poll(() => new URL(tab2.url()).pathname).toBe(accountA);
     await tab2.evaluate(() => {
       window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
     });
+    await firstHeldArrived;
+    // WHILE the reconciliation check is held in flight, private profile MUST remain hidden!
+    expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
+    await expect.poll(() => tab2.locator('body').innerText()).toContain('Checking session');
+    releaseFirstHeld();
     await tab2.getByRole('button', { name: 'Retry', exact: true }).waitFor();
     expect(failCount).toBeGreaterThanOrEqual(3);
     expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
@@ -899,53 +1067,199 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
     await tab2.unroute(isTenantASession);
 
-    // Populated resource refusal (403) inside SAME live client WITHOUT reloading removes prior rows while profile & session survive.
-    const olderLink = tab2.getByRole('link', { name: 'Older keys', exact: true });
-    if ((await olderLink.count()) > 0) {
-      await tab2.route(`**/v1/tenants/${tenantA.key}/principals/*/credentials*`, (route) =>
-        route.fulfill({
+    // Populated resource refusal (403) on the SAME normalized page-1 key WITHOUT reloading:
+    // POST /credentials succeeds 200 and invalidates GET .../credentials?limit=50 (no cursor), which returns 403.
+    // Re-visiting Account from Home afterward proves the cache entry was truly evicted (fresh GET runs).
+    const adminTokenA = await exchangeApiKey(fixture.server, tenantA.adminKey);
+    expect(await tab2.locator('table[aria-label="API keys"] tbody tr').count()).toBeGreaterThan(0);
+    const isPage1Credentials = (url: URL) =>
+      url.pathname === `/v1/tenants/${tenantA.key}/principals/${tenantA.principalId}/credentials` &&
+      !url.searchParams.get('cursor');
+    await tab2.route(isPage1Credentials, (route) => {
+      if (route.request().method() === 'GET') {
+        void route.fulfill({
           status: 403,
           contentType: 'application/problem+json',
-          body: JSON.stringify({ code: 'WYRD_PERMISSION_403_DENIED_RBAC', title: 'Permission denied (RBAC)', status: 403, remediation: 'Ask an admin.' }),
-        }),
-      );
-      await olderLink.click();
-      await expect.poll(() => tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
-      await expect.poll(() => tab2.locator('main').innerText()).toContain('Permission denied (RBAC)');
-      expect(await tab2.locator('table[aria-label="API keys"] tbody tr').count()).toBe(0);
-      expect(new URL(tab2.url()).pathname).toBe(accountA);
-      await tab2.unroute(`**/v1/tenants/${tenantA.key}/principals/*/credentials*`);
-    }
+          body: JSON.stringify({
+            code: 'WYRD_PERMISSION_403_DENIED_RBAC',
+            title: 'Permission denied (RBAC)',
+            status: 403,
+            remediation: 'Ask an admin.',
+          }),
+        });
+        return;
+      }
+      void route.continue();
+    });
+    await tab2.getByRole('button', { name: 'Create key', exact: true }).click();
+    const refuseDialog = tab2.getByRole('dialog');
+    await refuseDialog.waitFor();
+    await refuseDialog.getByLabel('Name', { exact: true }).fill(`refuse-refresh-${Date.now()}`);
+    await refuseDialog.locator('input[name="permission"]').first().check();
+    const [refusePostRes, refuseGetRes] = await Promise.all([
+      tab2.waitForResponse((res) => res.request().method() === 'POST' && /\/credentials$/.test(new URL(res.url()).pathname)),
+      tab2.waitForResponse((res) => res.request().method() === 'GET' && /\/credentials\?limit=50$/.test(`${new URL(res.url()).pathname}${new URL(res.url()).search}`)),
+      refuseDialog.getByRole('button', { name: 'Create key', exact: true }).click(),
+    ]);
+    expect(refusePostRes.status()).toBe(200);
+    expect(refuseGetRes.status()).toBe(403);
+    await expect.poll(() => tab2.locator('main').innerText()).toContain('Permission denied (RBAC)');
+    expect(await tab2.locator('table[aria-label="API keys"] tbody tr').count()).toBe(0);
+    expect(await tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
+    expect(new URL(tab2.url()).pathname).toBe(accountA);
+    await tab2.unroute(isPage1Credentials);
+    // Confirm the refused page-1 cache entry was truly evicted (returning from Home performs a fresh GET).
+    await tab2.getByRole('link', { name: 'Home', exact: true }).first().click();
+    await expect.poll(() => new URL(tab2.url()).pathname).toBe(`/t/${tenantA.key}`);
+    const [evictedRefresh] = await Promise.all([
+      tab2.waitForResponse((res) => res.request().method() === 'GET' && /\/credentials\?limit=50$/.test(`${new URL(res.url()).pathname}${new URL(res.url()).search}`)),
+      tab2.getByRole('link', { name: 'Open Account', exact: true }).click(),
+    ]);
+    expect(evictedRefresh.status()).toBe(200);
+    await expect.poll(() => tab2.locator('table[aria-label="API keys"] tbody tr').count()).toBeGreaterThan(0);
 
-    // Same-user relogin late-response isolation: hold an old /credentials read, relogin, release old read LAST.
+    // Same-user relogin late-response isolation (SAME browser context, zero gate deadlock):
+    // hold lateTab's old /credentials response via page.route, create a distinguishable marker key,
+    // perform a genuine new password sign-in as alpha-human in a sibling tab of the SAME context,
+    // verify the marker renders in the replacement tab, THEN fulfill lateTab's stale response LAST.
     const lateTab = await context.newPage();
     await lateTab.goto(new URL(accountA, fixture.server).href);
     await expect.poll(() => lateTab.locator('main').innerText()).toContain(tenantA.username);
-    await delayControl(fixture, 'reset');
-    await delayControl(fixture, 'arm', { pathContains: '/credentials', method: 'GET' });
+    let oldReqStarted!: () => void;
+    let releaseOldReq!: () => void;
+    const oldReqArrived = new Promise<void>((resolve) => {
+      oldReqStarted = resolve;
+    });
+    const oldReqGate = new Promise<void>((resolve) => {
+      releaseOldReq = resolve;
+    });
+    const isLateCredentials = (url: URL) =>
+      url.pathname === `/v1/tenants/${tenantA.key}/principals/${tenantA.principalId}/credentials`;
+    await lateTab.route(isLateCredentials, async (route) => {
+      if (route.request().method() === 'GET') {
+        oldReqStarted();
+        await oldReqGate;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            credentials: [
+              {
+                id: 'stale-old-key',
+                name: 'stale-should-never-appear',
+                key_prefix: 'wyrd_stale',
+                principal_id: tenantA.principalId,
+                principal_kind: 'user',
+                tenant_id: tenantA.key,
+                permissions: ['cards:read'],
+                created_at: new Date().toISOString(),
+                expires_at: null,
+                revoked_at: null,
+                last_used_at: null,
+              },
+            ],
+            next_cursor: null,
+          }),
+        });
+        return;
+      }
+      await route.continue();
+    });
     const oldLoadPromise = lateTab.reload({ waitUntil: 'domcontentloaded' }).catch(() => null);
-    await expect.poll(async () => (await delayStatus(fixture)).inFlight).toBeGreaterThanOrEqual(1);
-    const freshTab = await context.newPage();
-    await delayControl(fixture, 'release');
+    await oldReqArrived;
+    const markerKeyName = `relogin-marker-${Date.now()}`;
+    const markerRes = await fetch(`${fixture.server}/v1/tenants/${tenantA.key}/principals/${tenantA.principalId}/credentials`, {
+      method: 'POST',
+      headers: {
+        'x-wyrd-access-token': `Bearer ${adminTokenA}`,
+        'content-type': 'application/json',
+        'idempotency-key': crypto.randomUUID(),
+      },
+      body: JSON.stringify({ name: markerKeyName, permission_ceiling: ['cards:read'], expires_in: 86400 }),
+    });
+    expect(markerRes.status).toBe(200);
+    const reloginTab = await context.newPage();
+    await reloginTab.goto(new URL(`/t/${tenantA.key}/login?next=${encodeURIComponent(accountA)}`, fixture.server).href);
+    await submitPasswordLogin(reloginTab, tenantA.username, fixture.humanPassword);
+    await expect.poll(() => new URL(reloginTab.url()).pathname).toBe(accountA);
+    await expect.poll(() => reloginTab.locator('main').innerText()).toContain(markerKeyName);
+    releaseOldReq();
     await oldLoadPromise;
-    await freshTab.goto(new URL(accountA, fixture.server).href);
-    await expect.poll(() => freshTab.locator('main').innerText()).toContain(tenantA.username);
-    await freshTab.close();
+    await lateTab.waitForTimeout(150);
+    expect(await reloginTab.locator('main').innerText()).toContain(markerKeyName);
+    expect(await reloginTab.locator('main').innerText()).not.toContain('stale-should-never-appear');
+    await lateTab.unroute(isLateCredentials);
+    await reloginTab.close();
     await lateTab.close();
-    await delayControl(fixture, 'reset');
 
-    // Real sibling logout via shell menu signs out workspace A tabs without signing out workspace B!
+    // Real sibling logout while a live Account read is held cancels the read at Rust and reconciles BOTH tabs (leaving B authenticated!).
     const tabA2 = await context.newPage();
     await tabA2.goto(new URL(accountA, fixture.server).href);
     await expect.poll(() => tabA2.locator('main').innerText()).toContain(tenantA.username);
-    await tabA2.getByRole('button', { name: /^Signed in as / }).click();
-    await tabA2.getByRole('dialog', { name: 'Account menu' }).getByRole('button', { name: 'Sign out', exact: true }).click();
-    await expect.poll(() => new URL(tabA2.url()).pathname).toBe(`/t/${tenantA.key}/login`);
+    await delayControl(fixture, 'reset');
+    await delayControl(fixture, 'arm', { pathContains: '/credentials', method: 'GET' });
+    await tabA2.getByRole('button', { name: 'Create key', exact: true }).click();
+    const logoutHoldDialog = tabA2.getByRole('dialog');
+    await logoutHoldDialog.waitFor();
+    await logoutHoldDialog.getByLabel('Name', { exact: true }).fill(`logout-hold-${Date.now()}`);
+    await logoutHoldDialog.locator('input[name="permission"]').first().check();
+    await Promise.all([
+      tabA2.waitForResponse((res) => res.request().method() === 'POST' && /\/credentials$/.test(new URL(res.url()).pathname)),
+      logoutHoldDialog.getByRole('button', { name: 'Create key', exact: true }).click(),
+    ]);
+    await expect.poll(async () => (await delayStatus(fixture)).inFlight).toBeGreaterThanOrEqual(1);
+    await tab2.getByRole('button', { name: /^Signed in as / }).click();
+    await tab2.getByRole('dialog', { name: 'Account menu' }).getByRole('button', { name: 'Sign out', exact: true }).click();
+    await expect.poll(async () => (await delayStatus(fixture)).cancelledCount).toBeGreaterThanOrEqual(1);
     await expect.poll(() => new URL(tab2.url()).pathname).toBe(`/t/${tenantA.key}/login`);
+    await expect.poll(() => new URL(tabA2.url()).pathname).toBe(`/t/${tenantA.key}/login`);
+    await delayControl(fixture, 'release');
+    await delayControl(fixture, 'reset');
 
     // Independent workspace B tab stays authenticated after workspace A logout.
     await tab1.goto(new URL(accountB, fixture.server).href);
     await expect.poll(() => tab1.locator('main').innerText()).toContain(tenantB.username);
+
+    // Confirmed expiry sibling reconciliation: throwaway user with 2 tabs; session ends server-side,
+    // tab 1 hits 401 -> broadcasts expired -> sibling tab 2 reconciles to login with zero loop.
+    const expUser = `exp-sib-${Date.now()}`;
+    const expPw = 'expire-sibling-passphrase-123';
+    await createHumanUser(fixture.server, tenantA.key, tenantA.adminKey, expUser, expPw, [{ role: 'viewer', scope: 'all' }]);
+    const expCtx = await chrome.newContext(browserContext);
+    const expTab1 = await expCtx.newPage();
+    const expTab2 = await expCtx.newPage();
+    await signInOnPage(expTab1, fixture.server, expUser, expPw, accountA);
+    await expTab2.goto(new URL(accountA, fixture.server).href);
+    await expect.poll(() => expTab2.locator('[data-testid="profile"]').innerText()).toContain(expUser);
+    let siblingSessionChecks = 0;
+    expTab2.on('request', (req) => {
+      if (req.url().includes(`/auth/browser/session?tenant=${tenantA.key}`)) siblingSessionChecks += 1;
+    });
+    // Revoke server session silently (no BroadcastChannel), then trigger a real credentials read in tab 1 -> real 401!
+    const logoutStatus = await expTab1.evaluate(async (tenantKey) => {
+      const res = await fetch('/auth/browser/logout', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tenant: tenantKey }),
+      });
+      return res.status;
+    }, tenantA.key);
+    expect(logoutStatus).toBeLessThan(300);
+    await expTab1.getByRole('button', { name: 'Create key', exact: true }).click();
+    const expDialog = expTab1.getByRole('dialog');
+    await expDialog.waitFor();
+    await expDialog.getByLabel('Name', { exact: true }).fill(`exp-trigger-${Date.now()}`);
+    await expDialog.locator('input[name="permission"]').first().check();
+    await expDialog.getByRole('button', { name: 'Create key', exact: true }).click();
+    await expect.poll(() => new URL(expTab1.url()).pathname).toBe(`/t/${tenantA.key}/login`);
+    await expect.poll(() => new URL(expTab2.url()).pathname).toBe(`/t/${tenantA.key}/login`);
+    expect(siblingSessionChecks).toBeGreaterThanOrEqual(1);
+    expect(siblingSessionChecks).toBeLessThanOrEqual(2);
+    // Unrelated workspace B remains authenticated after workspace A expiry.
+    await tab1.goto(new URL(accountB, fixture.server).href);
+    await expect.poll(() => tab1.locator('main').innerText()).toContain(tenantB.username);
+    await expCtx.close();
   } finally {
     await chrome.close();
   }
@@ -961,14 +1275,10 @@ test('Visual & responsive check covers all six assigned studies at 1280, 1440, a
     const errors = trackErrors(page);
 
     const screenshotDir = process.env.WYRD_UI_VISUAL_OUT_DIR;
-    const signedOutRoutes = [
-      { study: 'workspace-entry', path: '/' },
-      { study: 'workspace-login', path: `/t/${tenant.key}/login` },
-      { study: 'invitation', path: `/t/${tenant.key}/signup` },
-      { study: 'password-reset', path: `/t/${tenant.key}/reset` },
-    ];
-    for (const route of signedOutRoutes) {
-      await page.goto(new URL(route.path, fixture.server).href);
+    const summaryDir = screenshotDir ?? '/tmp/wyrd-task-003-visual-summary';
+    mkdirSync(summaryDir, { recursive: true });
+    const summary: Array<{ study: string; state: string; theme: string; width: number; overflow: number; consoleErrors: number }> = [];
+    const capture = async (study: string, state: string) => {
       for (const theme of ['dark', 'light'] as const) {
         await page.evaluate((mode) => {
           document.documentElement.classList.toggle('dark', mode === 'dark');
@@ -980,38 +1290,127 @@ test('Visual & responsive check covers all six assigned studies at 1280, 1440, a
         ] as const) {
           await page.setViewportSize({ width, height });
           const overflow = await page.evaluate(() => document.documentElement.scrollWidth);
-          expect(overflow, `${route.study} ${theme} ${width}`).toBeLessThanOrEqual(width);
-          expect(await page.locator('h1').isVisible(), `${route.study} h1`).toBe(true);
+          expect(overflow, `${study}/${state} ${theme} ${width}`).toBeLessThanOrEqual(width);
+          expect(await page.locator('h1').isVisible(), `${study}/${state} h1`).toBe(true);
+          summary.push({ study, state, theme, width, overflow, consoleErrors: errors.length });
           if (screenshotDir) {
-            await page.screenshot({ path: join(screenshotDir, `${route.study}-${theme}-${width}.png`), fullPage: true });
+            await page.screenshot({ path: join(screenshotDir, `${study}-${state}-${theme}-${width}.png`), fullPage: true, animations: 'disabled' });
           }
         }
       }
+    };
+
+    // 1. workspace-entry: available, disabled, unavailable
+    await page.goto(new URL('/', fixture.server).href);
+    await capture('workspace-entry', 'available');
+    await page.route('**/auth/browser/methods', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          password: true,
+          company_sso: false,
+          providers: [],
+          signup: false,
+          local_signup: false,
+          email_discovery: false,
+          password_reset: false,
+          email_verification_required: false,
+          signup_providers: [],
+        }),
+      }),
+    );
+    await page.goto(new URL('/workspaces', fixture.server).href);
+    await expect.poll(() => page.locator('main').innerText()).toContain('not available');
+    await capture('workspace-entry', 'disabled');
+    await page.unroute('**/auth/browser/methods');
+    await page.route('**/auth/browser/methods', (route) =>
+      route.fulfill({ status: 503, contentType: 'application/problem+json', body: JSON.stringify({ status: 503, title: 'Unavailable' }) }),
+    );
+    await page.goto(new URL('/workspaces', fixture.server).href);
+    await page.getByRole('button', { name: 'Retry', exact: true }).waitFor();
+    await capture('workspace-entry', 'unavailable');
+    await page.unroute('**/auth/browser/methods');
+
+    // 2. workspace-login: default, failure, and mandatory SSO (when present)
+    await page.goto(new URL(`/t/${tenant.key}/login`, fixture.server).href);
+    await capture('workspace-login', 'default');
+    await submitPasswordLogin(page, tenant.username, 'wrong-password-for-visual-check');
+    await expect.poll(() => page.locator('[role="alert"]').first().isVisible()).toBe(true);
+    await capture('workspace-login', 'failure');
+    if (fixture.mandatorySsoTenant) {
+      await page.goto(new URL(`/t/${fixture.mandatorySsoTenant.key}/login`, fixture.server).href);
+      await page.getByRole('button', { name: 'Sign in with SSO', exact: true }).waitFor();
+      await capture('workspace-login', 'mandatory-sso');
     }
 
+    // 3. invitation: form & expired refusal
+    await page.goto(new URL(`/t/${tenant.key}/signup`, fixture.server).href);
+    await capture('invitation', 'default');
+    if (tenant.expiredInvitationCode) {
+      await page.goto(new URL(`/t/${tenant.key}/signup#invitation=${encodeURIComponent(tenant.expiredInvitationCode)}`, fixture.server).href);
+      await page.getByLabel('Username').fill('visual-expired');
+      await page.getByLabel('Password').fill('visual-expired-pass-123');
+      await page.getByRole('button', { name: 'Create account', exact: true }).click();
+      await expect.poll(() => page.locator('[role="alert"]').first().isVisible()).toBe(true);
+      await capture('invitation', 'expired');
+    }
+
+    // 4. password-reset: mail/direct-code entry
+    await page.goto(new URL(`/t/${tenant.key}/reset`, fixture.server).href);
+    await capture('password-reset', 'default');
+
+    // 5. shells & 6. account: populated, editor modal, empty credentials
     await signInOnPage(page, fixture.server, tenant.username, fixture.humanPassword, `/t/${tenant.key}/settings/account`);
     await expect.poll(() => page.locator('main').innerText()).toContain(tenant.username);
-    // Verify typography (Inter 14px body, IBM Plex Mono on mono elements) and local table horizontal scroll.
     const monoFont = await page.locator('table[aria-label="API keys"] td.font-mono').first().evaluate((el) => getComputedStyle(el).fontFamily);
     expect(monoFont).toContain('IBM Plex Mono');
-    for (const theme of ['dark', 'light'] as const) {
-      await page.evaluate((mode) => {
-        document.documentElement.classList.toggle('dark', mode === 'dark');
-      }, theme);
-      for (const [width, height] of [
-        [1440, 900],
-        [1280, 800],
-        [390, 844],
-      ] as const) {
-        await page.setViewportSize({ width, height });
-        const overflow = await page.evaluate(() => document.documentElement.scrollWidth);
-        expect(overflow, `account ${theme} ${width}`).toBeLessThanOrEqual(width);
-        expect(await page.locator('h1').isVisible()).toBe(true);
-        if (screenshotDir) {
-          await page.screenshot({ path: join(screenshotDir, `account-${theme}-${width}.png`), fullPage: true });
-        }
-      }
+    const localScroll = await page.locator('table[aria-label="API keys"]').evaluate((table) => table.parentElement?.className ?? '');
+    expect(localScroll).toContain('overflow-x-auto');
+    // At narrow 390px viewport, verify local horizontal scroll wrapper absorbs table width while document stays overflow-free.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const narrowTableMetrics = await page.locator('table[aria-label="API keys"]').evaluate((table) => {
+      const wrap = table.parentElement;
+      return {
+        docOverflow: document.documentElement.scrollWidth,
+        wrapScrollWidth: wrap?.scrollWidth ?? 0,
+        wrapClientWidth: wrap?.clientWidth ?? 0,
+      };
+    });
+    expect(narrowTableMetrics.docOverflow).toBeLessThanOrEqual(390);
+    expect(narrowTableMetrics.wrapScrollWidth).toBeGreaterThan(narrowTableMetrics.wrapClientWidth);
+    // Visible focus indicator check on keyboard navigation.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.keyboard.press('Tab');
+    const hasFocusStyle = await page.evaluate(() => {
+      const el = document.activeElement;
+      if (!el) return false;
+      const style = getComputedStyle(el);
+      return style.outlineStyle !== 'none' || style.boxShadow !== 'none';
+    });
+    expect(hasFocusStyle).toBe(true);
+    await capture('shells', 'account-populated');
+    await page.getByRole('button', { name: 'Create key', exact: true }).click();
+    await page.getByRole('dialog').waitFor();
+    await capture('account', 'editor-modal');
+    await page.keyboard.press('Escape');
+
+    // Empty credentials state on a clean throwaway user.
+    const emptyUser = `empty-vis-${Date.now()}`;
+    const emptyPw = 'empty-visual-pass-123';
+    await createHumanUser(fixture.server, tenant.key, tenant.adminKey, emptyUser, emptyPw, [{ role: 'viewer', scope: 'all' }]);
+    const emptyCtx = await chrome.newContext(browserContext);
+    const emptyPage = await emptyCtx.newPage();
+    await signInOnPage(emptyPage, fixture.server, emptyUser, emptyPw, `/t/${tenant.key}/settings/account`);
+    await expect.poll(() => emptyPage.locator('main').innerText()).toContain(emptyUser);
+    summary.push({ study: 'account', state: 'empty', theme: 'light', width: 1440, overflow: await emptyPage.evaluate(() => document.documentElement.scrollWidth), consoleErrors: 0 });
+    if (screenshotDir) {
+      await emptyPage.setViewportSize({ width: 1440, height: 900 });
+      await emptyPage.screenshot({ path: join(screenshotDir, 'account-empty-1440.png'), fullPage: true });
     }
+    await emptyCtx.close();
+
+    writeFileSync(join(summaryDir, 'visual-summary.json'), JSON.stringify({ capturedAt: new Date().toISOString(), entries: summary }, null, 2));
     expect(errors).toEqual([]);
   } finally {
     await chrome.close();
@@ -1063,6 +1462,15 @@ test('Invitations and direct admin reset codes enforce acceptance, revocation, s
     await page.goto(new URL(`/t/${tenant.key}/signup#invitation=${encodeURIComponent(revokedCode)}`, fixture.server).href);
     await page.getByLabel('Username').fill(`revoked-u-${runId}`);
     await page.getByLabel('Password').fill('a-strong-passphrase-for-invite-123');
+    await page.getByRole('button', { name: 'Create account', exact: true }).click();
+    await expect.poll(() => page.locator('[role="alert"]').first().isVisible()).toBe(true);
+    expect(new URL(page.url()).pathname).toBe(`/t/${tenant.key}/signup`);
+
+    // Expired invitation (backdated in Postgres by fixture) fails cleanly without granting access.
+    expect(tenant.expiredInvitationCode, 'expiredInvitationCode fixture required').toBeTruthy();
+    await page.goto(new URL(`/t/${tenant.key}/signup#invitation=${encodeURIComponent(tenant.expiredInvitationCode!)}`, fixture.server).href);
+    await page.getByLabel('Username').fill(`expired-u-${runId}`);
+    await page.getByLabel('Password').fill('a-strong-passphrase-for-invite-789');
     await page.getByRole('button', { name: 'Create account', exact: true }).click();
     await expect.poll(() => page.locator('[role="alert"]').first().isVisible()).toBe(true);
     expect(new URL(page.url()).pathname).toBe(`/t/${tenant.key}/signup`);
@@ -1137,10 +1545,9 @@ test('Invitations and direct admin reset codes enforce acceptance, revocation, s
 
 test('Mail-backed verified signup, browser-bound discovery, recovery email, and mailed password reset work end-to-end', async () => {
   const fixture = loadFixture();
-  if (!fixture.mail || !fixture.platformToken) {
-    return;
-  }
-  const mail = fixture.mail;
+  expect(fixture.mail, 'managed Mailpit fixture required for mail-backed acceptance journey').toBeTruthy();
+  expect(fixture.platformToken, 'platformToken required for mail-backed acceptance journey').toBeTruthy();
+  const mail = fixture.mail!;
   const runId = Date.now().toString(36);
   const ownerEmail = `owner-${runId}@example.test`;
   const workspaceSlug = `signup-${runId}`;
@@ -1268,10 +1675,12 @@ test('Mail-backed verified signup, browser-bound discovery, recovery email, and 
 test('Provider login verifies advertised order, mandatory SSO, real completion redirect, and sibling broadcast', async () => {
   const fixture = loadFixture();
   const sso = fixture.ssoTenant;
+  const mandatory = fixture.mandatorySsoTenant;
   if (!fixture.providers?.keycloakIssuer || !sso) {
     expect(process.env.WYRD_KEYCLOAK_ISSUER, 'ssoTenant must be seeded when WYRD_KEYCLOAK_ISSUER is set').toBeFalsy();
     return;
   }
+  expect(mandatory, 'mandatorySsoTenant must be seeded when Keycloak is enabled').toBeTruthy();
   const ssoTenant = sso.key;
   const kcUser = { username: sso.username, password: sso.password };
   const chrome = await chromium.launch();
@@ -1282,17 +1691,19 @@ test('Provider login verifies advertised order, mandatory SSO, real completion r
     const ssoButton = page.getByRole('button', { name: 'Sign in with SSO', exact: true });
     await ssoButton.waitFor();
 
-    // Verify advertised methods match rendered login controls (including mandatory SSO when password is disabled).
-    const methodsRes = await fetch(new URL(`/auth/browser/methods?tenant=${encodeURIComponent(ssoTenant)}`, fixture.server));
-    expect(methodsRes.status).toBe(200);
-    const methods = (await methodsRes.json()) as { password: boolean; company_sso: boolean };
-    expect(methods.company_sso).toBe(true);
-    if (!methods.password) {
-      expect(await page.locator('input[name="username"]').count()).toBe(0);
-      expect(await page.locator('input[name="password"]').count()).toBe(0);
-    }
+    // Verify exact advertised provider button order matches fixture expectations.
+    const expectedProviders = sso.expectedProviders ?? [];
+    const providerLabels = await page
+      .locator('button')
+      .evaluateAll((buttons) =>
+        buttons
+          .map((btn) => btn.textContent?.trim() ?? '')
+          .filter((text) => text.startsWith('Continue with ')),
+      );
+    const providerNames: Record<string, string> = { google: 'Google', github: 'GitHub', gitlab: 'GitLab', microsoft: 'Microsoft', okta: 'Okta' };
+    expect(providerLabels).toEqual(expectedProviders.map((p) => `Continue with ${providerNames[p] ?? p}`));
 
-    // Complete real Keycloak/Dex sign-in through browser redirects to fixed tenant Home.
+    // Complete real Keycloak sign-in through browser redirects to fixed tenant Home.
     await ssoButton.click();
     await page.waitForURL((url) => url.origin !== new URL(fixture.server).origin);
     await page.locator('input[name="username"], input[name="login"]').first().fill(kcUser.username);
@@ -1300,21 +1711,67 @@ test('Provider login verifies advertised order, mandatory SSO, real completion r
     await page.locator('button[type="submit"], input[type="submit"]').first().click();
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${ssoTenant}`);
 
-    // Verify selected session resolves on direct Account visit.
-    await page.goto(new URL(`/t/${ssoTenant}/settings/account`, fixture.server).href);
-    await expect.poll(() => page.locator('[data-testid="profile"]').isVisible()).toBe(true);
-
-    // Open a sibling tab on Account, then run a second provider login in tab 2 to verify
-    // the provider return broadcasts cleanly and sibling tab stays reconciled with zero errors.
+    // Open sibling tab on Account AND unrelated board-a tab BEFORE running a second provider login.
     const sibling = await context.newPage();
     await sibling.goto(new URL(`/t/${ssoTenant}/settings/account`, fixture.server).href);
     await expect.poll(() => sibling.locator('[data-testid="profile"]').isVisible()).toBe(true);
+    const unrelatedTenant = fixture.tenants[0];
+    const unrelatedTab = await context.newPage();
+    await signInOnPage(unrelatedTab, fixture.server, unrelatedTenant.username, fixture.humanPassword, `/t/${unrelatedTenant.key}/settings/account`);
+    await expect.poll(() => unrelatedTab.locator('[data-testid="profile"]').isVisible()).toBe(true);
+    let siblingReconcileCount = 0;
+    let unrelatedReconcileCount = 0;
+    sibling.on('request', (req) => {
+      if (req.url().includes(`/auth/browser/session?tenant=${ssoTenant}`)) siblingReconcileCount += 1;
+    });
+    unrelatedTab.on('request', (req) => {
+      if (req.url().includes(`/auth/browser/session?tenant=${unrelatedTenant.key}`)) unrelatedReconcileCount += 1;
+    });
 
-    if (!methods.password) {
-      await page.goto(new URL(`/t/${ssoTenant}/signup`, fixture.server).href);
-      expect(await page.locator('input[name="password"]').count()).toBe(0);
-    }
+    // Ordinary Home visit must NOT broadcast a login change to sibling tabs.
+    await page.goto(new URL(`/t/${ssoTenant}`, fixture.server).href);
+    await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${ssoTenant}`);
+    await page.waitForTimeout(300);
+    expect(siblingReconcileCount).toBe(0);
+
+    // Second provider login (use `?next=` so LoginPage renders SSO button even with active cookie)
+    // completes back to fixed /t/{ssoTenant} and MUST broadcast to reconcile sibling with completed 200
+    // while leaving unrelated board-a untouched (0 reconciliation requests).
+    const siblingReconcileResponse = sibling.waitForResponse(
+      (res) => res.url().includes(`/auth/browser/session?tenant=${ssoTenant}`) && res.status() === 200,
+    );
+    await page.goto(new URL(`/t/${ssoTenant}/login?next=${encodeURIComponent(`/t/${ssoTenant}`)}`, fixture.server).href);
+    await page.getByRole('button', { name: 'Sign in with SSO', exact: true }).click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${ssoTenant}`);
+    expect((await siblingReconcileResponse).status()).toBe(200);
+    expect(siblingReconcileCount).toBeGreaterThanOrEqual(1);
+    expect(unrelatedReconcileCount).toBe(0);
+    await expect.poll(() => sibling.locator('[data-testid="profile"]').isVisible()).toBe(true);
     await sibling.close();
+    await unrelatedTab.close();
+
+    // Dedicated mandatory SSO tenant: wait for SSO button to confirm page loaded cleanly (not 503),
+    // then assert password controls are absent on BOTH /login and /signup invitation.
+    const mandatoryKey = mandatory!.key;
+    await page.goto(new URL(`/t/${mandatoryKey}/login`, fixture.server).href);
+    await page.getByRole('button', { name: 'Sign in with SSO', exact: true }).waitFor();
+    expect(await page.locator('input[name="username"]').count()).toBe(0);
+    expect(await page.locator('input[name="password"]').count()).toBe(0);
+    const [mandatorySignupMethods] = await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          res.url().includes(`/auth/browser/methods?tenant=${mandatoryKey}`) &&
+          res.status() === 200,
+      ),
+      page.goto(new URL(`/t/${mandatoryKey}/signup`, fixture.server).href),
+    ]);
+    expect(mandatorySignupMethods.status()).toBe(200);
+    await page.getByRole('heading', { name: `Join ${mandatoryKey}` }).waitFor();
+    await expect
+      .poll(() => page.locator('main').innerText())
+      .toMatch(/not available under this workspace|requires a sign-in provider/);
+    expect(await page.locator('input[name="username"]').count()).toBe(0);
+    expect(await page.locator('input[name="password"]').count()).toBe(0);
   } finally {
     await chrome.close();
   }

@@ -3293,17 +3293,60 @@ async fn console_account_read_budget_and_zero_bifrost() {
             buckets
         };
 
-    let mut counts_at_1 = Vec::new();
-    for uri in [
-        format!("/auth/browser/session?tenant={tenant}"),
-        format!("/v1/tenants/{tenant}/principals/me"),
-        format!("/v1/tenants/{tenant}/principals/{principal_id}/credentials?limit=50"),
-        format!("/auth/browser/methods?tenant={tenant}"),
-        "/auth/browser/session".to_owned(),
-    ] {
-        let (status, body, stmts, subs) = measure(&uri).await;
+    // Exact fixed SQL budgets per Account operation (total + per-bucket counts)
+    // so any constant additional statement fails, not just row-count growth.
+    let session_buckets = std::collections::BTreeMap::from([
+        ("credentials", 1usize),
+        ("other", 4usize),
+        ("principals", 2usize),
+        ("session_auth", 1usize),
+        ("tenant_coord", 1usize),
+    ]);
+    let credentials_buckets = std::collections::BTreeMap::from([
+        ("credentials", 2usize),
+        ("other", 5usize),
+        ("principals", 2usize),
+        ("session_auth", 1usize),
+    ]);
+    let methods_buckets = std::collections::BTreeMap::from([("other", 8usize)]);
+    let pinned_budgets = [
+        (
+            format!("/auth/browser/session?tenant={tenant}"),
+            9usize,
+            session_buckets.clone(),
+        ),
+        (
+            format!("/v1/tenants/{tenant}/principals/me"),
+            9usize,
+            session_buckets.clone(),
+        ),
+        (
+            format!("/v1/tenants/{tenant}/principals/{principal_id}/credentials?limit=50"),
+            10usize,
+            credentials_buckets.clone(),
+        ),
+        (
+            format!("/auth/browser/methods?tenant={tenant}"),
+            8usize,
+            methods_buckets,
+        ),
+        ("/auth/browser/session".to_owned(), 9usize, session_buckets),
+    ];
+
+    for (uri, expected_total, expected_buckets) in &pinned_budgets {
+        let (status, body, stmts, subs) = measure(uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         assert_eq!(subs, 0, "{uri} must issue zero Bifrost submissions");
+        let buckets = classify_account_sql(&stmts);
+        assert_eq!(
+            stmts.len(),
+            *expected_total,
+            "{uri} SQL total deviated from pinned budget: {buckets:?}"
+        );
+        assert_eq!(
+            &buckets, expected_buckets,
+            "{uri} SQL buckets deviated from pinned budget"
+        );
         if uri.contains("/credentials?") {
             let ids: Vec<String> = body["credentials"]
                 .as_array()
@@ -3314,7 +3357,6 @@ async fn console_account_read_budget_and_zero_bifrost() {
             assert_eq!(ids, expected_ids);
             assert!(body["next_cursor"].is_null());
         }
-        counts_at_1.push((uri, stmts.len(), classify_account_sql(&stmts)));
     }
 
     // Add 54 more keys (total 55) with strictly increasing created_at timestamps.
@@ -3329,20 +3371,19 @@ async fn console_account_read_budget_and_zero_bifrost() {
     expected_ids.reverse(); // API returns newest-first (created_at DESC, id DESC)
 
     let mut page1_cursor = String::new();
-    for (uri, count_1, buckets_1) in &counts_at_1 {
+    for (uri, expected_total, expected_buckets) in &pinned_budgets {
         let (status, body, stmts, subs) = measure(uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         assert_eq!(subs, 0, "{uri} at 55 must issue zero Bifrost submissions");
-        assert_eq!(
-            stmts.len(),
-            *count_1,
-            "{uri} SQL statement count grew between 1 and 55 credentials: {count_1} vs {}",
-            stmts.len()
-        );
         let buckets_55 = classify_account_sql(&stmts);
         assert_eq!(
-            &buckets_55, buckets_1,
-            "{uri} SQL statement buckets shifted between 1 and 55 credentials"
+            stmts.len(),
+            *expected_total,
+            "{uri} SQL total at 55 deviated from pinned budget: {buckets_55:?}"
+        );
+        assert_eq!(
+            &buckets_55, expected_buckets,
+            "{uri} SQL buckets at 55 deviated from pinned budget"
         );
         if uri.contains("/credentials?") {
             let ids: Vec<String> = body["credentials"]
@@ -3360,7 +3401,7 @@ async fn console_account_read_budget_and_zero_bifrost() {
     }
 
     // Real page-2 cursor continuation must return the exact remaining 5 keys
-    // with the same constant SQL count and buckets, and zero Bifrost submissions.
+    // with the same pinned SQL count and buckets, and zero Bifrost submissions.
     let page2_uri = format!(
         "/v1/tenants/{tenant}/principals/{principal_id}/credentials?limit=50&cursor={}",
         url::form_urlencoded::byte_serialize(page1_cursor.as_bytes()).collect::<String>()
@@ -3368,8 +3409,9 @@ async fn console_account_read_budget_and_zero_bifrost() {
     let (status, page2, stmts_page2, subs_page2) = measure(&page2_uri).await;
     assert_eq!(status, StatusCode::OK, "{page2}");
     assert_eq!(subs_page2, 0);
-    assert_eq!(stmts_page2.len(), counts_at_1[2].1);
-    assert_eq!(classify_account_sql(&stmts_page2), counts_at_1[2].2);
+    let buckets_page2 = classify_account_sql(&stmts_page2);
+    assert_eq!(stmts_page2.len(), 10usize);
+    assert_eq!(buckets_page2, credentials_buckets);
     let page2_ids: Vec<String> = page2["credentials"]
         .as_array()
         .expect("page2 credentials")
@@ -3415,25 +3457,32 @@ async fn console_account_read_budget_and_zero_bifrost() {
     .expect("bulk insert 5000 api keys");
     bulk_conn.commit().await.expect("bulk commit");
 
+    // ANALYZE needs MAINTAIN privileges; run it on the fixture superuser pool,
+    // then run the EXACT production SQL on `TenantConn` (restricted RLS role).
+    let superuser = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("fixture superuser pool");
+    sqlx::query("ANALYZE wyrd.auth_api_keys")
+        .execute(&superuser)
+        .await
+        .expect("analyze auth_api_keys");
     let mut explain_conn = server
         .tenant_conn_for(tenant_id)
         .await
         .expect("explain conn");
-    sqlx::query("ANALYZE wyrd.auth_api_keys")
-        .execute(&mut **explain_conn.transaction())
-        .await
-        .expect("analyze auth_api_keys");
+    // Run the EXACT production SQL from `wyrd-sql/src/queries/auth/api_keys.rs::page_api_key_metadata`
+    // inside `TenantConn` (production RLS role + tenant context, no extra WHERE predicate,
+    // normal planner settings with seqscan enabled).
     let (plan,): (Value,) = sqlx::query_as(
         "EXPLAIN (FORMAT JSON) \
          SELECT id, prefix, created_at, expires_at, revoked_at, last_used_at, name, permission_ceiling \
            FROM wyrd.auth_api_keys \
-          WHERE data_tenant_id = $1 \
-            AND principal_id = $2 \
-            AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4)) \
+          WHERE principal_id = $1 \
+            AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3)) \
           ORDER BY created_at DESC, id DESC \
-          LIMIT $5",
+          LIMIT $4",
     )
-    .bind(tenant_id.as_uuid())
     .bind(principal_id)
     .bind(Option::<chrono::DateTime<chrono::Utc>>::None)
     .bind(Option::<uuid::Uuid>::None)

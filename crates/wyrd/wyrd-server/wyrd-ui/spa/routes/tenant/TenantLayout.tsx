@@ -65,6 +65,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   const [logoutProblem, setLogoutProblem] = useState<ShownProblem | null>(null);
   const hadActiveSessionRef = useRef(false);
   const activeRef = useRef(true);
+  const lastReconciledVersionRef = useRef(0);
 
   useEffect(() => {
     activeRef.current = true;
@@ -75,8 +76,10 @@ export default function TenantLayout({ controller }: { controller: SessionContro
 
   const sessionQuery = useQuery({
     ...selectedSessionQueryOptions(tenantKey),
-    enabled: validTenant,
-    // Join the route loader's prefetch instead of issuing a second session read on mount.
+    enabled: validTenant && !hidden,
+    // Join the route loader's prefetch and reuse the confirmed session across
+    // ordinary same-tenant navigations; explicit reconciliation fetches directly.
+    staleTime: Number.POSITIVE_INFINITY,
     refetchOnMount: false,
     retry: (count, error) => {
       if (error instanceof SpaHttpError && error.kind !== 'unavailable') return false;
@@ -106,7 +109,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   // and manual Retry after transient unavailability (works at version === 0 and for same viewer).
   const reconcileSession = useCallback(
     async (options: { broadcastOnExpiry: boolean }) => {
-      if (!validTenant) return;
+      if (!validTenant || !activeRef.current) return;
       setReconciling(true);
       setReconcileProblem(null);
       try {
@@ -168,9 +171,11 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     redirectToLogin(hadActiveSessionRef.current);
   }, [isUnauthenticated, redirectToLogin]);
 
-  // Re-reconcile session after cross-tab reset notification.
+  // Re-reconcile session after cross-tab reset notification (once per version, never after teardown).
   useEffect(() => {
-    if (!validTenant || version === 0 || !hidden) return;
+    if (!validTenant || !activeRef.current || version === 0 || !hidden) return;
+    if (lastReconciledVersionRef.current === version) return;
+    lastReconciledVersionRef.current = version;
     void reconcileSession({ broadcastOnExpiry: false });
   }, [hidden, reconcileSession, tenantKey, validTenant, version]);
 
@@ -208,6 +213,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     if (!result.ok) {
       return result;
     }
+    activeRef.current = false;
     window.location.replace(`/t/${encodeURIComponent(tenantKey)}/login`);
     return result;
   }, [controller, tenantKey]);

@@ -7,7 +7,7 @@
  */
 import type { Page, Request, Response } from 'playwright';
 
-export type RequestCategory = 'module' | 'session' | 'product' | 'other';
+export type RequestCategory = 'module' | 'asset' | 'session' | 'product' | 'other';
 
 export type RecordedRequest = {
   readonly id: number;
@@ -43,6 +43,7 @@ export type RecorderSummary = {
   readonly lastCompletedMs: number | null;
   readonly settledMs: number | null;
   readonly moduleCount: number;
+  readonly assetCount: number;
   readonly sessionCount: number;
   readonly productCount: number;
   readonly redirectedCount: number;
@@ -81,9 +82,11 @@ export function sanitizePath(rawPath: string): string {
   return encoded ? `${pathname}?${encoded}` : pathname;
 }
 
-/** Classify an origin-relative request path into module, selected-session, product, or other. */
+/** Classify an origin-relative request path into JS module, static asset, selected-session, product, or other. */
 export function categorizeRequest(method: string, path: string, resourceType = ''): RequestCategory {
-  if (resourceType === 'script' || path.startsWith('/assets/')) return 'module';
+  const pathname = path.split('?')[0] ?? path;
+  if (resourceType === 'script' || (pathname.startsWith('/assets/') && pathname.endsWith('.js'))) return 'module';
+  if (pathname.startsWith('/assets/')) return 'asset';
   if (method === 'GET' && /^\/auth\/browser\/session\?tenant=/.test(path)) return 'session';
   if (path.startsWith('/auth/browser/') || path.startsWith('/v1/tenants/')) return 'product';
   return 'other';
@@ -201,14 +204,16 @@ export class SpaRequestRecorder {
   }
 
   /**
-   * Wait until all tracked requests are finished and no request event arrived
-   * for `quietMs` (default 300ms, exceeding the first 250ms retry backoff).
-   * Records `lastCompletedMs` separately from `settledMs`.
+   * Wait until all tracked requests are finished, `settlePredicate` (if given)
+   * returns true, and no request event arrived for `quietMs` (default 650ms,
+   * exceeding the 500ms second retry backoff). Records `lastCompletedMs`
+   * separately from `settledMs`.
    */
-  async waitForSettled(quietMs = 300, timeoutMs = 10_000): Promise<number> {
+  async waitForSettled(quietMs = 650, timeoutMs = 10_000, settlePredicate?: () => boolean): Promise<number> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (this.#inFlight.size === 0 && Date.now() - this.#lastActivityAt >= quietMs) {
+      const ready = settlePredicate ? settlePredicate() : true;
+      if (ready && this.#inFlight.size === 0 && Date.now() - this.#lastActivityAt >= quietMs) {
         this.#settledMs = Date.now() - this.#startedAt;
         return this.#settledMs;
       }
@@ -245,6 +250,7 @@ export class SpaRequestRecorder {
       lastCompletedMs: this.#lastCompletedMs,
       settledMs: this.#settledMs,
       moduleCount: this.byCategory('module').length,
+      assetCount: this.byCategory('asset').length,
       sessionCount: this.byCategory('session').length,
       productCount: this.byCategory('product').length,
       redirectedCount: this.#requests.filter((entry) => entry.redirectedFrom).length,
@@ -253,6 +259,16 @@ export class SpaRequestRecorder {
       cancelledCount: this.#requests.filter((entry) => entry.cancelled).length,
       productWaves: this.waves(0, 'product'),
     };
+  }
+
+  /** Assert exact or bounded selected-session request count. */
+  assertSessionBudget(maxRequests: number): void {
+    const sessions = this.byCategory('session');
+    if (sessions.length > maxRequests) {
+      throw new Error(
+        `Expected at most ${maxRequests} selected-session requests, saw ${sessions.length}: ${sessions.map((r) => `${r.method} ${sanitizePath(r.path)}`).join(', ')}`,
+      );
+    }
   }
 
   /** Assert product request count, wave count, required paths, parallel starts, and forbidden substrings. */
@@ -284,6 +300,17 @@ export function computeWaves(requests: readonly RecordedRequest[], gapToleranceM
     }
   }
   return waves;
+}
+
+/** Assert two recorded request intervals overlap in wall time (`max(start) < min(end)`). */
+export function assertIntervalsOverlap(first: RecordedRequest, second: RecordedRequest, label = 'requests'): void {
+  const latestStart = Math.max(first.startMs, second.startMs);
+  const earliestEnd = Math.min(first.endMs ?? Number.POSITIVE_INFINITY, second.endMs ?? Number.POSITIVE_INFINITY);
+  if (latestStart >= earliestEnd) {
+    throw new Error(
+      `Expected ${label} to overlap, but ${sanitizePath(first.path)} [${first.startMs}..${first.endMs}] and ${sanitizePath(second.path)} [${second.startMs}..${second.endMs}] did not`,
+    );
+  }
 }
 
 /**

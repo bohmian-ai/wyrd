@@ -1210,6 +1210,7 @@ async fn seed_account_tenant(
     service: &str,
     credential_count: i64,
     revoke_oldest: bool,
+    seed_expired_invitation: bool,
 ) -> Value {
     let tenant = srv.seed_tenant(slug).await.expect("account tenant seeds");
     let admin_key = srv
@@ -1282,6 +1283,46 @@ async fn seed_account_tenant(
     // Reverse to match the API's newest-first order (created_at DESC, id DESC).
     seeded_ids.reverse();
     seeded_names.reverse();
+    let expired_invitation_code = if seed_expired_invitation {
+        let invited = post(
+            server,
+            &token,
+            &format!("/v1/tenants/{slug}/principals/users/invitations"),
+            json!({
+                "recipients": [format!("expired-{service}@example.test")],
+                "assignments": [{ "role": "viewer", "scope": "all" }],
+            }),
+        )
+        .await;
+        let invitation_id = uuid::Uuid::parse_str(
+            invited["invitations"][0]["invitation"]["id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no invitation id in {invited}")),
+        )
+        .expect("invitation uuid");
+        let invitation_link = invited["invitations"][0]["invitation_link"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no invitation_link in {invited}"));
+        let code = invitation_link.split_once("#invitation=").map_or_else(
+            || panic!("no #invitation= fragment in {invitation_link}"),
+            |(_, code)| code.to_owned(),
+        );
+        let mut inv_conn = srv.tenant_conn_for(tenant).await.expect("inv tenant conn");
+        sqlx::query(
+            "UPDATE wyrd.auth_user_invitations \
+                SET created_at = created_at - interval '25 hours', \
+                    expires_at = expires_at - interval '25 hours' \
+              WHERE id = $1",
+        )
+        .bind(invitation_id)
+        .execute(&mut **inv_conn.transaction())
+        .await
+        .expect("backdate invitation");
+        inv_conn.commit().await.expect("commit expired invitation");
+        json!(code)
+    } else {
+        Value::Null
+    };
     json!({
         "key": slug,
         "service": service,
@@ -1292,6 +1333,7 @@ async fn seed_account_tenant(
         "seededCredentialIds": seeded_ids,
         "seededCredentialNames": seeded_names,
         "revokedCredentialId": revoked_id,
+        "expiredInvitationCode": expired_invitation_code,
     })
 }
 
@@ -1430,6 +1472,47 @@ async fn board_ui_journey() {
     }
 
     if run_account {
+        const EXPECTED_SOCIAL_PROVIDERS: [&str; 2] = ["google", "github"];
+        let require_full_account_env = suite.as_deref().map(str::to_ascii_lowercase).as_deref()
+            == Some("account")
+            && filter.is_none();
+        let mail_env = if require_full_account_env {
+            Some((
+                std::env::var("WYRD_TEST_MAILPIT_SMTP").expect(
+                    "WYRD_TEST_MAILPIT_SMTP is required for full WYRD_UI_BOARD_SUITE=account",
+                ),
+                std::env::var("WYRD_TEST_MAILPIT_API").expect(
+                    "WYRD_TEST_MAILPIT_API is required for full WYRD_UI_BOARD_SUITE=account",
+                ),
+            ))
+        } else {
+            match (
+                std::env::var("WYRD_TEST_MAILPIT_SMTP"),
+                std::env::var("WYRD_TEST_MAILPIT_API"),
+            ) {
+                (Ok(smtp), Ok(api)) => Some((smtp, api)),
+                _ => None,
+            }
+        };
+        let sso_env = if require_full_account_env {
+            Some((
+                std::env::var("WYRD_KEYCLOAK_ISSUER").expect(
+                    "WYRD_KEYCLOAK_ISSUER is required for full WYRD_UI_BOARD_SUITE=account",
+                ),
+                std::env::var("WYRD_DEX_ISSUER")
+                    .expect("WYRD_DEX_ISSUER is required for full WYRD_UI_BOARD_SUITE=account"),
+            ))
+        } else {
+            match (
+                std::env::var("WYRD_KEYCLOAK_ISSUER"),
+                std::env::var("WYRD_DEX_ISSUER"),
+            ) {
+                (Ok(kc), Ok(dex)) => Some((kc, dex)),
+                _ => None,
+            }
+        };
+        let google_mock = wiremock::MockServer::start().await;
+        let github_mock = wiremock::MockServer::start().await;
         let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
         let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
         let account_origin = format!("http://{http_addr}");
@@ -1441,6 +1524,12 @@ async fn board_ui_journey() {
         let srv = WyrdTestServerBuilder::default()
             .with_bind_addrs_for_test(http_addr, grpc_addr)
             .with_public_url_for_test(&account_origin)
+            .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
+                google_issuer: Some(google_mock.uri()),
+                github_url: Some(github_mock.uri()),
+                github_api_url: Some(github_mock.uri()),
+                ..Default::default()
+            })
             .with_request_gate_for_test(gate)
             .start_bound()
             .await
@@ -1448,8 +1537,8 @@ async fn board_ui_journey() {
         let server = srv.base_url().expect("bound server has a URL").to_owned();
         let platform_token = operator_token(&srv, &server).await;
         let tenants = vec![
-            seed_account_tenant(&srv, &server, "board-a", "alpha", 55, true).await,
-            seed_account_tenant(&srv, &server, "board-b", "beta", 1, false).await,
+            seed_account_tenant(&srv, &server, "board-a", "alpha", 55, true, true).await,
+            seed_account_tenant(&srv, &server, "board-b", "beta", 1, false, false).await,
         ];
         let mut fixture = json!({
             "origin": account_origin,
@@ -1459,11 +1548,10 @@ async fn board_ui_journey() {
             "delayControlUrl": delay_control_url,
             "tenants": tenants,
         });
-        if let (Ok(smtp), Ok(api)) = (
-            std::env::var("WYRD_TEST_MAILPIT_SMTP"),
-            std::env::var("WYRD_TEST_MAILPIT_API"),
-        ) && let Some((host, port)) = smtp.rsplit_once(':')
-        {
+        if let Some((smtp, api)) = mail_env {
+            let (host, port) = smtp
+                .rsplit_once(':')
+                .expect("WYRD_TEST_MAILPIT_SMTP is host:port");
             let port: u16 = port.parse().expect("mailpit SMTP port is u16");
             fixture["mail"] = json!({
                 "host": host,
@@ -1471,11 +1559,141 @@ async fn board_ui_journey() {
                 "api": api,
             });
         }
-        if let (Ok(kc), Ok(dex)) = (
-            std::env::var("WYRD_KEYCLOAK_ISSUER"),
-            std::env::var("WYRD_DEX_ISSUER"),
-        ) {
+        if let Some((kc, dex)) = sso_env {
             let account_host = http_addr.to_string();
+            let http = reqwest::Client::new();
+            // Configure, test, and enable Google and GitHub via the real
+            // platform API so advertised provider order is genuinely non-empty.
+            super::platform_admin_e2e::mount_platform_provider(
+                &google_mock,
+                super::platform_admin_e2e::platform_key_set("google-key"),
+                wiremock::ResponseTemplate::new(500),
+            )
+            .await;
+            let google_stored: Value = http
+                .put(format!("{server}/platform/social/providers/google"))
+                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+                .json(&json!({ "client_id": "wyrd-google", "client_secret": "google-secret" }))
+                .send()
+                .await
+                .expect("configure google")
+                .json()
+                .await
+                .expect("google config json");
+            let google_rev = google_stored["revision"].as_u64().expect("google revision");
+            let google_begun: Value = http
+                .post(format!("{server}/platform/social/providers/google/test"))
+                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+                .json(&json!({ "expected_revision": google_rev }))
+                .send()
+                .await
+                .expect("begin google test")
+                .json()
+                .await
+                .expect("google test json");
+            let google_query = super::platform_admin_e2e::authorization_query(
+                google_begun["authorization_url"]
+                    .as_str()
+                    .expect("google authorization_url"),
+            );
+            super::platform_admin_e2e::mount_platform_provider(
+                &google_mock,
+                super::platform_admin_e2e::platform_key_set("google-key"),
+                super::platform_admin_e2e::platform_token_reply(
+                    &google_mock.uri(),
+                    &google_query["nonce"],
+                    "wyrd-google",
+                    "google-key",
+                ),
+            )
+            .await;
+            let google_cb = http
+                .get(format!(
+                    "{server}{}",
+                    super::platform_admin_e2e::social_callback(
+                        &google_query["state"],
+                        &google_mock.uri()
+                    )
+                ))
+                .send()
+                .await
+                .expect("google test callback");
+            assert!(
+                google_cb.status().is_success(),
+                "google cb: {}",
+                google_cb.status()
+            );
+            let google_enabled = http
+                .put(format!("{server}/platform/social/providers/google/enabled"))
+                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+                .json(&json!({ "enabled": true, "expected_revision": google_rev }))
+                .send()
+                .await
+                .expect("enable google");
+            assert!(
+                google_enabled.status().is_success(),
+                "enable google: {}",
+                google_enabled.status()
+            );
+
+            let github_stored: Value = http
+                .put(format!("{server}/platform/social/providers/github"))
+                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+                .json(&json!({ "client_id": "wyrd-github", "client_secret": "github-secret" }))
+                .send()
+                .await
+                .expect("configure github")
+                .json()
+                .await
+                .expect("github config json");
+            let github_rev = github_stored["revision"].as_u64().expect("github revision");
+            let github_begun: Value = http
+                .post(format!("{server}/platform/social/providers/github/test"))
+                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+                .json(&json!({ "expected_revision": github_rev }))
+                .send()
+                .await
+                .expect("begin github test")
+                .json()
+                .await
+                .expect("github test json");
+            let github_query = super::platform_admin_e2e::authorization_query(
+                github_begun["authorization_url"]
+                    .as_str()
+                    .expect("github authorization_url"),
+            );
+            super::platform_admin_e2e::mount_github(
+                &github_mock,
+                "gho_operator",
+                json!({ "id": 1, "login": "operator" }),
+            )
+            .await;
+            let github_cb = http
+                .get(format!(
+                    "{server}{}",
+                    super::platform_admin_e2e::github_callback(&github_query["state"])
+                ))
+                .send()
+                .await
+                .expect("github test callback");
+            assert!(
+                github_cb.status().is_success(),
+                "github cb: {}",
+                github_cb.status()
+            );
+            let github_enabled = http
+                .put(format!("{server}/platform/social/providers/github/enabled"))
+                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+                .json(&json!({ "enabled": true, "expected_revision": github_rev }))
+                .send()
+                .await
+                .expect("enable github");
+            assert!(
+                github_enabled.status().is_success(),
+                "enable github: {}",
+                github_enabled.status()
+            );
+
             let sso_owner_key = sso_tenant(
                 &srv,
                 &server,
@@ -1485,12 +1703,150 @@ async fn board_ui_journey() {
                 KEYCLOAK_ALICE,
             )
             .await;
+            let sso_methods: Value = http
+                .get(format!("{server}/auth/browser/methods?tenant=board-sso"))
+                .send()
+                .await
+                .expect("sso methods respond")
+                .json()
+                .await
+                .expect("sso methods json");
+            assert_eq!(sso_methods["company_sso"], true, "{sso_methods}");
+            assert_eq!(sso_methods["password"], true, "{sso_methods}");
+            assert_eq!(
+                sso_methods["providers"],
+                json!(EXPECTED_SOCIAL_PROVIDERS),
+                "advertised providers must match independent server configuration: {sso_methods}"
+            );
             fixture["ssoTenant"] = json!({
                 "key": "board-sso",
                 "adminKey": sso_owner_key,
                 "provider": "keycloak",
                 "username": KEYCLOAK_ALICE.0,
                 "password": KEYCLOAK_ALICE.1,
+                "expectedProviders": EXPECTED_SOCIAL_PROVIDERS,
+                "expectedMethods": sso_methods,
+            });
+
+            // Dedicated mandatory SSO tenant: activate Keycloak, complete a
+            // real browser company sign-in as KEYCLOAK_ALICE, and enable
+            // `require_company_sso` via the real login-policy endpoint.
+            let mandatory_owner_key = sso_tenant(
+                &srv,
+                &server,
+                &account_host,
+                "board-sso-only",
+                keycloak_connection(),
+                KEYCLOAK_ALICE,
+            )
+            .await;
+            let mandatory_bearer = access_token(&server, &mandatory_owner_key).await;
+            let policy_client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("policy client");
+            let current_policy: Value = policy_client
+                .get(format!(
+                    "{server}/v1/tenants/board-sso-only/identity/login-policy"
+                ))
+                .header("x-wyrd-access-token", format!("Bearer {mandatory_bearer}"))
+                .send()
+                .await
+                .expect("read login policy")
+                .json()
+                .await
+                .expect("login policy json");
+            let begin = policy_client
+                .post(format!("{server}/auth/browser/login"))
+                .header("origin", &account_origin)
+                .json(&json!({ "tenant": "board-sso-only" }))
+                .send()
+                .await
+                .expect("begin company login");
+            assert!(begin.status().is_success(), "begin: {}", begin.status());
+            let login_cookie = begin
+                .headers()
+                .get_all(reqwest::header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|v| v.split(';').next().filter(|p| p.starts_with("wyrd_login=")))
+                .expect("wyrd_login cookie")
+                .to_owned();
+            let begin_body: Value = begin.json().await.expect("begin json");
+            let auth_url: reqwest::Url = begin_body["authorization_url"]
+                .as_str()
+                .expect("authorization_url")
+                .parse()
+                .expect("auth url parses");
+            let (_, callback_uri) = auth_url
+                .query_pairs()
+                .find(|(k, _)| k == "redirect_uri")
+                .expect("redirect_uri");
+            let returned =
+                provider_sign_in(&auth_url, KEYCLOAK_ALICE.0, KEYCLOAK_ALICE.1, &callback_uri)
+                    .await;
+            let callback_resp = policy_client
+                .get(format!(
+                    "{server}/auth/callback?{}",
+                    returned.query().unwrap_or_default()
+                ))
+                .header("cookie", &login_cookie)
+                .send()
+                .await
+                .expect("callback responds");
+            assert_eq!(
+                callback_resp.status(),
+                reqwest::StatusCode::SEE_OTHER,
+                "callback status: {}",
+                callback_resp.status()
+            );
+            let session_cookie = wyrd_testing::human_login::tenant_session_cookie(
+                callback_resp.headers(),
+                "board-sso-only",
+            )
+            .expect("board-sso-only session cookie");
+            let policy_resp = policy_client
+                .put(format!(
+                    "{server}/v1/tenants/board-sso-only/identity/login-policy"
+                ))
+                .header("origin", &account_origin)
+                .header("cookie", &session_cookie)
+                .json(&json!({
+                    "require_company_sso": true,
+                    "expected_revision": current_policy["revision"],
+                    "expected_connection": current_policy["connection"],
+                }))
+                .send()
+                .await
+                .expect("enable mandatory sso");
+            assert_eq!(
+                policy_resp.status(),
+                reqwest::StatusCode::OK,
+                "enable mandatory sso: {}",
+                policy_resp.text().await.unwrap_or_default()
+            );
+            let mandatory_methods: Value = policy_client
+                .get(format!(
+                    "{server}/auth/browser/methods?tenant=board-sso-only"
+                ))
+                .send()
+                .await
+                .expect("mandatory methods")
+                .json()
+                .await
+                .expect("mandatory methods json");
+            assert_eq!(
+                mandatory_methods["company_sso"], true,
+                "{mandatory_methods}"
+            );
+            assert_eq!(mandatory_methods["password"], false, "{mandatory_methods}");
+            fixture["mandatorySsoTenant"] = json!({
+                "key": "board-sso-only",
+                "adminKey": mandatory_owner_key,
+                "provider": "keycloak",
+                "username": KEYCLOAK_ALICE.0,
+                "password": KEYCLOAK_ALICE.1,
+                "expectedMethods": mandatory_methods,
             });
             fixture["providers"] = json!({
                 "keycloakIssuer": kc,

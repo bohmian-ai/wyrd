@@ -1421,7 +1421,7 @@ const PLATFORM_DISCOVERY: &str = "/.well-known/openid-configuration";
 /// Reset `server` to a platform provider that advertises RFC 9207 response
 /// issuers, answers its key set with `key_set`, and answers its token
 /// endpoint with `token_response`.
-async fn mount_platform_provider(
+pub(super) async fn mount_platform_provider(
     server: &wiremock::MockServer,
     key_set: wiremock::ResponseTemplate,
     token_response: wiremock::ResponseTemplate,
@@ -1461,7 +1461,7 @@ async fn mount_platform_discovery(
 }
 
 /// A key set publishing [`PLATFORM_SIGNING_KEY`] under `kid`.
-fn platform_key_set(kid: &str) -> wiremock::ResponseTemplate {
+pub(super) fn platform_key_set(kid: &str) -> wiremock::ResponseTemplate {
     wiremock::ResponseTemplate::new(200).set_body_json(json!({
         "keys": [{ "kty": "OKP", "crv": "Ed25519", "kid": kid, "x": PLATFORM_SIGNING_X }]
     }))
@@ -1499,7 +1499,7 @@ async fn mount_platform_token(
 ///
 /// # Panics
 /// Panics when the test key does not load or the token does not sign.
-fn platform_token_reply(
+pub(super) fn platform_token_reply(
     issuer: &str,
     nonce: &str,
     audience: &str,
@@ -6374,7 +6374,7 @@ async fn set_google_enabled(srv: &WyrdTestServer, session: &str, revision: u64, 
 ///
 /// # Panics
 /// Panics when `url` does not parse.
-fn authorization_query(url: &str) -> std::collections::HashMap<String, String> {
+pub(super) fn authorization_query(url: &str) -> std::collections::HashMap<String, String> {
     url::Url::parse(url)
         .expect("authorization url parses")
         .query_pairs()
@@ -6383,7 +6383,7 @@ fn authorization_query(url: &str) -> std::collections::HashMap<String, String> {
 }
 
 /// The Google social callback for `state`, naming `issuer` as RFC 9207 `iss`.
-fn social_callback(state: &str, issuer: &str) -> String {
+pub(super) fn social_callback(state: &str, issuer: &str) -> String {
     format!(
         "/auth/social/google/callback?code=provider-code&state={state}&iss={}",
         url::form_urlencoded::byte_serialize(issuer.as_bytes()).collect::<String>()
@@ -7667,7 +7667,7 @@ const GITHUB_NAMESPACE: &str = "https://github.com";
 
 /// Reset `github` to a GitHub.com stand-in: its token endpoint redeems any
 /// code for `token`, and its user API answers `user` only to that token.
-async fn mount_github(github: &wiremock::MockServer, token: &str, user: Value) {
+pub(super) async fn mount_github(github: &wiremock::MockServer, token: &str, user: Value) {
     github.reset().await;
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/login/oauth/access_token"))
@@ -7693,7 +7693,7 @@ async fn mount_github(github: &wiremock::MockServer, token: &str, user: Value) {
 }
 
 /// The GitHub callback for provider `state`, as GitHub redirects to it.
-fn github_callback(state: &str) -> String {
+pub(super) fn github_callback(state: &str) -> String {
     format!("/auth/social/github/callback?code=github-code&state={state}")
 }
 

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { expect, test } from 'vitest';
 import {
+  assertIntervalsOverlap,
   assertRequestBudget,
   categorizeRequest,
   computeWaves,
@@ -31,12 +32,30 @@ function req(
   };
 }
 
-test('recorder separates module, selected-session, and product categories and redacts sensitive query params', () => {
+test('recorder separates JS module, static asset, selected-session, and product categories and redacts sensitive query params', () => {
   expect(categorizeRequest('GET', '/assets/AccountPage-abc123.js', 'script')).toBe('module');
+  expect(categorizeRequest('GET', '/assets/AccountPage-abc123.js', '')).toBe('module');
+  expect(categorizeRequest('GET', '/assets/index-abc123.css', 'stylesheet')).toBe('asset');
+  expect(categorizeRequest('GET', '/assets/inter-latin-400.woff2', 'font')).toBe('asset');
   expect(categorizeRequest('GET', '/auth/browser/session?tenant=board-a', 'fetch')).toBe('session');
   expect(categorizeRequest('GET', '/auth/browser/session', 'fetch')).toBe('product');
   expect(categorizeRequest('GET', '/v1/tenants/board-a/principals/me', 'fetch')).toBe('product');
   expect(categorizeRequest('GET', '/favicon.ico', 'other')).toBe('other');
+
+  expect(() =>
+    assertIntervalsOverlap(
+      req(1, '/auth/browser/session?tenant=a', 10, 40),
+      req(2, '/assets/AccountPage-abc.js', 15, 60),
+      'session and Account module',
+    ),
+  ).not.toThrow();
+  expect(() =>
+    assertIntervalsOverlap(
+      req(1, '/auth/browser/session?tenant=a', 10, 40),
+      req(2, '/assets/AccountPage-abc.js', 40, 80),
+      'session and Account module',
+    ),
+  ).toThrow(/Expected session and Account module to overlap/);
 
   expect(sanitizePath('/auth/callback?code=secret-code&state=s1&tenant=board-a')).toBe(
     '/auth/callback?code=%3Credacted%3E&state=%3Credacted%3E&tenant=board-a',

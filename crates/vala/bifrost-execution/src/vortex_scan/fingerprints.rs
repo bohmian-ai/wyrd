@@ -860,6 +860,9 @@ struct StreamedFrontCodedMeta {
     empty_code: Option<u32>,
     /// Additional valid empty-string codes when duplicates exist.
     extra_empty_codes: Vec<u32>,
+    /// `true` iff the complete dictionary has no `NULL`s and strictly increasing
+    /// byte order across every entry including restart boundaries.
+    strictly_byte_sorted: bool,
 }
 
 /// Streams front-coded entries from `source` in a single `O(max_entry_len)`
@@ -881,6 +884,7 @@ fn stream_front_coded_fingerprints_and_lengths(
     use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 
     let all_valid = mask.all_true();
+    let mut strictly_byte_sorted = all_valid;
     let fp_keys = crate::storage::dictionary::key::FingerprintKeys::process();
     let mut fingerprints = Vec::with_capacity(n);
     let mut byte_lengths = if collect_lengths {
@@ -913,6 +917,9 @@ fn stream_front_coded_fingerprints_and_lengths(
             parse_front_coded_prefix(encoded, idx, rolling_buf.len())
                 .map_err(FrontCodedDecodeErr::Vortex)?
         };
+        if idx > 0 && strictly_byte_sorted {
+            strictly_byte_sorted = front_coded_follows(&rolling_buf, shared, suffix);
+        }
         let needed_len = shared
             .checked_add(suffix.len())
             .ok_or(FrontCodedDecodeErr::FallbackToDefault)?;
@@ -946,6 +953,7 @@ fn stream_front_coded_fingerprints_and_lengths(
         byte_lengths,
         empty_code,
         extra_empty_codes,
+        strictly_byte_sorted,
     })
 }
 
@@ -1037,9 +1045,139 @@ fn build_front_coded_fingerprints_direct(
         },
         byte_lengths,
         values.clone(),
-        streamed.empty_code,
-        extra_empty_arc,
+        (streamed.empty_code, extra_empty_arc),
+        streamed.strictly_byte_sorted,
         attempt.memory_pool(),
         table_res,
     ))
+}
+
+#[cfg(test)]
+mod fingerprint_strict_order_tests {
+    use super::*;
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+    /// Encodes `entries` via the shared [`deferred_front_coded_fixture`]
+    /// test helper so no duplicate front-coded encoder lives here.
+    fn encode_fc_values(entries: &[Option<&str>]) -> vortex::array::ArrayRef {
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(16 << 20));
+        let (_session, mut raws) =
+            deferred_front_coded_fixture(&[(entries, "fp_strict_order.vortex")], &pool)
+                .expect("fixture");
+        raws.pop().expect("single dict")
+    }
+
+    /// Runs [`build_front_coded_fingerprints_direct`] over `values` using an
+    /// isolated session and 16 MiB execution pool.
+    fn build_entry(
+        values: &vortex::array::ArrayRef,
+        file_cache: &ImmutableFileCache,
+    ) -> Result<CachedFrontCodedFingerprintsEntry, FrontCodedDecodeErr> {
+        let session = oracle_vortex_session();
+        let mut exec_ctx = session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(16 << 20));
+        let attempt = VortexAttemptContext::new();
+        attempt.bind(None, Some(pool));
+        build_front_coded_fingerprints_direct(values, &mut exec_ctx, &attempt, file_cache, None)
+    }
+
+    /// Builds a fingerprint entry over `values` and panics on any decode error.
+    fn must_build(
+        values: &vortex::array::ArrayRef,
+        file_cache: &ImmutableFileCache,
+    ) -> CachedFrontCodedFingerprintsEntry {
+        match build_entry(values, file_cache) {
+            Ok(entry) => entry,
+            Err(FrontCodedDecodeErr::Vortex(err)) => panic!("unexpected vortex error: {err}"),
+            Err(FrontCodedDecodeErr::FallbackToDefault) => panic!("unexpected fallback"),
+        }
+    }
+
+    /// Verifies a strictly sorted dictionary spanning 3 restart blocks proves
+    /// `is_strictly_byte_sorted() == true`, including across `insert_governed`
+    /// -> `from_resident` cross-query promotion.
+    #[test]
+    fn front_coded_fp_strictly_sorted_across_three_restart_blocks() {
+        let strs: Vec<String> = (0..96)
+            .map(|i| format!("https://host-{i:03}.example/path/{i:03}"))
+            .collect();
+        let opts: Vec<Option<&str>> = strs.iter().map(|s| Some(s.as_str())).collect();
+        let arr = encode_fc_values(&opts);
+        let file_cache = ImmutableFileCache::new(64 << 20, None);
+        let built = must_build(&arr, &file_cache);
+        assert!(built.is_strictly_byte_sorted());
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let meta = oracle.metadata();
+        let key = FlatDictKey {
+            tenant_id: wyrd_spec::DataTenantId::new_v7(),
+            object: crate::storage::file_cache::ObjectIdentity::from_path("t/sorted.vortex", None),
+            col_id: 1,
+            dict_slice_id: 1,
+        };
+        let store = file_cache.front_coded_fingerprints();
+        let epoch = store.admission_epoch();
+        let resident = store
+            .insert_governed(key, &built, &meta, epoch)
+            .expect("governed insert");
+        let warm = CachedFrontCodedFingerprintsEntry::from_resident(resident, None);
+        assert!(warm.is_strictly_byte_sorted());
+    }
+
+    /// Verifies duplicates and inversions right at restart boundaries clear
+    /// `is_strictly_byte_sorted()`.
+    #[test]
+    fn front_coded_fp_restart_boundary_duplicate_and_inversion_are_unsorted() {
+        let base: Vec<String> = (0..96).map(|i| format!("https://h{i:03}.example/p")).collect();
+        let file_cache = ImmutableFileCache::new(64 << 20, None);
+
+        let mut dup = base.clone();
+        dup[FRONT_CODE_BLOCK_SIZE] = dup[FRONT_CODE_BLOCK_SIZE - 1].clone();
+        let dup_opts: Vec<Option<&str>> = dup.iter().map(|s| Some(s.as_str())).collect();
+        assert!(!must_build(&encode_fc_values(&dup_opts), &file_cache).is_strictly_byte_sorted());
+
+        let mut inv = base;
+        inv.swap(FRONT_CODE_BLOCK_SIZE - 1, FRONT_CODE_BLOCK_SIZE);
+        let inv_opts: Vec<Option<&str>> = inv.iter().map(|s| Some(s.as_str())).collect();
+        assert!(!must_build(&encode_fc_values(&inv_opts), &file_cache).is_strictly_byte_sorted());
+    }
+
+    /// Verifies empty, singleton, prefix-related, duplicate-empty, and NULL
+    /// dictionary edge cases for `is_strictly_byte_sorted()`.
+    #[test]
+    fn front_coded_fp_empty_prefix_and_null_cases() {
+        let file_cache = ImmutableFileCache::new(64 << 20, None);
+        let cases: [(&[Option<&str>], bool); 7] = [
+            (&[], true),
+            (&[Some("only")], true),
+            (&[None], false),
+            (&[Some(""), Some("a"), Some("ab"), Some("abc")], true),
+            (&[Some(""), Some(""), Some("a")], false),
+            (&[Some("abc"), Some("ab")], false),
+            (&[Some("a"), None, Some("b")], false),
+        ];
+        for (idx, (entries, want)) in cases.into_iter().enumerate() {
+            let built = must_build(&encode_fc_values(entries), &file_cache);
+            assert_eq!(built.is_strictly_byte_sorted(), want, "case {idx}");
+        }
+        let synth = CachedFrontCodedFingerprintsEntry::new_for_test(
+            DictFingerprintTable { fingerprints: vec![[1, 2]].into_boxed_slice(), validity: None },
+            encode_fc_values(&[Some("a")]),
+        );
+        assert!(!synth.is_strictly_byte_sorted());
+    }
+
+    /// Verifies corrupt prefix lengths propagate as `Err(Vortex(_))` instead
+    /// of being coerced to an unsorted dictionary.
+    #[test]
+    fn front_coded_fp_corrupt_prefix_errors_instead_of_unsorted() {
+        let rows: [&[u8]; 2] = [b"ab", &[5_u8, b'z']];
+        let arr = VarBinViewArray::from_iter_bin(rows).into_array();
+        let file_cache = ImmutableFileCache::new(64 << 20, None);
+        assert!(matches!(build_entry(&arr, &file_cache), Err(FrontCodedDecodeErr::Vortex(_))));
+    }
 }

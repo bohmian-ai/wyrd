@@ -589,6 +589,9 @@ pub struct ResidentFrontCodedFingerprints {
     empty_code: Option<u32>,
     /// Additional dictionary codes whose valid entry is `""`, if duplicates exist.
     extra_empty_codes: Option<Arc<[u32]>>,
+    /// `true` only when the full immutable dictionary has no `NULL` entries and
+    /// every valid entry sorts strictly after its predecessor in byte order.
+    strictly_byte_sorted: bool,
     /// Exact retained byte weight for this resident entry (table + byte
     /// lengths + compressed source + resident struct + `Arc` header + slot metadata).
     #[cfg(any(test, feature = "test-support"))]
@@ -1060,6 +1063,7 @@ impl FrontCodedFingerprintsStore {
                     raw_encoded: entry.raw_encoded.clone(),
                     empty_code: entry.empty_code,
                     extra_empty_codes: entry.extra_empty_codes.clone(),
+                    strictly_byte_sorted: entry.strictly_byte_sorted,
                     #[cfg(any(test, feature = "test-support"))]
                     charged_bytes,
                     _reservation: entry_reservation,

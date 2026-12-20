@@ -980,11 +980,11 @@ async fn run_q28_cold_and_warm(with_min: bool) -> Result<([Q28Run; 2], BTreeMap<
     Ok((runs, expected, pool.reserved()))
 }
 
-/// Q28 with `MIN(url)` over unsorted front-coded files matches DataFusion cold
-/// and warm. Encoded dictionaries never prove lexical order, so the exact
-/// original-string `MIN` expands each dictionary once instead of decoding
-/// compressed restart blocks per live code: nothing binds fingerprint-only, no
-/// governed derived table builds, and the warm run decodes no dictionary.
+/// Q28 with `MIN(url)` over a mix of strictly sorted and nullable front-coded
+/// files matches DataFusion cold and warm. The 2 strictly byte-sorted files
+/// stay encoded and build their governed derived table once; the 2 nullable
+/// files expand once instead of decoding compressed restart blocks per live
+/// code, and the warm run decodes no dictionary and builds no derived table.
 ///
 /// # Errors
 ///
@@ -992,21 +992,21 @@ async fn run_q28_cold_and_warm(with_min: bool) -> Result<([Q28Run; 2], BTreeMap<
 ///
 /// # Panics
 ///
-/// Panics if a run differs from DataFusion, a dictionary stays encoded or
-/// decodes again when warm, the warm run resolves a restart block, or memory
-/// stays reserved.
+/// Panics if a run differs from DataFusion, a dictionary decodes again when
+/// warm, the warm run builds a governed derived table or resolves a restart
+/// block count other than one per sorted encoded dictionary, or memory stays
+/// reserved.
 #[tokio::test]
 async fn countwalk_q28_unsorted_min_expands_once_and_never_redecodes() -> Result<(), Box<dyn std::error::Error>> {
     let ([cold, warm], expected, reserved) = run_q28_cold_and_warm(true).await?;
     assert_eq!(cold.0, expected, "cold run matches DataFusion");
     assert_eq!(warm.0, expected, "warm run matches DataFusion");
     assert_eq!(expected["alpha.example"][2], "http://alpha.example/aaa", "exact original-string MIN");
-    assert!(cold.3.flat_dict_builds > 0, "the cold run expands its dictionaries");
+    assert!(cold.3.flat_dict_builds > 0, "the cold run expands its nullable/unsorted dictionaries");
     assert_eq!(warm.3.flat_dict_builds, cold.3.flat_dict_builds, "the warm run decodes no dictionary");
     assert_eq!(warm.3.warm_dictionary_builds, 0, "no resident dictionary rebuilds");
-    assert_eq!(warm.3.fingerprint_only_builds, 0, "no dictionary binds encoded");
-    assert_eq!((cold.2.derived_table_builds, warm.2.derived_table_builds), (0, 0), "no governed derived table");
-    assert_eq!(warm.2.restart_block_resolutions, 0, "the warm run resolves no restart block");
+    assert_eq!((cold.2.derived_table_builds, warm.2.derived_table_builds), (2, 0), "2 strictly sorted files build governed tables once cold, 0 warm");
+    assert_eq!(warm.2.restart_block_resolutions, 2, "the warm run resolves one restart block per sorted encoded dictionary for final MIN/output");
     assert_eq!(reserved, 0);
     Ok(())
 }

@@ -2491,3 +2491,4 @@ include!("tests/claims.rs");
 include!("tests/front_codes.rs");
 include!("tests/part_charges.rs");
 include!("tests/counted_records.rs");
+include!("tests/encoded_extrema.rs");

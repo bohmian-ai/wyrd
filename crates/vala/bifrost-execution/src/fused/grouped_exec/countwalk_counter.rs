@@ -264,7 +264,7 @@ mod tests {
     use crate::storage::dictionary::derive::DerivedLengthMetric;
     use crate::fused::dictionary::countwalk::LengthMetric;
     use crate::vortex_scan::derived_dict::one_build_bytes;
-    use crate::storage::dictionary::cache::derived_dict_tests::{hold_build, is_published, refused, resident};
+    use crate::storage::dictionary::cache::derived_dict_tests::{hold_build, is_published, refused};
     use crate::vortex_scan::prepared_lanes::TILE_ROWS;
     use crate::storage::dictionary::cache::{CachedFrontCodedFingerprintsEntry, DerivedDictSpec, FrontCodedFingerprintsStore};
     use crate::vortex_scan::{VortexAttemptContext, varbinview_from_front_coded_fingerprints_emptiness_for_test};
@@ -484,18 +484,50 @@ mod tests {
         vals.iter().map(|v| v.as_deref().map(str::as_bytes)).collect()
     }
 
-    /// Admits a front-coded dictionary over `vals` into `store` and returns it with the
-    /// fingerprint-backed values array a scan hands the worker for it.
+    /// Returns a strictly byte-sorted non-null Referer-like dictionary of `n`
+    /// unique entries tagged `salt` (empty, `http://`/`https://` with `www.`,
+    /// plain non-URL, and multibyte UTF-8).
+    fn sorted_referer_dict(n: usize, salt: &str) -> Vec<Option<String>> {
+        let mut out: Vec<String> = (0..n)
+            .map(|i| match i {
+                0 => String::new(),
+                i if i % 50 == 13 => format!("plain-{salt}-{i:06}"),
+                i if i % 50 == 17 => format!("https://ü{}.ex/é{i:06}", i % 3),
+                i => {
+                    let (scheme, www) = (if i % 2 == 0 { "https" } else { "http" }, if i % 3 == 0 { "www." } else { "" });
+                    format!("{scheme}://{www}h{:02}.{salt}.ex/p{i:06}", i % 61)
+                }
+            })
+            .collect();
+        out.sort_unstable();
+        out.into_iter().map(Some).collect()
+    }
+
+    /// Admits a proven strictly byte-sorted non-null front-coded dictionary
+    /// over `vals` into `store`, keeping `is_strictly_byte_sorted() == true`
+    /// so `Q28` with `MIN` exercises governed derived tables directly.
     ///
     /// # Errors
-    /// Returns [`refused`] when the store refuses the dictionary, or the wrapping error.
-    fn front_coded_dict(
+    ///
+    /// Returns [`refused`] when `store` refuses the dictionary, or the
+    /// wrapping error.
+    fn sorted_front_coded_dict(
         vals: &[Option<&[u8]>],
         store: &FrontCodedFingerprintsStore,
         resources: &OracleMetadataResources,
     ) -> datafusion::common::Result<(Arc<CachedFrontCodedFingerprintsEntry>, vortex::array::ArrayRef)> {
-        let entry = resident(vals, store, resources)?;
-        let dtype = vortex::array::dtype::DType::Utf8(vortex::array::dtype::Nullability::Nullable);
+        use crate::storage::dictionary::cache::derived_dict_tests::front_code;
+        use crate::storage::dictionary::cache::ChargedByteLengths;
+        use crate::storage::file_cache::{DictFingerprintTable, FlatDictKey, ObjectIdentity};
+        let raw = VarBinViewArray::from_iter_bin(front_code(vals)).into_array();
+        let table = DictFingerprintTable { fingerprints: vec![[0, 0]; vals.len()].into_boxed_slice(), validity: None };
+        let lengths: Arc<[u32]> = vals.iter().map(|v| u32::try_from(v.map_or(0, <[u8]>::len)).expect("u32")).collect();
+        let empty_code = vals.iter().position(|v| *v == Some(&[])).and_then(|i| u32::try_from(i).ok());
+        let built = CachedFrontCodedFingerprintsEntry::built(table, ChargedByteLengths::uncharged(lengths), raw, (empty_code, None), true, None, None);
+        let key = FlatDictKey { tenant_id: wyrd_spec::DataTenantId::new_v7(), object: ObjectIdentity::from_path("tenant/derived.vortex", None), col_id: 0, dict_slice_id: 0 };
+        let resident = store.insert_governed(key, &built, resources, store.admission_epoch()).ok_or_else(refused)?;
+        let entry = Arc::new(CachedFrontCodedFingerprintsEntry::from_resident(resident, None));
+        let dtype = vortex::array::dtype::DType::Utf8(vortex::array::dtype::Nullability::NonNullable);
         let array = varbinview_from_front_coded_fingerprints_emptiness_for_test(&entry, dtype, &VortexAttemptContext::new())
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         Ok((entry, array))
@@ -1205,8 +1237,8 @@ mod tests {
     fn governed_table_falls_back_during_a_build_then_serves_dense_and_sparse_queries() -> datafusion::common::Result<()> {
         let n = PERCODE_CODE_DOMAIN + 1;
         let (store, resources) = (FrontCodedFingerprintsStore::new(), OracleResources::for_test().metadata());
-        let (vals, codes) = (referer_dict(n, "a"), scattered_codes(n, n));
-        let (fp_entry, dict) = front_coded_dict(&entry_bytes(&vals), &store, &resources)?;
+        let (vals, codes) = (sorted_referer_dict(n, "a"), scattered_codes(n, n));
+        let (fp_entry, dict) = sorted_front_coded_dict(&entry_bytes(&vals), &store, &resources)?;
         let mut building = Some(hold_build(&fp_entry, Q28_DERIVED).ok_or_else(refused)?);
         let mut published = None;
         for (phase, sparse) in [("during a build", false), ("dense build", false), ("sparse reuse", true)] {
@@ -1250,12 +1282,12 @@ mod tests {
     fn switching_dictionaries_evicts_the_released_governed_table() -> datafusion::common::Result<()> {
         let n = 2_000;
         let resources = OracleResources::for_test().metadata();
-        let (vals_a, vals_b, codes) = (referer_dict(n, "a"), referer_dict(n, "b"), scattered_codes(n, 5_000));
+        let (vals_a, vals_b, codes) = (sorted_referer_dict(n, "a"), sorted_referer_dict(n, "b"), scattered_codes(n, 5_000));
         let probe = FrontCodedFingerprintsStore::new();
-        let _probed = (front_coded_dict(&entry_bytes(&vals_a), &probe, &resources)?, front_coded_dict(&entry_bytes(&vals_b), &probe, &resources)?);
+        let _probed = (sorted_front_coded_dict(&entry_bytes(&vals_a), &probe, &resources)?, sorted_front_coded_dict(&entry_bytes(&vals_b), &probe, &resources)?);
         let store = FrontCodedFingerprintsStore::with_limit(probe.resident_bytes() + one_build_bytes(n, 64, 256) + 4_096);
-        let (_fp_a, dict_a) = front_coded_dict(&entry_bytes(&vals_a), &store, &resources)?;
-        let (fp_b, dict_b) = front_coded_dict(&entry_bytes(&vals_b), &store, &resources)?;
+        let (_fp_a, dict_a) = sorted_front_coded_dict(&entry_bytes(&vals_a), &store, &resources)?;
+        let (fp_b, dict_b) = sorted_front_coded_dict(&entry_bytes(&vals_b), &store, &resources)?;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
         let shared = q28_shared(&pool, LengthMetric::ByteLength, None);
         let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
@@ -1288,18 +1320,18 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
         let shared = q28_shared(&pool, LengthMetric::CharLength, None);
         let (store, resources) = (FrontCodedFingerprintsStore::new(), OracleResources::for_test().metadata());
-        let vals = referer_dict(64, "a");
+        let vals = sorted_referer_dict(64, "a");
         let mut bytes = entry_bytes(&vals);
-        bytes[5] = Some(b"http://\xff.com/");
-        let (fp_entry, dict) = front_coded_dict(&bytes, &store, &resources)?;
-        let clean: Vec<u32> = (0..640).map(|r| r % 64).filter(|&c| c != 5).collect();
+        bytes[63] = Some(b"\xff://bad/");
+        let (fp_entry, dict) = sorted_front_coded_dict(&bytes, &store, &resources)?;
+        let clean: Vec<u32> = (0..640).map(|r| r % 64).filter(|&c| c != 63).collect();
         let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
         let mut w = super::super::tests::open_cw_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool);
         consume(&mut w, &dict, &clean);
         w.flush_pending_counter()?;
         let char_length = DerivedDictSpec { length: DerivedLengthMetric::CharLength, ..Q28_DERIVED };
         assert!(is_published(&fp_entry, char_length), "the faulting entry did not fail the build");
-        consume(&mut w, &dict, &[4, 5]);
+        consume(&mut w, &dict, &[4, 63]);
         let err = w.flush_pending_counter().expect_err("invalid UTF-8");
         assert!(err.to_string().contains("invalid UTF-8 for char_length"), "{err}");
         w.clear_segment_derived_state();

@@ -455,6 +455,9 @@ pub struct CachedFrontCodedFingerprintsEntry {
     /// Additional dictionary codes whose valid entry is `""` when a dictionary
     /// contains duplicate empty entries (`None` in all deduplicated dicts).
     extra_empty_codes: Option<Arc<[u32]>>,
+    /// `true` only when the full immutable dictionary has no `NULL` entries and
+    /// every valid entry sorts strictly after its predecessor in byte order.
+    strictly_byte_sorted: bool,
     /// Bounded FIFO memo of decoded `<= 32`-entry restart blocks for compressed
     /// (`OnPair`/`Pco`) sources so repeated candidate and sibling lookups avoid
     /// re-decompressing the same restart block.
@@ -590,6 +593,17 @@ impl CachedFrontCodedFingerprintsEntry {
         &self.raw_encoded
     }
 
+    /// Returns `true` when the complete immutable dictionary was proven to
+    /// contain no `NULL` entries and to be strictly increasing in byte order.
+    ///
+    /// Defaults to `false` when no proof was captured (for example in
+    /// synthetic test constructors).
+    #[inline]
+    #[must_use]
+    pub fn is_strictly_byte_sorted(&self) -> bool {
+        self.strictly_byte_sorted
+    }
+
     /// Returns `(has_at_most_one_empty_entry, first_empty_code)` when this
     /// dictionary contains no `NULL` entries, or `None` when entry-level
     /// validity must be checked.
@@ -669,6 +683,7 @@ impl CachedFrontCodedFingerprintsEntry {
             raw_encoded,
             empty_code,
             extra_empty_codes: (!extra_empty.is_empty()).then(|| Arc::from(extra_empty)),
+            strictly_byte_sorted: false,
             block_memo: std::sync::Mutex::new(RestartBlockMemo::default()),
             pool: None,
             _reservation: None,
@@ -717,6 +732,7 @@ impl CachedFrontCodedFingerprintsEntry {
             raw_encoded,
             empty_code: resident.empty_code,
             extra_empty_codes: resident.extra_empty_codes.clone(),
+            strictly_byte_sorted: false,
             block_memo: std::sync::Mutex::new(RestartBlockMemo::default()),
             pool: Some(pool),
             _reservation: None,
@@ -799,6 +815,7 @@ impl CachedFrontCodedFingerprintsEntry {
             raw_encoded: resident.raw_encoded.clone(),
             empty_code: resident.empty_code,
             extra_empty_codes: resident.extra_empty_codes.clone(),
+            strictly_byte_sorted: resident.strictly_byte_sorted,
             block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
             pool,
             _reservation: None,
@@ -818,15 +835,18 @@ impl CachedFrontCodedFingerprintsEntry {
     /// into a retained entry that holds `reservation` until the last borrower
     /// drops.
     ///
-    /// The restart-block memo registers its own consumer on `pool` so lazy
-    /// decode stays governed by the building query's memory pool.
+    /// `empty_codes` is `(first_empty_code, extra_empty_codes)`.
+    /// `strictly_byte_sorted` records whether the single-pass fingerprint
+    /// stream proved strict byte ordering across all valid entries with no
+    /// `NULL`s. The restart-block memo registers its own consumer on `pool` so
+    /// lazy decode stays governed by the building query's memory pool.
     #[must_use]
     pub fn built(
         table: DictFingerprintTable,
         byte_lengths: Arc<ChargedByteLengths>,
         raw_encoded: vortex::array::ArrayRef,
-        empty_code: Option<u32>,
-        extra_empty_codes: Option<Arc<[u32]>>,
+        (empty_code, extra_empty_codes): (Option<u32>, Option<Arc<[u32]>>),
+        strictly_byte_sorted: bool,
         pool: Option<Arc<dyn MemoryPool>>,
         reservation: Option<MemoryReservation>,
     ) -> Self {
@@ -839,6 +859,7 @@ impl CachedFrontCodedFingerprintsEntry {
             raw_encoded,
             empty_code,
             extra_empty_codes,
+            strictly_byte_sorted,
             block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
             pool,
             _reservation: reservation,

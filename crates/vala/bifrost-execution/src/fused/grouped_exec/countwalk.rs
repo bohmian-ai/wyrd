@@ -504,33 +504,63 @@ impl CountWalkWorkerState<'_> {
     /// Resolves and pins `values` once per unique dictionary identity key across
     /// batches, admitting the dictionary directory's growth before inserting.
     ///
+    /// For native prefix-derived keys with original `MIN`/`MAX`, strictly
+    /// byte-sorted front-coded fingerprint entries stay encoded with
+    /// `is_sorted = true`; unsorted entries expand through the charged
+    /// front-coded expansion owner with fingerprint-only admission disabled,
+    /// leaving `seen_dicts` and `local_parts` untouched on refusal or fallback.
+    ///
     /// # Errors
     ///
-    /// Propagates dictionary slice resolution, directory or part admission
-    /// refusals ([`DataFusionError::ResourcesExhausted`]), and `part_id`
-    /// exhaustion errors.
+    /// Propagates cancellation, dictionary slice resolution or expansion
+    /// errors, [`CountWalkFallback`] when an unsorted fingerprint entry lacks
+    /// an expandable raw source, directory or part admission refusals
+    /// ([`DataFusionError::ResourcesExhausted`]), and `part_id` exhaustion.
     fn retain_dict_entry(
         &mut self,
         values: &vortex::array::ArrayRef,
     ) -> DataFusionResult<Option<(DictCacheKey, RetainedCountWalkDict)>> {
         use crate::fused::dictionary::resolve_dict_values_slice;
 
+        check_cw_cancel(self.shared.cancel.as_ref())?;
         let (unwrapped, id_key) = dict_values_identity_key(values);
         if let Some(existing) = self.seen_dicts.get(&id_key) {
             return Ok(Some((id_key, existing.clone())));
         }
-        let allow_fp_only = true;
-        let Some(dict_slice) = resolve_dict_values_slice(
-            values,
-            &mut self.ctx,
-            self.shared.cancel.as_ref(),
-            allow_fp_only,
-        )?
+        let derived_orig_extrema = self.shared.layout.native_prefix_pattern.is_some()
+            && needs_orig_extrema((self.shared.layout.as_ref(), false, true));
+        let Some(mut dict_slice) =
+            resolve_dict_values_slice(values, &mut self.ctx, self.shared.cancel.as_ref(), true)?
         else {
             return Ok(None);
         };
+        let mut is_sorted = dict_slice.is_sorted();
+        if derived_orig_extrema
+            && let DictValuesSlice::FrontCodedFingerprints(ref fp_entry) = dict_slice
+        {
+            if fp_entry.is_strictly_byte_sorted() {
+                is_sorted = true;
+            } else {
+                let expanded = if let Some(d) = crate::vortex_scan::DeferredFrontCoded::detect(values, &self.ctx) {
+                    d.expand(&mut self.ctx)?
+                } else if crate::vortex_scan::extract_front_coded_fingerprints(&unwrapped).is_some() {
+                    crate::vortex_scan::expand_front_coded_values_for_arrow(unwrapped.clone(), &mut self.ctx)?
+                } else {
+                    return Err(DataFusionError::External(Box::new(CountWalkFallback)));
+                };
+                if expanded.addr() == fp_entry.raw_encoded().addr() {
+                    return Err(DataFusionError::External(Box::new(CountWalkFallback)));
+                }
+                let Some(resolved) =
+                    resolve_dict_values_slice(&expanded, &mut self.ctx, self.shared.cancel.as_ref(), false)?
+                else {
+                    return Err(DataFusionError::External(Box::new(CountWalkFallback)));
+                };
+                is_sorted = resolved.is_sorted();
+                dict_slice = resolved;
+            }
+        }
         let dict_len = dict_slice.len();
-        let is_sorted = dict_slice.is_sorted();
         let has_newline = match &dict_slice {
             DictValuesSlice::Flat(retained) => retained.flat().bytes.contains(&b'\n'),
             DictValuesSlice::VarBinView { .. } | DictValuesSlice::FrontCodedFingerprints(_) => true,

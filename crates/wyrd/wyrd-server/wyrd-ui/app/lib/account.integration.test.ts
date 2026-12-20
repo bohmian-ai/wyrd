@@ -1144,6 +1144,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     let forceUnavailable = true;
     let failCount = 0;
     let holdRetrySuccess = false;
+    let retryRustStatus: number | null = null;
     let firstHeldStarted!: () => void;
     let releaseFirstHeld!: () => void;
     let retrySuccessStarted!: () => void;
@@ -1174,8 +1175,15 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
       }
       if (holdRetrySuccess) {
         holdRetrySuccess = false;
+        // Obtain the genuine Rust HTTP 200 response while browser delivery remains held,
+        // keeping the document-start MutationObserver armed through the full confirmation
+        // round-trip until the exact pre-delivery boundary.
+        const realSessionResponse = await route.fetch();
+        retryRustStatus = realSessionResponse.status();
         retrySuccessStarted();
         await retrySuccessGate;
+        await route.fulfill({ response: realSessionResponse });
+        return;
       }
       await route.continue();
     });
@@ -1183,13 +1191,14 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
       tab2.evaluate(() => {
         const obs = (window as unknown as {
           __wyrdRestoreObs?: {
+            armed: boolean;
             navType: string | null;
             pageshowEvents: Array<{ persisted: boolean; isTrusted: boolean }>;
             privateReveals: string[];
           };
         }).__wyrdRestoreObs;
         return obs
-          ? { navType: obs.navType, pageshowEvents: obs.pageshowEvents, privateReveals: obs.privateReveals }
+          ? { armed: obs.armed, navType: obs.navType, pageshowEvents: obs.pageshowEvents, privateReveals: obs.privateReveals }
           : null;
       });
     const backNav = tab2.goBack({ waitUntil: 'domcontentloaded' });
@@ -1198,6 +1207,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     expect(new URL(tab2.url()).pathname).toBe(accountA);
     const heldObs = await readRestoreObs();
     expect(heldObs?.navType).toBe('back_forward');
+    expect(heldObs?.armed).toBe(true);
     expect(heldObs?.privateReveals).toEqual([]);
     expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
     await expect.poll(() => tab2.locator('body').innerText()).toContain('Checking session');
@@ -1207,7 +1217,8 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     expect(failCount).toBeGreaterThanOrEqual(3);
     expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
     expect((await readRestoreObs())?.privateReveals).toEqual([]);
-    // Hold the manual Retry's real Rust response so privacy is re-verified through the entire retry until confirmation.
+    // Hold browser delivery of manual Retry's genuine Rust HTTP 200 response until AFTER Rust confirms
+    // and we verify the MutationObserver stayed armed with zero private reveals through confirmation.
     forceUnavailable = false;
     holdRetrySuccess = true;
     const confirmedSessionRes = tab2.waitForResponse(
@@ -1215,8 +1226,11 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     );
     await tab2.getByRole('button', { name: 'Retry', exact: true }).click();
     await retrySuccessArrived;
+    expect(retryRustStatus).toBe(200);
     expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
-    expect((await readRestoreObs())?.privateReveals).toEqual([]);
+    const preDeliveryObs = await readRestoreObs();
+    expect(preDeliveryObs?.armed).toBe(true);
+    expect(preDeliveryObs?.privateReveals).toEqual([]);
     await tab2.evaluate(() => {
       (window as unknown as { __wyrdRestoreObs?: { disarm(): void } }).__wyrdRestoreObs?.disarm();
     });
@@ -1224,7 +1238,8 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     expect((await confirmedSessionRes).status()).toBe(200);
     await expect.poll(() => tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
 
-    // Preserve version-zero BFCache `pageshow` (persisted: true) regression check separately.
+    // Preserve populated version-zero BFCache `pageshow` (persisted: true) regression check separately,
+    // including Checking session while held and zero profile elements after exhaustion alongside Retry.
     forceUnavailable = true;
     failCount = 0;
     let bfHeldStarted!: () => void;
@@ -1253,9 +1268,11 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     });
     await bfHeldArrived;
     expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
+    await expect.poll(() => tab2.locator('body').innerText()).toContain('Checking session');
     releaseBfHeld();
     await tab2.getByRole('button', { name: 'Retry', exact: true }).waitFor();
     expect(failCount).toBeGreaterThanOrEqual(3);
+    expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
     forceUnavailable = false;
     await tab2.getByRole('button', { name: 'Retry', exact: true }).click();
     await expect.poll(() => tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);

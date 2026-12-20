@@ -1807,6 +1807,15 @@ async fn distinct_work_diagnostics_counters_emitted() {
 pub(super) fn build_r1_rider_pair_layout(
     dense_domain: Option<(i64, u32)>,
 ) -> Arc<DistinctEngineLayout> {
+    build_r1_rider_pair_layout_with_colocation(dense_domain, false)
+}
+
+/// Builds a grouped integer distinct layout with `SUM`, `COUNT(*)`, and `AVG`
+/// riders and explicit group colocation routing.
+pub(super) fn build_r1_rider_pair_layout_with_colocation(
+    dense_domain: Option<(i64, u32)>,
+    group_routed: bool,
+) -> Arc<DistinctEngineLayout> {
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Int32)],
         distincts: vec![DistinctColSpec {
@@ -1836,7 +1845,7 @@ pub(super) fn build_r1_rider_pair_layout(
         output_mode: AggregateOutputMode::Single,
     };
     Arc::new(
-        DistinctEngineLayout::try_new(&spec, None, false)
+        DistinctEngineLayout::try_new(&spec, None, group_routed)
             .expect("layout")
             .with_domain_hints(Some(32), dense_domain),
     )
@@ -1880,7 +1889,7 @@ pub(super) fn encode_r1_rider_pair(
 
 /// Decodes and merges Stage-2 accumulators from an `r2_store` produced by
 /// `fold_and_convert_owner_r1` using [`build_r1_rider_pair_layout`].
-fn decode_r2_rider_accs(
+pub(super) fn decode_r2_rider_accs(
     layout: &DistinctEngineLayout,
     store: &crate::engine::block_store::BlockStore,
     parts: usize,

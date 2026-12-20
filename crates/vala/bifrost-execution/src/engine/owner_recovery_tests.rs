@@ -23,10 +23,10 @@ fn decode_runs_u64(words: &[u64], rw: usize) -> Vec<Vec<u64>> {
 }
 
 /// Overrides `estimated_records` and optionally counts `visit_partition` calls.
-pub(super) struct FixedEst<'a> {
-    pub(super) inner: &'a InMemoryPartitionInput,
-    pub(super) est: Option<usize>,
-    pub(super) visits: Option<&'a Cell<usize>>,
+pub(crate) struct FixedEst<'a> {
+    pub(crate) inner: &'a InMemoryPartitionInput,
+    pub(crate) est: Option<usize>,
+    pub(crate) visits: Option<&'a Cell<usize>>,
 }
 
 impl PartitionInput for FixedEst<'_> {

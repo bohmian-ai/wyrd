@@ -67,7 +67,7 @@ fn keys_equal<const KW: usize>(a: &[u64], b: &[u64]) -> bool {
 /// Computes `KeyHash` over `KW` leading words without dynamic slice loop bounds.
 #[inline]
 #[must_use]
-fn hash_fixed<const KW: usize>(words: &[u64]) -> KeyHash {
+pub(crate) fn hash_fixed<const KW: usize>(words: &[u64]) -> KeyHash {
     match KW {
         1 => KeyHash::word(words[0]),
         2 => {

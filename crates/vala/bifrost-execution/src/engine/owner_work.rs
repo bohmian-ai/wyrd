@@ -16,18 +16,18 @@ pub(crate) static TABLE_RETRIES: AtomicU64 = AtomicU64::new(0);
 
 /// Recursive partition/sub-partition state bundled to keep fold calls concise.
 #[derive(Clone, Copy)]
-pub(super) struct SubState {
-    pub(super) partition: u32,
-    pub(super) depth: u8,
-    pub(super) reread: u8,
-    pub(super) sub: u64,
-    pub(super) est: usize,
-    pub(super) groups: usize,
+pub(crate) struct SubState {
+    pub(crate) partition: u32,
+    pub(crate) depth: u8,
+    pub(crate) reread: u8,
+    pub(crate) sub: u64,
+    pub(crate) est: usize,
+    pub(crate) groups: usize,
 }
 
 impl SubState {
     /// Creates the root [`SubState`] at `depth = 0`, `reread = 0` for `partition`.
-    pub(super) const fn root(partition: u32, est: usize, groups: usize) -> Self {
+    pub(crate) const fn root(partition: u32, est: usize, groups: usize) -> Self {
         Self {
             partition,
             depth: 0,
@@ -44,7 +44,7 @@ impl SubState {
     }
 
     /// Returns total route bits that a child subdivision would consume.
-    pub(super) const fn next_used_bits(self, pbits: u8) -> u32 {
+    pub(crate) const fn next_used_bits(self, pbits: u8) -> u32 {
         (pbits as u32) + ((self.depth as u32) + 1) * SUB_SPLIT_BITS
     }
 
@@ -53,14 +53,14 @@ impl SubState {
     /// `groups = est` before splitting, even when grant clamping yields the
     /// same capacity in Round 1 or Round 2. The reread sets `groups = est`,
     /// so it never retries again.
-    pub(super) const fn should_reread(self) -> bool {
+    pub(crate) const fn should_reread(self) -> bool {
         self.groups < self.est
     }
 
     /// Promotes `self` into its single same-depth reread (`reread = 1`,
     /// `groups = est`), counting the retry in [`TABLE_RETRIES`]. Call it only
     /// when the reread runs.
-    pub(super) fn into_reread(self) -> Self {
+    pub(crate) fn into_reread(self) -> Self {
         TABLE_RETRIES.fetch_add(1, Ordering::Relaxed);
         Self {
             reread: 1,
@@ -71,7 +71,7 @@ impl SubState {
 
     /// Derives child branch `branch` (`0..8`) using `child_groups = n / 8 + 1`
     /// and `child_est = max(est / 8 + 1, child_groups)`.
-    pub(super) const fn child(self, branch: u64, observed_n: usize) -> Self {
+    pub(crate) const fn child(self, branch: u64, observed_n: usize) -> Self {
         let child_groups = observed_n / 8 + 1;
         let est_div = self.est / 8 + 1;
         let child_est = if est_div > child_groups {
@@ -93,7 +93,7 @@ impl SubState {
 /// Computes `floor_pow2(x.max(1))`.
 #[inline]
 #[must_use]
-pub(super) const fn floor_pow2(x: usize) -> usize {
+pub(crate) const fn floor_pow2(x: usize) -> usize {
     if x <= 1 {
         1
     } else {
@@ -112,7 +112,7 @@ pub(crate) const fn fill_threshold(cap: usize) -> usize {
 /// Computes root partition group estimate (`min(est, 1 MiB / rec)` below 11 bits).
 #[inline]
 #[must_use]
-pub(super) const fn table_groups(est: usize, pbits: u8, rec_bytes: usize) -> usize {
+pub(crate) const fn table_groups(est: usize, pbits: u8, rec_bytes: usize) -> usize {
     if pbits >= 11 {
         est
     } else {
@@ -126,7 +126,7 @@ pub(super) const fn table_groups(est: usize, pbits: u8, rec_bytes: usize) -> usi
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if `fit < 2`.
-pub(super) fn table_cap_for(groups: usize, fit: usize) -> DataFusionResult<usize> {
+pub(crate) fn table_cap_for(groups: usize, fit: usize) -> DataFusionResult<usize> {
     let cap = groups
         .saturating_mul(2)
         .checked_next_power_of_two()
@@ -146,16 +146,16 @@ pub(super) fn table_cap_for(groups: usize, fit: usize) -> DataFusionResult<usize
 /// Emits one numeric `tracing::info!` summary at completion, error, or drop.
 #[derive(Default)]
 pub(super) struct OwnerWork {
-    root_visits: u64,
+    pub(super) root_visits: u64,
     rereads: u64,
     unchanged_cap_rereads: u64,
     child_visits: u64,
-    saturated_visits: u64,
+    pub(super) saturated_visits: u64,
     dense_domain_replays: u64,
-    input_words: u64,
+    pub(super) input_words: u64,
     reread_words: u64,
     child_words: u64,
-    probe_ops: u64,
+    pub(super) probe_ops: u64,
     maximum_depth: u64,
     emitted: bool,
 }

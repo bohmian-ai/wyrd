@@ -229,16 +229,46 @@ fn window_accumulator_fails_closed_on_uncounted_duplicate_incomplete_and_regress
             .is_err()
     );
 
-    // 5. Incomplete active interval fails.
+    // 5. Incomplete active tick (0.02) followed by a complete active tick (0.03)
+    //    before disable still consumes the disabled boundary (0.04), then fails
+    //    closed at finalization without coercing the missing counter to Some(0).
     let mut incomplete =
         WindowAccumulator::new(vec![CounterEvent::Cycles, CounterEvent::Instructions]);
+    let feed = |acc: &mut WindowAccumulator, ts: &str, ev: &str, v: &str, rt: u64| {
+        let l = format!(
+            r#"{{"interval":{ts},"counter-value":"{v}","unit":"","event":"{ev}","event-runtime":{rt},"pcnt-running":100.0}}"#
+        );
+        acc.ingest_line(&l).expect("row")
+    };
     assert!(!incomplete.ingest_line("Events enabled").expect("en"));
-    assert!(
-        !incomplete
-            .ingest_line(r#"{"interval":0.02,"counter-value":"10","unit":"","event":"cycles:u","event-runtime":10,"pcnt-running":100.0}"#)
-            .expect("c1")
+    for (ts, ev, v, rt) in [
+        ("0.02", "cycles:u", "10", 10),
+        ("0.03", "cycles:u", "20", 10),
+        ("0.03", "instructions:u", "30", 10),
+    ] {
+        assert!(!feed(&mut incomplete, ts, ev, v, rt));
+    }
+    assert!(!incomplete.ingest_line("Events disabled").expect("dis"));
+    assert!(!feed(
+        &mut incomplete,
+        "0.04",
+        "cycles:u",
+        "<not counted>",
+        0
+    ));
+    assert!(feed(
+        &mut incomplete,
+        "0.04",
+        "instructions:u",
+        "<not counted>",
+        0
+    ));
+    let (fin, cal) = (
+        incomplete.clone().finalize(),
+        incomplete.finalize_empty_calibration(),
     );
-    assert!(incomplete.ingest_line("Events disabled").is_err());
+    assert!(fin.expect_err("fin").contains("instructions:u"));
+    assert!(cal.expect_err("cal").contains("instructions:u"));
 
     // 6. Measured zero ("0.000000") IS preserved as Some(0).
     let mut measured_zero = WindowAccumulator::new(vec![CounterEvent::Cycles]);
@@ -341,73 +371,82 @@ fn surplus_ack_desync_and_lost_enable_ack_abort_session_immediately() {
         rep.reason
     );
 
-    // Fake collector that handles ping + 5 calibration windows cleanly, then
-    // drops the ack on the real window's `enable` command.
-    let lost_enable_script = dir.path().join("lost_enable.sh");
-    fs::write(
-        &lost_enable_script,
-        r#"#!/usr/bin/env python3
-import sys, time
-events = ["cycles:u","instructions:u","branches:u","branch-misses:u","cache-references:u","cache-misses:u","task-clock"]
-def emit_nc(ts):
-    for e in events:
-        unit = "msec" if e == "task-clock" else ""
-        sys.stderr.write(f'{{"interval":{ts:.3f},"counter-value":"<not counted>","unit":"{unit}","event":"{e}","event-runtime":0,"pcnt-running":100.0}}\n')
-    sys.stderr.flush()
-ts = 0.01
-enables = 0
-for line in sys.stdin:
-    cmd = line.strip()
-    if cmd == "ping":
-        sys.stdout.buffer.write(b"ack\n\0"); sys.stdout.buffer.flush()
-        sys.stderr.write("Events disabled\n"); emit_nc(ts); ts += 0.01
-    elif cmd == "enable":
-        enables += 1
-        if enables > 5:
-            time.sleep(2)
-            break
-        sys.stdout.buffer.write(b"ack\n\0"); sys.stdout.buffer.flush()
-        sys.stderr.write("Events enabled\n"); sys.stderr.flush()
-    elif cmd == "disable":
-        sys.stdout.buffer.write(b"ack\n\0"); sys.stdout.buffer.flush()
-        sys.stderr.write("Events disabled\n"); emit_nc(ts); ts += 0.01
-    elif cmd == "stop":
-        sys.stdout.buffer.write(b"ack\n\0"); sys.stdout.buffer.flush()
-        break
-"#,
-    )
-    .expect("write lost enable script");
-    make_executable(&lost_enable_script);
-    let lost_cfg = CollectorConfig {
-        perf_override: Some(lost_enable_script),
-        ack_timeout: Duration::from_millis(200),
-        drain_timeout: Duration::from_millis(500),
-        shutdown_timeout: Duration::from_millis(200),
-        ..CollectorConfig::default()
-    };
-    let mut collector =
-        HardwarePerfCollector::start_with_config(Some(std::process::id()), lost_cfg);
-    assert_eq!(collector.status(), HardwareStatus::Complete);
-    let win = collector.begin_window(0, 0, None);
-    win.finish(true, None);
-    assert!(
-        !collector.has_active_session(),
-        "lost enable ack must abort/reap session immediately"
+    // Lost enable/disable ACK, missing disabled boundary, and malformed
+    // protocol all permanently abort and never reuse the broken session.
+    let no_cancel = || Arc::new(AtomicBool::new(false));
+    for mode in [
+        "lost_enable",
+        "lost_disable",
+        "missing_disabled",
+        "malformed",
+    ] {
+        let log = dir.path().join(format!("{mode}.log"));
+        let mut c = start_fake(dir.path(), mode, Some(&log), no_cancel());
+        assert_eq!(c.status(), HardwareStatus::Complete, "{mode}");
+        c.begin_window(0, 0, None).finish(true, None);
+        assert!(!c.has_active_session(), "{mode} must abort");
+        assert_eq!(c.status(), HardwareStatus::Failed, "{mode}");
+        let before = count_cmd(&log, "enable");
+        c.begin_window(1, 0, None).finish(true, None);
+        assert_eq!(count_cmd(&log, "enable"), before, "{mode} reused session");
+        let rep = c.finalize();
+        assert_eq!(rep.status, HardwareStatus::Failed, "{mode}");
+        assert_eq!(rep.repetitions.len(), 2);
+        assert!(
+            rep.repetitions
+                .iter()
+                .all(|r| r.status == HardwareStatus::Failed)
+        );
+    }
+
+    // 129 attempts through one session: valid (111) -> missing instructions:u
+    // -> 127 valid (777) preserves session, calibration, and unique identities.
+    let mut rec = start_fake(dir.path(), "recover", None, no_cancel());
+    for i in 0..129 {
+        rec.begin_window(i / 3, i % 3, None).finish(true, None);
+        if i == 1 {
+            assert!(rec.has_active_session());
+        }
+    }
+    let rep = rec.finalize();
+    let r = &rep.repetitions;
+    let ids: BTreeSet<&str> = r.iter().map(|x| x.repetition_id.as_str()).collect();
+    assert_eq!(rep.status, HardwareStatus::Failed);
+    assert!(reason_has(rep.reason.as_deref(), "instructions:u") && rep.calibration.is_some());
+    let ok_count = r
+        .iter()
+        .filter(|x| x.status == HardwareStatus::Complete)
+        .count();
+    assert_eq!((r.len(), ids.len(), ok_count), (129, 129, 128));
+    assert!(r.iter().all(|x| x.succeeded));
+    assert_eq!(
+        (r[0].counters.cycles, r[0].counters.instructions),
+        (Some(111), Some(111))
     );
-    assert_eq!(collector.status(), HardwareStatus::Failed);
-    let report = collector.finalize();
-    assert_eq!(report.repetitions.len(), 1);
-    assert_eq!(report.repetitions[0].status, HardwareStatus::Failed);
+    assert_eq!(
+        (r[1].status, &r[1].counters),
+        (HardwareStatus::Failed, &HardwareCounterDelta::default())
+    );
+    assert!(reason_has(r[1].reason.as_deref(), "instructions:u"));
+    assert_eq!(r[2].counters.cycles, Some(777));
+    assert_eq!(r[128].counters.instructions, Some(777));
 }
 
-#[test]
-fn active_window_cancellation_still_sends_disable_and_bounded_shutdown_ignores_grandchild_pipe() {
+/// Verifies bounded shutdown with grandchild pipes, real repetition trace and
+/// row-count/error publication, and permanent abort on active-window cancel.
+#[tokio::test]
+async fn active_window_cancellation_still_sends_disable_and_bounded_shutdown_ignores_grandchild_pipe()
+ {
+    use super::super::{ClickBenchRunner as Runner, QueryTiming};
+    use arrow::{array::Int64Array, datatypes::*, record_batch::RecordBatch};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+    use wyrd_client::{WyrdClient, config::ClientConfig};
+    use wyrd_spec::trace::TraceContext;
     let dir = tempfile::tempdir().expect("tempdir");
 
     // 1. Verify grandchild holding stdout/stderr pipes open cannot hang shutdown.
     let grandchild_script = dir.path().join("grandchild_pipe.sh");
-    fs::write(&grandchild_script, "#!/bin/sh\nsleep 10 &\nsleep 10\n")
-        .expect("write grandchild script");
+    fs::write(&grandchild_script, "#!/bin/sh\nsleep 10 &\nsleep 10\n").expect("write script");
     make_executable(&grandchild_script);
     let gc_cfg = CollectorConfig {
         perf_override: Some(grandchild_script),
@@ -418,114 +457,97 @@ fn active_window_cancellation_still_sends_disable_and_bounded_shutdown_ignores_g
     let started = Instant::now();
     let gc_collector = HardwarePerfCollector::start_with_config(Some(std::process::id()), gc_cfg);
     assert_eq!(gc_collector.status(), HardwareStatus::Failed);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "shutdown with inherited grandchild pipes must stay strictly bounded"
-    );
+    assert!(started.elapsed() < Duration::from_secs(2));
     let _ = gc_collector.finalize();
 
-    // 2. Verify cancelling mid-window still sends `disable`, and request errors &
-    //    dropped guards are recorded cleanly.
-    let disable_log = dir.path().join("cmds.log");
-    let live_script = dir.path().join("log_cmds.sh");
-    let script_body = r#"#!/usr/bin/env python3
-import sys
-events = ["cycles:u","instructions:u","branches:u","branch-misses:u","cache-references:u","cache-misses:u","task-clock"]
-log = open(__LOG_PATH__, "a", buffering=1)
-def emit_nc(ts):
-    for e in events:
-        unit = "msec" if e == "task-clock" else ""
-        sys.stderr.write(f'{{"interval":{ts:.3f},"counter-value":"<not counted>","unit":"{unit}","event":"{e}","event-runtime":0,"pcnt-running":100.0}}\n')
-    sys.stderr.flush()
-def emit_active(ts):
-    for e in events:
-        unit = "msec" if e == "task-clock" else ""
-        val = "1.0" if e == "task-clock" else "100"
-        sys.stderr.write(f'{{"interval":{ts:.3f},"counter-value":"{val}","unit":"{unit}","event":"{e}","event-runtime":1000000,"pcnt-running":100.0}}\n')
-    sys.stderr.flush()
-ts = 0.01
-enables = 0
-for line in sys.stdin:
-    cmd = line.strip()
-    log.write(cmd + "\n")
-    if cmd == "ping":
-        sys.stdout.buffer.write(b"ack\n\0"); sys.stdout.buffer.flush()
-        sys.stderr.write("Events disabled\n"); emit_nc(ts); ts += 0.01
-    elif cmd == "enable":
-        enables += 1
-        sys.stdout.buffer.write(b"ack\n\0"); sys.stdout.buffer.flush()
-        sys.stderr.write("Events enabled\n"); sys.stderr.flush()
-        if enables > 5:
-            emit_active(ts); ts += 0.01
-    elif cmd == "disable":
-        sys.stdout.buffer.write(b"ack\n\0"); sys.stdout.buffer.flush()
-        sys.stderr.write("Events disabled\n"); emit_nc(ts); ts += 0.01
-    elif cmd == "stop":
-        sys.stdout.buffer.write(b"ack\n\0"); sys.stdout.buffer.flush()
-        break
-"#
-    .replace("__LOG_PATH__", &format!("{:?}", disable_log.display().to_string()));
-    fs::write(&live_script, script_body).expect("write log script");
-    make_executable(&live_script);
-
+    // 2. Real repetition helper: default mode emits no trace, hardware-only
+    //    emits matching outbound/manifest/hardware traces, row-count mismatch
+    //    and request errors record succeeded=false, and cancel sends disable & aborts.
+    let log = dir.path().join("cmds.log");
     let cancel = Arc::new(AtomicBool::new(false));
-    let cfg = CollectorConfig {
-        perf_override: Some(live_script),
-        cancel: Arc::clone(&cancel),
-        ..CollectorConfig::default()
+    let tok = tokio_util::sync::CancellationToken::new();
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let batch = |n| {
+        let a = Arc::new(Int64Array::from(vec![1_i64; n]));
+        let rb = RecordBatch::try_new(Arc::clone(&schema), vec![a]).expect("b");
+        (Arc::clone(&schema), vec![rb])
     };
-    let mut collector = HardwarePerfCollector::start_with_config(Some(std::process::id()), cfg);
-    assert_eq!(collector.status(), HardwareStatus::Complete);
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let mut cfg = ClientConfig::default();
+    cfg.http.base_url = server.uri();
+    cfg.credential = Some("t".into());
+    let tp = WyrdClient::with_config(cfg).expect("client");
 
-    // Request error cleanup path.
-    let mut w_err = collector.begin_window(0, 0, None);
-    w_err.mark_request_start();
-    w_err.mark_request_end();
-    w_err.finish(false, None);
-
-    // Dropped guard cleanup path.
-    {
-        let mut w_drop = collector.begin_window(1, 0, None);
-        w_drop.mark_request_start();
+    let (mut def_t, mut timing, mut no_hw) = (QueryTiming::default(), QueryTiming::default(), None);
+    let mut hw = Some(start_fake(
+        dir.path(),
+        "ok",
+        Some(&log),
+        Arc::clone(&cancel),
+    ));
+    for (t, slot, cases) in [
+        (&mut def_t, &mut no_hw, &[Some(2_usize)][..]),
+        (&mut timing, &mut hw, &[Some(2), Some(1), None, Some(2)][..]),
+    ] {
+        for (run_idx, &rows) in cases.iter().enumerate() {
+            let out = rows.map(batch);
+            Runner::run_repetition(
+                (run_idx, false),
+                (&tok, &cancel),
+                t,
+                (&mut None, slot),
+                || async {
+                    tp.request_raw(reqwest::Method::GET, "/q").await.expect("q");
+                    out.ok_or("query boom")
+                },
+            )
+            .await
+            .expect("rep");
+        }
     }
-
-    // Active-window cancellation must still send `disable`!
+    let reqs = server.received_requests().await.expect("reqs");
+    assert!(reqs[0].headers.get("traceparent").is_none());
+    assert_eq!(Runner::manifest_repetitions(&[def_t])[0].trace_id, None);
+    let manifest = Runner::manifest_repetitions(&[timing]);
+    let mut collector = hw.take().expect("collector");
+    collector.begin_window(1, 0, None).mark_request_start();
     let mut w_cancel = collector.begin_window(2, 0, None);
     w_cancel.mark_request_start();
     cancel.store(true, Ordering::Relaxed);
-    w_cancel.mark_request_end();
     w_cancel.finish(true, None);
+    assert!(!collector.has_active_session());
+    let enables_after_cancel = count_cmd(&log, "enable");
+    collector.begin_window(3, 0, None).finish(true, None);
+    assert_eq!(count_cmd(&log, "enable"), enables_after_cancel);
 
     let report = collector.finalize();
-    assert_eq!(report.repetitions.len(), 3);
-    assert_eq!(report.repetitions[0].status, HardwareStatus::Complete);
-    assert!(!report.repetitions[0].succeeded);
-    assert_eq!(report.repetitions[1].status, HardwareStatus::Failed);
-    assert!(
-        report.repetitions[1]
-            .reason
-            .as_deref()
-            .is_some_and(|r| r.contains("dropped"))
-    );
-    assert_eq!(report.repetitions[2].status, HardwareStatus::Failed);
-    assert!(
-        report.repetitions[2]
-            .reason
-            .as_deref()
-            .is_some_and(|r| r.contains("cancelled"))
-    );
-    // Unique monotonic sequence ids prevent identity collision.
-    assert_eq!(report.repetitions[0].repetition_id, "Q00-r0-s0");
-    assert_eq!(report.repetitions[1].repetition_id, "Q01-r0-s1");
-    assert_eq!(report.repetitions[2].repetition_id, "Q02-r0-s2");
-
-    let logged = fs::read_to_string(&disable_log).expect("read cmd log");
-    let enables = logged.lines().filter(|l| *l == "enable").count();
-    let disables = logged.lines().filter(|l| *l == "disable").count();
-    assert_eq!(
-        enables, disables,
-        "every enable (including error, drop, and active cancel) must send disable"
-    );
+    let r = &report.repetitions;
+    assert_eq!((report.status, r.len()), (HardwareStatus::Failed, 7));
+    for ((rep, m), req) in r.iter().take(4).zip(&manifest).zip(&reqs[1..5]) {
+        let mt = m.trace_id.as_deref().expect("manifest trace");
+        let hdr = req.headers["traceparent"].to_str().expect("utf8");
+        let parsed = TraceContext::parse_traceparent(hdr, String::new()).expect("tp");
+        assert!(!mt.is_empty() && rep.trace_id.as_deref() == Some(mt) && parsed.trace_id == mt);
+        assert_eq!(rep.status, HardwareStatus::Complete);
+        assert!(rep.counters.cycles == Some(100) && rep.counters.instructions == Some(100));
+    }
+    assert!(r[0].succeeded && manifest[0].elapsed_secs.is_some());
+    assert!(r[3].succeeded && manifest[3].elapsed_secs.is_some());
+    for (i, err) in [(1, "row count changed"), (2, "query boom")] {
+        assert!(!r[i].succeeded && manifest[i].elapsed_secs.is_none());
+        assert!(reason_has(manifest[i].error.as_deref(), err));
+    }
+    assert!(r[4..7].iter().all(|x| x.status == HardwareStatus::Failed));
+    assert!(reason_has(r[4].reason.as_deref(), "dropped"));
+    assert!(reason_has(r[5].reason.as_deref(), "cancelled"));
+    assert_eq!(r[0].repetition_id, "Q00-r0-s0");
+    assert_eq!(r[4].repetition_id, "Q01-r0-s4");
+    assert_eq!(r[5].repetition_id, "Q02-r0-s5");
+    assert_eq!(count_cmd(&log, "enable"), count_cmd(&log, "disable"));
 }
 
 #[test]
@@ -660,6 +682,84 @@ fn live_perf_covers_existing_new_migrated_and_background_workers_on_child_proces
         serde_json::from_str(&fs::read_to_string(path).expect("read json")).expect("parse json");
     assert_eq!(roundtrip.scope, HARDWARE_SCOPE);
     assert_eq!(roundtrip.repetitions.len(), 4);
+}
+
+/// Spawns a collector backed by a fake `perf` transport configured for `mode`.
+///
+/// # Panics
+///
+/// Panics if writing or marking the temporary fake `perf` script executable fails.
+fn start_fake(
+    dir: &Path,
+    mode: &str,
+    log: Option<&Path>,
+    cancel: Arc<AtomicBool>,
+) -> HardwarePerfCollector {
+    let script = dir.join(format!("{mode}.sh"));
+    let log_expr = log.map_or("None".into(), |p| format!("{:?}", p.display().to_string()));
+    let body = r#"#!/usr/bin/env python3
+import sys, time
+events, cal, mode, log_path = __EVENTS__, __CAL__, __MODE__, __LOG__
+log = open(log_path, "a", buffering=1) if log_path else None
+def ack(m=None):
+    sys.stdout.buffer.write(b"ack\n\0"); sys.stdout.buffer.flush()
+    if m: sys.stderr.write(m + "\n"); sys.stderr.flush()
+def emit(ts, val=None, skip=None):
+    for e in events:
+        if e == skip: continue
+        cv, rt = ("<not counted>", 0) if val is None else ((f"{val}.0" if e == "task-clock" else str(val)), 1000000)
+        sys.stderr.write(f'{{"interval":{ts:.3f},"counter-value":"{cv}","unit":"{"msec" if e=="task-clock" else ""}","event":"{e}","event-runtime":{rt},"pcnt-running":100.0}}\n')
+    sys.stderr.flush()
+ts, n = 0.01, 0
+for line in sys.stdin:
+    cmd = line.strip()
+    if log: log.write(cmd + "\n")
+    if cmd == "ping": ack("Events disabled"); emit(ts); ts += 0.01
+    elif cmd == "enable":
+        n += 1
+        if mode == "lost_enable" and n > cal: time.sleep(2); break
+        ack("Events enabled")
+        if n > cal:
+            if mode == "malformed": sys.stderr.write("corrupt\n"); sys.stderr.flush()
+            elif mode == "recover" and n == cal + 2: emit(ts, 222); ts += 0.01; emit(ts, 222, skip="instructions:u"); ts += 0.01
+            else: emit(ts, 111 if (mode == "recover" and n == cal + 1) else 777 if mode == "recover" else 100); ts += 0.01
+    elif cmd == "disable":
+        if mode == "lost_disable" and n > cal: time.sleep(2); break
+        ack("Events disabled")
+        if not (mode == "missing_disabled" and n > cal): emit(ts); ts += 0.01
+    elif cmd == "stop": ack(); break
+"#
+    .replace("__EVENTS__", &serde_json::to_string(REQUIRED_EVENTS).expect("events"))
+    .replace("__CAL__", &CALIBRATION_SAMPLES.to_string())
+    .replace("__MODE__", &format!("{mode:?}"))
+    .replace("__LOG__", &log_expr);
+    fs::write(&script, body).expect("write fake perf");
+    make_executable(&script);
+    let t = Duration::from_millis(150);
+    let cfg = CollectorConfig {
+        perf_override: Some(script),
+        ack_timeout: t,
+        drain_timeout: t,
+        shutdown_timeout: t,
+        cancel,
+        ..CollectorConfig::default()
+    };
+    HardwarePerfCollector::start_with_config(Some(std::process::id()), cfg)
+}
+
+/// Returns `true` when `reason` is present and contains `needle`.
+fn reason_has(reason: Option<&str>, needle: &str) -> bool {
+    reason.is_some_and(|s| s.contains(needle))
+}
+
+/// Counts occurrences of `cmd` written to `log`.
+///
+/// # Panics
+///
+/// Panics if reading `log` fails.
+fn count_cmd(log: &Path, cmd: &str) -> usize {
+    let text = fs::read_to_string(log).expect("log");
+    text.lines().filter(|l| *l == cmd).count()
 }
 
 fn make_executable(path: &Path) {

@@ -514,10 +514,16 @@ impl HardwareCountersReport {
     }
 }
 
+/// Drained `disable` acknowledgement latency and counter qualification outcome.
+type DrainedWindow = (
+    Option<u64>,
+    Result<(HardwareCounterDelta, Option<f64>), String>,
+);
+
 /// RAII window guard returned by [`HardwarePerfCollector::begin_window`].
 ///
-/// Disables collection immediately upon [`Self::finish`] or when dropped
-/// early (for example, when an awaited request future is cancelled).
+/// Disables collection immediately upon [`Self::disable`], [`Self::finish`], or
+/// early drop (for example, when an awaited request future is cancelled).
 pub(super) struct ActiveWindowGuard<'a> {
     collector: &'a mut HardwarePerfCollector,
     seq: usize,
@@ -527,6 +533,8 @@ pub(super) struct ActiveWindowGuard<'a> {
     enable_ack_ns: Option<u64>,
     started: Option<Instant>,
     wall_ns: Option<u64>,
+    /// Drained disable acknowledgement and counter result held until publish.
+    drained: Option<DrainedWindow>,
     finished: bool,
 }
 
@@ -544,46 +552,52 @@ impl ActiveWindowGuard<'_> {
         }
     }
 
-    /// Disables collection immediately, drains and validates the window counter
-    /// delta, computes derived metrics, and records the repetition.
-    pub(super) fn finish(mut self, succeeded: bool, matching_physical_input_rows: Option<u64>) {
+    /// Immediately captures request end if unset, sends `disable`, and drains
+    /// the window counters before the caller finalizes `succeeded`.
+    pub(super) fn disable(&mut self) {
         if self.wall_ns.is_none() {
             self.mark_request_end();
         }
+        if self.drained.is_none() {
+            self.drained = Some(self.collector.disable_and_drain());
+        }
+    }
+
+    /// Disables collection if needed and publishes one repetition record.
+    fn commit(&mut self, succeeded: bool, rows: Option<u64>, dropped_early: bool) {
+        self.disable();
+        let Some(drained) = self.drained.take() else {
+            return;
+        };
         self.finished = true;
-        self.collector.close_window(WindowCloseInput {
-            seq: self.seq,
-            query_id: self.query_id,
-            run_idx: self.run_idx,
-            trace_id: self.trace_id.take(),
-            enable_ack_ns: self.enable_ack_ns,
-            wall_ns: self.wall_ns.unwrap_or(0),
-            succeeded,
-            matching_physical_input_rows,
-            dropped_early: false,
-        });
+        self.collector.record_window(
+            WindowCloseInput {
+                seq: self.seq,
+                query_id: self.query_id,
+                run_idx: self.run_idx,
+                trace_id: self.trace_id.take(),
+                enable_ack_ns: self.enable_ack_ns,
+                wall_ns: self.wall_ns.unwrap_or(0),
+                succeeded,
+                matching_physical_input_rows: rows,
+                dropped_early,
+            },
+            drained,
+        );
+    }
+
+    /// Disables collection (if not already disabled) and publishes the
+    /// repetition record with its final validated `succeeded` outcome.
+    pub(super) fn finish(mut self, succeeded: bool, matching_physical_input_rows: Option<u64>) {
+        self.commit(succeeded, matching_physical_input_rows, false);
     }
 }
 
 impl Drop for ActiveWindowGuard<'_> {
     fn drop(&mut self) {
-        if self.finished {
-            return;
+        if !self.finished {
+            self.commit(false, None, true);
         }
-        if self.wall_ns.is_none() {
-            self.mark_request_end();
-        }
-        self.collector.close_window(WindowCloseInput {
-            seq: self.seq,
-            query_id: self.query_id,
-            run_idx: self.run_idx,
-            trace_id: self.trace_id.take(),
-            enable_ack_ns: self.enable_ack_ns,
-            wall_ns: self.wall_ns.unwrap_or(0),
-            succeeded: false,
-            matching_physical_input_rows: None,
-            dropped_early: true,
-        });
     }
 }
 
@@ -787,6 +801,8 @@ pub(super) struct WindowAccumulator {
     current_tick_not_counted: BTreeSet<CounterEvent>,
     current_tick_activity: TickActivity,
     min_pcnt_running: Option<f64>,
+    /// First incomplete active-tick error deferred until window finalization.
+    incomplete_tick_error: Option<String>,
 }
 
 impl WindowAccumulator {
@@ -806,25 +822,30 @@ impl WindowAccumulator {
             current_tick_not_counted: BTreeSet::new(),
             current_tick_activity: TickActivity::Idle,
             min_pcnt_running: None,
+            incomplete_tick_error: None,
         }
     }
 
-    fn finish_active_tick(&self) -> Result<(), String> {
-        if self.current_tick_activity != TickActivity::Active {
-            return Ok(());
+    /// Records the first missing or uncounted expected event in an active tick
+    /// without aborting stream draining.
+    fn record_incomplete_active_tick(&mut self) {
+        if self.current_tick_activity != TickActivity::Active
+            || self.incomplete_tick_error.is_some()
+        {
+            return;
         }
         for ev in &self.expected_events {
             if self.unsupported.contains(ev) {
                 continue;
             }
             if !self.current_tick_counted.contains(ev) {
-                return Err(format!(
+                self.incomplete_tick_error = Some(format!(
                     "incomplete active perf interval: event '{}' missing or uncounted",
                     ev.name()
                 ));
+                return;
             }
         }
-        Ok(())
     }
 
     fn reset_tick(&mut self) {
@@ -838,12 +859,14 @@ impl WindowAccumulator {
     ///
     /// Returns `Ok(true)` once `Events enabled`, `Events disabled`, and a full
     /// post-disable `<not counted>` observation tick have all been consumed.
+    /// Incomplete active ticks are recorded locally so the stream still drains
+    /// to a synchronized disabled boundary before rejection at finalization.
     ///
     /// # Errors
     ///
-    /// Returns an error on malformed JSON, repeated enable markers, regressing
-    /// interval timestamps, duplicate event rows inside one interval, or
-    /// incomplete active intervals.
+    /// Returns an error on malformed JSON, repeated enable/disable markers,
+    /// regressing interval timestamps, or duplicate event rows inside one
+    /// interval.
     pub(super) fn ingest_line(&mut self, raw_line: &str) -> Result<bool, String> {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -868,7 +891,7 @@ impl WindowAccumulator {
                     self.pre_enable_disabled_seen = true;
                 }
                 WindowPhase::Enabled => {
-                    self.finish_active_tick()?;
+                    self.record_incomplete_active_tick();
                     self.phase = WindowPhase::DisabledAfterEnable;
                     // Keep `current_tick_seen` intact until the interval timestamp
                     // advances so duplicate counted rows at the same timestamp
@@ -904,7 +927,7 @@ impl WindowAccumulator {
             }
             Some(prev) if interval.to_bits() != prev.to_bits() => {
                 if self.phase != WindowPhase::AwaitingEnable {
-                    self.finish_active_tick()?;
+                    self.record_incomplete_active_tick();
                 }
                 self.last_interval = Some(interval);
                 self.reset_tick();
@@ -992,6 +1015,9 @@ impl WindowAccumulator {
                 ));
             }
         }
+        if let Some(err) = &self.incomplete_tick_error {
+            return Err(err.clone());
+        }
         Ok(())
     }
 
@@ -1019,13 +1045,14 @@ impl WindowAccumulator {
     }
 
     /// Finalizes a request measurement window, rejecting any window where a
-    /// required event was never actually counted (never coerces `<not counted>`
-    /// into `Some(0)`).
+    /// required event was never actually counted or an active interval was
+    /// incomplete (never coerces `<not counted>` into `Some(0)`).
     ///
     /// # Errors
     ///
-    /// Returns an error if the window envelope is incomplete, a required event
-    /// was unsupported, or any required event had no measured count.
+    /// Returns an error if the window envelope is incomplete, any active tick
+    /// omitted an expected event, a required event was unsupported, or any
+    /// required event had no measured count.
     pub(super) fn finalize(self) -> Result<(HardwareCounterDelta, Option<f64>), String> {
         self.validate_envelope()?;
         for ev in &self.expected_events {
@@ -1044,8 +1071,8 @@ impl WindowAccumulator {
     ///
     /// # Errors
     ///
-    /// Returns an error if the window envelope is incomplete or a required
-    /// event reported `<not supported>`.
+    /// Returns an error if the window envelope is incomplete, an active tick
+    /// omitted an expected event, or a required event reported `<not supported>`.
     fn finalize_empty_calibration(self) -> Result<HardwareCounterDelta, String> {
         self.validate_envelope()?;
         Ok(self.build_delta())
@@ -1802,49 +1829,51 @@ impl HardwarePerfCollector {
             enable_ack_ns,
             started: None,
             wall_ns: None,
+            drained: None,
             finished: false,
         }
     }
 
-    /// Immediately disables collection and drains the window delta before
-    /// formatting repetition identity or computing uncertainty/derived metrics.
-    fn close_window(&mut self, input: WindowCloseInput) {
-        let mut disable_ack_ns = None;
-        let outcome = if let Some(session) = self.session.as_mut() {
-            let cancelled = session.config.cancel.load(Ordering::Relaxed);
-            // Always attempt disable even when cancelled or dropped early.
-            match session.send_and_wait_ack("disable", session.config.ack_timeout, false) {
-                Ok(ns) => {
-                    disable_ack_ns = Some(ns);
-                    let drain_res = session
-                        .drain_accumulator(session.config.drain_timeout, false)
-                        .and_then(WindowAccumulator::finalize);
-                    match drain_res {
-                        Ok((counters, min_pcnt_running)) => {
-                            if input.dropped_early {
-                                Err("window dropped before completion".to_owned())
-                            } else if cancelled {
-                                Err("perf collector cancelled during active window".to_owned())
-                            } else {
-                                Ok((counters, min_pcnt_running))
-                            }
-                        }
-                        Err(err) => {
-                            self.abort_session(err.clone());
-                            Err(err)
-                        }
-                    }
-                }
-                Err(err) => {
-                    self.abort_session(err.clone());
-                    Err(err)
-                }
-            }
-        } else {
-            Err(self
+    /// Immediately disables collection and drains the window delta, aborting
+    /// on transport failure or cancellation while preserving a synchronized
+    /// session when only counter qualification fails.
+    fn disable_and_drain(&mut self) -> DrainedWindow {
+        let Some(session) = self.session.as_mut() else {
+            let err = self
                 .reason
                 .clone()
-                .unwrap_or_else(|| "perf session unavailable".to_owned()))
+                .unwrap_or_else(|| "perf session unavailable".to_owned());
+            return (None, Err(err));
+        };
+        let disable_ack_ns =
+            match session.send_and_wait_ack("disable", session.config.ack_timeout, false) {
+                Ok(ns) => ns,
+                Err(err) => {
+                    self.abort_session(err.clone());
+                    return (None, Err(err));
+                }
+            };
+        let acc = match session.drain_accumulator(session.config.drain_timeout, false) {
+            Ok(acc) => acc,
+            Err(err) => {
+                self.abort_session(err.clone());
+                return (Some(disable_ack_ns), Err(err));
+            }
+        };
+        if session.config.cancel.load(Ordering::Relaxed) {
+            let err = "perf collector cancelled during active window".to_owned();
+            self.abort_session(err.clone());
+            return (Some(disable_ack_ns), Err(err));
+        }
+        (Some(disable_ack_ns), acc.finalize())
+    }
+
+    /// Publishes one repetition record from a previously drained window.
+    fn record_window(&mut self, input: WindowCloseInput, (disable_ack_ns, outcome): DrainedWindow) {
+        let outcome = if input.dropped_early && outcome.is_ok() {
+            Err("window dropped before completion".to_owned())
+        } else {
+            outcome
         };
 
         let repetition_id = format!("Q{:02}-r{}-s{}", input.query_id, input.run_idx, input.seq);
@@ -1917,18 +1946,33 @@ impl HardwarePerfCollector {
         self.repetitions.push(record);
     }
 
-    /// Gracefully stops and reaps `perf stat`, returning the final report.
+    /// Gracefully stops and reaps `perf stat`, returning the final report with
+    /// honest aggregate status and the first failure reason when any repetition
+    /// failed.
     pub(super) fn finalize(mut self) -> HardwareCountersReport {
         if let Some(mut session) = self.session.take() {
             session.shutdown_and_reap();
         }
+        let (status, reason) = match (
+            self.status,
+            self.repetitions
+                .iter()
+                .find(|r| r.status != HardwareStatus::Complete),
+        ) {
+            (HardwareStatus::Unavailable, _) => (HardwareStatus::Unavailable, self.reason),
+            (_, Some(failed)) => (
+                HardwareStatus::Failed,
+                failed.reason.clone().or(self.reason),
+            ),
+            (status, None) => (status, self.reason),
+        };
         HardwareCountersReport {
             schema_version: HARDWARE_COUNTERS_SCHEMA_VERSION,
             scope: HARDWARE_SCOPE.to_owned(),
             generated_at: Utc::now().to_rfc3339(),
             server_pid: self.server_pid,
-            status: self.status,
-            reason: self.reason,
+            status,
+            reason,
             capabilities: self.capabilities,
             interval_ms: self.interval_ms,
             calibration: self.calibration,

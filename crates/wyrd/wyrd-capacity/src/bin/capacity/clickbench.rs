@@ -305,7 +305,7 @@ impl QueryRssMetrics {
 }
 
 /// Execution timings and status for one ClickBench query.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct QueryTiming {
     /// Zero-based ClickBench query index (`0..=42`).
     pub query_id: usize,
@@ -931,19 +931,7 @@ impl ClickBenchRunner {
             } else {
                 "subset".to_owned()
             };
-        let mut repetitions = Vec::new();
-        for timing in &timings {
-            for (idx, elapsed) in timing.run_secs.iter().enumerate() {
-                repetitions.push(RepetitionManifestEntry {
-                    query_id: timing.query_id,
-                    repetition: idx + 1,
-                    trace_id: timing.run_trace_ids.get(idx).cloned().flatten(),
-                    elapsed_secs: *elapsed,
-                    cancelled: timing.run_cancelled.get(idx).copied().unwrap_or(false),
-                    error: timing.run_errors.get(idx).cloned().flatten(),
-                });
-            }
-        }
+        let repetitions = Self::manifest_repetitions(&timings);
         let artifact_provenance = ClickBenchArtifactProvenance {
             workload: Some("clickbench".to_owned()),
             run_id: Some(run_id.clone()),
@@ -1599,14 +1587,14 @@ impl ClickBenchRunner {
         }
         let mut heap_profiler = HeapProfiler::start(heap_url, heap_enabled, profiles_dir).await;
 
-        let timings = Vec::with_capacity(selected.len());
-        let running_peak_rss_bytes: Option<u64> = None;
-        let work_collector = self
+        let (timings, peak) = (Vec::with_capacity(selected.len()), None::<u64>);
+        let work = self
             .config
             .work_diagnostics_enabled()
             .then(WorkDiagnosticsCollector::new);
+        let hw_enabled = self.config.mode.hardware_perf_enabled();
         let hw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(cancel.is_cancelled()));
-        let hw_cancel_task = (self.config.mode == ClickBenchMode::Hardware).then(|| {
+        let hw_cancel_task = hw_enabled.then(|| {
             let flag = Arc::clone(&hw_cancel);
             let token = cancel.clone();
             tokio::spawn(async move {
@@ -1614,7 +1602,7 @@ impl ClickBenchRunner {
                 flag.store(true, std::sync::atomic::Ordering::Release);
             })
         });
-        let hw_collector = (self.config.mode == ClickBenchMode::Hardware).then(|| {
+        let hw = hw_enabled.then(|| {
             HardwarePerfCollector::start_with_cancel(server.pid(), Arc::clone(&hw_cancel))
         });
         let alloc_open = if self.config.mode.exact_allocations_enabled() {
@@ -1622,197 +1610,81 @@ impl ClickBenchRunner {
         } else {
             None
         };
-        let (limits, mut loop_state) = (
-            query_limits(),
-            (
-                timings,
-                running_peak_rss_bytes,
-                work_collector,
-                hw_collector,
-                self,
-                server,
-                bifrost,
-                cancel,
-            ),
-        );
-        let loop_res = modes::run_queries_with_cancel(&selected, cancel, &mut loop_state, |(timings, running_peak_rss_bytes, work_collector, hw_collector, runner, server, bifrost, cancel), query_id| {
-            let sql = rewrite_hits_sql(&all_queries[query_id]);
-            let hw_cancel = Arc::clone(&hw_cancel);
-            Box::pin(async move {
-            let (runs, verify) = (runner.config.runs, runner.config.verify);
-            let mut timing = QueryTiming {
-                query_id,
-                sql: sql.clone(),
-                run_secs: Vec::with_capacity(runs),
-                rows: None,
-                error: None,
-                rss: None,
-                run_trace_ids: Vec::with_capacity(runs),
-                run_cancelled: Vec::with_capacity(runs),
-                run_errors: Vec::with_capacity(runs),
-                run_rows: Vec::with_capacity(runs),
-                sample_col_names: None,
-            };
-            let query_mem_sampler = server.memory_peak();
-            for run_idx in 0..runs {
-                let request = BifrostQueryRequest {
-                    sql: sql.clone(),
-                    params: Vec::new(),
-                    deadline_ms: Some(QUERY_DEADLINE_MS),
-                };
-                let trace_ctx = work_collector.as_ref().map(|_| generate_trace_context());
-                let trace_id = trace_ctx.as_ref().map(|ctx| ctx.trace_id.clone());
-                let mut hw_win = hw_collector
-                    .as_mut()
-                    .map(|hc| hc.begin_window(query_id, run_idx, trace_id.clone()));
-                if let Some(win) = hw_win.as_mut() {
-                    win.mark_request_start();
-                }
-                let outcome = time_request_before_processing(
-                    cancel,
-                    || async {
-                        match trace_ctx {
-                            Some(ctx) => {
-                                with_caller_trace(
-                                    Some(ctx),
-                                    bifrost.collect_bounded(&request, limits),
-                                )
-                                .await
-                            }
-                            None => bifrost.collect_bounded(&request, limits).await,
-                        }
-                    },
-                    || {
-                        if let Some(win) = hw_win.as_mut() {
-                            win.mark_request_end();
-                        }
-                        if let (Some(collector), Some(tid)) =
-                            (work_collector.as_mut(), trace_id.as_ref())
-                        {
-                            collector.register_repetition(query_id, run_idx, tid.clone());
-                        }
-                    },
-                )
-                .await;
-                if let Some(win) = hw_win {
-                    if cancel.is_cancelled() {
-                        hw_cancel.store(true, std::sync::atomic::Ordering::Release);
+        let limits = query_limits();
+        let mut loop_state = (timings, peak, work, hw, self, server, bifrost, cancel);
+        let loop_res = modes::run_queries_with_cancel(
+            &selected,
+            cancel,
+            &mut loop_state,
+            |state, query_id| {
+                let (timings, peak_rss, work, hw, runner, srv, bf, cancel) = state;
+                let sql = rewrite_hits_sql(&all_queries[query_id]);
+                let hw_cancel = Arc::clone(&hw_cancel);
+                Box::pin(async move {
+                    let (runs, verify) = (runner.config.runs, runner.config.verify);
+                    let mut timing = QueryTiming {
+                        query_id,
+                        sql: sql.clone(),
+                        ..QueryTiming::default()
+                    };
+                    let query_mem_sampler = srv.memory_peak();
+                    let request = BifrostQueryRequest {
+                        sql,
+                        params: Vec::new(),
+                        deadline_ms: Some(QUERY_DEADLINE_MS),
+                    };
+                    for run_idx in 0..runs {
+                        Self::run_repetition(
+                            (run_idx, verify),
+                            (cancel, &hw_cancel),
+                            &mut timing,
+                            (work, hw),
+                            || async {
+                                bf.collect_bounded(&request, limits)
+                                    .await
+                                    .map(|c| (c.schema, c.batches))
+                            },
+                        )
+                        .await?;
                     }
-                    let ok = matches!(outcome, TimedOutcome::Completed { result: Ok(_), .. });
-                    win.finish(ok, None);
-                }
-                match outcome {
-                    TimedOutcome::Completed {
-                        elapsed_secs,
-                        result: Ok(collected),
-                    } => {
-                        let row_count: usize =
-                            collected.batches.iter().map(RecordBatch::num_rows).sum();
-                        if let Some(prev) = timing.rows {
-                            if prev != row_count {
-                                let msg = format!(
-                                    "row count changed across runs: run 1 had {prev}, run {} had {row_count}",
-                                    run_idx + 1
-                                );
-                                timing.record_failed_run(msg, trace_id, false);
-                                continue;
-                            }
-                        } else {
-                            timing.rows = Some(row_count);
-                        }
-                        if verify {
-                            if timing.sample_col_names.is_none() {
-                                timing.sample_col_names = Some(
-                                    collected
-                                        .schema
-                                        .fields()
-                                        .iter()
-                                        .map(|f| f.name().clone())
-                                        .collect(),
-                                );
-                            }
-                            timing.run_rows.push(Some(canonical_rows(&collected.batches)?));
-                        } else {
-                            timing.run_rows.push(None);
-                        }
-                        timing.run_secs.push(Some(elapsed_secs));
-                        timing.run_trace_ids.push(trace_id);
-                        timing.run_cancelled.push(false);
-                        timing.run_errors.push(None);
-                    }
-                    TimedOutcome::Completed {
-                        result: Err(error), ..
-                    } => {
-                        let msg = error.to_string();
-                        if let Some(collector) = work_collector.as_mut() {
-                            collector.register_not_applicable_with_trace(
-                                query_id,
-                                run_idx,
-                                trace_id.clone(),
-                                format!("query failed: {msg}"),
-                            );
-                        }
-                        timing.record_failed_run(msg, trace_id, false);
-                    }
-                    TimedOutcome::Cancelled => {
-                        let msg = "query cancelled".to_owned();
-                        if let Some(collector) = work_collector.as_mut() {
-                            collector.register_not_applicable_with_trace(
-                                query_id,
-                                run_idx,
-                                trace_id.clone(),
-                                msg.clone(),
-                            );
-                        }
-                        timing.record_failed_run(msg, trace_id, true);
-                    }
-                }
-            }
 
-            let cold_str = timing
-                .run_secs
-                .first()
-                .copied()
-                .flatten()
-                .map_or_else(|| "ERR".to_owned(), |s| format!("{:.1}ms", s * 1_000.0));
-            let hot_str = work_reports::select_best_hot_rep(&timing.run_secs)
-                .map_or_else(|| "-".to_owned(), |(_, s)| format!("{:.1}ms", s * 1_000.0));
-            eprintln!(
-                "[clickbench] Q{query_id:02}: cold={cold_str} hot={hot_str} rows={:?}{}",
-                timing.rows,
-                timing
-                    .error
-                    .as_ref()
-                    .map_or_else(String::new, |e| format!(" ERROR: {e}"))
-            );
+                    let fmt_ms = |o: Option<f64>, d: &str| {
+                        o.map_or_else(
+                            || d.into(),
+                            |s| format!("{}ms", work_reports::fmt_opt_ms(Some(s * 1e3))),
+                        )
+                    };
+                    let cold_str = fmt_ms(timing.cold_secs(), "ERR");
+                    let hot_str = fmt_ms(timing.best_hot_secs(), "-");
+                    eprintln!(
+                        "[clickbench] Q{query_id:02}: cold={cold_str} hot={hot_str} rows={:?}{}",
+                        timing.rows,
+                        timing
+                            .error
+                            .as_ref()
+                            .map_or_else(String::new, |e| format!(" ERROR: {e}"))
+                    );
 
-            let sampled_peak = query_mem_sampler
-                .and_then(|sampler| sampler.finish().ok())
-                .map(|readings| readings.peak);
-            let sampled_current = server.resident_memory();
-            for candidate in [sampled_peak, sampled_current].into_iter().flatten() {
-                *running_peak_rss_bytes =
-                    Some(running_peak_rss_bytes.map_or(candidate, |prev| prev.max(candidate)));
-            }
-            let query_rss = if sampled_current.is_some() || running_peak_rss_bytes.is_some() {
-                Some(QueryRssMetrics {
-                    current_rss_bytes: sampled_current,
-                    peak_rss_bytes: *running_peak_rss_bytes,
-                })
-            } else {
-                None
-            };
-
-            timing.rss = query_rss;
-            timings.push(timing);
-            Ok(())
+                    let sampled_peak = query_mem_sampler
+                        .and_then(|s| s.finish().ok())
+                        .map(|r| r.peak);
+                    let sampled_current = srv.resident_memory();
+                    *peak_rss = (*peak_rss).max(sampled_peak).max(sampled_current);
+                    timing.rss = (sampled_current.is_some() || peak_rss.is_some()).then_some(
+                        QueryRssMetrics {
+                            current_rss_bytes: sampled_current,
+                            peak_rss_bytes: *peak_rss,
+                        },
+                    );
+                    timings.push(timing);
+                    Ok(())
                 })
             },
         )
         .await;
-        let (timings, _peak, work_collector, hw_collector, _, _, _, _) = loop_state;
+        let (timings, _peak, work, hw, _, _, _, _) = loop_state;
         let cancel_err = loop_res.err();
-        let hardware_report = hw_collector.map(HardwarePerfCollector::finalize);
+        let hw_report = hw.map(HardwarePerfCollector::finalize);
         if let Some(task) = hw_cancel_task {
             task.abort();
         }
@@ -1821,19 +1693,138 @@ impl ClickBenchRunner {
         }
         profile_note.absorb(cpu_profiler.finish());
         heap_profiler.finish(&mut profile_note);
-        let runtime_memory =
+        let mem =
             finalize_runtime_memory_capture(server, alloc_open, heap_enabled, profile_note.clone())
                 .await;
         if let Some(err) = cancel_err {
             return Err(err);
         }
-        Ok((
-            timings,
-            profile_note,
-            work_collector,
-            runtime_memory,
-            hardware_report,
-        ))
+        Ok((timings, profile_note, work, mem, hw_report))
+    }
+
+    /// Projects query timings into run-manifest repetition entries.
+    pub(crate) fn manifest_repetitions(timings: &[QueryTiming]) -> Vec<RepetitionManifestEntry> {
+        timings
+            .iter()
+            .flat_map(|t| {
+                t.run_secs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, &elapsed_secs)| RepetitionManifestEntry {
+                        query_id: t.query_id,
+                        repetition: idx + 1,
+                        trace_id: t.run_trace_ids.get(idx).cloned().flatten(),
+                        elapsed_secs,
+                        cancelled: t.run_cancelled.get(idx).copied().unwrap_or(false),
+                        error: t.run_errors.get(idx).cloned().flatten(),
+                    })
+            })
+            .collect()
+    }
+
+    /// Executes one timed repetition with benchmark trace propagation (when
+    /// work or hardware collection is active), immediate hardware disable, and
+    /// post-validation hardware `succeeded` publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `--verify` batch canonicalization fails.
+    async fn run_repetition<F, Fut, E>(
+        (run_idx, verify): (usize, bool),
+        (cancel, hw_cancel): (
+            &tokio_util::sync::CancellationToken,
+            &std::sync::atomic::AtomicBool,
+        ),
+        timing: &mut QueryTiming,
+        (work, hw): (
+            &mut Option<WorkDiagnosticsCollector>,
+            &mut Option<HardwarePerfCollector>,
+        ),
+        execute: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(SchemaRef, Vec<RecordBatch>), E>>,
+        E: std::fmt::Display,
+    {
+        let q = timing.query_id;
+        let trace_ctx = (work.is_some() || hw.is_some()).then(generate_trace_context);
+        let trace_id = trace_ctx.as_ref().map(|ctx| ctx.trace_id.clone());
+        let mut hw_win = hw.as_mut().map(|hc| {
+            let mut win = hc.begin_window(q, run_idx, trace_id.clone());
+            win.mark_request_start();
+            win
+        });
+        let outcome = time_request_before_processing(
+            cancel,
+            || with_caller_trace(trace_ctx, execute()),
+            || {
+                if let Some(win) = hw_win.as_mut() {
+                    win.mark_request_end();
+                }
+                if let (Some(c), Some(tid)) = (work.as_mut(), trace_id.as_ref()) {
+                    c.register_repetition(q, run_idx, tid.clone());
+                }
+            },
+        )
+        .await;
+        if let Some(win) = hw_win.as_mut() {
+            if cancel.is_cancelled() {
+                hw_cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            win.disable();
+        }
+        let hw_succeeded = match outcome {
+            TimedOutcome::Completed {
+                elapsed_secs,
+                result: Ok((schema, batches)),
+            } => {
+                let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                if let Some(prev) = timing.rows
+                    && prev != row_count
+                {
+                    let run = run_idx + 1;
+                    let msg = format!(
+                        "row count changed across runs: run 1 had {prev}, run {run} had {row_count}"
+                    );
+                    timing.record_failed_run(msg, trace_id, false);
+                    false
+                } else {
+                    timing.rows.get_or_insert(row_count);
+                    timing.run_rows.push(if verify {
+                        timing.sample_col_names.get_or_insert_with(|| {
+                            schema.fields().iter().map(|f| f.name().clone()).collect()
+                        });
+                        Some(canonical_rows(&batches)?)
+                    } else {
+                        None
+                    });
+                    timing.run_secs.push(Some(elapsed_secs));
+                    timing.run_trace_ids.push(trace_id);
+                    timing.run_cancelled.push(false);
+                    timing.run_errors.push(None);
+                    true
+                }
+            }
+            other => {
+                let (msg, reason, cancelled) = match other {
+                    TimedOutcome::Completed { result: Err(e), .. } => {
+                        let m = e.to_string();
+                        (m.clone(), format!("query failed: {m}"), false)
+                    }
+                    _ => ("query cancelled".into(), "query cancelled".into(), true),
+                };
+                if let Some(c) = work.as_mut() {
+                    c.register_not_applicable_with_trace(q, run_idx, trace_id.clone(), reason);
+                }
+                timing.record_failed_run(msg, trace_id, cancelled);
+                false
+            }
+        };
+        if let Some(win) = hw_win {
+            win.finish(hw_succeeded, None);
+        }
+        Ok(())
     }
 
     /// Cross-checks executed query results against local DataFusion reading the

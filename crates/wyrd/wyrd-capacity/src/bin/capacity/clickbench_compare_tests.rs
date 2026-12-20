@@ -54,22 +54,7 @@ fn build_official_result_via_producer(
             sample_col_names: None,
         })
         .collect();
-    let repetitions: Vec<RepetitionManifestEntry> = timings
-        .iter()
-        .flat_map(|t| {
-            t.run_secs
-                .iter()
-                .enumerate()
-                .map(|(idx, &elapsed_secs)| RepetitionManifestEntry {
-                    query_id: t.query_id,
-                    repetition: idx + 1,
-                    trace_id: None,
-                    elapsed_secs,
-                    cancelled: false,
-                    error: None,
-                })
-        })
-        .collect();
+    let repetitions = crate::clickbench::ClickBenchRunner::manifest_repetitions(&timings);
     let load = LoadMetrics {
         load_time_secs: 12.5,
         rows_loaded: 1_000_000,

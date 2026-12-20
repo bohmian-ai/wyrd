@@ -150,7 +150,7 @@ fn verify_countwalk_and_scalar_agg_contract(pool: &Arc<dyn MemoryPool>) {
         FrontCostFacts::reference(),
     )
     .expect("front plan");
-    let mut front_buf = vec![0_u64; 1024];
+    let mut front_buf = vec![0_u64; 1025];
     let mut front = FrontLight::try_open(&mut front_buf, plan).expect("front open");
     let mut t1_buf = vec![0_u64; 16 * 1024];
     let mut t1 = T1::try_open(

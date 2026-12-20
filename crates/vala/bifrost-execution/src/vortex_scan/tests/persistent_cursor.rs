@@ -817,7 +817,7 @@ async fn reset_1b_fused_cursor_operators() -> Result<(), Box<dyn std::error::Err
             "77142,77143,77143,77143,77143".to_owned(),
         ),
         (
-            "SELECT s FROM t ORDER BY s LIMIT 3",
+            "SELECT s FROM t WHERE k <> 3 ORDER BY s LIMIT 3",
             "VortexTopKScanExec",
             ["file-0-0"; 3].join(","),
         ),

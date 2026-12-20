@@ -496,3 +496,342 @@ async fn q25_whole_dict_repeated_execution_reports_single_run_counts() {
     );
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Test [`object_store::ObjectStore`] wrapper recording per-path payload read
+/// calls and byte counts across `get_opts` (non-`head`) and `get_ranges`.
+#[derive(Debug)]
+struct RecordingReadStore {
+    inner: Arc<dyn object_store::ObjectStore>,
+    reads: std::sync::Mutex<std::collections::HashMap<String, (usize, usize)>>,
+}
+
+impl RecordingReadStore {
+    /// Wraps `inner` with empty per-path read counters.
+    fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
+        Self {
+            inner,
+            reads: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Clears all accumulated per-path read counters.
+    fn reset(&self) {
+        self.reads.lock().expect("reads lock").clear();
+    }
+
+    /// Returns `(call_count, byte_count)` recorded for `path`.
+    fn reads_for(&self, path: &str) -> (usize, usize) {
+        self.reads
+            .lock()
+            .expect("reads lock")
+            .get(path)
+            .copied()
+            .unwrap_or((0, 0))
+    }
+
+    /// Records `bytes` read by one call targeting `location`.
+    fn record(&self, location: &object_store::path::Path, bytes: u64) {
+        let mut map = self.reads.lock().expect("reads lock");
+        let entry = map.entry(location.as_ref().to_owned()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry
+            .1
+            .saturating_add(usize::try_from(bytes).unwrap_or(usize::MAX));
+    }
+}
+
+impl std::fmt::Display for RecordingReadStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RecordingReadStore")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for RecordingReadStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let is_head = options.head;
+        let res = self.inner.get_opts(location, options).await?;
+        if !is_head {
+            self.record(location, res.range.end.saturating_sub(res.range.start));
+        }
+        Ok(res)
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        let out = self.inner.get_ranges(location, ranges).await?;
+        let bytes = ranges.iter().fold(0_u64, |acc, r| {
+            acc.saturating_add(r.end.saturating_sub(r.start))
+        });
+        self.record(location, bytes);
+        Ok(out)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        offset: &object_store::path::Path,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Runs one cold-store `whole_dict_heads` query over two disjoint zoned
+/// dictionary files, asserting the pruned file incurs zero dictionary-value
+/// object-store reads after schedule construction while the surviving file
+/// serves the exact winners from cold storage.
+///
+/// # Panics
+///
+/// Panics if zone pruning, handle retention, admission, read counts, winners,
+/// or memory settlement fail.
+async fn assert_pruned_file_cold_run(
+    inner: &Arc<dyn object_store::ObjectStore>,
+    schema: &SchemaRef,
+    pool: &Arc<dyn MemoryPool>,
+    sql: &str,
+    (winner_path, pruned_path): (&str, &str),
+    want_winners: &[&str],
+) {
+    let cold_session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let recorder = Arc::new(RecordingReadStore::new(Arc::clone(inner)));
+    let store: Arc<dyn object_store::ObjectStore> = Arc::clone(&recorder) as _;
+    let ctx = register_zoned_vortex_table_ctx(
+        cold_session,
+        Arc::clone(&store),
+        Arc::clone(schema),
+        "memory://cold/",
+        "memory://cold/pruned/",
+        Some(Arc::clone(pool)),
+    );
+    let plan = Q25Fix::fuse(&ctx, sql).await;
+    let exec = find_top_k_exec(&plan).expect("top-k exec");
+    let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
+    let rm = TopKRunMetrics::new(&metrics);
+    let mut sc = build_top_k_schedule(&exec.spec, &store, pool, 1, &rm, &cancel)
+        .await
+        .expect("schedule")
+        .expect("nonempty schedule");
+    assert_eq!(sc.unique_files.len(), 2);
+    assert!(
+        sc.opened_files.iter().all(Option::is_some),
+        "both file handles must be retained to exercise the pruned-handle bug"
+    );
+    assert!(!sc.scheduled_morsels.is_empty());
+    for morsel in &sc.scheduled_morsels {
+        let loc = sc.unique_files[morsel.file_idx as usize]
+            .object_meta
+            .location
+            .as_ref();
+        assert_eq!(
+            loc, winner_path,
+            "pruned file must have 0 surviving morsels for {sql}"
+        );
+    }
+
+    recorder.reset();
+    let retained = whole_dict_heads::try_execute_whole_dict_heads(
+        &exec.spec,
+        &mut sc,
+        (pool, 1, &cancel),
+        &rm,
+    )
+    .await
+    .expect("whole_dict ok")
+    .expect("whole_dict admitted");
+    let batch = concat_batches(schema, &retained.into_batches()).expect("concat");
+    let got: Vec<&str> = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("utf8 output")
+        .iter()
+        .map(|opt| opt.expect("non-null winner"))
+        .collect();
+    assert_eq!(got, want_winners, "{sql}");
+    assert_eq!(
+        recorder.reads_for(pruned_path),
+        (0, 0),
+        "fully zone-pruned file {pruned_path} must incur 0 cold reads for {sql}"
+    );
+    let (winner_calls, winner_bytes) = recorder.reads_for(winner_path);
+    assert!(
+        winner_calls > 0 && winner_bytes > 0,
+        "surviving file {winner_path} must serve cold reads for {sql}"
+    );
+    assert_q25_work(
+        exec.spec.head_work.whole_snapshot(),
+        (1, 1, 1, 20, want_winners.len()),
+    );
+    drop((batch, sc));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Writes one `Zoned(DictLayout)` file with exact `Max`/`Min`/`NullCount` zone
+/// stats and `all_values_referenced = true` so `ZonedMorselExpander` can
+/// genuinely zone-prune disjoint string files in both `ASC` and `DESC` orders.
+///
+/// # Panics
+///
+/// Panics if writing or verifying the dictionary file fails.
+async fn write_prunable_dict_file(fx: &Q25Fix, path: &str, values: &[&str], codes: Vec<u32>) {
+    use vortex::array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
+    use vortex::array::aggregate_fn::{
+        AggregateFnRef, AggregateFnVTableExt as _, EmptyOptions, NumericalAggregateOpts,
+    };
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+    use vortex::layout::layouts::struct_::writer::StructStrategy;
+    use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+
+    let rows: Vec<&str> = codes.iter().map(|&c| values[c as usize]).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&fx.schema),
+        vec![Arc::new(StringArray::from(rows))],
+    )
+    .expect("batch");
+    let row_count = batch.num_rows();
+    let agg_fns: Arc<[AggregateFnRef]> = Arc::from([
+        Max.bind(NumericalAggregateOpts::skip_nans()),
+        Min.bind(NumericalAggregateOpts::skip_nans()),
+        NullCount.bind(EmptyOptions),
+    ]);
+    let dict = whole_dict_heads::ExplicitDictStrategy {
+        values: values.iter().map(|&s| s.to_owned()).collect(),
+        codes: Some(codes),
+        constant: None,
+        all_values_referenced: true,
+    };
+    let zoned = ZonedStrategy::new(
+        dict,
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions {
+            block_size: std::num::NonZeroUsize::new(row_count).expect("nonzero"),
+            aggregate_fns: Some(agg_fns),
+            ..Default::default()
+        },
+    );
+    let strategy = Arc::new(StructStrategy::new(
+        Arc::new(FlatLayoutStrategy::default()),
+        Arc::new(zoned),
+    ));
+    write_zoned_vortex_batch(&fx.s, &fx.store, path, &batch, Some(strategy)).await;
+    assert!(fx.all_ref(path).await);
+}
+
+/// Regression for `FIND-CONTROL-S1-1`: verifies `whole_dict_heads` skips fully
+/// zone-pruned files so cold dictionary values are never fetched from the
+/// losing file on `ASC LIMIT 3`, with `DESC LIMIT 3` as the positive control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q25_whole_dict_skips_fully_pruned_files_without_cold_value_reads() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "SearchPhrase",
+        DataType::Utf8,
+        true,
+    )]));
+    let s = crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(64 << 20),
+    );
+    let fx = Q25Fix::new(&s, &schema, &pool);
+    // Make each file's dictionary values segment exceed Vortex's initial
+    // footer suffix read (MAX_POSTSCRIPT_SIZE + EOF_SIZE) so dictionary values
+    // remain genuinely cold after `build_top_k_schedule`.
+    let pad = "x".repeat(20_000);
+    let low_owned: Vec<String> = ["aaa", "aab", "aba", "abb", "bbb"]
+        .into_iter()
+        .map(|p| format!("{p}-{pad}"))
+        .collect();
+    let low_vals: Vec<&str> = low_owned.iter().map(String::as_str).collect();
+    let mut low_codes = vec![0_u32, 1, 2, 3];
+    low_codes.extend(std::iter::repeat_n(4_u32, 16));
+    let high_owned: Vec<String> = ["yyy", "yyz", "yzy", "yzz", "zzz"]
+        .into_iter()
+        .map(|p| format!("{p}-{pad}"))
+        .collect();
+    let high_vals: Vec<&str> = high_owned.iter().map(String::as_str).collect();
+    let mut high_codes = vec![0_u32; 16];
+    high_codes.extend([1_u32, 2, 3, 4]);
+    write_prunable_dict_file(&fx, "pruned/p0.vortex", &low_vals, low_codes).await;
+    write_prunable_dict_file(&fx, "pruned/p1.vortex", &high_vals, high_codes).await;
+
+    assert_pruned_file_cold_run(
+        &fx.store,
+        &schema,
+        &pool,
+        r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" ASC LIMIT 3"#,
+        ("pruned/p0.vortex", "pruned/p1.vortex"),
+        &low_vals[..3],
+    )
+    .await;
+    let desc_want = [high_vals[4], high_vals[3], high_vals[2]];
+    assert_pruned_file_cold_run(
+        &fx.store,
+        &schema,
+        &pool,
+        r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" DESC LIMIT 3"#,
+        ("pruned/p1.vortex", "pruned/p0.vortex"),
+        &desc_want,
+    )
+    .await;
+}

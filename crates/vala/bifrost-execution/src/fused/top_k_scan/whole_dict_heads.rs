@@ -238,16 +238,146 @@ fn validate_topk_slice(
     true
 }
 
-/// Inspects only the already-opened file handles in `schedule.opened_files`,
-/// returning proven [`WholeDictPart`]s or `Ok(None)` immediately if any handle
-/// is unavailable or fails whole-dictionary coverage proof.
+/// Coverage state of one original file inside `schedule.scheduled_morsels`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileScheduleState {
+    /// Zero surviving morsels (fully pruned): never inspect or read.
+    Pruned,
+    /// At least one surviving morsel covers the entire file.
+    Full,
+    /// Surviving morsels carry `VortexAccessPlan::row_ranges()` requiring union check.
+    RowRanges,
+    /// Surviving morsels carry a selection that cannot prove full-file coverage.
+    Partial,
+}
+
+/// One surviving row-range span `(file_idx, start, end)` used for multi-morsel
+/// full-file coverage checks.
+type ScheduledRowSpan = (u32, u64, u64);
+
+/// Classifies each original file in `schedule.unique_files` by its surviving
+/// morsels in `schedule.scheduled_morsels` and collects sorted
+/// [`ScheduledRowSpan`] entries only for files needing a multi-morsel row-range
+/// union check.
 ///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if reserving schedule-state
+/// or span-check scratch memory fails.
+fn classify_scheduled_files(
+    schedule: &TopKSchedule,
+    state_res: &mut FusedReservation,
+    ranges_res: &mut FusedReservation,
+) -> DataFusionResult<(Vec<FileScheduleState>, Vec<ScheduledRowSpan>)> {
+    let file_count = schedule.unique_files.len();
+    let mut file_states = Vec::new();
+    state_res.try_grow_to(file_count.saturating_mul(size_of::<FileScheduleState>()))?;
+    file_states.reserve_exact(file_count);
+    file_states.resize(file_count, FileScheduleState::Pruned);
+    state_res.sync_exact(
+        file_states
+            .capacity()
+            .saturating_mul(size_of::<FileScheduleState>()),
+    )?;
+    let mut need_range_union = false;
+    for morsel in &schedule.scheduled_morsels {
+        let idx = morsel.file_idx as usize;
+        let Some(state) = file_states.get_mut(idx) else {
+            continue;
+        };
+        if *state == FileScheduleState::Full {
+            continue;
+        }
+        let Some(plan) = morsel.file.extensions.get::<VortexAccessPlan>() else {
+            *state = FileScheduleState::Full;
+            continue;
+        };
+        if let Some(row_ranges) = plan.row_ranges() {
+            let covers_file = schedule
+                .opened_files
+                .get(idx)
+                .and_then(Option::as_ref)
+                .is_some_and(|vxf| {
+                    row_ranges.len() == 1
+                        && row_ranges[0].start == 0
+                        && row_ranges[0].end >= vxf.row_count()
+                });
+            if covers_file {
+                *state = FileScheduleState::Full;
+            } else if *state == FileScheduleState::Pruned {
+                *state = FileScheduleState::RowRanges;
+                need_range_union = true;
+            }
+        } else if matches!(
+            plan.selection(),
+            Some(vortex::scan::selection::Selection::All)
+        ) {
+            *state = FileScheduleState::Full;
+        } else {
+            *state = FileScheduleState::Partial;
+        }
+    }
+    let mut range_spans: Vec<(u32, u64, u64)> = Vec::new();
+    if need_range_union {
+        let mut total_ranges = 0_usize;
+        for morsel in &schedule.scheduled_morsels {
+            if file_states.get(morsel.file_idx as usize) != Some(&FileScheduleState::RowRanges) {
+                continue;
+            }
+            if let Some(row_ranges) = morsel
+                .file
+                .extensions
+                .get::<VortexAccessPlan>()
+                .and_then(VortexAccessPlan::row_ranges)
+            {
+                total_ranges = total_ranges.saturating_add(row_ranges.len());
+            }
+        }
+        if total_ranges > 0 {
+            ranges_res.try_grow_to(total_ranges.saturating_mul(size_of::<(u32, u64, u64)>()))?;
+            range_spans.reserve_exact(total_ranges);
+            ranges_res.sync_exact(range_spans.capacity().saturating_mul(size_of::<(
+                u32,
+                u64,
+                u64,
+            )>()))?;
+            for morsel in &schedule.scheduled_morsels {
+                if file_states.get(morsel.file_idx as usize) != Some(&FileScheduleState::RowRanges)
+                {
+                    continue;
+                }
+                if let Some(row_ranges) = morsel
+                    .file
+                    .extensions
+                    .get::<VortexAccessPlan>()
+                    .and_then(VortexAccessPlan::row_ranges)
+                {
+                    for r in row_ranges {
+                        if r.start < r.end {
+                            range_spans.push((morsel.file_idx, r.start, r.end));
+                        }
+                    }
+                }
+            }
+            range_spans.sort_unstable();
+        }
+    }
+    Ok((file_states, range_spans))
+}
+
+/// Inspects only the already-opened file handles in `schedule.opened_files`
+/// whose `file_idx` has surviving morsels covering the full file in
+/// `schedule.scheduled_morsels`, returning proven [`WholeDictPart`]s or
+/// `Ok(None)` immediately if any surviving handle is unavailable, partially
+/// pruned, or fails whole-dictionary coverage proof.
+///
+/// Fully pruned files (zero surviving morsels) are never inspected or read.
 /// Issues zero object-store opens.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError`] on cancellation or memory-pool exhaustion while
-/// reserving `parts` capacity.
+/// reserving schedule-state, range-check, or `parts` capacity.
 fn inspect_opened_files(
     spec: &TopKScanSpec,
     schedule: &TopKSchedule,
@@ -259,21 +389,53 @@ fn inspect_opened_files(
         spec.narrow_types[spec.sort_narrow_indices[0]],
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     );
+    let mut state_res = FusedReservation::new("VortexTopKScanExec[whole_dict_schedule]", pool);
+    let mut ranges_res = FusedReservation::new("VortexTopKScanExec[whole_dict_ranges]", pool);
+    let (file_states, range_spans) =
+        classify_scheduled_files(schedule, &mut state_res, &mut ranges_res)?;
     let mut parts = Vec::new();
     let mut opened_rows = 0_usize;
     let mut scratch_slices = Vec::new();
     let mut scratch_res = FusedReservation::new("VortexTopKScanExec[whole_dict_scratch]", pool);
+    let mut span_cursor = 0_usize;
     for (idx, _file) in schedule.unique_files.iter().enumerate() {
         check_cancelled(Some(cancel))?;
-        if u32::try_from(idx).is_err() {
-            return Ok(None);
+        let state = file_states[idx];
+        if state == FileScheduleState::Pruned {
+            continue;
         }
+        let Ok(file_idx_u32) = u32::try_from(idx) else {
+            return Ok(None);
+        };
         let Some(vxf) = &schedule.opened_files[idx] else {
             return Ok(None);
         };
         let file_rows = vxf.row_count();
         if file_rows == 0 {
             continue;
+        }
+        match state {
+            FileScheduleState::Pruned => continue,
+            FileScheduleState::Full => {}
+            FileScheduleState::Partial => return Ok(None),
+            FileScheduleState::RowRanges => {
+                while span_cursor < range_spans.len() && range_spans[span_cursor].0 < file_idx_u32 {
+                    span_cursor += 1;
+                }
+                let mut covered_end = 0_u64;
+                while span_cursor < range_spans.len() && range_spans[span_cursor].0 == file_idx_u32
+                {
+                    let (_, start, end) = range_spans[span_cursor];
+                    span_cursor += 1;
+                    if start > covered_end {
+                        return Ok(None);
+                    }
+                    covered_end = covered_end.max(end);
+                }
+                if covered_end < file_rows {
+                    return Ok(None);
+                }
+            }
         }
         scratch_slices.clear();
         if !collect_column_full_dict_slices(
@@ -304,8 +466,14 @@ fn inspect_opened_files(
         parts_res.sync_exact(parts.capacity().saturating_mul(size_of::<WholeDictPart>()))?;
         opened_rows = opened_rows.saturating_add(usize::try_from(file_rows).unwrap_or(usize::MAX));
     }
-    drop(scratch_slices);
-    drop(scratch_res);
+    drop((
+        scratch_slices,
+        scratch_res,
+        range_spans,
+        ranges_res,
+        file_states,
+        state_res,
+    ));
     Ok(Some((parts, opened_rows)))
 }
 

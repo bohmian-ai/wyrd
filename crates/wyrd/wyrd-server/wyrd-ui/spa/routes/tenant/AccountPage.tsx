@@ -457,7 +457,9 @@ export default function AccountPage({ controller }: { controller: SessionControl
                   {keys.credentials.map((key) => (
                     <tr key={key.id}>
                       <td className={TD}>
-                        <div className="font-medium text-[var(--text)]">{key.name ?? '—'}</div>
+                        <div data-testid="credential-name" className="font-medium text-[var(--text)]">
+                          {key.name ?? '—'}
+                        </div>
                         <div title={key.prefix} className={cn(MONO, 'max-w-[220px] truncate text-[11px] text-[var(--muted)]')}>
                           {key.prefix}
                         </div>

@@ -1323,6 +1323,54 @@ async fn seed_account_tenant(
     } else {
         Value::Null
     };
+    let expired_reset_code = if seed_expired_invitation {
+        let reset_user = post(
+            server,
+            &token,
+            &format!("/v1/tenants/{slug}/principals/users"),
+            json!({
+                "username": format!("expired-reset-{service}"),
+                "password": BOARD_HUMAN_PASSWORD,
+                "assignments": [{ "role": "viewer", "scope": "all" }],
+            }),
+        )
+        .await;
+        let reset_uid = uuid::Uuid::parse_str(
+            reset_user["principal_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no principal_id in {reset_user}")),
+        )
+        .expect("reset user uuid");
+        let issued_reset = post(
+            server,
+            &token,
+            &format!("/v1/tenants/{slug}/principals/users/{reset_uid}/password-reset"),
+            json!({}),
+        )
+        .await;
+        let reset_code = issued_reset["reset_code"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no reset_code in {issued_reset}"))
+            .to_owned();
+        let mut reset_conn = srv
+            .tenant_conn_for(tenant)
+            .await
+            .expect("reset tenant conn");
+        sqlx::query(
+            "UPDATE wyrd.auth_password_resets \
+                SET created_at = created_at - interval '2 hours', \
+                    expires_at = expires_at - interval '2 hours' \
+              WHERE user_id = $1",
+        )
+        .bind(reset_uid)
+        .execute(&mut **reset_conn.transaction())
+        .await
+        .expect("backdate password reset");
+        reset_conn.commit().await.expect("commit expired reset");
+        json!(reset_code)
+    } else {
+        Value::Null
+    };
     json!({
         "key": slug,
         "service": service,
@@ -1334,6 +1382,7 @@ async fn seed_account_tenant(
         "seededCredentialNames": seeded_names,
         "revokedCredentialId": revoked_id,
         "expiredInvitationCode": expired_invitation_code,
+        "expiredResetCode": expired_reset_code,
     })
 }
 
@@ -1553,10 +1602,84 @@ async fn board_ui_journey() {
                 .rsplit_once(':')
                 .expect("WYRD_TEST_MAILPIT_SMTP is host:port");
             let port: u16 = port.parse().expect("mailpit SMTP port is u16");
+            // Configure Mailpit relay upfront and seed 21 workspaces sharing one verified
+            // contact address so discovery continuation recovery exercises real server pagination.
+            let mail_http = reqwest::Client::new();
+            let mail_cfg = mail_http
+                .put(format!("{server}/platform/mail"))
+                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+                .json(&json!({
+                    "host": host,
+                    "port": port,
+                    "tls": "none",
+                    "sender": "onboarding@wyrd.test",
+                }))
+                .send()
+                .await
+                .expect("configure mail relay");
+            assert!(
+                mail_cfg.status().is_success(),
+                "configure mail relay: {}",
+                mail_cfg.status()
+            );
+            let pager_email = "pager@example.test";
+            let pager_slugs: Vec<String> = (0..21).map(|n| format!("disc-{n:02}")).collect();
+            for slug in &pager_slugs {
+                let created = mail_http
+                    .post(format!("{server}/platform/tenants"))
+                    .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+                    .json(&json!({
+                        "slug": slug,
+                        "display_name": format!("Discovery {slug}"),
+                        "human_admin": { "username": "admin", "password": BOARD_HUMAN_PASSWORD },
+                    }))
+                    .send()
+                    .await
+                    .expect("create discovery pager tenant");
+                assert!(
+                    created.status().is_success(),
+                    "create {slug}: {}",
+                    created.status()
+                );
+            }
+            let superuser = srv
+                .pg_fixture()
+                .superuser_pool()
+                .expect("superuser pool opens");
+            sqlx::query(
+                "INSERT INTO wyrd.auth_user_contacts (data_tenant_id, user_id, address) \
+                 SELECT u.data_tenant_id, u.id, $1 \
+                   FROM wyrd.auth_users u JOIN platform.tenants t USING (data_tenant_id) \
+                  WHERE t.slug LIKE 'disc-%'",
+            )
+            .bind(pager_email)
+            .execute(&superuser)
+            .await
+            .expect("seed discovery pager contacts");
+            let mut synced = 0_i64;
+            for _ in 0..100 {
+                synced = sqlx::query_scalar("SELECT count(*) FROM platform.workspace_directory")
+                    .fetch_one(&superuser)
+                    .await
+                    .expect("count workspace_directory");
+                if synced >= 21 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(
+                synced >= 21,
+                "expected >=21 synced workspace_directory rows, got {synced}"
+            );
             fixture["mail"] = json!({
                 "host": host,
                 "port": port,
                 "api": api,
+            });
+            fixture["discoveryPager"] = json!({
+                "email": pager_email,
+                "expectedPage1": &pager_slugs[..20],
+                "expectedPage2": &pager_slugs[20..],
             });
         }
         if let Some((kc, dex)) = sso_env {

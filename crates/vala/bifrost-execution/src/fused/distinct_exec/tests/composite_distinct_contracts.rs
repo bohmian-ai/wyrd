@@ -1189,6 +1189,7 @@ async fn q11_identity_pairs_match_datafusion_under_collisions_and_refuse() -> Te
     let reference = ref_ctx.sql(sql).await?.collect().await?;
     let want = arrow::util::pretty::pretty_format_batches(&reference)?.to_string();
     assert_eq!(ref_pool.reserved(), 0);
+    let rep_before = crate::engine::probe::q11_pair_kernel_blocks(false);
     for (width, forced) in [(1, None), (4, None), (4, Some(0x1357_2468_ABCD_EF01))] {
         let (ctx, pool) = hits(width, 128 << 20);
         let plan = fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
@@ -1204,6 +1205,10 @@ async fn q11_identity_pairs_match_datafusion_under_collisions_and_refuse() -> Te
         assert_eq!(hits > 0, forced.is_some(), "width={width}");
         assert_eq!(pool.reserved(), 0);
     }
+    assert!(
+        crate::engine::probe::q11_pair_kernel_blocks(false) > rep_before,
+        "Q11 identity pairs must execute PairRep kernel"
+    );
     let (ctx, pool) = hits(4, 16 << 10);
     let plan = fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
     let refused = collect(plan, ctx.task_ctx()).await;
@@ -1216,4 +1221,249 @@ async fn q11_identity_pairs_match_datafusion_under_collisions_and_refuse() -> Te
     );
     assert_eq!(pool.reserved(), 0);
     Ok(())
+}
+
+/// Captured per-event route counts from `distinct_tile_work`.
+type CapturedTileWork = (Option<&'static str>, [u64; 5]);
+
+/// Span-name table and per-thread active span stack for [`TileWorkCapture`].
+type SpanTable = (
+    Vec<&'static str>,
+    std::collections::HashMap<std::thread::ThreadId, Vec<usize>>,
+);
+
+/// Zero-dep tracing subscriber capturing `distinct_tile_work` summaries paired
+/// with the active thread's span name.
+#[derive(Default)]
+struct TileWorkCapture {
+    spans: std::sync::Mutex<SpanTable>,
+    events: std::sync::Mutex<Vec<CapturedTileWork>>,
+}
+
+impl TileWorkCapture {
+    /// Returns captured `(span_name, [global_int, grouped_int, dict_pair, generic, sep_riders])`.
+    fn take(&self) -> Vec<CapturedTileWork> {
+        std::mem::take(
+            &mut *self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+impl tracing::Subscriber for TileWorkCapture {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.target() == "bifrost_execution::distinct_tile_work" || meta.is_span()
+    }
+    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        let mut s = self
+            .spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.0.push(attrs.metadata().name());
+        tracing::span::Id::from_u64(s.0.len() as u64)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, id: &tracing::span::Id) {
+        let idx = usize::try_from(id.into_u64() - 1).expect("span id");
+        self.spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .entry(std::thread::current().id())
+            .or_default()
+            .push(idx);
+    }
+    fn exit(&self, _: &tracing::span::Id) {
+        let mut s = self
+            .spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(stack) = s.1.get_mut(&std::thread::current().id()) {
+            let _ = stack.pop();
+        }
+    }
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields([u64; 5]);
+        impl tracing::field::Visit for Fields {
+            fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
+                match f.name() {
+                    "global_integer_rows" => self.0[0] = v,
+                    "grouped_integer_rows" => self.0[1] = v,
+                    "dictionary_pair_rows" => self.0[2] = v,
+                    "generic_rows" => self.0[3] = v,
+                    "separated_rider_rows" => self.0[4] = v,
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        if event.metadata().target() != "bifrost_execution::distinct_tile_work" {
+            return;
+        }
+        let mut f = Fields([0; 5]);
+        event.record(&mut f);
+        let span = {
+            let st = self
+                .spans
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.1.get(&std::thread::current().id())
+                .and_then(|stack| stack.last().and_then(|&i| st.0.get(i).copied()))
+        };
+        self.events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((span, f.0));
+    }
+}
+
+/// Runs the integer-grouped prepared Vortex tile fixture (separated riders
+/// enabled) through [`super::EngineIngestWorker`] with zero leaked memory.
+///
+/// # Panics
+///
+/// Panics if fixture setup, ingestion, finish, or memory settlement fails.
+fn run_tile_work_fixture(worker_idx: usize) -> (usize, bool) {
+    use vortex::array::VortexSessionExecute as _;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let vx = vortex::session::VortexSession::empty();
+    let mut ctx = vx.create_execution_ctx();
+    let (arr, _) = super::build_and_verify_prepared_struct_fixture();
+    let mut spec = super::make_prepared_tile_distinct_spec();
+    spec.group_cols = vec![(1, DataType::Int64)];
+    spec.distincts[0] = super::DistinctColSpec {
+        col_idx: 0,
+        data_type: DataType::Utf8,
+        val_kind: super::DistinctValKind::Bytes,
+    };
+    let layout = Arc::new(
+        super::DistinctEngineLayout::try_new_with_rider_mode(&spec, None, true, true).expect("lay"),
+    );
+    let tok = tokio_util::sync::CancellationToken::new();
+    let mut w = super::EngineIngestWorker::try_new(layout, worker_idx, 16, 1_500, 1, &pool, tok)
+        .expect("w");
+    w.consume_vortex_chunk(arr.into_array(), &vx, &mut ctx)
+        .expect("chunk");
+    let res = w.finish().expect("finish");
+    let out = (res.input_rows, res.group_riders.is_some());
+    drop(res);
+    assert_eq!(pool.reserved(), 0);
+    out
+}
+
+/// Work diagnostics off emits zero `distinct_tile_work` events.
+///
+/// # Panics
+///
+/// Panics if any summary event is emitted while diagnostics are disabled.
+#[test]
+fn distinct_tile_work_disabled_emits_no_summary() {
+    let _off = crate::diagnostics::lock_work_diagnostics_off_for_test();
+    let cap = Arc::new(TileWorkCapture::default());
+    tracing::subscriber::with_default(Arc::clone(&cap), || {
+        let _ = run_tile_work_fixture(0);
+    });
+    assert!(cap.take().is_empty());
+}
+
+/// Work diagnostics on asserts individual route counts, separated riders, and
+/// thread-keyed span attribution across `req_a` and `req_b`.
+///
+/// # Panics
+///
+/// Panics if route counts diverge, riders are absent/double-counted, or spans mix.
+#[tokio::test]
+async fn distinct_tile_work_conserves_routes_and_separates_riders() {
+    let _on = crate::diagnostics::enable_work_diagnostics_for_test().await;
+    let cap = Arc::new(TileWorkCapture::default());
+    tracing::subscriber::with_default(Arc::clone(&cap), || {
+        for (idx, span) in [
+            (0, tracing::info_span!("req_a")),
+            (1, tracing::info_span!("req_b")),
+        ] {
+            let (rows, has_riders) = span.in_scope(|| run_tile_work_fixture(idx));
+            assert!(has_riders && rows == 1_500);
+        }
+    });
+    let events = cap.take();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].0, Some("req_a"));
+    assert_eq!(events[1].0, Some("req_b"));
+    for (_, [gi, gr, dp, ge, sr]) in events {
+        assert_eq!((gi, gr, dp, ge, sr), (0, 0, 1_500, 0, 1_500));
+    }
+}
+
+/// Multi-file Vortex parity covering repeated pairs across files, NULL groups
+/// and arguments, low/high cardinality, mixed `SUM`/`AVG`/`COUNT(*)` riders
+/// across widths 1 and 4, and tight-pool refusal.
+///
+/// # Panics
+///
+/// Panics if fused output diverges from DataFusion or reservations leak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn distinct_multi_file_nulls_cardinality_and_refusal_match_datafusion() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Utf8, true),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("val", DataType::Int64, true),
+    ]));
+    for f in 0_usize..3 {
+        let rows = 600_usize;
+        let grp = StringArray::from_iter((0..rows).map(|i| match i % 7 {
+            0 => None,
+            1..=3 => Some(format!("low_{}", i % 2)),
+            _ => Some(format!("hi_{}", (i + f) % 90)),
+        }));
+        let uid = Int64Array::from_iter(
+            (0..rows)
+                .map(|i| (i % 11 != 0).then_some(i64::try_from((i + f * 3) % 25).unwrap_or(0))),
+        );
+        let val = Int64Array::from_iter(
+            (0..rows).map(|i| (i % 13 != 0).then_some(i64::try_from((i % 17) + 1).unwrap_or(0))),
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(grp), Arc::new(uid), Arc::new(val)],
+        )
+        .expect("batch");
+        super::write_vortex_batch_to_store(&store, &session, &format!("mf/p-{f}.vortex"), &batch)
+            .await;
+    }
+    let sql = "SELECT grp, COUNT(DISTINCT uid) AS d, SUM(val) AS s, AVG(val) AS a, COUNT(*) AS c \
+               FROM t GROUP BY grp ORDER BY grp ASC NULLS LAST";
+    let (u1, u2) = ("memory://mf/", "memory://mf/mf/");
+    let mk = |w, p| {
+        let (st, se, sc) = (Arc::clone(&store), &session, Arc::clone(&schema));
+        super::make_vortex_listing_ctx(st, se, sc, u1, u2, w, p)
+    };
+    for width in [1_usize, 4] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let _ = super::assert_sql_parity(&mk(width, Arc::clone(&pool)), sql, true).await;
+        assert_eq!(pool.reserved(), 0);
+    }
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 10));
+    let ctx = mk(2, Arc::clone(&tight));
+    let base = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await;
+    let err = collect(fuse_vortex_plans(base.expect("plan")), ctx.task_ctx()).await;
+    assert!(
+        matches!(
+            err,
+            Err(datafusion::error::DataFusionError::ResourcesExhausted(_))
+        ),
+        "{err:?}"
+    );
+    assert_eq!(tight.reserved(), 0);
 }

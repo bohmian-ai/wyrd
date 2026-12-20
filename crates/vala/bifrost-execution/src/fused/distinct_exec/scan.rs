@@ -1239,7 +1239,10 @@ impl PreparedDistinctScan {
                 #[cfg(any(test, feature = "test-support"))]
                 probe: scan_probe.clone(),
             };
-            join_set.spawn(worker.run());
+            join_set.spawn(tracing::Instrument::instrument(
+                worker.run(),
+                tracing::Span::current(),
+            ));
         }
         dict_slice_queue
     }

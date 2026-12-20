@@ -63,6 +63,24 @@ fn assert_pipelined_matches_scalar(
     route: (u8, u8, u64, u32),
     block: &[u64],
 ) {
+    assert_pipelined_matches_scalar_mode(desc, cap, full_at, route, block, false);
+}
+
+/// Mode-parameterized differential probe check reusing the single table harness
+/// for both non-dedup shapes and `pure_dedup` `(1,2)..=(4,5)` shapes; returns
+/// the pipelined output table so callers can inspect sentinel folding.
+///
+/// # Panics
+///
+/// Panics when any loop errors, `desc` is unsupported, or loops disagree.
+fn assert_pipelined_matches_scalar_mode(
+    desc: &RecordDesc,
+    cap: usize,
+    full_at: usize,
+    route: (u8, u8, u64, u32),
+    block: &[u64],
+    pure_dedup: bool,
+) -> Vec<u64> {
     let (pbits, depth, sub, used_bits) = route;
     let rw = desc.words();
     let cancel = CancelFlag::new(CancellationToken::new());
@@ -77,7 +95,7 @@ fn assert_pipelined_matches_scalar(
         pbits,
         depth,
         sub,
-        pure_dedup: false,
+        pure_dedup,
         table_len: 0,
         observed_n: 0,
         filled: false,
@@ -98,7 +116,7 @@ fn assert_pipelined_matches_scalar(
         pbits,
         depth,
         sub,
-        pure_dedup: false,
+        pure_dedup,
         table_len: 0,
         observed_n: 0,
         filled: false,
@@ -106,21 +124,20 @@ fn assert_pipelined_matches_scalar(
         ops: 0,
         cand: CountCandidates::none(),
     };
-    let cf_scal = match (desc.key_words, rw) {
-        (2, 4) | (4, 6) | (5, 7) => {
-            fold_count_rep_with(&mut p_scal, block, true).expect("scalar count/rep")
+    let cf_scal = match (pure_dedup, desc.key_words, rw) {
+        (true, 1, 2) => p_scal.visit_block_spec::<1, 2, true>(block),
+        (true, 2, 3) => p_scal.visit_block_spec::<2, 3, true>(block),
+        (true, 3, 4) => p_scal.visit_block_spec::<3, 4, true>(block),
+        (true, 4, 5) => p_scal.visit_block_spec::<4, 5, true>(block),
+        (false, 2, 4) | (false, 4, 6) | (false, 5, 7) => {
+            fold_count_rep_with(&mut p_scal, block, true)
         }
-        (4, 7) => p_scal
-            .visit_block_spec::<4, 7, false>(block)
-            .expect("scalar 4x7"),
-        (5, 6) => p_scal
-            .visit_block_spec::<5, 6, false>(block)
-            .expect("scalar 5x6"),
-        (5, 8) => p_scal
-            .visit_block_spec::<5, 8, false>(block)
-            .expect("scalar 5x8"),
+        (false, 4, 7) => p_scal.visit_block_spec::<4, 7, false>(block),
+        (false, 5, 6) => p_scal.visit_block_spec::<5, 6, false>(block),
+        (false, 5, 8) => p_scal.visit_block_spec::<5, 8, false>(block),
         _ => unreachable!("unexpected test shape"),
-    };
+    }
+    .expect("scalar probe");
 
     assert_eq!(cf_pipe.is_break(), cf_scal.is_break());
     assert_eq!(p_pipe.filled, p_scal.filled);
@@ -144,7 +161,7 @@ fn assert_pipelined_matches_scalar(
         pbits,
         depth,
         sub,
-        pure_dedup: false,
+        pure_dedup,
         table_len: 0,
         observed_n: 0,
         filled: false,
@@ -155,6 +172,7 @@ fn assert_pipelined_matches_scalar(
     let cf_gen = p_gen.visit_block_generic(block).expect("generic probe");
     assert_eq!(cf_pipe.is_break(), cf_gen.is_break());
     assert_eq!(t_pipe, t_gen);
+    t_pipe
 }
 
 #[test]
@@ -2319,4 +2337,137 @@ fn direct_acc_null_flag_group_only_key_skips_route_bits() -> DataFusionResult<()
         assert_eq!(counts, want, "gw={gw}");
     }
     Ok(())
+}
+
+/// Differential `pure_dedup` check reusing [`assert_pipelined_matches_scalar_mode`]
+/// across `(1,2)..=(4,5)` and counts `0,1,R-1,R,R+1,2R-1,2R,2R+1`, covering
+/// collisions, duplicates, zero keys, unit/non-unit sentinels, early saturation,
+/// subdivision depths `0..=2`, dispatch deltas + negative controls, and
+/// mid-collision cancellation.
+///
+/// # Panics
+///
+/// Panics if probing diverges, non-unit sentinels drop, dispatch controls
+/// misfire, or mid-collision cancellation fails.
+#[test]
+fn pure_dedup_pipelined_differential_dispatch_and_cancel() {
+    use std::sync::atomic::Ordering;
+
+    static DEDUP_OBS_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _obs = DEDUP_OBS_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (r, counts) = (PROBE_RING_LEN, [0, 1, 15, 16, 17, 31, 32, 33]);
+    assert_eq!(r, 16);
+    for kw in 1_usize..=4 {
+        let rw = kw + 1;
+        let desc = RecordDesc::try_new(kw, kw, &[SlotKind::Count], Some(0), false).expect("desc");
+        let before = PIPELINED_PURE_DEDUP[kw - 1].load(Ordering::Relaxed);
+        for &n in &counts {
+            let mut block = Vec::with_capacity(n * rw);
+            for i in 0..n as u64 {
+                let k = if i % 5 == 0 { 0 } else { i % 7 };
+                block.extend((0..kw as u64).map(|w| if k == 0 { 0 } else { k + w * 13 }));
+                block.push(if i % 4 == 0 { 3 } else { 1 });
+            }
+            let want_zero: u64 = block
+                .chunks_exact(rw)
+                .filter(|s| s[..kw].iter().all(|&w| w == 0) && s[kw] > 1)
+                .map(|s| s[kw])
+                .sum();
+            for geom in [
+                (64, fill_threshold(64), 0),
+                (64, fill_threshold(64), 64),
+                (16, 6, 64),
+            ] {
+                let rt = (0, 0, 0, geom.2);
+                let t =
+                    assert_pipelined_matches_scalar_mode(&desc, geom.0, geom.1, rt, &block, true);
+                if want_zero > 3 && geom.1 >= 7 {
+                    let z = t
+                        .chunks_exact(rw)
+                        .find(|s| s[kw] != 0 && s[..kw].iter().all(|&w| w == 0));
+                    assert_eq!(
+                        z.expect("zero key")[kw],
+                        want_zero,
+                        "non-unit sentinel kw={kw}"
+                    );
+                }
+            }
+        }
+        assert!(
+            PIPELINED_PURE_DEDUP[kw - 1].load(Ordering::Relaxed) - before >= counts.len() * 3,
+            "kw={kw} must dispatch pipelined"
+        );
+        let mut sub_block = Vec::with_capacity((2 * r + 1) * rw);
+        for i in 0..(2 * r + 1) as u64 {
+            sub_block.extend((0..kw as u64).map(|w| (i % 19).wrapping_add(w * 7)));
+            sub_block.push(if i % 6 == 0 { 2 } else { 1 });
+        }
+        for (depth, sub) in [(0_u8, 0_u64), (1, 1), (2, 7)] {
+            let rt = (2, depth, sub, 2 + 3 * u32::from(depth));
+            let _ = assert_pipelined_matches_scalar_mode(
+                &desc,
+                64,
+                fill_threshold(64),
+                rt,
+                &sub_block,
+                true,
+            );
+        }
+    }
+    let cancel = CancelFlag::new(CancellationToken::new());
+    let wide = pair_desc(1, false).expect("wide");
+    let nd = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("nd");
+    let (bw, bn) = (
+        PIPELINED_PURE_DEDUP[4].load(Ordering::Relaxed),
+        PIPELINED_PURE_DEDUP[0].load(Ordering::Relaxed),
+    );
+    let (mut tw, mut tn) = (vec![0_u64; 16 * wide.words()], vec![0_u64; 32]);
+    let mut pw = fresh_probe(
+        &mut tw,
+        &wide,
+        &cancel,
+        (16, 12, 0),
+        CountCandidates::none(),
+    );
+    pw.pure_dedup = true;
+    let _ = pw.visit_block(&[1, 10, 1, 2, 20, 1]).expect("wide");
+    let mut pn = fresh_probe(&mut tn, &nd, &cancel, (16, 12, 0), CountCandidates::none());
+    let _ = pn.visit_block(&[1, 1, 2, 1]).expect("non-dedup");
+    assert_eq!(
+        (
+            PIPELINED_PURE_DEDUP[4].load(Ordering::Relaxed),
+            PIPELINED_PURE_DEDUP[0].load(Ordering::Relaxed)
+        ),
+        (bw, bn)
+    );
+}
+
+/// Traverses occupied collision slots in `pure_dedup` mode until `ops` hits
+/// [`CANCEL_POLL_INTERVAL`] and verifies typed cancellation mid-chain.
+///
+/// # Panics
+///
+/// Panics if cancellation misses the chain poll or finishes without error.
+#[test]
+fn pure_dedup_cancels_mid_collision_chain() {
+    let nd = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("nd");
+    let tok = CancellationToken::new();
+    tok.cancel();
+    let cf = CancelFlag::new(tok);
+    let collide: Vec<u64> = (0_u64..60).flat_map(|i| [i + 1, 1]).collect();
+    let mut tc = vec![0_u64; 256 * 2];
+    let mut pc = fresh_probe(
+        &mut tc,
+        &nd,
+        &cf,
+        (256, fill_threshold(256), 64),
+        CountCandidates::none(),
+    );
+    (pc.pure_dedup, pc.processed, pc.ops) = (true, 1, 1);
+    let err = pc.visit_block(&collide).expect_err("cancelled");
+    assert_eq!(pc.ops, CANCEL_POLL_INTERVAL);
+    assert!(pc.table_len > 1 && pc.table_len < 60, "stops mid-chain");
+    assert!(err.to_string().contains("query cancelled"), "{err}");
 }

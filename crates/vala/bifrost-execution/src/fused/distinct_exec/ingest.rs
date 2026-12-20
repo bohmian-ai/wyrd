@@ -163,6 +163,86 @@ enum SpanCol {
     Arrow(ArrayRef),
 }
 
+/// Successful tile ingestion route returned by [`ingest_tile_rows`].
+enum TileRoute {
+    /// Global single-column integer fast path.
+    GlobalInteger,
+    /// Grouped integer pair fast path.
+    GroupedInteger,
+    /// Dictionary-encoded group/distinct pair fast path.
+    DictionaryPair,
+    /// Generic row-by-row fallback loop.
+    Generic,
+}
+
+/// Per-worker DISTINCT tile-route counts and timings (work diagnostics only).
+#[derive(Default)]
+struct DistinctTileWork {
+    /// Original input rows completed via [`TileRoute::GlobalInteger`].
+    global_integer_rows: u64,
+    /// Original input rows completed via [`TileRoute::GroupedInteger`].
+    grouped_integer_rows: u64,
+    /// Original input rows completed via [`TileRoute::DictionaryPair`].
+    dictionary_pair_rows: u64,
+    /// Original input rows completed via [`TileRoute::Generic`].
+    generic_rows: u64,
+    /// Input rows whose separated group-local riders were accumulated.
+    separated_rider_rows: u64,
+    /// Elapsed nanoseconds spent decoding prepared columns into tile views.
+    prepared_decode_ns: u64,
+    /// Elapsed nanoseconds spent ingesting decoded tile views into `T1`.
+    pair_ingest_ns: u64,
+}
+
+impl DistinctTileWork {
+    /// Opens attribution state iff [`crate::diagnostics::work_diagnostics_enabled`].
+    fn open() -> Option<Self> {
+        crate::diagnostics::work_diagnostics_enabled().then(Self::default)
+    }
+
+    /// Accumulates one completed tile's route row count and phase timings.
+    fn record_tile(&mut self, route: TileRoute, tile_len: usize, decode_ns: u64, ingest_ns: u64) {
+        let rows = u64::try_from(tile_len).unwrap_or(u64::MAX);
+        let bucket = match route {
+            TileRoute::GlobalInteger => &mut self.global_integer_rows,
+            TileRoute::GroupedInteger => &mut self.grouped_integer_rows,
+            TileRoute::DictionaryPair => &mut self.dictionary_pair_rows,
+            TileRoute::Generic => &mut self.generic_rows,
+        };
+        *bucket = bucket.saturating_add(rows);
+        self.prepared_decode_ns = self.prepared_decode_ns.saturating_add(decode_ns);
+        self.pair_ingest_ns = self.pair_ingest_ns.saturating_add(ingest_ns);
+    }
+
+    /// Emits one structured numeric summary under the current execution span.
+    fn emit(self, worker_idx: usize) {
+        tracing::info!(target: "bifrost_execution::distinct_tile_work", worker_idx, global_integer_rows = self.global_integer_rows, grouped_integer_rows = self.grouped_integer_rows, dictionary_pair_rows = self.dictionary_pair_rows, generic_rows = self.generic_rows, separated_rider_rows = self.separated_rider_rows, prepared_decode_ns = self.prepared_decode_ns, pair_ingest_ns = self.pair_ingest_ns, "distinct tile work");
+    }
+}
+
+/// Returns elapsed nanoseconds since `start`, or `0` when disabled.
+fn elapsed_ns(start: Option<std::time::Instant>) -> u64 {
+    start.map_or(0, |t| {
+        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    })
+}
+
+/// Ingests one tile via [`ingest_tile_rows`] and records route/time when enabled.
+fn ingest_and_record_tile(
+    sink: &mut TileIngestSink<'_>,
+    views: TileViews<'_, '_>,
+    tile_len: usize,
+    t1: &mut T1Writer<'_, '_>,
+    decode_ns: u64,
+) -> DataFusionResult<()> {
+    let start = sink.tile_work.is_some().then(std::time::Instant::now);
+    let route = ingest_tile_rows(sink, views, tile_len, t1)?;
+    if let Some(work) = sink.tile_work.as_mut() {
+        work.record_tile(route, tile_len, decode_ns, elapsed_ns(start));
+    }
+    Ok(())
+}
+
 /// Mutable scratch and sink bundle passed into [`ingest_tile_rows`]
 /// so borrow checking stays disjoint from `col_storages`.
 struct TileIngestSink<'a> {
@@ -191,6 +271,7 @@ struct TileIngestSink<'a> {
     pub(super) emitted_pairs: &'a mut usize,
     pub(super) rider_contributions: &'a mut usize,
     pub(super) full_string_fallback_rows: &'a mut usize,
+    tile_work: &'a mut Option<DistinctTileWork>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) forced_composite_hash: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
@@ -232,6 +313,7 @@ macro_rules! tile_ingest_sink {
             emitted_pairs: &mut $w.emitted_pairs,
             rider_contributions: &mut $w.rider_contributions,
             full_string_fallback_rows: &mut $w.full_string_fallback_rows,
+            tile_work: &mut $w.tile_work,
             #[cfg(any(test, feature = "test-support"))]
             forced_composite_hash: $w.forced_composite_hash,
             #[cfg(any(test, feature = "test-support"))]
@@ -363,6 +445,7 @@ pub(crate) struct EngineIngestWorker {
     pub(crate) hashes_computed: usize,
     pub(crate) generic_decode_spans: usize,
     pub(crate) full_string_fallback_rows: usize,
+    tile_work: Option<DistinctTileWork>,
     #[cfg(any(test, feature = "test-support"))]
     forced_composite_hash: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
@@ -522,10 +605,8 @@ impl EngineIngestWorker {
         let worker_u32 = u32::try_from(worker_idx)
             .map_err(|_| DataFusionError::Execution("worker index exceeds u32".to_owned()))?;
         let col_pos = resolve_col_positions(&layout, &needed_cols)?;
-        let mut scratch_res =
-            FusedReservation::new(format!("DistinctWorkerScratch[{worker_idx}]"), pool);
-        scratch_res.try_grow(WorkerScratch::heap_bytes(&layout, needed_cols.len()))?;
-        let mut scratch = WorkerScratch::try_new(&layout, needed_cols.len())?;
+        let (scratch_res, mut scratch) =
+            WorkerScratch::admit(&layout, needed_cols.len(), worker_idx, pool)?;
         let identity_domains = entry_runs::admits(&layout, pbits)
             && global_text_pair_template(&layout.fold, &mut scratch.pair)
                 == Some(([0, 0, 1, 0], 3));
@@ -575,6 +656,7 @@ impl EngineIngestWorker {
             hashes_computed: 0,
             generic_decode_spans: 0,
             full_string_fallback_rows: 0,
+            tile_work: DistinctTileWork::open(),
             #[cfg(any(test, feature = "test-support"))]
             forced_composite_hash: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -881,7 +963,7 @@ impl EngineIngestWorker {
                         ancestor_valid: &ancestor_valid[..tile_len],
                     });
                 }
-                ingest_tile_rows(&mut sink, TileViews::Slice(&cols), tile_len, &mut t1)?;
+                ingest_and_record_tile(&mut sink, TileViews::Slice(&cols), tile_len, &mut t1, 0)?;
                 row_off += tile_len;
             }
             Ok(())
@@ -1326,6 +1408,9 @@ impl EngineIngestWorker {
         let emitted_pairs = spilled.saturating_add(resident);
         let local_duplicate_hits = self.emitted_pairs.saturating_sub(emitted_pairs);
         let partition_bytes = spilled_bytes + if resident > 0 { resident_bytes } else { 0 };
+        if let Some(work) = self.tile_work.take() {
+            work.emit(self.worker_idx);
+        }
 
         Ok(WorkerIngestResult {
             worker_idx: self.worker_idx,
@@ -2011,21 +2096,25 @@ fn ingest_tile_rows(
     views: TileViews<'_, '_>,
     tile_len: usize,
     t1: &mut T1Writer<'_, '_>,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<TileRoute> {
     if try_ingest_global_int_distinct_tile(sink, views, tile_len, t1)? {
-        return Ok(());
+        return Ok(TileRoute::GlobalInteger);
     }
     let resolved = ResolvedTileCols::resolve(views, tile_len);
     if sink.group_riders.is_some() {
         ingest_separated_group_riders(sink, &resolved, tile_len)?;
+        if let Some(work) = sink.tile_work.as_mut() {
+            let rows = u64::try_from(tile_len).unwrap_or(u64::MAX);
+            work.separated_rider_rows = work.separated_rider_rows.saturating_add(rows);
+        }
     }
     if try_ingest_grouped_int_distinct_tile(sink, &resolved, tile_len, t1)? {
-        return Ok(());
+        return Ok(TileRoute::GroupedInteger);
     }
     let need_partial_rep =
         sink.layout.spec.output_mode.is_partial() && sink.layout.has_bytes_distinct;
     if try_ingest_dict_group_pairs(sink, &resolved, need_partial_rep, tile_len, t1)? {
-        return Ok(());
+        return Ok(TileRoute::DictionaryPair);
     }
     let num_distincts = sink.layout.spec.distincts.len();
     // The worker's admitted metadata slice is lent out for the tile and
@@ -2096,7 +2185,7 @@ fn ingest_tile_rows(
     *sink.input_rows += tile_len;
     *sink.qualifying_rows += tile_len;
     *sink.rider_contributions += tile_len.saturating_mul(num_riders);
-    Ok(())
+    Ok(TileRoute::Generic)
 }
 
 /// Decodes one tile of `prepared_cols` and ingests it into an already-resumed `t1`.
@@ -2116,6 +2205,7 @@ fn decode_and_ingest_tile(
 ) -> DataFusionResult<PreparedTileFlags> {
     let tile_len = rows.len();
     let num_cols = prepared_cols.len();
+    let decode_start = sink.tile_work.is_some().then(std::time::Instant::now);
     if num_cols <= 8 && col_storages.len() == num_cols {
         let mut flags = PreparedTileFlags::default();
         let mut stack_views: [Option<TileColView<'_>>; 8] = [const { None }; 8];
@@ -2133,11 +2223,12 @@ fn decode_and_ingest_tile(
                 &mut flags,
             )?);
         }
-        ingest_tile_rows(
+        ingest_and_record_tile(
             sink,
             TileViews::Stack(&stack_views[..num_cols]),
             tile_len,
             t1,
+            elapsed_ns(decode_start),
         )?;
         return Ok(flags);
     }
@@ -2152,7 +2243,13 @@ fn decode_and_ingest_tile(
         &mut decoded_views,
     )
     .and_then(|flags| {
-        ingest_tile_rows(sink, TileViews::Slice(&decoded_views), tile_len, t1)?;
+        ingest_and_record_tile(
+            sink,
+            TileViews::Slice(&decoded_views),
+            tile_len,
+            t1,
+            elapsed_ns(decode_start),
+        )?;
         Ok(flags)
     });
     *sink.scratch_wide_views = recycle_vec(decoded_views);
@@ -2176,6 +2273,23 @@ struct WorkerScratch {
 }
 
 impl WorkerScratch {
+    /// Reserves [`Self::heap_bytes`] from `pool` and allocates worker scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if `pool` refuses the reservation or
+    /// scratch allocation fails.
+    fn admit(
+        layout: &DistinctEngineLayout,
+        num_cols: usize,
+        worker_idx: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<(FusedReservation, Self)> {
+        let mut res = FusedReservation::new(format!("DistinctWorkerScratch[{worker_idx}]"), pool);
+        res.try_grow(Self::heap_bytes(layout, num_cols))?;
+        Ok((res, Self::try_new(layout, num_cols)?))
+    }
+
     /// Returns the heap bytes [`Self::try_new`] allocates for `layout` with
     /// `num_cols` prepared columns, so callers admit them first.
     fn heap_bytes(layout: &DistinctEngineLayout, num_cols: usize) -> usize {

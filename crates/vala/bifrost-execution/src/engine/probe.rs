@@ -36,6 +36,12 @@ const PROBE_RING_LEN: usize = 16;
 /// Bitmask for indexing into the power-of-two [`PROBE_RING_LEN`] ring buffer.
 const PROBE_RING_MASK: usize = PROBE_RING_LEN - 1;
 
+/// Fixed-size pipelined `pure_dedup` block counters indexed by `KW - 1`
+/// (index `4` catches any unexpected shape).
+#[cfg(any(test, feature = "test-support"))]
+static PIPELINED_PURE_DEDUP: [std::sync::atomic::AtomicUsize; 5] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 5];
+
 /// Maximum entries per open-addressed hash table fill (~87.5%, matching `owner.rs`).
 #[inline]
 #[must_use]
@@ -732,10 +738,10 @@ impl TableProbe<'_> {
         let rw = self.desc.words();
         if self.pure_dedup {
             return match (kw, rw) {
-                (1, 2) => self.visit_block_spec::<1, 2, true>(block),
-                (2, 3) => self.visit_block_spec::<2, 3, true>(block),
-                (3, 4) => self.visit_block_spec::<3, 4, true>(block),
-                (4, 5) => self.visit_block_spec::<4, 5, true>(block),
+                (1, 2) => self.visit_block_spec_pipelined::<1, 2, true>(block),
+                (2, 3) => self.visit_block_spec_pipelined::<2, 3, true>(block),
+                (3, 4) => self.visit_block_spec_pipelined::<3, 4, true>(block),
+                (4, 5) => self.visit_block_spec_pipelined::<4, 5, true>(block),
                 (1, _) => self.visit_block_spec::<1, 0, true>(block),
                 (2, _) => self.visit_block_spec::<2, 0, true>(block),
                 (3, _) => self.visit_block_spec::<3, 0, true>(block),
@@ -866,6 +872,15 @@ impl TableProbe<'_> {
         &mut self,
         block: &[u64],
     ) -> DataFusionResult<ControlFlow<()>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if PURE_DEDUP {
+            let idx = if (1..=4).contains(&KW) && RW == KW + 1 {
+                KW - 1
+            } else {
+                4
+            };
+            PIPELINED_PURE_DEDUP[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let params = self.loop_params::<RW>();
         let rw = params.rw;
         let n_recs = block.len() / rw;

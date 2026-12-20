@@ -512,6 +512,25 @@ pub(crate) fn try_resolve_front_coded_fingerprints(
         })
 }
 
+/// Process-wide test counter incremented on every call to
+/// [`lookup_cached_opened_vortex_file`].
+///
+/// Scoped to the current test process: isolated per test under `cargo nextest`
+/// (which runs each test in its own process). Callers in a shared process
+/// should sample `after - before` deltas around synchronous or single-test
+/// windows rather than assuming a zero baseline.
+#[cfg(test)]
+static OPENED_FILE_CACHE_LOOKUP_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns total calls to [`lookup_cached_opened_vortex_file`] in this test
+/// process.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn opened_file_cache_lookup_calls() -> usize {
+    OPENED_FILE_CACHE_LOOKUP_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Looks up a previously validated [`CachedOpenedVortexFile`] for `file`
 /// scoped to `session`'s owning tenant, store, and [`FileMetadataCache`].
 ///
@@ -523,6 +542,9 @@ pub(crate) fn lookup_cached_opened_vortex_file(
     file: &PartitionedFile,
 ) -> Option<Arc<CachedOpenedVortexFile>> {
     use vortex::session::SessionExt as _;
+
+    #[cfg(test)]
+    OPENED_FILE_CACHE_LOOKUP_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
     let lifecycle = session.get_opt::<VortexScanLifecycleSession>()?;
     let meta_cache = lifecycle.metadata_cache.as_ref()?.upgrade()?;

@@ -3,7 +3,9 @@
 //! An unordered `GROUP BY ... LIMIT K` may return any `K` groups, so the
 //! walk returns the `K` groups that are smallest under [`cmp_group_keys`],
 //! whose leading position is the primary column: the first group column,
-//! which must be a non-nullable integer or temporal column. Granules are claimed in ascending order of their exact zone
+//! which must be an integer or temporal column proven free of SQL `NULL`s
+//! either by a non-nullable schema field or by exact zero-null scan/file
+//! statistics. Granules are claimed in ascending order of their exact zone
 //! minimum on that column. Each worker keeps every group whose primary value
 //! is among the `K` smallest distinct primary values it has seen, ties
 //! included, and once it holds `K` distinct primary values publishes the
@@ -553,6 +555,55 @@ async fn run_zone_walk_worker(
     Ok((groups, res, work))
 }
 
+/// Returns `true` when the leading group column `field` at `primary_col` is
+/// proven free of SQL `NULL`s across every covered file.
+///
+/// Short-circuits in O(1) when the field schema is `NOT NULL`; otherwise
+/// delegates to [`crate::vortex_engine::planner::scan_col_has_exact_zero_nulls`]
+/// over projected scan-level or per-file `Precision::Exact(0)` null statistics
+/// with zero additional I/O and no dependency on warmed file-handle caches.
+///
+/// Refuses empty file groups, unaligned projections, and unknown, partial,
+/// inexact, or nonzero null counts.
+fn leading_col_is_proven_non_null(
+    spec: &FusedUnorderedLimitSpec,
+    field: &Field,
+    primary_col: usize,
+) -> bool {
+    if !field.is_nullable() {
+        return true;
+    }
+    let fsc = &spec.file_scan_config;
+    if fsc.file_groups.iter().all(|group| group.files().is_empty()) {
+        return false;
+    }
+    let projected_stats = match fsc.file_source().projection() {
+        None => Some(fsc.statistics()),
+        Some(projection) => {
+            let raw_stats = fsc.statistics();
+            let table_len = fsc
+                .file_source()
+                .table_schema()
+                .table_schema()
+                .fields()
+                .len();
+            (raw_stats.column_statistics.len() == table_len)
+                .then(|| {
+                    projection
+                        .project_statistics(raw_stats, &spec.raw_schema)
+                        .ok()
+                })
+                .flatten()
+        }
+    };
+    crate::vortex_engine::planner::scan_col_has_exact_zero_nulls(
+        fsc,
+        &spec.raw_schema,
+        projected_stats.as_ref(),
+        primary_col,
+    )
+}
+
 /// Returns `true` when zone statistics read by `field`'s name describe the
 /// column the scan reads in every file: always without an Iceberg field id,
 /// otherwise only when every file is resident and stores the field under
@@ -795,9 +846,10 @@ async fn join_zone_workers(
     Ok((merged, total))
 }
 
-/// Runs the zone walk when the shape is eligible: a non-nullable integer or
-/// temporal leading (first) group column with a stable file name, exact
-/// zone minima on it, and a pool
+/// Runs the zone walk when the shape is eligible: an integer or temporal
+/// leading (first) group column proven free of SQL `NULL`s (by schema
+/// non-nullability or exact zero-null scan/file statistics) with a stable
+/// file name, exact zone minima on it, and a pool
 /// that admits every worker's `K + 1`-entry group table. Returns `None`
 /// before scanning any row so the caller falls back to pilot discovery.
 ///
@@ -817,7 +869,9 @@ pub(super) async fn run_zone_walk(
     let Some(field) = spec.raw_schema.fields().get(primary_col) else {
         return Ok(None);
     };
-    if field.is_nullable() || !leading_name_is_stable(env, field) {
+    if !leading_col_is_proven_non_null(spec, field, primary_col)
+        || !leading_name_is_stable(env, field)
+    {
         return Ok(None);
     }
     let mut sched_res = FusedReservation::new(ZONE_SCHEDULE_CONSUMER, &env.pool);

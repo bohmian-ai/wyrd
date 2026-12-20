@@ -243,7 +243,7 @@ fn pre_admit_pass1_prim_buckets<T: Pass1ScalarKey>(
 async fn execute_pass1_prim_owner_merge(
     shared: Arc<Pass1MergeShared>,
     num_merge_workers: usize,
-    admit_null: bool,
+    (nullable, admit_null): (bool, bool),
     pool: &Arc<dyn MemoryPool>,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<FlatU64AdmitSet> {
@@ -265,28 +265,63 @@ async fn execute_pass1_prim_owner_merge(
 
     let merge_outputs = run_parallel_owner_tasks(owner_tasks, num_merge_workers, cancel).await?;
     drop(shared);
-    combine_pass1_u64_merge_outputs(merge_outputs, admit_null, pool, cancel)
+    combine_pass1_u64_merge_outputs(merge_outputs, (nullable, admit_null), pool, cancel)
 }
 
-/// Finalizes all Pass-1 primitive worker scatter buffers (`i64` or `u64`):
-/// merges per-worker top-`K` singleton floors into one global top-`K` floor,
-/// injects those `<= K` floor keys TWICE into their radix partitions, distributes
-/// non-empty L2-sized radix partitions across `W_merge` merge workers (each
-/// allocating ONE reusable inline `u64` duplicate table), and combines their
-/// disjoint admitted outputs into [`FlatU64AdmitSet`].
-///
-/// Retains all scan-worker reservations, floor-buffer reservations, and merge
-/// metadata reservations continuously while `run_parallel_owner_tasks` reads
-/// scattered spans, and parks consumed slabs back into the governed [`RegionDepot`]
-/// strictly before releasing those reservations (via [`Pass1MergeShared`]).
+/// Test wrapper preserving the 7-argument signature for `tail_split.rs`,
+/// deriving `nullable` from whether any scatter buffer observed `NULL`.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`] on cancellation, memory exhaustion, or task
-/// failure.
+/// Propagates errors from [`finalize_pass1_prim_scatter_with_nullability`].
+#[cfg(test)]
 async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
     scatters: Vec<Pass1PrimScatter<T>>,
     num_partitions: usize,
+    admission_spec: TwoPassAdmissionSpec,
+    target_partitions: usize,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: Option<&CancellationToken>,
+    to_u64: impl Fn(T) -> u64,
+) -> DataFusionResult<FlatU64AdmitSet> {
+    let nullable = scatters.iter().any(|s| s.has_null);
+    finalize_pass1_prim_scatter_with_nullability(
+        scatters,
+        (num_partitions, nullable),
+        admission_spec,
+        target_partitions,
+        pool,
+        cancel,
+        to_u64,
+    )
+    .await
+}
+
+/// Finalizes all Pass-1 primitive worker scatter buffers (`i64` or `u64`)
+/// with schema-derived `nullable` image width: merges per-worker top-`K`
+/// singleton floors into one global top-`K` floor, injects those `<= K` floor
+/// keys twice into their radix partitions, distributes non-empty L2-sized
+/// radix partitions across `W_merge` merge workers (each reusing one inline
+/// `u64` duplicate table), and streams their disjoint admitted outputs into
+/// [`FlatU64AdmitSet`].
+///
+/// Retains all scan-worker reservations, floor-buffer reservations, and merge
+/// metadata reservations continuously while `run_parallel_owner_tasks` reads
+/// scattered spans, and parks consumed slabs back into the governed
+/// [`RegionDepot`] strictly before releasing those reservations (via
+/// [`Pass1MergeShared`]).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, memory exhaustion, overflow,
+/// or merge-task failure.
+///
+/// # Panics
+///
+/// Panics if `scatters.len()` exceeds `u32::MAX` (`worker idx fits in u32`).
+async fn finalize_pass1_prim_scatter_with_nullability<T: Pass1ScalarKey>(
+    scatters: Vec<Pass1PrimScatter<T>>,
+    (num_partitions, nullable): (usize, bool),
     admission_spec: TwoPassAdmissionSpec,
     target_partitions: usize,
     pool: &Arc<dyn MemoryPool>,
@@ -352,8 +387,9 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
         drop(floor_res);
         drop(scan_reservations);
         drop(meta_res);
-        return FlatU64AdmitSet::try_from_keys(
+        return FlatU64AdmitSet::try_from_keys_with_nullability(
             Vec::new(),
+            nullable,
             admit_null,
             0,
             FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
@@ -370,7 +406,14 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
         non_empty_count,
         num_merge_workers,
     )?;
-    execute_pass1_prim_owner_merge(shared, num_merge_workers, admit_null, pool, cancel).await
+    execute_pass1_prim_owner_merge(
+        shared,
+        num_merge_workers,
+        (nullable, admit_null),
+        pool,
+        cancel,
+    )
+    .await
 }
 
 /// Mutable per-worker state passed through Pass-1 span decoding.
@@ -391,24 +434,31 @@ struct Pass1SpanCtx<'a> {
 /// Returns [`DataFusionError`] on cancellation or memory exhaustion.
 fn empty_compact_admit_set(
     family: ScalarKeyFamily,
+    nullable: bool,
     pool: &Arc<dyn MemoryPool>,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<CompactAdmitSet> {
     Ok(match family {
-        ScalarKeyFamily::I64 => CompactAdmitSet::I64(FlatU64AdmitSet::try_from_keys(
-            Vec::new(),
-            false,
-            0,
-            FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
-            cancel,
-        )?),
-        ScalarKeyFamily::U64 => CompactAdmitSet::U64(FlatU64AdmitSet::try_from_keys(
-            Vec::new(),
-            false,
-            0,
-            FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
-            cancel,
-        )?),
+        ScalarKeyFamily::I64 => {
+            CompactAdmitSet::I64(FlatU64AdmitSet::try_from_keys_with_nullability(
+                Vec::new(),
+                nullable,
+                false,
+                0,
+                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+                cancel,
+            )?)
+        }
+        ScalarKeyFamily::U64 => {
+            CompactAdmitSet::U64(FlatU64AdmitSet::try_from_keys_with_nullability(
+                Vec::new(),
+                nullable,
+                false,
+                0,
+                FusedReservation::new("FusedTwoPassTopK::pass1_admit", pool),
+                cancel,
+            )?)
+        }
         ScalarKeyFamily::Bool => CompactAdmitSet::Bool(FlatBoolAdmitSet::new(
             false,
             false,
@@ -542,7 +592,7 @@ async fn finalize_pass1_bytes_states(
 /// Returns [`DataFusionError`] on family mismatch, cancellation, or memory
 /// exhaustion.
 async fn finalize_pass1_worker_states(
-    family: ScalarKeyFamily,
+    (family, nullable): (ScalarKeyFamily, bool),
     worker_states: Vec<Pass1WorkerState>,
     num_partitions: usize,
     admission_spec: TwoPassAdmissionSpec,
@@ -561,9 +611,9 @@ async fn finalize_pass1_worker_states(
                     )),
                 })
                 .collect::<DataFusionResult<Vec<_>>>()?;
-            let set = finalize_pass1_prim_scatter(
+            let set = finalize_pass1_prim_scatter_with_nullability(
                 scatters,
-                num_partitions,
+                (num_partitions, nullable),
                 admission_spec,
                 target_partitions,
                 pool,
@@ -583,9 +633,9 @@ async fn finalize_pass1_worker_states(
                     )),
                 })
                 .collect::<DataFusionResult<Vec<_>>>()?;
-            let set = finalize_pass1_prim_scatter(
+            let set = finalize_pass1_prim_scatter_with_nullability(
                 scatters,
-                num_partitions,
+                (num_partitions, nullable),
                 admission_spec,
                 target_partitions,
                 pool,
@@ -628,6 +678,7 @@ async fn run_pass1_parallel(
     substrate: &TwoPassSubstrateMetrics,
 ) -> DataFusionResult<CompactAdmitSet> {
     let (scalar_scan_col, ref scalar_dt) = spec.group_scan_cols[spec.scalar_group_pos];
+    let scalar_nullable = spec.raw_schema.field(scalar_scan_col).is_nullable();
     let family = ScalarKeyFamily::from_data_type(scalar_dt)?;
 
     let (pass1_source, pass1_config) =
@@ -678,11 +729,11 @@ async fn run_pass1_parallel(
     .await?;
 
     if worker_states.is_empty() {
-        return empty_compact_admit_set(family, pool, cancel.as_ref());
+        return empty_compact_admit_set(family, scalar_nullable, pool, cancel.as_ref());
     }
 
     finalize_pass1_worker_states(
-        family,
+        (family, scalar_nullable),
         worker_states,
         num_partitions,
         spec.admission_spec,

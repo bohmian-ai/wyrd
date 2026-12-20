@@ -879,13 +879,14 @@ fn build_q32_hits_rows_pair() -> (Vec<Q32HitsRow>, Vec<Q32HitsRow>) {
     (rows_f1, rows_f2)
 }
 
-/// Runs one Q32 query against both baseline DataFusion and `FusedTwoPassTopKExec`
-/// and verifies exact parity, 1-column Pass 1, and zero memory settlement.
+/// Runs one Q32 query against both baseline DataFusion and `FusedTwoPassTopKExec`,
+/// verifies exact parity, 1-column Pass 1, and zero memory settlement, and
+/// returns the admitted key count recorded by Pass 1 before dropping the plan.
 ///
 /// # Panics
 ///
 /// Panics if fusion declines, output differs, Pass 1 projects >1 column, or memory leaks.
-async fn assert_q32_query_parity(ctx: &SessionContext, label: &str, sql: &str) {
+async fn assert_q32_query_parity(ctx: &SessionContext, label: &str, sql: &str) -> u64 {
     let baseline = plan_sql(ctx, sql).await;
     let fused = fuse_vortex_plans(Arc::clone(&baseline));
     let display = format!("{}", displayable(fused.as_ref()).indent(true));
@@ -913,6 +914,7 @@ async fn assert_q32_query_parity(ctx: &SessionContext, label: &str, sql: &str) {
         pass1_cols, 1,
         "{label} must project exactly 1 column in Pass 1 (got {pass1_cols})"
     );
+    let admitted_keys = plan_metric_sum(fused.as_ref(), TWO_PASS_ADMITTED_KEYS_METRIC);
     drop(expected_batches);
     drop(actual_batches);
     drop(fused);
@@ -921,6 +923,7 @@ async fn assert_q32_query_parity(ctx: &SessionContext, label: &str, sql: &str) {
         0,
         "{label} must settle pool.reserved() == 0 after drop"
     );
+    admitted_keys
 }
 
 /// Verifies `CompositeGroupTable` pre-admits rider accumulator bytes and settles to 0 on OOM.
@@ -1874,4 +1877,611 @@ async fn q18_two_pass_cancellation_releases_all_memory() {
     let res = collect(fused, task_ctx).await;
     assert!(res.is_err(), "cancelled Q18 two-pass query must error");
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Asserts exact backing bytes, filter exponent, and reservation settlement
+/// for [`FlatU64AdmitSet`] across empty (`1,032 B` minimum), small, boundary,
+/// and filter-capped sizes.
+///
+/// # Panics
+///
+/// Panics if backing sizes, exponents, membership, or pool settlement mismatch.
+fn assert_numeric_admit_backing_budgets() {
+    use crate::fused::admission::numeric_admit_layout;
+
+    let cases: &[(usize, u32, usize, usize)] = &[
+        (0, 6, 1_024, 8),
+        (1, 6, 1_024, 8),
+        (10, 7, 1_024, 16),
+        (14, 7, 1_024, 16),
+        (512, 12, 16_384, 512),
+        (8_192, 16, 262_144, 8_192),
+        (8_193, 16, 524_288, 8_192),
+        (65_536, 16, 2_097_152, 8_192),
+    ];
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    for &(n, exp_bits, exp_exact, exp_filter) in cases {
+        let (_, got_bits, got_exact, got_filter) =
+            numeric_admit_layout(n).expect("layout must fit");
+        assert_eq!(
+            (got_bits, got_exact, got_filter),
+            (exp_bits, exp_exact, exp_filter),
+            "layout mismatch for N={n}"
+        );
+        let keys: Vec<u64> = (0..n as u64).collect();
+        let set = FlatU64AdmitSet::try_from_keys(
+            keys,
+            false,
+            0,
+            FusedReservation::new("test_numeric_budget", &pool),
+            None,
+        )
+        .expect("build numeric admit set");
+        assert_eq!(set.prefilter_bits(), exp_bits, "filter_bits for N={n}");
+        assert_eq!(
+            set.backing_parts(),
+            (exp_exact, exp_filter),
+            "backing bytes mismatch for N={n}"
+        );
+        assert!(
+            set.backing_parts().1 <= 8_192,
+            "filter backing must never exceed 8,192 B (N={n})"
+        );
+        assert_eq!(
+            pool.reserved(),
+            exp_exact + exp_filter,
+            "live reservation mismatch for N={n}"
+        );
+        assert_eq!(set.admitted_key_count(), n);
+        if n > 0 {
+            assert!(set.is_admitted(0));
+            assert!(set.is_admitted((n - 1) as u64));
+        }
+        assert!(!set.is_admitted(n as u64 + 1));
+        drop(set);
+        assert_eq!(pool.reserved(), 0);
+    }
+    assert_eq!(numeric_admit_layout(usize::MAX), None);
+}
+
+/// Asserts canonical `KeyHash` filter bit positions (`home(bits, 32|48)`) and
+/// exact lookup rejection of deliberate filter collisions.
+///
+/// # Panics
+///
+/// Panics if filter bits, duplicate counting, or collision rejection mismatch.
+fn assert_numeric_admit_hash_and_collisions() {
+    use crate::storage::dictionary::key::KeyHash;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    for &(n, exp_bits) in &[(1_usize, 6_u32), (10, 7), (8_193, 16)] {
+        let k = 0x0123_4567_89ab_cdef_u64;
+        let set = FlatU64AdmitSet::try_from_keys(
+            vec![k; n],
+            false,
+            0,
+            FusedReservation::new("test_filter_bits", &pool),
+            None,
+        )
+        .expect("build repeated-key set");
+        assert_eq!(set.admitted_key_count(), 1, "duplicates count once (N={n})");
+        assert_eq!(set.prefilter_bits(), exp_bits);
+        let h = KeyHash::word(k);
+        let p0 = h.home(exp_bits, 32);
+        let p1 = h.home(exp_bits, 48);
+        let mut expected = vec![0_u64; set.prefilter_words().len()];
+        expected[p0 >> 6] |= 1_u64 << (p0 & 63);
+        expected[p1 >> 6] |= 1_u64 << (p1 & 63);
+        assert_eq!(
+            set.prefilter_words(),
+            expected.as_slice(),
+            "filter bits must match canonical home(bits, 32|48) for N={n}"
+        );
+    }
+
+    let k0 = 12_345_u64;
+    let one_set = FlatU64AdmitSet::try_from_keys(
+        vec![k0],
+        false,
+        0,
+        FusedReservation::new("test_collision", &pool),
+        None,
+    )
+    .expect("build single-key set");
+    let h0 = KeyHash::word(k0);
+    let (b0, b1) = (h0.home(6, 32), h0.home(6, 48));
+    let colliding = (1_u64..1_000_000)
+        .find(|&cand| {
+            if cand == k0 {
+                return false;
+            }
+            let hc = KeyHash::word(cand);
+            let (c0, c1) = (hc.home(6, 32), hc.home(6, 48));
+            (c0 == b0 || c0 == b1) && (c1 == b0 || c1 == b1)
+        })
+        .expect("must find 6-bit filter collider");
+    assert!(one_set.is_admitted(k0));
+    assert!(
+        !one_set.is_admitted(colliding),
+        "exact probe must reject filter-colliding absent key"
+    );
+    assert_eq!(one_set.exact_probe_count(), 2);
+    drop(one_set);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Asserts sentinel `[u64::MAX, u64::MAX]` preservation, empty-set rejection,
+/// and signed `i64` bit identity.
+///
+/// # Panics
+///
+/// Panics if sentinel, empty, or signed key membership mismatches.
+fn assert_numeric_admit_sentinel_and_signed() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let sentinel = [u64::MAX, u64::MAX];
+    let images = [
+        (sentinel, 2_usize),
+        (sentinel, 2),
+        ([u64::MAX, 0], 2),
+        ([7, 9], 2),
+    ];
+    let img_set = FlatU64AdmitSet::try_from_key_images(
+        images,
+        images.len(),
+        0,
+        (true, false),
+        0,
+        FusedReservation::new("test_sentinel", &pool),
+        None,
+    )
+    .expect("build image set");
+    let fw = img_set.prefilter_words();
+    let fb = img_set.prefilter_bits();
+    assert_eq!(img_set.admitted_key_count(), 3);
+    assert!(img_set.is_admitted_image_hoisted(sentinel, 2, fw, fb));
+    assert!(img_set.is_admitted_image_hoisted([u64::MAX, 0], 2, fw, fb));
+    assert!(img_set.is_admitted_image_hoisted([7, 9], 2, fw, fb));
+    assert!(!img_set.is_admitted_image_hoisted([7, 8], 2, fw, fb));
+    assert!(!img_set.is_admitted_image_hoisted([u64::MAX, 1], 2, fw, fb));
+
+    // Empty set rejects ordinary probes and sentinel; signed bits preserved.
+    let empty_set = FlatU64AdmitSet::try_from_keys(
+        Vec::new(),
+        false,
+        0,
+        FusedReservation::new("test_empty", &pool),
+        None,
+    )
+    .expect("empty set");
+    assert!(!empty_set.is_admitted(0));
+    assert!(!empty_set.is_admitted(u64::MAX));
+    assert!(!empty_set.is_admitted_image_hoisted(
+        sentinel,
+        2,
+        empty_set.prefilter_words(),
+        empty_set.prefilter_bits(),
+    ));
+
+    let signed_vals = [i64::MIN, -1, 0, i64::MAX];
+    let mut signed_keys: Vec<u64> = signed_vals.iter().map(|&v| v.cast_unsigned()).collect();
+    signed_keys.push(u64::MAX - 1);
+    let signed_set = FlatU64AdmitSet::try_from_keys(
+        signed_keys,
+        true,
+        0,
+        FusedReservation::new("test_signed", &pool),
+        None,
+    )
+    .expect("signed set");
+    for v in signed_vals {
+        assert!(signed_set.is_admitted(v.cast_unsigned()));
+    }
+    assert!(signed_set.is_admitted(u64::MAX - 1));
+    assert!(!signed_set.is_admitted((-3_i64).cast_unsigned()));
+    assert_eq!(signed_set.admitted_key_count(), 6);
+    drop((img_set, empty_set, signed_set));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Asserts nullable image width (2 words even with zero observed NULLs) and the
+/// filter-sizing boundary crossing at 8 non-null keys + NULL (`filter_bits` 6 -> 7).
+///
+/// # Panics
+///
+/// Panics if image width, filter bits, NULL membership, or pool settlement fail.
+fn assert_nullable_filter_boundary(pool: &Arc<dyn MemoryPool>) {
+    use crate::storage::dictionary::key::KeyHash;
+
+    let nonnull_8: Vec<u64> = (0..8_u64).collect();
+    let set_no_null = FlatU64AdmitSet::try_from_keys_with_nullability(
+        nonnull_8.clone(),
+        true,
+        false,
+        0,
+        FusedReservation::new("test_nullable_none", pool),
+        None,
+    )
+    .expect("nullable set without NULL");
+    assert_eq!(set_no_null.image_words(), 2);
+    assert_eq!(set_no_null.prefilter_bits(), 6);
+    assert_eq!(set_no_null.backing_parts(), (1_024, 8));
+    assert_eq!(set_no_null.admitted_key_count(), 8);
+    assert!(!set_no_null.is_admitted_null_hoisted(set_no_null.prefilter_words(), 6));
+    assert!(set_no_null.is_admitted(0));
+
+    let set_with_null = FlatU64AdmitSet::try_from_keys_with_nullability(
+        nonnull_8,
+        true,
+        true,
+        0,
+        FusedReservation::new("test_nullable_with", pool),
+        None,
+    )
+    .expect("nullable set with NULL");
+    assert_eq!(set_with_null.image_words(), 2);
+    assert_eq!(set_with_null.prefilter_bits(), 7);
+    assert_eq!(set_with_null.backing_parts(), (1_024, 16));
+    assert_eq!(set_with_null.admitted_key_count(), 9);
+    assert!(set_with_null.is_admitted_null_hoisted(set_with_null.prefilter_words(), 7));
+    let nh = KeyHash::of(&[0, 1]);
+    for used in [32_u32, 48] {
+        let p = nh.home(7, used);
+        assert_ne!((set_with_null.prefilter_words()[p >> 6] >> (p & 63)) & 1, 0);
+    }
+    drop((set_no_null, set_with_null));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Asserts nullable prepared Vortex tile probing and Arrow probing agree across
+/// NULL validity bits carrying admitted raw values.
+///
+/// # Panics
+///
+/// Panics if image width, NULL membership, or prepared/Arrow parity mismatch.
+fn assert_numeric_admit_nullable_validity_parity() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    assert_nullable_filter_boundary(&pool);
+
+    let vx_session = vortex::session::VortexSession::empty();
+    let mut vx_ctx = vx_session.create_execution_ctx();
+    let raw = [10_i64, 10, 99, 10];
+    let valid = [true, false, true, false];
+    let prim_arr = PrimitiveArray::new(
+        vortex::buffer::Buffer::from_iter(raw),
+        Validity::from_iter(valid),
+    )
+    .into_array();
+    let arrow_arr = Int64Array::from(
+        raw.iter()
+            .zip(valid)
+            .map(|(&v, ok)| ok.then_some(v))
+            .collect::<Vec<_>>(),
+    );
+    for (admit_null, expected_rows) in [(false, vec![0_u32]), (true, vec![0_u32, 1, 3])] {
+        let set = FlatU64AdmitSet::try_from_keys_with_nullability(
+            vec![10_i64.cast_unsigned()],
+            true,
+            admit_null,
+            0,
+            FusedReservation::new("test_nullable_validity", &pool),
+            None,
+        )
+        .expect("nullable set");
+        assert_eq!(set.image_words(), 2);
+        let mut scratch = PrimitiveTileScratch::<i64>::default();
+        let mut prepared_rows = Vec::new();
+        let mut prepared_vals = Vec::new();
+        let mut vals_res = FusedReservation::new("test_nullable_vals", &pool);
+        assert!(
+            try_probe_prepared_signed::<i64>(
+                &prim_arr,
+                &Validity::NonNullable,
+                &set,
+                PreparedProbeCtx {
+                    local_start: 0,
+                    scratch: &mut scratch,
+                    admitted_rows: &mut prepared_rows,
+                    admitted_vals: Some((&mut prepared_vals, &mut vals_res)),
+                    ctx: &mut vx_ctx,
+                    cancel: None,
+                },
+            )
+            .expect("prepared nullable probe")
+        );
+        let compact = CompactAdmitSet::I64(set);
+        let mut arrow_rows = Vec::new();
+        collect_admitted_rows_arrow(&arrow_arr, None, &compact, &mut arrow_rows, None)
+            .expect("arrow nullable probe");
+        assert_eq!(prepared_rows, expected_rows);
+        assert_eq!(arrow_rows, expected_rows);
+        assert_eq!(
+            prepared_vals,
+            expected_rows
+                .iter()
+                .map(|&r| valid[r as usize].then_some(raw[r as usize]))
+                .collect::<Vec<_>>()
+        );
+        if admit_null {
+            let before = compact.exact_probe_count();
+            let null_only = Int64Array::from(vec![None, None]);
+            let mut null_rows = Vec::new();
+            collect_admitted_rows_arrow(&null_only, None, &compact, &mut null_rows, None)
+                .expect("arrow null-only probe");
+            assert_eq!(null_rows, vec![0_u32, 1]);
+            assert_eq!(
+                compact.exact_probe_count() - before,
+                1,
+                "admitted NULL-only Arrow batch must probe exact table [0, 1] once"
+            );
+        }
+        drop((prepared_vals, vals_res, compact));
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+/// Builds `count` disjoint precharged [`Pass1MergeWorkerOut`] slices of `per_out`
+/// keys each against `pool`.
+///
+/// # Panics
+///
+/// Panics if reserving the slice storage fails.
+fn build_precharged_merge_outputs(
+    count: usize,
+    per_out: usize,
+    pool: &Arc<dyn MemoryPool>,
+) -> Vec<Pass1MergeWorkerOut> {
+    (0..count)
+        .map(|w| {
+            let mut admitted = Vec::with_capacity(per_out);
+            for i in 0..per_out {
+                admitted.push((w * per_out + i) as u64);
+            }
+            let mut reservation = FusedReservation::new("test_merge_out", pool);
+            reservation
+                .sync_exact(admitted.capacity() * size_of::<u64>())
+                .expect("reserve slice");
+            Pass1MergeWorkerOut {
+                admitted,
+                eliminated_rows: 10,
+                reservation,
+            }
+        })
+        .collect()
+}
+
+/// Asserts multi-output and single-output combination stream directly without
+/// allocating a concatenated numeric key vector, keep precharged reservations
+/// alive across refusal/cancellation, and settle to zero.
+///
+/// # Panics
+///
+/// Panics if allocation counts, refusal/cancellation behavior, or pool
+/// settlement fail.
+fn assert_numeric_admit_combine_cancel_and_overflow() {
+    use crate::fused::admission::numeric_admit_layout;
+    use crate::fused::test_support::count_thread_allocations;
+
+    let (_, _, exact, filter) = numeric_admit_layout(512).expect("layout for 512");
+    let per_out = 128_usize;
+    let out_bytes = 4 * per_out * size_of::<u64>();
+    let tight_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(out_bytes + exact + filter));
+    let (_, res_baseline_allocs) = count_thread_allocations(|| {
+        let mut r = FusedReservation::new("FusedTwoPassTopK::pass1_admit", &tight_pool);
+        let _ = r.sync_exact(0);
+        r
+    });
+    let outputs = build_precharged_merge_outputs(4, per_out, &tight_pool);
+    let (combined_res, combine_allocs) = count_thread_allocations(|| {
+        combine_pass1_u64_merge_outputs(outputs, (false, false), &tight_pool, None)
+    });
+    let combined = combined_res.expect("combine must fit without concatenated key vec");
+    assert_eq!(
+        combine_allocs,
+        res_baseline_allocs + 2,
+        "combine must allocate only slots and filter above reservation baseline \
+         (got {combine_allocs}, baseline {res_baseline_allocs})"
+    );
+    assert_eq!(combined.admitted_key_count(), 512);
+    assert_eq!(tight_pool.reserved(), exact + filter);
+    for k in 0..512_u64 {
+        assert!(combined.is_admitted(k));
+    }
+    assert!(!combined.is_admitted(999));
+    drop(combined);
+    assert_eq!(tight_pool.reserved(), 0);
+
+    // Single-output refusal, cancellation, and overlap lifetime.
+    let (_, _, s_exact, s_filter) = numeric_admit_layout(64).expect("layout for 64");
+    let s_out_bytes = 64 * size_of::<u64>();
+    let refuse_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(s_out_bytes + s_exact + s_filter - 1));
+    let single_refuse = build_precharged_merge_outputs(1, 64, &refuse_pool);
+    let err = combine_pass1_u64_merge_outputs(single_refuse, (false, false), &refuse_pool, None)
+        .err()
+        .expect("single-output overlap must refuse when 1 B short");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(refuse_pool.reserved(), 0);
+
+    let overlap_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(s_out_bytes + s_exact + s_filter));
+    let pre = tokio_util::sync::CancellationToken::new();
+    pre.cancel();
+    let single_cancel = build_precharged_merge_outputs(1, 64, &overlap_pool);
+    let err =
+        combine_pass1_u64_merge_outputs(single_cancel, (false, false), &overlap_pool, Some(&pre))
+            .err()
+            .expect("cancelled single-output combine must error");
+    assert!(matches!(err, DataFusionError::Execution(_)));
+    assert_eq!(overlap_pool.reserved(), 0);
+
+    let single_ok = build_precharged_merge_outputs(1, 64, &overlap_pool);
+    let (single_res, single_allocs) = count_thread_allocations(|| {
+        combine_pass1_u64_merge_outputs(single_ok, (false, false), &overlap_pool, None)
+    });
+    let single_set = single_res.expect("single-output overlap must succeed at exact budget");
+    assert_eq!(
+        single_allocs,
+        res_baseline_allocs + 2,
+        "single-output combine must allocate only slots and filter above reservation baseline \
+         (got {single_allocs}, baseline {res_baseline_allocs})"
+    );
+    assert_eq!(overlap_pool.reserved(), s_exact + s_filter);
+    drop(single_set);
+    assert_eq!(overlap_pool.reserved(), 0);
+
+    assert_numeric_admit_cancel_and_overflow();
+}
+
+/// Asserts pre- and mid-construction cancellation polling and checked-overflow
+/// refusal settle reservations to zero.
+///
+/// # Panics
+///
+/// Panics if cancellation consumes all inputs, errors mismatch, or memory leaks.
+fn assert_numeric_admit_cancel_and_overflow() {
+    let cancel_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let pre = tokio_util::sync::CancellationToken::new();
+    pre.cancel();
+    let err = FlatU64AdmitSet::try_from_keys(
+        vec![1, 2, 3],
+        false,
+        0,
+        FusedReservation::new("test_pre_cancel", &cancel_pool),
+        Some(&pre),
+    )
+    .err()
+    .expect("pre-cancelled must error");
+    assert!(matches!(err, DataFusionError::Execution(_)));
+    assert_eq!(cancel_pool.reserved(), 0);
+
+    let mid = tokio_util::sync::CancellationToken::new();
+    let yielded = std::cell::Cell::new(0_usize);
+    let mid_iter = (0..64_u64).map(|k| {
+        let c = yielded.get() + 1;
+        yielded.set(c);
+        if c == 3 {
+            mid.cancel();
+        }
+        ([k, 0], 1)
+    });
+    let err = FlatU64AdmitSet::try_from_key_images(
+        mid_iter,
+        64,
+        0,
+        (false, false),
+        0,
+        FusedReservation::new("test_mid_cancel", &cancel_pool),
+        Some(&mid),
+    )
+    .err()
+    .expect("mid-cancelled must error");
+    assert!(matches!(err, DataFusionError::Execution(_)));
+    assert!(
+        yielded.get() < 64,
+        "cancelled construction must stop early (yielded {})",
+        yielded.get()
+    );
+    assert_eq!(cancel_pool.reserved(), 0);
+
+    let overflow_err = FlatU64AdmitSet::try_from_key_images(
+        std::iter::empty(),
+        usize::MAX,
+        0,
+        (false, false),
+        0,
+        FusedReservation::new("test_overflow", &cancel_pool),
+        None,
+    )
+    .err()
+    .expect("usize::MAX must overflow");
+    assert!(matches!(overflow_err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(cancel_pool.reserved(), 0);
+}
+
+/// Realistic-scale test verifying numeric two-pass admission matches exact
+/// grouped Top-K results across nullable multi-file Q31/Q32 inputs, respects
+/// exact backing byte budgets (including `1,032 B` empty minimum and the
+/// `8,192 B` filter cap above `8,192` keys), uses canonical `KeyHash` filter
+/// positions and nullable image width, preserves the all-ones sentinel image,
+/// streams single- and multi-worker merge outputs without concatenation, and
+/// polls cancellation during construction.
+///
+/// # Panics
+///
+/// Panics if any admission invariant, parity check, cardinality check, or
+/// reservation settlement assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn numeric_admission_matches_grouped_results_at_scale() {
+    let _work_diag = crate::diagnostics::enable_work_diagnostics_for_test().await;
+    assert_numeric_admit_backing_budgets();
+    assert_numeric_admit_hash_and_collisions();
+    assert_numeric_admit_sentinel_and_signed();
+    assert_numeric_admit_nullable_validity_parity();
+    assert_numeric_admit_combine_cancel_and_overflow();
+
+    // Multi-file Q31/Q32 parity including NULL keys, ties, OFFSET, and >8,192
+    // repeated keys exercising the 8,192 B filter cap end-to-end.
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let (mut rows_f1, mut rows_f2) = build_q32_hits_rows_pair();
+    for k in 10_000_i64..18_250 {
+        rows_f1.push((
+            Some(k),
+            Some((k % 31) as i32),
+            Some((k % 2) as i16),
+            Some(1280),
+            Some(k as f64 * 0.01),
+        ));
+        rows_f2.push((
+            Some(k),
+            Some((k % 31) as i32),
+            Some((k % 2) as i16),
+            Some(1280),
+            Some(k as f64 * 0.02),
+        ));
+    }
+    let f1 = write_q32_hits_file(&fixture, tenant, "q32_scale_1.vortex", 0, &rows_f1).await;
+    let f2 = write_q32_hits_file(&fixture, tenant, "q32_scale_2.vortex", 100_000, &rows_f2).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    MultiFileTable {
+        schema: q32_hits_schema(),
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files: vec![f1, f2],
+        max_partitions: Some(2),
+    }
+    .register(&ctx, "hits");
+
+    let admitted_nf = assert_q32_query_parity(
+        &ctx,
+        "q32_scale_nulls_first",
+        "SELECT watch_id, client_ip, is_refresh, resolution_width, COUNT(*) AS c, \
+         MIN(score) AS min_s FROM hits GROUP BY watch_id, client_ip, is_refresh, \
+         resolution_width ORDER BY c DESC, watch_id ASC NULLS FIRST LIMIT 10 OFFSET 2",
+    )
+    .await;
+    assert!(
+        admitted_nf > 8_192,
+        "scale query must admit > 8,192 keys to exercise the 8,192 B filter cap (got {admitted_nf})"
+    );
+    let admitted_nl = assert_q32_query_parity(
+        &ctx,
+        "q32_scale_nulls_last",
+        "SELECT watch_id, client_ip, is_refresh, resolution_width, COUNT(*) AS c, \
+         AVG(score) AS avg_s FROM hits GROUP BY watch_id, client_ip, is_refresh, \
+         resolution_width ORDER BY c DESC, watch_id DESC NULLS LAST LIMIT 10",
+    )
+    .await;
+    assert!(admitted_nl > 8_192);
+    let admitted_q31 = assert_q32_query_parity(
+        &ctx,
+        "q31_scale_filtered",
+        "SELECT watch_id, client_ip, is_refresh, resolution_width, COUNT(*) AS c, \
+         MAX(score) AS max_s FROM hits WHERE client_ip IS NOT NULL AND client_ip <> 101 \
+         GROUP BY watch_id, client_ip, is_refresh, resolution_width \
+         ORDER BY c DESC, watch_id ASC LIMIT 10",
+    )
+    .await;
+    assert!(admitted_q31 > 8_192);
 }

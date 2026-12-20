@@ -86,6 +86,7 @@ use super::keys::strings::{HashedStringKey, INLINE_STR_MAX, STRING_ARENA_SLAB_BY
 use super::memory::FusedReservation;
 use super::spec::AggregateOutputMode;
 use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
+use crate::storage::dictionary::key::KeyHash;
 
 /// Pinned DataFusion `MetricValue::Count` name for scalar keys admitted into
 /// pass 2 by restricted two-pass candidate admission (REQ-011).
@@ -370,15 +371,17 @@ fn estimate_admit_state_bytes(
     is_varlen: bool,
     est_admitted_keys: usize,
 ) -> usize {
-    let per_admitted_key = if is_varlen {
-        size_of::<HashedStringKey>() + col.avg_byte_width + 8
+    if is_varlen {
+        let per_admitted_key = size_of::<HashedStringKey>() + col.avg_byte_width + 8;
+        est_admitted_keys
+            .saturating_mul(per_admitted_key)
+            .saturating_add(estimate_flat_tag_table_bytes(est_admitted_keys))
+            .saturating_add(estimate_prefilter_bytes(est_admitted_keys))
     } else {
-        size_of::<u64>() + 8
-    };
-    est_admitted_keys
-        .saturating_mul(per_admitted_key)
-        .saturating_add(estimate_flat_tag_table_bytes(est_admitted_keys))
-        .saturating_add(estimate_prefilter_bytes(est_admitted_keys))
+        numeric_admit_layout(est_admitted_keys)
+            .and_then(|(_, _, exact, filter)| exact.checked_add(filter))
+            .unwrap_or(usize::MAX)
+    }
 }
 
 impl TwoPassCostInput<'_> {
@@ -861,11 +864,11 @@ pub(crate) fn estimate_prefilter_bytes(num_keys: usize) -> usize {
 }
 
 /// Compact power-of-two 2-bit negative-probe prefilter attached to
-/// [`FlatU64AdmitSet`] and [`FlatBytesAdmitSet`].
+/// [`FlatBytesAdmitSet`].
 ///
-/// Each admitted key sets two independent bit positions derived from its 64-bit
-/// hash (`h` and `h.rotate_right(32)`). Non-admitted rows fail in L1/L2 on a
-/// single branchless bit check without probing [`FlatTagTable`].
+/// Each admitted byte-key sets two independent bit positions derived from its
+/// 64-bit hash (`h` and `h.rotate_right(32)`). Non-admitted rows fail in L1/L2
+/// on a single branchless bit check without probing [`FlatTagTable`].
 pub(crate) struct TwoBitPrefilter {
     /// Backing bit-array words (`len * 64` is a power of two when non-empty).
     words: Vec<u64>,
@@ -931,20 +934,6 @@ impl TwoBitPrefilter {
         ((w0 & w1) & 1) != 0
     }
 
-    /// Returns the backing `u64` words slice for hoisting out of row loops.
-    #[inline]
-    #[must_use]
-    pub(crate) fn words(&self) -> &[u64] {
-        &self.words
-    }
-
-    /// Returns the bit-index mask for hoisting out of row loops.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn bit_mask(&self) -> u64 {
-        self.bit_mask
-    }
-
     /// Returns heap bytes currently allocated by this prefilter.
     #[inline]
     #[must_use]
@@ -953,157 +942,444 @@ impl TwoBitPrefilter {
     }
 }
 
-/// Compact open-addressed Pass-1 admission set for 64-bit integer scalar keys
-/// (`u64` directly, or `i64` bit-cast via `i64::cast_unsigned`) with a hoisted
-/// 2-bit negative-probe prefilter.
+/// Empty two-word slot sentinel for [`FlatU64AdmitSet`].
+const NUMERIC_ADMIT_EMPTY_SLOT: [u64; 2] = [u64::MAX, u64::MAX];
+/// Canonical two-word key image representing SQL `NULL` on nullable keys.
+const NUMERIC_ADMIT_NULL_IMAGE: [u64; 2] = [0, 1];
+/// Hash route-bit offsets probed by the numeric prefilter (`home(bits, 32|48)`).
+const NUMERIC_ADMIT_FILTER_USED_BITS: [u32; 2] = [32, 48];
+
+/// Returns `(slot_count, filter_bits, exact_bytes, filter_bytes)` for a numeric
+/// [`FlatU64AdmitSet`] sized for `num_keys` input keys, or `None` on
+/// checked-arithmetic overflow:
+/// `slots = max(64, next_power_of_two(2 * N))` (minimum 64 slots = `1,024 B`),
+/// `filter_bits = clamp(log2(next_power_of_two(8 * N)), 6, 16)` (minimum
+/// `64` bits = `8 B`, maximum `65,536` bits = `8,192 B`).
+#[inline]
+#[must_use]
+pub(crate) fn numeric_admit_layout(num_keys: usize) -> Option<(usize, u32, usize, usize)> {
+    let slots = num_keys
+        .checked_mul(2)?
+        .checked_next_power_of_two()?
+        .max(64);
+    let bits = num_keys
+        .checked_mul(8)?
+        .checked_next_power_of_two()?
+        .trailing_zeros()
+        .clamp(6, 16);
+    let exact = slots.checked_mul(size_of::<[u64; 2]>())?;
+    let filter = ((1_usize << bits) / (u64::BITS as usize)).checked_mul(size_of::<u64>())?;
+    Some((slots, bits, exact, filter))
+}
+
+/// Hashes a 1- or 2-word key image with canonical [`KeyHash`].
+#[inline]
+#[must_use]
+const fn numeric_image_hash(image: [u64; 2], nwords: usize) -> KeyHash {
+    if nwords == 1 {
+        KeyHash::word(image[0])
+    } else {
+        KeyHash::of(&image)
+    }
+}
+
+/// Inserts one normalized 1- or 2-word key image `(raw, nwords)` into the
+/// prefilter and contiguous two-word exact slot table, returning `true` when
+/// the image was newly inserted.
+#[inline]
+fn insert_numeric_image(
+    slots: &mut [[u64; 2]],
+    filter: &mut [u64],
+    (slot_bits, slot_mask, filter_bits): (u32, usize, u32),
+    has_sentinel: &mut bool,
+    (raw, nwords): ([u64; 2], usize),
+) -> bool {
+    let nw = nwords.clamp(1, 2);
+    let key = if nw == 1 { [raw[0], 0] } else { raw };
+    let hash = numeric_image_hash(key, nw);
+    for used in NUMERIC_ADMIT_FILTER_USED_BITS {
+        let p = hash.home(filter_bits, used);
+        filter[p >> 6] |= 1_u64 << (p & 63);
+    }
+    if key == NUMERIC_ADMIT_EMPTY_SLOT {
+        if *has_sentinel {
+            return false;
+        }
+        *has_sentinel = true;
+        return true;
+    }
+    let mut idx = hash.home(slot_bits, 0);
+    loop {
+        let slot = slots[idx];
+        if slot == key {
+            return false;
+        }
+        if slot == NUMERIC_ADMIT_EMPTY_SLOT {
+            slots[idx] = key;
+            return true;
+        }
+        idx = (idx + 1) & slot_mask;
+    }
+}
+
+/// Contiguous two-word open-addressed Pass-1 admission set for numeric scalar
+/// keys and nullable two-word key images, homed by canonical [`KeyHash`] and
+/// guarded by a capped L1 prefilter (`64..=65,536` bits, `<= 8,192` bytes).
 pub(crate) struct FlatU64AdmitSet {
-    prefilter: TwoBitPrefilter,
-    table: FlatTagTable<u32>,
-    keys: Vec<u64>,
-    admit_null: bool,
+    /// Contiguous two-word slots; empty entries equal [`NUMERIC_ADMIT_EMPTY_SLOT`].
+    slots: Vec<[u64; 2]>,
+    /// Power-of-two index mask (`slots.len() - 1`).
+    slot_mask: usize,
+    /// `log2(slots.len())` passed to [`KeyHash::home`].
+    slot_bits: u32,
+    /// Capped prefilter bitmap (`1..=1,024` words / `8..=8,192` bytes).
+    filter: Vec<u64>,
+    /// `log2` bit count of [`Self::filter`] (`6..=16`).
+    filter_bits: u32,
+    /// Key image width (`1` for non-nullable keys, `2` for nullable keys).
+    img_words: usize,
+    /// Distinct admitted images inserted (including `NULL` and sentinel images).
+    distinct_count: usize,
+    /// Tracks whether the literal [`NUMERIC_ADMIT_EMPTY_SLOT`] image is admitted.
+    has_sentinel: bool,
+    /// Selected rows eliminated before Pass 2.
     eliminated_rows: u64,
+    /// Prefilter-rejected probes recorded under unit/integration tests.
     #[cfg(test)]
     prefilter_rejects: AtomicU64,
+    /// Exact-table probes executed after passing the prefilter under tests.
     #[cfg(test)]
     exact_probes: AtomicU64,
-    _reservation: FusedReservation,
+    /// Memory-pool reservation charging [`Self::slots`] and [`Self::filter`].
+    reservation: FusedReservation,
 }
 
 impl FlatU64AdmitSet {
-    /// Builds a [`FlatU64AdmitSet`] from already-deduplicated `keys`,
-    /// pre-admitting the projected table and 2-bit prefilter footprint before
-    /// allocating, polling `cancel` every 4,096 keys, and reconciling the
-    /// reservation to exact live bytes before returning.
+    /// Builds from owned `keys` deriving nullability from `admit_null`,
+    /// charging input plus backing before allocation and reconciling to exact
+    /// backing bytes after dropping `keys`.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` cannot
-    /// admit the table and prefilter storage, or [`DataFusionError::Execution`]
-    /// if `cancel` is triggered.
+    /// Returns [`DataFusionError::ResourcesExhausted`] on overflow or refusal,
+    /// [`DataFusionError::Internal`] if yielded items exceed `keys.len()`, or
+    /// [`DataFusionError::Execution`] if `cancel` is triggered.
+    #[cfg(test)]
     pub(crate) fn try_from_keys(
         keys: Vec<u64>,
         admit_null: bool,
         eliminated_rows: u64,
+        reservation: FusedReservation,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Self> {
+        Self::try_from_keys_with_nullability(
+            keys,
+            admit_null,
+            admit_null,
+            eliminated_rows,
+            reservation,
+            cancel,
+        )
+    }
+
+    /// Builds from owned `keys` with explicit schema-derived `nullable` image
+    /// width (`1` word when non-nullable, `2` words when `nullable || admit_null`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on overflow or refusal,
+    /// [`DataFusionError::Internal`] if yielded items exceed `keys.len()`, or
+    /// [`DataFusionError::Execution`] if `cancel` is triggered.
+    pub(crate) fn try_from_keys_with_nullability(
+        keys: Vec<u64>,
+        nullable: bool,
+        admit_null: bool,
+        eliminated_rows: u64,
+        reservation: FusedReservation,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Self> {
+        let input_bytes = keys
+            .capacity()
+            .checked_mul(size_of::<u64>())
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted("numeric admission input overflow".to_owned())
+            })?;
+        let nw = if nullable || admit_null { 2 } else { 1 };
+        let mut set = Self::try_from_key_images(
+            keys.iter().map(|&k| ([k, 0], nw)),
+            keys.len(),
+            input_bytes,
+            (nullable, admit_null),
+            eliminated_rows,
+            reservation,
+            cancel,
+        )?;
+        drop(keys);
+        set.reservation.sync_exact(set.backing_bytes())?;
+        Ok(set)
+    }
+
+    /// Streams caller-charged `&[u64]` slices directly into a new set without
+    /// concatenating them into an intermediate key vector, preserving
+    /// schema-derived `nullable` image width.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on overflow or refusal,
+    /// [`DataFusionError::Internal`] if items exceed `total_keys`, or
+    /// [`DataFusionError::Execution`] if `cancel` is triggered.
+    pub(crate) fn try_from_u64_slices<'a>(
+        slices: impl IntoIterator<Item = &'a [u64]>,
+        total_keys: usize,
+        (nullable, admit_null): (bool, bool),
+        eliminated_rows: u64,
+        reservation: FusedReservation,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Self> {
+        let nw = if nullable || admit_null { 2 } else { 1 };
+        Self::try_from_key_images(
+            slices
+                .into_iter()
+                .flat_map(|s| s.iter().map(|&k| ([k, 0], nw))),
+            total_keys,
+            0,
+            (nullable, admit_null),
+            eliminated_rows,
+            reservation,
+            cancel,
+        )
+    }
+
+    /// Builds from 1- or 2-word key images `(img, nw)` with `(nullable, admit_null)`,
+    /// inserting [`NUMERIC_ADMIT_NULL_IMAGE`] when `admit_null` is `true` and
+    /// preserving [`NUMERIC_ADMIT_EMPTY_SLOT`] via `has_sentinel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on overflow or refusal,
+    /// [`DataFusionError::Internal`] if items exceed `total_keys`, or
+    /// [`DataFusionError::Execution`] if `cancel` is triggered.
+    pub(crate) fn try_from_key_images(
+        images: impl IntoIterator<Item = ([u64; 2], usize)>,
+        total_keys: usize,
+        input_bytes: usize,
+        (nullable, admit_null): (bool, bool),
+        eliminated_rows: u64,
         mut reservation: FusedReservation,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<Self> {
-        const POLL_MASK: usize = 4095;
-        const PREFETCH_AHEAD: usize = 8;
-        let est_bytes = keys
-            .capacity()
-            .saturating_mul(size_of::<u64>())
-            .saturating_add(estimate_flat_tag_table_bytes(keys.len()))
-            .saturating_add(estimate_prefilter_bytes(keys.len()));
-        reservation.sync_exact(est_bytes)?;
-        let mut prefilter = TwoBitPrefilter::with_capacity(keys.len());
-        let mut table = FlatTagTable::with_capacity(keys.len());
-        for (slot, &key) in keys.iter().enumerate() {
-            if (slot & POLL_MASK) == 0 && cancel.is_some_and(CancellationToken::is_cancelled) {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
+        let img_words = if nullable || admit_null { 2 } else { 1 };
+        let sized_keys = total_keys
+            .checked_add(usize::from(admit_null))
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted("numeric admission count overflow".to_owned())
+            })?;
+        let (slot_count, filter_bits, exact_bytes, filter_bytes) = numeric_admit_layout(sized_keys)
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted("numeric admission size overflow".to_owned())
+            })?;
+        let peak_bytes = input_bytes
+            .checked_add(exact_bytes)
+            .and_then(|b| b.checked_add(filter_bytes))
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted("numeric admission budget overflow".to_owned())
+            })?;
+        reservation.sync_exact(peak_bytes)?;
+        let mut slots = vec![NUMERIC_ADMIT_EMPTY_SLOT; slot_count];
+        let mut filter = vec![0_u64; filter_bytes / size_of::<u64>()];
+        let slot_mask = slot_count - 1;
+        let slot_bits = slot_count.trailing_zeros();
+        let (mut distinct_count, mut has_sentinel, mut seen) = (0_usize, false, 0_usize);
+        for (raw, nwords) in images {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
             }
-            if let Some(&ahead_key) = keys.get(slot + PREFETCH_AHEAD) {
-                let ah = mix_u64(ahead_key);
-                table.prefetch(ah);
-                if !prefilter.words.is_empty() {
-                    let b0 = usize::try_from(ah & prefilter.bit_mask)
-                        .expect("prefilter bit index fits in usize");
-                    datafusion::physical_expr_common::binary_view_map::prefetch_slice_element(
-                        &prefilter.words,
-                        b0 >> 6,
-                    );
-                }
+            if seen >= total_keys {
+                return Err(DataFusionError::Internal(
+                    "numeric admission image count exceeded reservation".to_owned(),
+                ));
             }
-            let h = mix_u64(key);
-            prefilter.insert_hash(h);
-            let idx = u32::try_from(slot).expect("admitted key slot fits in u32");
-            table.insert_unique(h, idx, |&s| mix_u64(keys[s as usize]));
+            seen += 1;
+            if insert_numeric_image(
+                &mut slots,
+                &mut filter,
+                (slot_bits, slot_mask, filter_bits),
+                &mut has_sentinel,
+                (raw, nwords),
+            ) {
+                distinct_count += 1;
+            }
         }
-        let actual_bytes = table
-            .allocation_size()
-            .saturating_add(prefilter.allocated_bytes())
-            .saturating_add(keys.capacity().saturating_mul(size_of::<u64>()));
-        reservation.sync_exact(actual_bytes)?;
-        Ok(Self {
-            prefilter,
-            table,
-            keys,
-            admit_null,
+        if admit_null {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            if insert_numeric_image(
+                &mut slots,
+                &mut filter,
+                (slot_bits, slot_mask, filter_bits),
+                &mut has_sentinel,
+                (NUMERIC_ADMIT_NULL_IMAGE, 2),
+            ) {
+                distinct_count += 1;
+            }
+        }
+        let mut set = Self {
+            slots,
+            slot_mask,
+            slot_bits,
+            filter,
+            filter_bits,
+            img_words,
+            distinct_count,
+            has_sentinel,
             eliminated_rows,
             #[cfg(test)]
             prefilter_rejects: AtomicU64::new(0),
             #[cfg(test)]
             exact_probes: AtomicU64::new(0),
-            _reservation: reservation,
-        })
+            reservation,
+        };
+        if input_bytes == 0 {
+            set.reservation.sync_exact(set.backing_bytes())?;
+        }
+        Ok(set)
     }
 
-    /// Returns the 2-bit prefilter backing words for hoisting out of Pass-2
-    /// tight loops.
+    /// Returns `(exact_bytes, filter_bytes)` owned by this set.
+    #[inline]
+    #[must_use]
+    pub(crate) fn backing_parts(&self) -> (usize, usize) {
+        (
+            self.slots.capacity().saturating_mul(size_of::<[u64; 2]>()),
+            self.filter.capacity().saturating_mul(size_of::<u64>()),
+        )
+    }
+
+    /// Total heap backing bytes owned by exact slots and the prefilter.
+    #[inline]
+    #[must_use]
+    pub(crate) fn backing_bytes(&self) -> usize {
+        let (exact, filter) = self.backing_parts();
+        exact.saturating_add(filter)
+    }
+
+    /// Returns the capped prefilter backing words for hoisting out of loops.
     #[inline]
     #[must_use]
     pub(crate) fn prefilter_words(&self) -> &[u64] {
-        self.prefilter.words()
+        &self.filter
     }
 
-    /// Returns the 2-bit prefilter bit mask for hoisting out of Pass-2 tight
-    /// loops.
+    /// Returns the capped prefilter exponent (`log2(bits)`) for Pass-2 loops.
     #[inline]
     #[must_use]
-    pub(crate) const fn prefilter_bit_mask(&self) -> u64 {
-        self.prefilter.bit_mask()
+    pub(crate) const fn prefilter_bits(&self) -> u32 {
+        self.filter_bits
     }
 
-    /// Returns `true` when `key` is admitted into Pass 2, checking the
-    /// caller-hoisted `(filter_words, filter_mask)` 2-bit prefilter before
-    /// probing [`FlatTagTable`].
+    /// Returns the schema-derived key image width (`1` or `2` words).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn image_words(&self) -> usize {
+        self.img_words
+    }
+
+    /// Returns `true` when `(image, nwords)` passes the hoisted prefilter and
+    /// matches `has_sentinel` or an exact contiguous slot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `filter_words` is shorter than `(1 << filter_bits) / 64` words.
     #[inline]
     #[must_use]
-    pub(crate) fn is_admitted_hoisted(
+    pub(crate) fn is_admitted_image_hoisted(
         &self,
-        key: u64,
+        image: [u64; 2],
+        nwords: usize,
         filter_words: &[u64],
-        filter_mask: u64,
+        filter_bits: u32,
     ) -> bool {
-        if filter_words.is_empty() {
-            return false;
-        }
-        let h = mix_u64(key);
-        if !TwoBitPrefilter::may_contain_hoisted(filter_words, filter_mask, h) {
+        let nw = nwords.clamp(1, 2);
+        let key = if nw == 1 { [image[0], 0] } else { image };
+        let hash = numeric_image_hash(key, nw);
+        let p0 = hash.home(filter_bits, NUMERIC_ADMIT_FILTER_USED_BITS[0]);
+        let p1 = hash.home(filter_bits, NUMERIC_ADMIT_FILTER_USED_BITS[1]);
+        if (((filter_words[p0 >> 6] >> (p0 & 63)) & (filter_words[p1 >> 6] >> (p1 & 63))) & 1) == 0
+        {
             #[cfg(test)]
             self.prefilter_rejects.fetch_add(1, AtomicOrdering::Relaxed);
             return false;
         }
         #[cfg(test)]
         self.exact_probes.fetch_add(1, AtomicOrdering::Relaxed);
-        self.table
-            .find(h, |&slot| self.keys[slot as usize] == key)
-            .is_some()
+        if key == NUMERIC_ADMIT_EMPTY_SLOT {
+            return self.has_sentinel;
+        }
+        let mut idx = hash.home(self.slot_bits, 0);
+        loop {
+            let slot = self.slots[idx];
+            if slot == key {
+                return true;
+            }
+            if slot == NUMERIC_ADMIT_EMPTY_SLOT {
+                return false;
+            }
+            idx = (idx + 1) & self.slot_mask;
+        }
     }
 
-    /// Returns `true` when `key` is admitted into Pass 2.
+    /// Returns `true` when non-null `key` is admitted under this set's image
+    /// width (`1` or `2` words), using hoisted prefilter arguments.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fw` is shorter than `(1 << fbits) / 64` words.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_admitted_hoisted(&self, key: u64, fw: &[u64], fbits: u32) -> bool {
+        self.is_admitted_image_hoisted([key, 0], self.img_words, fw, fbits)
+    }
+
+    /// Returns `true` when SQL `NULL` (`[0, 1]`) is admitted under this set's
+    /// image width, using hoisted prefilter arguments.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fw` is shorter than `(1 << fbits) / 64` words.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_admitted_null_hoisted(&self, fw: &[u64], fbits: u32) -> bool {
+        self.img_words == 2
+            && self.is_admitted_image_hoisted(NUMERIC_ADMIT_NULL_IMAGE, 2, fw, fbits)
+    }
+
+    /// Returns `true` when non-null `key` is admitted into Pass 2.
     #[inline]
     #[must_use]
     pub(crate) fn is_admitted(&self, key: u64) -> bool {
-        self.is_admitted_hoisted(key, self.prefilter.words(), self.prefilter.bit_mask())
+        self.is_admitted_hoisted(key, &self.filter, self.filter_bits)
     }
 
-    /// Returns total admitted keys (including `NULL` when admitted).
+    /// Returns total distinct admitted key images (including `NULL` when
+    /// admitted and stored as [`NUMERIC_ADMIT_NULL_IMAGE`]).
     #[inline]
     #[must_use]
-    pub(crate) fn admitted_key_count(&self) -> usize {
-        self.keys.len() + usize::from(self.admit_null)
+    pub(crate) const fn admitted_key_count(&self) -> usize {
+        self.distinct_count
     }
 
-    /// Returns the number of probes rejected by the 2-bit prefilter before
-    /// touching [`FlatTagTable`].
+    /// Returns probes rejected by the prefilter before exact slot probing.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn prefilter_reject_count(&self) -> u64 {
         self.prefilter_rejects.load(AtomicOrdering::Relaxed)
     }
 
-    /// Returns the number of probes that passed the 2-bit prefilter and
-    /// executed an exact [`FlatTagTable`] lookup.
+    /// Returns probes that passed the prefilter and ran exact slot lookup.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn exact_probe_count(&self) -> u64 {
@@ -1367,11 +1643,16 @@ impl CompactAdmitSet {
     }
 
     /// Returns `true` when SQL `NULL` is conservatively admitted into Pass 2.
+    ///
+    /// Numeric sets derive this directly by probing [`NUMERIC_ADMIT_NULL_IMAGE`]
+    /// through [`FlatU64AdmitSet::is_admitted_null_hoisted`].
     #[inline]
     #[must_use]
-    pub(crate) const fn admit_null(&self) -> bool {
+    pub(crate) fn admit_null(&self) -> bool {
         match self {
-            Self::I64(s) | Self::U64(s) => s.admit_null,
+            Self::I64(s) | Self::U64(s) => {
+                s.is_admitted_null_hoisted(s.prefilter_words(), s.prefilter_bits())
+            }
             Self::Bool(s) => s.admit_null,
             Self::Bytes(s) => s.admit_null,
         }
@@ -1405,8 +1686,8 @@ impl CompactAdmitSet {
         matches!(self, Self::Bytes(s) if s.is_admitted(bytes))
     }
 
-    /// Returns total probes rejected by the 2-bit prefilter before touching
-    /// [`FlatTagTable`].
+    /// Returns total probes rejected by the prefilter before touching exact
+    /// numeric slots or the bytes [`FlatTagTable`].
     #[cfg(test)]
     #[must_use]
     pub(crate) fn prefilter_reject_count(&self) -> u64 {
@@ -1417,8 +1698,8 @@ impl CompactAdmitSet {
         }
     }
 
-    /// Returns total probes that passed the 2-bit prefilter and executed an
-    /// exact [`FlatTagTable`] lookup.
+    /// Returns total probes that passed the prefilter and executed an exact
+    /// numeric slot probe or bytes [`FlatTagTable`] lookup.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn exact_probe_count(&self) -> u64 {
@@ -1679,798 +1960,4 @@ impl TwoPassAdmissionSpec {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use datafusion::error::DataFusionError;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-
-    use super::*;
-
-    fn eligible_input(limit: usize, offset: usize) -> TwoPassEligibilityInput {
-        TwoPassEligibilityInput {
-            output_mode: AggregateOutputMode::Single,
-            domain_coverage: DomainCoverage::Complete,
-            total_selected_files: 2,
-            total_selected_partitions: 2,
-            scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
-            primary_order: PrimaryOrderKind::CountStarDesc,
-            secondary_scalar_order: Some(SecondaryScalarOrder::Asc { nulls_first: false }),
-            having_clause: HavingClause::Absent,
-            expression_fallibility: ExpressionFallibility::Infallible,
-            limit,
-            offset,
-        }
-    }
-
-    #[test]
-    fn split_worker_partial_mode_and_incomplete_coverage_must_decline() {
-        let mut partial_input = eligible_input(1, 0);
-        partial_input.output_mode = AggregateOutputMode::Partial;
-        assert_eq!(
-            TwoPassAdmissionSpec::try_new(partial_input),
-            Err(TwoPassDeclineReason::SplitWorkerDomain)
-        );
-
-        let mut incomplete_input = eligible_input(1, 0);
-        incomplete_input.domain_coverage = DomainCoverage::Incomplete;
-        assert_eq!(
-            TwoPassAdmissionSpec::try_new(incomplete_input),
-            Err(TwoPassDeclineReason::IncompleteDomainCoverage)
-        );
-
-        let mut final_input = eligible_input(2, 1);
-        final_input.output_mode = AggregateOutputMode::Final;
-        let spec = TwoPassAdmissionSpec::try_new(final_input).expect("Final mode eligible");
-        assert_eq!(
-            spec.domain_proof().output_mode(),
-            AggregateOutputMode::Final
-        );
-        assert_eq!(spec.retention_bound(), 3);
-    }
-
-    #[test]
-    fn having_non_count_sort_bad_secondary_sort_missing_key_and_fallible_expr_decline() {
-        let mut having_input = eligible_input(1, 0);
-        having_input.having_clause = HavingClause::Present;
-        assert_eq!(
-            TwoPassAdmissionSpec::try_new(having_input),
-            Err(TwoPassDeclineReason::HasHavingPredicate)
-        );
-
-        let mut non_count_input = eligible_input(1, 0);
-        non_count_input.primary_order = PrimaryOrderKind::Other;
-        assert_eq!(
-            TwoPassAdmissionSpec::try_new(non_count_input),
-            Err(TwoPassDeclineReason::NonCountPrimaryOrder)
-        );
-
-        let mut not_in_group_input = eligible_input(1, 0);
-        not_in_group_input.scalar_key_membership = ScalarKeyMembership::OutsideFinalGroupKey;
-        assert_eq!(
-            TwoPassAdmissionSpec::try_new(not_in_group_input),
-            Err(TwoPassDeclineReason::ScalarKeyNotInGroupKey)
-        );
-
-        let mut bad_secondary_input = eligible_input(1, 0);
-        bad_secondary_input.secondary_scalar_order = None;
-        assert_eq!(
-            TwoPassAdmissionSpec::try_new(bad_secondary_input),
-            Err(TwoPassDeclineReason::UnsupportedSecondaryOrder)
-        );
-
-        let mut fallible_input = eligible_input(1, 0);
-        fallible_input.expression_fallibility = ExpressionFallibility::Fallible;
-        assert_eq!(
-            TwoPassAdmissionSpec::try_new(fallible_input),
-            Err(TwoPassDeclineReason::FallibleExpression)
-        );
-
-        let overflow_input = eligible_input(usize::MAX, 1);
-        assert_eq!(
-            TwoPassAdmissionSpec::try_new(overflow_input),
-            Err(TwoPassDeclineReason::UnsupportedAggregateShape)
-        );
-    }
-
-    #[test]
-    fn metric_constants_preserve_contract() {
-        assert_eq!(TWO_PASS_ADMITTED_KEYS_METRIC, "two_pass_admitted_keys");
-        assert_eq!(TWO_PASS_ELIMINATED_ROWS_METRIC, "two_pass_eliminated_rows");
-        assert_eq!(TWO_PASS_DECLINED_METRIC, "two_pass_declined");
-    }
-
-    #[test]
-    fn profitability_gate_declines_q14_q16_q40_q41_and_admits_profitable_composite_shapes() {
-        // Q40: (URLHash: Int64, EventDate: Date32) -> all fixed -> decline.
-        assert_eq!(
-            select_profitable_scalar_key(&[DataType::Int64, DataType::Date32], None),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // Q41: (WindowClientWidth: Int16, WindowClientHeight: Int16) -> all fixed -> decline.
-        assert_eq!(
-            select_profitable_scalar_key(&[DataType::Int16, DataType::Int16], None),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // Q14: (SearchEngineID: Int16, SearchPhrase: Utf8) -> FixedPlusStr / low-card -> decline.
-        assert_eq!(
-            select_profitable_scalar_key(&[DataType::Int16, DataType::Utf8], None),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // Q16: (UserID: Int64, SearchPhrase: Utf8) -> FixedPlusStr -> decline.
-        assert_eq!(
-            select_profitable_scalar_key(&[DataType::Int64, DataType::Utf8], None),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // Pinned low-card Int16 on (Int16, Utf8, Utf8) -> decline.
-        assert_eq!(
-            select_profitable_scalar_key(
-                &[DataType::Int16, DataType::Utf8, DataType::Utf8],
-                Some(0),
-            ),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // Unpinned (Int16, Int64, Utf8, Utf8) -> skips low-card Int16 (0) and selects Int64 (1).
-        assert_eq!(
-            select_profitable_scalar_key(
-                &[
-                    DataType::Int16,
-                    DataType::Int64,
-                    DataType::Utf8,
-                    DataType::Utf8,
-                ],
-                None,
-            ),
-            Ok(1)
-        );
-        // Profitable (Int64, Utf8, Utf8) -> selects Int64 (0).
-        assert_eq!(
-            select_profitable_scalar_key(&[DataType::Int64, DataType::Utf8, DataType::Utf8], None,),
-            Ok(0)
-        );
-        // Tier-1 (Utf8, Utf8) with pinned secondary scalar order -> admitted at pos 0.
-        assert_eq!(
-            select_profitable_scalar_key(&[DataType::Utf8, DataType::Utf8], Some(0)),
-            Ok(0)
-        );
-    }
-
-    /// Fixed-limit test memory pool whose `try_grow` refusal returns an empty
-    /// `ResourcesExhausted` error with zero heap allocations, isolating
-    /// table/prefilter allocations under `count_thread_allocations`.
-    #[derive(Debug)]
-    struct ZeroAllocLimitPool {
-        limit: usize,
-        reserved: std::sync::atomic::AtomicUsize,
-    }
-
-    impl ZeroAllocLimitPool {
-        /// Creates a new zero-alloc refusal pool capped at `limit` bytes.
-        fn new(limit: usize) -> Self {
-            Self {
-                limit,
-                reserved: std::sync::atomic::AtomicUsize::new(0),
-            }
-        }
-    }
-
-    impl std::fmt::Display for ZeroAllocLimitPool {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "ZeroAllocLimitPool(limit={})", self.limit)
-        }
-    }
-
-    impl MemoryPool for ZeroAllocLimitPool {
-        fn name(&self) -> &'static str {
-            "ZeroAllocLimitPool"
-        }
-
-        fn grow(
-            &self,
-            _reservation: &datafusion::execution::memory_pool::MemoryReservation,
-            additional: usize,
-        ) {
-            self.reserved.fetch_add(additional, AtomicOrdering::SeqCst);
-        }
-
-        fn shrink(
-            &self,
-            _reservation: &datafusion::execution::memory_pool::MemoryReservation,
-            shrink: usize,
-        ) {
-            self.reserved.fetch_sub(shrink, AtomicOrdering::SeqCst);
-        }
-
-        fn try_grow(
-            &self,
-            _reservation: &datafusion::execution::memory_pool::MemoryReservation,
-            additional: usize,
-        ) -> DataFusionResult<()> {
-            let mut cur = self.reserved.load(AtomicOrdering::SeqCst);
-            loop {
-                let Some(next) = cur.checked_add(additional) else {
-                    return Err(DataFusionError::ResourcesExhausted(String::new()));
-                };
-                if next > self.limit {
-                    return Err(DataFusionError::ResourcesExhausted(String::new()));
-                }
-                match self.reserved.compare_exchange_weak(
-                    cur,
-                    next,
-                    AtomicOrdering::SeqCst,
-                    AtomicOrdering::SeqCst,
-                ) {
-                    Ok(_) => return Ok(()),
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-
-        fn reserved(&self) -> usize {
-            self.reserved.load(AtomicOrdering::SeqCst)
-        }
-    }
-
-    /// Verifies tight-pool pre-admission refuses BEFORE allocating table or
-    /// prefilter storage, while a generous pool allocates above baseline.
-    ///
-    /// # Panics
-    ///
-    /// Panics if refusal allocates beyond baseline or reservations do not settle.
-    fn assert_flat_u64_admit_pre_admission_and_non_vacuity() {
-        let tight_keys = vec![1_u64];
-        let est_bytes = tight_keys
-            .capacity()
-            .saturating_mul(size_of::<u64>())
-            .saturating_add(estimate_flat_tag_table_bytes(tight_keys.len()))
-            .saturating_add(estimate_prefilter_bytes(tight_keys.len()));
-        let baseline_pool: Arc<dyn MemoryPool> = Arc::new(ZeroAllocLimitPool::new(32));
-        let mut baseline_res = FusedReservation::new("test_tight_admit", &baseline_pool);
-        let (baseline_out, baseline_refusal_allocs) =
-            crate::fused::test_support::count_thread_allocations(|| {
-                baseline_res.sync_exact(est_bytes)
-            });
-        assert!(matches!(
-            baseline_out,
-            Err(DataFusionError::ResourcesExhausted(_))
-        ));
-        assert_eq!(baseline_refusal_allocs, 0);
-        drop(baseline_res);
-        assert_eq!(baseline_pool.reserved(), 0);
-
-        let tight: Arc<dyn MemoryPool> = Arc::new(ZeroAllocLimitPool::new(32));
-        let tight_res = FusedReservation::new("test_tight_admit", &tight);
-        let (refused_out, refused_allocs) =
-            crate::fused::test_support::count_thread_allocations(|| {
-                FlatU64AdmitSet::try_from_keys(tight_keys, false, 0, tight_res, None)
-            });
-        let err = refused_out
-            .err()
-            .expect("32 B pool must refuse FlatU64AdmitSet pre-admission");
-        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-        assert_eq!(
-            refused_allocs, baseline_refusal_allocs,
-            "refused FlatU64AdmitSet::try_from_keys must perform zero table/prefilter \
-             allocations beyond sync_exact refusal baseline (got {refused_allocs}, baseline {baseline_refusal_allocs})"
-        );
-        assert_eq!(tight.reserved(), 0);
-
-        let generous: Arc<dyn MemoryPool> = Arc::new(ZeroAllocLimitPool::new(1024 * 1024));
-        let generous_keys: Vec<u64> = (0..64).collect();
-        let generous_res = FusedReservation::new("test_generous_admit", &generous);
-        let (generous_out, generous_allocs) =
-            crate::fused::test_support::count_thread_allocations(|| {
-                FlatU64AdmitSet::try_from_keys(generous_keys, false, 0, generous_res, None)
-            });
-        let generous_set = generous_out.expect("generous pool must admit FlatU64AdmitSet");
-        assert!(
-            generous_allocs > baseline_refusal_allocs,
-            "generous FlatU64AdmitSet::try_from_keys must allocate table/prefilter above \
-             refusal baseline (got {generous_allocs}, baseline {baseline_refusal_allocs})"
-        );
-        assert!(generous_set.is_admitted(42));
-        drop(generous_set);
-        assert_eq!(generous.reserved(), 0);
-    }
-
-    #[test]
-    fn compact_admit_set_pre_admits_before_alloc_and_releases_on_drop() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
-        {
-            let set = FlatU64AdmitSet::try_from_keys(
-                vec![
-                    10_i64.cast_unsigned(),
-                    42_i64.cast_unsigned(),
-                    (-7_i64).cast_unsigned(),
-                ],
-                true,
-                15,
-                FusedReservation::new("test_i64_admit", &pool),
-                None,
-            )
-            .expect("admit i64 set");
-            let i64_set = CompactAdmitSet::I64(set);
-            assert!(i64_set.is_admitted_i64(42));
-            assert!(i64_set.is_admitted_i64(-7));
-            assert!(!i64_set.is_admitted_i64(99));
-            assert!(i64_set.admit_null());
-            assert_eq!(i64_set.admitted_key_count(), 4);
-            assert_eq!(i64_set.eliminated_rows(), 15);
-            assert!(pool.reserved() > 0);
-        }
-        assert_eq!(pool.reserved(), 0);
-
-        {
-            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-            let mut arena = StringArena::default();
-            let keys = vec![
-                HashedStringKey::from_bytes(b"short", &mut arena, &hasher),
-                HashedStringKey::from_bytes(
-                    b"long_out_of_line_string_key_value",
-                    &mut arena,
-                    &hasher,
-                ),
-            ];
-            let set = FlatBytesAdmitSet::try_from_owned_keys(
-                keys,
-                arena,
-                false,
-                50,
-                FusedReservation::new("test_bytes_admit", &pool),
-                None,
-            )
-            .expect("admit bytes set");
-            let bytes_set = CompactAdmitSet::Bytes(set);
-            assert!(bytes_set.is_admitted_bytes(b"short"));
-            assert!(bytes_set.is_admitted_bytes(b"long_out_of_line_string_key_value"));
-            assert!(!bytes_set.is_admitted_bytes(b"missing"));
-            assert!(!bytes_set.admit_null());
-            assert_eq!(bytes_set.admitted_key_count(), 2);
-            assert_eq!(bytes_set.eliminated_rows(), 50);
-            assert!(pool.reserved() > 0);
-        }
-        assert_eq!(pool.reserved(), 0);
-
-        assert_flat_u64_admit_pre_admission_and_non_vacuity();
-    }
-
-    /// Verifies [`estimate_flat_tag_table_bytes`] matches DataFusion's exact
-    /// `FlatTagTable::allocation_size()` across empty, small, boundary, and
-    /// large capacities.
-    #[test]
-    fn estimate_flat_tag_table_bytes_matches_actual_allocation_size() {
-        for cap in [0, 1, 11, 12, 13, 24, 25, 100, 1024, 4096] {
-            let table: FlatTagTable<u32> = FlatTagTable::with_capacity(cap);
-            assert_eq!(
-                estimate_flat_tag_table_bytes(cap),
-                table.allocation_size(),
-                "estimate must match FlatTagTable::allocation_size for cap={cap}"
-            );
-        }
-    }
-
-    /// Helper constructing a baseline [`TwoPassCostInput`] for cost-model tests.
-    fn test_cost_input(
-        columns: &[TwoPassColumnCostInput],
-        pinned_scalar_pos: Option<usize>,
-        retention_bound: usize,
-        estimated_rows: Option<usize>,
-        memory_budget_bytes: Option<usize>,
-    ) -> TwoPassCostInput<'_> {
-        TwoPassCostInput {
-            columns,
-            pinned_scalar_pos,
-            retention_bound,
-            estimated_rows,
-            has_filter: false,
-            memory_budget_bytes,
-            rider_col_count: 0,
-            rider_work_weight: 0,
-        }
-    }
-
-    /// Verifies [`select_profitable_scalar_key_with_cost`] uses cardinality,
-    /// null counts, retention bounds, and memory budgets to admit profitable
-    /// shapes and conservatively decline unprofitable or over-budget shapes.
-    #[test]
-    fn profitability_cost_model_uses_cardinality_nulls_retention_and_budget() {
-        let base_cols = [
-            TwoPassColumnCostInput {
-                data_type: DataType::Int64,
-                distinct_count: Some(90_000),
-                null_count: Some(100),
-                avg_byte_width: 8,
-                is_computed: false,
-            },
-            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
-            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
-        ];
-        let mem64 = Some(64 * 1024 * 1024);
-
-        // High-NDV scalar key over 100k rows with small LIMIT+OFFSET -> profitable!
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &base_cols,
-                None,
-                10,
-                Some(100_000),
-                mem64,
-            )),
-            Ok(0)
-        );
-
-        // Low-NDV scalar key where every key repeats heavily -> MUST decline.
-        let mut low_ndv_cols = base_cols.clone();
-        low_ndv_cols[0].distinct_count = Some(1_000);
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &low_ndv_cols,
-                Some(0),
-                10,
-                Some(100_000),
-                mem64,
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-
-        // High null rate (>= 50% NULLs unconditionally admitted) -> MUST decline.
-        let mut high_null_cols = base_cols.clone();
-        high_null_cols[0].null_count = Some(60_000);
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &high_null_cols,
-                Some(0),
-                10,
-                Some(100_000),
-                mem64,
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-
-        // Retention bound >= NDV or >= estimated_rows -> MUST decline.
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &base_cols,
-                Some(0),
-                95_000,
-                Some(100_000),
-                mem64,
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-
-        // Uncosted huge retention bound (no row stats) -> conservatively decline.
-        let uncosted_cols = [
-            TwoPassColumnCostInput::from_data_type(DataType::Int64),
-            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
-            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
-        ];
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &uncosted_cols,
-                None,
-                100_000,
-                None,
-                None,
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-
-        // Memory budget too tight for retention state -> decline.
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &base_cols,
-                Some(0),
-                10_000,
-                Some(100_000),
-                Some(64 * 1024),
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-    }
-
-    /// Verifies `FixedPlusStr` shapes (`Q16` `UserID: Int64 + SearchPhrase: Utf8`
-    /// and `Q14` `SearchEngineID: Int32 + SearchPhrase: Utf8`) stay on the
-    /// memory-bounded single-pass grouped path and do NOT take the two-pass
-    /// 64-bit scalar path even on 100M-row scans or with high-NDV statistics.
-    #[test]
-    fn fixed_plus_str_q16_declines_two_pass_to_safe_grouped_path() {
-        let q16_uncosted_ndv = [
-            TwoPassColumnCostInput::from_data_type(DataType::Int64),
-            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
-        ];
-        // Large 100M-row scan without NDV stats (Q16) -> declines to safe grouped path.
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
-                columns: &q16_uncosted_ndv,
-                pinned_scalar_pos: None,
-                retention_bound: 10,
-                estimated_rows: Some(100_000_000),
-                has_filter: false,
-                memory_budget_bytes: None,
-                rider_col_count: 0,
-                rider_work_weight: 0,
-            }),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // Tiny scan without NDV stats -> declines.
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
-                columns: &q16_uncosted_ndv,
-                pinned_scalar_pos: None,
-                retention_bound: 10,
-                estimated_rows: Some(500),
-                has_filter: false,
-                memory_budget_bytes: None,
-                rider_col_count: 0,
-                rider_work_weight: 0,
-            }),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // Explicit high-NDV Q16 -> still declines to single-pass FixedPlusStr.
-        let q16_high_ndv = [
-            TwoPassColumnCostInput {
-                data_type: DataType::Int64,
-                distinct_count: Some(90_000),
-                null_count: Some(0),
-                avg_byte_width: 8,
-                is_computed: false,
-            },
-            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
-        ];
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
-                columns: &q16_high_ndv,
-                pinned_scalar_pos: None,
-                retention_bound: 10,
-                estimated_rows: Some(100_000),
-                has_filter: false,
-                memory_budget_bytes: Some(64 * 1024 * 1024),
-                rider_col_count: 0,
-                rider_work_weight: 0,
-            }),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // Q14 (SearchEngineID: Int32, SearchPhrase: Utf8) -> declines.
-        let q14_int32 = [
-            TwoPassColumnCostInput::from_data_type(DataType::Int32),
-            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
-        ];
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
-                columns: &q14_int32,
-                pinned_scalar_pos: None,
-                retention_bound: 10,
-                estimated_rows: Some(100_000_000),
-                has_filter: true,
-                memory_budget_bytes: None,
-                rider_col_count: 0,
-                rider_work_weight: 0,
-            }),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-    }
-
-    /// Proves that [`FlatU64AdmitSet`] and [`FlatBytesAdmitSet`] attach a
-    /// pre-admitted 2-bit prefilter that rejects non-admitted keys before
-    /// touching [`FlatTagTable`] (zero false negatives and >= 90% prefilter
-    /// rejection rate on misses).
-    #[test]
-    fn two_bit_prefilter_rejects_misses_before_exact_table_probe() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
-
-        // 1. FlatU64AdmitSet proof.
-        {
-            let admitted_keys: Vec<u64> = (0..512_u64).map(|i| i * 3 + 7).collect();
-            let set = FlatU64AdmitSet::try_from_keys(
-                admitted_keys.clone(),
-                false,
-                10_000,
-                FusedReservation::new("test_u64_prefilter", &pool),
-                None,
-            )
-            .expect("build FlatU64AdmitSet");
-
-            // Exact reservation includes table + keys + prefilter.
-            let expected_prefilter = estimate_prefilter_bytes(admitted_keys.len());
-            assert!(expected_prefilter > 0);
-            assert!(pool.reserved() >= expected_prefilter);
-
-            // Zero false negatives on all admitted keys.
-            for &k in &admitted_keys {
-                assert!(set.is_admitted(k), "admitted key {k} must not be rejected");
-            }
-            assert_eq!(set.prefilter_reject_count(), 0);
-            assert_eq!(set.exact_probe_count(), admitted_keys.len() as u64);
-
-            // Probe 10,000 non-admitted keys: >= 90% must fail in prefilter
-            // before touching FlatTagTable.
-            let misses = 10_000_u64;
-            for i in 0..misses {
-                let k = 1_000_000 + i;
-                assert!(!set.is_admitted(k));
-            }
-            let rejects = set.prefilter_reject_count();
-            let exact = set.exact_probe_count();
-            assert_eq!(rejects + exact, admitted_keys.len() as u64 + misses);
-            assert!(
-                rejects >= (misses * 90) / 100,
-                "expected >= 90% prefilter rejection on misses, got {rejects}/{misses}"
-            );
-        }
-        assert_eq!(pool.reserved(), 0);
-
-        // 2. FlatBytesAdmitSet proof.
-        {
-            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-            let mut arena = StringArena::default();
-            let raw_admitted: Vec<String> =
-                (0..256).map(|i| format!("admitted_key_{i:04}")).collect();
-            let keys: Vec<HashedStringKey> = raw_admitted
-                .iter()
-                .map(|s| HashedStringKey::from_bytes(s.as_bytes(), &mut arena, &hasher))
-                .collect();
-            let set = FlatBytesAdmitSet::try_from_owned_keys(
-                keys,
-                arena,
-                false,
-                5_000,
-                FusedReservation::new("test_bytes_prefilter", &pool),
-                None,
-            )
-            .expect("build FlatBytesAdmitSet");
-
-            for s in &raw_admitted {
-                assert!(set.is_admitted(s.as_bytes()));
-            }
-            assert_eq!(set.prefilter_reject_count(), 0);
-            assert_eq!(set.exact_probe_count(), raw_admitted.len() as u64);
-
-            let misses = 5_000_u64;
-            for i in 0..misses {
-                let probe = format!("absent_candidate_key_{i:06}");
-                assert!(!set.is_admitted(probe.as_bytes()));
-            }
-            let rejects = set.prefilter_reject_count();
-            let exact = set.exact_probe_count();
-            assert_eq!(rejects + exact, raw_admitted.len() as u64 + misses);
-            assert!(
-                rejects >= (misses * 90) / 100,
-                "expected >= 90% bytes prefilter rejection on misses, got {rejects}/{misses}"
-            );
-        }
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// Verifies that cheap rider-free computed mixed grouping (Q18-like)
-    /// declines when selectivity is unknown or low-elimination, admits only
-    /// under credible high-elimination NDV, and preserves Q32-style shapes
-    /// carrying deferred scalar riders.
-    #[test]
-    fn admission_computed_mixed_requires_high_elimination_evidence_and_preserves_q32() {
-        let mut q18_cols = [
-            TwoPassColumnCostInput {
-                data_type: DataType::Int64,
-                distinct_count: None,
-                null_count: None,
-                avg_byte_width: 8,
-                is_computed: false,
-            },
-            TwoPassColumnCostInput {
-                data_type: DataType::Int32,
-                distinct_count: None,
-                null_count: None,
-                avg_byte_width: 4,
-                is_computed: true,
-            },
-            TwoPassColumnCostInput::from_data_type(DataType::Utf8),
-        ];
-        // Unknown NDV (large or uncosted) -> declines speculative two-pass.
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &q18_cols,
-                None,
-                10,
-                Some(100_000_000),
-                None,
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &q18_cols, None, 10, None, None
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // Low-elimination NDV (Q18 ~17.6M/100M and ~60k/100k) -> declines.
-        q18_cols[0].distinct_count = Some(17_630_000);
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &q18_cols,
-                None,
-                10,
-                Some(100_000_000),
-                None,
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        q18_cols[0].distinct_count = Some(60_000);
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &q18_cols,
-                None,
-                10,
-                Some(100_000),
-                None,
-            )),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-        // High-elimination NDV (~90% singletons) -> admits two-pass.
-        q18_cols[0].distinct_count = Some(95_000);
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&test_cost_input(
-                &q18_cols,
-                None,
-                10,
-                Some(100_000),
-                None,
-            )),
-            Ok(0)
-        );
-    }
-
-    /// Verifies Q32-style shapes with deferred scalar riders remain admitted
-    /// when NDV is high or uncosted and decline only when NDV shows poor
-    /// elimination.
-    #[test]
-    fn admission_preserves_q32_rider_shapes_and_declines_low_ndv() {
-        let q32_uncosted = [
-            TwoPassColumnCostInput::from_data_type(DataType::Int64),
-            TwoPassColumnCostInput::from_data_type(DataType::Int32),
-        ];
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
-                columns: &q32_uncosted,
-                pinned_scalar_pos: None,
-                retention_bound: 10,
-                estimated_rows: None,
-                has_filter: false,
-                memory_budget_bytes: None,
-                rider_col_count: 2,
-                rider_work_weight: 20,
-            }),
-            Ok(0)
-        );
-
-        let mut q32_costed = q32_uncosted.clone();
-        q32_costed[0].distinct_count = Some(95_000);
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
-                columns: &q32_costed,
-                pinned_scalar_pos: None,
-                retention_bound: 10,
-                estimated_rows: Some(100_000),
-                has_filter: false,
-                memory_budget_bytes: None,
-                rider_col_count: 2,
-                rider_work_weight: 20,
-            }),
-            Ok(0)
-        );
-
-        q32_costed[0].distinct_count = Some(1_000);
-        assert_eq!(
-            select_profitable_scalar_key_with_cost(&TwoPassCostInput {
-                columns: &q32_costed,
-                pinned_scalar_pos: None,
-                retention_bound: 10,
-                estimated_rows: Some(100_000),
-                has_filter: false,
-                memory_budget_bytes: None,
-                rider_col_count: 2,
-                rider_work_weight: 20,
-            }),
-            Err(TwoPassDeclineReason::UnprofitableShape)
-        );
-    }
-}
+mod tests;

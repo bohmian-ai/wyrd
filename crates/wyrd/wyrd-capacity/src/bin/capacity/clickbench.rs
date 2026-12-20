@@ -1958,7 +1958,7 @@ pub fn normalize_hits_schema(raw: &Schema) -> Schema {
                     other => other.clone(),
                 }
             };
-            Field::new(field.name(), target_type, true)
+            Field::new(field.name(), target_type, false)
         })
         .collect();
     Schema::new(fields)

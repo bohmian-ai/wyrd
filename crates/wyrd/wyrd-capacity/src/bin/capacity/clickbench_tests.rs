@@ -31,6 +31,10 @@ fn schema_normalization_converts_clickbench_types_for_iceberg() {
         Field::new("URL", DataType::Binary, false),
     ]);
     let normalized = Arc::new(normalize_hits_schema(&raw));
+    assert!(
+        normalized.fields().iter().all(|f| !f.is_nullable()),
+        "ClickBench hits columns must be NOT NULL"
+    );
     assert_eq!(normalized.field(0).data_type(), &DataType::Int64);
     assert_eq!(normalized.field(1).data_type(), &DataType::Date32);
     assert_eq!(normalized.field(2).data_type(), &DataType::Int32);

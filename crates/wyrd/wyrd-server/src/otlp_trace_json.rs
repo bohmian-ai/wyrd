@@ -38,7 +38,7 @@ pub(crate) fn decode_trace_json(
 }
 
 /// Computes the exact recursively retained trace request capacity.
-fn trace_capacity(request: &ExportTraceServiceRequest) -> usize {
+pub(crate) fn trace_capacity(request: &ExportTraceServiceRequest) -> usize {
     size_of::<ExportTraceServiceRequest>()
         + request.resource_spans.capacity() * size_of::<ResourceSpans>()
         + request

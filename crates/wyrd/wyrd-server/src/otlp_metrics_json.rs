@@ -41,7 +41,7 @@ pub(crate) fn decode_metrics_json(
 }
 
 /// Computes exact recursively retained metrics request capacity.
-fn metrics_capacity(request: &ExportMetricsServiceRequest) -> usize {
+pub(crate) fn metrics_capacity(request: &ExportMetricsServiceRequest) -> usize {
     size_of::<ExportMetricsServiceRequest>()
         + request.resource_metrics.capacity() * size_of::<ResourceMetrics>()
         + request

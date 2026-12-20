@@ -900,6 +900,130 @@ async fn seed_tenant(
     conn.commit().await
 }
 
+/// Lists sorted `.sql` migration filenames directly under `dir`.
+///
+/// # Panics
+/// Panics when `dir` cannot be read or contains a non-UTF-8 entry name.
+#[must_use]
+pub fn migration_sql_files(dir: &std::path::Path) -> Vec<String> {
+    let mut files = std::fs::read_dir(dir)
+        .expect("migrations directory is readable")
+        .map(|entry| {
+            entry
+                .expect("migration directory entry is readable")
+                .file_name()
+                .into_string()
+                .expect("migration filename is utf-8")
+        })
+        .filter(|file_name| {
+            std::path::Path::new(file_name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
+        })
+        .collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+/// Asserts that `migrator` embeds at least one migration and matches the
+/// sorted `.sql` file count in `files`.
+///
+/// # Panics
+/// Panics when the embedded migration count differs from `files.len()` or
+/// when no migrations are embedded.
+pub fn assert_migrations_embed_count_matches_files(
+    migrator: &sqlx::migrate::Migrator,
+    files: &[String],
+    crate_name: &str,
+) {
+    assert_eq!(migrator.migrations.len(), files.len());
+    assert!(
+        !migrator.migrations.is_empty(),
+        "{crate_name} must embed at least one migration"
+    );
+}
+
+/// Asserts that every `CREATE TABLE` statement across `files` under
+/// `migrations_dir` targets one of `owned_schemas`.
+///
+/// # Panics
+/// Panics when a migration file cannot be read or contains a `CREATE TABLE`
+/// statement targeting a schema outside `owned_schemas`.
+pub fn assert_create_tables_stay_in_owned_schemas(
+    migrations_dir: &std::path::Path,
+    files: &[String],
+    owned_schemas: &[&str],
+) {
+    let unexpected = files
+        .iter()
+        .flat_map(|file_name| {
+            let path = migrations_dir.join(file_name);
+            std::fs::read_to_string(path)
+                .expect("migration sql is readable")
+                .lines()
+                .map(str::trim_start)
+                .filter(|line| line.starts_with("CREATE TABLE "))
+                .filter(|line| {
+                    !owned_schemas
+                        .iter()
+                        .any(|schema| line.starts_with(&format!("CREATE TABLE {schema}.")))
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    assert!(
+        unexpected.is_empty(),
+        "CREATE TABLE statements must target an owned schema ({owned_schemas:?}): {unexpected:?}"
+    );
+}
+
+/// Asserts that embedded SQLx migrations have strictly increasing timestamp
+/// versions matching their forward-only `snake_case` `.sql` filenames.
+///
+/// # Panics
+/// Panics when any migration version is non-increasing or a filename violates
+/// the `<version>_<snake_case>.sql` forward-only naming contract.
+pub fn assert_migration_filenames_match_timestamp_versions(
+    migrator: &sqlx::migrate::Migrator,
+    files: &[String],
+) {
+    let mut prev_version = 0i64;
+    for (migration, file_name) in migrator.migrations.iter().zip(files) {
+        let version = migration.version;
+        let prefix = format!("{version}_");
+
+        assert!(
+            version > prev_version,
+            "migration version {version} must be greater than previous {prev_version}"
+        );
+        prev_version = version;
+
+        assert!(
+            file_name.starts_with(&prefix),
+            "migration file {file_name} must start with its version {prefix}"
+        );
+        assert!(
+            std::path::Path::new(file_name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sql")),
+            "migration file {file_name} must be forward-only .sql"
+        );
+        assert!(
+            !file_name.ends_with(".up.sql") && !file_name.ends_with(".down.sql"),
+            "migration file {file_name} must not use reversible suffixes"
+        );
+        assert!(
+            file_name
+                .trim_end_matches(".sql")
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'),
+            "migration file {file_name} must use snake_case"
+        );
+    }
+}
+
 #[cfg(test)]
 mod pg_tests {
     use secrecy::{ExposeSecret, SecretString};

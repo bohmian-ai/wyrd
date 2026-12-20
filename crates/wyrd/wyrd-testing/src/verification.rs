@@ -1080,3 +1080,51 @@ fn granted(principal: &Principal, permission: Permission) -> Principal {
     principal.effective_permissions = grants.into();
     principal
 }
+
+/// Returns the shared `recipient`, `purpose`, and `destination` JSON Schema
+/// input slots for the `card_authoring` finance-release story.
+#[must_use]
+pub fn card_authoring_release_input_schemas() -> [(&'static str, Value); 3] {
+    [
+        (
+            "recipient",
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["email", "authorized", "permitted_purposes"],
+                "properties": {
+                    "email": {"type": "string"},
+                    "authorized": {"type": "boolean"},
+                    "permitted_purposes": {"type": "array", "items": {"type": "string"}},
+                },
+            }),
+        ),
+        ("purpose", serde_json::json!({"type": "string"})),
+        (
+            "destination",
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["url", "encrypted", "restricted_access", "public_sharing"],
+                "properties": {
+                    "url": {"type": "string"},
+                    "encrypted": {"type": "boolean"},
+                    "restricted_access": {"type": "boolean"},
+                    "public_sharing": {"type": "boolean"},
+                },
+            }),
+        ),
+    ]
+}
+
+/// Returns the shared `report` JSON Schema for the `card_authoring`
+/// finance-release story.
+#[must_use]
+pub fn card_authoring_report_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text"],
+        "properties": {"text": {"type": "string"}},
+    })
+}

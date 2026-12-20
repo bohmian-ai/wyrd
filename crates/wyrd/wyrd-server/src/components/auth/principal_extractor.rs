@@ -158,17 +158,13 @@ impl FromRequestParts<AppState> for AuthenticatedPrincipal {
 
 #[cfg(test)]
 mod pg_tests {
+    use crate::components::auth::test_support::{mint_test_user_jwt, test_state};
     use crate::http::error::WyrdErrorResponse;
     use axum::extract::FromRequestParts;
     use axum::http::Request;
     use axum::http::request::Parts;
     use std::sync::Arc;
-    use std::time::Duration as StdDuration;
-    use wyrd_auth_issue::IssuingKey;
-    use wyrd_auth_verify::{
-        Kid, TokenPrincipalRef, TokenVerifier, VerifiedToken, WyrdAuthVerifySettings,
-        public_key_from_pem,
-    };
+    use wyrd_auth_verify::{TokenPrincipalRef, VerifiedToken};
     use wyrd_runtime::permission::PermissionSet;
     use wyrd_runtime::{PrincipalId, PrincipalKind};
     use wyrd_spec::DataTenantId;
@@ -177,13 +173,10 @@ mod pg_tests {
 
     use super::AuthenticatedPrincipal;
 
-    const PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEID78cHNjuFihX8aWPytQRoR2iUKHVXgdh92bcTcjQTYV\n-----END PRIVATE KEY-----\n";
-    const PUBLIC_KEY_PEM: &[u8] = b"-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAWhCX9H41EwSjJJI1E6X3z5fTKyCZ3v2DsJluJ+DZ8Vw=\n-----END PUBLIC KEY-----\n";
-
     #[tokio::test]
     async fn extractor_passes_real_jwt() {
         let tenant = DataTenantId::new_v7();
-        let state = test_state(tenant).await;
+        let state = test_state().await;
         let token = mint_test_user_jwt(&state, tenant, chrono::Duration::minutes(5));
         let mut parts = request_parts(Some(&token));
 
@@ -196,8 +189,7 @@ mod pg_tests {
 
     #[tokio::test]
     async fn missing_header_returns_unauthenticated() {
-        let tenant = DataTenantId::new_v7();
-        let state = test_state(tenant).await;
+        let state = test_state().await;
         let mut parts = request_parts(None);
 
         let error = AuthenticatedPrincipal::from_request_parts(&mut parts, &state)
@@ -216,7 +208,7 @@ mod pg_tests {
     #[tokio::test]
     async fn extension_hit_returns_stored_principal_without_invoking_verifier() {
         let tenant = DataTenantId::new_v7();
-        let state = test_state(tenant).await;
+        let state = test_state().await;
         let principal_id = PrincipalId::new(uuid::Uuid::now_v7());
         let stored = AuthenticatedPrincipal::from_verified(Arc::new(VerifiedToken {
             principal: wyrd_runtime::Principal::new(
@@ -253,7 +245,7 @@ mod pg_tests {
     #[tokio::test]
     async fn authenticated_principal_preserves_verified_delegation_chain() {
         let tenant = DataTenantId::new_v7();
-        let state = test_state(tenant).await;
+        let state = test_state().await;
         let initiator = PrincipalId::new(uuid::Uuid::now_v7());
         let subject = PrincipalId::new(uuid::Uuid::now_v7());
         let token = mint_delegated_user_jwt(&state, tenant, initiator, subject);
@@ -272,8 +264,7 @@ mod pg_tests {
 
     #[tokio::test]
     async fn malformed_header_returns_bad_token_format() {
-        let tenant = DataTenantId::new_v7();
-        let state = test_state(tenant).await;
+        let state = test_state().await;
         let mut parts = request_parts(Some("not-a-jwt"));
 
         let error = AuthenticatedPrincipal::from_request_parts(&mut parts, &state)
@@ -281,87 +272,6 @@ mod pg_tests {
             .expect_err("malformed token fails");
 
         assert_error_code(error, "WYRD_AUTH_400_BAD_TOKEN_FORMAT");
-    }
-
-    async fn test_state(_tenant: DataTenantId) -> crate::state::AppState {
-        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-        use std::collections::HashMap;
-        use wyrd_storage::{LocalSigner, StorageHandle};
-
-        let app_pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
-        let root = tempfile::tempdir().expect("temp dir");
-        let signer = LocalSigner::new(root.path().to_path_buf()).expect("local signer");
-        let issuing_key = Arc::new(
-            IssuingKey::from_ed_pem(
-                secrecy::SecretString::from(PRIVATE_KEY_PEM),
-                Kid::new("k1").expect("kid is valid"),
-                "wyrd",
-            )
-            .expect("test issuing key loads"),
-        );
-        let mut keys = HashMap::new();
-        keys.insert(
-            Kid::new("k1").expect("kid is valid"),
-            Arc::new(public_key_from_pem(PUBLIC_KEY_PEM).expect("public key loads")),
-        );
-        let verifier = Arc::new(TokenVerifier::new(
-            keys,
-            "wyrd",
-            WyrdAuthVerifySettings {
-                allowed_clock_skew: StdDuration::ZERO,
-            },
-        ));
-        let wyrd = wyrd_sql::WyrdPostgres::from_pools(app_pool.clone(), None);
-        let vala = vala_sql::ValaPostgres::from_pool(app_pool);
-        let postgres = Arc::new(crate::postgres::ServerPostgres::from_parts(wyrd, vala));
-        crate::state::AppState::from_owners_for_test(crate::state::AppStateInner {
-            auth: crate::components::auth::ServerAuth {
-                issuing_key: Some(issuing_key),
-                token_verifier: Some(verifier),
-                ..crate::components::auth::ServerAuth::default()
-            },
-            ..crate::test_support::test_owners(
-                postgres,
-                Arc::new(StorageHandle::new(signer)),
-                crate::test_support::test_catalog().await,
-            )
-        })
-    }
-
-    /// Mint a direct (non-delegated) Wyrd-audience access token for a fresh
-    /// live User principal in `tenant`, expiring after `ttl`.
-    ///
-    /// # Panics
-    /// Panics when `state` has no issuing key or the token fails to mint.
-    fn mint_test_user_jwt(
-        state: &crate::state::AppState,
-        tenant: DataTenantId,
-        ttl: chrono::Duration,
-    ) -> String {
-        let principal = TokenPrincipalRef {
-            id: PrincipalId::new(uuid::Uuid::now_v7()),
-            kind: PrincipalKindTag::User,
-            tenant_id: tenant,
-        };
-        crate::test_support::admit_accounts(state, tenant, &[principal.id], &[]);
-        state
-            .auth
-            .issuing_key
-            .as_ref()
-            .expect("test state has issuing key")
-            .issue_access_token(
-                wyrd_auth_issue::AccessGrant {
-                    principal,
-                    permission_ceiling: None,
-                    card_access: wyrd_spec::auth::CardAccess::AnyRegistered,
-                    workload_uid: None,
-                    credential_id: None,
-                    act: None,
-                    audience: wyrd_spec::auth::TokenAudience::Wyrd,
-                },
-                ttl,
-            )
-            .expect("test jwt mints")
     }
 
     /// Mint an access token whose outer `act` names the Service `initiator`,

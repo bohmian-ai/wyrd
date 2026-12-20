@@ -196,54 +196,15 @@ fn fact_step(
     )])
 }
 
-/// The recipient, purpose, and destination slots.
-fn release_inputs() -> [(&'static str, InputSlot); 3] {
-    [
-        (
-            "recipient",
-            InputSlot::json(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["email", "authorized", "permitted_purposes"],
-                "properties": {
-                    "email": {"type": "string"},
-                    "authorized": {"type": "boolean"},
-                    "permitted_purposes": {"type": "array", "items": {"type": "string"}},
-                },
-            })),
-        ),
-        ("purpose", InputSlot::json(json!({"type": "string"}))),
-        (
-            "destination",
-            InputSlot::json(json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["url", "encrypted", "restricted_access", "public_sharing"],
-                "properties": {
-                    "url": {"type": "string"},
-                    "encrypted": {"type": "boolean"},
-                    "restricted_access": {"type": "boolean"},
-                    "public_sharing": {"type": "boolean"},
-                },
-            })),
-        ),
-    ]
-}
-
 /// `report-policy` at `version`: the identifier scan with the policy judge
 /// reading `policy`, then the report context.
 fn report_policy(version: &str, judge: &Agent, policy: ArtifactFile) -> Verifier {
     let mut verifier = Verifier::new("report-policy", version)
         .description("The report is fit to share under the company sharing policy.")
-        .inputs(release_inputs());
+        .inputs(wyrd_testing::verification::card_authoring_release_input_schemas());
     verifier.add_input(
         "report",
-        InputSlot::json(json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["text"],
-            "properties": {"text": {"type": "string"}},
-        })),
+        InputSlot::json(wyrd_testing::verification::card_authoring_report_schema()),
     );
     let mut call = Check::agent(judge.clone())
         .inputs(["report", "recipient", "purpose"].map(|name| (name, format!("inputs.{name}"))));
@@ -298,7 +259,7 @@ fn summarized_access(version: &str) -> Verifier {
 fn access_verifier(version: &str, summarize: bool) -> Verifier {
     let mut verifier = Verifier::new("release-access", version)
         .description("The recipient and destination may receive the report.")
-        .inputs(release_inputs());
+        .inputs(wyrd_testing::verification::card_authoring_release_input_schemas());
     verifier
         .add_input("notes", json!({"type": "string"}))
         .add_step(fact_step(

@@ -48,6 +48,268 @@ static ROW_FILTER_VIEW_REBUILT_ROWS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static LITERAL_FINDER_BUILDS: AtomicUsize = AtomicUsize::new(0);
 
+/// Process-wide test counter of dictionary entries whose UTF-8 validity was
+/// checked because the source lacked validated UTF-8 provenance. Same
+/// exact-delta contract as [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static ROW_FILTER_UTF8_VALIDATED_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide test counter of contiguous, ascending, UTF-8-validated
+/// `VarBin` dictionaries evaluated by whole-buffer substring search. Same
+/// exact-delta contract as [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide test counter of whole-buffer search invocations performed by
+/// [`LiteralMatch::judge_varbin_contains_contiguous`]. Same exact-delta
+/// contract as [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static ROW_FILTER_CONTIGUOUS_SCAN_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide test counter of adaptive rare-pair byte-histogram recounts
+/// triggered by [`RarePair::find_rechecking`]. Same exact-delta contract as
+/// [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static ROW_FILTER_RARE_PAIR_RECOUNTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide test counter of adaptive rare-pair recounts that switched to a
+/// different byte pair. Same exact-delta contract as
+/// [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static ROW_FILTER_RARE_PAIR_PAIR_SWITCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide test counter of candidate needle comparisons rejected by
+/// [`RarePair::find_rechecking`]. Same exact-delta contract as
+/// [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static ROW_FILTER_RARE_PAIR_REJECTED: AtomicUsize = AtomicUsize::new(0);
+
+/// English/URL byte commonness table (0 = most common, 250 = rarest control
+/// byte) used to choose initial rare-byte pairs before payload recounting.
+const BYTE_RANK: [u8; 256] = build_byte_rank();
+
+/// Builds the static byte commonness rank table for [`RarePair::new`].
+const fn build_byte_rank() -> [u8; 256] {
+    let mut r = [200_u8; 256];
+    let common: &[u8] = b" etaoinsrhldcumfpgwybvkxjqz";
+    let mut i = 0_u8;
+    while (i as usize) < common.len() {
+        let ch = common[i as usize];
+        r[ch as usize] = i * 4;
+        r[ch.to_ascii_uppercase() as usize] = i * 4 + 60;
+        i += 1;
+    }
+    let punct: &[u8] = b"/.-_=&?:%0123456789+#@,;~()[]!'\"*$<>\\^`{|}";
+    i = 0;
+    while (i as usize) < punct.len() {
+        r[punct[i as usize] as usize] = 8 + i * 3;
+        i += 1;
+    }
+    r[b' ' as usize] = 0;
+    r[b'e' as usize] = 1;
+    let mut c = 0_usize;
+    while c < 32 {
+        r[c] = 250;
+        c += 1;
+    }
+    r[127] = 250;
+    c = 128;
+    while c < 256 {
+        r[c] = 230;
+        c += 1;
+    }
+    r
+}
+
+/// Fitted cost per rejected candidate comparison (nanoseconds) for adaptive
+/// rare-pair recount decisions.
+const RECOUNT_REJECT_NS: f64 = 1.525;
+
+/// Fitted cost per counted byte (nanoseconds) for adaptive rare-pair recount
+/// decisions.
+const RECOUNT_COUNT_NS_PER_BYTE: f64 = 0.499;
+
+/// Returns `true` when projected false-candidate waste across `remaining`
+/// bytes exceeds the cost of counting `scanned` bytes and the new count at
+/// least doubles `counted`.
+const fn recount_pays(scanned: u64, rejected: u64, counted: u64, remaining: u64) -> bool {
+    if scanned == 0 || scanned < counted {
+        return false;
+    }
+    (rejected as f64) * RECOUNT_REJECT_NS * (remaining as f64)
+        > (scanned as f64) * (scanned as f64) * RECOUNT_COUNT_NS_PER_BYTE
+}
+
+/// Outcome of one [`RarePair::find_rechecking`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairStep {
+    /// First match at or after `from`.
+    Hit(usize),
+    /// Recount rule fired at this byte offset; no match exists before it.
+    Recheck(usize),
+    /// No match exists at or after `from`.
+    End,
+}
+
+/// Safe two-byte rare-pair substring matcher supporting adaptive payload
+/// histogram re-ranking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RarePair {
+    /// Offset of the rarest byte inside the needle.
+    o1: usize,
+    /// Offset of the second rarest byte inside the needle.
+    o2: usize,
+    /// Byte value expected at `o1`.
+    b1: u8,
+    /// Byte value expected at `o2`.
+    b2: u8,
+}
+
+impl RarePair {
+    /// Selects the needle's two rarest distinct offsets using [`BYTE_RANK`];
+    /// returns `None` for needles shorter than two bytes.
+    fn new(needle: &[u8]) -> Option<Self> {
+        Self::select(needle, |b| u64::from(BYTE_RANK[b as usize]))
+    }
+
+    /// Selects the needle's two rarest distinct offsets using observed byte
+    /// `counts`, breaking ties by [`BYTE_RANK`].
+    fn sampled(needle: &[u8], counts: &[u64; 256]) -> Option<Self> {
+        Self::select(needle, |b| {
+            ((u64::from(u32::MAX) - counts[b as usize].min(u64::from(u32::MAX))) << 8)
+                | u64::from(BYTE_RANK[b as usize])
+        })
+    }
+
+    /// Picks the two distinct offsets maximizing `rarity`, keeping the first
+    /// offset on ties.
+    fn select(needle: &[u8], rarity: impl Fn(u8) -> u64) -> Option<Self> {
+        if needle.len() < 2 {
+            return None;
+        }
+        let mut o1 = 0_usize;
+        for (i, &b) in needle.iter().enumerate() {
+            if rarity(b) > rarity(needle[o1]) {
+                o1 = i;
+            }
+        }
+        let mut o2 = usize::from(o1 == 0);
+        for (i, &b) in needle.iter().enumerate() {
+            if i != o1 && rarity(b) > rarity(needle[o2]) {
+                o2 = i;
+            }
+        }
+        Some(Self { o1, o2, b1: needle[o1], b2: needle[o2] })
+    }
+
+    /// Searches `hay[from..]` in 16-byte safe blocks, counting rejected
+    /// candidates into `rejected` and returning [`PairStep::Recheck`] when
+    /// `pays(pos, *rejected)` fires after a block containing a rejection.
+    fn find_rechecking(
+        &self,
+        needle: &[u8],
+        hay: &[u8],
+        from: usize,
+        rejected: &mut u64,
+        pays: impl Fn(usize, u64) -> bool,
+    ) -> PairStep {
+        if hay.len() < needle.len() || from.saturating_add(needle.len()) > hay.len() {
+            return PairStep::End;
+        }
+        let last = hay.len() - needle.len();
+        let omax = self.o1.max(self.o2);
+        let mut i = from;
+        while i.saturating_add(omax).saturating_add(16) <= hay.len() {
+            let s1 = &hay[i + self.o1..i + self.o1 + 16];
+            let s2 = &hay[i + self.o2..i + self.o2 + 16];
+            let mut mask = 0_u16;
+            for k in 0..16 {
+                mask |= u16::from(s1[k] == self.b1 && s2[k] == self.b2) << k;
+            }
+            let mut miss = false;
+            while mask != 0 {
+                let j = i + mask.trailing_zeros() as usize;
+                if j <= last && hay[j..j + needle.len()] == *needle {
+                    return PairStep::Hit(j);
+                }
+                *rejected = rejected.saturating_add(1);
+                miss = true;
+                mask &= mask - 1;
+            }
+            i += 16;
+            if miss && pays(i, *rejected) {
+                return PairStep::Recheck(i);
+            }
+        }
+        self.find_tail(needle, hay, i, last)
+    }
+
+    /// Finishes the remaining scalar tail of `hay[from..]` past the 16-byte
+    /// block loop.
+    fn find_tail(&self, needle: &[u8], hay: &[u8], mut i: usize, last: usize) -> PairStep {
+        while i <= last {
+            if hay[i + self.o1] == self.b1
+                && hay[i + self.o2] == self.b2
+                && hay[i..i + needle.len()] == *needle
+            {
+                return PairStep::Hit(i);
+            }
+            i += 1;
+        }
+        PairStep::End
+    }
+}
+
+/// Returns the exact byte size of a packed bitset covering `ncodes` entries.
+fn packed_verdict_bytes(ncodes: usize) -> usize {
+    ncodes.div_ceil(64).saturating_mul(size_of::<u64>())
+}
+
+/// Sets verdict bit `idx` inside packed little-endian `u64` `words`.
+///
+/// # Panics
+///
+/// Panics if `idx / 64 >= words.len()`.
+fn set_verdict_bit(words: &mut [u64], idx: usize) {
+    words[idx / 64] |= 1_u64 << (idx % 64);
+}
+
+/// Applies optional negation (clearing tail bits past `ncodes`) and masks NULL
+/// entries out of packed `words`.
+fn finish_packed_verdicts(words: &mut [u64], ncodes: usize, negated: bool, mask: &Mask) {
+    if negated {
+        for (w, slot) in words.iter_mut().enumerate() {
+            let rem = ncodes.saturating_sub(w * 64);
+            let keep = if rem < 64 { (1_u64 << rem) - 1 } else { u64::MAX };
+            *slot = (!*slot) & keep;
+        }
+    }
+    if !mask.all_true() {
+        for (w, slot) in words.iter_mut().enumerate() {
+            let start = w * 64;
+            let end = (start + 64).min(ncodes);
+            let mut valid_bits = 0_u64;
+            for i in start..end {
+                valid_bits |= u64::from(mask.value(i)) << (i - start);
+            }
+            *slot &= valid_bits;
+        }
+    }
+}
+
+/// Whether dictionary entry bytes carry positive UTF-8 validation provenance
+/// from the repository's validated retained flat-dictionary constructor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Utf8Provenance {
+    /// Unsliced `DType::Utf8` `VarBin` backed by `FlatDictBytesOwner` whose
+    /// `build_varbin_array_from_retained` constructor validated every non-NULL
+    /// entry and monotonic ascending `u32` offsets before publishing it.
+    Validated,
+    /// Bytes without positive retained flat-dictionary UTF-8 certification;
+    /// every non-NULL entry must be validated before matching.
+    Untrusted,
+}
+
 /// Where a [`LiteralMatch`] needle must sit in an entry.
 #[derive(Clone, Copy)]
 enum LiteralShape {
@@ -144,23 +406,72 @@ impl<'a> LiteralMatch<'a> {
             .then_some(!self.negated)
     }
 
-    /// Returns the verdict for one entry (`None` is NULL and never matches).
+    /// Returns [`Utf8Provenance::Validated`] only for an unsliced
+    /// `DType::Utf8` `VarBin` carrying positive `FlatDictBytesOwner`
+    /// provenance from `build_varbin_array_from_retained` with `!is_binary`.
+    /// All other `VarBin`, `VarBinView`, rebuilt, binary, and raw inputs
+    /// return [`Utf8Provenance::Untrusted`].
+    fn retained_utf8_provenance(values: &VortexArrayRef) -> Utf8Provenance {
+        if values.as_opt::<vortex::array::arrays::VarBin>().is_some()
+            && matches!(values.dtype(), vortex::dtype::DType::Utf8(_))
+            && crate::storage::file_cache::extract_retained_flat_dict_any(values)
+                .is_some_and(|retained| !retained.flat().is_binary)
+        {
+            Utf8Provenance::Validated
+        } else {
+            Utf8Provenance::Untrusted
+        }
+    }
+
+    /// Validates that `bytes` is well-formed UTF-8, matching the error format
+    /// produced when converting an entry to an Arrow string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `bytes` is not valid UTF-8.
+    fn validate_utf8_entry(bytes: &[u8]) -> DataFusionResult<()> {
+        #[cfg(test)]
+        ROW_FILTER_UTF8_VALIDATED_ROWS.fetch_add(1, AtomicOrdering::Relaxed);
+        if simdutf8::basic::from_utf8(bytes).is_err() {
+            let msg = std::str::from_utf8(bytes)
+                .err()
+                .map_or_else(|| "invalid utf-8".to_owned(), |e| e.to_string());
+            return Err(DataFusionError::Execution(format!("dictionary entry: {msg}")));
+        }
+        Ok(())
+    }
+
+    /// Returns the verdict for one untrusted entry (`None` is NULL and never
+    /// matches), validating UTF-8 before matching.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if a non-NULL entry is not
     /// UTF-8, as converting it to an Arrow string would.
     fn matches(&self, entry: Option<&[u8]>) -> DataFusionResult<bool> {
+        self.matches_with_provenance(entry, Utf8Provenance::Untrusted)
+    }
+
+    /// Returns the verdict for one entry (`None` is NULL and never matches),
+    /// validating UTF-8 only when `provenance` is
+    /// [`Utf8Provenance::Untrusted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `provenance` is
+    /// [`Utf8Provenance::Untrusted`] and a non-NULL entry is not valid UTF-8.
+    fn matches_with_provenance(
+        &self,
+        entry: Option<&[u8]>,
+        provenance: Utf8Provenance,
+    ) -> DataFusionResult<bool> {
         #[cfg(test)]
         ROW_FILTER_EVALUATED_ROWS.fetch_add(1, AtomicOrdering::Relaxed);
         let Some(bytes) = entry else {
             return Ok(false);
         };
-        if simdutf8::basic::from_utf8(bytes).is_err() {
-            let msg = std::str::from_utf8(bytes)
-                .err()
-                .map_or_else(|| "invalid utf-8".to_owned(), |e| e.to_string());
-            return Err(DataFusionError::Execution(format!("dictionary entry: {msg}")));
+        if provenance == Utf8Provenance::Untrusted {
+            Self::validate_utf8_entry(bytes)?;
         }
         let needle = self.needle.as_bytes();
         let hit = match self.shape {
@@ -172,96 +483,332 @@ impl<'a> LiteralMatch<'a> {
         Ok(hit != self.negated)
     }
 
-    /// Returns the verdict lane of the `mask.len()` entries, charging
-    /// `reservation` for it before it allocates and reading a valid entry's
-    /// bytes through `entry` (a NULL entry never matches and is not read).
+    /// Returns the packed verdict bitset of the `mask.len()` entries, charging
+    /// `reservation` for `mask.len().div_ceil(64) * 8` bytes before it
+    /// allocates and reading a valid entry's bytes through `entry` (a NULL
+    /// entry never matches and is not read). UTF-8 validation runs only when
+    /// `provenance` is [`Utf8Provenance::Untrusted`].
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if the charge, `entry`, or
-    /// [`Self::matches`] fails.
+    /// [`Self::matches_with_provenance`] fails.
     fn verdict_lane<'b>(
         &self,
         mask: &Mask,
         reservation: &MemoryReservation,
+        provenance: Utf8Provenance,
         entry: impl Fn(usize) -> DataFusionResult<&'b [u8]>,
-    ) -> DataFusionResult<Vec<u8>> {
-        reservation.try_grow(mask.len())?;
-        let mut lane = Vec::with_capacity(mask.len());
+    ) -> DataFusionResult<Vec<u64>> {
+        let len = mask.len();
+        reservation.try_grow(packed_verdict_bytes(len))?;
+        let mut words = vec![0_u64; len.div_ceil(64)];
         let all_valid = mask.all_true();
-        for i in 0..mask.len() {
+        for i in 0..len {
             let bytes = if all_valid || mask.value(i) { Some(entry(i)?) } else { None };
-            lane.push(u8::from(self.matches(bytes)?));
+            if self.matches_with_provenance(bytes, provenance)? {
+                set_verdict_bit(&mut words, i);
+            }
         }
-        Ok(lane)
+        Ok(words)
     }
 
-    /// Judges every entry of `values` from its native string bytes, never
-    /// converting to Arrow or casting. A `VarBin` dictionary (a warm retained
-    /// flat dictionary) is read in place through its offsets and contiguous
-    /// bytes, and a `VarBinView` one through its views; neither allocates
-    /// beyond the validity mask, the lane, and, for non-primitive `VarBin`
-    /// offsets, their decoded copy. Any other encoding (`OnPair`, FSST) is
-    /// first decoded to a canonical `VarBinView` ([`Self::rebuild_view`]).
-    /// Each buffer is charged to `reservation` before it allocates; on return
-    /// `reservation` holds exactly the lane's bytes.
+    /// Finds the next match offset in `hay[from..last]` using adaptive
+    /// [`RarePair`] recounting for needles of length `>= 2` and single-byte
+    /// `memchr` otherwise.
+    fn next_contiguous_hit(
+        needle: &[u8],
+        hay: &[u8],
+        from: &mut usize,
+        pair: &mut Option<RarePair>,
+        recount: (&mut [u64; 256], &mut usize, &mut u64),
+    ) -> Option<usize> {
+        let (counts, counted, rejected) = recount;
+        loop {
+            #[cfg(test)]
+            ROW_FILTER_CONTIGUOUS_SCAN_CALLS.fetch_add(1, AtomicOrdering::Relaxed);
+            if let Some(p) = *pair {
+                #[cfg(test)]
+                let before_rej = *rejected;
+                let step = p.find_rechecking(needle, hay, *from, rejected, |at, r| {
+                    recount_pays(
+                        at.saturating_sub(*counted) as u64,
+                        r,
+                        *counted as u64,
+                        hay.len().saturating_sub(at) as u64,
+                    )
+                });
+                #[cfg(test)]
+                ROW_FILTER_RARE_PAIR_REJECTED
+                    .fetch_add(usize::try_from(*rejected - before_rej).unwrap_or(usize::MAX), AtomicOrdering::Relaxed);
+                match step {
+                    PairStep::Hit(pos) => return Some(pos),
+                    PairStep::Recheck(at) => {
+                        for &b in &hay[*counted..at] {
+                            counts[b as usize] += 1;
+                        }
+                        #[cfg(test)]
+                        ROW_FILTER_RARE_PAIR_RECOUNTS.fetch_add(1, AtomicOrdering::Relaxed);
+                        let next = RarePair::sampled(needle, counts).or(*pair);
+                        #[cfg(test)]
+                        if next != *pair {
+                            ROW_FILTER_RARE_PAIR_PAIR_SWITCHES.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                        *pair = next;
+                        *counted = at;
+                        *rejected = 0;
+                        *from = at;
+                    }
+                    PairStep::End => return None,
+                }
+            } else {
+                let rel = memchr::memchr(needle[0], &hay[*from..])?;
+                return Some(*from + rel);
+            }
+        }
+    }
+
+    /// Resolves the last entry index `c >= lo` whose start offset is `<= pos`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if an offset is out of bounds.
+    fn entry_at_offset<P: num_traits::ToPrimitive>(
+        offsets: &[P],
+        bytes_len: usize,
+        lo: usize,
+        len: usize,
+        pos: usize,
+    ) -> DataFusionResult<usize> {
+        let offset_at = |idx: usize| {
+            offsets
+                .get(idx)
+                .and_then(num_traits::ToPrimitive::to_usize)
+                .filter(|&o| o <= bytes_len)
+                .ok_or_else(|| {
+                    DataFusionError::Execution(format!("dictionary entry {idx}: offsets out of bounds"))
+                })
+        };
+        if offset_at(lo + 1)? > pos {
+            return Ok(lo);
+        }
+        let (mut l, mut hi) = (lo + 2, len);
+        while l < hi {
+            let mid = l + (hi - l) / 2;
+            if offset_at(mid)? <= pos {
+                l = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(l - 1)
+    }
+
+    /// Scans a contiguous, ascending, positively UTF-8-certified `VarBin`
+    /// dictionary byte buffer once for a nonempty case-sensitive
+    /// `LIKE '%needle%'` or `NOT LIKE '%needle%'` predicate using adaptive
+    /// rare-pair search and writes results into a packed `u64` bitset.
+    ///
+    /// Each candidate match in `bytes[first..last]` is mapped to its owning
+    /// dictionary entry via monotonic ascending binary search over `offsets`.
+    /// Hits that cross an entry boundary or land in a NULL entry are rejected
+    /// and scanning resumes at `pos + 1`; accepted hits set their bit and
+    /// resume at `entry_end`. For negated predicates, bits are inverted only
+    /// within `0..len`; NULLs and unused tail bits are always cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if `reservation` refuses the packed
+    /// bitset, `offsets.len()` does not match `mask.len() + 1`, or any offset
+    /// cannot convert to `usize`, is non-ascending, or exceeds `bytes.len()`.
+    fn judge_varbin_contains_contiguous<P: num_traits::ToPrimitive>(
+        &self,
+        needle: &[u8],
+        offsets: &[P],
+        bytes: &[u8],
+        mask: &Mask,
+        reservation: &MemoryReservation,
+    ) -> DataFusionResult<Vec<u64>> {
+        let len = mask.len();
+        #[cfg(test)]
+        {
+            ROW_FILTER_EVALUATED_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
+            ROW_FILTER_CONTIGUOUS_CONTAINS_SCANS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        reservation.try_grow(packed_verdict_bytes(len))?;
+        let mut words = vec![0_u64; len.div_ceil(64)];
+        if len == 0 || mask.all_false() {
+            return Ok(words);
+        }
+        if offsets.len() != len.saturating_add(1) {
+            return Err(DataFusionError::Execution(format!(
+                "dictionary offsets length {} does not match {len} entries",
+                offsets.len()
+            )));
+        }
+        let offset_at = |idx: usize| -> DataFusionResult<usize> {
+            offsets
+                .get(idx)
+                .and_then(num_traits::ToPrimitive::to_usize)
+                .filter(|&o| o <= bytes.len())
+                .ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "dictionary entry {idx}: offsets out of bounds"
+                    ))
+                })
+        };
+        let (first, last) = (offset_at(0)?, offset_at(len)?);
+        if first > last {
+            return Err(DataFusionError::Execution("dictionary offsets are not ascending".to_owned()));
+        }
+
+        let all_valid = mask.all_true();
+        let needle_len = needle.len();
+        let haystack = &bytes[..last];
+        let mut pair = RarePair::new(needle);
+        let mut counts = [0_u64; 256];
+        let (mut counted, mut rejected) = (first, 0_u64);
+        let (mut from, mut lo) = (first, 0_usize);
+
+        while from.saturating_add(needle_len) <= last {
+            let Some(pos) = Self::next_contiguous_hit(
+                needle,
+                haystack,
+                &mut from,
+                &mut pair,
+                (&mut counts, &mut counted, &mut rejected),
+            ) else {
+                break;
+            };
+            let c = Self::entry_at_offset(offsets, bytes.len(), lo, len, pos)?;
+            let (entry_start, entry_end) = (offset_at(c)?, offset_at(c + 1)?);
+            if entry_start > entry_end {
+                return Err(DataFusionError::Execution(format!(
+                    "dictionary entry {c}: offsets out of bounds"
+                )));
+            }
+            if pos >= entry_start
+                && pos.saturating_add(needle_len) <= entry_end
+                && (all_valid || mask.value(c))
+            {
+                set_verdict_bit(&mut words, c);
+                from = entry_end;
+                lo = c + 1;
+            } else {
+                from = pos + 1;
+                lo = c;
+            }
+        }
+        finish_packed_verdicts(&mut words, len, self.negated, mask);
+        Ok(words)
+    }
+
+    /// Judges every entry of `values` from its native string bytes into a
+    /// packed `u64` bitset, never converting to Arrow or casting. Only an
+    /// unsliced `DType::Utf8` `VarBin` carrying positive `FlatDictBytesOwner`
+    /// provenance from `build_varbin_array_from_retained` (`!is_binary`) skips
+    /// per-entry UTF-8 re-validation and, for nonempty case-sensitive
+    /// `LIKE '%needle%'` / `NOT LIKE '%needle%'`, scans its contiguous buffer
+    /// once via [`Self::judge_varbin_contains_contiguous`]. All other `VarBin`,
+    /// `VarBinView`, rebuilt (`OnPair`, FSST), and binary dictionaries validate
+    /// every non-NULL entry. On return `reservation` holds exactly the packed
+    /// bitset's bytes (`len.div_ceil(64) * 8`).
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if a charge, decoding, reading the
-    /// validity or offsets, or an entry ([`Self::matches`]) fails.
+    /// validity or offsets, or an entry fails.
     fn judge_values(
         &self,
         values: &VortexArrayRef,
         ctx: &mut ExecutionCtx,
         reservation: &mut MemoryReservation,
         work: Option<&mut TopKWork>,
-    ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
+    ) -> DataFusionResult<(vortex::array::arrays::PrimitiveArray, usize)> {
         use crate::storage::dictionary::onpair::varbinview_bytes_at;
         use num_traits::ToPrimitive;
         use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
         use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};
+        use vortex::array::stats::{Stat, StatsProviderExt as _};
         let external = |e| DataFusionError::External(Box::new(e));
         let len = values.len();
-        let (lane, is_direct) =
-            if let Some(vb) = values.as_opt::<VarBin>() {
-                let decoded_offsets = (!vb.offsets().is::<Primitive>()).then(|| len.saturating_add(1).saturating_mul(8));
-                reservation.try_grow(len.div_ceil(8).saturating_add(decoded_offsets.unwrap_or(0)))?;
-                let offsets = vb.offsets().clone().execute::<PrimitiveArray>(ctx).map_err(external)?;
-                let mask = vb.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
-                let bytes = vb.bytes().as_slice();
-                let lane = vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
-                    let offsets = offsets.as_slice::<P>();
-                    self.verdict_lane(&mask, reservation, |i| {
+        let (words, is_direct) = if let Some(vb) = values.as_opt::<VarBin>() {
+            let offsets_array = vb.offsets();
+            let provenance = Self::retained_utf8_provenance(values);
+            let offsets_sorted = offsets_array
+                .statistics()
+                .get_as::<bool>(Stat::IsSorted)
+                .as_exact()
+                == Some(true);
+            let decoded_offsets = (!offsets_array.is::<Primitive>())
+                .then(|| len.saturating_add(1).saturating_mul(8));
+            reservation.try_grow(len.div_ceil(8).saturating_add(decoded_offsets.unwrap_or(0)))?;
+            let offsets = offsets_array
+                .clone()
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(external)?;
+            let mask = vb
+                .validity()
+                .map_err(external)?
+                .execute_mask(len, ctx)
+                .map_err(external)?;
+            let bytes = vb.bytes().as_slice();
+            let is_contains = matches!(self.shape, LiteralShape::Contains) && !self.needle.is_empty();
+            let words = vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
+                let offsets = offsets.as_slice::<P>();
+                if provenance == Utf8Provenance::Validated && offsets_sorted && is_contains {
+                    self.judge_varbin_contains_contiguous(
+                        self.needle.as_bytes(),
+                        offsets,
+                        bytes,
+                        &mask,
+                        reservation,
+                    )?
+                } else {
+                    self.verdict_lane(&mask, reservation, provenance, |i| {
                         let start = offsets.get(i).and_then(ToPrimitive::to_usize);
                         let end = offsets.get(i + 1).and_then(ToPrimitive::to_usize);
                         start.zip(end).and_then(|(s, e)| bytes.get(s..e)).ok_or_else(|| {
-                            DataFusionError::Execution(format!("dictionary entry {i}: offsets out of bounds"))
+                            DataFusionError::Execution(format!(
+                                "dictionary entry {i}: offsets out of bounds"
+                            ))
                         })
                     })?
-                });
-                (lane, true)
-            } else {
-                let (view, is_direct) = match values.as_opt::<VarBinView>() {
-                    Some(view) => {
-                        reservation.try_grow(len.div_ceil(8))?;
-                        (view.into_owned(), true)
-                    }
-                    None => (Self::rebuild_view(values, ctx, reservation)?, false),
-                };
-                let mask = view.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
-                let lane = self.verdict_lane(&mask, reservation, |i| Ok(varbinview_bytes_at(&view, i)))?;
-                (lane, is_direct)
+                }
+            });
+            (words, true)
+        } else {
+            let (view, is_direct) = match values.as_opt::<VarBinView>() {
+                Some(view) => {
+                    reservation.try_grow(len.div_ceil(8))?;
+                    (view.into_owned(), true)
+                }
+                None => (Self::rebuild_view(values, ctx, reservation)?, false),
             };
+            let mask = view
+                .validity()
+                .map_err(external)?
+                .execute_mask(len, ctx)
+                .map_err(external)?;
+            let words = self.verdict_lane(&mask, reservation, Utf8Provenance::Untrusted, |i| {
+                Ok(varbinview_bytes_at(&view, i))
+            })?;
+            (words, is_direct)
+        };
         if let Some(w) = work {
             if is_direct {
-                w.direct_entries = w.direct_entries.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+                w.direct_entries = w
+                    .direct_entries
+                    .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
             } else {
                 w.record_rebuilt(values, len);
             }
         }
-        reservation.try_resize(len)?;
-        Ok(PrimitiveArray::new(Buffer::from(lane), Validity::NonNullable))
+        reservation.try_resize(packed_verdict_bytes(len))?;
+        Ok((
+            vortex::array::arrays::PrimitiveArray::new(Buffer::from(words), Validity::NonNullable),
+            len,
+        ))
     }
 
     /// Decodes `values` (neither `VarBin` nor `VarBinView`) to a canonical
@@ -298,14 +845,64 @@ impl<'a> LiteralMatch<'a> {
     }
 }
 
-/// Per-entry verdict lane (`1` = selected) of one dictionary, resolved before
-/// a segment's synchronous ingest, plus the charge keeping a lane the registry
-/// did not cache accounted until the segment's rows consume it.
+/// Packed per-entry verdict bitset (`u64` words, little-endian bit `code & 63`
+/// of word `code >> 6`; tail bits at or above `ncodes` are always `0`) of one
+/// dictionary, plus the charge keeping an uncached lane accounted until the
+/// segment's rows consume it.
 struct VerdictLane {
-    /// One verdict byte per dictionary entry.
-    lane: vortex::array::arrays::PrimitiveArray,
+    /// Packed `u64` verdict words (`ncodes.div_ceil(64)` words).
+    words: vortex::array::arrays::PrimitiveArray,
+    /// Number of dictionary entries represented by this bitset.
+    ncodes: usize,
     /// Charge for an uncached lane; `None` when the registry holds it.
     _charge: Option<MemoryReservation>,
+}
+
+impl VerdictLane {
+    /// Returns the packed `u64` verdict words.
+    fn words(&self) -> &[u64] {
+        self.words.as_slice::<u64>()
+    }
+
+    /// Returns the exact verdict backing size in bytes (`ncodes.div_ceil(64) * 8`).
+    #[cfg(test)]
+    fn byte_len(&self) -> usize {
+        self.words.len().saturating_mul(size_of::<u64>())
+    }
+
+    /// Returns `true` when dictionary entry `code` is selected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `code >= self.ncodes` in debug builds or past `self.words()`.
+    fn is_selected(&self, code: usize) -> bool {
+        debug_assert!(code < self.ncodes);
+        ((self.words()[code / 64] >> (code % 64)) & 1) != 0
+    }
+
+    /// Builds an uncharged packed verdict lane from explicit booleans for unit tests.
+    #[cfg(test)]
+    fn from_bools(bits: impl IntoIterator<Item = bool>) -> Self {
+        let mut words = Vec::<u64>::new();
+        let mut ncodes = 0_usize;
+        for hit in bits {
+            if ncodes.is_multiple_of(64) {
+                words.push(0);
+            }
+            if hit {
+                set_verdict_bit(&mut words, ncodes);
+            }
+            ncodes += 1;
+        }
+        Self {
+            words: vortex::array::arrays::PrimitiveArray::new(
+                Buffer::from(words),
+                Validity::NonNullable,
+            ),
+            ncodes,
+            _charge: None,
+        }
+    }
 }
 
 impl Phase1RowFilter {
@@ -340,10 +937,11 @@ impl Phase1RowFilter {
         let charged = self
             .verdicts
             .get_or_eval_async(values, Self::VERDICT_SLOT, cancel, |reservation| {
-                let lane = self.judge_dictionary(values, &mut *ctx, reservation, work.as_deref_mut())?;
-                // The lane keeps its own charge in case the registry refuses
+                let (lane, ncodes) = self.judge_dictionary(values, &mut *ctx, reservation, work.as_deref_mut())?;
+                // The packed bitset keeps its own charge in case the registry refuses
                 // the cached copy; it is released once the registry holds it.
-                let own = reservation.split(lane.len().min(reservation.size()));
+                let packed_bytes = packed_verdict_bytes(ncodes);
+                let own = reservation.split(packed_bytes.min(reservation.size()));
                 built = Some((lane.clone(), own));
                 Ok(Some(CachedEvalResult::Values {
                     values: lane.into_array(),
@@ -351,7 +949,7 @@ impl Phase1RowFilter {
                 }))
             })
             .await?;
-        let (lane, charge) = match (charged, built) {
+        let (words, charge) = match (charged, built) {
             (Some(cached), built) => {
                 if built.is_none()
                     && let Some(w) = work
@@ -375,11 +973,13 @@ impl Phase1RowFilter {
             (None, Some((lane, own))) => (lane, Some(own)),
             (None, None) => {
                 let mut own = self.verdicts.new_eval_scratch_reservation();
-                (self.judge_dictionary(values, ctx, &mut own, work)?, Some(own))
+                let (lane, _) = self.judge_dictionary(values, ctx, &mut own, work)?;
+                (lane, Some(own))
             }
         };
         Ok(Some(VerdictLane {
-            lane,
+            words,
+            ncodes: values.len(),
             _charge: charge,
         }))
     }
@@ -443,12 +1043,9 @@ impl Phase1RowFilter {
             }
             return Ok(count);
         };
-        let lane = lane
-            .ok_or_else(|| {
-                DataFusionError::Internal("dictionary row filter without verdict lane".to_owned())
-            })?
-            .lane
-            .as_slice::<u8>();
+        let lane = lane.ok_or_else(|| {
+            DataFusionError::Internal("dictionary row filter without verdict lane".to_owned())
+        })?;
         let all_valid = matches!(codes_validity, Mask::AllTrue(_));
         let mut count = 0_usize;
         let mut out_of_range = None;
@@ -462,36 +1059,27 @@ impl Phase1RowFilter {
                 if !all_valid && !codes_validity.value(offset + r) {
                     return;
                 }
-                match lane.get(code) {
-                    Some(&verdict) => {
-                        selected[r] = verdict != 0;
-                        count += usize::from(verdict);
-                    }
-                    None => out_of_range = Some(code),
+                if code >= lane.ncodes {
+                    out_of_range = Some(code);
+                    return;
                 }
+                let hit = lane.is_selected(code);
+                selected[r] = hit;
+                count += usize::from(hit);
             },
         )?;
         match out_of_range {
             Some(code) => Err(DataFusionError::Execution(format!(
                 "dictionary code {code} out of range for {}-entry dictionary",
-                lane.len()
+                lane.ncodes
             ))),
             None => Ok(count),
         }
     }
 
-    /// Evaluates the predicate over every entry of `values`. Raw front-coded
-    /// values a lazy sort column left deferred are judged by
-    /// [`Self::judge_deferred`] without expanding the dictionary; a
-    /// [`LiteralMatch`] predicate is judged on the native entry bytes
-    /// ([`LiteralMatch::judge_values`]). Any other predicate runs the
-    /// ordinary Arrow evaluator, charging each buffer to `reservation`
-    /// before it is allocated: one view slot plus validity per entry first,
-    /// then the stored uncompressed lengths when `OnPair`- or FSST-compressed
-    /// (held through decoding, which materializes them again), then the
-    /// decoded payload (bounded by those lengths, else by the encoded size),
-    /// any cast copy (both live together), and the boolean verdict and lane.
-    /// On return `reservation` holds exactly the lane's bytes.
+    /// Evaluates the predicate over every entry of `values`, returning the
+    /// packed `u64` verdict bitset and entry count. On return `reservation`
+    /// holds exactly the packed bitset's bytes.
     ///
     /// # Errors
     ///
@@ -503,7 +1091,7 @@ impl Phase1RowFilter {
         ctx: &mut ExecutionCtx,
         reservation: &mut MemoryReservation,
         mut work: Option<&mut TopKWork>,
-    ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
+    ) -> DataFusionResult<(vortex::array::arrays::PrimitiveArray, usize)> {
         use vortex::arrow::ExecuteArrowExt as _;
         if let Some(w) = work.as_deref_mut() {
             w.lane_builds = w.lane_builds.saturating_add(1);
@@ -519,6 +1107,7 @@ impl Phase1RowFilter {
             return literal.judge_values(values, ctx, reservation, work);
         }
         let len = values.len();
+        let packed_bytes = packed_verdict_bytes(len);
         reservation.try_grow(len.saturating_mul(16).saturating_add(len.div_ceil(8)))?;
         let entry_bytes =
             crate::vortex_engine::key_layout::vortex_array_decode_payload_bound(
@@ -539,36 +1128,29 @@ impl Phase1RowFilter {
             decoded
                 .get_array_memory_size()
                 .saturating_add(len.div_ceil(8).saturating_mul(2))
-                .saturating_add(len),
+                .saturating_add(packed_bytes),
         )?;
         let verdict = self.evaluate(decoded)?;
         if let Some(w) = work {
             w.record_rebuilt(values, len);
         }
-        let lane = (0..verdict.len())
-            .map(|i| u8::from(verdict.is_valid(i) && verdict.value(i)))
-            .collect();
+        let mut words = vec![0_u64; len.div_ceil(64)];
+        for i in 0..verdict.len() {
+            if verdict.is_valid(i) && verdict.value(i) {
+                set_verdict_bit(&mut words, i);
+            }
+        }
         drop(verdict);
-        reservation.try_resize(len)?;
-        Ok(lane)
+        reservation.try_resize(packed_bytes)?;
+        Ok((
+            vortex::array::arrays::PrimitiveArray::new(Buffer::from(words), Validity::NonNullable),
+            len,
+        ))
     }
 
-    /// Judges deferred front-coded `dict` without expanding it whole. An
-    /// emptiness test ([`LiteralMatch::emptiness`]) is judged from each
-    /// entry's header byte length
-    /// ([`visit_byte_lengths`](crate::vortex_scan::DeferredFrontCoded::visit_byte_lengths)),
-    /// reconstructing no entry and validating no UTF-8. Any other `literal`
-    /// is judged on each rolling reconstructed entry's bytes with no Arrow
-    /// array. Any other predicate runs the same Arrow evaluator as
-    /// [`Self::judge_dictionary`], over chunks of at most
-    /// [`Self::DEFERRED_CHUNK`] reconstructed entries.
-    /// `reservation` holds the lane for the whole pass;
-    /// restart-block decoding and rolling reconstruction are charged to its
-    /// children before they allocate, and each chunk ([`DeferredChunk`])
-    /// charges its view, validity, and payload buffers before they allocate
-    /// or grow, then its cast copy and verdict bitmaps, all released once the
-    /// chunk's verdicts are in the lane. On return `reservation` holds
-    /// exactly the lane's bytes.
+    /// Judges deferred front-coded `dict` without expanding it whole, storing
+    /// verdicts in a packed `u64` bitset. On return `reservation` holds
+    /// exactly the packed bitset's bytes.
     ///
     /// # Errors
     ///
@@ -580,42 +1162,54 @@ impl Phase1RowFilter {
         literal: Option<&LiteralMatch<'_>>,
         ctx: &mut ExecutionCtx,
         reservation: &mut MemoryReservation,
-    ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
+    ) -> DataFusionResult<(vortex::array::arrays::PrimitiveArray, usize)> {
         let len = dict.len();
-        reservation.try_grow(len)?;
-        let mut lane = Vec::with_capacity(len);
+        reservation.try_grow(packed_verdict_bytes(len))?;
+        let mut words = vec![0_u64; len.div_ceil(64)];
         if let Some(selects_empty) = literal.and_then(LiteralMatch::emptiness) {
-            // A NULL entry fails both: `NULL = ''` and `NULL <> ''` are NULL.
+            let mut idx = 0_usize;
             dict.visit_byte_lengths(ctx, reservation, |bytes| {
-                lane.push(u8::from(bytes.is_some_and(|n| (n == 0) == selects_empty)));
+                if bytes.is_some_and(|n| (n == 0) == selects_empty) {
+                    set_verdict_bit(&mut words, idx);
+                }
+                idx += 1;
             })?;
         } else if let Some(literal) = literal {
-            dict.visit_entries(ctx, reservation, |_, entry| {
-                lane.push(u8::from(literal.matches(entry)?));
+            dict.visit_entries(ctx, reservation, |idx, entry| {
+                if literal.matches(entry)? {
+                    set_verdict_bit(&mut words, idx);
+                }
                 Ok(())
             })?;
         } else {
             let chunk_charge = reservation.new_empty();
             let mut chunk = DeferredChunk::default();
+            let mut base = 0_usize;
             dict.visit_entries(ctx, reservation, |_, entry| {
                 chunk.push(entry, Self::DEFERRED_CHUNK, &chunk_charge)?;
                 if chunk.views.len() == Self::DEFERRED_CHUNK {
-                    self.judge_chunk(chunk.finish()?, &chunk_charge, &mut lane)?;
+                    let count = chunk.views.len();
+                    self.judge_chunk(chunk.finish()?, &chunk_charge, base, &mut words)?;
+                    base += count;
                 }
                 Ok(())
             })?;
             if !chunk.views.is_empty() {
-                self.judge_chunk(chunk.finish()?, &chunk_charge, &mut lane)?;
+                self.judge_chunk(chunk.finish()?, &chunk_charge, base, &mut words)?;
             }
         }
-        Ok(vortex::array::arrays::PrimitiveArray::new(
-            vortex::buffer::Buffer::from(lane),
-            vortex::array::validity::Validity::NonNullable,
+        Ok((
+            vortex::array::arrays::PrimitiveArray::new(
+                vortex::buffer::Buffer::from(words),
+                vortex::array::validity::Validity::NonNullable,
+            ),
+            len,
         ))
     }
 
-    /// Evaluates the entries of `binary` (charged to `charge`), appends their
-    /// verdicts to `lane`, and releases the chunk's charge.
+    /// Evaluates the entries of `binary` (charged to `charge`), sets their
+    /// verdict bits starting at `base` in `words`, and releases the chunk's
+    /// charge.
     ///
     /// # Errors
     ///
@@ -625,7 +1219,8 @@ impl Phase1RowFilter {
         &self,
         binary: arrow::array::BinaryViewArray,
         charge: &MemoryReservation,
-        lane: &mut Vec<u8>,
+        base: usize,
+        words: &mut [u64],
     ) -> DataFusionResult<()> {
         let rows = binary.len();
         let input = if matches!(
@@ -642,7 +1237,11 @@ impl Phase1RowFilter {
         let input = self.cast_admitted(input, charge)?;
         charge.try_grow(rows.div_ceil(8).saturating_mul(2))?;
         let verdict = self.evaluate(input)?;
-        lane.extend((0..rows).map(|i| u8::from(verdict.is_valid(i) && verdict.value(i))));
+        for i in 0..rows {
+            if verdict.is_valid(i) && verdict.value(i) {
+                set_verdict_bit(words, base + i);
+            }
+        }
         charge.free();
         Ok(())
     }

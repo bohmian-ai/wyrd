@@ -630,7 +630,10 @@ impl Phase1WorkerContext {
             row_indices: None,
             file_idx,
             selected: None,
-            extra_scratch_bytes: local.primary_tile_scratch.allocated_bytes().saturating_add(local.selected.capacity()),
+            extra_scratch_bytes: local
+                .primary_tile_scratch
+                .allocated_bytes()
+                .saturating_add(local.selected.capacity()),
         };
         let mut ingestor = Phase1SegmentIngestor {
             spec: &self.spec,
@@ -643,8 +646,12 @@ impl Phase1WorkerContext {
             cancel: Some(&self.worker_cancel),
         };
         ingestor.prune_deferred_dict_heads();
-        let lane = lane.lane.as_slice::<u8>();
-        let handled = ingestor.ingest_deferred_front_coded(rows, (codes, codes_validity, *offset), values, Some(lane));
+        let handled = ingestor.ingest_deferred_front_coded(
+            rows,
+            (codes, codes_validity, *offset),
+            values,
+            Some(lane),
+        );
         if !matches!(handled, Ok(false)) {
             ingestor.resolver.retire_span();
         }

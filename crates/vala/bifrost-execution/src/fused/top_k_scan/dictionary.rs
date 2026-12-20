@@ -1846,13 +1846,13 @@ impl Phase1SegmentIngestor<'_> {
         rows: SegmentRows<'_>,
         code_col: (&DictCodes, &Mask, usize),
         values: &VortexArrayRef,
-        lane: Option<&[u8]>,
+        lane: Option<&VerdictLane>,
     ) -> DataFusionResult<bool> {
         if self.spec.direct_emit_map.is_none() || self.spec.sort_options.len() != 1 {
             return Ok(false);
         }
         let Some(dict) = crate::vortex_scan::DeferredFrontCoded::detect(values, self.ctx)
-            .filter(|dict| lane.is_none_or(|lane| lane.len() == dict.len()))
+            .filter(|dict| lane.is_none_or(|lane| lane.ncodes == dict.len()))
         else {
             return Ok(false);
         };
@@ -1902,11 +1902,11 @@ impl Phase1SegmentIngestor<'_> {
             };
             let r = rank(code);
             if u64::from(r) > local_cut { return; }
-            // In bounds: `code < dict_len == lane.len()`, checked above.
+            // In bounds: `code < dict_len == lane.ncodes`, checked above.
             if lane.is_some_and(|lane| {
                 #[cfg(test)]
                 DEFERRED_LANE_ACCESSES.fetch_add(1, AtomicOrdering::Relaxed);
-                lane[code as usize] == 0
+                !lane.is_selected(code as usize)
             }) {
                 return;
             }

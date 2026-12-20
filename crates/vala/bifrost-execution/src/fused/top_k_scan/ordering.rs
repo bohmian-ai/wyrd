@@ -842,8 +842,8 @@ enum SeedRows<'a> {
     Filtered,
     /// Every row is delivered.
     All,
-    /// Rows whose code's verdict byte in the lane is nonzero are delivered.
-    Eligible(&'a [u8]),
+    /// Rows whose code's verdict bit in the packed lane is set are delivered.
+    Eligible(&'a VerdictLane),
 }
 
 /// Process-wide test counter of eligibility lanes walked to seed a part cut;
@@ -928,7 +928,7 @@ impl SpanProbeDictResolver {
             SeedRows::Eligible(lane) => *memo.get_or_insert_with(|| {
                 #[cfg(test)]
                 ELIGIBLE_SEED_WALKS.fetch_add(1, AtomicOrdering::Relaxed);
-                let mut eligible = lane.iter().enumerate().filter(|&(_, &v)| v != 0).map(|(c, _)| c);
+                let mut eligible = (0..lane.ncodes).filter(|&c| lane.is_selected(c));
                 let k = n.checked_sub(1);
                 k.and_then(|k| if descending { eligible.nth_back(k) } else { eligible.nth(k) })
             }),

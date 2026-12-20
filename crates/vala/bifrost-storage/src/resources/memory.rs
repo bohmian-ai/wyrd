@@ -322,11 +322,13 @@ enum ByteCheckoutPolicy {
 /// length without deallocating capacity. When bound to a [`MemoryPool`] via
 /// [`Self::for_pool`], parked buffers remain charged against that pool, obey
 /// the half-pool parking budget (`held - beside <= C / 2`) and soft retention
-/// (`C / 6`, preserving a sole newest entry under budget), and trim under
-/// admission or allocation pressure before OOM refusal.
+/// (`C / 6` for general `for_pool` depots, `C / 8` for `GovernedMemoryRoot`,
+/// preserving a sole newest entry under budget), and trim under admission or
+/// allocation pressure before OOM refusal.
 pub struct RegionDepot {
-    /// Soft cap on parked bytes when ungoverned, or `UNSET_CAPACITY_DEPOT_BYTES`
-    /// when governed by an infinite pool.
+    /// Configured soft retention cap in bytes (`C / 6` for general `for_pool`
+    /// depots, `C / 8` for `GovernedMemoryRoot`, or `UNSET_CAPACITY_DEPOT_BYTES`
+    /// when governed by an infinite pool).
     max_bytes: usize,
     /// Optional governing [`MemoryPool`] that owns parked buffer charges and
     /// supplies total capacity `C` for half-pool and soft-retention checks.
@@ -426,27 +428,29 @@ impl RegionDepot {
     /// [`MemoryPool`] handle.
     ///
     /// Parked buffers are charged against `pool` while retained, respect the
-    /// half-pool parking budget (`held - beside <= C / 2`) and soft retention
-    /// (`C / 6`, or [`UNSET_CAPACITY_DEPOT_BYTES`] when `pool` is infinite),
-    /// and automatically trim on allocation or admission pressure through the
-    /// returned pool handle before returning OOM.
+    /// half-pool parking budget (`held - beside <= C / 2`) and general soft
+    /// retention (`C / 6`, or [`UNSET_CAPACITY_DEPOT_BYTES`] when `pool` is
+    /// infinite), and automatically trim on allocation or admission pressure
+    /// through the returned pool handle before returning OOM.
     #[must_use]
     pub fn for_pool(pool: Arc<dyn MemoryPool>) -> (Arc<Self>, Arc<dyn MemoryPool>) {
-        let depot = Self::governed_by(Arc::clone(&pool));
-        let reclaiming = depot.attach_pool(pool);
-        (depot, reclaiming)
-    }
-
-    /// Creates a depot charging parked bytes to `pool` (half-pool budget,
-    /// `C / 6` retention); the owner of `pool` trims it under pressure.
-    #[must_use]
-    pub(crate) fn governed_by(pool: Arc<dyn MemoryPool>) -> Arc<Self> {
-        let soft_cap = match pool.memory_limit() {
+        let soft_cap_bytes = match pool.memory_limit() {
             MemoryLimit::Finite(limit) => limit / 6,
             MemoryLimit::Infinite => UNSET_CAPACITY_DEPOT_BYTES,
             MemoryLimit::Unknown => UNKNOWN_POOL_FALLBACK_GRANT_BYTES / 6,
         };
-        Arc::new(Self::with_owner(soft_cap, Some(pool)))
+        let depot = Self::governed_by(Arc::clone(&pool), soft_cap_bytes);
+        let reclaiming = depot.attach_pool(pool);
+        (depot, reclaiming)
+    }
+
+    /// Creates a depot charging parked bytes to `pool` with half-pool budget
+    /// and caller-selected `soft_cap_bytes` retention (`C / 6` for
+    /// [`Self::for_pool`], `C / 8` for `GovernedMemoryRoot`); the owner of
+    /// `pool` trims it under pressure.
+    #[must_use]
+    pub(crate) fn governed_by(pool: Arc<dyn MemoryPool>, soft_cap_bytes: usize) -> Arc<Self> {
+        Arc::new(Self::with_owner(soft_cap_bytes, Some(pool)))
     }
 
     /// Wraps `inner` so [`Self::governing`] resolves to `self` without cycles.
@@ -505,12 +509,10 @@ impl RegionDepot {
         self.peak_reserved.store(cur, AtomicOrdering::Relaxed);
     }
 
-    /// Returns the soft retention byte limit (`C / 6` when governed with finite
-    /// capacity, or `self.max_bytes` otherwise).
+    /// Returns the configured soft retention byte limit (`self.max_bytes`).
     #[inline]
-    fn soft_retention_bytes(&self) -> usize {
-        let cap = self.governed_capacity();
-        if cap != 0 { cap / 6 } else { self.max_bytes }
+    const fn soft_retention_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     /// Returns the configured hard/soft cap on parked bytes.
@@ -1018,9 +1020,10 @@ impl RegionDepot {
         true
     }
 
-    /// Enforces the governed soft retention cap (`C / 6`) after inserting a
-    /// newcomer, keeping a sole newest entry when it fits under the half-pool
-    /// budget.
+    /// Enforces the depot's configured governed soft retention cap (`C / 6`
+    /// for general `for_pool` depots, `C / 8` for `GovernedMemoryRoot`) after
+    /// inserting a newcomer, keeping a sole newest entry when it fits under the
+    /// half-pool budget.
     fn enforce_soft_cap_locked(&self, state: &mut RegionDepotState, evicted: &mut EvictedBuffers) {
         let cap = self.governed_capacity();
         if cap == 0 {

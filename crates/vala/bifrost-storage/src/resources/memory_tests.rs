@@ -1646,6 +1646,136 @@ fn governed_root_reclaims_parked_buffers_before_refusing_and_drops_to_zero() {
     );
 }
 
+use crate::resources::{GovernedMemoryRoot as Root, MIB as M};
+/// Creates a `96 MiB` governed test root and view.
+fn root96() -> (Arc<Root>, Arc<dyn MemoryPool>) {
+    Root::view_for_test(96 * M)
+}
+/// Parks an initialized `m` MiB `u64` buffer tagged with `tag`.
+fn put_m(d: &RegionDepot, m: usize, tag: u64) -> *const u64 {
+    let b = vec![tag; m * M / 8];
+    let p = b.as_ptr();
+    d.put_initialized_u64_vec(b);
+    p
+}
+/// Returns exact `(entries, parked_bytes, reserved_bytes, evictions)`.
+fn stats(d: &RegionDepot, r: usize) -> (usize, usize, usize, u64) {
+    (d.entries(), d.parked_bytes(), r, d.evictions())
+}
+/// Checks out an initialized `m` MiB `u64` buffer.
+/// # Panics
+/// Panics if checkout fails.
+fn take_m(d: &RegionDepot, m: usize) -> Vec<u64> {
+    d.try_take_initialized_u64_bounded(m * M / 8, m * M)
+        .expect("kept")
+}
+/// Shared governed root enforces `C / 8` (`12 MiB` on `96 MiB`), evicting oldest.
+/// # Panics
+/// Panics if soft-cap accounting or oldest-first eviction disagrees.
+#[test]
+fn governed_root_enforces_one_eighth_soft_ceiling_and_evicts_oldest() {
+    let (root, _) = root96();
+    let d = root.region_depot();
+    let ptrs: Vec<_> = (1_u64..=5).map(|t| put_m(d, 3, t)).collect();
+    assert_eq!(d.max_bytes(), 12 * M);
+    assert_eq!(stats(d, root.reserved()), (4, 12 * M, 12 * M, 1));
+    let kept: Vec<_> = (0..4).map(|_| take_m(d, 3)).collect();
+    let ps: Vec<_> = kept.iter().map(Vec::as_ptr).collect();
+    assert!(!ps.contains(&ptrs[0]) && !kept.iter().any(|b| b[0] == 1));
+    assert!(ptrs[1..].iter().all(|p| ps.contains(p)));
+}
+/// General `RegionDepot::for_pool` depots keep `C / 6` (`16 MiB` on `96 MiB`).
+/// # Panics
+/// Panics if the general pool soft ceiling deviates from `C / 6`.
+#[test]
+fn for_pool_keeps_one_sixth_soft_ceiling() {
+    let (d, pool) = RegionDepot::for_pool(Arc::new(GreedyMemoryPool::new(96 * M)));
+    for t in 1_u64..=5 {
+        let _ = put_m(&d, 3, t);
+    }
+    assert_eq!(d.max_bytes(), 16 * M);
+    assert_eq!(stats(&d, pool.reserved()), (5, 15 * M, 15 * M, 0));
+}
+/// Refuses `> C / 2` without leak; keeps sole newest over `C / 8` until replaced.
+/// # Panics
+/// Panics if oversized parking leaks or the sole-newest rule is violated.
+#[test]
+fn governed_root_refuses_over_half_and_preserves_sole_newest() {
+    let (root, _) = root96();
+    let d = root.region_depot();
+    put_m(d, 49, 0);
+    assert_eq!(stats(d, root.reserved()), (0, 0, 0, 0));
+    assert_eq!(d.pressure_rejections(), 1);
+    put_m(d, 20, 0xAA);
+    assert_eq!(stats(d, root.reserved()), (1, 20 * M, 20 * M, 0));
+    let small = put_m(d, 3, 0xBB);
+    assert_eq!(stats(d, root.reserved()), (1, 3 * M, 3 * M, 1));
+    let back = take_m(d, 3);
+    assert_eq!((back.as_ptr(), back[0]), (small, 0xBB));
+}
+/// Under pressure, checkout admits before releasing depot charge (reclaims peer).
+/// # Panics
+/// Panics if `release_checkout_charge` runs before admission or reuse misses.
+#[test]
+fn governed_root_transfers_reservation_on_exact_reuse_and_return() {
+    let (root, pool) = root96();
+    let d = root.region_depot();
+    put_m(d, 3, 1);
+    let newest = put_m(d, 3, 42);
+    let mut occ = TrackedReservation::new("occ", &pool);
+    occ.sync_exact(88 * M).expect("occupant");
+    let mut r = TrackedReservation::new("reuse", &pool);
+    let b = d.try_take_initialized_u64_vec(3 * M / 8, &mut r);
+    let b = b.expect("hit");
+    let got = (b.as_ptr(), b[0], d.takes(), d.allocs());
+    assert_eq!(got, (newest, 42, 1, 0));
+    assert_eq!((d.trims(), r.reserved()), (1, 3 * M));
+    assert_eq!(stats(d, root.reserved()), (0, 0, 91 * M, 1));
+    drop(occ);
+    d.put_initialized_u64_vec(b);
+    drop(r);
+    assert_eq!(stats(d, root.reserved()), (1, 3 * M, 3 * M, 1));
+}
+/// Concurrent checkout/return/trim settles on `retire()`, rejects late puts, drops.
+/// # Panics
+/// Panics if threads panic, the mutex poisons, or settlement/drop leaks.
+#[test]
+fn governed_root_concurrent_checkout_return_trim_and_retire() {
+    let (root, pool) = root96();
+    let d = Arc::clone(root.region_depot());
+    std::thread::scope(|s| {
+        let trim = s.spawn(|| {
+            for _ in 0..64 {
+                let _ = d.trim_to(0);
+                std::thread::yield_now();
+            }
+        });
+        let ws: [_; 4] = std::array::from_fn(|_| {
+            s.spawn(|| {
+                for _ in 0..64 {
+                    let mut r = TrackedReservation::new("w", &pool);
+                    let b = d.try_take_initialized_u64_vec(8_192, &mut r).expect("ok");
+                    d.put_initialized_u64_vec(b);
+                }
+            })
+        });
+        for w in ws {
+            w.join().expect("worker");
+        }
+        trim.join().expect("trim");
+    });
+    assert!(d.trims() >= 64 && d.state.try_lock().is_ok());
+    d.retire();
+    let ev = d.evictions();
+    assert_eq!(stats(&d, root.reserved()), (0, 0, 0, ev));
+    d.put_initialized_u64_vec(vec![0_u64; 8_192]);
+    d.put(Vec::<u8>::with_capacity(64 << 10));
+    assert_eq!(stats(&d, root.reserved()), (0, 0, 0, ev + 2));
+    let (wk_r, wk_d) = (Arc::downgrade(&root), Arc::downgrade(&d));
+    drop((d, pool, root));
+    assert!(wk_r.upgrade().is_none() && wk_d.upgrade().is_none());
+}
+
 /// A return the governed half-pool budget refuses counts one pressure
 /// rejection and no eviction, while a retired depot's refusal stays an
 /// eviction.

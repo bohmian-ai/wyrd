@@ -3129,8 +3129,10 @@ async fn console_account_read_budget_and_zero_bifrost() {
 
     let capture = wyrd_testing::StatementCapture::installed(&[
         "account.request",
+        "session",
+        "methods",
+        "current_user",
         "list_credentials",
-        "current_user_profile",
     ]);
     let server = WyrdTestServer::builder()
         .with_public_url_for_test(ORIGIN)
@@ -3161,6 +3163,7 @@ async fn console_account_read_budget_and_zero_bifrost() {
     let measure = async |uri: &str| {
         capture.take();
         let _ = capture.take_submissions();
+        let _ = capture.take_tenant_bindings();
         let response = server
             .oneshot(
                 Request::builder()
@@ -3181,19 +3184,25 @@ async fn console_account_read_budget_and_zero_bifrost() {
             .unwrap_or_else(|err| panic!("{uri} ({status}) non-json body: {err}"));
         let stmts = capture.take();
         let subs = capture.take_submissions();
-        (status, body, stmts, subs)
+        let bindings = capture.take_tenant_bindings();
+        (status, body, stmts, subs, bindings)
     };
 
-    // Positive probe controls: verify both SQL and Oracle submission probes fire.
-    let (probe_status, _, probe_sql, _) =
+    // Positive probe controls: verify SQL, tenant-binding, and Oracle submission probes fire.
+    let (probe_status, _, probe_sql, _, probe_bindings) =
         measure(&format!("/v1/tenants/{tenant}/principals/me")).await;
     assert_eq!(probe_status, StatusCode::OK);
     assert!(
         !probe_sql.is_empty(),
         "positive SQL probe must observe real Postgres work"
     );
+    assert_eq!(
+        probe_bindings, 2,
+        "positive tenant-binding probe must observe both TenantConn bindings"
+    );
     capture.take();
     let _ = capture.take_submissions();
+    let _ = capture.take_tenant_bindings();
     let oracle_resp = server
         .oneshot_authenticated(
             &admin,
@@ -3264,80 +3273,198 @@ async fn console_account_read_budget_and_zero_bifrost() {
         format!("/auth/browser/methods?tenant={tenant}"),
         "/auth/browser/session".to_owned(),
     ] {
-        let (status, _, _, _) = measure(&uri).await;
+        let (status, _, _, _, _) = measure(&uri).await;
         assert_eq!(status, StatusCode::OK, "warm {uri}");
     }
 
+    // Classify every captured SQLx statement by its actual handler span and
+    // whitespace-normalized SQL shape. Tenant bindings (`TenantConn::acquire`
+    // via `begin_with("SELECT set_config(...); BEGIN")`) are measured
+    // independently through `wyrd_sql::tenant_binding` (`take_tenant_bindings`),
+    // keeping SQLx totals at their historical definition (9/9/10/8/9 and 10).
+    // Any unexpected SQL, rollback, or separately emitted `BEGIN`/`set_config`
+    // falls into `unclassified` and fails exact work-class equality.
     let classify_account_sql =
         |stmts: &[(String, String)]| -> std::collections::BTreeMap<&'static str, usize> {
             let mut buckets = std::collections::BTreeMap::new();
-            for (_, stmt) in stmts {
-                let lower = stmt.to_ascii_lowercase();
-                let bucket = if lower.contains("auth_browser_sessions") {
-                    "session_auth"
-                } else if lower.contains("auth_api_keys") {
-                    "credentials"
-                } else if lower.contains("auth_users") || lower.contains("principals") {
-                    "principals"
-                } else if lower.contains("set local")
-                    || lower.contains("role_bindings")
-                    || lower.contains("tenants")
-                    || lower.contains("auth_roles")
+            for (span, stmt) in stmts {
+                let normalized = stmt
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                let sql = normalized.trim_end_matches(';');
+                let bucket = if sql == "commit" {
+                    "tx_commit"
+                } else if sql == "select platform.tenant_admits_credentials($1)" {
+                    "tenant_admission"
+                } else if sql.contains("from platform.tenants")
+                    && sql.contains("where data_tenant_id = $1")
                 {
-                    "tenant_coord"
+                    "directory_lookup"
+                } else if sql == "select platform.resolve_tenant_by_slug($1)" {
+                    "slug_resolution"
+                } else if sql.contains("from wyrd.auth_browser_sessions") {
+                    "session_validation"
+                } else if sql.contains("from wyrd.auth_authorization_revisions")
+                    && sql.contains("from wyrd.auth_role_bindings")
+                    && sql.contains("from wyrd.auth_group_memberships")
+                    && sql.contains("from wyrd.auth_api_keys")
+                {
+                    "authorization_snapshot"
+                } else if span == "list_credentials"
+                    && sql.contains("from wyrd.auth_api_keys")
+                    && sql.contains("($2::timestamptz is null or (created_at, id) < ($2, $3))")
+                    && sql.contains("order by created_at desc, id desc")
+                    && sql.contains("limit $4")
+                {
+                    "credential_page_read"
+                } else if span == "list_credentials"
+                    && sql.contains("from wyrd.auth_service_accounts")
+                    && sql.contains("where data_tenant_id = $1 and id = $2")
+                {
+                    "credential_target_sa"
+                } else if span == "list_credentials"
+                    && sql.contains("from wyrd.auth_users")
+                    && sql.contains("where data_tenant_id = wyrd.current_tenant() and id = $1")
+                {
+                    "credential_target_user"
+                } else if span == "current_user"
+                    && sql.contains("from wyrd.auth_users u")
+                    && sql.contains("as identity_issuer")
+                {
+                    "profile_read"
+                } else if span == "session"
+                    && sql == "select username from wyrd.auth_users where id = $1"
+                {
+                    "session_username_read"
+                } else if sql.contains("from wyrd.auth_users")
+                    && sql.contains("where data_tenant_id = wyrd.current_tenant() and id = $1")
+                {
+                    "auth_principal_lookup"
+                } else if span == "methods"
+                    && sql.contains("from wyrd.auth_human_connections")
+                    && sql.contains("where state = $1 and removed_at is null")
+                {
+                    "methods_oidc_connections"
+                } else if span == "methods"
+                    && sql == "select require_company_sso, revision from wyrd.auth_login_policies"
+                {
+                    "methods_login_policy"
+                } else if span == "methods" && sql.contains("from platform.social_providers") {
+                    "methods_social_providers"
+                } else if span == "methods"
+                    && sql.contains("from platform.login_settings")
+                    && sql.contains("password_enabled")
+                {
+                    "methods_platform_settings"
+                } else if span == "methods"
+                    && sql.contains("from platform.login_settings")
+                    && sql.contains("where smtp_host is not null")
+                {
+                    "methods_mail_settings"
+                } else if sql.contains("from platform.login_settings")
+                    && sql.contains("password_enabled")
+                {
+                    "auth_login_settings"
                 } else {
-                    "other"
+                    "unclassified"
                 };
                 *buckets.entry(bucket).or_insert(0) += 1;
             }
             buckets
         };
 
-    // Exact fixed SQL budgets per Account operation (total + per-bucket counts)
-    // so any constant additional statement fails, not just row-count growth.
+    // Exact fixed SQL budgets per Account operation (SQLx total, exact
+    // per-work-class counts with zero unclassified statements, plus exact
+    // independent `TenantConn::acquire` binding count).
     let session_buckets = std::collections::BTreeMap::from([
-        ("credentials", 1usize),
-        ("other", 4usize),
-        ("principals", 2usize),
-        ("session_auth", 1usize),
-        ("tenant_coord", 1usize),
+        ("auth_login_settings", 1usize),
+        ("auth_principal_lookup", 1usize),
+        ("authorization_snapshot", 1usize),
+        ("directory_lookup", 1usize),
+        ("session_username_read", 1usize),
+        ("session_validation", 1usize),
+        ("tenant_admission", 1usize),
+        ("tx_commit", 2usize),
+    ]);
+    let profile_buckets = std::collections::BTreeMap::from([
+        ("auth_login_settings", 1usize),
+        ("auth_principal_lookup", 1usize),
+        ("authorization_snapshot", 1usize),
+        ("directory_lookup", 1usize),
+        ("profile_read", 1usize),
+        ("session_validation", 1usize),
+        ("tenant_admission", 1usize),
+        ("tx_commit", 2usize),
     ]);
     let credentials_buckets = std::collections::BTreeMap::from([
-        ("credentials", 2usize),
-        ("other", 5usize),
-        ("principals", 2usize),
-        ("session_auth", 1usize),
+        ("auth_login_settings", 1usize),
+        ("auth_principal_lookup", 1usize),
+        ("authorization_snapshot", 1usize),
+        ("credential_page_read", 1usize),
+        ("credential_target_sa", 1usize),
+        ("credential_target_user", 1usize),
+        ("session_validation", 1usize),
+        ("tenant_admission", 1usize),
+        ("tx_commit", 2usize),
     ]);
-    let methods_buckets = std::collections::BTreeMap::from([("other", 8usize)]);
+    let methods_buckets = std::collections::BTreeMap::from([
+        ("methods_login_policy", 1usize),
+        ("methods_mail_settings", 1usize),
+        ("methods_oidc_connections", 1usize),
+        ("methods_platform_settings", 1usize),
+        ("methods_social_providers", 1usize),
+        ("slug_resolution", 1usize),
+        ("tx_commit", 2usize),
+    ]);
     let pinned_budgets = [
         (
             format!("/auth/browser/session?tenant={tenant}"),
             9usize,
+            2usize,
             session_buckets.clone(),
         ),
         (
             format!("/v1/tenants/{tenant}/principals/me"),
             9usize,
-            session_buckets.clone(),
+            2usize,
+            profile_buckets,
         ),
         (
             format!("/v1/tenants/{tenant}/principals/{principal_id}/credentials?limit=50"),
             10usize,
+            2usize,
             credentials_buckets.clone(),
         ),
         (
             format!("/auth/browser/methods?tenant={tenant}"),
             8usize,
+            2usize,
             methods_buckets,
         ),
-        ("/auth/browser/session".to_owned(), 9usize, session_buckets),
+        (
+            "/auth/browser/session".to_owned(),
+            9usize,
+            2usize,
+            session_buckets,
+        ),
     ];
 
-    for (uri, expected_total, expected_buckets) in &pinned_budgets {
-        let (status, body, stmts, subs) = measure(uri).await;
+    for (uri, expected_total, expected_bindings, expected_buckets) in &pinned_budgets {
+        let (status, body, stmts, subs, bindings) = measure(uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         assert_eq!(subs, 0, "{uri} must issue zero Bifrost submissions");
+        assert_eq!(
+            bindings, *expected_bindings,
+            "{uri} tenant binding count deviated from pinned budget"
+        );
         let buckets = classify_account_sql(&stmts);
+        assert_eq!(
+            buckets.get("unclassified").copied().unwrap_or(0),
+            0,
+            "{uri} contained unclassified SQL statements: {stmts:?}"
+        );
         assert_eq!(
             stmts.len(),
             *expected_total,
@@ -3345,7 +3472,7 @@ async fn console_account_read_budget_and_zero_bifrost() {
         );
         assert_eq!(
             &buckets, expected_buckets,
-            "{uri} SQL buckets deviated from pinned budget"
+            "{uri} SQL work classes deviated from pinned budget"
         );
         if uri.contains("/credentials?") {
             let ids: Vec<String> = body["credentials"]
@@ -3371,10 +3498,14 @@ async fn console_account_read_budget_and_zero_bifrost() {
     expected_ids.reverse(); // API returns newest-first (created_at DESC, id DESC)
 
     let mut page1_cursor = String::new();
-    for (uri, expected_total, expected_buckets) in &pinned_budgets {
-        let (status, body, stmts, subs) = measure(uri).await;
+    for (uri, expected_total, expected_bindings, expected_buckets) in &pinned_budgets {
+        let (status, body, stmts, subs, bindings) = measure(uri).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         assert_eq!(subs, 0, "{uri} at 55 must issue zero Bifrost submissions");
+        assert_eq!(
+            bindings, *expected_bindings,
+            "{uri} tenant binding count at 55 deviated from pinned budget"
+        );
         let buckets_55 = classify_account_sql(&stmts);
         assert_eq!(
             stmts.len(),
@@ -3401,14 +3532,16 @@ async fn console_account_read_budget_and_zero_bifrost() {
     }
 
     // Real page-2 cursor continuation must return the exact remaining 5 keys
-    // with the same pinned SQL count and buckets, and zero Bifrost submissions.
+    // with the same pinned SQL count, work classes, tenant bindings, and zero
+    // Bifrost submissions.
     let page2_uri = format!(
         "/v1/tenants/{tenant}/principals/{principal_id}/credentials?limit=50&cursor={}",
         url::form_urlencoded::byte_serialize(page1_cursor.as_bytes()).collect::<String>()
     );
-    let (status, page2, stmts_page2, subs_page2) = measure(&page2_uri).await;
+    let (status, page2, stmts_page2, subs_page2, bindings_page2) = measure(&page2_uri).await;
     assert_eq!(status, StatusCode::OK, "{page2}");
     assert_eq!(subs_page2, 0);
+    assert_eq!(bindings_page2, 2usize);
     let buckets_page2 = classify_account_sql(&stmts_page2);
     assert_eq!(stmts_page2.len(), 10usize);
     assert_eq!(buckets_page2, credentials_buckets);

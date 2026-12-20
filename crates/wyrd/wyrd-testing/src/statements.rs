@@ -24,6 +24,8 @@ pub struct StatementCapture {
     handlers: &'static [&'static str],
     /// Dispatches inside the selected request spans, before stream consumption.
     submissions: AtomicUsize,
+    /// Successful tenant-bound transaction acquisitions inside selected spans.
+    tenant_bindings: AtomicUsize,
     /// Statements recorded since the last take.
     log: Mutex<Vec<(String, String)>>,
 }
@@ -41,6 +43,7 @@ impl StatementCapture {
             let capture: &'static Self = Box::leak(Box::new(Self {
                 handlers,
                 submissions: AtomicUsize::new(0),
+                tenant_bindings: AtomicUsize::new(0),
                 log: Mutex::default(),
             }));
             tracing::subscriber::set_global_default(tracing_subscriber::registry().with(capture))
@@ -54,6 +57,13 @@ impl StatementCapture {
     #[must_use]
     pub fn take_submissions(&self) -> usize {
         self.submissions.swap(0, Ordering::Relaxed)
+    }
+
+    /// Drain successful tenant-bound transaction acquisitions (`set_config` +
+    /// `BEGIN`) recorded under the same handler selection as SQLx.
+    #[must_use]
+    pub fn take_tenant_bindings(&self) -> usize {
+        self.tenant_bindings.swap(0, Ordering::Relaxed)
     }
 
     /// Takes the statements recorded since the last call.
@@ -121,6 +131,18 @@ where
             fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
                 self.record_str(field, format!("{value:?}").trim_matches('"'));
             }
+        }
+        if event.metadata().target() == "wyrd_sql::tenant_binding" {
+            if ctx.event_scope(event).is_some_and(|mut scope| {
+                scope.any(|span| {
+                    self.handlers
+                        .iter()
+                        .any(|prefix| span.name().starts_with(prefix))
+                })
+            }) {
+                self.tenant_bindings.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
         }
         if event.metadata().target() != "sqlx::query" {
             return;

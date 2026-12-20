@@ -867,16 +867,57 @@ test('Entry availability exhausts retries before manual Retry, preserves mounted
     retryRecorder.dispose();
     await page.unroute('**/auth/browser/methods');
 
-    // Pending eligible entry GET cancels cleanly at the real bound server when navigating away (zero retry).
+    // Pending eligible entry GET cancels cleanly at BOTH browser recorder and real bound server when navigating away (zero retry).
+    // Navigate to `about:blank` (not `/`, because HomeEntry independently fetches `/auth/browser/methods`, which matches the path-only Rust gate).
     await delayControl(fixture, 'reset');
     await delayControl(fixture, 'arm', { pathContains: '/auth/browser/methods', method: 'GET' });
-    await page.goto(new URL(`/t/${tenant.key}/login`, fixture.server).href, { waitUntil: 'domcontentloaded' });
-    await expect.poll(async () => (await delayStatus(fixture)).inFlight).toBeGreaterThanOrEqual(1);
-    await page.goto(new URL('/', fixture.server).href);
-    await expect.poll(async () => (await delayStatus(fixture)).cancelledCount).toBeGreaterThanOrEqual(1);
-    expect((await delayStatus(fixture)).arrivedCount).toBe(1);
-    await delayControl(fixture, 'release');
-    await delayControl(fixture, 'reset');
+    const cancelRecorder = new SpaRequestRecorder(page, fixture.server);
+    try {
+      await page.goto(new URL(`/t/${tenant.key}/login`, fixture.server).href, { waitUntil: 'domcontentloaded' });
+      await expect.poll(async () => {
+        const status = await delayStatus(fixture);
+        return [status.arrivedCount, status.inFlight];
+      }).toEqual([1, 1]);
+      await page.goto('about:blank', { waitUntil: 'domcontentloaded' });
+      await expect.poll(async () => {
+        const status = await delayStatus(fixture);
+        return [status.arrivedCount, status.cancelledCount, status.completedCount, status.inFlight];
+      }).toEqual([1, 1, 0, 0]);
+      const cancelSettledMs = await cancelRecorder.waitForSettled(650);
+      const cancelGate = await delayStatus(fixture);
+      const cancelledMethods = cancelRecorder
+        .byCategory('product')
+        .filter((entry) => entry.path === `/auth/browser/methods?tenant=${tenant.key}`);
+      expect(cancelledMethods).toHaveLength(1);
+      expect(cancelledMethods[0]).toMatchObject({
+        method: 'GET',
+        cancelled: true,
+        failed: true,
+      });
+      expect(cancelledMethods[0].endMs).not.toBeNull();
+      expect(cancelRecorder.summary().cancelledCount).toBeGreaterThanOrEqual(1);
+      expect(cancelGate.arrivedCount).toBe(1);
+      expect(cancelGate.cancelledCount).toBe(1);
+      expect(cancelGate.completedCount).toBe(0);
+      expect(cancelGate.inFlight).toBe(0);
+      expect(cancelSettledMs - cancelledMethods[0].endMs!).toBeGreaterThanOrEqual(650);
+      console.info(
+        `TASK003_CANCEL_METRICS=${JSON.stringify({
+          attempts: cancelledMethods.length,
+          browserCancelled: cancelRecorder.summary().cancelledCount,
+          serverArrived: cancelGate.arrivedCount,
+          serverCancelled: cancelGate.cancelledCount,
+          serverCompleted: cancelGate.completedCount,
+          serverInFlight: cancelGate.inFlight,
+          quietMs: Math.round(cancelSettledMs - cancelledMethods[0].endMs!),
+          settledMs: cancelSettledMs,
+        })}`,
+      );
+    } finally {
+      cancelRecorder.dispose();
+      await delayControl(fixture, 'release');
+      await delayControl(fixture, 'reset');
+    }
 
     // Real browser-bound discovery continuation recovery against 21 real Rust workspaces:
     // Mailpit proof -> real POST /workspaces/verify (20 items + real next_cursor + wyrd_discovery cookie)
@@ -1016,7 +1057,47 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => tab1.locator('main').innerText()).toContain(tenantA.username);
 
     // Independent tab 2 stays open in workspace A with an unsaved draft.
+    // Install a document-start MutationObserver before initial navigation so any
+    // transient private DOM reveal during back_forward restoration is captured
+    // continuously rather than only at polling instants.
     const tab2 = await context.newPage();
+    await tab2.addInitScript(
+      ({ accountPath, privateUsername }: { accountPath: string; privateUsername: string }) => {
+        const navEntry = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+        const navType = navEntry?.type ?? null;
+        const obs = {
+          navType,
+          pageshowEvents: [] as Array<{ persisted: boolean; isTrusted: boolean }>,
+          privateReveals: [] as string[],
+          armed: window.location.pathname === accountPath && navType === 'back_forward',
+          observer: null as MutationObserver | null,
+          disarm() {
+            this.armed = false;
+            this.observer?.disconnect();
+            this.observer = null;
+          },
+        };
+        const recordIfRevealed = () => {
+          if (!obs.armed) return;
+          if (document.querySelector('[data-testid="profile"]')) obs.privateReveals.push('profile');
+          if (document.querySelector('table[aria-label="API keys"] tbody tr')) obs.privateReveals.push('credential-row');
+          if (document.querySelector('[data-testid="sidebar-recent"]')) obs.privateReveals.push('sidebar-recent');
+          if (document.body?.innerText?.includes(privateUsername)) obs.privateReveals.push('username');
+        };
+        window.addEventListener('pageshow', (event) => {
+          obs.pageshowEvents.push({ persisted: event.persisted, isTrusted: event.isTrusted });
+          recordIfRevealed();
+        });
+        if (obs.armed) {
+          const observer = new MutationObserver(() => recordIfRevealed());
+          obs.observer = observer;
+          observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+          recordIfRevealed();
+        }
+        (window as unknown as { __wyrdRestoreObs?: typeof obs }).__wyrdRestoreObs = obs;
+      },
+      { accountPath: accountA, privateUsername: tenantA.username },
+    );
     await tab2.goto(new URL(accountA, fixture.server).href);
     await expect.poll(() => tab2.locator('main').innerText()).toContain(tenantA.username);
     await tab2.getByPlaceholder('Filter…').fill('tab2-draft');
@@ -1044,18 +1125,29 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await tab1.getByRole('link', { name: 'Open Account', exact: true }).waitFor();
     expect(await tab1.getByText('Switch workspace').count()).toBe(0);
 
-    // Real browser Back navigation (Account -> Home -> goBack) with held 503 session check installed BEFORE restoring.
-    await tab2.getByRole('link', { name: 'Home', exact: true }).first().click();
-    await expect.poll(() => new URL(tab2.url()).pathname).toBe(`/t/${tenantA.key}`);
+    // Real cold-document `back_forward` restoration (Account -> / -> goBack; Chromium runs with
+    // `--disable-back-forward-cache`, so this exercises history document restoration, not BFCache)
+    // with held 503 session check installed BEFORE restoring and continuous MutationObserver privacy tracking.
+    await tab2.goto(new URL('/', fixture.server).href);
+    await expect.poll(() => new URL(tab2.url()).pathname).toBe('/');
     let forceUnavailable = true;
     let failCount = 0;
+    let holdRetrySuccess = false;
     let firstHeldStarted!: () => void;
     let releaseFirstHeld!: () => void;
+    let retrySuccessStarted!: () => void;
+    let releaseRetrySuccess!: () => void;
     const firstHeldArrived = new Promise<void>((resolve) => {
       firstHeldStarted = resolve;
     });
     const firstHeldGate = new Promise<void>((resolve) => {
       releaseFirstHeld = resolve;
+    });
+    const retrySuccessArrived = new Promise<void>((resolve) => {
+      retrySuccessStarted = resolve;
+    });
+    const retrySuccessGate = new Promise<void>((resolve) => {
+      releaseRetrySuccess = resolve;
     });
     const isTenantASession = (url: URL) =>
       url.pathname === '/auth/browser/session' && url.searchParams.get('tenant') === tenantA.key;
@@ -1069,21 +1161,90 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
         await route.fulfill({ status: 503, contentType: 'application/problem+json', body: JSON.stringify({ status: 503, title: 'Unavailable' }) });
         return;
       }
+      if (holdRetrySuccess) {
+        holdRetrySuccess = false;
+        retrySuccessStarted();
+        await retrySuccessGate;
+      }
       await route.continue();
     });
-    await tab2.goBack();
-    await expect.poll(() => new URL(tab2.url()).pathname).toBe(accountA);
-    await tab2.evaluate(() => {
-      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
-    });
+    const readRestoreObs = () =>
+      tab2.evaluate(() => {
+        const obs = (window as unknown as {
+          __wyrdRestoreObs?: {
+            navType: string | null;
+            pageshowEvents: Array<{ persisted: boolean; isTrusted: boolean }>;
+            privateReveals: string[];
+          };
+        }).__wyrdRestoreObs;
+        return obs
+          ? { navType: obs.navType, pageshowEvents: obs.pageshowEvents, privateReveals: obs.privateReveals }
+          : null;
+      });
+    const backNav = tab2.goBack({ waitUntil: 'domcontentloaded' });
     await firstHeldArrived;
-    // WHILE the reconciliation check is held in flight, private profile MUST remain hidden!
+    // Restore pathname check + verify genuine back_forward navigation + zero private reveal from document start.
+    expect(new URL(tab2.url()).pathname).toBe(accountA);
+    const heldObs = await readRestoreObs();
+    expect(heldObs?.navType).toBe('back_forward');
+    expect(heldObs?.privateReveals).toEqual([]);
     expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
     await expect.poll(() => tab2.locator('body').innerText()).toContain('Checking session');
     releaseFirstHeld();
+    await backNav;
     await tab2.getByRole('button', { name: 'Retry', exact: true }).waitFor();
     expect(failCount).toBeGreaterThanOrEqual(3);
     expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
+    expect((await readRestoreObs())?.privateReveals).toEqual([]);
+    // Hold the manual Retry's real Rust response so privacy is re-verified through the entire retry until confirmation.
+    forceUnavailable = false;
+    holdRetrySuccess = true;
+    const confirmedSessionRes = tab2.waitForResponse(
+      (res) => isTenantASession(new URL(res.url())) && res.status() === 200,
+    );
+    await tab2.getByRole('button', { name: 'Retry', exact: true }).click();
+    await retrySuccessArrived;
+    expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
+    expect((await readRestoreObs())?.privateReveals).toEqual([]);
+    await tab2.evaluate(() => {
+      (window as unknown as { __wyrdRestoreObs?: { disarm(): void } }).__wyrdRestoreObs?.disarm();
+    });
+    releaseRetrySuccess();
+    expect((await confirmedSessionRes).status()).toBe(200);
+    await expect.poll(() => tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
+
+    // Preserve version-zero BFCache `pageshow` (persisted: true) regression check separately.
+    forceUnavailable = true;
+    failCount = 0;
+    let bfHeldStarted!: () => void;
+    let releaseBfHeld!: () => void;
+    const bfHeldArrived = new Promise<void>((resolve) => {
+      bfHeldStarted = resolve;
+    });
+    const bfHeldGate = new Promise<void>((resolve) => {
+      releaseBfHeld = resolve;
+    });
+    await tab2.unroute(isTenantASession);
+    await tab2.route(isTenantASession, async (route) => {
+      if (forceUnavailable) {
+        failCount += 1;
+        if (failCount === 1) {
+          bfHeldStarted();
+          await bfHeldGate;
+        }
+        await route.fulfill({ status: 503, contentType: 'application/problem+json', body: JSON.stringify({ status: 503, title: 'Unavailable' }) });
+        return;
+      }
+      await route.continue();
+    });
+    await tab2.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    });
+    await bfHeldArrived;
+    expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
+    releaseBfHeld();
+    await tab2.getByRole('button', { name: 'Retry', exact: true }).waitFor();
+    expect(failCount).toBeGreaterThanOrEqual(3);
     forceUnavailable = false;
     await tab2.getByRole('button', { name: 'Retry', exact: true }).click();
     await expect.poll(() => tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
@@ -1140,86 +1301,123 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     expect(evictedRefresh.status()).toBe(200);
     await expect.poll(() => tab2.locator('table[aria-label="API keys"] tbody tr').count()).toBeGreaterThan(0);
 
-    // Same-user relogin late-response isolation (SAME tab & SAME browser context):
-    // hold ONLY lateTab's FIRST /credentials GET, create a distinguishable marker key,
-    // perform a genuine new password sign-in as alpha-human in reloginTab so BroadcastChannel
-    // resets lateTab to a replacement QueryClient, verify lateTab ITSELF loads markerKeyName
-    // via its replacement client (second GET passes through to real Rust), THEN release the
-    // FIRST held stale response on lateTab and confirm lateTab drops it.
+    // Same-user relogin isolation via confirmed real cancellation (no synthetic 200 stub):
+    // hold lateTab's first real /credentials GET inside the Rust RequestGate, create an
+    // authoritative marker key, complete a genuine password relogin as alpha-human in reloginTab,
+    // prove the held old request aborts in both browser (requestfailed /ABORTED/) and Rust
+    // (cancelledCount === 1), prove the replacement QueryClient dispatches a fresh GET that returns
+    // HTTP 200 with markerKeyName, and prove warm Home -> Account reuse with zero extra GETs.
     const lateTab = await context.newPage();
-    await lateTab.goto(new URL(accountA, fixture.server).href);
-    await expect.poll(() => lateTab.locator('main').innerText()).toContain(tenantA.username);
-    let lateGetCount = 0;
-    let oldReqStarted!: () => void;
-    let releaseOldReq!: () => void;
-    const oldReqArrived = new Promise<void>((resolve) => {
-      oldReqStarted = resolve;
-    });
-    const oldReqGate = new Promise<void>((resolve) => {
-      releaseOldReq = resolve;
-    });
-    const isLateCredentials = (url: URL) =>
-      url.pathname === `/v1/tenants/${tenantA.key}/principals/${tenantA.principalId}/credentials`;
-    await lateTab.route(isLateCredentials, async (route) => {
-      if (route.request().method() === 'GET') {
-        lateGetCount += 1;
-        if (lateGetCount === 1) {
-          oldReqStarted();
-          await oldReqGate;
-          await route
-            .fulfill({
-              status: 200,
-              contentType: 'application/json',
-              body: JSON.stringify({
-                credentials: [
-                  {
-                    id: 'stale-old-key',
-                    name: 'stale-should-never-appear',
-                    prefix: 'wyrd_stale',
-                    permission_ceiling: ['cards:read'],
-                    created_at: new Date().toISOString(),
-                    expires_at: null,
-                    revoked_at: null,
-                    last_used_at: null,
-                  },
-                ],
-                next_cursor: null,
-              }),
-            })
-            .catch(() => {});
-          return;
-        }
-      }
-      await route.continue();
-    });
-    const oldLoadPromise = lateTab.reload({ waitUntil: 'domcontentloaded' }).catch(() => null);
-    await oldReqArrived;
-    const markerKeyName = `relogin-marker-${Date.now()}`;
-    const markerRes = await fetch(`${fixture.server}/v1/tenants/${tenantA.key}/principals/${tenantA.principalId}/credentials`, {
-      method: 'POST',
-      headers: {
-        'x-wyrd-access-token': `Bearer ${adminTokenA}`,
-        'content-type': 'application/json',
-        'idempotency-key': crypto.randomUUID(),
-      },
-      body: JSON.stringify({ name: markerKeyName, permission_ceiling: ['cards:read'], expires_in: 86400 }),
-    });
-    expect(markerRes.status).toBe(200);
     const reloginTab = await context.newPage();
-    await reloginTab.goto(new URL(`/t/${tenantA.key}/login?next=${encodeURIComponent(accountA)}`, fixture.server).href);
-    await submitPasswordLogin(reloginTab, tenantA.username, fixture.humanPassword);
-    await expect.poll(() => new URL(reloginTab.url()).pathname).toBe(accountA);
-    // lateTab ITSELF must replace its QueryClient on same-user relogin and load markerKeyName from Rust.
-    await expect.poll(() => lateTab.locator('main').innerText()).toContain(markerKeyName);
-    expect(lateGetCount).toBeGreaterThanOrEqual(2);
-    releaseOldReq();
-    await oldLoadPromise;
-    await lateTab.waitForTimeout(150);
-    expect(await lateTab.locator('main').innerText()).toContain(markerKeyName);
-    expect(await lateTab.locator('main').innerText()).not.toContain('stale-should-never-appear');
-    await lateTab.unroute(isLateCredentials);
-    await reloginTab.close();
-    await lateTab.close();
+    const lateCredPath = `/v1/tenants/${tenantA.key}/principals/${tenantA.principalId}/credentials`;
+    let trackedOldRequest: import('playwright').Request | null = null;
+    let replacementRequest: import('playwright').Request | null = null;
+    let resolveOldTerminal!: (outcome: 'cancelled') => void;
+    let rejectOldTerminal!: (err: Error) => void;
+    const oldReqTerminal = new Promise<'cancelled'>((resolve, reject) => {
+      resolveOldTerminal = resolve;
+      rejectOldTerminal = reject;
+    });
+    const onLateRequest = (req: import('playwright').Request) => {
+      if (req.method() !== 'GET' || new URL(req.url()).pathname !== lateCredPath) return;
+      if (!trackedOldRequest) {
+        trackedOldRequest = req;
+      } else if (!replacementRequest) {
+        replacementRequest = req;
+      }
+    };
+    const onLateRequestFailed = (req: import('playwright').Request) => {
+      if (!trackedOldRequest || req !== trackedOldRequest) return;
+      const errorText = req.failure()?.errorText ?? '';
+      if (/ABORTED/i.test(errorText)) {
+        resolveOldTerminal('cancelled');
+      } else {
+        rejectOldTerminal(new Error(`Unexpected failure for held relogin request: ${errorText}`));
+      }
+    };
+    const onLateRequestFinished = (req: import('playwright').Request) => {
+      if (!trackedOldRequest || req !== trackedOldRequest) return;
+      rejectOldTerminal(new Error('Held pre-relogin credential request finished instead of cancelling'));
+    };
+    try {
+      await lateTab.goto(new URL(accountA, fixture.server).href);
+      await expect.poll(() => lateTab.locator('main').innerText()).toContain(tenantA.username);
+      await delayControl(fixture, 'reset');
+      await delayControl(fixture, 'arm', { pathContains: lateCredPath, method: 'GET' });
+      lateTab.on('request', onLateRequest);
+      lateTab.on('requestfailed', onLateRequestFailed);
+      lateTab.on('requestfinished', onLateRequestFinished);
+
+      const oldLoadPromise = lateTab.reload({ waitUntil: 'domcontentloaded' });
+      await expect.poll(async () => {
+        const status = await delayStatus(fixture);
+        return [status.arrivedCount, status.inFlight, trackedOldRequest !== null];
+      }).toEqual([1, 1, true]);
+
+      const markerKeyName = `relogin-marker-${Date.now()}`;
+      const markerRes = await fetch(`${fixture.server}${lateCredPath}`, {
+        method: 'POST',
+        headers: {
+          'x-wyrd-access-token': `Bearer ${adminTokenA}`,
+          'content-type': 'application/json',
+          'idempotency-key': crypto.randomUUID(),
+        },
+        body: JSON.stringify({ name: markerKeyName, permission_ceiling: ['cards:read'], expires_in: 86400 }),
+      });
+      expect(markerRes.status).toBe(200);
+
+      await reloginTab.goto(new URL(`/t/${tenantA.key}/login?next=${encodeURIComponent(accountA)}`, fixture.server).href);
+      await submitPasswordLogin(reloginTab, tenantA.username, fixture.humanPassword);
+      await expect.poll(() => new URL(reloginTab.url()).pathname).toBe(accountA);
+
+      // Old held request must abort in browser and cancel at Rust before replacement completes.
+      const reloginOldOutcome = await oldReqTerminal;
+      expect(reloginOldOutcome).toBe('cancelled');
+      await expect.poll(async () => {
+        const status = await delayStatus(fixture);
+        return [status.arrivedCount, status.cancelledCount, status.completedCount, status.inFlight, replacementRequest !== null];
+      }).toEqual([2, 1, 0, 1, true]);
+      await oldLoadPromise;
+
+      const replacementResponsePromise = lateTab.waitForResponse(
+        (res) => res.request() === replacementRequest,
+      );
+      await delayControl(fixture, 'release');
+      const replacementResponse = await replacementResponsePromise;
+      expect(replacementResponse.status()).toBe(200);
+      const replacementBody = (await replacementResponse.json()) as { credentials: Array<{ name: string }> };
+      expect(replacementBody.credentials.map((row) => row.name)).toContain(markerKeyName);
+      await expect.poll(() => lateTab.getByTestId('credential-name').allTextContents()).toContain(markerKeyName);
+
+      // Verify warm replacement cache reuse across SPA Home -> Account navigation and empty Recent.
+      let postReloginCredGets = 0;
+      const countPostReloginGets = (req: import('playwright').Request) => {
+        if (req.method() === 'GET' && new URL(req.url()).pathname === lateCredPath) {
+          postReloginCredGets += 1;
+        }
+      };
+      lateTab.on('request', countPostReloginGets);
+      try {
+        await lateTab.getByRole('link', { name: 'Home', exact: true }).first().click();
+        await expect.poll(() => new URL(lateTab.url()).pathname).toBe(`/t/${tenantA.key}`);
+        await lateTab.getByRole('link', { name: 'Open Account', exact: true }).click();
+        await expect.poll(() => new URL(lateTab.url()).pathname).toBe(accountA);
+        await expect.poll(() => lateTab.getByTestId('credential-name').allTextContents()).toContain(markerKeyName);
+        expect(postReloginCredGets).toBe(0);
+        expect(await lateTab.getByTestId('sidebar-recent').innerText()).toContain('No recent items');
+      } finally {
+        lateTab.off('request', countPostReloginGets);
+      }
+      console.info(`TASK003_RELOGIN_OLD_OUTCOME=${reloginOldOutcome}`);
+    } finally {
+      lateTab.off('request', onLateRequest);
+      lateTab.off('requestfailed', onLateRequestFailed);
+      lateTab.off('requestfinished', onLateRequestFinished);
+      await delayControl(fixture, 'release');
+      await delayControl(fixture, 'reset');
+      await reloginTab.close();
+      await lateTab.close();
+    }
 
     // Real sibling logout while a live Account read is held cancels the read at Rust and reconciles BOTH tabs (leaving B authenticated!).
     const tabA2 = await context.newPage();
@@ -1431,14 +1629,30 @@ test('Visual & responsive check covers all six assigned studies at 1280, 1440, a
     await capture('account', 'recovery');
     await page.keyboard.press('Escape');
 
-    // Empty credentials state on a clean throwaway user across all 3 widths × 2 themes.
+    // Empty credentials state on a clean throwaway user across all 3 widths × 2 themes,
+    // attaching error tracking BEFORE navigation and proving real empty 200 payload + `No keys yet`.
     const emptyUser = `empty-vis-${Date.now()}`;
     const emptyPw = 'empty-visual-pass-123';
     await createHumanUser(fixture.server, tenant.key, tenant.adminKey, emptyUser, emptyPw, [{ role: 'viewer', scope: 'all' }]);
     const emptyCtx = await chrome.newContext(browserContext);
     const emptyPage = await emptyCtx.newPage();
+    const emptyErrors = trackErrors(emptyPage);
+    const emptyCredsPromise = emptyPage.waitForResponse(
+      (res) =>
+        res.request().method() === 'GET' &&
+        /\/v1\/tenants\/[^/]+\/principals\/[^/]+\/credentials\?limit=50$/.test(
+          `${new URL(res.url()).pathname}${new URL(res.url()).search}`,
+        ),
+    );
     await signInOnPage(emptyPage, fixture.server, emptyUser, emptyPw, `/t/${tenant.key}/settings/account`);
+    const emptyCredsRes = await emptyCredsPromise;
+    expect(emptyCredsRes.status()).toBe(200);
+    const emptyCredsBody = (await emptyCredsRes.json()) as { credentials: unknown[] };
+    expect(emptyCredsBody.credentials).toEqual([]);
     await expect.poll(() => emptyPage.locator('main').innerText()).toContain(emptyUser);
+    await expect.poll(() => emptyPage.locator('main').innerText()).toContain('No keys yet');
+    expect(await emptyPage.locator('main').innerText()).not.toContain('Reading keys');
+    expect(await emptyPage.locator('[role="alert"]').count()).toBe(0);
     for (const theme of ['dark', 'light'] as const) {
       await emptyPage.evaluate((mode) => {
         document.documentElement.classList.toggle('dark', mode === 'dark');
@@ -1451,7 +1665,8 @@ test('Visual & responsive check covers all six assigned studies at 1280, 1440, a
         await emptyPage.setViewportSize({ width, height });
         const overflow = await emptyPage.evaluate(() => document.documentElement.scrollWidth);
         expect(overflow, `account/empty ${theme} ${width}`).toBeLessThanOrEqual(width);
-        summary.push({ study: 'account', state: 'empty', theme, width, overflow, consoleErrors: 0 });
+        expect(await emptyPage.locator('main').innerText()).toContain('No keys yet');
+        summary.push({ study: 'account', state: 'empty', theme, width, overflow, consoleErrors: emptyErrors.length });
         if (screenshotDir) {
           await emptyPage.screenshot({
             path: join(screenshotDir, `account-empty-${theme}-${width}.png`),
@@ -1461,6 +1676,7 @@ test('Visual & responsive check covers all six assigned studies at 1280, 1440, a
         }
       }
     }
+    expect(emptyErrors).toEqual([]);
     await emptyCtx.close();
 
     writeFileSync(join(summaryDir, 'visual-summary.json'), JSON.stringify({ capturedAt: new Date().toISOString(), entries: summary }, null, 2));
@@ -1519,14 +1735,32 @@ test('Invitations and direct admin reset codes enforce acceptance, revocation, s
     await expect.poll(() => page.locator('[role="alert"]').first().isVisible()).toBe(true);
     expect(new URL(page.url()).pathname).toBe(`/t/${tenant.key}/signup`);
 
-    // Expired invitation (backdated in Postgres by fixture) fails cleanly without granting access.
+    // Expired invitation (backdated in Postgres by fixture) returns exact 401 WYRD_AUTH_401_ONE_TIME_CODE_INVALID
+    // and grants zero authenticated session before proceeding to the valid invitation.
     expect(tenant.expiredInvitationCode, 'expiredInvitationCode fixture required').toBeTruthy();
     await page.goto(new URL(`/t/${tenant.key}/signup#invitation=${encodeURIComponent(tenant.expiredInvitationCode!)}`, fixture.server).href);
     await page.getByLabel('Username').fill(`expired-u-${runId}`);
     await page.getByLabel('Password').fill('a-strong-passphrase-for-invite-789');
-    await page.getByRole('button', { name: 'Create account', exact: true }).click();
+    const [expiredInviteRes] = await Promise.all([
+      page.waitForResponse(
+        (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === '/auth/browser/password/signup',
+      ),
+      page.getByRole('button', { name: 'Create account', exact: true }).click(),
+    ]);
+    expect(expiredInviteRes.status()).toBe(401);
+    expect(
+      (expiredInviteRes.request().postDataJSON() as { invitation_code?: string }).invitation_code ===
+        tenant.expiredInvitationCode,
+    ).toBe(true);
+    const expiredInviteProblem = (await expiredInviteRes.json()) as { code?: string };
+    expect(expiredInviteProblem.code).toBe('WYRD_AUTH_401_ONE_TIME_CODE_INVALID');
     await expect.poll(() => page.locator('[role="alert"]').first().isVisible()).toBe(true);
     expect(new URL(page.url()).pathname).toBe(`/t/${tenant.key}/signup`);
+    const expiredSessionCheck = await page.evaluate(async (tenantKey) => {
+      const res = await fetch(`/auth/browser/session?tenant=${encodeURIComponent(tenantKey)}`, { credentials: 'same-origin' });
+      return res.status;
+    }, tenant.key);
+    expect(expiredSessionCheck).toBe(401);
 
     // Valid invitation enrolls and signs in to the workspace.
     const invitedUser = `invited-u-${runId}`;
@@ -1752,17 +1986,58 @@ test('Provider login verifies advertised order, mandatory SSO, real completion r
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${ssoTenant}`);
 
     // Open sibling tab on Account AND unrelated board-a tab BEFORE running a second provider login.
+    // Await BOTH Alice's initial profile AND empty page-1 credentials GET before issuing the marker
+    // so the sibling's populated baseline cache is established before the second provider login.
     const sibling = await context.newPage();
+    const initialProfilePromise = sibling.waitForResponse(
+      (res) =>
+        res.request().method() === 'GET' &&
+        new URL(res.url()).pathname === `/v1/tenants/${ssoTenant}/principals/me`,
+    );
+    const initialCredentialsPromise = sibling.waitForResponse(
+      (res) =>
+        res.request().method() === 'GET' &&
+        /^\/v1\/tenants\/[^/]+\/principals\/[^/]+\/credentials$/.test(new URL(res.url()).pathname) &&
+        new URL(res.url()).searchParams.get('limit') === '50',
+    );
     await sibling.goto(new URL(`/t/${ssoTenant}/settings/account`, fixture.server).href);
-    await expect.poll(() => sibling.locator('[data-testid="profile"]').isVisible()).toBe(true);
+    const [initialProfile, initialCredentials] = await Promise.all([initialProfilePromise, initialCredentialsPromise]);
+    expect(initialProfile.status()).toBe(200);
+    expect(initialCredentials.status()).toBe(200);
+    const alice = (await initialProfile.json()) as { principal_id: string; email?: string; username?: string };
+    const initialKeys = (await initialCredentials.json()) as { credentials: unknown[] };
+    expect(alice.email).toBe('alice@wyrd.test');
+    expect(initialKeys.credentials).toEqual([]);
+    await expect.poll(() => sibling.locator('[data-testid="profile"]').innerText()).toContain('alice@wyrd.test');
+    await expect.poll(() => sibling.locator('main').innerText()).toContain('No keys yet');
+
     const unrelatedTenant = fixture.tenants[0];
     const unrelatedTab = await context.newPage();
     await signInOnPage(unrelatedTab, fixture.server, unrelatedTenant.username, fixture.humanPassword, `/t/${unrelatedTenant.key}/settings/account`);
     await expect.poll(() => unrelatedTab.locator('[data-testid="profile"]').isVisible()).toBe(true);
-    let siblingReconcileCount = 0;
+
+    const aliceCredPath = `/v1/tenants/${ssoTenant}/principals/${alice.principal_id}/credentials`;
+    const isSsoSession = (url: URL) =>
+      url.pathname === '/auth/browser/session' && url.searchParams.get('tenant') === ssoTenant;
+    const isAlicePage1Creds = (url: URL) =>
+      url.pathname === aliceCredPath && url.searchParams.get('limit') === '50' && !url.searchParams.get('cursor');
+    const siblingEvents: Array<{ kind: 'session-req' | 'session-ok' | 'cred-req' | 'cred-ok'; request: import('playwright').Request }> = [];
     let unrelatedReconcileCount = 0;
     sibling.on('request', (req) => {
-      if (req.url().includes(`/auth/browser/session?tenant=${ssoTenant}`)) siblingReconcileCount += 1;
+      if (req.method() !== 'GET') return;
+      const url = new URL(req.url());
+      if (isSsoSession(url)) siblingEvents.push({ kind: 'session-req', request: req });
+      if (isAlicePage1Creds(url)) siblingEvents.push({ kind: 'cred-req', request: req });
+    });
+    sibling.on('response', (res) => {
+      if (res.request().method() !== 'GET') return;
+      const url = new URL(res.url());
+      if (isSsoSession(url) && res.status() === 200) {
+        siblingEvents.push({ kind: 'session-ok', request: res.request() });
+      }
+      if (isAlicePage1Creds(url) && res.status() === 200) {
+        siblingEvents.push({ kind: 'cred-ok', request: res.request() });
+      }
     });
     unrelatedTab.on('request', (req) => {
       if (req.url().includes(`/auth/browser/session?tenant=${unrelatedTenant.key}`)) unrelatedReconcileCount += 1;
@@ -1772,21 +2047,52 @@ test('Provider login verifies advertised order, mandatory SSO, real completion r
     await page.goto(new URL(`/t/${ssoTenant}`, fixture.server).href);
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${ssoTenant}`);
     await page.waitForTimeout(300);
-    expect(siblingReconcileCount).toBe(0);
+    expect(siblingEvents).toHaveLength(0);
 
     // Second provider login (use `?next=` so LoginPage renders SSO button even with active cookie)
-    // completes back to fixed /t/{ssoTenant} and MUST broadcast to reconcile sibling with completed 200
-    // while leaving unrelated board-a untouched (0 reconciliation requests).
+    // completes back to fixed /t/{ssoTenant} and MUST broadcast to replace sibling's cached QueryClient:
+    // seed a fresh server-authoritative marker key for Alice AFTER sibling loaded her cached empty keys,
+    // verify zero intervening sibling credential requests, then verify ordered session-ok -> cred-req -> cred-ok
+    // carrying sameViewerMarkerKey while leaving unrelated board-a untouched (0 checks).
+    const ssoAdminToken = await exchangeApiKey(fixture.server, sso.adminKey);
+    const sameViewerMarkerKey = `sso-same-viewer-marker-${Date.now()}`;
+    const ssoMarkerRes = await fetch(`${fixture.server}${aliceCredPath}`, {
+      method: 'POST',
+      headers: {
+        'x-wyrd-access-token': `Bearer ${ssoAdminToken}`,
+        'content-type': 'application/json',
+        'idempotency-key': crypto.randomUUID(),
+      },
+      body: JSON.stringify({ name: sameViewerMarkerKey, permission_ceiling: ['cards:read'], expires_in: 86400 }),
+    });
+    expect(ssoMarkerRes.status).toBe(200);
+    expect(siblingEvents).toHaveLength(0);
+    expect(await sibling.locator('main').innerText()).toContain('No keys yet');
+    expect(await sibling.locator('main').innerText()).not.toContain(sameViewerMarkerKey);
+
     const siblingReconcileResponse = sibling.waitForResponse(
-      (res) => res.url().includes(`/auth/browser/session?tenant=${ssoTenant}`) && res.status() === 200,
+      (res) => res.request().method() === 'GET' && isSsoSession(new URL(res.url())) && res.status() === 200,
+    );
+    const siblingReplacementCreds = sibling.waitForResponse(
+      (res) => res.request().method() === 'GET' && isAlicePage1Creds(new URL(res.url())) && res.status() === 200,
     );
     await page.goto(new URL(`/t/${ssoTenant}/login?next=${encodeURIComponent(`/t/${ssoTenant}`)}`, fixture.server).href);
     await page.getByRole('button', { name: 'Sign in with SSO', exact: true }).click();
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${ssoTenant}`);
-    expect((await siblingReconcileResponse).status()).toBe(200);
-    expect(siblingReconcileCount).toBeGreaterThanOrEqual(1);
+    const [reconcileRes, replacementCredsRes] = await Promise.all([siblingReconcileResponse, siblingReplacementCreds]);
+    expect(reconcileRes.status()).toBe(200);
+    expect(replacementCredsRes.status()).toBe(200);
+    const replacementCredsBody = (await replacementCredsRes.json()) as { credentials: Array<{ name: string }> };
+    expect(replacementCredsBody.credentials.map((row) => row.name)).toContain(sameViewerMarkerKey);
+    const sessionOkIdx = siblingEvents.findIndex((e) => e.kind === 'session-ok' && e.request === reconcileRes.request());
+    const credReqIdx = siblingEvents.findIndex((e) => e.kind === 'cred-req' && e.request === replacementCredsRes.request());
+    const credOkIdx = siblingEvents.findIndex((e) => e.kind === 'cred-ok' && e.request === replacementCredsRes.request());
+    expect(sessionOkIdx).toBeGreaterThanOrEqual(0);
+    expect(credReqIdx).toBeGreaterThan(sessionOkIdx);
+    expect(credOkIdx).toBeGreaterThan(credReqIdx);
     expect(unrelatedReconcileCount).toBe(0);
     await expect.poll(() => sibling.locator('[data-testid="profile"]').innerText()).toContain('alice@wyrd.test');
+    await expect.poll(() => sibling.getByTestId('credential-name').allTextContents()).toContain(sameViewerMarkerKey);
 
     // Changed-viewer provider completion: clear ONLY Keycloak's localhost SSO cookie (keeping 127.0.0.1 Wyrd cookies),
     // sign in via Keycloak as bob, and verify sibling switches from alice to bob while unrelated board-a stays untouched.

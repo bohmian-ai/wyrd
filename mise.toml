@@ -938,6 +938,7 @@ cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -
 description = """The Verify and Observe board journey: a real Chromium through a production BFF and a recording proxy in
 front of one bound Wyrd server, over two seeded workspaces. Builds the UI first."""
 depends = ["ts:build"]
+env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
 run = """
 scripts/postgres/with-test-postgres.sh -- bash -lc '
 set -e
@@ -946,7 +947,7 @@ pnpm --dir crates/wyrd/wyrd-server/wyrd-ui install --frozen-lockfile
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec playwright install --only-shell chromium
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build:spa
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build
-WYRD_REQUIRE_SPA=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=identity_ui_e2e::board_ui_journey)"
+scripts/identity/with-identity-providers.sh -- env WYRD_REQUIRE_SPA=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=identity_ui_e2e::board_ui_journey)"
 '
 """
 [tasks."test:identity:ui:container"]

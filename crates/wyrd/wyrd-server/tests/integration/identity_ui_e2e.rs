@@ -1522,9 +1522,7 @@ async fn board_ui_journey() {
 
     if run_account {
         const EXPECTED_SOCIAL_PROVIDERS: [&str; 2] = ["google", "github"];
-        let require_full_account_env = suite.as_deref().map(str::to_ascii_lowercase).as_deref()
-            == Some("account")
-            && filter.is_none();
+        let require_full_account_env = filter.is_none();
         let mail_env = if require_full_account_env {
             Some((
                 std::env::var("WYRD_TEST_MAILPIT_SMTP").expect(
@@ -1826,14 +1824,17 @@ async fn board_ui_journey() {
                 KEYCLOAK_ALICE,
             )
             .await;
-            let sso_methods: Value = http
+            let sso_methods_resp = http
                 .get(format!("{server}/auth/browser/methods?tenant=board-sso"))
                 .send()
                 .await
-                .expect("sso methods respond")
-                .json()
-                .await
-                .expect("sso methods json");
+                .expect("sso methods respond");
+            assert_eq!(
+                sso_methods_resp.status(),
+                reqwest::StatusCode::OK,
+                "mixed-SSO methods must return HTTP 200"
+            );
+            let sso_methods: Value = sso_methods_resp.json().await.expect("sso methods json");
             assert_eq!(sso_methods["company_sso"], true, "{sso_methods}");
             assert_eq!(sso_methods["password"], true, "{sso_methods}");
             assert_eq!(
@@ -1948,13 +1949,19 @@ async fn board_ui_journey() {
                 "enable mandatory sso: {}",
                 policy_resp.text().await.unwrap_or_default()
             );
-            let mandatory_methods: Value = policy_client
+            let mandatory_methods_resp = policy_client
                 .get(format!(
                     "{server}/auth/browser/methods?tenant=board-sso-only"
                 ))
                 .send()
                 .await
-                .expect("mandatory methods")
+                .expect("mandatory methods");
+            assert_eq!(
+                mandatory_methods_resp.status(),
+                reqwest::StatusCode::OK,
+                "mandatory-SSO methods must return HTTP 200"
+            );
+            let mandatory_methods: Value = mandatory_methods_resp
                 .json()
                 .await
                 .expect("mandatory methods json");

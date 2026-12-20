@@ -47,18 +47,17 @@ pub(crate) mod work_reports;
 
 use hardware_perf::{HardwareCountersReport, HardwarePerfCollector};
 use modes::{
-    ALLOCATIONS_SCHEMA_VERSION, ClickBenchAllocationsArtifact, ClickBenchArtifactProvenance,
-    ClickBenchRunManifest, RUN_MANIFEST_SCHEMA_VERSION, RepetitionManifestEntry, TimedOutcome,
-    create_immutable_run_dir, default_run_id, file_sha256_hex, immutable_run_dir,
-    parse_clickbench_profile_mode, parse_query_list, run_with_ctrl_c_token, select_exclusive_mode,
-    time_request_before_processing, validate_run_id, workload_slug, write_allocations_artifact,
-    write_run_manifest, write_work_diagnostics_artifact,
+    ALLOCATIONS_SCHEMA_VERSION, ClickBenchAllocationsArtifact, ClickBenchRunManifest,
+    RUN_MANIFEST_SCHEMA_VERSION, RepetitionManifestEntry, TimedOutcome, create_immutable_run_dir,
+    default_run_id, file_sha256_hex, immutable_run_dir, parse_clickbench_profile_mode,
+    parse_query_list, run_with_ctrl_c_token, select_exclusive_mode, time_request_before_processing,
+    validate_run_id, workload_slug, write_allocations_artifact, write_run_manifest,
 };
 pub use modes::{ClickBenchMode, ReuseRegime};
 
 use work_diagnostics::{
-    ExecutionProvenance, WorkDiagnosticsCollector, generate_trace_context,
-    load_work_diagnostics_json, write_work_diagnostics_json,
+    WorkDiagnosticsCollector, generate_trace_context, load_work_diagnostics_json,
+    write_work_diagnostics_json,
 };
 use work_reports::{
     FourMemoryFamiliesReport, ReportProvenance, RuntimeMemoryCapture, build_work_and_memory_report,
@@ -176,16 +175,17 @@ pub(super) struct LoadedTableContext {
 }
 
 /// Execution scope for one ClickBench invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ClickBenchRunMode {
     /// Load (or reuse saved state) and execute the ClickBench query suite.
+    #[default]
     Full,
     /// Load, compact, and persist state under `--keep-state` without running queries.
     LoadOnly,
 }
 
 /// Parsed CLI configuration for `capacity clickbench`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ClickBenchConfig {
     /// Number of ClickBench partition files to download and load (`1..=100`).
     pub files: usize,
@@ -235,7 +235,7 @@ impl ClickBenchConfig {
 }
 
 /// Metrics recorded during the ClickBench load & publish phase.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LoadMetrics {
     /// Total wall-clock seconds for table registration, batch ingest, and publish.
     pub load_time_secs: f64,
@@ -931,52 +931,35 @@ impl ClickBenchRunner {
             } else {
                 "subset".to_owned()
             };
-        let repetitions = Self::manifest_repetitions(&timings);
-        let artifact_provenance = ClickBenchArtifactProvenance {
-            workload: Some("clickbench".to_owned()),
-            run_id: Some(run_id.clone()),
-            mode: Some(self.config.mode.slug().to_owned()),
+        let mut manifest = ClickBenchRunManifest {
+            schema_version: RUN_MANIFEST_SCHEMA_VERSION,
+            run_id,
+            commit,
+            dirty,
+            workload,
+            mode: self.config.mode,
+            official_latency_eligible: self.config.mode.official_latency_eligible(),
             reuse_regime: self.config.reuse_regime,
-            files: Some(self.config.files),
-            runs: Some(self.config.runs),
+            files: self.config.files,
+            runs: self.config.runs,
             queries: self.config.queries.clone(),
-            execution_scope: Some(execution_scope.clone()),
-            tuned: Some(self.config.tuned),
-            server_vcpus: Some(pod_vcpus),
-            server_memory_gib: Some(pod_mem_bytes >> 30),
-            commit: Some(commit.clone()),
-            dirty: Some(dirty),
-            sha256: None,
+            execution_scope,
+            tuned: self.config.tuned,
+            server_vcpus: pod_vcpus,
+            server_memory_gib: pod_mem_bytes >> 30,
+            result_sha256: String::new(),
+            repetitions: Self::manifest_repetitions(&timings),
         };
         let server_log_text = fs::read_to_string(&server_log).ok();
-        let capture_mode = self.config.mode.slug().to_owned();
         let (work_diagnostics, work_diagnostics_path) = if let Some(mut collector) = work_collector
         {
             if let Some(text) = server_log_text.as_deref() {
                 collector.ingest_log_lines(text.lines());
             }
             let mut report = collector.finalize();
-            report.execution_provenance = Some(ExecutionProvenance {
-                workload: "clickbench".to_owned(),
-                files: self.config.files,
-                queries: self.config.queries.clone(),
-                runs: self.config.runs,
-                tuned: self.config.tuned,
-                capture_mode: capture_mode.clone(),
-                dataset_rows: Some(load.rows_loaded),
-                commit: Some(commit.clone()),
-                dirty: Some(dirty),
-            });
+            report.apply_manifest_identity(&manifest, Some(load.rows_loaded))?;
             merge_work_diagnostics_rss(&mut timings, &report);
-            let raw_path = write_work_diagnostics_json(&profiles_dir, &report)?;
-            let mut report_val = serde_json::to_value(&report)
-                .map_err(|error| format!("serialize work diagnostics report: {error}"))?;
-            let path = write_work_diagnostics_artifact(
-                &raw_path,
-                &mut report_val,
-                &artifact_provenance,
-                &repetitions,
-            )?;
+            let path = write_work_diagnostics_json(&profiles_dir, &report)?;
             (Some(report), Some(path))
         } else {
             (None, None)
@@ -985,10 +968,8 @@ impl ClickBenchRunner {
         if self.config.mode.exact_allocations_enabled() {
             let empty_work = work_diagnostics::WorkDiagnosticsReport {
                 schema_version: work_diagnostics::WORK_DIAGNOSTICS_SCHEMA_VERSION_V2,
-                repetitions: Vec::new(),
-                unmatched_profile_records: 0,
                 source_provenance: Some("allocations".to_owned()),
-                execution_provenance: None,
+                ..work_diagnostics::WorkDiagnosticsReport::default()
             };
             let mem = FourMemoryFamiliesReport::from_runtime_evidence(
                 &empty_work,
@@ -1006,11 +987,11 @@ impl ClickBenchRunner {
             };
             let alloc_artifact = ClickBenchAllocationsArtifact {
                 schema_version: ALLOCATIONS_SCHEMA_VERSION,
-                provenance: artifact_provenance,
+                provenance: manifest.artifact_provenance(),
                 allocation_window,
                 allocation_error,
                 memory_families: mem,
-                repetitions: repetitions.clone(),
+                repetitions: manifest.repetitions.clone(),
             };
             let alloc_path = write_allocations_artifact(&profiles_dir, &alloc_artifact)?;
             println!("allocations: {}", alloc_path.display());
@@ -1032,8 +1013,8 @@ impl ClickBenchRunner {
 
         let ctx = ReportContext {
             host: &host,
-            commit: &commit,
-            dirty,
+            commit: &manifest.commit,
+            dirty: manifest.dirty,
             config: &self.config,
             load: &load,
             timings: &timings,
@@ -1059,9 +1040,9 @@ impl ClickBenchRunner {
             let prov = ReportProvenance {
                 candidate_source: server_log.display().to_string(),
                 work_schema_version: report.schema_version,
-                commit: Some(commit.clone()),
-                dirty: Some(dirty),
-                capture_mode,
+                commit: Some(manifest.commit.clone()),
+                dirty: Some(manifest.dirty),
+                capture_mode: manifest.mode.slug().to_owned(),
                 control_source: control_report.as_ref().map(|(_, p)| p.clone()),
             };
             let ctrl = control_report.as_ref().map(|(r, p)| (r, p.as_str()));
@@ -1111,26 +1092,7 @@ impl ClickBenchRunner {
             stop_error.map(|error| error.to_string()),
             !failures.is_empty(),
         )?;
-        let result_sha256 = file_sha256_hex(&out_dir.join(RESULT_FILENAME))?;
-        let manifest = ClickBenchRunManifest {
-            schema_version: RUN_MANIFEST_SCHEMA_VERSION,
-            run_id,
-            commit,
-            dirty,
-            workload,
-            mode: self.config.mode,
-            official_latency_eligible: self.config.mode.official_latency_eligible(),
-            reuse_regime: self.config.reuse_regime,
-            files: self.config.files,
-            runs: self.config.runs,
-            queries: self.config.queries.clone(),
-            execution_scope,
-            tuned: self.config.tuned,
-            server_vcpus: pod_vcpus,
-            server_memory_gib: pod_mem_bytes >> 30,
-            result_sha256,
-            repetitions,
-        };
+        manifest.result_sha256 = file_sha256_hex(&out_dir.join(RESULT_FILENAME))?;
         let manifest_path = write_run_manifest(&out_dir, &manifest)?;
         println!("manifest: {}", manifest_path.display());
         let any_cancelled = cancel.is_cancelled()

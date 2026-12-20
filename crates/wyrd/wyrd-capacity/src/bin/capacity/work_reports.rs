@@ -385,23 +385,25 @@ impl ExactRequestedAllocationsFamily {
         valid: bool,
         overflow: bool,
     ) -> Self {
-        let all_present = successful_calls.is_some()
-            && requested_bytes.is_some()
-            && live_balance_bytes.is_some()
-            && peak_live_bytes.is_some();
+        let all = [
+            successful_calls,
+            requested_bytes,
+            live_balance_bytes,
+            peak_live_bytes,
+        ]
+        .iter()
+        .all(Option::is_some);
         let (status, unavailable_reason) = if overflow || !valid {
             (
                 EvidenceStatus::Partial,
-                Some(
-                    "allocation collector reported overflow or invalid window snapshot".to_owned(),
-                ),
+                Some("allocation collector reported overflow or invalid window snapshot".into()),
             )
-        } else if all_present {
+        } else if all {
             (EvidenceStatus::Complete, None)
         } else {
             (
                 EvidenceStatus::Partial,
-                Some("one or more exact allocation fields omitted".to_owned()),
+                Some("one or more exact allocation fields omitted".into()),
             )
         };
         Self {
@@ -415,6 +417,67 @@ impl ExactRequestedAllocationsFamily {
             valid: Some(valid),
             overflow: Some(overflow),
             unavailable_reason,
+        }
+    }
+
+    const fn metrics(&self) -> [Option<u64>; 4] {
+        [
+            self.successful_calls,
+            self.requested_bytes,
+            self.live_balance_bytes,
+            self.peak_live_bytes,
+        ]
+    }
+
+    /// Projects an [`AllocationWindowSnapshot`] into exact allocation counters
+    /// and canonical validity using one shared rule for producer and reader.
+    #[must_use]
+    pub fn from_window(source_provenance: impl Into<String>, w: &AllocationWindowSnapshot) -> Self {
+        let calls = w
+            .alloc_calls
+            .saturating_add(w.alloc_zeroed_calls)
+            .saturating_add(w.realloc_calls);
+        let ok = w.valid && w.live_bytes_valid && w.underflow_calls == 0 && w.underflow_bytes == 0;
+        Self::from_snapshot(
+            source_provenance,
+            Some(calls),
+            Some(w.requested_bytes),
+            Some(w.end_live_bytes),
+            Some(w.peak_live_bytes),
+            ok,
+            w.overflow,
+        )
+    }
+
+    /// Evaluates canonical completeness against the required raw
+    /// [`AllocationWindowSnapshot`], suppressing [`EvidenceStatus::Complete`]
+    /// when `window` is absent or any projected validity, overflow, underflow,
+    /// or metric field is missing or disagrees.
+    #[must_use]
+    pub fn effective_status(&self, window: Option<&AllocationWindowSnapshot>) -> EvidenceStatus {
+        let m = self.metrics();
+        if let Some(w) = window {
+            let exp = Self::from_window("", w);
+            let complete = self.status == EvidenceStatus::Complete
+                && exp.status == EvidenceStatus::Complete
+                && self.valid == Some(true)
+                && self.overflow == Some(false)
+                && m == exp.metrics();
+            return if complete {
+                EvidenceStatus::Complete
+            } else {
+                EvidenceStatus::Partial
+            };
+        }
+        let has_data = m.iter().any(Option::is_some)
+            || matches!(
+                self.status,
+                EvidenceStatus::Complete | EvidenceStatus::Partial
+            );
+        if has_data {
+            EvidenceStatus::Partial
+        } else {
+            EvidenceStatus::Unavailable
         }
     }
 }
@@ -822,18 +885,9 @@ impl FourMemoryFamiliesReport {
         };
 
         let f3 = match capture.and_then(|c| c.allocation_window.as_ref()) {
-            Some(Ok(win)) => ExactRequestedAllocationsFamily::from_snapshot(
+            Some(Ok(win)) => ExactRequestedAllocationsFamily::from_window(
                 format!("CountingMiMalloc ({ALLOC_PATH})"),
-                Some(
-                    win.alloc_calls
-                        .saturating_add(win.alloc_zeroed_calls)
-                        .saturating_add(win.realloc_calls),
-                ),
-                Some(win.requested_bytes),
-                Some(win.end_live_bytes),
-                Some(win.peak_live_bytes),
-                win.valid && win.underflow_calls == 0,
-                win.overflow,
+                win,
             ),
             Some(Err(reason)) => ExactRequestedAllocationsFamily::unavailable(reason.clone()),
             None => ExactRequestedAllocationsFamily::unavailable(EXACT_ALLOC_UNAVAILABLE_REASON),
@@ -1626,15 +1680,12 @@ pub(crate) fn fmt_bytes_opt(bytes: Option<u64>) -> String {
 
 /// Formats an optional latency in ms with one decimal place.
 pub(super) fn fmt_opt_ms(value: Option<f64>) -> String {
-    value.map_or_else(|| "-".to_owned(), |v| format!("{v:.1}"))
+    super::work_diagnostics::fmt_opt_f64(value, 1)
 }
 
 /// Formats an optional nanosecond duration as milliseconds with two decimals.
 pub(super) fn fmt_opt_ns_as_ms(value: Option<u64>) -> String {
-    value.map_or_else(
-        || "-".to_owned(),
-        |ns| format!("{:.2}", ns as f64 / 1_000_000.0),
-    )
+    super::work_diagnostics::fmt_opt_f64(value.map(|ns| ns as f64 / 1_000_000.0), 2)
 }
 
 /// Formats an optional signed delta explicitly distinguishing `+`, `-`, `0`,

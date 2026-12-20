@@ -27,12 +27,21 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::clickbench::hardware_perf::{
+    DerivedHardwareMetrics, HARDWARE_COUNTERS_SCHEMA_VERSION, HardwareComparisonRatios,
+    HardwareCounterDelta, HardwareCountersReport, HardwareRepetitionRecord, HardwareStatus,
+};
 use crate::clickbench::modes::{
-    ClickBenchAllocationsArtifact, ClickBenchArtifactProvenance, ClickBenchMode,
-    ClickBenchRunManifest, RUN_MANIFEST_FILENAME, ReuseRegime, sha256_hex, workload_slug,
+    ALLOCATIONS_SCHEMA_VERSION, ClickBenchAllocationsArtifact, ClickBenchArtifactProvenance,
+    ClickBenchMode, ClickBenchRunManifest, RUN_MANIFEST_FILENAME, ReuseRegime,
+    load_owning_manifest, parse_query_id, sha256_hex, validate_provenance_against_manifest,
+    verify_sha256_hex,
 };
 use crate::clickbench::report::to_gib;
-use crate::clickbench::work_diagnostics::{WorkCounts, fmt_opt_u64};
+use crate::clickbench::work_diagnostics::{
+    EvidenceStatus, TerminalOutcome, WorkCounts, fmt_opt_f64, fmt_opt_u64,
+    parse_work_diagnostics_bytes,
+};
 use crate::clickbench::work_reports::{fmt_bytes_opt, select_best_hot_rep};
 use crate::clickbench::{ClickBenchResultJson, TOTAL_QUERIES};
 
@@ -43,9 +52,10 @@ pub const REGRESSION_REL_THRESHOLD_PCT: f64 = 10.0;
 pub const REGRESSION_ABS_THRESHOLD_MS: f64 = 10.0;
 
 /// ClickBench evaluation stage determining required cache/reuse regime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComparisonStage {
     /// Stage 1: disabled-reuse / cold-cache comparison.
+    #[default]
     Stage1,
     /// Stage 2: enabled-reuse / warm-cache comparison.
     Stage2,
@@ -125,6 +135,11 @@ pub struct ReferenceQueryEntry {
     /// Observed cache misses, when available.
     #[serde(default)]
     pub cache_misses: Option<u64>,
+    /// Optional one-based repetition number (`2` or `3`) that produced the
+    /// reference hardware counters. Matched hardware ratios are computed only
+    /// when this equals the entry's qualified winning warm repetition.
+    #[serde(default)]
+    pub counter_repetition: Option<usize>,
 }
 
 /// Loaded reference dataset with provenance and SHA-256 checksum.
@@ -142,59 +157,45 @@ pub struct LoadedReference {
     pub queries: BTreeMap<usize, ReferenceQueryEntry>,
 }
 
-/// One parsed hardware-counter entry.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct HardwareQueryEntry {
-    /// Query label (`"Q00"`..=`"Q42"`).
-    pub query: String,
-    /// Execution identity for exact timing-repetition pairing.
-    #[serde(default)]
-    pub run_id: Option<String>,
-    /// One-based repetition index for exact pairing.
-    #[serde(default)]
-    pub repetition: Option<usize>,
-    /// W3C trace ID for exact pairing.
-    #[serde(default)]
-    pub trace_id: Option<String>,
-    /// Wall time in milliseconds for independent winner selection.
-    #[serde(default)]
-    pub wall_ms: Option<f64>,
-    /// Rows processed (used for `instructions / row`).
-    #[serde(default)]
-    pub rows: Option<u64>,
-    /// Retired instructions.
-    #[serde(default)]
-    pub instructions: Option<u64>,
-    /// Instructions per cycle.
-    #[serde(default)]
-    pub ipc: Option<f64>,
-    /// Last-level cache misses.
-    #[serde(default)]
-    pub cache_misses: Option<u64>,
+/// One paired repetition inside a loaded native `hardware_counters.json`
+/// artifact, reusing the canonical [`HardwareRepetitionRecord`] producer type.
+#[derive(Debug, Clone)]
+pub(crate) struct PairedHardwareRep {
+    /// Authoritative elapsed latency in seconds from the owning manifest
+    /// (`None` when the request failed/cancelled or counter collection did not
+    /// reach [`HardwareStatus::Complete`]).
+    pub(crate) elapsed_secs: Option<f64>,
+    /// Canonical native hardware repetition record.
+    pub(crate) record: HardwareRepetitionRecord,
 }
 
-/// Loaded hardware-counter artifact with provenance and pairing index.
+/// Loaded native `hardware_counters.json` artifact with manifest-owned
+/// provenance and exact repetition pairing index.
 #[derive(Debug, Clone)]
-pub struct LoadedHardware {
+pub(crate) struct LoadedHardware {
     /// Source file path.
-    pub path: PathBuf,
+    pub(crate) path: PathBuf,
     /// SHA-256 checksum of raw file bytes.
-    pub sha256: String,
-    /// Embedded provenance envelope.
-    pub provenance: ClickBenchArtifactProvenance,
+    pub(crate) sha256: String,
+    /// Provenance projected from the owning run manifest.
+    pub(crate) provenance: ClickBenchArtifactProvenance,
     /// Entries with complete `(run_id, query_id, repetition, trace_id)` identity.
-    pub paired: BTreeMap<RepetitionKey, HardwareQueryEntry>,
-    /// Entries missing full timing-repetition identity.
-    pub unpaired_queries: BTreeSet<usize>,
+    pub(crate) paired: BTreeMap<RepetitionKey, PairedHardwareRep>,
+    /// Historical null-trace records keyed by `(query_id, repetition)`,
+    /// preserving full producer status and reason without fabricating traces.
+    pub(crate) unpaired: BTreeMap<(usize, usize), HardwareRepetitionRecord>,
 }
 
 /// One paired repetition inside a loaded `work_diagnostics.json` artifact,
-/// reusing the canonical [`WorkCounts`] producer type directly.
+/// reusing the canonical [`WorkCounts`] and [`EvidenceStatus`] producer types.
 #[derive(Debug, Clone)]
 pub struct PairedWorkRep {
-    /// Evidence completeness status string (`complete`, `partial`, `unavailable`, `not_applicable`).
-    pub status: String,
-    /// Elapsed request latency in seconds for independent winner selection.
+    /// Typed evidence completeness status.
+    pub status: EvidenceStatus,
+    /// Whether the underlying request succeeded in both manifest and profile.
+    pub request_succeeded: bool,
+    /// Authoritative elapsed request latency in seconds (`None` on failed,
+    /// cancelled, or untimed requests).
     pub elapsed_secs: Option<f64>,
     /// Canonical typed work counts.
     pub counts: WorkCounts,
@@ -212,8 +213,6 @@ pub struct LoadedWorkArtifact {
     pub provenance: ClickBenchArtifactProvenance,
     /// Per-repetition work records keyed by exact [`RepetitionKey`].
     pub paired: BTreeMap<RepetitionKey, PairedWorkRep>,
-    /// Count of repetitions lacking `run_id` or `trace_id`.
-    pub unpaired_count: usize,
 }
 
 /// Selects the winning warm repetition (`min(rep2, rep3)`, ties to rep 2) for
@@ -349,7 +348,7 @@ pub fn qualify_reference_entry(entry: &ReferenceQueryEntry) -> Result<QualifiedH
 }
 
 /// Regression classification for a single query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RegressionStatus {
     /// Flagged (`>10%` OR `>10 ms`), exceeds combined spread, and confirmed by
     /// a matched confirmation run for this exact query.
@@ -364,6 +363,7 @@ pub enum RegressionStatus {
     /// Within threshold.
     WithinThreshold,
     /// Missing candidate or control qualified latency.
+    #[default]
     Unavailable,
 }
 
@@ -451,7 +451,7 @@ pub struct LoadedResult {
 }
 
 /// Arguments for [`compare_clickbench`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CompareRequest {
     /// Candidate `result.json` path.
     pub candidate: PathBuf,
@@ -618,18 +618,6 @@ pub fn parse_compare_args(arguments: &[String]) -> Result<CompareRequest, String
     })
 }
 
-fn verify_checksum(label: &str, actual: &str, expected: Option<&str>) -> Result<(), String> {
-    if let Some(exp) = expected {
-        let norm = exp.trim().to_ascii_lowercase();
-        if actual != norm {
-            return Err(format!(
-                "{label} SHA-256 checksum mismatch: expected {norm}, got {actual}"
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Recursively sorts JSON object keys into `BTreeMap` order so canonical
 /// SHA-256 hashing is invariant to key order even when `serde_json` uses
 /// `preserve_order`.
@@ -663,23 +651,9 @@ fn verify_payload_checksum(
         let sorted = canonicalize_json(payload);
         let canonical = serde_json::to_vec(&sorted)
             .map_err(|e| format!("serialize canonical {label} payload: {e}"))?;
-        verify_checksum(label, &sha256_hex(&canonical), Some(exp))?;
+        verify_sha256_hex(label, &sha256_hex(&canonical), Some(exp))?;
     }
     Ok(())
-}
-
-fn parse_query_id(raw: &str) -> Result<usize, String> {
-    let trimmed = raw.trim().trim_start_matches(['q', 'Q']);
-    let id: usize = trimmed
-        .parse()
-        .map_err(|_| format!("invalid query id '{raw}'"))?;
-    if id >= TOTAL_QUERIES {
-        return Err(format!(
-            "query id {id} out of range 0..{}",
-            TOTAL_QUERIES - 1
-        ));
-    }
-    Ok(id)
 }
 
 /// Returns `true` when `path` looks like a ClickBench `result.json` document.
@@ -697,6 +671,37 @@ pub fn is_clickbench_result_json(path: &Path) -> bool {
         && value.get("wyrd").is_some()
 }
 
+fn read_verified_bytes(
+    path: &Path,
+    exp: Option<&str>,
+    label: &str,
+) -> Result<(Vec<u8>, String), String> {
+    let bytes = fs::read(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    let sha = sha256_hex(&bytes);
+    verify_sha256_hex(label, &sha, exp)?;
+    Ok((bytes, sha))
+}
+
+fn read_verified_json<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+    exp: Option<&str>,
+    label: &str,
+) -> Result<(T, String), String> {
+    let (bytes, sha) = read_verified_bytes(path, exp, label)?;
+    let doc = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("parse {label} {}: {e}", path.display()))?;
+    Ok((doc, sha))
+}
+
+fn require_manifest(path: &Path, label: &str) -> Result<ClickBenchRunManifest, String> {
+    load_owning_manifest(path, None, None, label)?.ok_or_else(|| {
+        format!(
+            "{label} {} missing required {RUN_MANIFEST_FILENAME}",
+            path.display()
+        )
+    })
+}
+
 /// Loads an official ClickBench `result.json` and optional sidecar manifest.
 ///
 /// # Errors
@@ -709,32 +714,9 @@ pub fn load_result(
     expected_sha256: Option<&str>,
     label: &str,
 ) -> Result<LoadedResult, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
-    let sha256 = sha256_hex(&bytes);
-    verify_checksum(label, &sha256, expected_sha256)?;
-    let doc: ClickBenchResultJson = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("parse {label} {}: {e}", path.display()))?;
-
-    let manifest_path = explicit_manifest.map(Path::to_path_buf).or_else(|| {
-        let sibling = path.parent()?.join(RUN_MANIFEST_FILENAME);
-        sibling.exists().then_some(sibling)
-    });
-    let manifest = match manifest_path {
-        Some(mp) => {
-            let mbytes = fs::read(&mp)
-                .map_err(|e| format!("read {label} manifest {}: {e}", mp.display()))?;
-            let m: ClickBenchRunManifest = serde_json::from_slice(&mbytes)
-                .map_err(|e| format!("parse {label} manifest {}: {e}", mp.display()))?;
-            verify_checksum(
-                &format!("{label} manifest result"),
-                &sha256,
-                Some(&m.result_sha256),
-            )?;
-            Some(m)
-        }
-        None => None,
-    };
-
+    let (doc, sha256): (ClickBenchResultJson, _) =
+        read_verified_json(path, expected_sha256, label)?;
+    let manifest = load_owning_manifest(path, explicit_manifest, Some(&sha256), label)?;
     let mode = if let Some(m) = &manifest {
         m.mode
     } else if let Some(raw_mode) = doc.wyrd.profile_mode.as_deref() {
@@ -743,103 +725,71 @@ pub fn load_result(
     } else {
         ClickBenchMode::Default
     };
-    let reuse_regime = manifest
-        .as_ref()
-        .and_then(|m| m.reuse_regime)
-        .or(regime_override);
-    if let (Some(m_reg), Some(cli_reg)) = (
-        manifest.as_ref().and_then(|m| m.reuse_regime),
-        regime_override,
-    ) && m_reg != cli_reg
+    let m_reg = manifest.as_ref().and_then(|m| m.reuse_regime);
+    if let (Some(mr), Some(cr)) = (m_reg, regime_override)
+        && mr != cr
     {
         return Err(format!(
-            "{label} reuse regime mismatch: manifest declares '{m_reg}', CLI declared '{cli_reg}'"
+            "{label} reuse regime mismatch: manifest '{mr}' != CLI '{cr}'"
         ));
     }
-
     Ok(LoadedResult {
         path: path.to_path_buf(),
         sha256,
         doc,
         run_id: manifest.as_ref().map(|m| m.run_id.clone()),
         manifest,
-        reuse_regime,
+        reuse_regime: m_reg.or(regime_override),
         mode,
     })
 }
 
-fn load_envelope_and_queries<T: for<'de> Deserialize<'de>>(
-    path: &Path,
-    expected_raw_sha256: Option<&str>,
-    label: &str,
-) -> Result<(String, ClickBenchArtifactProvenance, Vec<T>), String> {
-    let bytes = fs::read(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
-    let sha256 = sha256_hex(&bytes);
-    verify_checksum(label, &sha256, expected_raw_sha256)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("parse {label} {}: {e}", path.display()))?;
-
-    let (provenance, queries_val): (ClickBenchArtifactProvenance, serde_json::Value) =
-        if value.is_array() {
-            (ClickBenchArtifactProvenance::default(), value)
-        } else if value.is_object() {
-            let prov = value
-                .get("provenance")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| format!("parse {label} provenance {}: {e}", path.display()))?
-                .unwrap_or_default();
-            let list = value.get("queries").cloned().ok_or_else(|| {
-                format!("{label} object {} missing 'queries' array", path.display())
-            })?;
-            (prov, list)
-        } else {
-            return Err(format!(
-                "{label} {} must be a JSON array or provenance-wrapped object",
-                path.display()
-            ));
-        };
-
-    verify_payload_checksum(
-        &format!("{label} payload"),
-        &queries_val,
-        provenance.sha256.as_deref(),
-    )?;
-    let entries: Vec<T> = serde_json::from_value(queries_val)
-        .map_err(|e| format!("parse {label} queries {}: {e}", path.display()))?;
-    Ok((sha256, provenance, entries))
-}
-
-/// Loads a reference JSON file (array or provenance-wrapped object).
+/// Loads an external provenance-wrapped reference JSON file, rejecting bare
+/// arrays without execution provenance fail-closed.
 ///
 /// # Errors
 ///
-/// Returns an error if reading, parsing, checksum verification, query id
-/// validation, or reuse-regime resolution fails.
+/// Returns an error on read, parse, checksum, duplicate query, or regime failure.
 pub fn load_reference(
     path: &Path,
     regime_override: Option<ReuseRegime>,
     expected_sha256: Option<&str>,
 ) -> Result<LoadedReference, String> {
-    let (sha256, provenance, entries): (
-        String,
-        ClickBenchArtifactProvenance,
-        Vec<ReferenceQueryEntry>,
-    ) = load_envelope_and_queries(path, expected_sha256, "reference")?;
-    if let (Some(er), Some(cr)) = (provenance.reuse_regime, regime_override)
+    #[derive(Deserialize)]
+    struct RefEnvelope {
+        provenance: ClickBenchArtifactProvenance,
+        queries: serde_json::Value,
+    }
+    let (bytes, sha256) = read_verified_bytes(path, expected_sha256, "reference")?;
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err(format!(
+            "reference {} must be a provenance-wrapped object (bare arrays lack provenance)",
+            path.display()
+        ));
+    }
+    let env: RefEnvelope =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse reference: {e}"))?;
+    verify_payload_checksum(
+        "reference payload",
+        &env.queries,
+        env.provenance.sha256.as_deref(),
+    )?;
+    let entries: Vec<ReferenceQueryEntry> =
+        serde_json::from_value(env.queries).map_err(|e| format!("parse reference queries: {e}"))?;
+    if let (Some(er), Some(cr)) = (env.provenance.reuse_regime, regime_override)
         && er != cr
     {
         return Err(format!(
-            "reference reuse regime mismatch: file declares '{er}', CLI declared '{cr}'"
+            "reference reuse regime mismatch: file '{er}' != CLI '{cr}'"
         ));
     }
-    let reuse_regime = provenance.reuse_regime.or(regime_override).ok_or_else(|| {
-        "reference lacks reuse_regime provenance; declare it in the envelope or pass --reference-regime <disabled|enabled>".to_owned()
-    })?;
+    let reuse_regime =
+        env.provenance.reuse_regime.or(regime_override).ok_or(
+            "reference lacks reuse_regime provenance; declare it or pass --reference-regime",
+        )?;
     let mut queries = BTreeMap::new();
     for entry in entries {
-        let qid = parse_query_id(&entry.query)?;
+        let qid = parse_query_id(&entry.query, TOTAL_QUERIES)?;
         if queries.insert(qid, entry).is_some() {
             return Err(format!("reference contains duplicate query Q{qid:02}"));
         }
@@ -847,191 +797,157 @@ pub fn load_reference(
     Ok(LoadedReference {
         path: path.to_path_buf(),
         sha256,
-        provenance,
+        provenance: env.provenance,
         reuse_regime,
         queries,
     })
 }
 
-/// Loads a hardware-counter JSON artifact, verifying raw and payload checksums
-/// and rejecting duplicate repetition keys.
+/// Loads a native `hardware_counters.json` artifact via [`HardwareCountersReport`]
+/// and pairs repetitions through its owning [`ClickBenchRunManifest`].
 ///
 /// # Errors
 ///
-/// Returns an error on read, parse, checksum, or duplicate-key failure.
-pub fn load_hardware(path: &Path, expected_sha256: Option<&str>) -> Result<LoadedHardware, String> {
-    let (sha256, provenance, entries): (
-        String,
-        ClickBenchArtifactProvenance,
-        Vec<HardwareQueryEntry>,
-    ) = load_envelope_and_queries(path, expected_sha256, "hardware")?;
-    let mut paired = BTreeMap::new();
-    let mut unpaired_queries = BTreeSet::new();
-    for entry in entries {
-        let qid = parse_query_id(&entry.query)?;
-        let run_id = entry.run_id.clone().or_else(|| provenance.run_id.clone());
-        match (run_id, entry.repetition, entry.trace_id.clone()) {
-            (Some(rid), Some(rep), Some(tid)) if !rid.is_empty() && !tid.is_empty() && rep >= 1 => {
-                let key = RepetitionKey {
-                    run_id: rid,
-                    query_id: qid,
-                    repetition: rep,
-                    trace_id: tid,
-                };
-                if paired.insert(key, entry).is_some() {
-                    return Err(format!(
-                        "hardware artifact contains duplicate repetition key for Q{qid:02}"
-                    ));
-                }
-            }
-            _ => {
-                unpaired_queries.insert(qid);
-            }
+/// Returns an error on read, parse, schema, checksum, manifest, trace, or duplicate failure.
+pub(crate) fn load_hardware(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<LoadedHardware, String> {
+    let (report, sha256): (HardwareCountersReport, _) =
+        read_verified_json(path, expected_sha256, "hardware")?;
+    if report.schema_version != HARDWARE_COUNTERS_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported hardware schema_version {}",
+            report.schema_version
+        ));
+    }
+    let m = require_manifest(path, "hardware")?;
+    let (mut paired, mut unpaired, mut seen) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+    for record in report.repetitions {
+        let q = record.query_id;
+        let rep = m.repetition_from_run_idx(q, record.run_idx)?;
+        if !seen.insert((q, rep)) {
+            return Err(format!("hardware duplicate slot Q{q:02} rep {rep}"));
         }
+        let Some(tid) = record.trace_id.as_deref() else {
+            m.find_repetition(q, rep)?;
+            unpaired.insert((q, rep), record);
+            continue;
+        };
+        let (mtid, qual) = m.resolve_repetition(q, rep, Some(tid), None)?;
+        let elapsed_secs = (record.succeeded && record.status == HardwareStatus::Complete)
+            .then_some(qual)
+            .flatten();
+        let key = RepetitionKey {
+            run_id: m.run_id.clone(),
+            query_id: q,
+            repetition: rep,
+            trace_id: mtid.to_owned(),
+        };
+        paired.insert(
+            key,
+            PairedHardwareRep {
+                elapsed_secs,
+                record,
+            },
+        );
     }
     Ok(LoadedHardware {
         path: path.to_path_buf(),
         sha256,
-        provenance,
+        provenance: m.artifact_provenance(),
         paired,
-        unpaired_queries,
+        unpaired,
     })
 }
 
-/// Loads a `work_diagnostics.json` artifact reusing the canonical [`WorkCounts`]
-/// type and rejecting duplicate `(run_id, query_id, repetition, trace_id)` keys.
+/// Loads a native `work_diagnostics.json` artifact via [`parse_work_diagnostics_bytes`]
+/// and resolves every repetition against its owning [`ClickBenchRunManifest`].
 ///
 /// # Errors
 ///
-/// Returns an error on read, parse, checksum, or duplicate-key failure.
+/// Returns an error on read, parse, checksum, manifest, identity, trace, or duplicate failure.
 pub fn load_work_artifact(
     path: &Path,
     expected_sha256: Option<&str>,
 ) -> Result<LoadedWorkArtifact, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read work {}: {e}", path.display()))?;
-    let sha256 = sha256_hex(&bytes);
-    verify_checksum("work", &sha256, expected_sha256)?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("parse work {}: {e}", path.display()))?;
-
-    let ep = value.get("execution_provenance");
-    let mut provenance: ClickBenchArtifactProvenance = ep
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| format!("parse work provenance {}: {e}", path.display()))?
-        .unwrap_or_default();
-    if provenance.run_id.is_none() {
-        provenance.run_id = value
-            .get("run_id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+    let (bytes, sha256) = read_verified_bytes(path, expected_sha256, "work")?;
+    let report = parse_work_diagnostics_bytes(&bytes, &path.display().to_string())?;
+    let m = require_manifest(path, "work")?;
+    if report.run_id.as_deref().is_some_and(|r| r != m.run_id) {
+        return Err(format!(
+            "work run_id disagrees with manifest '{}'",
+            m.run_id
+        ));
     }
-    if provenance.mode.is_none() {
-        provenance.mode = ep
-            .and_then(|p| p.get("capture_mode"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+    if let Some(ep) = &report.execution_provenance {
+        validate_provenance_against_manifest("work", &ep.to_artifact_provenance(), &m, false)?;
     }
-
     let mut paired = BTreeMap::new();
-    let mut unpaired_count = 0_usize;
-    if let Some(reps) = value
-        .get("repetitions")
-        .and_then(serde_json::Value::as_array)
-    {
-        for rep in reps {
-            let rep_run_id = rep
-                .get("run_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| provenance.run_id.clone());
-            let qid = rep
-                .get("query_id")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok());
-            let repetition = rep
-                .get("repetition")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok())
-                .or_else(|| {
-                    rep.get("run_idx")
-                        .and_then(serde_json::Value::as_u64)
-                        .and_then(|v| usize::try_from(v).ok())
-                        .map(|idx| idx + 1)
-                });
-            let trace_id = rep
-                .get("trace_id")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            let elapsed_secs = rep.get("elapsed_secs").and_then(serde_json::Value::as_f64);
-            let status = rep
-                .get("status")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unavailable")
-                .to_owned();
-            let counts: WorkCounts = rep
-                .get("counts")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| format!("parse work counts {}: {e}", path.display()))?
-                .unwrap_or_default();
-            match (rep_run_id, qid, repetition, trace_id) {
-                (Some(rid), Some(q), Some(r), Some(tid))
-                    if !rid.is_empty() && !tid.is_empty() && r >= 1 =>
-                {
-                    let key = RepetitionKey {
-                        run_id: rid,
-                        query_id: q,
-                        repetition: r,
-                        trace_id: tid,
-                    };
-                    if paired
-                        .insert(
-                            key,
-                            PairedWorkRep {
-                                status,
-                                elapsed_secs,
-                                counts,
-                            },
-                        )
-                        .is_some()
-                    {
-                        return Err(format!(
-                            "work artifact contains duplicate repetition key for Q{q:02} rep {r}"
-                        ));
-                    }
-                }
-                _ => unpaired_count += 1,
-            }
+    let mid = &m.run_id;
+    for rep in report.repetitions {
+        let q = rep.query_id;
+        let r = m.repetition_from_run_idx(q, rep.run_idx)?;
+        if rep.run_id.as_deref().is_some_and(|id| id != mid)
+            || rep.repetition.is_some_and(|n| n != r)
+        {
+            return Err(format!(
+                "work Q{q:02} rep {r} identity disagrees with manifest '{mid}'"
+            ));
+        }
+        let (mtid, qual) = m.resolve_repetition(q, r, rep.trace_id.as_deref(), rep.elapsed_secs)?;
+        let ok = qual.is_some()
+            && rep
+                .terminal_outcome
+                .is_none_or(|o| o == TerminalOutcome::Succeeded);
+        let val = PairedWorkRep {
+            status: rep.status,
+            request_succeeded: ok,
+            elapsed_secs: ok.then_some(qual).flatten(),
+            counts: rep.counts,
+        };
+        let key = RepetitionKey {
+            run_id: mid.clone(),
+            query_id: q,
+            repetition: r,
+            trace_id: mtid.to_owned(),
+        };
+        if paired.insert(key, val).is_some() {
+            return Err(format!("work duplicate key Q{q:02} rep {r}"));
         }
     }
-
     Ok(LoadedWorkArtifact {
         path: path.to_path_buf(),
         sha256,
-        provenance,
+        provenance: m.artifact_provenance(),
         paired,
-        unpaired_count,
     })
 }
 
-/// Loads a standalone `allocations.json` artifact by deserializing the single
-/// canonical [`ClickBenchAllocationsArtifact`] producer type directly.
+/// Loads a standalone `allocations.json` artifact via [`ClickBenchAllocationsArtifact`]
+/// and validates it against its owning [`ClickBenchRunManifest`].
 ///
 /// # Errors
 ///
-/// Returns an error on read, parse, or checksum failure.
+/// Returns an error on read, parse, checksum, or manifest validation failure.
 pub fn load_allocations_artifact(
     path: &Path,
     expected_sha256: Option<&str>,
 ) -> Result<LoadedAllocations, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read allocations {}: {e}", path.display()))?;
-    let sha256 = sha256_hex(&bytes);
-    verify_checksum("allocations", &sha256, expected_sha256)?;
-    let artifact: ClickBenchAllocationsArtifact = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("parse allocations {}: {e}", path.display()))?;
+    let (artifact, sha256) =
+        read_verified_json::<ClickBenchAllocationsArtifact>(path, expected_sha256, "allocations")?;
+    let ver = artifact.schema_version;
+    if ver != ALLOCATIONS_SCHEMA_VERSION {
+        return Err(format!("unsupported allocations schema_version {ver}"));
+    }
+    let m = require_manifest(path, "allocations")?;
+    validate_provenance_against_manifest("allocations", &artifact.provenance, &m, true)?;
+    if artifact.repetitions.is_empty() || artifact.repetitions != m.repetitions {
+        return Err(format!(
+            "allocations repetitions disagree with manifest '{}'",
+            m.run_id
+        ));
+    }
     Ok(LoadedAllocations {
         path: path.to_path_buf(),
         sha256,
@@ -1047,84 +963,76 @@ struct EnvelopeCheck<'a> {
     require_tuned: bool,
 }
 
-fn validate_provenance(
+fn check_regime(
     errors: &mut Vec<String>,
-    env: &ClickBenchArtifactProvenance,
-    resolved_regime: Option<ReuseRegime>,
+    label: &str,
+    regime: Option<ReuseRegime>,
     stage: ComparisonStage,
-    cm: &ClickBenchRunManifest,
-    check: EnvelopeCheck<'_>,
 ) {
-    let label = check.label;
-    let required_regime = stage.required_reuse_regime();
-    if check.require_run_id && env.run_id.as_deref().is_none_or(str::is_empty) {
-        errors.push(format!("{label} missing required run_id provenance"));
-    }
-    match resolved_regime {
-        Some(r) if r == required_regime => {}
+    let req = stage.required_reuse_regime();
+    match regime {
+        Some(r) if r == req => {}
         Some(r) => errors.push(format!(
-            "{label} reuse regime '{r}' is incompatible with {stage} (requires '{required_regime}')"
+            "{label} reuse regime '{r}' is incompatible with {stage} (requires '{req}')"
         )),
         None => errors.push(format!(
             "{label} missing required reuse_regime provenance for {stage}"
         )),
     }
-    if env.workload.as_deref() != Some("clickbench") {
-        errors.push(format!(
-            "{label} workload mismatch: expected 'clickbench', got {:?}",
-            env.workload
-        ));
+}
+
+fn validate_provenance(
+    errors: &mut Vec<String>,
+    e: &ClickBenchArtifactProvenance,
+    resolved_regime: Option<ReuseRegime>,
+    stage: ComparisonStage,
+    c: &ClickBenchRunManifest,
+    check: EnvelopeCheck<'_>,
+) {
+    let label = check.label;
+    if check.require_run_id && e.run_id.as_deref().is_none_or(str::is_empty) {
+        errors.push(format!("{label} missing required run_id provenance"));
     }
-    if !env
+    check_regime(errors, label, resolved_regime, stage);
+    if !e
         .mode
         .as_deref()
         .is_some_and(|m| check.allowed_modes.contains(&m))
     {
         errors.push(format!(
             "{label} mode mismatch: expected one of {:?}, got {:?}",
-            check.allowed_modes, env.mode
+            check.allowed_modes, e.mode
         ));
     }
-    if env.files != Some(cm.files) {
-        errors.push(format!(
-            "{label} files mismatch: expected {}, got {:?}",
-            cm.files, env.files
-        ));
+    let mut chk = |f: &str, ok: bool, exp: &dyn fmt::Display, got: &dyn fmt::Debug| {
+        if !ok {
+            errors.push(format!("{label} {f} mismatch: expected {exp}, got {got:?}"));
+        }
+    };
+    let (wl, sc, v, g) = (
+        e.workload.as_deref(),
+        e.execution_scope.as_deref(),
+        e.server_vcpus,
+        e.server_memory_gib,
+    );
+    let (cv, cg, cs) = (
+        c.server_vcpus,
+        c.server_memory_gib,
+        c.execution_scope.as_str(),
+    );
+    chk("workload", wl == Some("clickbench"), &"clickbench", &wl);
+    chk("files", e.files == Some(c.files), &c.files, &e.files);
+    chk("runs", e.runs == Some(c.runs), &c.runs, &e.runs);
+    if check.require_tuned {
+        chk("tuned layout", e.tuned == Some(c.tuned), &c.tuned, &e.tuned);
     }
-    if env.runs != Some(cm.runs) {
-        errors.push(format!(
-            "{label} runs mismatch: expected {}, got {:?}",
-            cm.runs, env.runs
-        ));
-    }
-    if check.require_tuned && env.tuned != Some(cm.tuned) {
-        errors.push(format!(
-            "{label} tuned layout mismatch: expected {}, got {:?}",
-            cm.tuned, env.tuned
-        ));
-    }
-    if env.server_vcpus != Some(cm.server_vcpus) {
-        errors.push(format!(
-            "{label} server_vcpus mismatch: expected {}, got {:?}",
-            cm.server_vcpus, env.server_vcpus
-        ));
-    }
-    if env.server_memory_gib != Some(cm.server_memory_gib) {
-        errors.push(format!(
-            "{label} server_memory_gib mismatch: expected {}, got {:?}",
-            cm.server_memory_gib, env.server_memory_gib
-        ));
-    }
-    if env.execution_scope.as_deref() != Some(cm.execution_scope.as_str()) {
-        errors.push(format!(
-            "{label} execution_scope mismatch: expected '{}', got {:?}",
-            cm.execution_scope, env.execution_scope
-        ));
-    }
-    if env.queries != cm.queries {
+    chk("server_vcpus", v == Some(cv), &cv, &v);
+    chk("server_memory_gib", g == Some(cg), &cg, &g);
+    chk("execution_scope", sc == Some(cs), &cs, &sc);
+    if e.queries != c.queries {
         errors.push(format!(
             "{label} queries subset mismatch: expected {:?}, got {:?}",
-            cm.queries, env.queries
+            c.queries, e.queries
         ));
     }
 }
@@ -1146,47 +1054,15 @@ fn check_result_metadata(
             "{label} result.json wyrd.profile_mode is '{raw_profile_mode}' (expected absent for official default runs)"
         ));
     }
-    match res.reuse_regime {
-        Some(r) if r == stage.required_reuse_regime() => {}
-        Some(r) => errors.push(format!(
-            "{label} reuse regime '{r}' is incompatible with {stage} (requires '{}')",
-            stage.required_reuse_regime()
-        )),
-        None => errors.push(format!(
-            "{label} missing required reuse_regime provenance for {stage}"
-        )),
-    }
+    check_regime(errors, label, res.reuse_regime, stage);
     let Some(m) = &res.manifest else {
         errors.push(format!("{label} missing required run_manifest.json"));
         return;
     };
-    if m.mode != ClickBenchMode::Default {
+    if m.mode != ClickBenchMode::Default || !m.official_latency_eligible {
         errors.push(format!(
-            "{label} manifest mode '{}' disagrees with official default requirement",
+            "{label} manifest mode '{}' is not official default eligible",
             m.mode.slug()
-        ));
-    }
-    let expected_result_profile_mode = (!m.mode.official_latency_eligible()).then(|| m.mode.slug());
-    if res.doc.wyrd.profile_mode.as_deref() != expected_result_profile_mode {
-        errors.push(format!(
-            "{label} result.json wyrd.profile_mode ({:?}) disagrees with manifest mode '{}'",
-            res.doc.wyrd.profile_mode,
-            m.mode.slug()
-        ));
-    }
-    if !m.official_latency_eligible {
-        errors.push(format!(
-            "{label} manifest marks official_latency_eligible=false"
-        ));
-    }
-    if m.run_id.trim().is_empty() {
-        errors.push(format!("{label} manifest missing required run_id"));
-    }
-    let canonical_workload = workload_slug(m.files, m.runs, m.tuned, m.queries.as_deref());
-    if m.workload != canonical_workload {
-        errors.push(format!(
-            "{label} manifest workload '{}' disagrees with canonical workload slug '{canonical_workload}'",
-            m.workload
         ));
     }
     let w = &res.doc.wyrd;
@@ -1194,20 +1070,12 @@ fn check_result_metadata(
         || w.tuned != m.tuned
         || w.server_vcpus != m.server_vcpus
         || w.server_memory_gib != m.server_memory_gib
+        || w.commit != m.commit
+        || w.dirty != m.dirty
     {
         errors.push(format!(
             "{label} result.json wyrd metadata disagrees with run_manifest.json"
         ));
-    }
-    if let Some(qs) = &m.queries {
-        if qs.is_empty() {
-            errors.push(format!("{label} manifest query subset cannot be empty"));
-        } else if qs.iter().any(|&q| q >= TOTAL_QUERIES) {
-            errors.push(format!(
-                "{label} manifest query subset contains out-of-range query id (expected 0..{})",
-                TOTAL_QUERIES - 1
-            ));
-        }
     }
 }
 
@@ -1223,23 +1091,23 @@ fn manifests_match(a: &ClickBenchRunManifest, b: &ClickBenchRunManifest) -> bool
 }
 
 /// Inputs grouped for fail-closed cross-artifact compatibility validation.
-pub struct CompatibilityInputs<'a> {
+pub(crate) struct CompatibilityInputs<'a> {
     /// Comparison stage enforcing reuse regime.
-    pub stage: ComparisonStage,
+    pub(crate) stage: ComparisonStage,
     /// Official candidate result.
-    pub candidate: &'a LoadedResult,
+    pub(crate) candidate: &'a LoadedResult,
     /// Frozen official control result.
-    pub control: &'a LoadedResult,
+    pub(crate) control: &'a LoadedResult,
     /// Optional matched confirmation candidate result.
-    pub confirm: Option<&'a LoadedResult>,
+    pub(crate) confirm: Option<&'a LoadedResult>,
     /// Stage-specific reference dataset.
-    pub reference: &'a LoadedReference,
+    pub(crate) reference: &'a LoadedReference,
     /// Optional work diagnostics artifact.
-    pub work: Option<&'a LoadedWorkArtifact>,
+    pub(crate) work: Option<&'a LoadedWorkArtifact>,
     /// Optional standalone allocations artifact.
-    pub allocations: Option<&'a LoadedAllocations>,
+    pub(crate) allocations: Option<&'a LoadedAllocations>,
     /// Optional hardware counter artifact.
-    pub hardware: Option<&'a LoadedHardware>,
+    pub(crate) hardware: Option<&'a LoadedHardware>,
 }
 
 /// Validates compatibility across all artifacts fail-closed for `inputs.stage`.
@@ -1247,7 +1115,7 @@ pub struct CompatibilityInputs<'a> {
 /// # Errors
 ///
 /// Returns an error listing every missing or incompatible provenance field.
-pub fn validate_compatibility(inputs: &CompatibilityInputs<'_>) -> Result<(), String> {
+pub(crate) fn validate_compatibility(inputs: &CompatibilityInputs<'_>) -> Result<(), String> {
     let mut errors = Vec::new();
     check_result_metadata(&mut errors, "candidate", inputs.candidate, inputs.stage);
     check_result_metadata(&mut errors, "control", inputs.control, inputs.stage);
@@ -1256,20 +1124,25 @@ pub fn validate_compatibility(inputs: &CompatibilityInputs<'_>) -> Result<(), St
     }
 
     if let Some(cm) = &inputs.candidate.manifest {
-        if let Some(km) = &inputs.control.manifest
-            && !manifests_match(cm, km)
-        {
-            errors.push("control manifest disagrees with candidate workload, resource limits, scope, runs, or query subset".to_owned());
+        for (role, other) in [
+            ("control", inputs.control.manifest.as_ref()),
+            (
+                "confirm-candidate",
+                inputs.confirm.and_then(|c| c.manifest.as_ref()),
+            ),
+        ] {
+            if let Some(om) = other
+                && !manifests_match(cm, om)
+            {
+                errors.push(format!("{role} manifest disagrees with candidate workload, resource limits, scope, runs, or query subset"));
+            }
         }
-        if let Some(cf) = inputs.confirm
-            && let Some(cfm) = &cf.manifest
+        if inputs
+            .confirm
+            .and_then(|c| c.manifest.as_ref())
+            .is_some_and(|cfm| cfm.run_id == cm.run_id)
         {
-            if !manifests_match(cm, cfm) {
-                errors.push("confirm-candidate manifest disagrees with candidate workload, resource limits, scope, runs, or query subset".to_owned());
-            }
-            if cfm.run_id == cm.run_id {
-                errors.push("confirm-candidate must be a distinct execution (run_id matches candidate; self-confirmation rejected)".to_owned());
-            }
+            errors.push("confirm-candidate must be a distinct execution (run_id matches candidate; self-confirmation rejected)".to_owned());
         }
         validate_provenance(
             &mut errors,
@@ -1284,50 +1157,23 @@ pub fn validate_compatibility(inputs: &CompatibilityInputs<'_>) -> Result<(), St
                 require_tuned: false,
             },
         );
-        if let Some(w) = inputs.work {
-            validate_provenance(
-                &mut errors,
-                &w.provenance,
-                w.provenance.reuse_regime,
-                inputs.stage,
-                cm,
-                EnvelopeCheck {
-                    label: "work",
-                    allowed_modes: &["diagnostics", "profile-cpu"],
+        let wp = inputs.work.map(|w| &w.provenance);
+        let ap = inputs.allocations.map(|a| &a.artifact.provenance);
+        let hp = inputs.hardware.map(|h| &h.provenance);
+        for (label, prov, allowed_modes) in [
+            ("work", wp, &["diagnostics", "profile-cpu"][..]),
+            ("allocations", ap, &["allocations"][..]),
+            ("hardware", hp, &["hardware"][..]),
+        ] {
+            if let Some(p) = prov {
+                let c = EnvelopeCheck {
+                    label,
+                    allowed_modes,
                     require_run_id: true,
                     require_tuned: true,
-                },
-            );
-        }
-        if let Some(a) = inputs.allocations {
-            validate_provenance(
-                &mut errors,
-                &a.artifact.provenance,
-                a.artifact.provenance.reuse_regime,
-                inputs.stage,
-                cm,
-                EnvelopeCheck {
-                    label: "allocations",
-                    allowed_modes: &["allocations"],
-                    require_run_id: true,
-                    require_tuned: true,
-                },
-            );
-        }
-        if let Some(h) = inputs.hardware {
-            validate_provenance(
-                &mut errors,
-                &h.provenance,
-                h.provenance.reuse_regime,
-                inputs.stage,
-                cm,
-                EnvelopeCheck {
-                    label: "hardware",
-                    allowed_modes: &["hardware"],
-                    require_run_id: true,
-                    require_tuned: true,
-                },
-            );
+                };
+                validate_provenance(&mut errors, p, p.reuse_regime, inputs.stage, cm, c);
+            }
         }
     }
 
@@ -1340,10 +1186,6 @@ pub fn validate_compatibility(inputs: &CompatibilityInputs<'_>) -> Result<(), St
             errors.join("\n  - ")
         ))
     }
-}
-
-fn fmt_opt_f64(value: Option<f64>, decimals: usize) -> String {
-    value.map_or_else(|| "-".to_owned(), |v| format!("{v:.decimals$}"))
 }
 
 fn fmt_gib_val(bytes: u64) -> String {
@@ -1362,7 +1204,8 @@ fn format_complete_sum_by_slot(
     let (mut total, mut complete_obs) = (0_u64, 0_usize);
     for slot in expected_slots {
         if let Some(rep) = slots.get(slot)
-            && rep.status == "complete"
+            && rep.request_succeeded
+            && rep.status == EvidenceStatus::Complete
             && let Some(v) = extract(&rep.counts)
         {
             total = total.saturating_add(v);
@@ -1376,6 +1219,78 @@ fn format_complete_sum_by_slot(
     } else {
         format!("incomplete ({complete_obs}/{})", expected_slots.len())
     }
+}
+
+/// Qualifies an official result query across all 3 repetitions, enforcing
+/// manifest outcomes and timing parity whenever a sidecar manifest is present.
+fn qualify_result_query(res: &LoadedResult, qid: usize) -> Result<QualifiedHotRep, String> {
+    let reps = res.doc.result.get(qid).map_or(&[][..], Vec::as_slice);
+    let q = select_qualified_hot_rep(reps)?;
+    if let Some(m) = &res.manifest {
+        for rep in 1..=3 {
+            let obs = reps[rep - 1].ok_or_else(|| format!("rep {rep} missing timing"))?;
+            m.find_repetition(qid, rep)?.verify_timing(obs)?;
+        }
+    }
+    Ok(q)
+}
+
+fn hw_note(r: &HardwareRepetitionRecord) -> String {
+    let st = match r.status {
+        HardwareStatus::Complete => "complete",
+        HardwareStatus::Unavailable => "unavailable",
+        HardwareStatus::Failed => "failed",
+    };
+    match r.reason.as_deref() {
+        Some(msg) if r.status != HardwareStatus::Complete => format!("{st}:{msg}"),
+        _ => st.to_owned(),
+    }
+}
+
+fn resolve_hw_row(
+    hw: &LoadedHardware,
+    qid: usize,
+) -> Result<(usize, &HardwareRepetitionRecord), String> {
+    let id = hw.provenance.run_id.as_deref();
+    let w = select_diagnostic_winner(
+        &hw.paired,
+        qid,
+        id,
+        |e| e.elapsed_secs,
+        "missing",
+        "incomplete-hw-reps",
+    );
+    match w {
+        Ok((k, e)) => Ok((k.repetition, &e.record)),
+        Err(reason) => {
+            let unp = || {
+                hw.unpaired
+                    .range((qid, 0)..=(qid, usize::MAX))
+                    .map(|(_, r)| r)
+            };
+            let bad = hw
+                .paired
+                .iter()
+                .filter_map(|(k, e)| (k.query_id == qid).then_some(&e.record))
+                .chain(unp())
+                .find(|r| r.status != HardwareStatus::Complete);
+            if reason == "missing" {
+                match bad.or_else(|| unp().next()) {
+                    Some(rec) => Err(format!("missing-rep-id/{}", hw_note(rec))),
+                    None => Err("missing".to_owned()),
+                }
+            } else {
+                Err(bad.map_or_else(|| reason.to_owned(), |r| format!("{reason}/{}", hw_note(r))))
+            }
+        }
+    }
+}
+
+fn latency_ms_to_ns(qid: usize, latency_ms: f64) -> Result<u64, String> {
+    let d = std::time::Duration::try_from_secs_f64(latency_ms / 1_000.0)
+        .map_err(|e| format!("reference Q{qid:02} unrepresentable latency {latency_ms} ms: {e}"))?;
+    u64::try_from(d.as_nanos())
+        .map_err(|_| format!("reference Q{qid:02} latency {latency_ms} ms overflows u64 ns"))
 }
 
 /// Renders a standalone ClickBench report from `path` with SHA-256 provenance
@@ -1424,7 +1339,7 @@ pub fn report_file(path: &Path) -> Result<String, String> {
     for qid in 0..TOTAL_QUERIES {
         let reps = loaded.doc.result.get(qid).map_or(&[][..], Vec::as_slice);
         let ms = |idx: usize| reps.get(idx).copied().flatten().map(|s| s * 1_000.0);
-        match select_qualified_hot_rep(reps) {
+        match qualify_result_query(&loaded, qid) {
             Ok(q) => {
                 qualified_count += 1;
                 hot_sum_ms += q.latency_ms;
@@ -1452,6 +1367,7 @@ pub fn report_file(path: &Path) -> Result<String, String> {
     Ok(out)
 }
 
+#[derive(Default)]
 struct QueryComparisonRow {
     query_id: usize,
     cold_ms: Option<f64>,
@@ -1481,18 +1397,19 @@ struct QueryComparisonRow {
 /// Returns an error if any artifact fails loading, checksums, provenance
 /// compatibility, or 3-repetition qualification.
 pub fn compare_clickbench(request: &CompareRequest) -> Result<String, String> {
+    let sha = &request.expected_sha256;
     let candidate = load_result(
         &request.candidate,
         request.candidate_manifest.as_deref(),
         request.candidate_regime,
-        request.expected_sha256.candidate.as_deref(),
+        sha.candidate.as_deref(),
         "candidate",
     )?;
     let control = load_result(
         &request.control,
         request.control_manifest.as_deref(),
         request.control_regime,
-        request.expected_sha256.control.as_deref(),
+        sha.control.as_deref(),
         "control",
     )?;
     let confirm = request
@@ -1503,7 +1420,7 @@ pub fn compare_clickbench(request: &CompareRequest) -> Result<String, String> {
                 p,
                 request.confirm_candidate_manifest.as_deref(),
                 request.confirm_candidate_regime,
-                request.expected_sha256.confirm_candidate.as_deref(),
+                sha.confirm_candidate.as_deref(),
                 "confirm-candidate",
             )
         })
@@ -1511,22 +1428,22 @@ pub fn compare_clickbench(request: &CompareRequest) -> Result<String, String> {
     let reference = load_reference(
         &request.reference,
         request.reference_regime,
-        request.expected_sha256.reference.as_deref(),
+        sha.reference.as_deref(),
     )?;
     let work = request
         .work
         .as_deref()
-        .map(|p| load_work_artifact(p, request.expected_sha256.work.as_deref()))
+        .map(|p| load_work_artifact(p, sha.work.as_deref()))
         .transpose()?;
     let allocations = request
         .allocations
         .as_deref()
-        .map(|p| load_allocations_artifact(p, request.expected_sha256.allocations.as_deref()))
+        .map(|p| load_allocations_artifact(p, sha.allocations.as_deref()))
         .transpose()?;
     let hardware = request
         .hardware
         .as_deref()
-        .map(|p| load_hardware(p, request.expected_sha256.hardware.as_deref()))
+        .map(|p| load_hardware(p, sha.hardware.as_deref()))
         .transpose()?;
 
     validate_compatibility(&CompatibilityInputs {
@@ -1548,79 +1465,64 @@ pub fn compare_clickbench(request: &CompareRequest) -> Result<String, String> {
             || (0..TOTAL_QUERIES).collect(),
             |qs| qs.iter().copied().collect(),
         );
-    if expected_queries.is_empty() || expected_queries.iter().any(|&q| q >= TOTAL_QUERIES) {
-        return Err("ClickBench comparison query subset is empty or out of range".to_owned());
-    }
 
+    let alloc_cell = allocations.as_ref().map_or("-", |a| {
+        match a
+            .artifact
+            .memory_families
+            .exact_requested_allocations
+            .effective_status(a.artifact.allocation_window.as_ref())
+        {
+            EvidenceStatus::Complete => "proc-wide",
+            EvidenceStatus::Partial => "partial/invalid",
+            EvidenceStatus::Unavailable | EvidenceStatus::NotApplicable => "unavailable",
+        }
+    });
     let mut rows = Vec::with_capacity(TOTAL_QUERIES);
     let mut qualification_errors = Vec::new();
     for qid in 0..TOTAL_QUERIES {
         if !expected_queries.contains(&qid) {
             rows.push(QueryComparisonRow {
                 query_id: qid,
-                cold_ms: None,
-                hot_ms: None,
-                ref_ms: None,
-                delta_ms: None,
-                delta_pct: None,
-                ins_ratio: None,
-                cm_ratio: None,
-                bic: None,
-                ref_c: None,
-                ipc: None,
-                ins_per_row: None,
                 work_cell: "-".to_owned(),
                 alloc_cell: "-".to_owned(),
                 evidence: "not-in-subset".to_owned(),
-                spread_ms: None,
-                status: RegressionStatus::Unavailable,
+                ..Default::default()
             });
             continue;
         }
-        let cand_q = match select_qualified_hot_rep(
-            candidate.doc.result.get(qid).map_or(&[][..], Vec::as_slice),
-        ) {
-            Ok(q) => q,
-            Err(e) => {
-                qualification_errors.push(format!("candidate Q{qid:02}: {e}"));
-                continue;
-            }
+        let q_res = |label: &str, r: &LoadedResult| {
+            qualify_result_query(r, qid).map_err(|e| format!("{label} Q{qid:02}: {e}"))
         };
-        let ctrl_q = match select_qualified_hot_rep(
-            control.doc.result.get(qid).map_or(&[][..], Vec::as_slice),
-        ) {
-            Ok(q) => q,
-            Err(e) => {
-                qualification_errors.push(format!("control Q{qid:02}: {e}"));
-                continue;
-            }
-        };
-        let Some(ref_entry) = reference.queries.get(&qid) else {
-            qualification_errors.push(format!("reference Q{qid:02}: missing query entry"));
-            continue;
-        };
-        let ref_q = match qualify_reference_entry(ref_entry) {
-            Ok(q) => q,
-            Err(e) => {
-                qualification_errors.push(format!("reference Q{qid:02}: {e}"));
-                continue;
-            }
-        };
-        let confirm_delta = match &confirm {
-            Some(cf) => match select_qualified_hot_rep(
-                cf.doc.result.get(qid).map_or(&[][..], Vec::as_slice),
-            ) {
-                Ok(cf_q) => {
-                    let cd = cf_q.latency_ms - ctrl_q.latency_ms;
-                    let cp = (ctrl_q.latency_ms > 0.0).then(|| cd / ctrl_q.latency_ms * 100.0);
-                    Some((cd, cp, cf_q.spread_ms))
+        let qual = (|| -> Result<_, String> {
+            let (cand_q, ctrl_q) = (q_res("candidate", &candidate)?, q_res("control", &control)?);
+            let ref_e = reference
+                .queries
+                .get(&qid)
+                .ok_or_else(|| format!("reference Q{qid:02}: missing query entry"))?;
+            let ref_q =
+                qualify_reference_entry(ref_e).map_err(|e| format!("reference Q{qid:02}: {e}"))?;
+            let ref_ns = latency_ms_to_ns(qid, ref_q.latency_ms)?;
+            let conf = match &confirm {
+                Some(cf) => {
+                    let q = q_res("confirm-candidate", cf)?;
+                    let cd = q.latency_ms - ctrl_q.latency_ms;
+                    Some((
+                        cd,
+                        (ctrl_q.latency_ms > 0.0).then(|| cd / ctrl_q.latency_ms * 100.0),
+                        q.spread_ms,
+                    ))
                 }
-                Err(e) => {
-                    qualification_errors.push(format!("confirm-candidate Q{qid:02}: {e}"));
-                    continue;
-                }
-            },
-            None => None,
+                None => None,
+            };
+            Ok((cand_q, ctrl_q, ref_e, ref_q, ref_ns, conf))
+        })();
+        let (cand_q, ctrl_q, ref_entry, ref_q, ref_ns, confirm_delta) = match qual {
+            Ok(v) => v,
+            Err(e) => {
+                qualification_errors.push(e);
+                continue;
+            }
         };
 
         let delta_ms = cand_q.latency_ms - ctrl_q.latency_ms;
@@ -1632,24 +1534,10 @@ pub fn compare_clickbench(request: &CompareRequest) -> Result<String, String> {
             "timing=cand-r{}/ctrl-r{}",
             cand_q.repetition, ctrl_q.repetition
         )];
-        let hw_entry = match hardware.as_ref().map(|hw| {
-            let empty = if hw.unpaired_queries.contains(&qid) {
-                "missing-rep-id"
-            } else {
-                "missing"
-            };
-            select_diagnostic_winner(
-                &hw.paired,
-                qid,
-                hw.provenance.run_id.as_deref(),
-                |e| e.wall_ms.map(|ms| ms / 1_000.0),
-                empty,
-                "incomplete-hw-reps",
-            )
-        }) {
-            Some(Ok((k, e))) => {
-                evidence.push(format!("hw=own-winner(r{})", k.repetition));
-                Some(e)
+        let hw_entry = match hardware.as_ref().map(|hw| resolve_hw_row(hw, qid)) {
+            Some(Ok((rep, rec))) => {
+                evidence.push(format!("hw=own-winner(r{rep})"));
+                Some(rec)
             }
             Some(Err(reason)) => {
                 evidence.push(format!("hw=unavailable({reason})"));
@@ -1672,7 +1560,11 @@ pub fn compare_clickbench(request: &CompareRequest) -> Result<String, String> {
             )
         }) {
             Some(Ok((k, w))) => {
-                evidence.push(format!("work={}/own-winner(r{})", w.status, k.repetition));
+                evidence.push(format!(
+                    "work={}/own-winner(r{})",
+                    w.status.as_str(),
+                    k.repetition
+                ));
                 format!(
                     "sc={} f={} b={}",
                     fmt_opt_u64(w.counts.scans_built),
@@ -1687,39 +1579,23 @@ pub fn compare_clickbench(request: &CompareRequest) -> Result<String, String> {
             None => "-".to_owned(),
         };
 
-        let alloc_cell = allocations.as_ref().map_or_else(
-            || "-".to_owned(),
-            |a| {
-                if a.artifact
-                    .memory_families
-                    .exact_requested_allocations
-                    .requested_bytes
-                    .is_some()
-                {
-                    "proc-wide".to_owned()
-                } else {
-                    "unavailable".to_owned()
-                }
-            },
-        );
-
-        let bic = hw_entry.and_then(|h| h.cache_misses);
-        let ref_c = ref_entry.cache_misses;
-        let ins_ratio = match (
-            hw_entry.and_then(|h| h.instructions),
-            ref_entry.instructions,
-        ) {
-            (Some(ci), Some(ri)) if ri > 0 => Some(ci as f64 / ri as f64),
-            _ => None,
-        };
-        let cm_ratio = match (bic, ref_c) {
-            (Some(bc), Some(rc)) if rc > 0 => Some(bc as f64 / rc as f64),
-            _ => None,
-        };
-        let ins_per_row = hw_entry.and_then(|h| match (h.instructions, h.rows) {
-            (Some(ins), Some(r)) if r > 0 => Some(ins as f64 / r as f64),
-            _ => None,
+        let derived = hw_entry.map(|h| {
+            DerivedHardwareMetrics::compute(&h.counters, h.wall_ns, h.matching_physical_input_rows)
         });
+        let matched = ref_entry.counter_repetition == Some(ref_q.repetition);
+        if !matched && (ref_entry.instructions.is_some() || ref_entry.cache_misses.is_some()) {
+            evidence.push("ref-hw=unmatched-rep".to_owned());
+        }
+        let ratios = hw_entry.filter(|_| matched).map(|h| {
+            let ref_d = HardwareCounterDelta {
+                instructions: ref_entry.instructions,
+                cache_misses: ref_entry.cache_misses,
+                ..Default::default()
+            };
+            HardwareComparisonRatios::compute(&h.counters, h.wall_ns, &ref_d, ref_ns)
+        });
+        let bic = hw_entry.and_then(|h| h.counters.cache_misses);
+        let ref_c = ref_entry.cache_misses;
 
         rows.push(QueryComparisonRow {
             query_id: qid,
@@ -1728,14 +1604,14 @@ pub fn compare_clickbench(request: &CompareRequest) -> Result<String, String> {
             ref_ms: Some(ref_q.latency_ms),
             delta_ms: Some(delta_ms),
             delta_pct,
-            ins_ratio,
-            cm_ratio,
+            ins_ratio: ratios.as_ref().and_then(|r| r.ins_ratio),
+            cm_ratio: ratios.as_ref().and_then(|r| r.cm_ratio),
             bic,
             ref_c,
-            ipc: hw_entry.and_then(|h| h.ipc),
-            ins_per_row,
+            ipc: derived.as_ref().and_then(|d| d.ipc),
+            ins_per_row: derived.as_ref().and_then(|d| d.instructions_per_row),
             work_cell,
-            alloc_cell,
+            alloc_cell: alloc_cell.to_owned(),
             evidence: evidence.join("; "),
             spread_ms: Some(spread_ms),
             status,
@@ -1903,21 +1779,17 @@ fn render_comparison_markdown(ctx: &ComparisonRenderContext<'_>) -> String {
                     duplicate_slots += 1;
                 }
             }
+            let sum = |f: fn(&WorkCounts) -> Option<u64>| {
+                format_complete_sum_by_slot(&by_slot, &expected_slots, duplicate_slots, f)
+            };
             let _ = writeln!(
                 out,
-                "| {label} | {}/{} | {} | {} | {} | {} |",
+                "| {label} | {}/{} | {} | {} | {} | 0 |",
                 by_slot.len(),
                 expected_slots.len(),
-                format_complete_sum_by_slot(&by_slot, &expected_slots, duplicate_slots, |c| {
-                    c.segments_scanned
-                }),
-                format_complete_sum_by_slot(&by_slot, &expected_slots, duplicate_slots, |c| {
-                    c.hashes_computed
-                }),
-                format_complete_sum_by_slot(&by_slot, &expected_slots, duplicate_slots, |c| {
-                    c.dict_slices_materialized
-                }),
-                w.unpaired_count,
+                sum(|c| c.segments_scanned),
+                sum(|c| c.hashes_computed),
+                sum(|c| c.dict_slices_materialized),
             );
         }
     } else {
@@ -1935,35 +1807,30 @@ fn render_comparison_markdown(ctx: &ComparisonRenderContext<'_>) -> String {
     let _ = writeln!(out, "\n## Allocation Accounting\n");
     let _ = writeln!(out, "| Metric | Value | Status |");
     let _ = writeln!(out, "|---|---:|---|");
-    if let Some(f3) = fam.map(|m| &m.exact_requested_allocations) {
-        let st = f3.status.as_str();
-        let _ = writeln!(
-            out,
-            "| Successful calls (process-wide) | {} | {st} |",
-            fmt_opt_u64(f3.successful_calls)
+    if let Some(alloc) = ctx.allocations {
+        let f3 = &alloc.artifact.memory_families.exact_requested_allocations;
+        let st = f3
+            .effective_status(alloc.artifact.allocation_window.as_ref())
+            .as_str();
+        let yn = |b: Option<bool>| b.map_or("-", |v| if v { "true" } else { "false" });
+        let (calls, req_b) = (
+            fmt_opt_u64(f3.successful_calls),
+            fmt_bytes_opt(f3.requested_bytes),
         );
-        let _ = writeln!(
-            out,
-            "| Requested bytes (process-wide) | {} | {st} |",
-            fmt_bytes_opt(f3.requested_bytes)
+        let (live_b, peak_b) = (
+            fmt_bytes_opt(f3.live_balance_bytes),
+            fmt_bytes_opt(f3.peak_live_bytes),
         );
-        let _ = writeln!(
-            out,
-            "| Live balance | {} | {st} |",
-            fmt_bytes_opt(f3.live_balance_bytes)
-        );
-        let _ = writeln!(
-            out,
-            "| Peak live | {} | {st} |",
-            fmt_bytes_opt(f3.peak_live_bytes)
-        );
-        let _ = writeln!(
-            out,
-            "| Valid / Overflow | {} / {} | {st} |",
-            f3.valid.map_or("-", |v| if v { "true" } else { "false" }),
-            f3.overflow
-                .map_or("-", |v| if v { "true" } else { "false" }),
-        );
+        let vo = format!("{} / {}", yn(f3.valid), yn(f3.overflow));
+        for (name, val) in [
+            ("Successful calls (process-wide)", calls),
+            ("Requested bytes (process-wide)", req_b),
+            ("Live balance", live_b),
+            ("Peak live", peak_b),
+            ("Valid / Overflow", vo),
+        ] {
+            let _ = writeln!(out, "| {name} | {val} | {st} |");
+        }
     } else {
         let _ = writeln!(
             out,

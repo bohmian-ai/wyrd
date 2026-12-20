@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use super::work_diagnostics::fmt_opt_u64;
+use super::work_diagnostics::{fmt_opt_f64, fmt_opt_u64};
 
 /// Schema version for `hardware_counters.json`.
 pub(crate) const HARDWARE_COUNTERS_SCHEMA_VERSION: u32 = 1;
@@ -73,19 +73,20 @@ const POLL_STEP: Duration = Duration::from_millis(5);
 const UNMULTIPLEXED_PCNT_FLOOR: f64 = 99.99;
 
 /// Availability status for a hardware diagnostic session or repetition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HardwareStatus {
     /// All required events were reconstructed cleanly for the window.
     Complete,
     /// `perf` or required events were unavailable on this host.
+    #[default]
     Unavailable,
     /// Collector failed, exited, timed out, cancelled, or emitted invalid output.
     Failed,
 }
 
 /// Host `perf` binary and event-support capabilities probed for one session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct HardwareCapabilities {
     /// Whether `perf` was found and supports the required event set.
     pub(crate) available: bool,
@@ -408,7 +409,7 @@ impl EmptyWindowCalibration {
 }
 
 /// Hardware counter record for one query repetition.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct HardwareRepetitionRecord {
     /// Monotonic zero-based invocation sequence number within this session.
     pub(crate) seq: usize,
@@ -454,7 +455,7 @@ pub(crate) struct HardwareRepetitionRecord {
 }
 
 /// Complete `hardware_counters.json` artifact emitted for a `--hardware` run.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct HardwareCountersReport {
     /// Artifact schema version.
     pub(crate) schema_version: u32,
@@ -2037,21 +2038,24 @@ fn run_empty_window_calibration(
     })
 }
 
+/// Standard filename for the hardware counter artifact written under `profiles/`.
+pub(crate) const HARDWARE_COUNTERS_FILENAME: &str = "hardware_counters.json";
+
 /// Writes `hardware_counters.json` into `profiles_dir`.
 ///
 /// # Errors
 ///
 /// Returns an error if the directory cannot be created or JSON serialization or
 /// file write fails.
-pub(super) fn write_hardware_counters_json(
+pub(crate) fn write_hardware_counters_json(
     profiles_dir: &Path,
     report: &HardwareCountersReport,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(profiles_dir)
         .map_err(|err| format!("create profiles dir {}: {err}", profiles_dir.display()))?;
-    let path = profiles_dir.join("hardware_counters.json");
+    let path = profiles_dir.join(HARDWARE_COUNTERS_FILENAME);
     let json = serde_json::to_string_pretty(report)
-        .map_err(|err| format!("serialize hardware_counters.json: {err}"))?;
+        .map_err(|err| format!("serialize {HARDWARE_COUNTERS_FILENAME}: {err}"))?;
     fs::write(&path, json).map_err(|err| format!("write {}: {err}", path.display()))?;
     Ok(path)
 }
@@ -2125,7 +2129,6 @@ pub(crate) fn render_hardware_markdown(report: &HardwareCountersReport) -> Strin
     );
 
     for rep in &report.repetitions {
-        let f = |v: Option<f64>, d: usize| v.map_or_else(|| "-".to_owned(), |x| format!("{x:.d$}"));
         let pct =
             |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |x| format!("{:.2}%", x * 100.0));
         let mut flags = Vec::new();
@@ -2151,10 +2154,10 @@ pub(crate) fn render_hardware_markdown(report: &HardwareCountersReport) -> Strin
             rep.wall_ns as f64 / 1_000_000.0,
             fmt_opt_u64(rep.counters.cycles),
             fmt_opt_u64(rep.counters.instructions),
-            f(rep.derived.ipc, 2),
+            fmt_opt_f64(rep.derived.ipc, 2),
             pct(rep.derived.branch_miss_rate),
             pct(rep.derived.cache_miss_rate),
-            f(rep.derived.effective_cores, 2),
+            fmt_opt_f64(rep.derived.effective_cores, 2),
             fmt_opt_u64(rep.counters.llc_loads),
             fmt_opt_u64(rep.counters.llc_load_misses),
             rep.boundary_uncertainty_pct
@@ -2169,15 +2172,14 @@ pub(crate) fn render_hardware_markdown(report: &HardwareCountersReport) -> Strin
         let _ = writeln!(out, "|---|---:|---:|---:|---:|");
         for rep in &report.repetitions {
             if let Some(cmp) = &rep.comparison {
-                let f = |v: Option<f64>| v.map_or_else(|| "-".to_owned(), |x| format!("{x:.2}"));
                 let _ = writeln!(
                     out,
                     "| {} | {} | {} | {} | {} |",
                     rep.repetition_id,
-                    f(cmp.ins_ratio),
-                    f(cmp.cm_ratio),
-                    f(cmp.candidate_effective_cores),
-                    f(cmp.ref_effective_cores),
+                    fmt_opt_f64(cmp.ins_ratio, 2),
+                    fmt_opt_f64(cmp.cm_ratio, 2),
+                    fmt_opt_f64(cmp.candidate_effective_cores, 2),
+                    fmt_opt_f64(cmp.ref_effective_cores, 2),
                 );
             }
         }

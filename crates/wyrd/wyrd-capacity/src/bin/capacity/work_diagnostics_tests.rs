@@ -1625,53 +1625,30 @@ fn cold_warm_separation_and_rep2_tie_breaking() {
     assert_eq!(compute_median(&[]), None);
     assert_eq!(compute_mean(&[]), None);
 
+    let rep = |run_idx, trace_id: &str, c, source_provenance| RepetitionWorkEvidence {
+        query_id: 7,
+        run_idx,
+        trace_id: Some(trace_id.to_owned()),
+        status: EvidenceStatus::Complete,
+        counts: phase3_counts(c),
+        source_provenance,
+        ..RepetitionWorkEvidence::default()
+    };
     let report = WorkDiagnosticsReport {
         schema_version: 1,
-        unmatched_profile_records: 0,
         source_provenance: Some("server.log".to_owned()),
-        execution_provenance: None,
         repetitions: vec![
-            RepetitionWorkEvidence {
-                query_id: 7,
-                run_idx: 0,
-                trace_id: Some("t0".to_owned()),
-                status: EvidenceStatus::Complete,
-                terminal_outcome: None,
-                counts: phase3_counts([99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-                reason: None,
-                source_provenance: Some("cold.log".to_owned()),
-            },
-            RepetitionWorkEvidence {
-                query_id: 7,
-                run_idx: 1,
-                trace_id: Some("t1".to_owned()),
-                status: EvidenceStatus::Complete,
-                terminal_outcome: None,
-                counts: phase3_counts([22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-                reason: None,
-                source_provenance: None,
-            },
-            RepetitionWorkEvidence {
-                query_id: 7,
-                run_idx: 2,
-                trace_id: Some("t2".to_owned()),
-                status: EvidenceStatus::Complete,
-                terminal_outcome: None,
-                counts: phase3_counts([33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-                reason: None,
-                source_provenance: None,
-            },
-            RepetitionWorkEvidence {
-                query_id: 7,
-                run_idx: 3,
-                trace_id: Some("t3".to_owned()),
-                status: EvidenceStatus::Complete,
-                terminal_outcome: None,
-                counts: phase3_counts([44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
-                reason: None,
-                source_provenance: None,
-            },
+            rep(
+                0,
+                "t0",
+                [99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                Some("cold.log".to_owned()),
+            ),
+            rep(1, "t1", [22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], None),
+            rep(2, "t2", [33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], None),
+            rep(3, "t3", [44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], None),
         ],
+        ..WorkDiagnosticsReport::default()
     };
     let timings = [query_timing(
         7,
@@ -1835,10 +1812,8 @@ fn four_memory_families_are_independent_and_honest() {
 
     let diag = WorkDiagnosticsReport {
         schema_version: 2,
-        repetitions: Vec::new(),
-        unmatched_profile_records: 0,
         source_provenance: Some("server.log".to_owned()),
-        execution_provenance: None,
+        ..WorkDiagnosticsReport::default()
     };
     let wm = build_work_and_memory_report(
         &[],
@@ -2058,63 +2033,29 @@ fn computes_work_deltas_and_parses_control_flag() {
             dataset_rows: Some(1_000),
             commit: Some(commit.to_owned()),
             dirty: Some(false),
+            ..Default::default()
         })
+    };
+    let make_rep = |run_idx, counts| RepetitionWorkEvidence {
+        query_id: 0,
+        run_idx,
+        status: EvidenceStatus::Complete,
+        counts,
+        ..RepetitionWorkEvidence::default()
     };
     let control = WorkDiagnosticsReport {
         schema_version: 2,
-        unmatched_profile_records: 0,
         source_provenance: Some("control.json".to_owned()),
         execution_provenance: matching_prov("ctrl-sha"),
-        repetitions: vec![
-            RepetitionWorkEvidence {
-                query_id: 0,
-                run_idx: 0,
-                trace_id: None,
-                status: EvidenceStatus::Complete,
-                terminal_outcome: None,
-                counts: ctrl_counts.clone(),
-                reason: None,
-                source_provenance: None,
-            },
-            RepetitionWorkEvidence {
-                query_id: 0,
-                run_idx: 1,
-                trace_id: None,
-                status: EvidenceStatus::Complete,
-                terminal_outcome: None,
-                counts: ctrl_counts,
-                reason: None,
-                source_provenance: None,
-            },
-        ],
+        repetitions: vec![make_rep(0, ctrl_counts.clone()), make_rep(1, ctrl_counts)],
+        ..WorkDiagnosticsReport::default()
     };
     let candidate = WorkDiagnosticsReport {
         schema_version: 2,
-        unmatched_profile_records: 0,
         source_provenance: Some("candidate.json".to_owned()),
         execution_provenance: matching_prov("cand-sha"),
-        repetitions: vec![
-            RepetitionWorkEvidence {
-                query_id: 0,
-                run_idx: 0,
-                trace_id: None,
-                status: EvidenceStatus::Complete,
-                terminal_outcome: None,
-                counts: cand_counts.clone(),
-                reason: None,
-                source_provenance: None,
-            },
-            RepetitionWorkEvidence {
-                query_id: 0,
-                run_idx: 1,
-                trace_id: None,
-                status: EvidenceStatus::Complete,
-                terminal_outcome: None,
-                counts: cand_counts,
-                reason: None,
-                source_provenance: None,
-            },
-        ],
+        repetitions: vec![make_rep(0, cand_counts.clone()), make_rep(1, cand_counts)],
+        ..WorkDiagnosticsReport::default()
     };
     let timings = [query_timing(0, "SELECT 0", vec![Some(0.020), Some(0.005)])];
     let deltas = compute_work_deltas(
@@ -2257,10 +2198,7 @@ fn runtime_evidence_populates_four_memory_families_and_verifies_shutdown_zero() 
     };
     let diag = WorkDiagnosticsReport {
         schema_version: 2,
-        repetitions: Vec::new(),
-        unmatched_profile_records: 0,
-        source_provenance: None,
-        execution_provenance: None,
+        ..WorkDiagnosticsReport::default()
     };
     let clean_log = r#"{"fields":{"message":"Oracle shutdown settlement released every byte","remaining_bytes":0,"allocator_committed_bytes":256,"root_reserved_bytes":0}}"#;
     let mem = FourMemoryFamiliesReport::from_runtime_evidence(
@@ -2352,42 +2290,34 @@ fn control_deltas_enforce_provenance_and_reject_all_failed_warm() {
         tuned,
         capture_mode: "diagnostics".to_owned(),
         dataset_rows: Some(1_000),
-        commit: None,
-        dirty: None,
+        ..ExecutionProvenance::default()
     };
     let make_report = |prov: Option<ExecutionProvenance>| WorkDiagnosticsReport {
         schema_version: 2,
-        unmatched_profile_records: 0,
-        source_provenance: None,
         execution_provenance: prov,
         repetitions: vec![
             RepetitionWorkEvidence {
                 query_id: 0,
                 run_idx: 0,
-                trace_id: None,
                 status: EvidenceStatus::Complete,
-                terminal_outcome: None,
                 counts: WorkCounts {
                     scans_built: Some(2),
                     ..Default::default()
                 },
-                reason: None,
-                source_provenance: None,
+                ..RepetitionWorkEvidence::default()
             },
             RepetitionWorkEvidence {
                 query_id: 0,
                 run_idx: 1,
-                trace_id: None,
                 status: EvidenceStatus::Complete,
-                terminal_outcome: None,
                 counts: WorkCounts {
                     scans_built: Some(1),
                     ..Default::default()
                 },
-                reason: None,
-                source_provenance: None,
+                ..RepetitionWorkEvidence::default()
             },
         ],
+        ..WorkDiagnosticsReport::default()
     };
 
     let ok_timings = [query_timing(
@@ -2497,4 +2427,40 @@ fn terminal_outcome_preserved_across_json_text_unavailable_and_merge() {
         report.repetitions[2].terminal_outcome,
         Some(TerminalOutcome::Failed)
     );
+}
+
+#[test]
+fn work_diagnostics_projects_manifest_identity_once_and_rejects_combined_report() {
+    use super::modes::ClickBenchRunManifest;
+    use super::work_diagnostics::{parse_work_diagnostics_bytes, write_work_diagnostics_json};
+
+    let t0 = "11112222333344445555666677778888";
+    let line = fill_mandatory(
+        &format!(
+            "INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={t0} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=2"
+        ),
+        "",
+    );
+    let mut report = collect_report(&[(0, 0, t0)], &[line]);
+    let manifest: ClickBenchRunManifest = serde_json::from_value(serde_json::json!({
+        "schema_version": 1, "run_id": "diag-typed-1", "commit": "abc1234", "dirty": false,
+        "workload": "hits-f100-r3-default-all", "mode": "diagnostics", "official_latency_eligible": false,
+        "reuse_regime": "disabled", "files": 100, "runs": 3, "execution_scope": "full",
+        "tuned": false, "server_vcpus": 16, "server_memory_gib": 32, "result_sha256": "0".repeat(64),
+        "repetitions": [{ "query_id": 0, "repetition": 1, "trace_id": t0, "elapsed_secs": 0.025 }]
+    }))
+    .expect("manifest");
+    report
+        .apply_manifest_identity(&manifest, Some(99))
+        .expect("apply");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_work_diagnostics_json(dir.path(), &report).expect("write");
+    let parsed =
+        parse_work_diagnostics_bytes(&std::fs::read(&path).expect("read"), "t").expect("parse");
+    assert_eq!(parsed.run_id.as_deref(), Some("diag-typed-1"));
+    assert_eq!(parsed.repetitions[0].repetition, Some(1));
+    assert_eq!(parsed.repetitions[0].elapsed_secs, Some(0.025));
+    let combined = br#"{"schema_version":1,"provenance":{},"completeness":{},"cold":{},"warm":{},"memory_families":{}}"#;
+    let err = parse_work_diagnostics_bytes(combined, "wm.json").expect_err("combined rejected");
+    assert!(err.contains("work_diagnostics.json"), "{err}");
 }

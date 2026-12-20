@@ -333,6 +333,21 @@ pub fn file_sha256_hex(path: &Path) -> Result<String, String> {
     Ok(sha256_hex(&bytes))
 }
 
+/// Verifies `actual` lowercase hex SHA-256 digest against `expected` when supplied.
+///
+/// # Errors
+///
+/// Returns an error when `expected` is `Some` and differs from `actual`.
+pub fn verify_sha256_hex(label: &str, actual: &str, expected: Option<&str>) -> Result<(), String> {
+    let Some(exp) = expected else {
+        return Ok(());
+    };
+    let norm = exp.trim().to_ascii_lowercase();
+    (actual == norm)
+        .then_some(())
+        .ok_or_else(|| format!("{label} SHA-256 mismatch: expected {norm}, got {actual}"))
+}
+
 /// Per-repetition execution identity and outcome stored inside
 /// [`ClickBenchRunManifest`] for exact `(run_id, query_id, repetition, trace_id)`
 /// pairing without changing the official `result.json` schema.
@@ -357,9 +372,64 @@ pub struct RepetitionManifestEntry {
     pub error: Option<String>,
 }
 
+impl RepetitionManifestEntry {
+    /// Validates slot bounds, trace non-emptiness, and outcome consistency.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid bounds, empty `trace_id`, or inconsistent `elapsed_secs`.
+    pub fn validate(&self, total_queries: usize, max_runs: usize) -> Result<(), String> {
+        let (q, r) = (self.query_id, self.repetition);
+        if q >= total_queries || r == 0 || (max_runs > 0 && r > max_runs) {
+            return Err(format!("manifest slot Q{q:02} rep {r} out of range"));
+        }
+        if self
+            .trace_id
+            .as_deref()
+            .is_some_and(|t| t.trim().is_empty())
+        {
+            return Err(format!("manifest Q{q:02} rep {r} has empty trace_id"));
+        }
+        let bad = |s: f64| !s.is_finite() || s < 0.0 || self.cancelled || self.error.is_some();
+        if self.elapsed_secs.is_some_and(bad) {
+            return Err(format!(
+                "manifest Q{q:02} rep {r} inconsistent elapsed_secs"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns finite non-negative elapsed seconds only when the request succeeded.
+    #[must_use]
+    pub fn qualified_elapsed_secs(&self) -> Option<f64> {
+        (!self.cancelled && self.error.is_none())
+            .then_some(self.elapsed_secs)
+            .flatten()
+            .filter(|s| s.is_finite() && *s >= 0.0)
+    }
+
+    /// Verifies `observed_secs` matches this entry's qualified elapsed latency.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the slot is failed/cancelled/untimed or timing disagrees.
+    pub fn verify_timing(&self, observed_secs: f64) -> Result<f64, String> {
+        let (q, r) = (self.query_id, self.repetition);
+        let exp = self.qualified_elapsed_secs().ok_or_else(|| {
+            format!("Q{q:02} rep {r} supplies timing for failed/cancelled/untimed manifest slot")
+        })?;
+        if !observed_secs.is_finite() || observed_secs < 0.0 || (observed_secs - exp).abs() > 1e-6 {
+            return Err(format!(
+                "timing mismatch Q{q:02} rep {r}: {observed_secs:.6}s != {exp:.6}s"
+            ));
+        }
+        Ok(exp)
+    }
+}
+
 /// Sidecar manifest recording run identity, exclusive measurement mode, reuse
 /// regime, workload scope, result checksum, and per-repetition trace identity.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClickBenchRunManifest {
     /// Schema version ([`RUN_MANIFEST_SCHEMA_VERSION`]).
     pub schema_version: u32,
@@ -398,6 +468,139 @@ pub struct ClickBenchRunManifest {
     /// Per-repetition execution identity and status records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repetitions: Vec<RepetitionManifestEntry>,
+}
+
+impl ClickBenchRunManifest {
+    /// Projects shared artifact provenance once from this manifest.
+    #[must_use]
+    pub fn artifact_provenance(&self) -> ClickBenchArtifactProvenance {
+        ClickBenchArtifactProvenance {
+            workload: Some("clickbench".to_owned()),
+            run_id: Some(self.run_id.clone()),
+            mode: Some(self.mode.slug().to_owned()),
+            reuse_regime: self.reuse_regime,
+            files: Some(self.files),
+            runs: Some(self.runs),
+            queries: self.queries.clone(),
+            execution_scope: Some(self.execution_scope.clone()),
+            tuned: Some(self.tuned),
+            server_vcpus: Some(self.server_vcpus),
+            server_memory_gib: Some(self.server_memory_gib),
+            commit: Some(self.commit.clone()),
+            dirty: Some(self.dirty),
+            sha256: None,
+        }
+    }
+
+    /// Converts a zero-based `run_idx` into a checked one-based repetition
+    /// number within `1..=self.runs`, rejecting overflow without panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `run_idx` overflows or exceeds `self.runs`.
+    pub fn repetition_from_run_idx(&self, q: usize, run_idx: usize) -> Result<usize, String> {
+        run_idx
+            .checked_add(1)
+            .filter(|&r| r <= self.runs)
+            .ok_or_else(|| format!("invalid run_idx {run_idx} for Q{q:02} (runs={})", self.runs))
+    }
+
+    /// Validates schema version, run identity, workload slug, query subset,
+    /// duplicate slots, bounds, and outcome consistency.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if schema version, identity, workload, query subset,
+    /// or any repetition entry is invalid or duplicated.
+    pub fn validate(&self, total_queries: usize) -> Result<(), String> {
+        let id = &self.run_id;
+        let (v, wl) = (self.schema_version, &self.workload);
+        if v != RUN_MANIFEST_SCHEMA_VERSION {
+            return Err(format!("unsupported manifest schema_version {v}"));
+        }
+        if id.trim().is_empty() || self.runs == 0 {
+            return Err("run manifest missing non-empty run_id or runs=0".to_owned());
+        }
+        let exp_wl = workload_slug(self.files, self.runs, self.tuned, self.queries.as_deref());
+        if *wl != exp_wl {
+            return Err(format!("manifest '{id}' workload '{wl}' != '{exp_wl}'"));
+        }
+        let mut allowed_q = None;
+        if let Some(qs) = &self.queries {
+            let mut qset = std::collections::BTreeSet::new();
+            if qs.is_empty() || qs.iter().any(|&q| q >= total_queries || !qset.insert(q)) {
+                return Err(format!(
+                    "manifest '{id}' has invalid or duplicate query subset"
+                ));
+            }
+            allowed_q = Some(qset);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for e in &self.repetitions {
+            let (q, r) = (e.query_id, e.repetition);
+            e.validate(total_queries, self.runs)?;
+            if allowed_q.as_ref().is_some_and(|s| !s.contains(&q)) {
+                return Err(format!("manifest '{id}' slot Q{q:02} outside query subset"));
+            }
+            if !seen.insert((q, r)) {
+                return Err(format!(
+                    "manifest '{id}' has duplicate slot Q{q:02} rep {r}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks up the entry for `(query_id, repetition)` on a validated manifest.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slot is absent.
+    pub fn find_repetition(
+        &self,
+        q: usize,
+        rep: usize,
+    ) -> Result<&RepetitionManifestEntry, String> {
+        self.repetitions
+            .iter()
+            .find(|e| (e.query_id, e.repetition) == (q, rep))
+            .ok_or_else(|| format!("manifest '{}' missing slot Q{q:02} rep {rep}", self.run_id))
+    }
+
+    /// Resolves `(q, rep, trace_id)` returning `(trace_id, qualified_elapsed_secs)`
+    /// after requiring a non-empty matching trace and consistent timing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on missing slot, missing/mismatched trace, or contradictory timing.
+    pub fn resolve_repetition(
+        &self,
+        q: usize,
+        rep: usize,
+        trace_id: Option<&str>,
+        observed_secs: Option<f64>,
+    ) -> Result<(&str, Option<f64>), String> {
+        fn clean(s: Option<&str>) -> Option<&str> {
+            s.map(str::trim).filter(|t| !t.is_empty())
+        }
+        let entry = self.find_repetition(q, rep)?;
+        let tid = clean(trace_id).ok_or_else(|| format!("Q{q:02} rep {rep} missing trace_id"))?;
+        let mtid = clean(entry.trace_id.as_deref()).ok_or_else(|| {
+            format!(
+                "manifest '{}' Q{q:02} rep {rep} lacks trace_id",
+                self.run_id
+            )
+        })?;
+        if tid != mtid {
+            return Err(format!(
+                "trace_id mismatch Q{q:02} rep {rep}: '{tid}' != '{mtid}'"
+            ));
+        }
+        if let Some(obs) = observed_secs {
+            entry.verify_timing(obs)?;
+        }
+        Ok((mtid, entry.qualified_elapsed_secs()))
+    }
 }
 
 /// Filename of the standalone exact-allocation artifact written under
@@ -618,104 +821,129 @@ pub fn write_allocations_artifact(
     Ok(path)
 }
 
-/// Enriches a serialized `work_diagnostics.json` object with `run_id`,
-/// `reuse_regime`, `execution_scope`, pod resource limits, and per-repetition
-/// `(run_id, repetition, elapsed_secs)` so the native comparator can select
-/// the diagnostic run's own winning warm repetition strictly by
-/// `(run_id, query_id, repetition, trace_id)` while keeping backwards
-/// compatibility with `WorkDiagnosticsReport`.
+/// Loads, validates, and verifies the owning [`ClickBenchRunManifest`] strictly
+/// across the two canonical layouts (`<run>/result.json` → `<run>/run_manifest.json`
+/// and `<run>/profiles/{work_diagnostics,hardware_counters,allocations}.json` →
+/// `<run>/run_manifest.json`) or an explicit manifest override, rejecting
+/// shadow `profiles/run_manifest.json` files and verifying the owning
+/// `result.json` SHA-256 once.
 ///
 /// # Errors
 ///
-/// Returns an error if serialization, file creation, or writing fails.
-pub fn write_work_diagnostics_artifact(
-    path: &Path,
-    report_value: &mut serde_json::Value,
-    provenance: &ClickBenchArtifactProvenance,
-    repetitions: &[RepetitionManifestEntry],
-) -> Result<PathBuf, String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("create profiles dir {}: {error}", parent.display()))?;
-    }
-    let obj = report_value
-        .as_object_mut()
-        .ok_or_else(|| "work diagnostics report must serialize as a JSON object".to_owned())?;
-    obj.insert("run_id".to_owned(), serde_json::json!(provenance.run_id));
-    let ep = obj
-        .entry("execution_provenance")
-        .or_insert_with(|| serde_json::json!({}));
-    if let Some(ep_obj) = ep.as_object_mut() {
-        ep_obj.insert("run_id".to_owned(), serde_json::json!(provenance.run_id));
-        ep_obj.insert(
-            "workload".to_owned(),
-            serde_json::json!(provenance.workload),
-        );
-        ep_obj.insert(
-            "reuse_regime".to_owned(),
-            serde_json::json!(provenance.reuse_regime.map(ReuseRegime::as_str)),
-        );
-        ep_obj.insert(
-            "execution_scope".to_owned(),
-            serde_json::json!(provenance.execution_scope),
-        );
-        ep_obj.insert(
-            "server_vcpus".to_owned(),
-            serde_json::json!(provenance.server_vcpus),
-        );
-        ep_obj.insert(
-            "server_memory_gib".to_owned(),
-            serde_json::json!(provenance.server_memory_gib),
-        );
-        ep_obj.insert("files".to_owned(), serde_json::json!(provenance.files));
-        ep_obj.insert("runs".to_owned(), serde_json::json!(provenance.runs));
-        ep_obj.insert("queries".to_owned(), serde_json::json!(provenance.queries));
-        ep_obj.insert("tuned".to_owned(), serde_json::json!(provenance.tuned));
-        ep_obj.insert(
-            "capture_mode".to_owned(),
-            serde_json::json!(provenance.mode),
-        );
-    }
-    if let Some(rep_arr) = obj
-        .get_mut("repetitions")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for rep_val in rep_arr {
-            if let Some(rep_obj) = rep_val.as_object_mut() {
-                let qid = rep_obj
-                    .get("query_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok());
-                let run_idx = rep_obj
-                    .get("run_idx")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|v| usize::try_from(v).ok());
-                rep_obj.insert("run_id".to_owned(), serde_json::json!(provenance.run_id));
-                if let Some(idx) = run_idx {
-                    let repetition = idx + 1;
-                    rep_obj.insert("repetition".to_owned(), serde_json::json!(repetition));
-                    let rep_trace = rep_obj.get("trace_id").and_then(serde_json::Value::as_str);
-                    if let Some(q) = qid
-                        && let Some(tid) = rep_trace
-                        && let Some(entry) = repetitions.iter().find(|r| {
-                            r.query_id == q
-                                && r.repetition == repetition
-                                && r.trace_id.as_deref() == Some(tid)
-                        })
-                    {
-                        rep_obj.insert(
-                            "elapsed_secs".to_owned(),
-                            serde_json::json!(entry.elapsed_secs),
-                        );
-                    }
+/// Returns an error on shadow manifests, read/parse failure, structural
+/// validation failure, or owning `result.json` checksum mismatch.
+pub fn load_owning_manifest(
+    artifact_path: &Path,
+    explicit: Option<&Path>,
+    known_sha: Option<&str>,
+    label: &str,
+) -> Result<Option<ClickBenchRunManifest>, String> {
+    let mp = if let Some(p) = explicit {
+        p.to_path_buf()
+    } else {
+        let dir = artifact_path.parent();
+        let name = artifact_path.file_name().and_then(std::ffi::OsStr::to_str);
+        let (Some(dir), Some(name)) = (dir, name) else {
+            return Ok(None);
+        };
+        let base = match (name, dir.file_name().and_then(std::ffi::OsStr::to_str)) {
+            (super::RESULT_FILENAME, _) => dir,
+            (
+                super::work_diagnostics::WORK_DIAGNOSTICS_FILENAME
+                | super::hardware_perf::HARDWARE_COUNTERS_FILENAME
+                | ALLOCATIONS_FILENAME,
+                Some("profiles"),
+            ) => {
+                if dir.join(RUN_MANIFEST_FILENAME).exists() {
+                    return Err(format!(
+                        "{label} {} has disallowed shadow {RUN_MANIFEST_FILENAME}",
+                        artifact_path.display()
+                    ));
                 }
+                let Some(up) = dir.parent() else {
+                    return Ok(None);
+                };
+                up
             }
+            _ => return Ok(None),
+        };
+        let cand = base.join(RUN_MANIFEST_FILENAME);
+        if !cand.exists() {
+            return Ok(None);
         }
+        cand
+    };
+    let raw = fs::read(&mp).map_err(|e| format!("read {label} manifest {}: {e}", mp.display()))?;
+    let m: ClickBenchRunManifest =
+        serde_json::from_slice(&raw).map_err(|e| format!("parse {label} manifest: {e}"))?;
+    m.validate(super::TOTAL_QUERIES)?;
+    let res_dir = mp.parent().ok_or("manifest has no parent")?;
+    let res = res_dir.join(super::RESULT_FILENAME);
+    let sha = known_sha.map_or_else(|| file_sha256_hex(&res), |s| Ok(s.to_owned()))?;
+    let msg = format!("{label} manifest result");
+    verify_sha256_hex(&msg, &sha, Some(&m.result_sha256))?;
+    Ok(Some(m))
+}
+
+/// Cross-checks every populated field in `p` (including `commit` and `dirty`)
+/// against `m`, optionally requiring a matching `run_id`.
+///
+/// # Errors
+///
+/// Returns an error if `require_run_id` is set and `p.run_id` is absent, or if
+/// any populated field disagrees with `m`.
+pub fn validate_provenance_against_manifest(
+    label: &str,
+    p: &ClickBenchArtifactProvenance,
+    m: &ClickBenchRunManifest,
+    require_run_id: bool,
+) -> Result<(), String> {
+    fn opt_eq<T: PartialEq>(a: Option<&T>, b: Option<&T>) -> bool {
+        a.is_none() || a == b
     }
-    let json = serde_json::to_string_pretty(report_value)
-        .map_err(|error| format!("serialize work_diagnostics.json: {error}"))?;
-    fs::write(path, json).map_err(|error| format!("write {}: {error}", path.display()))?;
-    Ok(path.to_path_buf())
+    if require_run_id && p.run_id.as_deref().is_none_or(|r| r.trim().is_empty()) {
+        return Err(format!("{label} missing required embedded run_id"));
+    }
+    let mp = m.artifact_provenance();
+    let ok = p
+        .mode
+        .as_deref()
+        .is_none_or(|s| ClickBenchMode::parse_slug(s) == Some(m.mode))
+        && p.reuse_regime
+            .is_none_or(|r| mp.reuse_regime.is_none_or(|mr| mr == r))
+        && opt_eq(p.run_id.as_ref(), mp.run_id.as_ref())
+        && opt_eq(p.workload.as_ref(), mp.workload.as_ref())
+        && opt_eq(p.files.as_ref(), mp.files.as_ref())
+        && opt_eq(p.runs.as_ref(), mp.runs.as_ref())
+        && opt_eq(p.queries.as_ref(), mp.queries.as_ref())
+        && opt_eq(p.execution_scope.as_ref(), mp.execution_scope.as_ref())
+        && opt_eq(p.tuned.as_ref(), mp.tuned.as_ref())
+        && opt_eq(p.server_vcpus.as_ref(), mp.server_vcpus.as_ref())
+        && opt_eq(p.server_memory_gib.as_ref(), mp.server_memory_gib.as_ref())
+        && opt_eq(p.commit.as_ref(), mp.commit.as_ref())
+        && opt_eq(p.dirty.as_ref(), mp.dirty.as_ref());
+    ok.then_some(())
+        .ok_or_else(|| format!("{label} provenance disagrees with manifest '{}'", m.run_id))
+}
+
+/// Parses one query token (`"0"`, `"Q00"`, `"q42"`) into a validated index in
+/// `0..total_queries`.
+///
+/// # Errors
+///
+/// Returns an error if `raw` is not an integer or is outside `0..total_queries`.
+pub(crate) fn parse_query_id(raw: &str, total_queries: usize) -> Result<usize, String> {
+    let s = raw.trim();
+    let digits = s
+        .strip_prefix('q')
+        .or_else(|| s.strip_prefix('Q'))
+        .unwrap_or(s);
+    let id: usize = digits
+        .parse()
+        .map_err(|_| format!("invalid query id '{raw}'"))?;
+    (id < total_queries)
+        .then_some(id)
+        .ok_or_else(|| format!("query id {id} out of range 0..{}", total_queries - 1))
 }
 
 /// Parses a comma-separated `--queries` selector into unique validated
@@ -729,16 +957,7 @@ pub(crate) fn parse_query_list(value: &str, total_queries: usize) -> Result<Vec<
     let mut selected = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for part in value.split(',') {
-        let trimmed = part.trim().trim_start_matches(['q', 'Q']);
-        let id: usize = trimmed
-            .parse()
-            .map_err(|_| format!("invalid query id '{part}' in --queries"))?;
-        if id >= total_queries {
-            return Err(format!(
-                "query id {id} out of range 0..{}",
-                total_queries - 1
-            ));
-        }
+        let id = parse_query_id(part, total_queries)?;
         if !seen.insert(id) {
             return Err(format!("duplicate query id {id} in --queries"));
         }

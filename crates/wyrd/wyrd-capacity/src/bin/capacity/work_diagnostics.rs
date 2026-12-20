@@ -47,7 +47,7 @@ pub const WORK_DIAGNOSTICS_SCHEMA_VERSION_V2: u32 = 2;
 pub const WORK_DIAGNOSTICS_FILENAME: &str = "work_diagnostics.json";
 
 /// Completeness status for one repetition's query-work diagnostic evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceStatus {
     /// Completed observation from a matched settled profile with all expected
@@ -58,6 +58,7 @@ pub enum EvidenceStatus {
     Partial,
     /// No settled profile matched the repetition's trace ID, or the matched
     /// profile carried no work-diagnostic counters.
+    #[default]
     Unavailable,
     /// Query-work diagnostics were not applicable for this repetition (for
     /// example, non-CPU profile mode or a query that failed before execution).
@@ -109,7 +110,7 @@ fn merge_cache_owner_profile(
 
 /// Execution provenance recorded on a [`WorkDiagnosticsReport`] so control
 /// comparisons validate equivalent workload parameters before emitting deltas.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionProvenance {
     /// Workload identifier (for example `"clickbench"`).
     pub workload: String,
@@ -122,7 +123,7 @@ pub struct ExecutionProvenance {
     pub runs: usize,
     /// Whether the tuned physical layout and compaction mode was enabled.
     pub tuned: bool,
-    /// Capture mode label (for example `"diagnostics"`, `"profile:cpu"`).
+    /// Capture mode label (for example `"diagnostics"`, `"profile-cpu"`).
     pub capture_mode: String,
     /// Verified dataset row count, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -133,6 +134,70 @@ pub struct ExecutionProvenance {
     /// Whether the working tree had uncommitted modifications.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dirty: Option<bool>,
+    /// Unique execution identity projected from the owning run manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// Declared cache/reuse regime projected from the owning run manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_regime: Option<super::modes::ReuseRegime>,
+    /// Execution scope (`"full"` or `"subset"`) projected from the owning run manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_scope: Option<String>,
+    /// Configured server pod vCPU budget projected from the owning run manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_vcpus: Option<usize>,
+    /// Configured server pod memory budget in GiB projected from the owning run manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_memory_gib: Option<u64>,
+}
+
+impl ExecutionProvenance {
+    /// Builds execution provenance from the single manifest-projected
+    /// [`super::modes::ClickBenchArtifactProvenance`].
+    #[must_use]
+    pub fn from_artifact_provenance(
+        p: super::modes::ClickBenchArtifactProvenance,
+        dataset_rows: Option<u64>,
+    ) -> Self {
+        Self {
+            workload: p.workload.unwrap_or_else(|| "clickbench".to_owned()),
+            files: p.files.unwrap_or(0),
+            queries: p.queries,
+            runs: p.runs.unwrap_or(0),
+            tuned: p.tuned.unwrap_or(false),
+            capture_mode: p.mode.unwrap_or_default(),
+            dataset_rows,
+            commit: p.commit,
+            dirty: p.dirty,
+            run_id: p.run_id,
+            reuse_regime: p.reuse_regime,
+            execution_scope: p.execution_scope,
+            server_vcpus: p.server_vcpus,
+            server_memory_gib: p.server_memory_gib,
+        }
+    }
+
+    /// Projects this execution provenance into [`super::modes::ClickBenchArtifactProvenance`]
+    /// for consolidated manifest validation.
+    #[must_use]
+    pub fn to_artifact_provenance(&self) -> super::modes::ClickBenchArtifactProvenance {
+        super::modes::ClickBenchArtifactProvenance {
+            workload: Some(self.workload.clone()),
+            run_id: self.run_id.clone(),
+            mode: Some(self.capture_mode.clone()),
+            reuse_regime: self.reuse_regime,
+            files: Some(self.files),
+            runs: Some(self.runs),
+            queries: self.queries.clone(),
+            execution_scope: self.execution_scope.clone(),
+            tuned: Some(self.tuned),
+            server_vcpus: self.server_vcpus,
+            server_memory_gib: self.server_memory_gib,
+            commit: self.commit.clone(),
+            dirty: self.dirty,
+            sha256: None,
+        }
+    }
 }
 
 /// Schema v2 physical observation families parsed alongside v1 counters.
@@ -750,7 +815,7 @@ pub struct SettledProfileRecord {
 }
 
 /// Per-repetition work-diagnostic evidence written to `work_diagnostics.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RepetitionWorkEvidence {
     /// Zero-based ClickBench query index (`0..=42`).
     pub query_id: usize,
@@ -772,13 +837,25 @@ pub struct RepetitionWorkEvidence {
     /// Optional source provenance describing the log or artifact origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_provenance: Option<String>,
+    /// Unique execution identity projected from the owning run manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// One-based repetition number (`run_idx + 1`) projected from the owning run manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repetition: Option<usize>,
+    /// Elapsed request latency in seconds projected from the owning run manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<f64>,
 }
 
 /// Typed ClickBench work-diagnostic artifact written beside CPU profiles.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkDiagnosticsReport {
     /// Forward-compatible schema version (`1` or `2`).
     pub schema_version: u32,
+    /// Unique execution identity projected from the owning run manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     /// Per-repetition work evidence ordered by registration `(query_id, run_idx)`.
     pub repetitions: Vec<RepetitionWorkEvidence>,
     /// Number of settled profile records whose `trace_id` matched no registered
@@ -793,6 +870,35 @@ pub struct WorkDiagnosticsReport {
 }
 
 impl WorkDiagnosticsReport {
+    /// Projects shared execution identity, provenance, and checked repetition
+    /// metadata once from the owning [`super::modes::ClickBenchRunManifest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any traced repetition fails manifest resolution.
+    pub fn apply_manifest_identity(
+        &mut self,
+        manifest: &super::modes::ClickBenchRunManifest,
+        dataset_rows: Option<u64>,
+    ) -> Result<(), String> {
+        manifest.validate(super::TOTAL_QUERIES)?;
+        self.run_id = Some(manifest.run_id.clone());
+        self.execution_provenance = Some(ExecutionProvenance::from_artifact_provenance(
+            manifest.artifact_provenance(),
+            dataset_rows,
+        ));
+        for rep in &mut self.repetitions {
+            let n = manifest.repetition_from_run_idx(rep.query_id, rep.run_idx)?;
+            rep.run_id = Some(manifest.run_id.clone());
+            rep.repetition = Some(n);
+            if let Some(tid) = rep.trace_id.as_deref() {
+                rep.elapsed_secs = manifest
+                    .resolve_repetition(rep.query_id, n, Some(tid), None)?
+                    .1;
+            }
+        }
+        Ok(())
+    }
     /// Returns why this report cannot qualify a run: how many repetitions
     /// lack complete evidence and the first one's reason, or `None` when
     /// every repetition is complete or not applicable.
@@ -1113,9 +1219,8 @@ impl WorkDiagnosticsCollector {
                         trace_id: trace_id.clone(),
                         status: EvidenceStatus::NotApplicable,
                         terminal_outcome: matched_outcome,
-                        counts: WorkCounts::default(),
                         reason: Some(reason.clone()),
-                        source_provenance: None,
+                        ..RepetitionWorkEvidence::default()
                     });
                 }
                 RegisteredRepetition::Tagged {
@@ -1144,7 +1249,7 @@ impl WorkDiagnosticsCollector {
                         terminal_outcome,
                         counts,
                         reason,
-                        source_provenance: None,
+                        ..RepetitionWorkEvidence::default()
                     });
                 }
             }
@@ -1163,8 +1268,7 @@ impl WorkDiagnosticsCollector {
             schema_version: WORK_DIAGNOSTICS_SCHEMA_VERSION,
             repetitions,
             unmatched_profile_records,
-            source_provenance: None,
-            execution_provenance: None,
+            ..WorkDiagnosticsReport::default()
         }
     }
 }
@@ -1418,6 +1522,45 @@ pub(crate) fn fmt_opt_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
+/// Formats an optional float with `decimals` decimal places, rendering `None` as `-`.
+pub(crate) fn fmt_opt_f64(value: Option<f64>, decimals: usize) -> String {
+    value.map_or_else(|| "-".to_owned(), |v| format!("{v:.decimals$}"))
+}
+
+/// Parses a `work_diagnostics.json` payload from raw `bytes`, accepting schema
+/// v1 and v2 and rejecting derived `work_and_memory_report.json` files with an
+/// actionable hint pointing to `work_diagnostics.json`.
+///
+/// # Errors
+///
+/// Returns an error on JSON parse failure, combined-report input, or
+/// unsupported `schema_version`.
+pub fn parse_work_diagnostics_bytes(
+    bytes: &[u8],
+    source_label: &str,
+) -> Result<WorkDiagnosticsReport, String> {
+    let mut report: WorkDiagnosticsReport = serde_json::from_slice(bytes).map_err(|error| {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes)
+            && v.get("repetitions").is_none()
+            && ["memory_families", "cold", "warm"].iter().all(|k| v.get(*k).is_some())
+        {
+            format!("{source_label} is a derived work_and_memory_report.json; pass raw {WORK_DIAGNOSTICS_FILENAME} instead")
+        } else {
+            format!("parse work diagnostics artifact {source_label}: {error}")
+        }
+    })?;
+    let ver = report.schema_version;
+    if ver != WORK_DIAGNOSTICS_SCHEMA_VERSION && ver != WORK_DIAGNOSTICS_SCHEMA_VERSION_V2 {
+        return Err(format!(
+            "unsupported work diagnostics schema_version {ver} in {source_label}; expected {WORK_DIAGNOSTICS_SCHEMA_VERSION} or {WORK_DIAGNOSTICS_SCHEMA_VERSION_V2}"
+        ));
+    }
+    report
+        .source_provenance
+        .get_or_insert_with(|| source_label.to_owned());
+    Ok(report)
+}
+
 /// Reads a `work_diagnostics.json` artifact accepting both schema v1 and v2.
 ///
 /// # Errors
@@ -1425,27 +1568,9 @@ pub(crate) fn fmt_opt_u64(value: Option<u64>) -> String {
 /// Returns an error if the file cannot be read, fails JSON deserialization, or
 /// carries an unsupported `schema_version`.
 pub fn load_work_diagnostics_json(path: &Path) -> Result<WorkDiagnosticsReport, String> {
-    let raw = fs::read_to_string(path)
+    let bytes = fs::read(path)
         .map_err(|error| format!("read work diagnostics artifact {}: {error}", path.display()))?;
-    let mut report: WorkDiagnosticsReport = serde_json::from_str(&raw).map_err(|error| {
-        format!(
-            "parse work diagnostics artifact {}: {error}",
-            path.display()
-        )
-    })?;
-    if report.schema_version != WORK_DIAGNOSTICS_SCHEMA_VERSION
-        && report.schema_version != WORK_DIAGNOSTICS_SCHEMA_VERSION_V2
-    {
-        return Err(format!(
-            "unsupported work diagnostics schema_version {} in {}; expected {WORK_DIAGNOSTICS_SCHEMA_VERSION} or {WORK_DIAGNOSTICS_SCHEMA_VERSION_V2}",
-            report.schema_version,
-            path.display()
-        ));
-    }
-    if report.source_provenance.is_none() {
-        report.source_provenance = Some(path.display().to_string());
-    }
-    Ok(report)
+    parse_work_diagnostics_bytes(&bytes, &path.display().to_string())
 }
 
 /// Parses an explicit `evidence_status` string emitted on a settled profile

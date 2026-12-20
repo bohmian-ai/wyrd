@@ -352,17 +352,35 @@ struct SetupArgs {
     admin_email: Option<String>,
 }
 
+/// Enables continuous tracking when `TRACKING_ENV` is exact `"1"`, dropping the `OsString` first.
+#[cfg(feature = "bench")]
+fn enable_startup_allocation_tracking() {
+    if std::env::var_os(wyrd_benchmark::allocation::TRACKING_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        wyrd_benchmark::allocation::enable();
+    }
+}
+
+/// Dispatches a Monty worker subprocess or activates startup allocation
+/// tracking before invoking `serve`.
+fn run_process_entry(serve: impl FnOnce()) -> std::process::ExitCode {
+    if let Some(code) = worker::dispatch(committed_bytes) {
+        return code;
+    }
+    #[cfg(feature = "bench")]
+    enable_startup_allocation_tracking();
+    serve();
+    std::process::ExitCode::SUCCESS
+}
+
 /// Run the binary as a Monty pool worker when the pool spawned it with
 /// [`worker::SUBPROCESS_ARG`], and as the Wyrd server otherwise.
 ///
 /// The worker check runs before any runtime, CLI, or telemetry exists, so a
 /// worker process holds only the interpreter thread and its own heap count.
 fn main() -> std::process::ExitCode {
-    if let Some(code) = worker::dispatch(committed_bytes) {
-        return code;
-    }
-    server_main();
-    std::process::ExitCode::SUCCESS
+    run_process_entry(server_main)
 }
 
 /// Run the Wyrd server binary.
@@ -954,6 +972,38 @@ mod tests {
         {
             assert_eq!(EXACT_DEALLOC.load(Ordering::Relaxed), 128);
             assert_eq!(HEAP_FREE.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    /// Process entry enables continuous tracking before serving only for exact
+    /// `TRACKING_ENV=1` (never missing/`""`/`"0"`/`"true"` even with snapshot
+    /// enabled), keeping pre-window frees valid (`underflow_calls == 0`).
+    #[cfg(feature = "bench")]
+    #[test]
+    fn startup_allocation_tracking_activates_before_first_window() {
+        use wyrd_benchmark::allocation as alloc;
+
+        let sn = "WYRD_METRICS_BENCHMARK_SNAPSHOT";
+        for val in [None, Some(""), Some("0"), Some("true"), Some("1")] {
+            let mut ran = false;
+            temp_env::with_vars([(alloc::TRACKING_ENV, val), (sn, Some("1"))], || {
+                let _ = super::run_process_entry(|| {
+                    ran = true;
+                    let pre = std::hint::black_box(vec![1_u8; 64 << 10]);
+                    let s = alloc::status();
+                    assert!(!s.window_open && s.tracking_enabled == (val == Some("1")));
+                    if val == Some("1") {
+                        assert!(s.live_bytes >= 64 << 10 && s.live_balance.is_valid());
+                        alloc::open_window().expect("open");
+                        drop(pre);
+                        let w = alloc::close_window().expect("close");
+                        assert!(w.start_live_bytes >= 64 << 10 && w.underflow_calls == 0);
+                        assert!(w.live_bytes_valid && w.valid);
+                        alloc::disable().expect("disable");
+                    }
+                });
+            });
+            assert!(ran);
         }
     }
 }

@@ -426,9 +426,9 @@ impl LocalServer {
     /// `WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES`/`WYRD_MEMORY_LIMIT_BYTES`
     /// override the default pod shape ([`SERVER_VCPUS`], [`SERVER_MEMORY_BYTES`],
     /// or host memory when smaller), unless `env` overrides them. Clears any
-    /// inherited `WYRD_METRICS_BENCHMARK_SNAPSHOT` unless `env` explicitly sets
-    /// it, so callers that do not use `/benchmark/snapshot` or `/benchmark/heap`
-    /// can launch a vanilla production binary without `--features bench`.
+    /// inherited `WYRD_METRICS_BENCHMARK_SNAPSHOT` and
+    /// `WYRD_BENCH_ALLOCATION_TRACKING` unless `env` sets them, keeping
+    /// non-allocation runs clean and vanilla binaries launchable.
     /// Appends to `server.log` and waits until the server is ready.
     ///
     /// # Errors
@@ -458,28 +458,8 @@ impl LocalServer {
             process_mem_limit.as_deref(),
             self.host.memory_bytes,
         );
-        let mut command = operator(binary, self.root.path(), storage_url, env);
-        command.env_remove("WYRD_METRICS_BENCHMARK_SNAPSHOT");
-        let port = bench_http_port();
-        if port != 8080 {
-            command.env("WYRD_SERVER_BIND", format!("127.0.0.1:{port}"));
-            command.env(
-                "WYRD_GRPC_BIND",
-                format!("127.0.0.1:{}", port.saturating_add(2)),
-            );
-        }
-        if let Some(cpu) = resolved_cpu {
-            command.env("WYRD_BIFROST_EFFECTIVE_CPU", cpu);
-        } else {
-            command.env_remove("WYRD_BIFROST_EFFECTIVE_CPU");
-        }
-        if let Some(mem) = resolved_mem {
-            command.env("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES", mem);
-        } else {
-            command.env_remove("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES");
-        }
-        let child = command
-            .envs(env.iter().copied())
+        let limits = (resolved_cpu.as_deref(), resolved_mem.as_deref());
+        let child = build_launch_command(binary, self.root.path(), storage_url, limits, env)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -1210,7 +1190,7 @@ async fn setup_tenant(
 
 /// A command running `program` as the operator would: in `workdir`,
 /// publishing to `storage_url`, at the server's default pool size, with `env`
-/// added.
+/// added and benchmark-only serving flags stripped.
 fn operator(program: &Path, workdir: &Path, storage_url: &str, env: &[(&str, &str)]) -> Command {
     let mut command = Command::new(program);
     command
@@ -1218,8 +1198,40 @@ fn operator(program: &Path, workdir: &Path, storage_url: &str, env: &[(&str, &st
         .env("WYRD_STORAGE_URL", storage_url)
         .env_remove("WYRD_DB_MAX_CONNECTIONS")
         .env_remove("WYRD_DB_MAX_CONNECTIONS_VALA")
-        .envs(env.iter().copied());
+        .envs(env.iter().copied())
+        .env_remove("WYRD_METRICS_BENCHMARK_SNAPSHOT")
+        .env_remove(wyrd_benchmark::allocation::TRACKING_ENV);
     command
+}
+
+/// Builds the serving `wyrd-server` command from [`operator`] (`&[]` env) with
+/// derived bind and CPU/memory defaults applied before explicit `env` overrides.
+fn build_launch_command(
+    binary: &Path,
+    workdir: &Path,
+    storage_url: &str,
+    (cpu, mem): (Option<&str>, Option<&str>),
+    env: &[(&str, &str)],
+) -> Command {
+    let mut cmd = operator(binary, workdir, storage_url, &[]);
+    let port = bench_http_port();
+    if port != 8080 {
+        cmd.env("WYRD_SERVER_BIND", format!("127.0.0.1:{port}"))
+            .env(
+                "WYRD_GRPC_BIND",
+                format!("127.0.0.1:{}", port.saturating_add(2)),
+            );
+    }
+    cmd.env_remove("WYRD_BIFROST_EFFECTIVE_CPU")
+        .env_remove("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES");
+    if let Some(v) = cpu {
+        cmd.env("WYRD_BIFROST_EFFECTIVE_CPU", v);
+    }
+    if let Some(v) = mem {
+        cmd.env("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES", v);
+    }
+    cmd.envs(env.iter().copied());
+    cmd
 }
 
 /// One operator subcommand (`migrate`, `setup`) the harness owns until it
@@ -1583,5 +1595,35 @@ mod tests {
                 Some(small_host_mem.to_string()),
             )
         );
+    }
+
+    /// Operator commands strip benchmark-only serving flags; serving commands
+    /// strip inherited tracking unless passed and apply `env` after defaults.
+    #[test]
+    fn command_env_strips_tracking_and_preserves_explicit_overrides() {
+        let has = |c: &std::process::Command, k: &str, v: Option<&str>| {
+            c.get_envs()
+                .any(|(n, x)| n == k && x == v.map(std::ffi::OsStr::new))
+        };
+        let tr = wyrd_benchmark::allocation::TRACKING_ENV;
+        let sn = "WYRD_METRICS_BENCHMARK_SNAPSHOT";
+        let cpu = "WYRD_BIFROST_EFFECTIVE_CPU";
+        let mem = "WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES";
+        let alloc = [(tr, "1"), (sn, "1")];
+        let op = super::operator("s".as_ref(), ".".as_ref(), "file:///s", &alloc);
+        assert!(has(&op, tr, None) && has(&op, sn, None));
+        let srv = |e: &[(&str, &str)]| {
+            super::build_launch_command(
+                "s".as_ref(),
+                ".".as_ref(),
+                "file:///s",
+                (Some("16"), Some("32")),
+                e,
+            )
+        };
+        let (def, tun) = (srv(&[]), srv(&[(sn, "1"), (cpu, "4"), (mem, "8")]));
+        assert!(has(&def, tr, None) && has(&def, sn, None) && has(&srv(&alloc), tr, Some("1")));
+        assert!(has(&tun, tr, None) && has(&tun, sn, Some("1")));
+        assert!(has(&tun, cpu, Some("4")) && has(&tun, mem, Some("8")));
     }
 }

@@ -33,6 +33,9 @@ pub const PATH: &str = "/benchmark/allocations";
 /// window (`POST`) and returns its published [`AllocationWindowSnapshot`].
 pub const CLOSE_PATH: &str = "/benchmark/allocations/close";
 
+/// Environment variable enabling continuous live-byte tracking at startup (`"1"`).
+pub const TRACKING_ENV: &str = "WYRD_BENCH_ALLOCATION_TRACKING";
+
 /// Bit set in `AllocationCollector::gate` while continuous live tracking is
 /// enabled.
 const TRACKING_BIT: u64 = 1 << 0;
@@ -1187,6 +1190,7 @@ mod tests {
         collector.enable();
         // Crosses into window 1.
         collector.record_alloc(500);
+        assert!(collector.status().tracking_enabled && collector.status().live_bytes == 500);
 
         // Window 1: sees 500 start live, frees 500, allocates 800 that survives.
         assert_eq!(collector.open_window().expect("window 1 opens"), 1);
@@ -1196,7 +1200,7 @@ mod tests {
         assert_eq!(w1.start_live_bytes, 500);
         assert_eq!(w1.end_live_bytes, 800);
         assert_eq!(w1.peak_live_bytes, 800);
-        assert_eq!(w1.underflow_calls, 0);
+        assert!(w1.underflow_calls == 0 && w1.live_bytes_valid && w1.valid);
 
         // Inter-window allocation while tracking stays continuously enabled.
         collector.record_alloc(200);

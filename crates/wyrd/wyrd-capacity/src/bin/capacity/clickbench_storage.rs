@@ -445,9 +445,9 @@ pub(super) fn measure_published_storage(
 /// without `--features bench`. Under `--tuned`, Vortex is pinned to `Balanced`
 /// and Parquet to `LZ4_RAW`, and `WYRD_METRICS_BENCHMARK_SNAPSHOT=1` is enabled
 /// for Forge compaction metrics (or under `ProfileHeap` / `Allocations`).
-/// Under `Diagnostics` or `ProfileCpu`, `WYRD_ORACLE_WORK_DIAGNOSTICS=1` is
-/// enabled so settled Oracle `QueryProfile` records emit per-query work
-/// counters without polluting other modes.
+/// Continuous live-byte tracking (`WYRD_BENCH_ALLOCATION_TRACKING=1`) is
+/// emitted only for `Allocations`, and `WYRD_ORACLE_WORK_DIAGNOSTICS=1` only
+/// for `Diagnostics` or `ProfileCpu`.
 pub(super) fn clickbench_server_env(
     tuned: bool,
     mode: ClickBenchMode,
@@ -459,6 +459,9 @@ pub(super) fn clickbench_server_env(
     }
     if tuned || mode.heap_profile_enabled() || mode.exact_allocations_enabled() {
         env.push(("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"));
+    }
+    if mode.exact_allocations_enabled() {
+        env.push((wyrd_benchmark::allocation::TRACKING_ENV, "1"));
     }
     if mode.work_diagnostics_enabled() {
         env.push((ORACLE_WORK_DIAGNOSTICS_ENV, "1"));
@@ -1148,10 +1151,21 @@ mod tests {
             clickbench_server_env(false, ClickBenchMode::ProfileHeap),
             vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")]
         );
+        let tr = wyrd_benchmark::allocation::TRACKING_ENV;
         assert_eq!(
             clickbench_server_env(false, ClickBenchMode::Allocations),
-            vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")]
+            vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"), (tr, "1")]
         );
+        assert!(clickbench_server_env(true, ClickBenchMode::Allocations).contains(&(tr, "1")));
+        for m in [
+            ClickBenchMode::Default,
+            ClickBenchMode::Hardware,
+            ClickBenchMode::Diagnostics,
+            ClickBenchMode::ProfileCpu,
+            ClickBenchMode::ProfileHeap,
+        ] {
+            assert!(clickbench_server_env(true, m).iter().all(|(k, _)| *k != tr));
+        }
         let tuned_env = clickbench_server_env(true, ClickBenchMode::Default);
         assert!(tuned_env.contains(&("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")));

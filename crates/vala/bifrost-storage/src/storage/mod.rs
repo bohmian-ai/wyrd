@@ -322,6 +322,7 @@ impl BifrostStorage {
         if let Some(resources) = &self.metadata_resources {
             resources.decode_depot().clear();
         }
+        vortex_onpair::clear_contains_scan_cache();
     }
 
     /// Retires this owner's Oracle caches for a retiring Oracle.
@@ -331,11 +332,13 @@ impl BifrostStorage {
     /// cache (fingerprint tables and runs included), this owner's opened
     /// files, and the decode depot are fenced against late publication or
     /// reactivation and emptied; the footer cache is fenced and swept
-    /// last so footers the dropped entries held return their charge.
+    /// last so footers the dropped entries held return their charge, and
+    /// `vortex-onpair`'s process-global substring-scan cache is cleared so
+    /// detached dictionary copies do not remain resident in process RSS.
     /// Borrowers keep their own bytes until they drop; a later
     /// [`Self::sweep_released_footers`] returns footers released since.
-    /// Never touches another owner's caches, and is never undone: the
-    /// storage owner retires with its Oracle.
+    /// Never retires another owner's per-owner caches, and is never undone:
+    /// the storage owner retires with its Oracle.
     pub fn release_oracle_caches(&self) {
         if let Some(cache) = &self.data_cache {
             cache.retire();
@@ -355,6 +358,7 @@ impl BifrostStorage {
         if let Some(cache) = &self.footer_cache {
             cache.retire();
         }
+        vortex_onpair::clear_contains_scan_cache();
     }
 
     /// Returns the charge of every footer whose last borrower dropped since

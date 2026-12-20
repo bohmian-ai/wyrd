@@ -826,6 +826,7 @@ test('Entry availability exhausts retries before manual Retry, preserves mounted
     await page.getByLabel('Workspace').fill(`https://elsewhere.example/t/${tenant.key}/settings/account`);
     await page.getByRole('button', { name: 'Continue to sign-in', exact: true }).click();
     await expect.poll(() => page.url()).toBe(new URL(`/t/${tenant.key}/login`, fixture.server).href);
+    await page.getByLabel('Username').waitFor();
     expect(await page.content()).not.toContain('login/api-key');
 
     // /workspaces: fail ALL 3 automatic attempts (initial + 2 retries) with recorder attached, assert Retry button is visible inside Entry, then recover!
@@ -868,17 +869,26 @@ test('Entry availability exhausts retries before manual Retry, preserves mounted
     await page.unroute('**/auth/browser/methods');
 
     // Pending eligible entry GET cancels cleanly at BOTH browser recorder and real bound server when navigating away (zero retry).
-    // Navigate to `about:blank` (not `/`, because HomeEntry independently fetches `/auth/browser/methods`, which matches the path-only Rust gate).
+    // Warm `/` first so HomeEntry's root methods query is cached, then navigate in-SPA via `Continue to sign-in` to `/t/{tenant}/login`
+    // (dispatches `GET /auth/browser/methods?tenant={tenant}` held by the Rust gate) and press browser Back (`page.goBack()`).
+    // Staying in-SPA unmounts LoginPage and aborts the fetch via TanStack Query's AbortSignal inside the live document,
+    // reliably emitting browser `requestfailed` (`ERR_ABORTED`) alongside Rust server cancellation with zero competing methods fetch.
+    await page.goto(new URL('/', fixture.server).href);
+    await page.getByLabel('Workspace').waitFor();
+    await page.waitForLoadState('networkidle');
     await delayControl(fixture, 'reset');
     await delayControl(fixture, 'arm', { pathContains: '/auth/browser/methods', method: 'GET' });
     const cancelRecorder = new SpaRequestRecorder(page, fixture.server);
     try {
-      await page.goto(new URL(`/t/${tenant.key}/login`, fixture.server).href, { waitUntil: 'domcontentloaded' });
+      await page.getByLabel('Workspace').fill(tenant.key);
+      await page.getByRole('button', { name: 'Continue to sign-in', exact: true }).click();
+      await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenant.key}/login`);
       await expect.poll(async () => {
         const status = await delayStatus(fixture);
         return [status.arrivedCount, status.inFlight];
       }).toEqual([1, 1]);
-      await page.goto('about:blank', { waitUntil: 'domcontentloaded' });
+      await page.goBack();
+      await expect.poll(() => new URL(page.url()).pathname).toBe('/');
       await expect.poll(async () => {
         const status = await delayStatus(fixture);
         return [status.arrivedCount, status.cancelledCount, status.completedCount, status.inFlight];
@@ -1084,6 +1094,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
           if (document.querySelector('[data-testid="sidebar-recent"]')) obs.privateReveals.push('sidebar-recent');
           if (document.body?.innerText?.includes(privateUsername)) obs.privateReveals.push('username');
         };
+        (window as unknown as { __wyrdRestoreObs?: typeof obs }).__wyrdRestoreObs = obs;
         window.addEventListener('pageshow', (event) => {
           obs.pageshowEvents.push({ persisted: event.persisted, isTrusted: event.isTrusted });
           recordIfRevealed();
@@ -1091,10 +1102,10 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
         if (obs.armed) {
           const observer = new MutationObserver(() => recordIfRevealed());
           obs.observer = observer;
-          observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+          // Observe `document` (always a valid Node at `document_start`, before `document.documentElement` exists).
+          observer.observe(document, { childList: true, subtree: true, characterData: true });
           recordIfRevealed();
         }
-        (window as unknown as { __wyrdRestoreObs?: typeof obs }).__wyrdRestoreObs = obs;
       },
       { accountPath: accountA, privateUsername: tenantA.username },
     );

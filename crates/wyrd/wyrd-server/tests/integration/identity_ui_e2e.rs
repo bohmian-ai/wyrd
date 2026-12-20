@@ -1386,11 +1386,17 @@ async fn seed_account_tenant(
     })
 }
 
-/// Run one Vitest integration test file against `fixture`.
+/// Run one Vitest integration test file against `fixture` and return its exit
+/// status so multi-suite journeys complete teardown and execute all selected
+/// branches before asserting aggregate success.
 ///
 /// # Panics
-/// Panics if Vitest fails to spawn or exits non-zero.
-async fn run_board_vitest(file: &str, fixture: Value, filter: Option<&str>) {
+/// Panics if Vitest fails to spawn or its blocking join handle panics.
+async fn run_board_vitest(
+    file: &str,
+    fixture: Value,
+    filter: Option<&str>,
+) -> std::process::ExitStatus {
     let mut vitest = Command::new("pnpm");
     vitest
         .current_dir(ui_dir())
@@ -1400,11 +1406,10 @@ async fn run_board_vitest(file: &str, fixture: Value, filter: Option<&str>) {
     if let Some(filter) = filter {
         vitest.args(["-t", filter]);
     }
-    let status = tokio::task::spawn_blocking(move || vitest.status())
+    tokio::task::spawn_blocking(move || vitest.status())
         .await
         .expect("vitest task joins")
-        .expect("vitest runs");
-    assert!(status.success(), "the {file} UI journey failed: {status}");
+        .expect("vitest runs")
 }
 
 /// The Verify and Observe board journey and the direct Rust Account SPA journey.
@@ -1446,6 +1451,8 @@ async fn board_ui_journey() {
         None if account_filter => (false, true),
         None => (true, true),
     };
+
+    let mut failures = Vec::new();
 
     if run_board {
         let host = format!("localhost:{}", free_port());
@@ -1511,13 +1518,16 @@ async fn board_ui_journey() {
             "pullHeads": PULL_HEADS,
             "tenants": tenants,
         });
-        run_board_vitest(
+        let board_status = run_board_vitest(
             "app/lib/board.integration.test.ts",
             fixture,
             filter.as_deref(),
         )
         .await;
         srv.shutdown().await.expect("server shuts down");
+        if !board_status.success() {
+            failures.push(format!("board.integration.test.ts: {board_status}"));
+        }
     }
 
     if run_account {
@@ -1995,7 +2005,7 @@ async fn board_ui_journey() {
                 },
             });
         }
-        run_board_vitest(
+        let account_status = run_board_vitest(
             "app/lib/account.integration.test.ts",
             fixture,
             filter.as_deref(),
@@ -2003,7 +2013,16 @@ async fn board_ui_journey() {
         .await;
         gate_task.abort();
         srv.shutdown().await.expect("account server shuts down");
+        if !account_status.success() {
+            failures.push(format!("account.integration.test.ts: {account_status}"));
+        }
     }
+
+    assert!(
+        failures.is_empty(),
+        "UI journeys failed: {}",
+        failures.join(", ")
+    );
 }
 
 /// The production onboarding UI journey: a real Chromium at the public

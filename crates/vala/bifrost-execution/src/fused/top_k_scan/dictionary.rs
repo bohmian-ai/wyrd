@@ -1886,6 +1886,7 @@ impl Phase1SegmentIngestor<'_> {
             .then(|| resolver.part_cuts.get_or_open(self.spec.fetch, self.spec.skip, || resolver.str_slots.new_empty()))
             .flatten()
             .map(|table| (table.part_for(dict.key()), table));
+        let mut local_cut = cut.as_ref().map_or(seed, |(p, t)| t.current_cut(*p).min(seed));
         crate::vortex_engine::vector::visit_dict_codes(codes, offset, rows.seg.len, self.ctx, |r, code| {
             if !rows.is_selected(r) {
                 return;
@@ -1899,22 +1900,17 @@ impl Phase1SegmentIngestor<'_> {
                 out_of_range = Some(code);
                 return;
             };
+            let r = rank(code);
+            if u64::from(r) > local_cut { return; }
             // In bounds: `code < dict_len == lane.len()`, checked above.
-            if lane.is_some_and(|lane| lane[code as usize] == 0) {
+            if lane.is_some_and(|lane| {
+                #[cfg(test)]
+                DEFERRED_LANE_ACCESSES.fetch_add(1, AtomicOrdering::Relaxed);
+                lane[code as usize] == 0
+            }) {
                 return;
             }
-            if let Some((part, table)) = cut.as_mut()
-                && !table.admit(*part, u64::from(rank(code)), seed)
-            {
-                return;
-            }
-            if best.len() < limit {
-                best.push(rank(code));
-            } else if let Some(mut worst) = best.peek_mut()
-                && rank(code) < *worst
-            {
-                *worst = rank(code);
-            }
+            admit_deferred_rank(cut.as_mut(), seed, &mut best, limit, r, &mut local_cut);
         })?;
         if let Some(code) = out_of_range {
             return Err(DataFusionError::Execution(format!(

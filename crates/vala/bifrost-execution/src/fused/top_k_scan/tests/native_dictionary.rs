@@ -627,12 +627,27 @@ async fn reset_1e_cut_slot_collision() -> Result<(), Box<dyn std::error::Error>>
     let tag = |part: u32| (u64::from(part) << 32) | 1;
     assert!(table.admit(p, 10, CUT_NO_SEED) && table.admit(p, 20, CUT_NO_SEED));
     assert_eq!(table.entry(p)[..2], [20, tag(p)]);
+    assert_eq!(table.current_cut(p), 20);
+    assert_eq!(table.current_cut(q), u64::MAX, "mismatched owner tag must not expose cut");
     assert!(!table.admit(p, 30, CUT_NO_SEED), "past p's cut");
     assert!(table.admit(q, 30, CUT_NO_SEED), "q reclaims the shared slot");
     assert_eq!(table.entry(p)[..4], [u64::MAX, tag(q), 1, 30]);
     assert!(table.admit(p, 30, CUT_NO_SEED), "a lost entry costs work, never rows");
     assert_eq!(table.entry(q)[1], tag(p));
     drop(table);
+    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey {
+        tenant_id: *crate::test_fixtures::FIXTURE_TENANT,
+        object: crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-cut-iso", None),
+        col_id: 7,
+        dict_slice_id,
+    };
+    let mut iso = PartCutTable::try_new(2, 0, MemoryConsumer::new("cut_iso").register(&pool)).ok_or("iso")?;
+    let part = iso.part_for(key(0));
+    assert!(iso.admit(part, 1, CUT_NO_SEED) && iso.admit(part, 2, CUT_NO_SEED));
+    assert_eq!(iso.current_cut(part), 2);
+    let _rival = (1..u32::MAX).find(|&s| iso.part_for(key(s)) == part).ok_or("slot collision")?;
+    assert_eq!(iso.current_cut(part), u64::MAX, "evicted slice must not inherit cut");
+    drop(iso);
     assert_eq!(pool.reserved(), 0);
 
     let fixture_pool = small_pool();
@@ -1491,6 +1506,19 @@ async fn reset_1e_fused_lane_heads() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(got, datafusion_strings(&first, &sql).await?, "{sql}");
         assert_eq!(seeded_cut_segments() > seeded, seeds, "fetch={fetch}: 12 eligible codes");
     }
+    // Distinct full-domain segment so the exact seed rank (`==`) must enter the window.
+    let once_codes: Vec<Option<u32>> = (0..13_u32).map(Some).collect();
+    let once_seg = make_code_segment(&raws[0], &once_codes);
+    let once_rows = row_values(&ea, &once_codes);
+    for descending in [false, true] {
+        let opts = SortOptions { descending, nulls_first: false };
+        let mut resolver = lazy_resolver(&pool);
+        resolver.full_domain.push((key, None));
+        let exec = lazy_exec(0, 3, opts).await?;
+        let got = ingest_lazy_lanes(&exec, &session, std::slice::from_ref(&once_seg), &lanes[..1], &pool, &mut resolver)?;
+        let sql = format!("SELECT s FROM t WHERE s <> '' {} LIMIT 3", order_by(opts));
+        assert_eq!(got, datafusion_strings(&once_rows, &sql).await?, "seeded tie {sql}");
+    }
     drop((lanes, filter));
     assert_eq!(pool.reserved(), 0);
     Ok(())
@@ -1766,4 +1794,148 @@ fn topk_work_deferred_eligibility_and_disabled_control() -> Result<(), Box<dyn s
             Ok(())
         })
     })
+}
+
+/// Verifies compiled literal matching across adjacent entries, embedded NUL,
+/// multibyte UTF-8, empty, NULL, `NOT LIKE`, invalid UTF-8 without needle hit,
+/// and single finder compilation per classification.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup, reference evaluation, or lane judging fails.
+#[tokio::test]
+async fn w3a_literal_match_edges_and_single_compile() -> Result<(), Box<dyn std::error::Error>> {
+    use vortex::array::IntoArray as _;
+    let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let pool = small_pool();
+    let entries = [Some("goo"), Some("gle"), Some("a\0google\0b"), Some("café🚀google"), Some(""), None, Some("plain")];
+    let values = VarBinViewArray::from_iter_nullable_str(entries).into_array();
+    let codes: Vec<Option<u32>> = (0..u32::try_from(entries.len())?).map(Some).chain([None]).collect();
+    for pat in ["%google%", "%%", "%"] {
+        for neg in [false, true] {
+            let expr = url_like(neg, false, pat);
+            let want = reference_rows(&expr, &entries, &codes)?;
+            let filter = url_filter(&expr, &pool);
+            let before = LITERAL_FINDER_BUILDS.load(AtomicOrdering::Relaxed);
+            for _ in 0..3 {
+                assert_eq!(lane_rows(&filter, &values, &codes, &mut ctx).await?, want, "{pat} neg={neg}");
+            }
+            let builds = LITERAL_FINDER_BUILDS.load(AtomicOrdering::Relaxed) - before;
+            // `resolve_lane` classifies once on a cache miss (`%google%` builds 1 finder);
+            // repeated hits compile none, and empty/wildcard shapes build none.
+            assert_eq!(builds, usize::from(pat == "%google%"), "{pat} neg={neg}");
+        }
+    }
+    let bad = std::hint::black_box(b"\xff\xfe".as_slice());
+    let expected = format!("dictionary entry: {}", std::str::from_utf8(bad).err().ok_or("utf8 err")?);
+    for pat in ["%google%", "%%"] {
+        let err = LiteralMatch::classify(&url_like(false, false, pat))
+            .ok_or("classify")?
+            .matches(Some(bad))
+            .expect_err("invalid utf-8 must fail");
+        assert!(matches!(&err, DataFusionError::Execution(m) if m == &expected), "{pat}: {err}");
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Verifies segment-local sorted-code cutoff reduces lane accesses on a
+/// 65,536-code segment while preserving equal ranks, duplicates, `OFFSET`,
+/// `DESC`, and out-of-range code errors past the cutoff.
+///
+/// # Errors
+///
+/// Returns an error if fixture creation, execution, or reference comparison fails.
+#[tokio::test]
+async fn w3a_sorted_cutoff_skips_lane_and_checks_bounds_first() -> Result<(), Box<dyn std::error::Error>> {
+    const N: usize = 65_536;
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let keys: Vec<String> = (0..N).map(|i| format!("k{i:05}")).collect();
+    let entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+    let dicts = [(&entries[..], "w3a-cutoff-64k.vortex")];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let codes: Vec<Option<u32>> = (0..u32::try_from(N)?).map(Some).collect();
+    let seg = make_code_segment(&raws[0], &codes);
+    let mut lane = vec![0_u8; N];
+    lane[..10].fill(1);
+    let exec = lazy_exec(0, 10, SortOptions::default()).await?;
+    let before = DEFERRED_LANE_ACCESSES.load(AtomicOrdering::Relaxed);
+    let got = ingest_lazy_lanes(&exec, &session, &[seg], &[Some(&lane)], &pool, &mut lazy_resolver(&pool))?;
+    let accesses = DEFERRED_LANE_ACCESSES.load(AtomicOrdering::Relaxed) - before;
+    assert_eq!(got, keys[..10].iter().map(|k| Some(k.clone())).collect::<Vec<_>>());
+    assert_eq!(accesses, 10, "cutoff must reject codes 10..{N} before reading lane");
+
+    // Equal ranks, duplicates, OFFSET, and DESC keep exact multiplicity.
+    let small_keys: Vec<String> = (0..32).map(|i| format!("s{i:02}")).collect();
+    let small_entries: Vec<Option<&str>> = small_keys.iter().map(|k| Some(k.as_str())).collect();
+    let (s_sess, s_raws) = crate::vortex_scan::deferred_front_coded_fixture(&[(&small_entries[..], "w3a-ties.vortex")], &fixture_pool)?;
+    let tie_codes: Vec<Option<u32>> = [0, 1, 2, 2, 2, 3, 30, 31, 31, 31, 29, 28].into_iter().map(Some).collect();
+    let tie_seg = make_code_segment(&s_raws[0], &tie_codes);
+    let all_on = vec![1_u8; 32];
+    for (opts, skip, fetch) in [
+        (SortOptions::default(), 1, 4),
+        (SortOptions { descending: true, nulls_first: false }, 1, 4),
+    ] {
+        let exec = lazy_exec(skip, fetch, opts).await?;
+        let got = ingest_lazy_lanes(&exec, &s_sess, std::slice::from_ref(&tie_seg), &[Some(&all_on)], &pool, &mut lazy_resolver(&pool))?;
+        let want = reference_window(row_values(&small_entries, &tie_codes), skip, fetch, opts);
+        assert_eq!(got, want, "{opts:?}");
+    }
+
+    // Out-of-range code beyond cutoff must still fail with execution error.
+    let oob_codes: Vec<Option<u32>> = [0, 1, 2, 3, 99].into_iter().map(Some).collect();
+    let oob_seg = make_code_segment(&s_raws[0], &oob_codes);
+    let exec = lazy_exec(0, 2, SortOptions::default()).await?;
+    let err = ingest_lazy_lanes(&exec, &s_sess, &[oob_seg], &[Some(&all_on)], &pool, &mut lazy_resolver(&pool))
+        .expect_err("out-of-range code past cutoff must error");
+    assert!(matches!(&err, DataFusionError::Execution(m) if m.contains("out of range")), "{err}");
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Verifies slot-sharing identities and sliced views never share cutoffs, and
+/// unsorted dictionaries or secondary sort keys take the fallback path.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup or execution fails.
+#[tokio::test]
+async fn w3a_cutoff_isolation_and_fallbacks() -> Result<(), Box<dyn std::error::Error>> {
+    use vortex::array::IntoArray as _;
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+
+    let keys: Vec<String> = (0..20).map(|i| format!("v{i:02}")).collect();
+    let entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&[(&entries[..], "w3a-view.vortex")], &fixture_pool)?;
+    let sliced = vortex::array::arrays::SliceArray::new(raws[0].clone(), 10..20).into_array();
+    let seg_view = make_code_segment(&sliced, &[Some(0), Some(1)]);
+    let seg_raw = make_code_segment(&raws[0], &[Some(2), Some(3)]);
+    let exec = lazy_exec(0, 2, SortOptions::default()).await?;
+    let got = ingest_lazy(&exec, &session, &[seg_view, seg_raw], &pool, &mut lazy_resolver(&pool))?;
+    assert_eq!(got, vec![Some("v02".to_owned()), Some("v03".to_owned())]);
+
+    // Unsorted dictionary and secondary sort key both decline the fused walk.
+    let unsorted = [Some("z"), Some("a"), Some("m")];
+    let (u_sess, u_raws) = crate::vortex_scan::deferred_front_coded_fixture(&[(&unsorted[..], "w3a-unsorted.vortex")], &fixture_pool)?;
+    let u_seg = make_code_segment(&u_raws[0], &[Some(0), Some(1), Some(2)]);
+    let u_lane = [1_u8; 3];
+    let err = ingest_lazy_lanes(&exec, &u_sess, &[u_seg], &[Some(&u_lane)], &pool, &mut lazy_resolver(&pool))
+        .expect_err("unsorted dict must decline fused walk");
+    assert!(err.to_string().contains("declined"), "{err}");
+
+    let schema2 = Arc::new(Schema::new(vec![Field::new("search_phrase", DataType::Utf8, true), Field::new("tie", DataType::Int64, true)]));
+    let seed2 = RecordBatch::try_new(Arc::clone(&schema2), vec![Arc::new(StringArray::from(vec![Some("a")])), Arc::new(Int64Array::from(vec![Some(1)]))])?;
+    let (_ctx, fsc, vs, _) = setup_vortex_scan_fixture(&[seed2], None).await;
+    let sort2 = LexOrdering::new(vec![
+        PhysicalSortExpr::new(Arc::new(Column::new("search_phrase", 0)), SortOptions::default()),
+        PhysicalSortExpr::new(Arc::new(Column::new("tie", 1)), SortOptions::default()),
+    ]).ok_or("sort2")?;
+    let exec2 = VortexTopKScanExec::try_new(sort2, 0, 2, fsc, vs, schema2, None).ok_or("exec2")?;
+    let seg_ok = make_code_segment(&raws[0], &[Some(0), Some(1)]);
+    let ok_lane = [1_u8; 20];
+    let err2 = ingest_lazy_lanes(&exec2, &session, &[seg_ok], &[Some(&ok_lane)], &pool, &mut lazy_resolver(&pool))
+        .expect_err("secondary sort key must decline fused walk");
+    assert!(err2.to_string().contains("declined"), "{err2}");
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }

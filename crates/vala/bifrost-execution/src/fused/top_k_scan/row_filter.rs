@@ -42,6 +42,12 @@ static ROW_FILTER_CAST_ROWS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static ROW_FILTER_VIEW_REBUILT_ROWS: AtomicUsize = AtomicUsize::new(0);
 
+/// Process-wide test counter of compiled [`memchr::memmem::Finder`] values
+/// constructed by [`LiteralMatch::new`]. Same exact-delta contract as
+/// [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static LITERAL_FINDER_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
 /// Where a [`LiteralMatch`] needle must sit in an entry.
 #[derive(Clone, Copy)]
 enum LiteralShape {
@@ -69,9 +75,23 @@ struct LiteralMatch<'a> {
     needle: &'a str,
     /// `true` for `NOT LIKE` and `<>`.
     negated: bool,
+    /// Borrowed substring searcher compiled once for nonempty
+    /// [`LiteralShape::Contains`] needles.
+    finder: Option<memchr::memmem::Finder<'a>>,
 }
 
 impl<'a> LiteralMatch<'a> {
+    /// Builds a matcher for `needle`, compiling a borrowed substring searcher
+    /// only for nonempty [`LiteralShape::Contains`] patterns.
+    fn new(shape: LiteralShape, needle: &'a str, negated: bool) -> Self {
+        let finder = (matches!(shape, LiteralShape::Contains) && !needle.is_empty()).then(|| {
+            #[cfg(test)]
+            LITERAL_FINDER_BUILDS.fetch_add(1, AtomicOrdering::Relaxed);
+            memchr::memmem::Finder::new(needle.as_bytes())
+        });
+        Self { shape, needle, negated, finder }
+    }
+
     /// Classifies `expr`, rebound to column `0`, returning `None` for every
     /// predicate that needs the Arrow evaluator: `ILIKE`, `_` or escaped
     /// patterns, any `%` beyond one leading and one trailing anchor (so
@@ -104,7 +124,7 @@ impl<'a> LiteralMatch<'a> {
                 (true, false) => LiteralShape::Suffix,
                 (true, true) => LiteralShape::Contains,
             };
-            return Some(Self { shape, needle, negated: like.negated() });
+            return Some(Self::new(shape, needle, like.negated()));
         }
         let bin = any.downcast_ref::<BinaryExpr>()?;
         let negated = match bin.op() {
@@ -114,7 +134,7 @@ impl<'a> LiteralMatch<'a> {
         };
         let (l, r) = (bin.left(), bin.right());
         let needle = if is_column(l) { literal(r)? } else { literal(l).filter(|_| is_column(r))? };
-        Some(Self { shape: LiteralShape::Exact, needle, negated })
+        Some(Self::new(LiteralShape::Exact, needle, negated))
     }
 
     /// Returns `Some(selects_empty)` when the verdict needs only an entry's
@@ -136,15 +156,18 @@ impl<'a> LiteralMatch<'a> {
         let Some(bytes) = entry else {
             return Ok(false);
         };
-        // ponytail: std's substring search; a reusable memchr Finder if a
-        // long-needle pattern ever profiles hot.
-        let s = std::str::from_utf8(bytes)
-            .map_err(|e| DataFusionError::Execution(format!("dictionary entry: {e}")))?;
+        if simdutf8::basic::from_utf8(bytes).is_err() {
+            let msg = std::str::from_utf8(bytes)
+                .err()
+                .map_or_else(|| "invalid utf-8".to_owned(), |e| e.to_string());
+            return Err(DataFusionError::Execution(format!("dictionary entry: {msg}")));
+        }
+        let needle = self.needle.as_bytes();
         let hit = match self.shape {
-            LiteralShape::Exact => s == self.needle,
-            LiteralShape::Prefix => s.starts_with(self.needle),
-            LiteralShape::Suffix => s.ends_with(self.needle),
-            LiteralShape::Contains => s.contains(self.needle),
+            LiteralShape::Exact => bytes == needle,
+            LiteralShape::Prefix => bytes.starts_with(needle),
+            LiteralShape::Suffix => bytes.ends_with(needle),
+            LiteralShape::Contains => self.finder.as_ref().is_none_or(|f| f.find(bytes).is_some()),
         };
         Ok(hit != self.negated)
     }

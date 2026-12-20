@@ -41,6 +41,7 @@ datafusion-distributed = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 iceberg = { workspace = true }
+memchr = { workspace = true }
 metrics = { workspace = true }
 num-traits = { workspace = true }
 object_store = { workspace = true }
@@ -48,6 +49,7 @@ parquet = { workspace = true, features = ["async"] }
 parquet-variant-compute = { workspace = true, optional = true }
 rayon = { workspace = true }
 serde_json = { workspace = true }
+simdutf8 = { workspace = true }
 sysinfo = { workspace = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }

@@ -169,6 +169,8 @@ twox-hash = { version = "2.1", default-features = false, features = ["std", "xxh
 sha1 = "0.10"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 crc32c = "0.6"
+memchr = "2.8.3"
+simdutf8 = "0.1.5"
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 semver = { version = "1", features = ["serde"] }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }

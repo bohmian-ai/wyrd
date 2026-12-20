@@ -698,11 +698,28 @@ impl PartCutTable {
         let mut hasher = DefaultHasher::new();
         key.hash(&mut hasher);
         let slot = usize::try_from(hasher.finish() % Self::SLOTS as u64).expect("below SLOTS");
+        let part = u32::try_from(slot).expect("below SLOTS");
         if self.keys[slot] != Some(key) {
             self.keys[slot] = Some(key);
-            self.words[slot * (Self::HEAD_WORDS + self.n) + 1] = 0;
+            let (_, range) = self.slot_bounds(part);
+            self.words[range.start + 1] = 0;
         }
-        u32::try_from(slot).expect("below SLOTS")
+        part
+    }
+
+    /// Returns the owner tag and word range of `part`'s direct-mapped slot.
+    fn slot_bounds(&self, part: u32) -> (u64, std::ops::Range<usize>) {
+        let width = Self::HEAD_WORDS + self.n;
+        let start = (part as usize & (Self::SLOTS - 1)) * width;
+        ((u64::from(part) << 32) | 1, start..start + width)
+    }
+
+    /// Returns `part`'s current ascending cutoff rank when its slot carries
+    /// `part`'s owner tag, or `u64::MAX` on owner mismatch.
+    fn current_cut(&self, part: u32) -> u64 {
+        let (tag, range) = self.slot_bounds(part);
+        let entry = &self.words[range];
+        if entry[1] == tag { entry[0] } else { u64::MAX }
     }
 
     /// Returns `false` when ascending `rank` of a row of `part` lies strictly
@@ -711,10 +728,8 @@ impl PartCutTable {
     /// returns `true`. A claim with `seed` other than [`CUT_NO_SEED`] takes it
     /// as the cut at once and holds no codes.
     fn admit(&mut self, part: u32, rank: u64, seed: u64) -> bool {
-        let (n, tag) = (self.n, (u64::from(part) << 32) | 1);
-        let width = Self::HEAD_WORDS + n;
-        let start = (part as usize & (Self::SLOTS - 1)) * width;
-        let entry = &mut self.words[start..start + width];
+        let (tag, range) = self.slot_bounds(part);
+        let entry = &mut self.words[range];
         if entry[1] == tag && rank > entry[0] {
             return false;
         }
@@ -784,9 +799,8 @@ impl PartCutTable {
     /// slot.
     #[cfg(test)]
     fn entry(&self, part: u32) -> &[u64] {
-        let width = Self::HEAD_WORDS + self.n;
-        let start = (part as usize & (Self::SLOTS - 1)) * width;
-        &self.words[start..start + width]
+        let (_, range) = self.slot_bounds(part);
+        &self.words[range]
     }
 }
 
@@ -837,6 +851,39 @@ enum SeedRows<'a> {
 /// lane at most once per scan batch, however many segments read it.
 #[cfg(test)]
 static ELIGIBLE_SEED_WALKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide test counter of verdict-lane lookups executed inside
+/// [`Phase1SegmentIngestor::ingest_deferred_front_coded`].
+#[cfg(test)]
+static DEFERRED_LANE_ACCESSES: AtomicUsize = AtomicUsize::new(0);
+
+/// Admits ascending rank `r` against `cut` (if open) and `best` (capped at
+/// `limit`), tightening `local_cut` after admission and whenever `best` is full.
+fn admit_deferred_rank(
+    cut: Option<&mut (u32, &mut PartCutTable)>,
+    seed: u64,
+    best: &mut BinaryHeap<u32>,
+    limit: usize,
+    r: u32,
+    local_cut: &mut u64,
+) {
+    if let Some((part, table)) = cut {
+        if !table.admit(*part, u64::from(r), seed) {
+            return;
+        }
+        *local_cut = (*local_cut).min(table.current_cut(*part));
+    }
+    if best.len() < limit {
+        best.push(r);
+    } else if let Some(mut worst) = best.peek_mut() && r < *worst {
+        *worst = r;
+    } else {
+        return;
+    }
+    if best.len() == limit && let Some(&worst) = best.peek() {
+        *local_cut = (*local_cut).min(u64::from(worst));
+    }
+}
 
 /// A scan batch's fully referenced slice
 /// ([`SpanProbeDictResolver::record_full_domain`]) and, once

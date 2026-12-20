@@ -54,8 +54,8 @@ fn collect_table_map(table: &[u64], desc: &RecordDesc) -> BTreeMap<Vec<u64>, (u6
 ///
 /// # Panics
 ///
-/// Panics when any loop errors, when `desc` is not a 4x6, 4x7, 5x6, 5x7,
-/// or 5x8 shape, or when the loops disagree.
+/// Panics when any loop errors, when `desc` is not a 2x4, 4x6, 4x7, 5x6,
+/// 5x7, or 5x8 shape, or when the loops disagree.
 fn assert_pipelined_matches_scalar(
     desc: &RecordDesc,
     cap: usize,
@@ -107,18 +107,15 @@ fn assert_pipelined_matches_scalar(
         cand: CountCandidates::none(),
     };
     let cf_scal = match (desc.key_words, rw) {
-        (4, 6) => p_scal
-            .visit_block_spec::<4, 6, false>(block)
-            .expect("scalar 4x6"),
+        (2, 4) | (4, 6) | (5, 7) => {
+            fold_count_rep_with(&mut p_scal, block, true).expect("scalar count/rep")
+        }
         (4, 7) => p_scal
             .visit_block_spec::<4, 7, false>(block)
             .expect("scalar 4x7"),
         (5, 6) => p_scal
             .visit_block_spec::<5, 6, false>(block)
             .expect("scalar 5x6"),
-        (5, 7) => p_scal
-            .visit_block_spec::<5, 7, false>(block)
-            .expect("scalar 5x7"),
         (5, 8) => p_scal
             .visit_block_spec::<5, 8, false>(block)
             .expect("scalar 5x8"),
@@ -314,12 +311,16 @@ fn count_rep_rows(kw: usize, rows: impl Iterator<Item = (u64, u64, u64)>) -> Vec
     out
 }
 
-/// Folds a 4x6 or 5x7 count/representative `block` through `visit_block`
+/// Folds a 2x4, 4x6, or 5x7 count/representative `block` through `visit_block`
 /// (the fused loop at depth zero) or the scalar reference loop.
 ///
 /// # Errors
 ///
 /// Returns the probe's error, such as query cancellation.
+///
+/// # Panics
+///
+/// Panics if `scalar` is `true` and `probe.desc.key_words` is not `2`, `4`, or `5`.
 fn fold_count_rep_with(
     probe: &mut TableProbe<'_>,
     block: &[u64],
@@ -327,8 +328,10 @@ fn fold_count_rep_with(
 ) -> DataFusionResult<ControlFlow<()>> {
     match (scalar, probe.desc.key_words) {
         (false, _) => probe.visit_block(block),
+        (true, 2) => probe.visit_block_spec::<2, 4, false>(block),
         (true, 4) => probe.visit_block_spec::<4, 6, false>(block),
-        (true, _) => probe.visit_block_spec::<5, 7, false>(block),
+        (true, 5) => probe.visit_block_spec::<5, 7, false>(block),
+        (true, kw) => panic!("unsupported count/rep test key width {kw}"),
     }
 }
 
@@ -440,7 +443,7 @@ fn compact_count_rep_fold_matches_generic_fold() {
 /// every key shares home slot zero (`used_bits == 64`).
 #[test]
 fn fused_count_rep_matches_scalar_across_ring_lengths_and_collisions() {
-    for kw in [4_usize, 5] {
+    for kw in [2_usize, 4, 5] {
         let desc = count_rep_desc(kw, kw);
         for n in [
             0,
@@ -448,13 +451,26 @@ fn fused_count_rep_matches_scalar_across_ring_lengths_and_collisions() {
             PROBE_RING_LEN - 1,
             PROBE_RING_LEN,
             PROBE_RING_LEN + 1,
+            31,
+            32,
+            33,
             49,
+            1_025,
         ] {
-            let dups = (0..n as u64).map(|i| (i % 7, 1 + i % 3, 900 - i));
-            let distinct = (0..n as u64).map(|i| (i, 1, i));
-            for block in [count_rep_rows(kw, dups), count_rep_rows(kw, distinct)] {
+            let cap = if n > 49 { 2_048 } else { 64 };
+            let dups = (0..n as u64).map(|i| (i % 7, 1 + i % 3, 2_000 - i));
+            let distinct = (0..n as u64).map(|i| (i, 1, 2_000 - i));
+            let mut blocks = vec![count_rep_rows(kw, dups), count_rep_rows(kw, distinct)];
+            if kw == 2 && n > 0 {
+                blocks.push(
+                    (0..n as u64)
+                        .flat_map(|i| [7, i % 11, 1 + i % 3, 2_000 - i])
+                        .collect(),
+                );
+            }
+            for block in blocks {
                 for used_bits in [0, 64] {
-                    let geometry = (64, fill_threshold(64), 2);
+                    let geometry = (cap, fill_threshold(cap), 2);
                     let fused = probe_count_rep(&desc, geometry, used_bits, &block, false);
                     let scalar = probe_count_rep(&desc, geometry, used_bits, &block, true);
                     assert_eq!(fused, scalar, "kw={kw} n={n} used_bits={used_bits}");
@@ -470,7 +486,7 @@ fn fused_count_rep_matches_scalar_across_ring_lengths_and_collisions() {
 #[test]
 fn fused_count_rep_matches_scalar_on_null_reps_ties_and_count_overflow() {
     let codes = [MINCODE_NONE, 2, 2, 1, MINCODE_NONE];
-    for kw in [4_usize, 5] {
+    for kw in [2_usize, 4, 5] {
         let desc = count_rep_desc(kw, kw);
         let rows = (0_u64..60).map(|i| {
             let count = if i % 5 == 0 { (u64::MAX >> 1) - i } else { 1 };
@@ -502,7 +518,7 @@ fn fused_count_rep_matches_scalar_on_null_reps_ties_and_count_overflow() {
 fn fused_count_rep_saturates_before_and_during_ring_drain() {
     let n = 40_usize;
     let drain_start = n - PROBE_RING_LEN;
-    for kw in [4_usize, 5] {
+    for kw in [2_usize, 4, 5] {
         let desc = count_rep_desc(kw, kw);
         let block = count_rep_rows(kw, (0..n as u64).map(|i| (i, 1, i)));
         for (full_at, brk) in [(5, true), (drain_start + 6, true), (n, false)] {
@@ -525,10 +541,10 @@ fn fused_count_rep_cancels_inside_long_collision_chain() {
     let token = CancellationToken::new();
     token.cancel();
     let cancel = CancelFlag::new(token);
-    for kw in [4_usize, 5] {
+    for kw in [2_usize, 4, 5] {
         let desc = count_rep_desc(kw, kw);
         let block = count_rep_rows(kw, (0..60).map(|i| (i, 1, i)));
-        let run = |scalar: bool| {
+        let run = |start: usize, scalar: bool| {
             let mut table = vec![0_u64; 256 * desc.words()];
             let geometry = (256, fill_threshold(256), 64);
             let mut probe = fresh_probe(
@@ -538,21 +554,24 @@ fn fused_count_rep_cancels_inside_long_collision_chain() {
                 geometry,
                 CountCandidates::none(),
             );
-            // Skip the first-record poll so only the chain-step poll at
-            // `ops == CANCEL_POLL_INTERVAL` observes the cancellation.
-            (probe.processed, probe.ops) = (1, 1);
+            (probe.processed, probe.ops) = (start, start);
             let err = fold_count_rep_with(&mut probe, &block, scalar).expect_err("cancelled");
             assert!(err.to_string().contains("query cancelled"), "{err}");
             let state = (probe.ops, probe.table_len, probe.observed_n);
             (state, table)
         };
-        let fused = run(false);
+        let hashing = run(0, false);
+        assert_eq!(hashing.0, (0, 0, 0), "stops during hash_counted");
+        assert_eq!(hashing, run(0, true));
+        // Skip the first-record poll so only the chain-step poll at
+        // `ops == CANCEL_POLL_INTERVAL` observes the cancellation.
+        let fused = run(1, false);
         assert_eq!(fused.0.0, CANCEL_POLL_INTERVAL);
         assert!(
             fused.0.1 > 0 && fused.0.1 < 60,
             "stops inside the chain walk"
         );
-        assert_eq!(fused, run(true));
+        assert_eq!(fused, run(1, true));
     }
 }
 
@@ -565,7 +584,7 @@ fn fused_count_rep_cancels_inside_long_collision_chain() {
 /// Panics if a probe fails or the loops disagree.
 #[test]
 fn count_rep_subdivision_with_narrow_route_matches_scalar() {
-    for (kw, route_words) in [(4_usize, 2), (4, 4), (5, 2), (5, 5)] {
+    for (kw, route_words) in [(2_usize, 1), (2, 2), (4, 2), (4, 4), (5, 2), (5, 5)] {
         let desc = count_rep_desc(kw, route_words);
         let rows = (0_u64..70).map(|i| (i % 23, 1 + i % 2, 700 - i));
         let block = count_rep_rows(kw, rows);
@@ -598,9 +617,9 @@ fn count_rep_subdivision_dispatches_fused_loop() {
     let open = CancelFlag::new(CancellationToken::new());
     let folded = CANCEL_POLL_INTERVAL - 1 - PROBE_RING_LEN;
     let cap = 4_096;
-    for (kw, route_words, depth, sub) in [4_usize, 5]
+    for (kw, route_words, depth, sub) in [2_usize, 4, 5]
         .into_iter()
-        .flat_map(|kw| [(kw, 2), (kw, kw)])
+        .flat_map(|kw| [(kw, kw / 2), (kw, kw)])
         .flat_map(|(kw, r)| [(kw, r, 1_u8, 3_u64), (kw, r, 2, 41)])
     {
         let desc = count_rep_desc(kw, route_words);
@@ -630,11 +649,11 @@ fn count_rep_subdivision_dispatches_fused_loop() {
             (probe.pbits, probe.depth, probe.sub) = (2, depth, sub);
             (probe.processed, probe.ops) = (1, 1);
             let flow = match (loop_kind, kw) {
-                (0, _) => probe.visit_block(block),
-                (1, 4) => probe.visit_block_spec::<4, 6, false>(block),
-                (1, _) => probe.visit_block_spec::<5, 7, false>(block),
+                (0 | 1, _) => fold_count_rep_with(&mut probe, block, loop_kind == 1),
+                (_, 2) => probe.visit_block_spec_pipelined::<2, 4, false>(block),
                 (_, 4) => probe.visit_block_spec_pipelined::<4, 6, false>(block),
-                (_, _) => probe.visit_block_spec_pipelined::<5, 7, false>(block),
+                (_, 5) => probe.visit_block_spec_pipelined::<5, 7, false>(block),
+                (_, kw) => panic!("unsupported count/rep test key width {kw}"),
             };
             (flow.is_err(), probe.observed_n, table)
         };
@@ -796,7 +815,7 @@ fn count_rep_top_k(desc: &RecordDesc, block: &[u64], scalar: bool) -> (u64, u64,
 /// Top-K, threshold, and group total as scanning the scalar loop's table.
 #[test]
 fn fused_count_rep_candidates_match_scan_top_k() {
-    for kw in [4_usize, 5] {
+    for kw in [2_usize, 4, 5] {
         let desc = count_rep_desc(kw, kw);
         let rows = (0_u64..90).map(|i| (i % 17, 1 + i % 2, 300 - i));
         let block = count_rep_rows(kw, rows);
@@ -1108,13 +1127,13 @@ fn shape(desc: &RecordDesc) -> Shape {
 }
 
 /// Returns how many blocks kernel instance `id` folded, so far in this
-/// process, for descriptors of shape `want`.
-fn kernel_blocks(id: KernelId, want: &Shape) -> usize {
+/// process, for descriptors of shape `want` (or all shapes when `None`).
+fn kernel_blocks(id: KernelId, want: Option<&Shape>) -> usize {
     let seen = FUSED_KERNELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     seen.iter()
-        .filter(|(i, d, _)| *i == id && shape(d) == *want)
+        .filter(|(i, d, _)| *i == id && want.is_none_or(|w| shape(d) == *w))
         .map(|(_, _, blocks)| blocks)
         .sum()
 }
@@ -1440,11 +1459,11 @@ fn fused_adds_probe_matches_scalar_across_ring_lengths_and_collisions() -> DataF
             for block in [dups, distinct] {
                 for used_bits in [0, 64] {
                     let geometry = (64, fill_threshold(64), used_bits, 3);
-                    let before = kernel_blocks(id, &want);
+                    let before = kernel_blocks(id, Some(&want));
                     let run =
                         assert_agg_loops_agree(&desc, &cancel, geometry, (0, 0, 0), 0, &block);
                     assert!(!run.err && !run.brk && run.ids.is_some());
-                    assert!(kernel_blocks(id, &want) > before, "{id:?} not taken");
+                    assert!(kernel_blocks(id, Some(&want)) > before, "{id:?} not taken");
                 }
             }
         }
@@ -1590,7 +1609,7 @@ fn saturated_fused_aggregate_owner_recovers_exact_groups() -> DataFusionResult<(
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(depth);
         });
-        let before = kernel_blocks(id, &want_shape);
+        let before = kernel_blocks(id, Some(&want_shape));
         fold.fold_partition(0, &input)?;
         let out = fold.finish()?;
         let (words, _) = owned_result_records(out.words(), ResultForm::Runs, rw);
@@ -1603,7 +1622,10 @@ fn saturated_fused_aggregate_owner_recovers_exact_groups() -> DataFusionResult<(
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         assert!(depths.len() >= 2, "{id:?} split only at depths {depths:?}");
-        assert!(kernel_blocks(id, &want_shape) > before, "{id:?} not taken");
+        assert!(
+            kernel_blocks(id, Some(&want_shape)) > before,
+            "{id:?} not taken"
+        );
     }
     assert_eq!(pool.reserved(), 0);
     Ok(())
@@ -1669,8 +1691,8 @@ async fn vortex_table(
 
 /// Runs `sql` through the fused plan and DataFusion's reference plan,
 /// asserting equal rows (order-insensitive) and that kernel instance `id`
-/// folded at least one block for a descriptor of exactly shape `want`.
-/// Returns the result row count.
+/// folded at least one block of shape `want` (when `Some`), or zero blocks
+/// across all descriptor shapes (when `None`). Returns the result row count.
 ///
 /// # Errors
 ///
@@ -1678,12 +1700,12 @@ async fn vortex_table(
 ///
 /// # Panics
 ///
-/// Panics if the rows differ or the kernel did not fold `want`.
+/// Panics if the rows differ or kernel activation disagrees with `want`.
 async fn assert_fused_sql(
     ctx: &datafusion::prelude::SessionContext,
     sql: &str,
     id: KernelId,
-    want: &Shape,
+    want: Option<&Shape>,
 ) -> DataFusionResult<usize> {
     use datafusion::physical_plan::collect;
 
@@ -1700,11 +1722,19 @@ async fn assert_fused_sql(
     let reference = ctx.sql(sql).await?.create_physical_plan().await?;
     let want_rows = collect(reference, ctx.task_ctx()).await?;
     assert_eq!(lines(&got)?, lines(&want_rows)?, "{sql}");
-    assert!(
-        folded > 0,
-        "{sql}: {id:?} never folded {want:?}; ran {:?}",
-        kernels_seen()
-    );
+    match want {
+        Some(w) => assert!(
+            folded > 0,
+            "{sql}: {id:?} never folded {w:?}; ran {:?}",
+            kernels_seen()
+        ),
+        None => assert_eq!(
+            folded,
+            0,
+            "{sql}: {id:?} unexpectedly folded; ran {:?}",
+            kernels_seen()
+        ),
+    }
     Ok(got
         .iter()
         .map(arrow::record_batch::RecordBatch::num_rows)
@@ -1818,9 +1848,88 @@ async fn hits_shapes_select_exact_fused_kernels_and_match_datafusion() -> DataFu
             (5, 7, vec![(Count, 5), (MinCode, 6)], 5, None, false),
         ),
     ];
+    let compact_before = kernel_blocks((CountRep, 2, 4), None);
     for (sql, id, want) in &cases {
-        assert!(assert_fused_sql(&ctx, sql, *id, want).await? > 0, "{sql}");
+        assert!(
+            assert_fused_sql(&ctx, sql, *id, Some(want)).await? > 0,
+            "{sql}"
+        );
     }
+    assert_eq!(kernel_blocks((CountRep, 2, 4), None), compact_before);
+    Ok(())
+}
+
+/// Dictionary-backed `url` grouping (`SELECT url, COUNT(*)` and constant
+/// `SELECT 1, url, COUNT(*)`) runs `(CountRep, 2, 4)` with DataFusion parity;
+/// `COUNT(url)` and non-`2x4` or pure-dedup shapes never select it.
+///
+/// # Errors
+///
+/// Returns a fixture, descriptor, planning, or execution error.
+///
+/// # Panics
+///
+/// Panics if rows differ, `2x4` is missed, or a negative control hits `2x4`.
+#[tokio::test]
+async fn compact_url_count_selects_2x4_kernel_and_matches_datafusion() -> DataFusionResult<()> {
+    use HitLayout::CountRep;
+    use SlotKind::{Count, MinCode, SumI64};
+    use arrow::array::{RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    let urls: Vec<Option<String>> = (0..18)
+        .flat_map(|g| (0..=(g * 2)).map(move |_| Some(format!("https://ex.test/p{g}"))))
+        .chain((0..4).map(|_| Some(String::new())))
+        .chain((0..2).map(|_| None))
+        .collect();
+    let schema = std::sync::Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let batch = RecordBatch::try_new(schema, vec![std::sync::Arc::new(StringArray::from(urls))])?;
+    let ctx = vortex_table(&[batch.clone(), batch]).await?;
+    let (id, want) = (
+        (CountRep, 2, 4),
+        (2, 4, vec![(Count, 2), (MinCode, 3)], 2, None, false),
+    );
+    for sql in [
+        "SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC LIMIT 10",
+        "SELECT 1, url, COUNT(*) AS c FROM t GROUP BY 1, url ORDER BY c DESC LIMIT 10",
+    ] {
+        assert_eq!(
+            assert_fused_sql(&ctx, sql, id, Some(&want)).await?,
+            10,
+            "{sql}"
+        );
+    }
+    let nn = "SELECT url, COUNT(url) AS c FROM t GROUP BY url ORDER BY c DESC LIMIT 10";
+    assert_eq!(assert_fused_sql(&ctx, nn, id, None).await?, 10, "{nn}");
+    let before = kernel_blocks(id, None);
+    let mut wide_2x5 = count_rep_desc(2, 2);
+    wide_2x5.words += 1;
+    let mk = |s: &[SlotKind], sen, v| RecordDesc::try_new(2, 2, s, sen, v);
+    let refused = [
+        (false, mk(&[Count, MinCode], Some(0), true)?),
+        (false, mk(&[Count, SumI64], Some(0), false)?),
+        (false, pair_desc(2, false)?),
+        (false, wide_2x5),
+        (false, count_rep_desc(4, 4)),
+        (false, count_rep_desc(5, 5)),
+        (false, pair_desc(4, false)?),
+        (false, pair_desc(5, true)?),
+        (true, count_rep_desc(2, 2)),
+    ];
+    let cancel = CancelFlag::new(CancellationToken::new());
+    for (pure_dedup, desc) in &refused {
+        let mut table = vec![0_u64; 16 * desc.words()];
+        let mut probe = fresh_probe(
+            &mut table,
+            desc,
+            &cancel,
+            (16, 12, 0),
+            CountCandidates::none(),
+        );
+        probe.pure_dedup = *pure_dedup;
+        assert!(probe.visit_block(&vec![0_u64; desc.words()])?.is_continue());
+    }
+    assert_eq!(kernel_blocks(id, None), before, "negative control hit 2x4");
     Ok(())
 }
 
@@ -1879,7 +1988,7 @@ async fn q27_selects_implicit_count_kernel_and_matches_datafusion() -> DataFusio
             "SELECT counter_id, AVG(octet_length(url)) AS l, COUNT(*) AS c FROM t {filter} \
              GROUP BY counter_id HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25"
         );
-        let rows = assert_fused_sql(&ctx, &sql, (HitLayout::AvgCount, 1, 6), &want).await?;
+        let rows = assert_fused_sql(&ctx, &sql, (HitLayout::AvgCount, 1, 6), Some(&want)).await?;
         assert_eq!(rows, 2, "{sql}");
     }
     Ok(())
@@ -1920,6 +2029,7 @@ async fn q11_distinct_pairs_select_pair_kernels_and_match_datafusion() -> DataFu
         ((true, false), identity),
         ((true, true), nullable),
     ];
+    let compact_before = kernel_blocks((HitLayout::CountRep, 2, 4), None);
     for ((schema_nullable, nulls), (id, want)) in cases {
         let part = |rows| file(schema_nullable, nulls, rows);
         let ctx = vortex_table(&[part(0..9_000)?, part(9_000..9_400)?]).await?;
@@ -1929,9 +2039,17 @@ async fn q11_distinct_pairs_select_pair_kernels_and_match_datafusion() -> DataFu
                    FROM t {filter} GROUP BY "MobilePhone", "MobilePhoneModel"
                    ORDER BY u DESC, "MobilePhone", "MobilePhoneModel" LIMIT 10"#
             );
-            assert_eq!(assert_fused_sql(&ctx, &sql, id, &want).await?, 10, "{sql}");
+            assert_eq!(
+                assert_fused_sql(&ctx, &sql, id, Some(&want)).await?,
+                10,
+                "{sql}"
+            );
         }
     }
+    assert_eq!(
+        kernel_blocks((HitLayout::CountRep, 2, 4), None),
+        compact_before
+    );
     Ok(())
 }
 

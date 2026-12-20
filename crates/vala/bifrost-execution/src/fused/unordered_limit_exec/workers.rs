@@ -24,6 +24,7 @@ use vortex::encodings::fastlanes::{
 };
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
+use super::execution::{LimitWork, PhaseBWorkerOut};
 #[cfg(test)]
 use super::{ActiveWorkerGuard, PhaseBStats};
 use super::{
@@ -38,6 +39,7 @@ use super::{
     read_arrow_i64, read_arrow_u64, reserve_count_entry, slice_validity, unwrap_prim_extension,
     unwrap_shared, vortex_col_row_eq_key_val,
 };
+use crate::fused::top_k_scan::elapsed_ns;
 use crate::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Shared immutable state owned by every spawned Phase B parallel worker.
@@ -64,6 +66,8 @@ pub(super) struct PhaseBShared {
     pub(super) pool: Arc<dyn MemoryPool>,
     /// Substrate diagnostic metric handles.
     pub(super) substrate: UnorderedLimitSubstrateMetrics,
+    /// Whether work diagnostics are enabled for this execution.
+    pub(super) diag_enabled: bool,
     /// Optional attempt cancellation token.
     pub(super) attempt_cancel: Option<CancellationToken>,
 }
@@ -112,6 +116,8 @@ struct PhaseBScanState<'a> {
     base_bytes: usize,
     /// Optional attempt cancellation token.
     cancel: Option<&'a CancellationToken>,
+    /// Execution-local counters and `(fixed_first, general)` batch counts when diagnostics are enabled.
+    work: Option<(LimitWork, u64, u64)>,
 }
 
 /// Records one primary-key hit for `local_r`, either incrementing the sole
@@ -574,12 +580,16 @@ impl PhaseBScanState<'_> {
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
             let unwrapped = unwrap_prim_extension(unwrap_shared(sliced_col));
+            let c0 = self.work.as_ref().map(|_| std::time::Instant::now());
             let consumed = self.dispatch_primary_tile(
                 (&unwrapped, &span_ancestor, local_start),
                 filter,
                 lazy_sec,
                 tile_scratch,
             )?;
+            if let (Some(t), Some((w, _, _))) = (c0, self.work.as_mut()) {
+                w.consume_ns = w.consume_ns.saturating_add(elapsed_ns(t));
+            }
             if !consumed {
                 let sub_leaf = if base_off + local_start == 0 && span_len == leaf.len() {
                     leaf.clone()
@@ -587,13 +597,19 @@ impl PhaseBScanState<'_> {
                     leaf.slice(base_off + local_start..base_off + local_start + span_len)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?
                 };
-                if let Some((rb, _batch_bytes)) = admit_and_decode_scan_batch(
+                let d0 = self.work.as_ref().map(|_| std::time::Instant::now());
+                let decoded = admit_and_decode_scan_batch(
                     VortexScanBatch::Vortex(sub_leaf),
                     self.raw_schema,
                     &mut self.ctx,
                     &mut self.worker_res,
                     self.base_bytes,
-                )? {
+                )?;
+                if let (Some(t), Some((w, _, _))) = (d0, self.work.as_mut()) {
+                    w.decode_ns = w.decode_ns.saturating_add(elapsed_ns(t));
+                }
+                if let Some((rb, _batch_bytes)) = decoded {
+                    let c1 = self.work.as_ref().map(|_| std::time::Instant::now());
                     consume_arrow_batch_fixed_first(
                         &rb,
                         filter,
@@ -601,6 +617,9 @@ impl PhaseBScanState<'_> {
                         &mut self.local_counts,
                         self.cancel,
                     )?;
+                    if let (Some(t), Some((w, _, _))) = (c1, self.work.as_mut()) {
+                        w.consume_ns = w.consume_ns.saturating_add(elapsed_ns(t));
+                    }
                     drop(rb);
                     self.worker_res.sync_exact(self.base_bytes)?;
                 }
@@ -622,7 +641,12 @@ impl PhaseBScanState<'_> {
             .iter()
             .map(|&(scan_col, _)| scan_col)
             .collect();
+        let d0 = self.work.as_ref().map(|_| std::time::Instant::now());
         let segs = peel_scan_batch(scan_batch, &needed_cols, &mut self.ctx)?;
+        if let (Some(t), Some((w, _, _))) = (d0, self.work.as_mut()) {
+            w.decode_ns = w.decode_ns.saturating_add(elapsed_ns(t));
+        }
+        let c0 = self.work.as_ref().map(|_| std::time::Instant::now());
         for seg in &segs {
             let seg_res: DataFusionResult<()> = (|| {
                 for row in 0..seg.len {
@@ -651,6 +675,9 @@ impl PhaseBScanState<'_> {
             self.resolver.retire_span();
             seg_res?;
         }
+        if let (Some(t), Some((w, _, _))) = (c0, self.work.as_mut()) {
+            w.consume_ns = w.consume_ns.saturating_add(elapsed_ns(t));
+        }
         Ok(())
     }
 
@@ -668,14 +695,19 @@ impl PhaseBScanState<'_> {
         tile_scratch: &mut PrimaryTileScratch,
     ) -> DataFusionResult<()> {
         check_cancelled(self.cancel)?;
-        match (&self.matcher.primary_fixed, batch) {
+        let has_work = self.work.is_some();
+        let (rows, is_fixed) = match (&self.matcher.primary_fixed, batch) {
             (Some(filter), VortexScanBatch::Vortex(chunk)) => {
-                self.consume_vortex_fixed_first(&chunk, filter, tile_scratch)
+                let n = if has_work { chunk.len() } else { 0 };
+                self.consume_vortex_fixed_first(&chunk, filter, tile_scratch)?;
+                (n, true)
             }
             (Some(filter), VortexScanBatch::Arrow(rb)) => {
+                let n = if has_work { rb.num_rows() } else { 0 };
                 let batch_bytes = rb.get_array_memory_size();
                 self.worker_res
                     .sync_exact(self.base_bytes.saturating_add(batch_bytes))?;
+                let c0 = self.work.as_ref().map(|_| std::time::Instant::now());
                 consume_arrow_batch_fixed_first(
                     &rb,
                     filter,
@@ -683,12 +715,37 @@ impl PhaseBScanState<'_> {
                     &mut self.local_counts,
                     self.cancel,
                 )?;
+                if let (Some(t), Some((w, _, _))) = (c0, self.work.as_mut()) {
+                    w.consume_ns = w.consume_ns.saturating_add(elapsed_ns(t));
+                }
                 drop(rb);
                 self.worker_res.sync_exact(self.base_bytes)?;
-                Ok(())
+                (n, true)
             }
-            (None, scan_batch) => self.consume_batch_general(scan_batch),
+            (None, scan_batch) => {
+                let n = if has_work {
+                    match &scan_batch {
+                        VortexScanBatch::Vortex(a) => a.len(),
+                        VortexScanBatch::Arrow(rb) => rb.num_rows(),
+                    }
+                } else {
+                    0
+                };
+                self.consume_batch_general(scan_batch)?;
+                (n, false)
+            }
+        };
+        if let Some((w, fixed, general)) = self.work.as_mut() {
+            w.decoded_rows = w
+                .decoded_rows
+                .saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
+            if is_fixed {
+                *fixed = fixed.saturating_add(1);
+            } else {
+                *general = general.saturating_add(1);
+            }
         }
+        Ok(())
     }
 
     /// Drains every batch from `stream` into `self.local_counts` while
@@ -983,7 +1040,7 @@ pub(super) async fn run_phase_b_worker(
     mut initial_stream: Option<VortexBatchStream>,
     mut claim: Option<RunningClaim>,
     shared: Arc<PhaseBShared>,
-) -> DataFusionResult<(Vec<i64>, FusedReservation)> {
+) -> PhaseBWorkerOut {
     #[cfg(test)]
     let _worker_guard = shared.scheduler.enter_worker();
     let mut worker_res = FusedReservation::new("FusedUnorderedLimitExec[worker]", &shared.pool);
@@ -1021,17 +1078,15 @@ pub(super) async fn run_phase_b_worker(
         worker_res,
         base_bytes,
         cancel: shared.attempt_cancel.as_ref(),
+        work: shared.diag_enabled.then(|| (LimitWork::default(), 0, 0)),
     };
 
     let mut range_opener = crate::vortex_scan::LiveScanRangeOpener::new();
-    let mut w_files_opened = 0usize;
-    let mut w_scans_built = 0usize;
-    let mut w_segments_scanned = 0usize;
-    let mut w_bytes_read = 0usize;
-
+    let (mut w_files_opened, mut w_scans_built, mut w_segments_scanned, mut w_bytes_read) =
+        (0_usize, 0_usize, 0_usize, 0_usize);
     if let Some(mut stream) = initial_stream.take() {
-        let segs = state.drain_stream(&mut stream, &mut tile_scratch).await?;
-        w_segments_scanned = w_segments_scanned.saturating_add(segs);
+        w_segments_scanned = w_segments_scanned
+            .saturating_add(state.drain_stream(&mut stream, &mut tile_scratch).await?);
     }
 
     while let Some(morsel) = next_phase_b_morsel(&shared.scheduler, worker_idx, &mut claim) {
@@ -1050,6 +1105,7 @@ pub(super) async fn run_phase_b_worker(
         }
         w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
+        let o0 = state.work.as_ref().map(|_| std::time::Instant::now());
         let (mut batch_stream, rebound) = open_morsel_range_cancellable(
             &mut range_opener,
             &shared.phase_b_source,
@@ -1059,6 +1115,10 @@ pub(super) async fn run_phase_b_worker(
             shared.attempt_cancel.as_ref(),
         )
         .await?;
+        if let (Some(t), Some((w, _, _))) = (o0, state.work.as_mut()) {
+            w.scans = w.scans.saturating_add(1);
+            w.open_ns = w.open_ns.saturating_add(elapsed_ns(t));
+        }
         if !rebound {
             w_files_opened = w_files_opened.saturating_add(1);
         }
@@ -1066,6 +1126,9 @@ pub(super) async fn run_phase_b_worker(
             .drain_stream(&mut batch_stream, &mut tile_scratch)
             .await?;
         if segs == 0 {
+            if let Some((w, _, _)) = state.work.as_mut() {
+                w.empty_scans = w.empty_scans.saturating_add(1);
+            }
             shared
                 .scheduler
                 .record_skipped_for_worker(worker_idx, morsel_units);
@@ -1080,7 +1143,7 @@ pub(super) async fn run_phase_b_worker(
     shared.substrate.bytes_read.add(w_bytes_read);
 
     state.resolver.retire_span();
-    Ok((state.local_counts, state.worker_res))
+    Ok((state.local_counts, state.worker_res, state.work))
 }
 
 /// Consumes one decoded Arrow [`RecordBatch`] into a parallel-escape worker's
@@ -1275,10 +1338,8 @@ pub(super) async fn run_parallel_escape_worker(
         _pco_scratch_res: pco_scratch_res,
     };
     let mut range_opener = crate::vortex_scan::LiveScanRangeOpener::new();
-    let mut w_files_opened = 0usize;
-    let mut w_scans_built = 0usize;
-    let mut w_segments_scanned = 0usize;
-    let mut w_bytes_read = 0usize;
+    let (mut w_files_opened, mut w_scans_built, mut w_segments_scanned, mut w_bytes_read) =
+        (0_usize, 0_usize, 0_usize, 0_usize);
 
     if let Some(mut stream) = initial_stream.take() {
         let segs = state.drain_stream(&mut stream).await?;

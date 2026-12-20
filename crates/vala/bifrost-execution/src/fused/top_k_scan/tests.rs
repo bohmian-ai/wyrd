@@ -1126,84 +1126,6 @@ fn make_code_segment(values: &VortexArrayRef, codes: &[Option<u32>]) -> DecodedS
     }
 }
 
-/// A lifted Q23 `LIKE` / `NOT LIKE` row filter must judge each dictionary once
-/// and reuse that verdict lane across segments sharing the dictionary, reject
-/// NULL rows under both polarities, match plain-column evaluation, and settle
-/// the pool once dropped.
-///
-/// # Panics
-///
-/// Panics if fixture setup fails or an assertion does not hold.
-#[tokio::test]
-async fn phase1_row_filter_reuses_dictionary_verdicts_and_rejects_nulls() {
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
-    use datafusion::physical_expr::expressions::{LikeExpr, lit};
-
-    /// Resolves `seg`'s verdict lane and returns its per-row selection.
-    ///
-    /// # Panics
-    ///
-    /// Panics if lane resolution or row selection fails, or if the returned
-    /// count disagrees with the selection.
-    async fn select(filter: &Phase1RowFilter, seg: &DecodedSegment) -> Vec<bool> {
-        let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
-        let lane = filter
-            .resolve_lane(seg, &mut ctx, &CancellationToken::new())
-            .await
-            .expect("verdict lane");
-        let mut selected = Vec::new();
-        let count = filter
-            .select_rows(seg, lane.as_ref(), &mut selected, &mut ctx)
-            .expect("select rows");
-        assert_eq!(count, selected.iter().filter(|&&s| s).count());
-        selected
-    }
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
-    let filter = |negated: bool| Phase1RowFilter {
-        expr: Arc::new(LikeExpr::new(
-            negated,
-            false,
-            Arc::new(Column::new("url", 0)),
-            lit("%google%"),
-        )),
-        schema: Arc::clone(&schema),
-        seg_col: 0,
-        verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
-    };
-    let urls = [
-        "https://google.com/a",
-        "https://example.com/b",
-        "maps.google.com",
-    ];
-    let values = VarBinViewArray::from_iter_str(urls).into_array();
-    let seg_a = make_code_segment(&values, &[Some(0), Some(1), Some(2), None, Some(0)]);
-    let seg_b = make_code_segment(&values, &[Some(1), Some(1), Some(2)]);
-    let plain = DecodedSegment {
-        len: 3,
-        columns: vec![VortexColumn::ArrowFallback {
-            array: Arc::new(StringArray::from(vec![Some(urls[0]), None, Some(urls[1])])),
-            offset: 0,
-            len: 3,
-        }],
-    };
-    let like = filter(false);
-    assert_eq!(
-        select(&like, &seg_a).await,
-        [true, false, true, false, true]
-    );
-    assert_eq!(like.verdicts.entry_count(), 1);
-    assert_eq!(select(&like, &seg_b).await, [false, false, true]);
-    assert_eq!(like.verdicts.entry_count(), 1, "verdict lane is reused");
-    assert_eq!(select(&like, &plain).await, [true, false, false]);
-    let not_like = filter(true);
-    let negated = select(&not_like, &seg_a).await;
-    assert_eq!(negated, [false, true, false, false, false]);
-    assert_eq!(select(&not_like, &plain).await, [false, false, true]);
-    drop((like, not_like));
-    assert_eq!(pool.reserved(), 0);
-}
-
 /// Q23 `LIKE` over mixed dictionary and plain segments admits the plain
 /// column's whole conversion peak before allocating it: 512 `OnPair`
 /// strings of about 1 KiB decode into views plus payload and are then cast
@@ -1260,17 +1182,17 @@ async fn phase1_row_filter_admits_plain_column_conversion_peak() {
             verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
         };
         let lane = filter
-            .resolve_lane(&dict_seg, &mut ctx, &CancellationToken::new())
+            .resolve_lane(&dict_seg, &mut ctx, &CancellationToken::new(), None)
             .await
             .expect("lane");
         let mut selected = Vec::new();
-        let count = filter.select_rows(&dict_seg, lane.as_ref(), &mut selected, &mut ctx);
+        let count = filter.select_rows(&dict_seg, lane.as_ref(), &mut selected, &mut ctx, None);
         assert_eq!(
             (count.expect("dict rows"), selected.as_slice()),
             (1, [true, false, false].as_slice())
         );
         let resident = pool.reserved();
-        let got = filter.select_rows(&plain, None, &mut selected, &mut ctx);
+        let got = filter.select_rows(&plain, None, &mut selected, &mut ctx, None);
         assert_eq!(
             pool.reserved(),
             resident,
@@ -1336,12 +1258,12 @@ async fn phase1_row_filter_admits_onpair_dictionary_lengths_before_execution() {
             verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
         };
         let lane = filter
-            .resolve_lane(&seg, &mut ctx, &CancellationToken::new())
+            .resolve_lane(&seg, &mut ctx, &CancellationToken::new(), None)
             .await;
         if admits {
             let mut selected = Vec::new();
             let lane = lane.expect("lane");
-            let count = filter.select_rows(&seg, lane.as_ref(), &mut selected, &mut ctx);
+            let count = filter.select_rows(&seg, lane.as_ref(), &mut selected, &mut ctx, None);
             assert_eq!(count.expect("rows"), 2);
             assert_eq!(selected, [true, false, false, true]);
         } else {
@@ -1449,15 +1371,15 @@ async fn phase1_row_filter_holds_encoded_onpair_lengths_through_decode() {
             verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
         };
         let mut selected = Vec::new();
-        let rows = filter.select_rows(&plain, None, &mut selected, &mut ctx);
+        let rows = filter.select_rows(&plain, None, &mut selected, &mut ctx, None);
         assert_eq!(pool.reserved(), 0, "limit={limit}: plain scratch released");
         let lane = filter
-            .resolve_lane(&dict, &mut ctx, &CancellationToken::new())
+            .resolve_lane(&dict, &mut ctx, &CancellationToken::new(), None)
             .await;
         if admits {
             assert_eq!((rows.expect("plain rows"), &selected), (n / 2, &want));
             let lane = lane.expect("lane");
-            let count = filter.select_rows(&dict, lane.as_ref(), &mut selected, &mut ctx);
+            let count = filter.select_rows(&dict, lane.as_ref(), &mut selected, &mut ctx, None);
             assert_eq!(
                 (count.expect("dict rows"), selected),
                 (2, vec![true, false, false, true])
@@ -2463,21 +2385,29 @@ async fn row_filter_lane_stays_charged_through_cache_refusal_and_releases() {
         let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
         let cancel = CancellationToken::new();
         for pre in &cached_segs {
-            drop(filter.resolve_lane(pre, &mut ctx, &cancel).await);
+            drop(filter.resolve_lane(pre, &mut ctx, &cancel, None).await);
         }
         if filter.verdicts.entry_count() < cached_segs.len() {
             continue;
         }
         let held = pool.reserved();
-        let outcome = match filter.resolve_lane(&seg, &mut ctx, &cancel).await {
+        let mut w = TopKWork::default();
+        let outcome = match filter
+            .resolve_lane(&seg, &mut ctx, &cancel, Some(&mut w))
+            .await
+        {
             Err(DataFusionError::ResourcesExhausted(_)) => "refused",
             Err(other) => panic!("unexpected error: {other}"),
             Ok(lane) => {
                 let lane = lane.expect("dictionary lane");
                 assert!(pool.reserved() >= held + 3, "live lane is charged");
                 let mut selected = Vec::new();
-                let count = filter.select_rows(&seg, Some(&lane), &mut selected, &mut ctx);
-                assert_eq!(count.expect("select"), 2);
+                let n =
+                    filter.select_rows(&seg, Some(&lane), &mut selected, &mut ctx, Some(&mut w));
+                assert_eq!(
+                    (n.expect("select"), w.lane_builds, w.lane_reuses),
+                    (2, 1, 0)
+                );
                 let cached = filter.verdicts.entry_count() > cached_segs.len();
                 drop(lane);
                 assert!(

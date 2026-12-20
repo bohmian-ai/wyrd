@@ -20,6 +20,27 @@ fn url_filter(expr: &Arc<dyn PhysicalExpr>, pool: &Arc<dyn MemoryPool>) -> Phase
     }
 }
 
+/// Resolves `seg`'s verdict lane and returns its per-row selection, optionally
+/// recording counters into `work`.
+///
+/// # Errors
+///
+/// Returns an error if lane resolution or row selection fails.
+async fn select_seg(
+    filter: &Phase1RowFilter,
+    seg: &DecodedSegment,
+    ctx: &mut ExecutionCtx,
+    work: Option<&mut TopKWork>,
+) -> DataFusionResult<Vec<bool>> {
+    let lane = filter
+        .resolve_lane(seg, ctx, &CancellationToken::new(), work)
+        .await?;
+    let mut selected = Vec::new();
+    let count = filter.select_rows(seg, lane.as_ref(), &mut selected, ctx, None)?;
+    assert_eq!(count, selected.iter().filter(|&&s| s).count());
+    Ok(selected)
+}
+
 /// Returns the rows `filter` selects in a one-column segment over dictionary
 /// `values` whose rows hold `codes` (`None` is a NULL code).
 ///
@@ -32,11 +53,7 @@ async fn lane_rows(
     codes: &[Option<u32>],
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Vec<bool>> {
-    let seg = make_code_segment(values, codes);
-    let lane = filter.resolve_lane(&seg, ctx, &CancellationToken::new()).await?;
-    let mut selected = Vec::new();
-    filter.select_rows(&seg, lane.as_ref(), &mut selected, ctx)?;
-    Ok(selected)
+    select_seg(filter, &make_code_segment(values, codes), ctx, None).await
 }
 
 /// Returns DataFusion's own verdict for each row: `expr` evaluated over the
@@ -1451,7 +1468,7 @@ async fn reset_1e_fused_lane_heads() -> Result<(), Box<dyn std::error::Error>> {
     let (mut segs, mut lanes, mut rows) = (Vec::new(), Vec::new(), Vec::new());
     for (values, domain, codes) in &cases {
         let seg = make_code_segment(values, codes);
-        lanes.push(filter.resolve_lane(&seg, &mut ctx, &CancellationToken::new()).await?.ok_or("lane")?);
+        lanes.push(filter.resolve_lane(&seg, &mut ctx, &CancellationToken::new(), None).await?.ok_or("lane")?);
         segs.push(seg);
         rows.extend(row_values(domain, codes));
     }
@@ -1514,7 +1531,7 @@ async fn reset_1e_eligible_seed_walks_lane_once() -> Result<(), Box<dyn std::err
     let mut resolver = lazy_resolver(&pool);
     let mut resolved = Vec::new();
     for (seg, raw) in segs.iter().zip(&raws) {
-        resolved.push(filter.resolve_lane(seg, &mut ctx, &CancellationToken::new()).await?.ok_or("lane")?);
+        resolved.push(filter.resolve_lane(seg, &mut ctx, &CancellationToken::new(), None).await?.ok_or("lane")?);
         let key = crate::vortex_scan::DeferredFrontCoded::detect(raw, &ctx).ok_or("deferred")?.key();
         resolver.full_domain.push((key, None));
     }
@@ -1547,11 +1564,27 @@ async fn reset_1e_eligible_seed_walks_lane_once() -> Result<(), Box<dyn std::err
 ///
 /// Panics if a plan is not fused, a required warm fused walk is not taken,
 /// or a window differs.
-async fn assert_fused_lane_dispatch(nullable: bool, require_fused: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let keys: Vec<String> = std::iter::once(String::new()).chain((0..12).map(|i| format!("k{i:03}"))).collect();
-    let rows: Vec<Option<String>> =
-        (0..1024).map(|r| (!nullable || r % 11 != 5).then(|| keys[r * 7 % 13].clone())).collect();
+/// Builds the 1,024-row sorted front-coded fixture table used by fused-lane
+/// dispatch and eligibility tests.
+///
+/// # Errors
+///
+/// Returns an error if table creation fails.
+async fn fused_lane_table(
+    nullable: bool,
+) -> Result<(Arc<LazySqlTable>, Vec<Option<String>>), Box<dyn std::error::Error>> {
+    let keys: Vec<String> = std::iter::once(String::new())
+        .chain((0..12).map(|i| format!("k{i:03}")))
+        .collect();
+    let rows: Vec<Option<String>> = (0..1024)
+        .map(|r| (!nullable || r % 11 != 5).then(|| keys[r * 7 % 13].clone()))
+        .collect();
     let table = Arc::new(LazySqlTable::new(rows.clone()).await?);
+    Ok((table, rows))
+}
+
+async fn assert_fused_lane_dispatch(nullable: bool, require_fused: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let (table, rows) = fused_lane_table(nullable).await?;
     for (run, order) in ["ASC", "ASC NULLS FIRST", "DESC", "DESC NULLS LAST"].into_iter().enumerate() {
         let sql = format!("SELECT s FROM t WHERE s <> '' ORDER BY s {order} LIMIT 3 OFFSET 1");
         let before = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed);
@@ -1585,4 +1618,152 @@ async fn reset_1e_fused_lane_heads_dispatch() -> Result<(), Box<dyn std::error::
 #[tokio::test]
 async fn reset_1e_fused_lane_heads_nullable_matches_datafusion() -> Result<(), Box<dyn std::error::Error>> {
     assert_fused_lane_dispatch(true, false).await
+}
+
+/// A lifted Q23 `LIKE` / `NOT LIKE` row filter must judge each dictionary once
+/// and reuse that verdict lane across segments sharing the dictionary, reject
+/// NULL rows under both polarities, match plain-column evaluation, and settle
+/// the pool once dropped.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn phase1_row_filter_reuses_dictionary_verdicts_and_rejects_nulls() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::physical_expr::expressions::{LikeExpr, lit};
+    let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let filter = |negated: bool| Phase1RowFilter {
+        expr: Arc::new(LikeExpr::new(
+            negated,
+            false,
+            Arc::new(Column::new("url", 0)),
+            lit("%google%"),
+        )),
+        schema: Arc::clone(&schema),
+        seg_col: 0,
+        verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+    };
+    let (a, b, c) = (
+        "https://google.com/a",
+        "https://example.com/b",
+        "maps.google.com",
+    );
+    let values = VarBinViewArray::from_iter_str([a, b, c]).into_array();
+    let seg_a = make_code_segment(&values, &[Some(0), Some(1), Some(2), None, Some(0)]);
+    let seg_b = make_code_segment(&values, &[Some(1), Some(1), Some(2)]);
+    let arr = Arc::new(StringArray::from(vec![Some(a), None, Some(b)]));
+    let plain = DecodedSegment {
+        len: 3,
+        columns: vec![VortexColumn::ArrowFallback {
+            array: arr,
+            offset: 0,
+            len: 3,
+        }],
+    };
+    let (like, mut work) = (filter(false), TopKWork::default());
+    let s1 = select_seg(&like, &seg_a, &mut ctx, Some(&mut work)).await.expect("sel");
+    assert_eq!(
+        (s1.as_slice(), like.verdicts.entry_count()),
+        ([true, false, true, false, true].as_slice(), 1)
+    );
+    let s2 = select_seg(&like, &seg_b, &mut ctx, Some(&mut work)).await.expect("sel");
+    assert_eq!(s2, [false, false, true]);
+    assert_eq!(
+        (like.verdicts.entry_count(), work.lane_builds, work.lane_reuses, work.direct_entries),
+        (1, 1, 1, 3)
+    );
+    let mut sel = Vec::new();
+    let count = like.select_rows(&plain, None, &mut sel, &mut ctx, Some(&mut work)).expect("plain");
+    assert_eq!((sel, count, work.plain_rows), (vec![true, false, false], 1, 3));
+    let nl = filter(true);
+    let ns = (
+        select_seg(&nl, &seg_a, &mut ctx, Some(&mut work)).await.expect("sel"),
+        select_seg(&nl, &plain, &mut ctx, Some(&mut work)).await.expect("sel"),
+    );
+    assert_eq!(
+        ns,
+        (
+            vec![false, true, false, false, false],
+            vec![false, false, true]
+        )
+    );
+    drop((like, nl));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies OnPair+PCO compressed dictionary attribution across literal shapes.
+///
+/// # Panics
+///
+/// Panics if setup, row verdicts, attribution counters, or pool settlement fail.
+#[tokio::test]
+async fn topk_work_compressed_dict_and_verdict_reuse_attribution() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let entries: Vec<String> = (0..64)
+        .map(|i| if i == 0 { String::new() } else { format!("https://{i}.{}/x", ["google", "bing"][i % 2]) })
+        .collect();
+    let seg = make_code_segment(&onpair_with_pco_lengths(&entries, &mut ctx), &[Some(0), Some(1), Some(2), None, Some(3)]);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let eq = |s: &'static str| -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::Eq, lit(s)))
+    };
+    for (expr, want) in [
+        (url_like(false, false, "%google%"), vec![false, false, true, false, false]),
+        (url_like(true, false, "%google%"), vec![true, true, false, false, true]),
+        (eq("https://2.google/x"), vec![false, false, true, false, false]),
+        (url_like(false, false, "https://1%"), vec![false, true, false, false, false]),
+        (url_like(false, false, "%/x"), vec![false, true, true, false, true]),
+        (eq(""), vec![true, false, false, false, false]),
+    ] {
+        let f = url_filter(&expr, &pool);
+        let mut w = TopKWork::default();
+        assert_eq!(select_seg(&f, &seg, &mut ctx, Some(&mut w)).await.expect("sel"), want);
+        assert_eq!((w.rebuilt_onpair_entries, w.direct_entries, w.deferred_entries, w.lane_builds, w.lane_reuses), (64, 0, 0, 1, 0));
+    }
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies deferred fused-head eligibility (accepted vs rejected), disabled-mode
+/// zero-event isolation, and concurrent span-attributed correlation via a scoped subscriber.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup, planning, or execution fails.
+///
+/// # Panics
+///
+/// Panics if events leak when disabled, routes disagree, or spans cross-attribute.
+#[test]
+fn topk_work_deferred_eligibility_and_disabled_control() -> Result<(), Box<dyn std::error::Error>> {
+    use tracing::Instrument as _;
+    let cap = DiagEventCapture::new("bifrost_execution::top_k_scan");
+    let handle = cap.handle();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    tracing::subscriber::with_default(cap, || {
+        rt.block_on(async {
+            let (tbl_nn, _) = fused_lane_table(false).await?;
+            let (tbl_null, _) = fused_lane_table(true).await?;
+            let sql = "SELECT s FROM t WHERE s <> '' ORDER BY s ASC LIMIT 3 OFFSET 1";
+            let off_rows = {
+                let _off = tokio::task::spawn_blocking(crate::diagnostics::lock_work_diagnostics_off_for_test).await?;
+                let (_, r) = run_lazy_sql(&tbl_nn, sql).await?;
+                assert!(handle.take_events().is_empty(), "zero events when disabled");
+                r
+            };
+            let _on = crate::diagnostics::enable_work_diagnostics_for_test().await;
+            let (_, on_rows) = run_lazy_sql(&tbl_nn, sql).instrument(tracing::info_span!("req", req_id = 1_u64)).await?;
+            assert_eq!(off_rows, on_rows);
+            let nn = handle.take_events();
+            assert!(!nn.is_empty() && DiagEventCapture::sum_u64(&nn, "fused_lane_segments") > 0 && DiagEventCapture::sum_u64(&nn, "fused_lane_rows") > 0);
+            let _ = run_lazy_sql(&tbl_null, sql).instrument(tracing::info_span!("req", req_id = 2_u64)).await?;
+            let nu = handle.take_events();
+            assert!(!nu.is_empty() && DiagEventCapture::sum_u64(&nu, "fused_lane_segments") == 0 && DiagEventCapture::sum_u64(&nu, "fallback_segments") > 0);
+            Ok(())
+        })
+    })
 }

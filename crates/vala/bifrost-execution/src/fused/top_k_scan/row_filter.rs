@@ -192,6 +192,7 @@ impl<'a> LiteralMatch<'a> {
         values: &VortexArrayRef,
         ctx: &mut ExecutionCtx,
         reservation: &mut MemoryReservation,
+        work: Option<&mut TopKWork>,
     ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
         use crate::storage::dictionary::onpair::varbinview_bytes_at;
         use num_traits::ToPrimitive;
@@ -199,33 +200,43 @@ impl<'a> LiteralMatch<'a> {
         use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};
         let external = |e| DataFusionError::External(Box::new(e));
         let len = values.len();
-        let lane = if let Some(vb) = values.as_opt::<VarBin>() {
-            let decoded_offsets = (!vb.offsets().is::<Primitive>()).then(|| len.saturating_add(1).saturating_mul(8));
-            reservation.try_grow(len.div_ceil(8).saturating_add(decoded_offsets.unwrap_or(0)))?;
-            let offsets = vb.offsets().clone().execute::<PrimitiveArray>(ctx).map_err(external)?;
-            let mask = vb.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
-            let bytes = vb.bytes().as_slice();
-            vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
-                let offsets = offsets.as_slice::<P>();
-                self.verdict_lane(&mask, reservation, |i| {
-                    let start = offsets.get(i).and_then(ToPrimitive::to_usize);
-                    let end = offsets.get(i + 1).and_then(ToPrimitive::to_usize);
-                    start.zip(end).and_then(|(s, e)| bytes.get(s..e)).ok_or_else(|| {
-                        DataFusionError::Execution(format!("dictionary entry {i}: offsets out of bounds"))
-                    })
-                })?
-            })
-        } else {
-            let view = match values.as_opt::<VarBinView>() {
-                Some(view) => {
-                    reservation.try_grow(len.div_ceil(8))?;
-                    view.into_owned()
-                }
-                None => Self::rebuild_view(values, ctx, reservation)?,
+        let (lane, is_direct) =
+            if let Some(vb) = values.as_opt::<VarBin>() {
+                let decoded_offsets = (!vb.offsets().is::<Primitive>()).then(|| len.saturating_add(1).saturating_mul(8));
+                reservation.try_grow(len.div_ceil(8).saturating_add(decoded_offsets.unwrap_or(0)))?;
+                let offsets = vb.offsets().clone().execute::<PrimitiveArray>(ctx).map_err(external)?;
+                let mask = vb.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
+                let bytes = vb.bytes().as_slice();
+                let lane = vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
+                    let offsets = offsets.as_slice::<P>();
+                    self.verdict_lane(&mask, reservation, |i| {
+                        let start = offsets.get(i).and_then(ToPrimitive::to_usize);
+                        let end = offsets.get(i + 1).and_then(ToPrimitive::to_usize);
+                        start.zip(end).and_then(|(s, e)| bytes.get(s..e)).ok_or_else(|| {
+                            DataFusionError::Execution(format!("dictionary entry {i}: offsets out of bounds"))
+                        })
+                    })?
+                });
+                (lane, true)
+            } else {
+                let (view, is_direct) = match values.as_opt::<VarBinView>() {
+                    Some(view) => {
+                        reservation.try_grow(len.div_ceil(8))?;
+                        (view.into_owned(), true)
+                    }
+                    None => (Self::rebuild_view(values, ctx, reservation)?, false),
+                };
+                let mask = view.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
+                let lane = self.verdict_lane(&mask, reservation, |i| Ok(varbinview_bytes_at(&view, i)))?;
+                (lane, is_direct)
             };
-            let mask = view.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
-            self.verdict_lane(&mask, reservation, |i| Ok(varbinview_bytes_at(&view, i)))?
-        };
+        if let Some(w) = work {
+            if is_direct {
+                w.direct_entries = w.direct_entries.saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+            } else {
+                w.record_rebuilt(values, len);
+            }
+        }
         reservation.try_resize(len)?;
         Ok(PrimitiveArray::new(Buffer::from(lane), Validity::NonNullable))
     }
@@ -296,6 +307,7 @@ impl Phase1RowFilter {
         seg: &DecodedSegment,
         ctx: &mut ExecutionCtx,
         cancel: &CancellationToken,
+        mut work: Option<&mut TopKWork>,
     ) -> DataFusionResult<Option<VerdictLane>> {
         use crate::vortex_engine::dict_eval::CachedEvalResult;
         let VortexColumn::Dict { values, .. } = &seg.columns[self.seg_col] else {
@@ -305,7 +317,7 @@ impl Phase1RowFilter {
         let charged = self
             .verdicts
             .get_or_eval_async(values, Self::VERDICT_SLOT, cancel, |reservation| {
-                let lane = self.judge_dictionary(values, &mut *ctx, reservation)?;
+                let lane = self.judge_dictionary(values, &mut *ctx, reservation, work.as_deref_mut())?;
                 // The lane keeps its own charge in case the registry refuses
                 // the cached copy; it is released once the registry holds it.
                 let own = reservation.split(lane.len().min(reservation.size()));
@@ -317,23 +329,30 @@ impl Phase1RowFilter {
             })
             .await?;
         let (lane, charge) = match (charged, built) {
-            (Some(cached), _) => match &**cached {
-                CachedEvalResult::Values { values: lane, .. } => (
-                    lane.clone()
-                        .execute::<vortex::array::arrays::PrimitiveArray>(ctx)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
-                    None,
-                ),
-                CachedEvalResult::Constant(_) => {
-                    return Err(DataFusionError::Internal(
-                        "row filter verdict lane cached as a constant".to_owned(),
-                    ));
+            (Some(cached), built) => {
+                if built.is_none()
+                    && let Some(w) = work
+                {
+                    w.lane_reuses = w.lane_reuses.saturating_add(1);
                 }
-            },
+                match &**cached {
+                    CachedEvalResult::Values { values: lane, .. } => (
+                        lane.clone()
+                            .execute::<vortex::array::arrays::PrimitiveArray>(ctx)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                        None,
+                    ),
+                    CachedEvalResult::Constant(_) => {
+                        return Err(DataFusionError::Internal(
+                            "row filter verdict lane cached as a constant".to_owned(),
+                        ));
+                    }
+                }
+            }
             (None, Some((lane, own))) => (lane, Some(own)),
             (None, None) => {
                 let mut own = self.verdicts.new_eval_scratch_reservation();
-                (self.judge_dictionary(values, ctx, &mut own)?, Some(own))
+                (self.judge_dictionary(values, ctx, &mut own, work)?, Some(own))
             }
         };
         Ok(Some(VerdictLane {
@@ -365,6 +384,7 @@ impl Phase1RowFilter {
         lane: Option<&VerdictLane>,
         selected: &mut Vec<bool>,
         ctx: &mut ExecutionCtx,
+        work: Option<&mut TopKWork>,
     ) -> DataFusionResult<usize> {
         selected.clear();
         selected.resize(seg.len, false);
@@ -394,6 +414,9 @@ impl Phase1RowFilter {
             for (r, hit) in selected.iter_mut().enumerate() {
                 *hit = verdict.is_valid(r) && verdict.value(r);
                 count += usize::from(*hit);
+            }
+            if let Some(w) = work {
+                w.plain_rows = w.plain_rows.saturating_add(u64::try_from(seg.len).unwrap_or(u64::MAX));
             }
             return Ok(count);
         };
@@ -456,14 +479,21 @@ impl Phase1RowFilter {
         values: &VortexArrayRef,
         ctx: &mut ExecutionCtx,
         reservation: &mut MemoryReservation,
+        mut work: Option<&mut TopKWork>,
     ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
         use vortex::arrow::ExecuteArrowExt as _;
+        if let Some(w) = work.as_deref_mut() {
+            w.lane_builds = w.lane_builds.saturating_add(1);
+        }
         let literal = LiteralMatch::classify(&self.expr);
         if let Some(dict) = crate::vortex_scan::DeferredFrontCoded::detect(values, ctx) {
+            if let Some(w) = work {
+                w.deferred_entries = w.deferred_entries.saturating_add(u64::try_from(dict.len()).unwrap_or(u64::MAX));
+            }
             return self.judge_deferred(&dict, literal.as_ref(), ctx, reservation);
         }
         if let Some(literal) = literal {
-            return literal.judge_values(values, ctx, reservation);
+            return literal.judge_values(values, ctx, reservation, work);
         }
         let len = values.len();
         reservation.try_grow(len.saturating_mul(16).saturating_add(len.div_ceil(8)))?;
@@ -489,6 +519,9 @@ impl Phase1RowFilter {
                 .saturating_add(len),
         )?;
         let verdict = self.evaluate(decoded)?;
+        if let Some(w) = work {
+            w.record_rebuilt(values, len);
+        }
         let lane = (0..verdict.len())
             .map(|i| u8::from(verdict.is_valid(i) && verdict.value(i)))
             .collect();

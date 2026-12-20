@@ -51,7 +51,8 @@ use super::super::{
     read_arrow_bytes, read_arrow_i64, read_arrow_u64, resolve_arrow_dict_entry,
     select_primary_fixed_col,
 };
-use super::{PhaseBStatsOut, UnorderedLimitRunEnv, finish_counts};
+use super::{LimitWork, UnorderedLimitRunEnv, ZoneWalkOut, finish_counts};
+use crate::fused::top_k_scan::elapsed_ns;
 
 /// Zone order of the primary column: ascending with `NULL` last.
 const ZONE_ORDER: SortOptions = SortOptions {
@@ -344,6 +345,8 @@ struct ZoneWalkShared {
     pool: Arc<dyn MemoryPool>,
     /// Substrate diagnostic metric handles.
     substrate: UnorderedLimitSubstrateMetrics,
+    /// Whether work diagnostics are enabled for this execution.
+    diag_enabled: bool,
     /// Worker cancellation token.
     cancel: CancellationToken,
     /// Test-only count of granules in opened morsels.
@@ -475,7 +478,7 @@ async fn run_zone_walk_worker(
     worker_idx: usize,
     shared: Arc<ZoneWalkShared>,
     (mut groups, mut res): (SmallestGroups, FusedReservation),
-) -> DataFusionResult<(SmallestGroups, FusedReservation)> {
+) -> DataFusionResult<(SmallestGroups, FusedReservation, Option<LimitWork>)> {
     let spec = &shared.spec;
     let cancel = Some(&shared.cancel);
     let (_pco_res, session) = crate::vortex_engine::create_worker_execution_session(
@@ -487,10 +490,12 @@ async fn run_zone_walk_worker(
     drop(session);
     let mut opener = crate::vortex_scan::LiveScanRangeOpener::new();
     let (mut files, mut scans, mut segments, mut bytes) = (0_usize, 0_usize, 0_usize, 0_usize);
+    let mut work = shared.diag_enabled.then(LimitWork::default);
     while let Some(morsel) = shared.claim() {
         check_cancelled(cancel)?;
         scans = scans.saturating_add(1);
         bytes = bytes.saturating_add(file_scanned_bytes(&morsel.file));
+        let o0 = work.as_ref().map(|_| std::time::Instant::now());
         let (mut stream, rebound) = open_morsel_range_cancellable(
             &mut opener,
             &spec.vortex_source,
@@ -500,19 +505,44 @@ async fn run_zone_walk_worker(
             cancel,
         )
         .await?;
+        if let (Some(t), Some(w)) = (o0, work.as_mut()) {
+            w.scans = w.scans.saturating_add(1);
+            w.open_ns = w.open_ns.saturating_add(elapsed_ns(t));
+        }
         files = files.saturating_add(usize::from(!rebound));
+        let mut empty_flag = work.as_ref().map(|_| true);
         while let Some(item) = next_stream_item_cancellable(&mut stream, cancel).await? {
             segments = segments.saturating_add(1);
+            if empty_flag.is_some() {
+                empty_flag = Some(false);
+            }
             let base = groups.retained_bytes();
+            let d0 = work.as_ref().map(|_| std::time::Instant::now());
             let Some((rb, batch_bytes)) =
                 admit_and_decode_scan_batch(item?, &spec.raw_schema, &mut ctx, &mut res, base)?
             else {
                 continue;
             };
+            let c0 = d0.map(|t| {
+                if let Some(w) = work.as_mut() {
+                    w.decode_ns = w.decode_ns.saturating_add(elapsed_ns(t));
+                }
+                std::time::Instant::now()
+            });
+            let rows = c0.map_or(0, |_| rb.num_rows());
             let mut bound = shared.bound();
             consume_zone_batch(&rb, batch_bytes, &shared, &mut groups, &mut bound, &mut res)?;
+            if let (Some(t), Some(w)) = (c0, work.as_mut()) {
+                w.decoded_rows = w
+                    .decoded_rows
+                    .saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
+                w.consume_ns = w.consume_ns.saturating_add(elapsed_ns(t));
+            }
             drop(rb);
             res.sync(groups.retained_bytes())?;
+        }
+        if let (Some(true), Some(w)) = (empty_flag, work.as_mut()) {
+            w.empty_scans = w.empty_scans.saturating_add(1);
         }
     }
     opener.release();
@@ -520,7 +550,7 @@ async fn run_zone_walk_worker(
     shared.substrate.scans_built.add(scans);
     shared.substrate.segments_scanned.add(segments);
     shared.substrate.bytes_read.add(bytes);
-    Ok((groups, res))
+    Ok((groups, res, work))
 }
 
 /// Returns `true` when zone statistics read by `field`'s name describe the
@@ -731,19 +761,23 @@ fn merge_sorted_groups(
 /// Cancels and drains sibling workers before propagating the first worker,
 /// join, admission, or cancellation error.
 async fn join_zone_workers(
-    join_set: &mut JoinSet<DataFusionResult<(SmallestGroups, FusedReservation)>>,
+    join_set: &mut JoinSet<DataFusionResult<(SmallestGroups, FusedReservation, Option<LimitWork>)>>,
     (order, limit): (&[usize], usize),
     out_res: &mut FusedReservation,
     cancel: &CancellationToken,
-) -> DataFusionResult<Vec<GroupEntry>> {
+) -> DataFusionResult<(Vec<GroupEntry>, Option<LimitWork>)> {
     let mut merged: Vec<GroupEntry> = Vec::new();
+    let mut total: Option<LimitWork> = None;
     let joined: DataFusionResult<()> = async {
         while let Some(joined) = join_set.join_next().await {
-            let (groups, worker_res) = joined.map_err(|e| {
+            let (groups, worker_res, work) = joined.map_err(|e| {
                 DataFusionError::Execution(format!(
                     "FusedUnorderedLimitExec zone worker task failed: {e}"
                 ))
             })??;
+            if let Some(w) = work {
+                total.get_or_insert_with(LimitWork::default).merge(w);
+            }
             out_res.try_grow(groups.key_bytes)?;
             merge_sorted_groups(&mut merged, groups.entries, (order, limit), out_res, cancel)?;
             drop(worker_res);
@@ -758,7 +792,7 @@ async fn join_zone_workers(
         abort_and_drain_join_set(join_set).await;
         return Err(err);
     }
-    Ok(merged)
+    Ok((merged, total))
 }
 
 /// Runs the zone walk when the shape is eligible: a non-nullable integer or
@@ -773,7 +807,7 @@ async fn join_zone_workers(
 /// while scanning, or output construction failure.
 pub(super) async fn run_zone_walk(
     env: &UnorderedLimitRunEnv<'_>,
-) -> DataFusionResult<Option<(RecordBatch, Option<FusedReservation>, PhaseBStatsOut)>> {
+) -> DataFusionResult<Option<ZoneWalkOut>> {
     let spec = &env.spec;
     let leading = spec.group_scan_cols.get(..1).unwrap_or_default();
     let Some(primary_pos) = select_primary_fixed_col(leading) else {
@@ -824,6 +858,7 @@ pub(super) async fn run_zone_walk(
         object_store: Arc::clone(&env.object_store),
         pool: Arc::clone(&env.pool),
         substrate: env.substrate.clone(),
+        diag_enabled: env.diag_enabled,
         cancel: env.worker_cancel.clone(),
         #[cfg(test)]
         granules_scanned: AtomicUsize::new(0),
@@ -833,7 +868,7 @@ pub(super) async fn run_zone_walk(
         join_set.spawn(run_zone_walk_worker(worker_idx, Arc::clone(&shared), table));
     }
     let mut out_res = FusedReservation::new("FusedUnorderedLimitExec", &env.pool);
-    let merged = join_zone_workers(
+    let (merged, total_work) = join_zone_workers(
         &mut join_set,
         (&shared.order, spec.limit),
         &mut out_res,
@@ -852,17 +887,31 @@ pub(super) async fn run_zone_walk(
     #[cfg(not(test))]
     let stats = ();
     drop(shared);
+    let (batch, res) = finish_zone_output(env, merged, out_res)?;
+    Ok(Some(((batch, res, stats), total_work)))
+}
+
+/// Converts merged zone-walk groups into the retained output batch, moving
+/// ownership of `out_res` without allocating a replacement reservation.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on reservation or Arrow construction failure.
+fn finish_zone_output(
+    env: &UnorderedLimitRunEnv<'_>,
+    merged: Vec<GroupEntry>,
+    mut out_res: FusedReservation,
+) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
     if merged.is_empty() {
-        return Ok(Some((
-            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&env.spec.output_schema)),
             None,
-            stats,
-        )));
+        ));
     }
     record_unordered_limit_locked_groups(env.metrics, env.partition, merged.len());
     let key_bytes = merged
         .iter()
-        .map(|(key, _)| composite_key_owned_bytes(key, key.capacity()))
+        .map(|(k, _)| composite_key_owned_bytes(k, k.capacity()))
         .fold(0_usize, usize::saturating_add);
     let held = merged.capacity().saturating_mul(size_of::<GroupEntry>());
     let split = merged
@@ -870,8 +919,8 @@ pub(super) async fn run_zone_walk(
         .saturating_mul(size_of::<Vec<CompositeKeyVal>>() + size_of::<i64>());
     out_res.sync_exact(held.saturating_add(split).saturating_add(key_bytes))?;
     let (keys, counts): (Vec<_>, Vec<_>) = merged.into_iter().unzip();
-    let batch = finish_counts(spec, keys, counts, key_bytes, &mut out_res)?;
-    Ok(Some((batch, Some(out_res), stats)))
+    let batch = finish_counts(&env.spec, keys, counts, key_bytes, &mut out_res)?;
+    Ok((batch, Some(out_res)))
 }
 
 #[cfg(test)]

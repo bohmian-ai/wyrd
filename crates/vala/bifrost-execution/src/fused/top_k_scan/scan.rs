@@ -82,9 +82,182 @@ struct Phase1WorkerLocal {
     bytes_read: usize,
     /// Worker-local decode time flushed into `substrate.decode_ns`.
     decode_ns: u64,
+    /// Execution-local work breakdown when `work_diagnostics_enabled()` is `true`.
+    work: Option<TopKWork>,
     /// Per-execution test observer bound when this worker started.
     #[cfg(test)]
     lifecycle_observer: Option<super::test_support::ExecutionLifecycleObserver>,
+}
+
+/// Execution-local saturating counters for one Phase 1 worker when
+/// `work_diagnostics_enabled()` is `true`.
+#[derive(Default)]
+struct TopKWork {
+    /// Nanoseconds spent registering deferred domains and peeling batches.
+    peel_ns: u64,
+    /// Nanoseconds spent awaiting row-filter verdict lane resolution.
+    verdict_ns: u64,
+    /// Nanoseconds spent growing selection buffers and calling `select_rows`.
+    selection_ns: u64,
+    /// Nanoseconds spent on fused-head attempts and ordinary ranking.
+    ordering_ns: u64,
+    /// Rows evaluated by the non-dictionary plain-column predicate path.
+    plain_rows: u64,
+    /// Dictionary entries decoded from `vortex_onpair::OnPair`.
+    rebuilt_onpair_entries: u64,
+    /// Dictionary entries decoded from non-`OnPair` encodings.
+    rebuilt_other_entries: u64,
+    /// Dictionary entries judged directly from `VarBin` or `VarBinView`.
+    direct_entries: u64,
+    /// Dictionary entries routed through `DeferredFrontCoded`.
+    deferred_entries: u64,
+    /// Verdict lanes actually evaluated (including local refusal evaluations).
+    lane_builds: u64,
+    /// Verdict lanes returned from the registry without evaluation.
+    lane_reuses: u64,
+    /// Segments ingested by the fused lane-head walk (`Ok(true)`).
+    fused_lane_segments: u64,
+    /// Rows covered by fused lane-head segments.
+    fused_lane_rows: u64,
+    /// Segments routed to the ordinary selection/ranking fallback.
+    fallback_segments: u64,
+}
+
+/// Converts elapsed time since `start` to saturating nanoseconds.
+pub(super) fn elapsed_ns(start: std::time::Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl TopKWork {
+    /// Adds elapsed nanoseconds since `start` into `dst`.
+    fn add_ns(dst: &mut u64, start: std::time::Instant) {
+        *dst = dst.saturating_add(elapsed_ns(start));
+    }
+
+    /// Attributes `len` rebuilt dictionary entries without executing `values`.
+    fn record_rebuilt(&mut self, values: &VortexArrayRef, len: usize) {
+        let n = u64::try_from(len).unwrap_or(u64::MAX);
+        let dst = if values.as_opt::<vortex_onpair::OnPair>().is_some() {
+            &mut self.rebuilt_onpair_entries
+        } else {
+            &mut self.rebuilt_other_entries
+        };
+        *dst = dst.saturating_add(n);
+    }
+}
+
+/// Captured diagnostic event: `(request_id, field_name -> value)`.
+#[cfg(test)]
+pub(in crate::fused) type CapturedDiagEvent = (Option<u64>, std::collections::BTreeMap<&'static str, String>);
+
+/// Scoped, span-aware tracing subscriber capturing events for `target` without
+/// touching the process-global default subscriber.
+/// Internal state tracked by [`DiagEventCapture`].
+#[cfg(test)]
+type DiagCaptureState = (
+    u64,
+    HashMap<u64, u64>,
+    HashMap<std::thread::ThreadId, Vec<u64>>,
+    Vec<CapturedDiagEvent>,
+);
+
+/// Scoped, span-aware tracing subscriber capturing events for `target` without
+/// touching the process-global default subscriber.
+#[cfg(test)]
+pub(in crate::fused) struct DiagEventCapture {
+    /// Exact event target to record.
+    target: &'static str,
+    /// Shared span-id map, per-thread active stacks, and captured events.
+    state: Arc<Mutex<DiagCaptureState>>,
+}
+
+#[cfg(test)]
+impl DiagEventCapture {
+    /// Creates a new capture subscriber for events matching `target`.
+    pub(in crate::fused) fn new(target: &'static str) -> Self {
+        Self { target, state: Arc::new(Mutex::new((0, HashMap::new(), HashMap::new(), Vec::new()))) }
+    }
+
+    /// Returns a cloned handle to read captured events after execution.
+    pub(in crate::fused) fn take_events(&self) -> Vec<CapturedDiagEvent> {
+        std::mem::take(&mut self.state.lock().expect("diag state").3)
+    }
+
+    /// Clones the shared state handle so a caller can inspect events while `self` is installed.
+    pub(in crate::fused) fn handle(&self) -> Self {
+        Self { target: self.target, state: Arc::clone(&self.state) }
+    }
+
+    /// Parses required `u64` field `key` from `event`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` is missing or not a valid `u64`.
+    pub(in crate::fused) fn field_u64(event: &CapturedDiagEvent, key: &str) -> u64 {
+        event.1.get(key).unwrap_or_else(|| panic!("missing field {key}")).parse().unwrap_or_else(|e| panic!("invalid u64 field {key}: {e}"))
+    }
+
+    /// Returns required string field `key` from `event`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key` is missing.
+    pub(in crate::fused) fn field_str<'a>(event: &'a CapturedDiagEvent, key: &str) -> &'a str {
+        event.1.get(key).unwrap_or_else(|| panic!("missing field {key}")).as_str()
+    }
+
+    /// Sums required `u64` field `key` across every event in `events`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any event lacks `key` or contains a non-`u64` value.
+    pub(in crate::fused) fn sum_u64(events: &[CapturedDiagEvent], key: &str) -> u64 {
+        events.iter().map(|e| Self::field_u64(e, key)).sum()
+    }
+}
+
+#[cfg(test)]
+impl tracing::Subscriber for DiagEventCapture {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool { meta.is_span() || meta.target() == self.target }
+    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        struct ReqId(Option<u64>);
+        impl tracing::field::Visit for ReqId {
+            fn record_u64(&mut self, f: &tracing::field::Field, v: u64) { if f.name() == "req_id" { self.0 = Some(v); } }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut req = ReqId(None);
+        attrs.record(&mut req);
+        let mut st = self.state.lock().expect("diag state");
+        st.0 += 1;
+        let id = st.0;
+        let tid = std::thread::current().id();
+        let inherited = req.0.or_else(|| st.2.get(&tid).and_then(|s| s.last()).and_then(|p| st.1.get(p)).copied());
+        if let Some(r) = inherited { st.1.insert(id, r); }
+        tracing::span::Id::from_u64(id)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, id: &tracing::span::Id) {
+        self.state.lock().expect("diag state").2.entry(std::thread::current().id()).or_default().push(id.into_u64());
+    }
+    fn exit(&self, _: &tracing::span::Id) {
+        if let Some(s) = self.state.lock().expect("diag state").2.get_mut(&std::thread::current().id()) { s.pop(); }
+    }
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(std::collections::BTreeMap<&'static str, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_u64(&mut self, f: &tracing::field::Field, v: u64) { self.0.insert(f.name(), v.to_string()); }
+            fn record_str(&mut self, f: &tracing::field::Field, v: &str) { self.0.insert(f.name(), v.to_owned()); }
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) { self.0.insert(f.name(), format!("{v:?}")); }
+        }
+        if event.metadata().target() != self.target { return; }
+        let mut fields = Fields(std::collections::BTreeMap::default());
+        event.record(&mut fields);
+        let mut st = self.state.lock().expect("diag state");
+        let tid = std::thread::current().id();
+        let req = event.parent().map(tracing::span::Id::into_u64).or_else(|| st.2.get(&tid).and_then(|s| s.last()).copied()).and_then(|id| st.1.get(&id).copied());
+        st.3.push((req, fields.0));
+    }
 }
 
 /// Claimed Phase 1 [`TopKMorsel`] paired with its optional test claim guard.
@@ -190,6 +363,7 @@ impl Phase1WorkerContext {
             segments_scanned: 0,
             bytes_read: 0,
             decode_ns: 0,
+            work: self.substrate.decode_ns.is_some().then(TopKWork::default),
             #[cfg(test)]
             lifecycle_observer,
         })
@@ -282,6 +456,7 @@ impl Phase1WorkerContext {
                 ));
             }
             let decode_start = record_decode_ns.then(std::time::Instant::now);
+            let peel_start = local.work.as_ref().map(|_| std::time::Instant::now());
             if self.phase1_scan.lazy_sort_col.is_some()
                 && let vortex_datafusion::VortexScanBatch::Vortex(chunk) = &batch
             {
@@ -295,30 +470,25 @@ impl Phase1WorkerContext {
                 )?;
             }
             let segs = peel_scan_batch(batch, &self.needed_cols, &mut local.ctx)?;
+            if let (Some(t), Some(w)) = (peel_start, local.work.as_mut()) {
+                TopKWork::add_ns(&mut w.peel_ns, t);
+            }
             for seg in &segs {
                 if seg.len == 0 {
                     continue;
                 }
                 let lane = match &self.phase1_scan.row_filter {
                     Some(filter) => {
-                        filter
-                            .resolve_lane(seg, &mut local.ctx, &self.worker_cancel)
-                            .await?
+                        let t0 = local.work.as_ref().map(|_| std::time::Instant::now());
+                        let l = filter.resolve_lane(seg, &mut local.ctx, &self.worker_cancel, local.work.as_mut()).await?;
+                        if let (Some(t), Some(w)) = (t0, local.work.as_mut()) { TopKWork::add_ns(&mut w.verdict_ns, t); }
+                        l
                     }
                     None => None,
                 };
-                self.ingest_worker_segment(
-                    worker_slot,
-                    (morsel.file_idx, seg),
-                    lane.as_ref(),
-                    local,
-                )?;
+                self.ingest_worker_segment(worker_slot, (morsel.file_idx, seg), lane.as_ref(), local)?;
             }
-            if let Some(start) = decode_start {
-                local.decode_ns = local
-                    .decode_ns
-                    .saturating_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
-            }
+            if let Some(t) = decode_start { TopKWork::add_ns(&mut local.decode_ns, t); }
         }
         Ok(())
     }
@@ -346,18 +516,28 @@ impl Phase1WorkerContext {
         let (file_idx, seg) = file_seg;
         local.segments_scanned = local.segments_scanned.saturating_add(1);
         check_cancelled(Some(&self.worker_cancel))?;
+        let ord_start = local.work.as_ref().map(|_| std::time::Instant::now());
         if self.try_ingest_lane_heads(file_seg, lane, local)? {
+            if let (Some(t), Some(w)) = (ord_start, local.work.as_mut()) {
+                TopKWork::add_ns(&mut w.ordering_ns, t);
+                w.fused_lane_segments = w.fused_lane_segments.saturating_add(1);
+                w.fused_lane_rows = w.fused_lane_rows.saturating_add(u64::try_from(seg.len).unwrap_or(u64::MAX));
+            }
             return self.publish_worker_bound(worker_slot, local);
+        }
+        if let (Some(t), Some(w)) = (ord_start, local.work.as_mut()) {
+            TopKWork::add_ns(&mut w.ordering_ns, t);
+            w.fallback_segments = w.fallback_segments.saturating_add(1);
         }
         let selected = match &self.phase1_scan.row_filter {
             Some(filter) => {
                 let growth = seg.len.saturating_sub(local.selected.capacity());
-                local
-                    .tracked
-                    .sync(local.live_bytes().saturating_add(growth))?;
+                local.tracked.sync(local.live_bytes().saturating_add(growth))?;
                 local.selected.clear();
                 local.selected.reserve_exact(seg.len);
-                let count = filter.select_rows(seg, lane, &mut local.selected, &mut local.ctx)?;
+                let sel_start = local.work.as_ref().map(|_| std::time::Instant::now());
+                let count = filter.select_rows(seg, lane, &mut local.selected, &mut local.ctx, local.work.as_mut())?;
+                if let (Some(t), Some(w)) = (sel_start, local.work.as_mut()) { TopKWork::add_ns(&mut w.selection_ns, t); }
                 if count == 0 {
                     return Ok(());
                 }
@@ -365,6 +545,7 @@ impl Phase1WorkerContext {
             }
             None => None,
         };
+        let ord_start = local.work.as_ref().map(|_| std::time::Instant::now());
         let selection_bytes = local.selected.capacity();
         let pre_row_idx_base = local.scratch_bytes();
         let mut ingestor = Phase1SegmentIngestor {
@@ -400,6 +581,9 @@ impl Phase1WorkerContext {
             self.prepared_tiles_metric.as_ref(),
         );
         ingestor.resolver.retire_span();
+        if let (Some(t), Some(w)) = (ord_start, local.work.as_mut()) {
+            TopKWork::add_ns(&mut w.ordering_ns, t);
+        }
         seg_res?;
         self.publish_worker_bound(worker_slot, local)
     }
@@ -512,6 +696,26 @@ impl Phase1WorkerContext {
         self.substrate.bytes_read.add(local.bytes_read);
         if let Some(counter) = &self.substrate.decode_ns {
             counter.add(usize::try_from(local.decode_ns).unwrap_or(usize::MAX));
+        }
+        if let Some(w) = local.work {
+            tracing::info!(
+                target: "bifrost_execution::top_k_scan",
+                peel_ns = w.peel_ns,
+                verdict_ns = w.verdict_ns,
+                selection_ns = w.selection_ns,
+                ordering_ns = w.ordering_ns,
+                plain_rows = w.plain_rows,
+                rebuilt_onpair_entries = w.rebuilt_onpair_entries,
+                rebuilt_other_entries = w.rebuilt_other_entries,
+                direct_entries = w.direct_entries,
+                deferred_entries = w.deferred_entries,
+                lane_builds = w.lane_builds,
+                lane_reuses = w.lane_reuses,
+                fused_lane_segments = w.fused_lane_segments,
+                fused_lane_rows = w.fused_lane_rows,
+                fallback_segments = w.fallback_segments,
+                "top_k_phase1_work"
+            );
         }
 
         local.resolver.retire_span();

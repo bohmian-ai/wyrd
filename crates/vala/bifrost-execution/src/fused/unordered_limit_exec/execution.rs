@@ -1,7 +1,7 @@
 //! Discovery, parallel completion and retained output for unordered grouped LIMIT.
 
 use super::super::memory::{CancelOnDropGuard, FusedReservation, abort_and_drain_join_set};
-use super::super::top_k_scan::view_builder_ool_block_bytes;
+use super::super::top_k_scan::{elapsed_ns, view_builder_ool_block_bytes};
 use super::super::unordered_limit::record_unordered_limit_locked_groups;
 use super::super::work_diagnostics_enabled;
 use crate::diagnostics::{
@@ -591,6 +591,8 @@ struct UnorderedLimitRunEnv<'a> {
     partition: usize,
     /// Substrate diagnostic metric counters.
     substrate: UnorderedLimitSubstrateMetrics,
+    /// Whether work diagnostics are enabled for this execution.
+    diag_enabled: bool,
     /// Query memory pool.
     pool: Arc<dyn MemoryPool>,
     /// Shared worker cancellation token (cancelled on drop).
@@ -603,6 +605,83 @@ struct UnorderedLimitRunEnv<'a> {
     object_store: Arc<dyn ObjectStore>,
     /// Configured worker parallelism.
     target_partitions: usize,
+}
+
+/// Completion route selected at the caller decision in
+/// [`execute_unordered_limit_inner`].
+enum LimitRoute {
+    ZoneWalk,
+    PilotEscape,
+    LockedPhaseB,
+}
+
+impl LimitRoute {
+    /// Returns the diagnostic label for this route.
+    const fn as_str(&self) -> &'static str {
+        match self {
+            Self::ZoneWalk => "zone_walk",
+            Self::PilotEscape => "pilot_escape",
+            Self::LockedPhaseB => "locked_phase_b",
+        }
+    }
+}
+
+/// Phase B worker return payload with optional diagnostic counters.
+pub(super) type PhaseBWorkerOut =
+    DataFusionResult<(Vec<i64>, FusedReservation, Option<(LimitWork, u64, u64)>)>;
+
+/// Zone-walk output paired with optional aggregated worker counters.
+pub(super) type ZoneWalkOut = (
+    (RecordBatch, Option<FusedReservation>, PhaseBStatsOut),
+    Option<LimitWork>,
+);
+
+/// Execution-local saturating counters shared across unordered-limit workers
+/// when `work_diagnostics_enabled()` is `true`.
+#[derive(Default)]
+pub(super) struct LimitWork {
+    /// Storage ranges opened.
+    pub(super) scans: u64,
+    /// Opened ranges returning zero batches.
+    pub(super) empty_scans: u64,
+    /// Rows delivered in decoded batches.
+    pub(super) decoded_rows: u64,
+    /// Nanoseconds spent awaiting range opens.
+    pub(super) open_ns: u64,
+    /// Nanoseconds spent admitting and decoding batches.
+    pub(super) decode_ns: u64,
+    /// Nanoseconds spent matching and maintaining groups.
+    pub(super) consume_ns: u64,
+}
+
+impl LimitWork {
+    /// Adds `other`'s counters into `self` with saturation.
+    fn merge(&mut self, other: Self) {
+        self.scans = self.scans.saturating_add(other.scans);
+        self.empty_scans = self.empty_scans.saturating_add(other.empty_scans);
+        self.decoded_rows = self.decoded_rows.saturating_add(other.decoded_rows);
+        self.open_ns = self.open_ns.saturating_add(other.open_ns);
+        self.decode_ns = self.decode_ns.saturating_add(other.decode_ns);
+        self.consume_ns = self.consume_ns.saturating_add(other.consume_ns);
+    }
+}
+
+/// Emits one structured diagnostic summary for a completed unordered LIMIT.
+fn emit_limit_summary(
+    route: LimitRoute,
+    w: &LimitWork,
+    dispatch: (u64, u64),
+    pilot: (u64, u64, u64),
+) {
+    tracing::info!(
+        target: "bifrost_execution::unordered_limit",
+        route = route.as_str(),
+        scans = w.scans, empty_scans = w.empty_scans, decoded_rows = w.decoded_rows,
+        open_ns = w.open_ns, decode_ns = w.decode_ns, consume_ns = w.consume_ns,
+        fixed_first_batches = dispatch.0, general_batches = dispatch.1,
+        pilot_rows = pilot.0, pilot_decode_ns = pilot.1, pilot_consume_ns = pilot.2,
+        "unordered_limit_work"
+    );
 }
 
 /// Folds one decoded Arrow pilot batch into `groups`, charging the batch and
@@ -674,10 +753,16 @@ fn consume_pilot_record_batch(
 async fn run_pilot_discovery(
     env: &UnorderedLimitRunEnv<'_>,
     reservation: &mut FusedReservation,
-) -> DataFusionResult<(PilotGroups, Option<VortexBatchStream>, usize)> {
+) -> DataFusionResult<(
+    PilotGroups,
+    Option<VortexBatchStream>,
+    usize,
+    Option<(u64, u64, u64)>,
+)> {
     let vx_session = env.spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
     let mut groups = PilotGroups::default();
+    let mut pilot_work = env.diag_enabled.then_some((0_u64, 0_u64, 0_u64));
     let mut pilot = AdaptivePilot::new(
         env.spec.limit,
         &env.scheduler,
@@ -689,6 +774,7 @@ async fn run_pilot_discovery(
     while let Some(scan_batch) = pilot.next_batch(groups.keys.len()).await? {
         env.substrate.segments_scanned.add(1);
         let live_pilot_bytes = groups.retained_bytes();
+        let d0 = pilot_work.as_ref().map(|_| std::time::Instant::now());
         let Some((rb, batch_bytes)) = admit_and_decode_scan_batch(
             scan_batch,
             &env.spec.raw_schema,
@@ -699,6 +785,13 @@ async fn run_pilot_discovery(
         else {
             continue;
         };
+        let c0 = d0.map(|t| {
+            if let Some(p) = pilot_work.as_mut() {
+                p.1 = p.1.saturating_add(elapsed_ns(t));
+            }
+            std::time::Instant::now()
+        });
+        let rows = if c0.is_some() { rb.num_rows() } else { 0 };
         consume_pilot_record_batch(
             &rb,
             batch_bytes,
@@ -707,6 +800,10 @@ async fn run_pilot_discovery(
             reservation,
             &env.worker_cancel,
         )?;
+        if let (Some(t), Some(p)) = (c0, pilot_work.as_mut()) {
+            p.0 = p.0.saturating_add(u64::try_from(rows).unwrap_or(u64::MAX));
+            p.2 = p.2.saturating_add(elapsed_ns(t));
+        }
         drop(rb);
         reservation.sync(groups.retained_bytes())?;
     }
@@ -714,7 +811,12 @@ async fn run_pilot_discovery(
     env.substrate.files_opened.add(pilot_morsels_scanned);
     env.substrate.scans_built.add(pilot_morsels_scanned);
     env.substrate.bytes_read.add(pilot.bytes_read);
-    Ok((groups, pilot.into_remainder(), pilot_morsels_scanned))
+    Ok((
+        groups,
+        pilot.into_remainder(),
+        pilot_morsels_scanned,
+        pilot_work,
+    ))
 }
 
 /// Seeds parallel-escape workers: worker 0 drains the pilot remainder and
@@ -1083,6 +1185,7 @@ fn build_phase_b_shared(
         shared_dicts,
         pool: Arc::clone(&env.pool),
         substrate: env.substrate.clone(),
+        diag_enabled: env.diag_enabled,
         attempt_cancel: Some(env.worker_cancel.clone()),
     })
 }
@@ -1094,15 +1197,22 @@ fn build_phase_b_shared(
 ///
 /// Propagates the first worker error or task join failure.
 async fn join_phase_b_workers(
-    join_set: &mut JoinSet<DataFusionResult<(Vec<i64>, FusedReservation)>>,
+    join_set: &mut JoinSet<PhaseBWorkerOut>,
     pilot_counts: &mut [i64],
     worker_cancel: &CancellationToken,
-) -> DataFusionResult<()> {
+) -> DataFusionResult<Option<(LimitWork, u64, u64)>> {
+    let mut total: Option<(LimitWork, u64, u64)> = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
-            Ok(Ok((worker_counts, _worker_res))) => {
+            Ok(Ok((worker_counts, _worker_res, work))) => {
                 for (dst, &src) in pilot_counts.iter_mut().zip(&worker_counts) {
                     *dst = dst.saturating_add(src);
+                }
+                if let Some((w, fixed, general)) = work {
+                    let (tw, tf, tg) = total.get_or_insert_with(Default::default);
+                    tw.merge(w);
+                    *tf = tf.saturating_add(fixed);
+                    *tg = tg.saturating_add(general);
                 }
             }
             Ok(Err(err)) => {
@@ -1119,7 +1229,7 @@ async fn join_phase_b_workers(
             }
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 /// Phase B (Parallel completion): fans out remaining work over locked groups
@@ -1135,6 +1245,7 @@ async fn run_phase_b_fanout(
     seeds: Vec<PhaseBSeed>,
     pilot_morsels_scanned: usize,
     mut reservation: FusedReservation,
+    pilot_work: Option<(u64, u64, u64)>,
 ) -> DataFusionResult<(RecordBatch, Option<FusedReservation>, PhaseBStatsOut)> {
     let PilotGroups {
         keys: locked_keys,
@@ -1149,6 +1260,14 @@ async fn run_phase_b_fanout(
         record_unordered_limit_locked_groups(env.metrics, env.partition, locked_groups);
     }
     if locked_groups == 0 {
+        if let Some(pilot) = pilot_work {
+            emit_limit_summary(
+                LimitRoute::LockedPhaseB,
+                &LimitWork::default(),
+                (0, 0),
+                pilot,
+            );
+        }
         return Ok((
             RecordBatch::new_empty(Arc::clone(&env.spec.output_schema)),
             None,
@@ -1174,7 +1293,7 @@ async fn run_phase_b_fanout(
         &env.spec.file_scan_config,
     ));
     let shared = build_phase_b_shared(&env, &matcher, pilot_morsels_scanned);
-    let mut join_set: JoinSet<DataFusionResult<(Vec<i64>, FusedReservation)>> = JoinSet::new();
+    let mut join_set = JoinSet::new();
     for (worker_idx, initial_stream, initial_claim) in seeds {
         join_set.spawn(run_phase_b_worker(
             worker_idx,
@@ -1187,7 +1306,8 @@ async fn run_phase_b_fanout(
     let phase_b_source = Arc::clone(&shared.phase_b_source);
     drop(shared);
 
-    join_phase_b_workers(&mut join_set, &mut pilot_counts, &env.worker_cancel).await?;
+    let phase_b_work =
+        join_phase_b_workers(&mut join_set, &mut pilot_counts, &env.worker_cancel).await?;
     drop(env.scheduler);
     drop(env.sched_res);
 
@@ -1210,6 +1330,10 @@ async fn run_phase_b_fanout(
         locked_key_heap_bytes,
         &mut reservation,
     )?;
+    if let Some(pilot) = pilot_work {
+        let (w, fixed, general) = phase_b_work.unwrap_or_default();
+        emit_limit_summary(LimitRoute::LockedPhaseB, &w, (fixed, general), pilot);
+    }
     Ok((batch, Some(reservation), out_stats))
 }
 
@@ -1241,7 +1365,8 @@ pub(super) async fn execute_unordered_limit_inner(
         segments_scanned: MetricBuilder::new(metrics).counter(SEGMENTS_SCANNED_METRIC, partition),
         bytes_read: MetricBuilder::new(metrics).counter(BYTES_READ_METRIC, partition),
     };
-    if work_diagnostics_enabled() {
+    let diag_enabled = work_diagnostics_enabled();
+    if diag_enabled {
         let _ = MetricBuilder::new(metrics).counter(GENERIC_DECODE_SPANS_METRIC, partition);
     }
 
@@ -1290,6 +1415,7 @@ pub(super) async fn execute_unordered_limit_inner(
         metrics,
         partition,
         substrate,
+        diag_enabled,
         pool: Arc::clone(&pool),
         worker_cancel,
         scheduler,
@@ -1298,25 +1424,27 @@ pub(super) async fn execute_unordered_limit_inner(
         target_partitions,
     };
 
-    if let Some(done) = zone_walk::run_zone_walk(&env).await? {
+    if let Some((done, zone_work)) = zone_walk::run_zone_walk(&env).await? {
+        if let Some(w) = zone_work {
+            emit_limit_summary(LimitRoute::ZoneWalk, &w, (0, 0), (0, 0, 0));
+        }
         return Ok(done);
     }
     let mut reservation = FusedReservation::new("FusedUnorderedLimitExec", &pool);
-    let (groups, pilot_leftover, pilot_morsels_scanned) =
-        run_pilot_discovery(&env, &mut reservation).await?;
-
+    let (groups, leftover, morsels, pwork) = run_pilot_discovery(&env, &mut reservation).await?;
     if groups.keys.len() < env.spec.limit {
-        let seeds = escape_seeds(&env, pilot_leftover);
+        let seeds = escape_seeds(&env, leftover);
         if seeds.is_empty() {
-            return run_phase_b_fanout(env, groups, Vec::new(), pilot_morsels_scanned, reservation)
-                .await;
+            return run_phase_b_fanout(env, groups, vec![], morsels, reservation, pwork).await;
         }
-        return run_pilot_escape_fanout(env, groups, seeds, pilot_morsels_scanned, reservation)
-            .await;
+        let out = run_pilot_escape_fanout(env, groups, seeds, morsels, reservation).await?;
+        if let Some(p) = pwork {
+            emit_limit_summary(LimitRoute::PilotEscape, &LimitWork::default(), (0, 0), p);
+        }
+        return Ok(out);
     }
-
-    let seeds = phase_b_seeds(&env, pilot_leftover);
-    run_phase_b_fanout(env, groups, seeds, pilot_morsels_scanned, reservation).await
+    let seeds = phase_b_seeds(&env, leftover);
+    run_phase_b_fanout(env, groups, seeds, morsels, reservation, pwork).await
 }
 
 /// Moves admitted group keys and counts into output rows, charging the

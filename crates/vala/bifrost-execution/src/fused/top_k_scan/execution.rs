@@ -741,17 +741,27 @@ async fn run_phase1_parallel_workers(
     let cursor = Arc::new(AtomicUsize::new(0));
     let stop_claiming = Arc::new(AtomicBool::new(false));
 
+    let diag_span = worker_ctx
+        .substrate
+        .decode_ns
+        .is_some()
+        .then(tracing::Span::current);
     let mut join_set = tokio::task::JoinSet::new();
     for worker_slot in 1..=worker_count {
         let ctx_w = Arc::clone(worker_ctx);
         let morsels_w = Arc::clone(&morsels);
         let cursor_w = Arc::clone(&cursor);
         let stop_w = Arc::clone(&stop_claiming);
-        join_set.spawn(async move {
+        let fut = async move {
             ctx_w
                 .run_worker(worker_slot, morsels_w, cursor_w, stop_w)
                 .await
-        });
+        };
+        if let Some(span) = diag_span.clone() {
+            join_set.spawn(tracing::Instrument::instrument(fut, span));
+        } else {
+            join_set.spawn(fut);
+        }
     }
 
     let merge_result: DataFusionResult<()> = async {

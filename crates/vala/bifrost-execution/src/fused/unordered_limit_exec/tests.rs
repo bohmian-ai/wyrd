@@ -2191,3 +2191,100 @@ async fn lazy_secondary_span_admits_peel_only_on_hit_and_releases_on_drop() {
     drop(span);
     assert_eq!(span_pool.reserved(), 0);
 }
+
+/// Runs `sql` over `ctx` and returns sorted `(Option<i64>, String, i64)` counts.
+///
+/// # Panics
+///
+/// Panics if planning, execution, or pool settlement fails.
+async fn run_limit_rows(ctx: &SessionContext, sql: &str) -> Vec<(Option<i64>, String, i64)> {
+    let plan = plan_fused_unordered_limit(ctx, sql).await;
+    let exec = plan
+        .downcast_ref::<FusedUnorderedLimitExec>()
+        .expect("exec");
+    let metrics = ExecutionPlanMetricsSet::new();
+    let (batch, res, _) =
+        execute_unordered_limit_inner(Arc::clone(&exec.spec), ctx.task_ctx(), &metrics, 0)
+            .await
+            .expect("execute");
+    let rows = nullable_user_phrase_counts(&batch);
+    drop((batch, res));
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    rows
+}
+
+/// Verifies route attribution for zone walk (overlapping equal-min granules and
+/// recurring last-file group), locked phase B, pilot escape, zero-event disabled
+/// isolation, and concurrent span-attributed correlation via a scoped subscriber.
+///
+/// # Panics
+///
+/// Panics if any route, counter, count, settlement, or span correlation differs.
+#[test]
+fn unordered_limit_work_routes_and_disabled_control() {
+    use tracing::Instrument as _;
+    let cap = crate::fused::top_k_scan::DiagEventCapture::new("bifrost_execution::unordered_limit");
+    let handle = cap.handle();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    tracing::subscriber::with_default(cap, || {
+        rt.block_on(async {
+            let session = crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+            let mk_ctx = |store: Arc<dyn ObjectStore>, dir: &str, nullable: bool| {
+                let schema = Arc::new(Schema::new(vec![
+                    Field::new("user_id", DataType::Int64, nullable),
+                    Field::new("search_phrase", DataType::Utf8, false),
+                ]));
+                register_vortex_table_ctx(store, session.clone(), schema, (&format!("memory://{dir}/"), &format!("memory://{dir}/multi/"), "hits"), SessionConfig::new().with_target_partitions(2), None)
+            };
+            // Zone walk: overlapping min=1 across 3 files + high-min file to allow zone ordering.
+            let z_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let z_schema = Arc::new(Schema::new(vec![Field::new("user_id", DataType::Int64, false), Field::new("search_phrase", DataType::Utf8, false)]));
+            for (p, u) in [(0, vec![1, 2, 3, 4]), (1, vec![1, 5, 6, 7]), (2, vec![1, 8, 9, 10]), (3, vec![50, 51, 52, 53])] {
+                let rb = RecordBatch::try_new(Arc::clone(&z_schema), vec![Arc::new(Int64Array::from(u)), Arc::new(StringArray::from(vec!["hit"; 4]))]).expect("rb");
+                write_vortex_part(&z_store, &session, &format!("multi/part-{p}.vortex"), &rb).await;
+            }
+            let z_ctx = mk_ctx(z_store, "zw", false);
+            let sql = "SELECT user_id, search_phrase, COUNT(*) FROM hits GROUP BY user_id, search_phrase LIMIT 2";
+            let off_rows = {
+                let _off = tokio::task::spawn_blocking(crate::diagnostics::lock_work_diagnostics_off_for_test).await.expect("off");
+                let r = run_limit_rows(&z_ctx, sql).await;
+                assert!(handle.take_events().is_empty(), "zero events when disabled");
+                r
+            };
+            // Phase B (reusing write_recurring_group_parts) and pilot escape.
+            let p_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let n_schema = Arc::new(Schema::new(vec![Field::new("user_id", DataType::Int64, true), Field::new("search_phrase", DataType::Utf8, false)]));
+            write_recurring_group_parts(&p_store, &session, &n_schema, 16_384).await;
+            let p_ctx = mk_ctx(p_store, "pb", true);
+            let e_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            for p in 0..4 {
+                let rb = RecordBatch::try_new(Arc::clone(&n_schema), vec![Arc::new(Int64Array::from(vec![Some(10), Some(20)])), Arc::new(StringArray::from(vec!["a", "b"]))]).expect("rb");
+                write_vortex_part(&e_store, &session, &format!("multi/part-{p}.vortex"), &rb).await;
+            }
+            let e_ctx = mk_ctx(e_store, "esc", true);
+            let _on = crate::diagnostics::enable_work_diagnostics_for_test().await;
+            let (z_rows, pb_rows, esc_rows) = tokio::join!(
+                run_limit_rows(&z_ctx, sql).instrument(tracing::info_span!("req", req_id = 1_u64)),
+                run_limit_rows(&p_ctx, sql).instrument(tracing::info_span!("req", req_id = 2_u64)),
+                run_limit_rows(&e_ctx, "SELECT user_id, search_phrase, COUNT(*) FROM hits GROUP BY user_id, search_phrase LIMIT 5").instrument(tracing::info_span!("req", req_id = 3_u64)),
+            );
+            assert_eq!(off_rows, z_rows);
+            assert!(z_rows.iter().any(|r| r.0 == Some(1) && r.2 == 3));
+            assert_eq!(pb_rows.iter().find(|r| r.0 == Some(7)).map(|r| r.2), Some(3 * ((16_384 + 999) / 1000)));
+            assert_eq!(esc_rows.iter().find(|r| r.0 == Some(10)).map(|r| r.2), Some(4));
+            let evs = handle.take_events();
+            let by_req = |req: u64| evs.iter().find(|(id, _)| *id == Some(req)).expect("event");
+            let num = crate::fused::top_k_scan::DiagEventCapture::field_u64;
+            let route = |e| crate::fused::top_k_scan::DiagEventCapture::field_str(e, "route");
+            assert_eq!(evs.len(), 3);
+            let (z, pb, es) = (by_req(1), by_req(2), by_req(3));
+            assert_eq!((route(z), num(z, "empty_scans"), num(z, "decoded_rows")), ("zone_walk", 0, 12));
+            assert_eq!(route(pb), "locked_phase_b");
+            assert_eq!((num(pb, "pilot_rows"), num(pb, "decoded_rows"), num(pb, "fixed_first_batches"), num(pb, "general_batches")), (16_384, 68, 2, 0));
+            assert_eq!((route(es), num(es, "pilot_rows")), ("pilot_escape", 4));
+        });
+    });
+}

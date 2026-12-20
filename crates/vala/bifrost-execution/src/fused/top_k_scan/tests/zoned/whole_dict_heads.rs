@@ -31,15 +31,25 @@ async fn assert_q25_refusals(fx: &Q25Fix, big_ctx: &datafusion::prelude::Session
         opens_before,
         "no extra open on missing handle"
     );
-    sc.opened_files[0] = saved;
+    sc.opened_files[0] = saved.clone();
     let mut sl = (*exec.spec).clone();
     let mut pf = sl.file_scan_config.file_groups[0].files()[0].clone();
     pf.range = Some(FileRange { start: 0, end: 10 });
     sl.file_scan_config.file_groups = vec![FileGroup::new(vec![pf])];
+    let sl_spec = Arc::new(sl);
+    let mut sc_sl = build_top_k_schedule(&sl_spec, &fx.store, &fx.pool, 1, &rm, &cancel)
+        .await
+        .expect("s")
+        .expect("ne");
+    assert!(
+        !sc_sl.coalesced_whole_files,
+        "partial byte range must not prove whole-file coverage"
+    );
+    sc_sl.opened_files[0] = saved;
     assert!(
         whole_dict_heads::try_execute_whole_dict_heads(
-            &Arc::new(sl),
-            &mut sc,
+            &sl_spec,
+            &mut sc_sl,
             (&fx.pool, 1, &cancel),
             &rm
         )
@@ -47,7 +57,7 @@ async fn assert_q25_refusals(fx: &Q25Fix, big_ctx: &datafusion::prelude::Session
         .expect("ok")
         .is_none()
     );
-    drop(sc);
+    drop((sc_sl, sc));
     assert_q25_nullable_ancestor(fx).await;
     assert_q25_emit_cancel(fx, &exec.spec, &rm).await;
 }
@@ -726,6 +736,749 @@ async fn assert_pruned_file_cold_run(
     );
     drop((batch, sc));
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Splits `pf` into two contiguous byte ranges covering `0..file_size`.
+fn split_contiguous_pair(
+    pf: &datafusion::datasource::listing::PartitionedFile,
+) -> Vec<datafusion::datasource::listing::PartitionedFile> {
+    use datafusion::datasource::listing::FileRange;
+    let size = i64::try_from(pf.object_meta.size).expect("fits i64");
+    let mid = size / 2;
+    assert!(mid > 0 && mid < size, "file size must allow split: {size}");
+    let mut a = pf.clone();
+    a.range = Some(FileRange { start: 0, end: mid });
+    let mut b = pf.clone();
+    b.range = Some(FileRange {
+        start: mid,
+        end: size,
+    });
+    vec![a, b]
+}
+
+/// Verifies production-style contiguous complete byte ranges admit
+/// `whole_dict_heads` while partial and overlapping ranges refuse even with an
+/// opened handle present.
+///
+/// # Panics
+///
+/// Panics if admission, winners, refusal, or pool settlement fail.
+async fn assert_coalesced_range_admission(
+    fx: &Q25Fix,
+    schema: &SchemaRef,
+    pool: &Arc<dyn MemoryPool>,
+    want_winners: &[&str],
+) {
+    use datafusion::datasource::{listing::FileRange, physical_plan::FileGroup};
+    let ctx = register_zoned_vortex_table_ctx(
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current()),
+        Arc::clone(&fx.store),
+        Arc::clone(schema),
+        "memory://coal/",
+        "memory://coal/pruned/",
+        Some(Arc::clone(pool)),
+    );
+    let plan = Q25Fix::fuse(
+        &ctx,
+        r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC LIMIT 3"#,
+    )
+    .await;
+    let exec = find_top_k_exec(&plan).expect("top-k exec");
+    let orig_files: Vec<_> = exec
+        .spec
+        .file_scan_config
+        .file_groups
+        .iter()
+        .flat_map(FileGroup::iter)
+        .cloned()
+        .collect();
+    assert_eq!(orig_files.len(), 2);
+
+    // 1. Repartition each file into 2 contiguous byte ranges covering 0..size.
+    let mut ranged_spec = (*exec.spec).clone();
+    ranged_spec.file_scan_config.file_groups = orig_files
+        .iter()
+        .flat_map(|pf| split_contiguous_pair(pf).into_iter().map(|p| FileGroup::new(vec![p])))
+        .collect();
+    let ranged_spec = Arc::new(ranged_spec);
+    let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
+    let rm = TopKRunMetrics::new(&metrics);
+    let mut sc = build_top_k_schedule(&ranged_spec, &fx.store, pool, 2, &rm, &cancel)
+        .await
+        .expect("schedule")
+        .expect("nonempty schedule");
+    assert!(
+        sc.coalesced_whole_files,
+        "contiguous complete byte ranges must prove whole-file coverage"
+    );
+    let retained = whole_dict_heads::try_execute_whole_dict_heads(
+        &ranged_spec,
+        &mut sc,
+        (pool, 2, &cancel),
+        &rm,
+    )
+    .await
+    .expect("whole_dict ok")
+    .expect("whole_dict admitted for coalesced contiguous ranges");
+    let batch = concat_batches(schema, &retained.into_batches()).expect("concat");
+    let got: Vec<&str> = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("utf8")
+        .iter()
+        .map(|o| o.expect("non-null"))
+        .collect();
+    assert_eq!(got, want_winners);
+    assert!(ranged_spec.head_work.whole_snapshot().admitted);
+    let saved_handles = sc.opened_files.clone();
+    drop((batch, sc));
+
+    // 2. Overlapping byte ranges must NOT prove whole-file coverage even with handles.
+    let mut overlap_spec = (*exec.spec).clone();
+    let size0 = i64::try_from(orig_files[0].object_meta.size).expect("fits i64");
+    let mid0 = size0 / 2;
+    let mut o0 = orig_files[0].clone();
+    o0.range = Some(FileRange {
+        start: 0,
+        end: mid0 + 1,
+    });
+    let mut o1 = orig_files[0].clone();
+    o1.range = Some(FileRange {
+        start: mid0,
+        end: size0,
+    });
+    overlap_spec.file_scan_config.file_groups =
+        vec![FileGroup::new(vec![o0, o1]), FileGroup::new(vec![orig_files[1].clone()])];
+    let overlap_spec = Arc::new(overlap_spec);
+    let mut sc_ov = build_top_k_schedule(&overlap_spec, &fx.store, pool, 2, &rm, &cancel)
+        .await
+        .expect("overlap schedule")
+        .expect("nonempty overlap schedule");
+    assert!(!sc_ov.coalesced_whole_files, "overlapping ranges must refuse");
+    sc_ov.opened_files = saved_handles;
+    assert!(
+        whole_dict_heads::try_execute_whole_dict_heads(
+            &overlap_spec,
+            &mut sc_ov,
+            (pool, 2, &cancel),
+            &rm,
+        )
+        .await
+        .expect("ok")
+        .is_none()
+    );
+    drop(sc_ov);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Writes one sealed `Zoned(DictLayout)` warehouse file with exact Iceberg
+/// field ID metadata for `SearchPhrase`.
+///
+/// # Panics
+///
+/// Panics if encoding, sealing, or writing fails.
+async fn write_sealed_zoned_dict_to_warehouse(
+    warehouse: &Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
+    rel_path: &str,
+    values: &[&str],
+    codes: Vec<u32>,
+    tenant: wyrd_spec::DataTenantId,
+) -> (SchemaRef, u64) {
+    use arrow::datatypes::Field;
+    use std::collections::HashMap;
+    use vortex::array::aggregate_fn::fns::{max::Max, min::Min, null_count::NullCount};
+    use vortex::array::aggregate_fn::{
+        AggregateFnRef, AggregateFnVTableExt as _, EmptyOptions, NumericalAggregateOpts,
+    };
+    use vortex::arrow::ArrowSessionExt as _;
+    use vortex::file::WriteOptionsSessionExt as _;
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+    use vortex::layout::layouts::struct_::writer::StructStrategy;
+    use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+
+    let mut meta = HashMap::new();
+    meta.insert("PARQUET:field_id".to_owned(), "7".to_owned());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("SearchPhrase", DataType::Utf8, false).with_metadata(meta),
+    ]));
+    let rows: Vec<&str> = codes.iter().map(|&c| values[c as usize]).collect();
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(rows))])
+        .expect("batch");
+    let row_count = batch.num_rows();
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let agg_fns: Arc<[AggregateFnRef]> = Arc::from([
+        Max.bind(NumericalAggregateOpts::skip_nans()),
+        Min.bind(NumericalAggregateOpts::skip_nans()),
+        NullCount.bind(EmptyOptions),
+    ]);
+    let dict = whole_dict_heads::ExplicitDictStrategy {
+        values: values.iter().map(|&s| s.to_owned()).collect(),
+        codes: Some(codes),
+        constant: None,
+        all_values_referenced: true,
+    };
+    let zoned = ZonedStrategy::new(
+        dict,
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions {
+            block_size: std::num::NonZeroUsize::new(row_count).expect("nonzero"),
+            aggregate_fns: Some(agg_fns),
+            ..Default::default()
+        },
+    );
+    let strategy = Arc::new(StructStrategy::new(
+        Arc::new(FlatLayoutStrategy::default()),
+        Arc::new(zoned),
+    ));
+    let vx_arr = session
+        .arrow()
+        .from_arrow_record_batch(batch, &schema)
+        .expect("arrow to vortex");
+    let dtype = vx_arr.dtype().clone();
+    let mut sink = Vec::new();
+    let mut writer = session
+        .write_options()
+        .with_strategy(strategy)
+        .writer(&mut sink, dtype);
+    writer.push(vx_arr).await.expect("push");
+    let seal = crate::vortex::VortexSeal::new(&schema, rel_path.to_owned(), tenant, None);
+    let _ = writer
+        .finish_with_metadata(seal.segments().expect("seal"))
+        .await
+        .expect("finish");
+    let size = u64::try_from(sink.len()).expect("fits u64");
+    object_store::ObjectStoreExt::put(
+        warehouse.storage().objects(),
+        &object_store::path::Path::from(rel_path),
+        bytes::Bytes::from(sink).into(),
+    )
+    .await
+    .expect("put");
+    (schema, size)
+}
+
+/// Wraps a `SegmentSource` and fails strictly on the specified `miss_ids`
+/// (simulating selective eviction of winning code segments while dictionary
+/// values remain warm in cache).
+struct SelectiveMissSource {
+    /// Underlying warm segment source.
+    inner: Arc<dyn vortex::layout::segments::SegmentSource>,
+    /// Segment IDs that return a simulated cache-miss error.
+    miss_ids: std::collections::HashSet<vortex::layout::segments::SegmentId>,
+}
+
+impl vortex::layout::segments::SegmentSource for SelectiveMissSource {
+    fn request(
+        &self,
+        id: vortex::layout::segments::SegmentId,
+    ) -> vortex::layout::segments::SegmentFuture {
+        use futures_util::FutureExt as _;
+        if self.miss_ids.contains(&id) {
+            return std::future::ready(Err(vortex::error::vortex_err!(
+                "simulated evicted code segment {id}"
+            )))
+            .boxed();
+        }
+        self.inner.request(id)
+    }
+}
+
+/// Collects all segment IDs backing `layout`'s subtree.
+fn collect_layout_segment_ids(
+    layout: &vortex::layout::LayoutRef,
+    out: &mut std::collections::HashSet<vortex::layout::segments::SegmentId>,
+) {
+    out.extend(layout.segment_ids());
+    if let Ok(children) = layout.children() {
+        for child in children {
+            collect_layout_segment_ids(&child, out);
+        }
+    }
+}
+
+/// Warms `OpenedVortexFileCache`, `RangeCache`, and `PreparedFileIndex` for one
+/// sealed warehouse file and builds a coalesced Option-A `TopKScanSpec` with
+/// the Q25 `SearchPhrase <> ''` predicate pushed down.
+///
+/// # Panics
+///
+/// Panics if writing, warming, or constructing the Option-A spec fails.
+async fn warm_prepared_index_spec(
+    tpl_fx: &Q25Fix,
+    pool: &Arc<dyn MemoryPool>,
+) -> (
+    tempfile::TempDir,
+    Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
+    Arc<crate::vortex::tests::ReadLog>,
+    u64,
+    SchemaRef,
+    Arc<TopKScanSpec>,
+) {
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = Arc::new(crate::vortex::tests::ReadLog::default());
+    let warehouse = crate::test_fixtures::logged_warehouse(dir.path(), &log);
+    let tenant = *crate::test_fixtures::FIXTURE_TENANT;
+    let vals = ["", "alpha", "beta", "gamma", "zeta"];
+    let mut codes = vec![0_u32, 1, 2, 3];
+    codes.extend(std::iter::repeat_n(4_u32, 12));
+    let (schema, size) =
+        write_sealed_zoned_dict_to_warehouse(&warehouse, "q25/part0.vortex", &vals, codes, tenant)
+            .await;
+    let objects = crate::hot_files::HotObjects::Warehouse(Arc::clone(&warehouse));
+    let source =
+        crate::vortex_scan::vortex_source_with_options(&objects, tenant, &schema, true, Some(1));
+    let real_source = source
+        .downcast_ref::<VortexSource>()
+        .expect("VortexSource")
+        .clone();
+    let warm_fsc = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+        .with_file_group(FileGroup::new(vec![
+            datafusion::datasource::listing::PartitionedFile::new("q25/part0.vortex", size),
+        ]))
+        .build();
+    let base_scan =
+        datafusion::datasource::source::DataSourceExec::from_data_source(warm_fsc.clone());
+    let warm_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+        datafusion::prelude::SessionConfig::new().with_target_partitions(1),
+        Arc::new(
+            datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(pool))
+                .build()
+                .expect("rt"),
+        ),
+    );
+    let warmed = datafusion::physical_plan::collect(base_scan, warm_ctx.task_ctx())
+        .await
+        .expect("warm scan");
+    assert_eq!(warmed.iter().map(RecordBatch::num_rows).sum::<usize>(), 16);
+    let meta_cache = warehouse.storage().metadata_cache().expect("meta cache");
+    let prepared =
+        crate::vortex_scan::try_get_cached_vortex_file(meta_cache, "q25/part0.vortex", tenant, size)
+            .expect("opened file cache warmed")
+            .prepared_index()
+            .expect("prepared index published")
+            .clone();
+    let ev = PartSortEvidence {
+        sort_columns: vec![crate::fused::top_k_scan::PartSortColumn {
+            field_id: 7,
+            descending: false,
+            nulls_first: true,
+        }],
+        prepared_index: Some(
+            crate::fused::top_k_scan::SharedPreparedFileIndex::from_charged(prepared),
+        ),
+    };
+    let mut fsc = warm_fsc;
+    let mut pf = fsc.file_groups[0].files()[0].clone();
+    pf.extensions.insert(ev);
+    fsc.file_groups = split_contiguous_pair(&pf)
+        .into_iter()
+        .map(|p| FileGroup::new(vec![p]))
+        .collect();
+    let tpl_ctx = tpl_fx.ctx("tpl", "pruned", Arc::clone(pool));
+    let fused = Q25Fix::fuse(
+        &tpl_ctx,
+        r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC LIMIT 3"#,
+    )
+    .await;
+    let mut spec = (*find_top_k_exec(&fused).expect("top-k template").spec).clone();
+    let pred = spec
+        .phase1_source
+        .predicate()
+        .expect("template Q25 predicate")
+        .clone();
+    let predicated_source = datafusion::datasource::physical_plan::FileSource::try_pushdown_filters(
+        &real_source,
+        vec![pred],
+        &datafusion::config::ConfigOptions::default(),
+    )
+    .expect("push predicate")
+    .updated_node
+    .expect("updated VortexSource")
+    .downcast_ref::<VortexSource>()
+    .expect("VortexSource")
+    .clone();
+    assert!(
+        predicated_source.predicate().is_some(),
+        "prepared-index test must preserve Q25 SearchPhrase <> '' predicate"
+    );
+    spec.file_scan_config = fsc;
+    spec.phase1_source = predicated_source.clone();
+    spec.phase2_source = predicated_source;
+    spec.leading_field_id = Some(7);
+    (dir, warehouse, log, size, schema, Arc::new(spec))
+}
+
+/// Asserts that selectively evicting winning `codes` segments while dictionary
+/// `values` remain warm causes `whole_dict_heads` to decline without cancelling
+/// the caller's token, and that fallback `execute_phase1_scan` still produces
+/// the exact Q25 winners.
+///
+/// # Panics
+///
+/// Panics if cache eviction, fallback execution, token state, winners, or pool
+/// settlement fail.
+async fn assert_selective_code_eviction_fallback(
+    spec: &Arc<TopKScanSpec>,
+    warehouse: &Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
+    schema: &SchemaRef,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    let store = warehouse.storage().objects();
+    let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
+    let rm = TopKRunMetrics::new(&metrics);
+    let mut sc = build_top_k_schedule(spec, store, pool, 1, &rm, &cancel)
+        .await
+        .expect("evict schedule")
+        .expect("nonempty evict schedule");
+    let cached_vxf = sc.cached_opened_files[0]
+        .take()
+        .expect("cached handle present for selective eviction test");
+    let mut slices = Vec::new();
+    let ok = crate::fused::distinct_exec::collect_column_full_dict_slices(
+        cached_vxf.footer().layout(),
+        "SearchPhrase",
+        &mut slices,
+        None,
+    )
+    .expect("collect slices");
+    assert!(ok && !slices.is_empty(), "expected full dict slices");
+    let mut miss_ids = std::collections::HashSet::new();
+    for slice in &slices {
+        collect_layout_segment_ids(&slice.codes_layout, &mut miss_ids);
+    }
+    assert!(!miss_ids.is_empty(), "expected codes segment IDs");
+    let wrapped_src: Arc<dyn vortex::layout::segments::SegmentSource> =
+        Arc::new(SelectiveMissSource {
+            inner: cached_vxf.segment_source(),
+            miss_ids,
+        });
+    let session = spec.phase1_source.vortex_session().clone();
+    sc.cached_opened_files[0] = Some(Arc::new(vortex::file::VortexFile::new(
+        cached_vxf.footer().clone(),
+        wrapped_src,
+        session,
+    )));
+    drop(cached_vxf);
+
+    let declined =
+        whole_dict_heads::try_execute_whole_dict_heads(spec, &mut sc, (pool, 1, &cancel), &rm)
+            .await
+            .expect("selective code-segment miss must decline cleanly, not error");
+    assert!(declined.is_none());
+    assert!(
+        !cancel.is_cancelled(),
+        "tally cache-miss abort must not cancel the caller's worker_cancel token"
+    );
+    let (winners, global_res) = execute_phase1_scan(
+        spec,
+        &mut sc,
+        (store, pool, 1, None, cancel.clone()),
+        &rm,
+    )
+    .await
+    .expect("Phase 1 fallback must succeed after selective code eviction");
+    let direct_map = spec.direct_emit_map.as_ref().expect("direct_emit_map");
+    let retained = emit_direct_winners_in_batches(&winners, direct_map, schema, pool)
+        .expect("emit fallback winners");
+    let batch = concat_batches(schema, &retained.into_batches()).expect("concat");
+    let got: Vec<&str> = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("utf8")
+        .iter()
+        .map(|o| o.expect("non-null"))
+        .collect();
+    assert_eq!(got, vec!["alpha", "beta", "gamma"]);
+    drop((batch, winners, global_res, sc));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies warmed Option-A prepared-index scheduling populates
+/// `cached_opened_files` with zero object-store reads, admits
+/// `whole_dict_heads` when segments are warm, declines cleanly on cold caches,
+/// and falls back cleanly on selective code-segment eviction.
+///
+/// # Panics
+///
+/// Panics if cache warming, Option-A scheduling, read counts, admission, cold
+/// or selective-eviction fallback, or memory settlement fail.
+async fn assert_prepared_index_cached_handle_admission(
+    tpl_fx: &Q25Fix,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    let (_dir, warehouse, log, size, schema, spec) = warm_prepared_index_spec(tpl_fx, pool).await;
+    let store = warehouse.storage().objects();
+    let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
+    let rm = TopKRunMetrics::new(&metrics);
+    let cold_reads = log.ranges(size).len();
+    assert!(cold_reads > 0, "positive control: warming must log real object-store reads");
+    let heads_before = log.head_count();
+    let mut sc = build_top_k_schedule(&spec, store, pool, 1, &rm, &cancel)
+        .await
+        .expect("option-a schedule")
+        .expect("nonempty option-a schedule");
+    assert!(sc.coalesced_whole_files, "coalesced ranges proved");
+    assert!(
+        sc.opened_files.iter().all(Option::is_none),
+        "Option-A prepared-index branch must not open live footers"
+    );
+    assert!(
+        sc.cached_opened_files.iter().any(Option::is_some),
+        "Option-A branch must reuse tenant-validated cached opened-file handle"
+    );
+
+    // Warm RangeCache: whole_dict_heads activates with exact winners and 0 real reads/heads.
+    let retained =
+        whole_dict_heads::try_execute_whole_dict_heads(&spec, &mut sc, (pool, 1, &cancel), &rm)
+            .await
+            .expect("warm whole_dict ok")
+            .expect("warm prepared-index schedule must admit whole_dict_heads");
+    assert_eq!(log.ranges(size).len(), cold_reads, "zero object-store reads on warm hit");
+    assert_eq!(log.head_count(), heads_before, "zero object-store HEADs on warm hit");
+    let batch = concat_batches(&schema, &retained.into_batches()).expect("concat");
+    let got: Vec<&str> = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("utf8")
+        .iter()
+        .map(|o| o.expect("non-null"))
+        .collect();
+    assert_eq!(got, vec!["alpha", "beta", "gamma"]);
+    assert!(spec.head_work.whole_snapshot().admitted);
+    drop((batch, sc));
+
+    // Selective winning code-segment eviction: declines without poisoning cancel; fallback succeeds.
+    assert_selective_code_eviction_fallback(&spec, &warehouse, &schema, pool).await;
+
+    // Cold RangeCache / ImmutableFileCache negative control: decline cleanly with Ok(None).
+    warehouse.storage().clear_data_cache_for_test();
+    if let Some(ifc) = warehouse.storage().immutable_file_cache() {
+        ifc.clear();
+    }
+    let reads_before_cold = log.ranges(size).len();
+    let mut sc_cold = build_top_k_schedule(&spec, store, pool, 1, &rm, &cancel)
+        .await
+        .expect("cold option-a schedule")
+        .expect("nonempty cold option-a schedule");
+    let declined = whole_dict_heads::try_execute_whole_dict_heads(
+        &spec,
+        &mut sc_cold,
+        (pool, 1, &cancel),
+        &rm,
+    )
+    .await
+    .expect("cold cache miss must decline cleanly, not error");
+    assert!(declined.is_none());
+    assert!(!cancel.is_cancelled());
+    assert_eq!(log.ranges(size).len(), reads_before_cold, "zero object-store reads on cold decline");
+    drop(sc_cold);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Wraps a `SegmentSource` so the specified `miss_ids` wait at `barrier` and
+/// return a configurable error, optionally waiting for the coordinator to
+/// record the sibling's [`CacheOnlySegmentMiss`] via `wait_ack` so error
+/// arrival order is strictly deterministic without sleeping.
+struct BarrierErrorSource {
+    /// Underlying warm segment source.
+    inner: Arc<dyn vortex::layout::segments::SegmentSource>,
+    /// Segment IDs that synchronize on `barrier` and fail.
+    miss_ids: std::collections::HashSet<vortex::layout::segments::SegmentId>,
+    /// Synchronization barrier joined by both concurrent workers.
+    barrier: Arc<tokio::sync::Barrier>,
+    /// Error message emitted on `miss_ids`.
+    message: &'static str,
+    /// If `Some`, waited on after `barrier` until the coordinator records the
+    /// peer's `CacheOnlySegmentMiss`.
+    wait_ack: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl vortex::layout::segments::SegmentSource for BarrierErrorSource {
+    fn request(
+        &self,
+        id: vortex::layout::segments::SegmentId,
+    ) -> vortex::layout::segments::SegmentFuture {
+        use futures_util::FutureExt as _;
+        if !self.miss_ids.contains(&id) {
+            return self.inner.request(id);
+        }
+        let barrier = Arc::clone(&self.barrier);
+        let msg = self.message;
+        let wait_ack = self.wait_ack.clone();
+        async move {
+            let _ = barrier.wait().await;
+            if let Some(mut rx) = wait_ack {
+                let _ = rx.wait_for(|&recorded| recorded).await;
+            }
+            Err(vortex::error::vortex_err!("{msg}"))
+        }
+        .boxed()
+    }
+}
+
+/// Collects `codes_layout` segment IDs for the `SearchPhrase` column of `vxf`.
+fn codes_segment_ids(
+    vxf: &vortex::file::VortexFile,
+) -> std::collections::HashSet<vortex::layout::segments::SegmentId> {
+    let mut slices = Vec::new();
+    let ok = crate::fused::distinct_exec::collect_column_full_dict_slices(
+        vxf.footer().layout(),
+        "SearchPhrase",
+        &mut slices,
+        None,
+    )
+    .expect("collect slices");
+    assert!(ok && !slices.is_empty(), "expected full dict slices");
+    let mut ids = std::collections::HashSet::new();
+    for slice in &slices {
+        collect_layout_segment_ids(&slice.codes_layout, &mut ids);
+    }
+    assert!(!ids.is_empty(), "expected codes segment IDs");
+    ids
+}
+
+/// Deterministic two-worker regression: Worker B (cache-only handle) fails
+/// FIRST with `CacheOnlySegmentMiss`, while Worker A (live handle) fails
+/// SECOND with a genuine decode error. Asserts `try_execute_whole_dict_heads`
+/// propagates Worker A's genuine error instead of falling back to `Ok(None)`.
+///
+/// # Panics
+///
+/// Panics if setup, error precedence, caller token preservation, or pool
+/// settlement fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q25_whole_dict_two_worker_genuine_error_beats_cache_miss() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "SearchPhrase",
+        DataType::Utf8,
+        false,
+    )]));
+    let s = crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(64 << 20),
+    );
+    let fx = Q25Fix::new(&s, &schema, &pool);
+    write_prunable_dict_file(&fx, "race/p0.vortex", &["a", "b", "z"], vec![0, 1, 2, 2]).await;
+    write_prunable_dict_file(&fx, "race/p1.vortex", &["c", "d", "y"], vec![0, 1, 2, 2]).await;
+    let ctx = fx.ctx("race", "race", Arc::clone(&pool));
+    let plan = Q25Fix::fuse(
+        &ctx,
+        r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" ASC LIMIT 4"#,
+    )
+    .await;
+    let exec = find_top_k_exec(&plan).expect("top-k exec");
+    let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
+    let rm = TopKRunMetrics::new(&metrics);
+    let mut sc = build_top_k_schedule(&exec.spec, &fx.store, &pool, 2, &rm, &cancel)
+        .await
+        .expect("schedule")
+        .expect("nonempty schedule");
+    assert_eq!(sc.unique_files.len(), 2);
+
+    let vxf_a = sc.opened_files[0].take().expect("live handle for part 0");
+    let vxf_b = sc.opened_files[1].take().expect("live handle for part 1");
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (ack_tx, ack_rx) = tokio::sync::watch::channel(false);
+    whole_dict_heads::set_cache_miss_recorded_ack(Some(ack_tx));
+    let sess = exec.spec.phase1_source.vortex_session().clone();
+
+    // Part 0 (live handle): waits until coordinator records B's miss, then fails.
+    let src_a: Arc<dyn vortex::layout::segments::SegmentSource> = Arc::new(BarrierErrorSource {
+        inner: vxf_a.segment_source(),
+        miss_ids: codes_segment_ids(&vxf_a),
+        barrier: Arc::clone(&barrier),
+        message: "genuine decode failure on part A",
+        wait_ack: Some(ack_rx),
+    });
+    sc.opened_files[0] = Some(Arc::new(vortex::file::VortexFile::new(
+        vxf_a.footer().clone(),
+        src_a,
+        sess.clone(),
+    )));
+
+    // Part 1 (cache-only handle): CacheOnlySegmentMiss recorded FIRST.
+    let src_b: Arc<dyn vortex::layout::segments::SegmentSource> = Arc::new(BarrierErrorSource {
+        inner: vxf_b.segment_source(),
+        miss_ids: codes_segment_ids(&vxf_b),
+        barrier,
+        message: "simulated evicted code segment on part B",
+        wait_ack: None,
+    });
+    sc.cached_opened_files = vec![
+        None,
+        Some(Arc::new(vortex::file::VortexFile::new(
+            vxf_b.footer().clone(),
+            src_b,
+            sess,
+        ))),
+    ];
+    drop((vxf_a, vxf_b));
+
+    let res = whole_dict_heads::try_execute_whole_dict_heads(
+        &exec.spec,
+        &mut sc,
+        (&pool, 2, &cancel),
+        &rm,
+    )
+    .await;
+    whole_dict_heads::set_cache_miss_recorded_ack(None);
+    let err = res
+        .expect_err("genuine decode error must propagate instead of falling back on sibling cache miss");
+    assert!(
+        err.to_string().contains("genuine decode failure on part A"),
+        "expected genuine error from part A, got: {err}"
+    );
+    assert!(
+        !cancel.is_cancelled(),
+        "tally failure must not cancel the caller's token"
+    );
+    drop(sc);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Regression for Stage-1 Q25 whole-dictionary admission: verifies coalesced
+/// complete contiguous byte ranges and warmed Option-A prepared-index schedules
+/// activate `whole_dict_heads` with zero extra opens, while partial/overlapping
+/// ranges refuse and cold cache-only segments decline cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q25_whole_dict_admits_coalesced_ranges_and_prepared_index_schedule() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "SearchPhrase",
+        DataType::Utf8,
+        false,
+    )]));
+    let s = crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(64 << 20),
+    );
+    let fx = Q25Fix::new(&s, &schema, &pool);
+    let pad = "p".repeat(16_384);
+    let vals_owned: Vec<String> = ["", "aaa", "aab", "aba", "bbb"]
+        .into_iter()
+        .map(|p| if p.is_empty() { String::new() } else { format!("{p}-{pad}") })
+        .collect();
+    let vals: Vec<&str> = vals_owned.iter().map(String::as_str).collect();
+    let mut codes = vec![0_u32, 1, 2, 3];
+    codes.extend(std::iter::repeat_n(4_u32, 16));
+    let other_owned: Vec<String> = ["ccc", "ddd", "eee"]
+        .into_iter()
+        .map(|p| format!("{p}-{pad}"))
+        .collect();
+    let other_vals: Vec<&str> = other_owned.iter().map(String::as_str).collect();
+    let mut other_codes = vec![0_u32, 1];
+    other_codes.extend(std::iter::repeat_n(2_u32, 18));
+    write_prunable_dict_file(&fx, "pruned/c0.vortex", &vals, codes).await;
+    write_prunable_dict_file(&fx, "pruned/c1.vortex", &other_vals, other_codes).await;
+
+    assert_coalesced_range_admission(&fx, &schema, &pool, &vals[1..4]).await;
+    assert_prepared_index_cached_handle_admission(&fx, &pool).await;
 }
 
 /// Writes one `Zoned(DictLayout)` file with exact `Max`/`Min`/`NullCount` zone

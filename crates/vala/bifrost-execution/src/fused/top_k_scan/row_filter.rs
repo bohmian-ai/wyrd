@@ -858,8 +858,42 @@ struct VerdictLane {
     _charge: Option<MemoryReservation>,
 }
 
+/// Borrowed packed verdict bitset (`u64` words, little-endian bit `code & 63`
+/// of word `code >> 6`) hoisted outside per-code loops so lookups never call
+/// `PrimitiveArray::as_slice::<u64>()` per row.
+#[derive(Clone, Copy)]
+struct VerdictBits<'a> {
+    /// Packed `u64` verdict words (`ncodes.div_ceil(64)` words).
+    words: &'a [u64],
+    /// Number of dictionary entries represented by this bitset.
+    ncodes: usize,
+}
+
+impl VerdictBits<'_> {
+    /// Returns `true` when dictionary entry `code` is selected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `code >= self.ncodes` in debug builds or past `self.words`.
+    #[inline]
+    fn is_selected(self, code: usize) -> bool {
+        debug_assert!(code < self.ncodes);
+        ((self.words[code >> 6] >> (code & 63)) & 1) != 0
+    }
+}
+
 impl VerdictLane {
+    /// Borrows the packed `u64` verdict words once for direct bit testing in
+    /// per-code loops.
+    fn bits(&self) -> VerdictBits<'_> {
+        VerdictBits {
+            words: self.words.as_slice::<u64>(),
+            ncodes: self.ncodes,
+        }
+    }
+
     /// Returns the packed `u64` verdict words.
+    #[cfg(test)]
     fn words(&self) -> &[u64] {
         self.words.as_slice::<u64>()
     }
@@ -875,9 +909,9 @@ impl VerdictLane {
     /// # Panics
     ///
     /// Panics if `code >= self.ncodes` in debug builds or past `self.words()`.
+    #[cfg(test)]
     fn is_selected(&self, code: usize) -> bool {
-        debug_assert!(code < self.ncodes);
-        ((self.words()[code / 64] >> (code % 64)) & 1) != 0
+        self.bits().is_selected(code)
     }
 
     /// Builds an uncharged packed verdict lane from explicit booleans for unit tests.
@@ -1046,6 +1080,7 @@ impl Phase1RowFilter {
         let lane = lane.ok_or_else(|| {
             DataFusionError::Internal("dictionary row filter without verdict lane".to_owned())
         })?;
+        let bits = lane.bits();
         let all_valid = matches!(codes_validity, Mask::AllTrue(_));
         let mut count = 0_usize;
         let mut out_of_range = None;
@@ -1059,11 +1094,11 @@ impl Phase1RowFilter {
                 if !all_valid && !codes_validity.value(offset + r) {
                     return;
                 }
-                if code >= lane.ncodes {
+                if code >= bits.ncodes {
                     out_of_range = Some(code);
                     return;
                 }
-                let hit = lane.is_selected(code);
+                let hit = bits.is_selected(code);
                 selected[r] = hit;
                 count += usize::from(hit);
             },

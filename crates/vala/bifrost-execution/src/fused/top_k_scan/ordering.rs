@@ -842,8 +842,8 @@ enum SeedRows<'a> {
     Filtered,
     /// Every row is delivered.
     All,
-    /// Rows whose code's verdict bit in the packed lane is set are delivered.
-    Eligible(&'a VerdictLane),
+    /// Rows whose code's verdict bit in the borrowed packed lane is set are delivered.
+    Eligible(VerdictBits<'a>),
 }
 
 /// Process-wide test counter of eligibility lanes walked to seed a part cut;
@@ -925,10 +925,10 @@ impl SpanProbeDictResolver {
             SeedRows::All if dict_len <= n => None,
             SeedRows::All if descending => dict_len.checked_sub(n),
             SeedRows::All => n.checked_sub(1),
-            SeedRows::Eligible(lane) => *memo.get_or_insert_with(|| {
+            SeedRows::Eligible(bits) => *memo.get_or_insert_with(|| {
                 #[cfg(test)]
                 ELIGIBLE_SEED_WALKS.fetch_add(1, AtomicOrdering::Relaxed);
-                let mut eligible = (0..lane.ncodes).filter(|&c| lane.is_selected(c));
+                let mut eligible = (0..bits.ncodes).filter(|&c| bits.is_selected(c));
                 let k = n.checked_sub(1);
                 k.and_then(|k| if descending { eligible.nth_back(k) } else { eligible.nth(k) })
             }),

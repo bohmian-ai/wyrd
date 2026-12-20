@@ -1876,9 +1876,10 @@ impl Phase1SegmentIngestor<'_> {
         let n = self.spec.fetch.saturating_add(self.spec.skip);
         // A view renumbers its backing's codes: no seed, no shared cut.
         let shared_cut = !dict.is_view();
-        let seed_rows = match lane {
+        let lane_bits = lane.map(VerdictLane::bits);
+        let seed_rows = match lane_bits {
             _ if !shared_cut || rows.selected.is_some() => SeedRows::Filtered,
-            Some(lane) => SeedRows::Eligible(lane),
+            Some(bits) => SeedRows::Eligible(bits),
             None => SeedRows::All,
         };
         let seed = resolver.cut_seed(&dict.key(), (dict_len, n), opts.descending, seed_rows);
@@ -1903,10 +1904,10 @@ impl Phase1SegmentIngestor<'_> {
             let r = rank(code);
             if u64::from(r) > local_cut { return; }
             // In bounds: `code < dict_len == lane.ncodes`, checked above.
-            if lane.is_some_and(|lane| {
+            if lane_bits.is_some_and(|bits| {
                 #[cfg(test)]
                 DEFERRED_LANE_ACCESSES.fetch_add(1, AtomicOrdering::Relaxed);
-                !lane.is_selected(code as usize)
+                !bits.is_selected(code as usize)
             }) {
                 return;
             }

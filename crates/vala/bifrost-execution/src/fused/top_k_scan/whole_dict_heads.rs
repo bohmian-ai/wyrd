@@ -147,59 +147,112 @@ struct TallyClaimGuards {
     counters: Arc<WholeDictRunCounters>,
 }
 
+/// Typed error marker returned strictly by [`CacheOnlyGuardSource`] when a
+/// cache-only handle misses a segment so fallback classification inspects the
+/// specific error's source chain instead of a shared execution flag.
+#[derive(Debug)]
+struct CacheOnlySegmentMiss {
+    /// Underlying error returned by the cache-only or metadata-only source.
+    inner: vortex::error::VortexError,
+}
+
+impl std::fmt::Display for CacheOnlySegmentMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cache-only segment miss: {}", self.inner)
+    }
+}
+
+impl std::error::Error for CacheOnlySegmentMiss {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.inner)
+    }
+}
+
+/// Wraps a cache-only [`vortex::layout::segments::SegmentSource`] obtained from
+/// `OpenedVortexFileCache` so any segment miss carries [`CacheOnlySegmentMiss`]
+/// in its error source chain, allowing `whole_dict_heads` to fall back cleanly
+/// to Phase 1 without swallowing real decode, pool, or cancellation errors.
+struct CacheOnlyGuardSource {
+    /// Underlying cache-only or metadata-only segment source.
+    inner: Arc<dyn vortex::layout::segments::SegmentSource>,
+}
+
+impl vortex::layout::segments::SegmentSource for CacheOnlyGuardSource {
+    fn request(
+        &self,
+        id: vortex::layout::segments::SegmentId,
+    ) -> vortex::layout::segments::SegmentFuture {
+        use futures_util::FutureExt as _;
+        let fut = self.inner.request(id);
+        async move {
+            fut.await.map_err(|inner| {
+                vortex::error::VortexError::external(CacheOnlySegmentMiss { inner })
+            })
+        }
+        .boxed()
+    }
+}
+
+/// Returns `true` when `err`'s source chain carries [`CacheOnlySegmentMiss`]
+/// and `cancel` has not fired.
+fn is_cache_only_miss(err: &DataFusionError, cancel: &CancellationToken) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let DataFusionError::External(ext) = err else {
+        return false;
+    };
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(ext.as_ref());
+    while let Some(e) = cur {
+        if e.is::<CacheOnlySegmentMiss>() {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
 /// Builds a [`WholeDictPredicate`] when `spec` is a key-only single-key
-/// text/binary Top-K over unsliced unique whole files with either no predicate
+/// text/binary Top-K over proven coalesced whole files with either no predicate
 /// or one fully entry-judgeable predicate on the sort column.
+///
+/// # Errors
+///
+/// Returns a static decline reason string when `spec` or `coalesced_whole_files`
+/// does not qualify for whole-dictionary entry ranking.
 fn classify_predicate(
     spec: &TopKScanSpec,
-    unique_file_count: usize,
+    coalesced_whole_files: bool,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
-) -> Option<WholeDictPredicate> {
-    let direct = spec.direct_emit_map.as_ref()?;
-    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
-    if spec.sort_options.len() != 1
-        || !direct.iter().all(|&pos| pos == 0)
-        || !spec.file_scan_config.table_partition_cols().is_empty()
-        || spec.skip.checked_add(spec.fetch).is_none_or(|n| n == 0)
-        || !is_str_or_bin_sort_type(primary_dt)
-    {
-        return None;
+) -> Result<WholeDictPredicate, &'static str> {
+    if !is_whole_dict_candidate_shape(spec) {
+        return Err("unsupported_spec_shape");
     }
-    let mut raw_files = 0_usize;
-    for file in spec
-        .file_scan_config
-        .file_groups
-        .iter()
-        .flat_map(datafusion::datasource::physical_plan::FileGroup::iter)
-    {
-        if file.range.is_some()
-            || file.extensions.get::<VortexAccessPlan>().is_some()
-            || file.object_meta.location.as_ref().is_empty()
-        {
-            return None;
-        }
-        raw_files += 1;
-    }
-    if raw_files != unique_file_count {
-        return None;
+    if !coalesced_whole_files {
+        return Err("non_whole_or_duplicate_files");
     }
     let Some(pred) = spec.phase1_source.predicate() else {
-        return Some(WholeDictPredicate::All);
+        return Ok(WholeDictPredicate::All);
     };
     let cols = datafusion::physical_expr::utils::collect_columns(pred);
     if cols.is_empty()
         || !cols.iter().all(|c| c.name() == spec.leading_col_name)
         || !is_entry_judgeable(pred)
     {
-        return None;
+        return Err("predicate_not_entry_judgeable");
     }
-    let projected = spec.file_scan_config.projected_schema().ok()?;
-    let field = projected.field_with_name(&spec.leading_col_name).ok()?;
-    let (expr, schema) = rebind_single_col_filter(pred, field)?;
+    let projected = spec
+        .file_scan_config
+        .projected_schema()
+        .map_err(|_| "projected_schema_error")?;
+    let field = projected
+        .field_with_name(&spec.leading_col_name)
+        .map_err(|_| "missing_leading_field")?;
+    let (expr, schema) = rebind_single_col_filter(pred, field).ok_or("filter_rebind_failed")?;
     let verdicts = crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(pool)
         .with_cancellation(cancel.clone());
-    Some(WholeDictPredicate::Filter(Box::new(Phase1RowFilter {
+    Ok(WholeDictPredicate::Filter(Box::new(Phase1RowFilter {
         expr,
         schema,
         seg_col: 0,
@@ -297,6 +350,12 @@ fn classify_scheduled_files(
                 .opened_files
                 .get(idx)
                 .and_then(Option::as_ref)
+                .or_else(|| {
+                    schedule
+                        .cached_opened_files
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                })
                 .is_some_and(|vxf| {
                     row_ranges.len() == 1
                         && row_ranges[0].start == 0
@@ -365,11 +424,52 @@ fn classify_scheduled_files(
     Ok((file_states, range_spans))
 }
 
-/// Inspects only the already-opened file handles in `schedule.opened_files`
-/// whose `file_idx` has surviving morsels covering the full file in
-/// `schedule.scheduled_morsels`, returning proven [`WholeDictPart`]s or
-/// `Ok(None)` immediately if any surviving handle is unavailable, partially
-/// pruned, or fails whole-dictionary coverage proof.
+/// Verifies that sorted `range_spans` for `file_idx_u32` cover `0..file_rows`
+/// without gaps, advancing `span_cursor`.
+fn covers_all_row_ranges(
+    range_spans: &[ScheduledRowSpan],
+    span_cursor: &mut usize,
+    file_idx_u32: u32,
+    file_rows: u64,
+) -> bool {
+    while *span_cursor < range_spans.len() && range_spans[*span_cursor].0 < file_idx_u32 {
+        *span_cursor += 1;
+    }
+    let mut covered_end = 0_u64;
+    while *span_cursor < range_spans.len() && range_spans[*span_cursor].0 == file_idx_u32 {
+        let (_, start, end) = range_spans[*span_cursor];
+        *span_cursor += 1;
+        if start > covered_end {
+            return false;
+        }
+        covered_end = covered_end.max(end);
+    }
+    covered_end >= file_rows
+}
+
+/// Returns the preferred live handle from `schedule.opened_files[idx]` or a
+/// cache-only handle from `schedule.cached_opened_files[idx]`.
+fn resolve_schedule_handle(
+    schedule: &TopKSchedule,
+    idx: usize,
+) -> Option<(&Arc<vortex::file::VortexFile>, bool)> {
+    if let Some(live) = schedule.opened_files[idx].as_ref() {
+        Some((live, false))
+    } else {
+        schedule
+            .cached_opened_files
+            .get(idx)
+            .and_then(Option::as_ref)
+            .map(|cached| (cached, true))
+    }
+}
+
+/// Inspects already-opened file handles in `schedule.opened_files` (falling
+/// back to tenant-validated `schedule.cached_opened_files` populated during
+/// Option-A prepared-index scheduling) whose `file_idx` has surviving morsels
+/// covering the full file in `schedule.scheduled_morsels`, returning proven
+/// [`WholeDictPart`]s or `Ok(Err(reason))` immediately if any surviving handle
+/// is unavailable, partially pruned, or fails whole-dictionary coverage proof.
 ///
 /// Fully pruned files (zero surviving morsels) are never inspected or read.
 /// Issues zero object-store opens.
@@ -384,7 +484,7 @@ fn inspect_opened_files(
     has_filter: bool,
     (pool, cancel): (&Arc<dyn MemoryPool>, &CancellationToken),
     parts_res: &mut FusedReservation,
-) -> DataFusionResult<Option<(Vec<WholeDictPart>, usize)>> {
+) -> DataFusionResult<Result<(Vec<WholeDictPart>, usize), &'static str>> {
     let want_utf8 = matches!(
         spec.narrow_types[spec.sort_narrow_indices[0]],
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -393,11 +493,9 @@ fn inspect_opened_files(
     let mut ranges_res = FusedReservation::new("VortexTopKScanExec[whole_dict_ranges]", pool);
     let (file_states, range_spans) =
         classify_scheduled_files(schedule, &mut state_res, &mut ranges_res)?;
-    let mut parts = Vec::new();
-    let mut opened_rows = 0_usize;
+    let (mut parts, mut opened_rows, mut span_cursor) = (Vec::new(), 0_usize, 0_usize);
     let mut scratch_slices = Vec::new();
     let mut scratch_res = FusedReservation::new("VortexTopKScanExec[whole_dict_scratch]", pool);
-    let mut span_cursor = 0_usize;
     for (idx, _file) in schedule.unique_files.iter().enumerate() {
         check_cancelled(Some(cancel))?;
         let state = file_states[idx];
@@ -405,37 +503,22 @@ fn inspect_opened_files(
             continue;
         }
         let Ok(file_idx_u32) = u32::try_from(idx) else {
-            return Ok(None);
+            return Ok(Err("file_index_overflow"));
         };
-        let Some(vxf) = &schedule.opened_files[idx] else {
-            return Ok(None);
+        let Some((vxf, from_cache)) = resolve_schedule_handle(schedule, idx) else {
+            return Ok(Err("missing_opened_file_handle"));
         };
         let file_rows = vxf.row_count();
         if file_rows == 0 {
             continue;
         }
-        match state {
-            FileScheduleState::Pruned => continue,
-            FileScheduleState::Full => {}
-            FileScheduleState::Partial => return Ok(None),
-            FileScheduleState::RowRanges => {
-                while span_cursor < range_spans.len() && range_spans[span_cursor].0 < file_idx_u32 {
-                    span_cursor += 1;
-                }
-                let mut covered_end = 0_u64;
-                while span_cursor < range_spans.len() && range_spans[span_cursor].0 == file_idx_u32
-                {
-                    let (_, start, end) = range_spans[span_cursor];
-                    span_cursor += 1;
-                    if start > covered_end {
-                        return Ok(None);
-                    }
-                    covered_end = covered_end.max(end);
-                }
-                if covered_end < file_rows {
-                    return Ok(None);
-                }
-            }
+        if state == FileScheduleState::Partial {
+            return Ok(Err("partial_selection"));
+        }
+        if state == FileScheduleState::RowRanges
+            && !covers_all_row_ranges(&range_spans, &mut span_cursor, file_idx_u32, file_rows)
+        {
+            return Ok(Err("partial_row_ranges"));
         }
         scratch_slices.clear();
         if !collect_column_full_dict_slices(
@@ -444,19 +527,25 @@ fn inspect_opened_files(
             &mut scratch_slices,
             Some(&mut scratch_res),
         )? {
-            return Ok(None);
+            return Ok(Err("non_full_dict_layout"));
         }
         let mut covered_rows = 0_u64;
-        for slice in &scratch_slices {
-            if !validate_topk_slice(slice, (has_filter, want_utf8), &mut covered_rows) {
-                return Ok(None);
-            }
+        if scratch_slices
+            .iter()
+            .any(|s| !validate_topk_slice(s, (has_filter, want_utf8), &mut covered_rows))
+        {
+            return Ok(Err("slice_validation_failed"));
         }
         if covered_rows != file_rows || u32::try_from(parts.len() + scratch_slices.len()).is_err() {
-            return Ok(None);
+            return Ok(Err("row_count_or_part_overflow"));
         }
         parts_res.reserve_list(&mut parts, scratch_slices.len())?;
-        let seg_src = vxf.segment_source();
+        let raw_seg_src = vxf.segment_source();
+        let seg_src: Arc<dyn vortex::layout::segments::SegmentSource> = if from_cache {
+            Arc::new(CacheOnlyGuardSource { inner: raw_seg_src })
+        } else {
+            raw_seg_src
+        };
         for slice in scratch_slices.drain(..) {
             parts.push(WholeDictPart {
                 segment_source: Arc::clone(&seg_src),
@@ -474,7 +563,7 @@ fn inspect_opened_files(
         file_states,
         state_res,
     ));
-    Ok(Some((parts, opened_rows)))
+    Ok(Ok((parts, opened_rows)))
 }
 
 /// Evaluates `range` on `codes_layout`, racing against `cancel` and recording
@@ -902,12 +991,82 @@ fn build_tally_claim_guards(
 ///
 /// Returns [`DataFusionError`] on worker failure, join panic, cancellation, or
 /// memory-pool exhaustion.
+/// Result returned by one parallel tally worker task.
+type TallyWorkerOutput =
+    DataFusionResult<(Vec<(usize, Vec<u64>)>, FusedReservation, FusedReservation)>;
+
+/// Drains `join_set`, merging completed part counts and prioritizing any
+/// non-cache-miss fatal error over a concurrent [`CacheOnlySegmentMiss`].
+///
+/// # Errors
+///
+/// Returns the first non-cache-miss error immediately (cancelling `tally_cancel`
+/// and aborting siblings), or the first [`CacheOnlySegmentMiss`] once all
+/// in-flight workers have finished.
+async fn drain_tally_join_set(
+    join_set: &mut tokio::task::JoinSet<TallyWorkerOutput>,
+    selected: &[SelectedPart],
+    counts: &mut [u64],
+    stop_claiming: &AtomicBool,
+    (parent_cancel, tally_cancel): (&CancellationToken, &CancellationToken),
+) -> DataFusionResult<usize> {
+    let mut tallied_parts = 0_usize;
+    let mut worker_res = Vec::new();
+    let mut first_cache_miss: Option<DataFusionError> = None;
+    while let Some(joined) = join_set.join_next().await {
+        let step = match joined {
+            Ok(res) => res,
+            Err(e) => Err(DataFusionError::Execution(format!(
+                "whole-dict tally join error: {e}"
+            ))),
+        };
+        match step {
+            Ok((rows, lres, out_res)) => {
+                for (sel_idx, part_counts) in rows {
+                    tallied_parts += 1;
+                    let (_, targets) = &selected[sel_idx];
+                    for (&(_, mark_idx), count) in targets.iter().zip(part_counts) {
+                        counts[mark_idx] = count;
+                    }
+                }
+                worker_res.push((lres, out_res));
+            }
+            Err(err) if is_cache_only_miss(&err, parent_cancel) => {
+                // Stop claiming new parts, but let in-flight workers finish so
+                // any concurrent genuine error takes precedence over fallback.
+                stop_claiming.store(true, AtomicOrdering::Release);
+                if first_cache_miss.is_none() {
+                    first_cache_miss = Some(err);
+                }
+                #[cfg(test)]
+                if let Some(tx) = CACHE_MISS_RECORDED_ACK
+                    .lock()
+                    .expect("cache miss ack lock")
+                    .as_ref()
+                {
+                    let _ = tx.send_replace(true);
+                }
+            }
+            Err(err) => {
+                tally_cancel.cancel();
+                abort_and_drain_join_set(join_set).await;
+                return Err(err);
+            }
+        }
+    }
+    if let Some(miss) = first_cache_miss {
+        return Err(miss);
+    }
+    drop(worker_res);
+    Ok(tallied_parts)
+}
+
 async fn tally_selected_parts_parallel(
     parts_arc: &Arc<Vec<WholeDictPart>>,
     selected: Arc<Vec<SelectedPart>>,
     marks_len: usize,
     spec: &TopKScanSpec,
-    (pool, target_partitions, rctx, cancel): (
+    (pool, target_partitions, rctx, parent_cancel): (
         &Arc<dyn MemoryPool>,
         usize,
         &vortex::layout::LayoutReaderContext,
@@ -928,16 +1087,19 @@ async fn tally_selected_parts_parallel(
         &selected,
         counters,
     ));
+    let tally_cancel = parent_cancel.child_token();
+    let stop_claiming = Arc::new(AtomicBool::new(false));
     let cursor = Arc::new(AtomicUsize::new(0));
     let mut join_set = tokio::task::JoinSet::new();
     for _ in 0..target_partitions.min(selected_len).max(1) {
         let p_arc = Arc::clone(parts_arc);
         let s_arc = Arc::clone(&selected);
         let c_arc = Arc::clone(&cursor);
+        let stop_arc = Arc::clone(&stop_claiming);
         let col = spec.leading_col_name.clone();
         let sess = spec.phase1_source.vortex_session().clone();
         let rc = rctx.clone();
-        let tok = cancel.clone();
+        let tok = tally_cancel.clone();
         let wp = Arc::clone(pool);
         #[cfg(test)]
         let w_guards = Arc::clone(&guards);
@@ -948,6 +1110,9 @@ async fn tally_selected_parts_parallel(
             let mut out_res =
                 FusedReservation::new("VortexTopKScanExec[whole_dict_tally_out]", &wp);
             loop {
+                if stop_arc.load(AtomicOrdering::Acquire) {
+                    break;
+                }
                 let sel_idx = c_arc.fetch_add(1, AtomicOrdering::Relaxed);
                 let Some((pid, targets)) = s_arc.get(sel_idx) else {
                     break;
@@ -976,31 +1141,14 @@ async fn tally_selected_parts_parallel(
             Ok::<_, DataFusionError>((out, lres, out_res))
         });
     }
-    let mut tallied_parts = 0_usize;
-    let mut worker_res = Vec::new();
-    let tally_res: DataFusionResult<()> = async {
-        while let Some(joined) = join_set.join_next().await {
-            let (rows, lres, out_res) = joined.map_err(|e| {
-                DataFusionError::Execution(format!("whole-dict tally join error: {e}"))
-            })??;
-            for (sel_idx, part_counts) in rows {
-                tallied_parts += 1;
-                let (_, targets) = &selected[sel_idx];
-                for (&(_, mark_idx), count) in targets.iter().zip(part_counts) {
-                    counts[mark_idx] = count;
-                }
-            }
-            worker_res.push((lres, out_res));
-        }
-        Ok(())
-    }
-    .await;
-    if let Err(err) = tally_res {
-        cancel.cancel();
-        abort_and_drain_join_set(&mut join_set).await;
-        return Err(err);
-    }
-    drop(worker_res);
+    let tallied_parts = drain_tally_join_set(
+        &mut join_set,
+        &selected,
+        &mut counts,
+        &stop_claiming,
+        (parent_cancel, &tally_cancel),
+    )
+    .await?;
     Ok((tallied_parts, counts, counts_res))
 }
 
@@ -1361,12 +1509,145 @@ fn emit_marks_in_batches(
     ))
 }
 
+/// Test-only acknowledgement raised immediately after `drain_tally_join_set`
+/// records a [`CacheOnlySegmentMiss`], letting deterministic race tests release
+/// a sibling worker without sleeping.
+#[cfg(test)]
+static CACHE_MISS_RECORDED_ACK: std::sync::Mutex<Option<tokio::sync::watch::Sender<bool>>> =
+    std::sync::Mutex::new(None);
+
+/// Installs `tx` as the test-only acknowledgement notified when
+/// `drain_tally_join_set` records a [`CacheOnlySegmentMiss`].
+#[cfg(test)]
+pub(super) fn set_cache_miss_recorded_ack(tx: Option<tokio::sync::watch::Sender<bool>>) {
+    *CACHE_MISS_RECORDED_ACK.lock().expect("cache miss ack lock") = tx;
+}
+
+/// Logs a single debug event describing why `whole_dict_heads` declined.
+fn log_whole_dict_decline(reason: &str, col: &str) {
+    tracing::debug!(reason, col, "whole_dict_heads declined");
+}
+
+/// Output of [`rank_and_emit_whole_dict`] on success.
+struct WholeDictOutcome {
+    /// Emitted output batches.
+    retained: RetainedBatches,
+    /// Total dictionary slices inspected.
+    slices_total: usize,
+    /// Total dictionary entries ranked.
+    entries_ranked: usize,
+    /// Distinct parts selected for tallying.
+    selected_len: usize,
+    /// Parts actually tallied.
+    tallied_parts: usize,
+    /// Output rows emitted after `skip`.
+    emitted_rows: usize,
+}
+
+/// Ranks entries across `parts`, tallies selected-part multiplicities in
+/// parallel under a child cancellation token so tally failure never cancels
+/// the caller's token, and emits winning output batches. Returns `Ok(None)`
+/// when a cache-only segment source misses during ranking or tallying.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, memory exhaustion, or
+/// non-cache-miss decode failures.
+///
+/// # Panics
+///
+/// Panics if a validated part ordinal exceeds `u32::MAX` (checked during
+/// `inspect_opened_files`).
+async fn rank_and_emit_whole_dict(
+    spec: &Arc<TopKScanSpec>,
+    parts: Vec<WholeDictPart>,
+    parts_res: FusedReservation,
+    predicate: &WholeDictPredicate,
+    (pool, target_partitions, worker_cancel): (&Arc<dyn MemoryPool>, usize, &CancellationToken),
+    #[cfg(test)] run_counters: &Arc<WholeDictRunCounters>,
+) -> DataFusionResult<Option<WholeDictOutcome>> {
+    let window = spec.skip.saturating_add(spec.fetch);
+    let opts = spec.sort_options[0];
+    let session = spec.phase1_source.vortex_session();
+    let rctx = vortex::layout::LayoutReaderContext::default();
+    let mut heap_res = FusedReservation::new("VortexTopKScanExec[whole_dict_heap]", pool);
+    let (mut heap, mut heap_bytes, mut entries_ranked) = (BinaryHeap::new(), 0_usize, 0_usize);
+    for (idx, part) in parts.iter().enumerate() {
+        let part_id = u32::try_from(idx).expect("validated part_id");
+        let res = rank_part_entries(
+            part_id,
+            part,
+            (&spec.leading_col_name, opts, window),
+            predicate,
+            (session, &rctx, pool, worker_cancel),
+            (&mut heap, &mut heap_bytes, &mut heap_res),
+            #[cfg(test)]
+            run_counters,
+        )
+        .await;
+        match res {
+            Ok(n) => entries_ranked = entries_ranked.saturating_add(n),
+            Err(err) if is_cache_only_miss(&err, worker_cancel) => {
+                log_whole_dict_decline("cached_segment_miss", &spec.leading_col_name);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let marks = heap.into_sorted_vec();
+    heap_res.sync_exact(
+        heap_bytes.saturating_add(marks.capacity().saturating_mul(size_of::<WholeDictMark>())),
+    )?;
+    let (selected, sel_res) = group_marks_by_part(&marks, pool)?;
+    let (slices_total, selected_len) = (parts.len(), selected.len());
+    let (parts_arc, selected_arc) = (Arc::new(parts), Arc::new(selected));
+    #[cfg(test)]
+    run_counters.enter_tally_phase();
+    let tally_res = tally_selected_parts_parallel(
+        &parts_arc,
+        Arc::clone(&selected_arc),
+        marks.len(),
+        spec,
+        (pool, target_partitions, &rctx, worker_cancel),
+        #[cfg(test)]
+        run_counters,
+    )
+    .await;
+    let (tallied_parts, counts, counts_res) = match tally_res {
+        Ok(res) => res,
+        Err(err) if is_cache_only_miss(&err, worker_cancel) => {
+            log_whole_dict_decline("cached_segment_miss", &spec.leading_col_name);
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    drop((selected_arc, sel_res, parts_arc, parts_res));
+    let (retained, emitted_rows) = emit_marks_in_batches(
+        &marks,
+        &counts,
+        &spec.output_schema,
+        (spec.skip, spec.fetch),
+        pool,
+        worker_cancel,
+    )?;
+    drop((counts, counts_res, marks, heap_res));
+    Ok(Some(WholeDictOutcome {
+        retained,
+        slices_total,
+        entries_ranked,
+        selected_len,
+        tallied_parts,
+        emitted_rows,
+    }))
+}
+
 /// Attempts key-only ordered text Top-K directly over whole-domain dictionary
 /// entries and tallies multiplicities solely in the selected parts.
 ///
 /// Returns `Ok(None)` before reading dictionary values or codes whenever the
 /// plan, predicate, unavailable scheduled handles, or any file footer fails
-/// whole-dictionary coverage proof. Issues zero extra object-store opens.
+/// whole-dictionary coverage proof, or when a cache-only handle misses a
+/// segment during ranking or tallying. Issues zero extra object-store opens.
 ///
 /// # Errors
 ///
@@ -1378,103 +1659,83 @@ pub(super) async fn try_execute_whole_dict_heads(
     (pool, target_partitions, worker_cancel): (&Arc<dyn MemoryPool>, usize, &CancellationToken),
     run_metrics: &TopKRunMetrics,
 ) -> DataFusionResult<Option<RetainedBatches>> {
-    let Some(predicate) =
-        classify_predicate(spec, schedule.unique_files.len(), pool, worker_cancel)
-    else {
-        return Ok(None);
-    };
+    let predicate =
+        match classify_predicate(spec, schedule.coalesced_whole_files, pool, worker_cancel) {
+            Ok(pred) => pred,
+            Err(reason) => {
+                schedule.release_cached_opened_files();
+                log_whole_dict_decline(reason, &spec.leading_col_name);
+                return Ok(None);
+            }
+        };
     let mut parts_res = FusedReservation::new("VortexTopKScanExec[whole_dict_parts]", pool);
     let has_filter = matches!(predicate, WholeDictPredicate::Filter(_));
-    let Some((parts, opened_rows)) = inspect_opened_files(
+    let inspect_res = inspect_opened_files(
         spec,
         schedule,
         has_filter,
         (pool, worker_cancel),
         &mut parts_res,
-    )?
-    else {
-        return Ok(None);
+    );
+    // `parts` holds cloned `Arc<dyn SegmentSource>` handles, so cached file
+    // slots can be released before ranking or fallback begins.
+    schedule.release_cached_opened_files();
+    let (parts, opened_rows) = match inspect_res? {
+        Ok(inspected) => inspected,
+        Err(reason) => {
+            log_whole_dict_decline(reason, &spec.leading_col_name);
+            return Ok(None);
+        }
     };
-    let window = spec.skip.saturating_add(spec.fetch);
-    let opts = spec.sort_options[0];
-    let session = spec.phase1_source.vortex_session();
-    let rctx = vortex::layout::LayoutReaderContext::default();
-    let mut heap_res = FusedReservation::new("VortexTopKScanExec[whole_dict_heap]", pool);
-    let mut heap = BinaryHeap::new();
-    let mut heap_bytes = 0_usize;
-    let mut entries_ranked = 0_usize;
     #[cfg(test)]
     let run_counters = Arc::new(WholeDictRunCounters::default());
-    for (idx, part) in parts.iter().enumerate() {
-        let part_id = u32::try_from(idx).expect("validated part_id");
-        entries_ranked = entries_ranked.saturating_add(
-            rank_part_entries(
-                part_id,
-                part,
-                (&spec.leading_col_name, opts, window),
-                &predicate,
-                (session, &rctx, pool, worker_cancel),
-                (&mut heap, &mut heap_bytes, &mut heap_res),
-                #[cfg(test)]
-                &run_counters,
-            )
-            .await?,
-        );
-    }
-    let marks = heap.into_sorted_vec();
-    heap_res.sync_exact(
-        heap_bytes.saturating_add(marks.capacity().saturating_mul(size_of::<WholeDictMark>())),
-    )?;
-    let (selected, sel_res) = group_marks_by_part(&marks, pool)?;
-    let (slices_total, selected_len) = (parts.len(), selected.len());
-    let (parts_arc, selected_arc) = (Arc::new(parts), Arc::new(selected));
-    #[cfg(test)]
-    run_counters.enter_tally_phase();
-    let (tallied_parts, counts, counts_res) = tally_selected_parts_parallel(
-        &parts_arc,
-        Arc::clone(&selected_arc),
-        marks.len(),
+    let Some(outcome) = rank_and_emit_whole_dict(
         spec,
-        (pool, target_partitions, &rctx, worker_cancel),
+        parts,
+        parts_res,
+        &predicate,
+        (pool, target_partitions, worker_cancel),
         #[cfg(test)]
         &run_counters,
     )
-    .await?;
-    drop((selected_arc, sel_res, parts_arc, parts_res));
-    let (retained, emitted_rows) = emit_marks_in_batches(
-        &marks,
-        &counts,
-        &spec.output_schema,
-        (spec.skip, spec.fetch),
-        pool,
-        worker_cancel,
-    )?;
-    drop((counts, counts_res, marks, heap_res));
+    .await?
+    else {
+        return Ok(None);
+    };
+    tracing::debug!(
+        slices_total = outcome.slices_total,
+        selected_parts = outcome.selected_len,
+        tallied_parts = outcome.tallied_parts,
+        entries_ranked = outcome.entries_ranked,
+        emitted_rows = outcome.emitted_rows,
+        col = %spec.leading_col_name,
+        "whole_dict_heads admitted"
+    );
     run_metrics
         .substrate
         .scans_built
-        .add(slices_total.saturating_add(tallied_parts));
+        .add(outcome.slices_total.saturating_add(outcome.tallied_parts));
     run_metrics
         .substrate
         .segments_scanned
-        .add(slices_total.saturating_add(tallied_parts));
-    run_metrics.input_rows.add(opened_rows.max(emitted_rows));
-    run_metrics.record_v2_settled(emitted_rows);
+        .add(outcome.slices_total.saturating_add(outcome.tallied_parts));
+    run_metrics
+        .input_rows
+        .add(opened_rows.max(outcome.emitted_rows));
+    run_metrics.record_v2_settled(outcome.emitted_rows);
     #[cfg(test)]
     record_whole_dict_work(
         &spec.head_work,
         &run_counters,
         (
-            slices_total,
-            entries_ranked,
-            selected_len,
-            tallied_parts,
-            emitted_rows,
+            outcome.slices_total,
+            outcome.entries_ranked,
+            outcome.selected_len,
+            outcome.tallied_parts,
+            outcome.emitted_rows,
         ),
     );
-    #[cfg(not(test))]
-    let _ = (entries_ranked, selected_len);
-    Ok(Some(retained))
+    Ok(Some(outcome.retained))
 }
 
 /// Publishes the complete execution-local whole-dictionary snapshot atomically

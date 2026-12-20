@@ -107,14 +107,65 @@ struct TopKSchedule {
     retained_file_handles_bytes: usize,
     /// Active reservation covering both retained file handles and morsels.
     sched_res: FusedReservation,
+    /// Proven complete, non-overlapping, duplicate-free whole-file coverage
+    /// across `spec.file_scan_config.file_groups` after
+    /// [`coalesce_full_file_ranges`].
+    coalesced_whole_files: bool,
+    /// Tenant-validated cached opened files from `OpenedVortexFileCache`
+    /// populated only when Option-A prepared-index scheduling skips opening
+    /// live footers. Backed by cache-only/metadata-only segment sources and
+    /// consumed strictly by `whole_dict_heads` (never by Phase 2 gather).
+    cached_opened_files: Vec<Option<Arc<vortex::file::VortexFile>>>,
+    /// Bytes reserved inside `retained_file_handles_bytes` for
+    /// `cached_opened_files` slots and retained footer estimates.
+    cached_opened_bytes: usize,
 }
 
-/// Deduplicated unique files, per-file scan caches, path index, and raw Phase 1 morsels.
+impl TopKSchedule {
+    /// Drops any cache-only opened-file handles retained solely for
+    /// `whole_dict_heads` and releases their bytes from `sched_res`.
+    fn release_cached_opened_files(&mut self) {
+        if self.cached_opened_bytes == 0 && self.cached_opened_files.is_empty() {
+            return;
+        }
+        self.cached_opened_files = Vec::new();
+        let released = std::mem::take(&mut self.cached_opened_bytes);
+        self.retained_file_handles_bytes =
+            self.retained_file_handles_bytes.saturating_sub(released);
+        let target = self
+            .retained_file_handles_bytes
+            .saturating_add(
+                self.scheduled_morsels
+                    .capacity()
+                    .saturating_mul(size_of::<TopKMorsel>()),
+            )
+            .saturating_add(self.scheduled_owned_bytes);
+        let _ = self.sched_res.sync_exact(target);
+    }
+}
+
+/// Returns `true` when `spec` has the key-only single-key string/binary Top-K
+/// shape eligible for whole-dictionary entry ranking.
+fn is_whole_dict_candidate_shape(spec: &TopKScanSpec) -> bool {
+    let Some(direct) = &spec.direct_emit_map else {
+        return false;
+    };
+    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
+    spec.sort_options.len() == 1
+        && direct.iter().all(|&pos| pos == 0)
+        && spec.file_scan_config.table_partition_cols().is_empty()
+        && spec.skip.checked_add(spec.fetch).is_some_and(|n| n > 0)
+        && is_str_or_bin_sort_type(primary_dt)
+}
+
+/// Deduplicated unique files, per-file scan caches, path index, raw Phase 1
+/// morsels, and whether coalescing proved unique whole-file coverage.
 type DeduplicatedMorsels = (
     Vec<PartitionedFile>,
     Vec<vortex::layout::scan::v2::ScanCache>,
     HashMap<String, u32>,
     Vec<TopKMorsel>,
+    bool,
 );
 
 /// Deduplicates coalesced physical files and builds raw Phase 1 morsels with
@@ -159,7 +210,19 @@ fn deduplicate_raw_morsels(
             granule_count: 1,
         });
     }
-    Ok((unique_files, file_caches, path_to_idx, raw_morsels))
+    let coalesced_whole_files = raw_morsels.len() == unique_files.len()
+        && raw_morsels.iter().all(|m| {
+            m.file.range.is_none()
+                && m.file.extensions.get::<VortexAccessPlan>().is_none()
+                && !m.file.object_meta.location.as_ref().is_empty()
+        });
+    Ok((
+        unique_files,
+        file_caches,
+        path_to_idx,
+        raw_morsels,
+        coalesced_whole_files,
+    ))
 }
 
 /// Expands Option-A ZoneWalk granule morsels from attached `PartSortEvidence`
@@ -302,6 +365,141 @@ fn build_option_a_morsel(
     }
 }
 
+/// Tries to admit `extra_bytes` of optional retained footer or handle memory
+/// into `sched_res` while keeping full worker heap + tile scratch headroom free.
+///
+/// On admission, adds `extra_bytes` to `*retained_file_handles_bytes`, settles
+/// `sched_res` to exact live bytes, and returns `Ok(true)`. On refusal, leaves
+/// `*retained_file_handles_bytes` unchanged, settles `sched_res`, and returns
+/// `Ok(false)`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if settling `sched_res` to
+/// the required live bytes fails.
+fn try_admit_optional_footer_bytes(
+    spec: &TopKScanSpec,
+    target_partitions: usize,
+    (scheduled_morsels_cap, scheduled_owned_bytes): (usize, usize),
+    extra_bytes: usize,
+    retained_file_handles_bytes: &mut usize,
+    sched_res: &mut FusedReservation,
+) -> DataFusionResult<bool> {
+    let morsels_sched_bytes = scheduled_morsels_cap
+        .saturating_mul(size_of::<TopKMorsel>())
+        .saturating_add(scheduled_owned_bytes);
+    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
+    let worker_headroom_bytes = spec
+        .heap_limit()
+        .saturating_add(1)
+        .saturating_mul(std::mem::size_of::<HeapEntry>())
+        .saturating_add(TopKPrimaryScratch::required_bytes_for_data_type(primary_dt))
+        .saturating_mul(target_partitions.saturating_add(1));
+    let admitted = extra_bytes > 0
+        && sched_res
+            .sync_exact(
+                retained_file_handles_bytes
+                    .saturating_add(extra_bytes)
+                    .saturating_add(morsels_sched_bytes)
+                    .saturating_add(worker_headroom_bytes),
+            )
+            .is_ok();
+    if admitted {
+        *retained_file_handles_bytes = retained_file_handles_bytes.saturating_add(extra_bytes);
+    }
+    sched_res.sync_exact(retained_file_handles_bytes.saturating_add(morsels_sched_bytes))?;
+    Ok(admitted)
+}
+
+/// Schedule slices passed into [`populate_cached_opened_files`].
+type ScheduleFiles<'a> = (
+    &'a [PartitionedFile],
+    &'a [TopKMorsel],
+    &'a [Option<Arc<vortex::file::VortexFile>>],
+);
+
+/// Populates tenant-validated cached opened-file handles from
+/// `OpenedVortexFileCache` for surviving Option-A prepared-index files when
+/// `eligible` is true, charging slot and footer bytes into `sched_res` when
+/// worker headroom permits.
+///
+/// Issues zero object-store opens. Returns `(Vec::new(), 0)` when ineligible,
+/// no cached handle exists, or memory headroom refuses retention.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if settling `sched_res` to
+/// the required live bytes fails.
+fn populate_cached_opened_files(
+    eligible: bool,
+    (spec, object_store): (&TopKScanSpec, &Arc<dyn object_store::ObjectStore>),
+    (unique_files, scheduled_morsels, opened_files): ScheduleFiles<'_>,
+    (target_partitions, retained_file_handles_bytes): (usize, &mut usize),
+    morsels_budget: (usize, usize),
+    sched_res: &mut FusedReservation,
+) -> DataFusionResult<(Vec<Option<Arc<vortex::file::VortexFile>>>, usize)> {
+    if !eligible {
+        return Ok((Vec::new(), 0));
+    }
+    let mut surviving = vec![false; unique_files.len()];
+    for morsel in scheduled_morsels {
+        if let Some(flag) = surviving.get_mut(morsel.file_idx as usize) {
+            *flag = true;
+        }
+    }
+    let session = spec.phase1_source.vortex_session();
+    let mut slots = Vec::with_capacity(unique_files.len());
+    let mut any_cached = false;
+    for (idx, file) in unique_files.iter().enumerate() {
+        let handle = if surviving[idx] && opened_files[idx].is_none() {
+            crate::vortex_scan::lookup_cached_opened_vortex_file(session, object_store, file)
+                .map(|cached| Arc::clone(&cached.file))
+        } else {
+            None
+        };
+        any_cached |= handle.is_some();
+        slots.push(handle);
+    }
+    if !any_cached {
+        return Ok((Vec::new(), 0));
+    }
+    let slot_bytes = slots
+        .capacity()
+        .saturating_mul(size_of::<Option<Arc<vortex::file::VortexFile>>>());
+    let footer_bytes: usize = slots
+        .iter()
+        .flatten()
+        .map(|vxf| retained_vortex_file_bytes(vxf))
+        .fold(0_usize, usize::saturating_add);
+    let candidate_bytes = slot_bytes.saturating_add(footer_bytes);
+    if try_admit_optional_footer_bytes(
+        spec,
+        target_partitions,
+        morsels_budget,
+        candidate_bytes,
+        retained_file_handles_bytes,
+        sched_res,
+    )? {
+        Ok((slots, candidate_bytes))
+    } else {
+        Ok((Vec::new(), 0))
+    }
+}
+
+/// Returns `true` when `spec` carries a leading field ID and at least one
+/// unsliced morsel carries a prepared-index [`PartSortEvidence`].
+fn has_option_a_evidence(spec: &TopKScanSpec, raw_morsels: &[TopKMorsel]) -> bool {
+    spec.leading_field_id.is_some()
+        && raw_morsels.iter().any(|m| {
+            m.file.range.is_none()
+                && m.file.extensions.get::<VortexAccessPlan>().is_none()
+                && m.file
+                    .extensions
+                    .get::<PartSortEvidence>()
+                    .is_some_and(|ev| ev.prepared_index.is_some())
+        })
+}
+
 /// Builds the admitted Phase 1 [`TopKSchedule`] (file deduplication, Option-A
 /// ZoneWalk or `MorselScheduler` + `ZonedMorselExpander`, and optional retained
 /// footer admission).
@@ -329,7 +527,7 @@ async fn build_top_k_schedule(
     let mut sched_res = FusedReservation::new("VortexTopKScanExec[morsel_schedule]", pool);
     sched_res.sync_exact(raw_sched_bytes)?;
 
-    let (unique_files, file_caches, path_to_idx, raw_morsels) =
+    let (unique_files, file_caches, path_to_idx, raw_morsels, coalesced_whole_files) =
         deduplicate_raw_morsels(&spec.file_scan_config.file_groups)?;
     if raw_morsels.is_empty() {
         return Ok(None);
@@ -351,15 +549,7 @@ async fn build_top_k_schedule(
         ),
     );
 
-    let has_option_a = spec.leading_field_id.is_some()
-        && raw_morsels.iter().any(|m| {
-            m.file.range.is_none()
-                && m.file.extensions.get::<VortexAccessPlan>().is_none()
-                && m.file
-                    .extensions
-                    .get::<PartSortEvidence>()
-                    .is_some_and(|ev| ev.prepared_index.is_some())
-        });
+    let has_option_a = has_option_a_evidence(spec, &raw_morsels);
     let (scheduled_morsels, scheduled_owned_bytes) =
         if has_option_a && let Some(leading_field_id) = spec.leading_field_id {
             expand_option_a_zone_walk_morsels(
@@ -384,6 +574,15 @@ async fn build_top_k_schedule(
     drop(raw_morsels);
     drop(file_caches);
     drop(path_to_idx);
+
+    let (cached_opened_files, cached_opened_bytes) = populate_cached_opened_files(
+        has_option_a && coalesced_whole_files && is_whole_dict_candidate_shape(spec),
+        (spec, object_store),
+        (&unique_files, &scheduled_morsels, &opened_files),
+        (target_partitions, &mut retained_file_handles_bytes),
+        (scheduled_morsels.capacity(), scheduled_owned_bytes),
+        &mut sched_res,
+    )?;
 
     admit_or_drop_retained_footers(
         spec,
@@ -412,6 +611,9 @@ async fn build_top_k_schedule(
         scheduled_owned_bytes,
         retained_file_handles_bytes,
         sched_res,
+        coalesced_whole_files,
+        cached_opened_files,
+        cached_opened_bytes,
     }))
 }
 
@@ -531,32 +733,15 @@ fn admit_or_drop_retained_footers(
         .flatten()
         .map(|vxf| retained_vortex_file_bytes(vxf))
         .fold(0_usize, usize::saturating_add);
-    let morsels_sched_bytes = scheduled_morsels_cap
-        .saturating_mul(size_of::<TopKMorsel>())
-        .saturating_add(scheduled_owned_bytes);
-    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
-    let worker_headroom_bytes = spec
-        .heap_limit()
-        .saturating_add(1)
-        .saturating_mul(std::mem::size_of::<HeapEntry>())
-        .saturating_add(TopKPrimaryScratch::required_bytes_for_data_type(primary_dt))
-        .saturating_mul(target_partitions.saturating_add(1));
-    if opened_files_retained_bytes > 0
-        && sched_res
-            .sync_exact(
-                retained_file_handles_bytes
-                    .saturating_add(opened_files_retained_bytes)
-                    .saturating_add(morsels_sched_bytes)
-                    .saturating_add(worker_headroom_bytes),
-            )
-            .is_ok()
-    {
-        *retained_file_handles_bytes =
-            retained_file_handles_bytes.saturating_add(opened_files_retained_bytes);
-        sched_res.sync_exact(retained_file_handles_bytes.saturating_add(morsels_sched_bytes))?;
-    } else {
+    if !try_admit_optional_footer_bytes(
+        spec,
+        target_partitions,
+        (scheduled_morsels_cap, scheduled_owned_bytes),
+        opened_files_retained_bytes,
+        retained_file_handles_bytes,
+        sched_res,
+    )? {
         opened_files.fill(None);
-        sched_res.sync_exact(retained_file_handles_bytes.saturating_add(morsels_sched_bytes))?;
     }
     Ok(())
 }

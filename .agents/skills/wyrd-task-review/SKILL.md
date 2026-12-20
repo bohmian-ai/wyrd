@@ -241,6 +241,7 @@ create no remediation work and are not retained as optional advice.
 
 ## Remediation review
 
+In the closure assessment, identify any prior assertions lost or weakened.
 Retain the original task, approved spec, prior verdict and candidates,
 remediation task, and cumulative candidate as context. Check prior finding
 closure and the latest diff's affected callers, consumers, invariants, and

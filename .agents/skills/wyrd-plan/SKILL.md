@@ -42,8 +42,9 @@ boundary. Ordinary implementation uncertainty is not a spec blocker.
 
 ## Decompose only as needed
 
-Default to one task. Split for a real dependency, distinct behavioral owner, or
-independently deliverable outcome. Each task includes the necessary consumer,
+Default to one task per independently deliverable outcome. Split for a real
+dependency or distinct behavioral owner, even within one journey.
+Each task includes the necessary consumer,
 contract, generated projection and test updates for its outcome. Do not split
 by file, agent, phase, mechanical update or arbitrary size target.
 
@@ -89,7 +90,10 @@ that actor observes, covering every agreed change the journey crosses. Write
 one scenario per distinct user outcome; a change with no user outcome of its
 own belongs to the journey it serves. Required variants, negative, tenancy,
 concurrency, restart and lifecycle cases are cases inside their journey, not
-separate scenarios. Order journeys by real dependencies and identify the first usable input.
+separate scenarios. Within a journey, separate required cases when their
+triggers, observation boundaries or failure conditions differ. Use a compact
+table when prose would obscure those differences. Order journeys by real
+dependencies and identify the first usable input.
 
 Map every assigned obligation to proof in the existing acceptance list.
 For structural or documentation outcomes, name the artifact and property to

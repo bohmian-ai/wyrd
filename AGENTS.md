@@ -207,6 +207,12 @@ Details: `agent_docs/rust.md`, `agent_docs/errors.md`,
   owner; its callers test only their own behavior. Do not re-prove a
   dependency's guarantees, pin implementation details, or add a case that
   would fail only alongside another test.
+- **Falsifiable journey proof:** Before declaring work complete or handing off
+  to review, inspect every executed assertion to confirm a broken
+  implementation would fail it. Required journeys must fail closed when
+  fixtures/services are absent (never silent `return`), drive the real trigger
+  and server boundary rather than proxy triggers or mocked happy paths, and
+  keep measurement probes sensitive to prohibited traffic.
 - Reads have budgets. Each spec states, per page or endpoint, the HTTP
   requests, SQL/Bifrost statements and sequential waves it may cost, and
   those budgets do not grow with the number of rows. Every new or changed read

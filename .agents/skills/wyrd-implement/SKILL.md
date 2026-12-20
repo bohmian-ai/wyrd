@@ -54,7 +54,7 @@ Do not omit required behavior or invent a promise to close a gap.
 
 One test may prove several acceptance observations, and one observation may
 need several forms of evidence. Cite shared proof once and refer to it from
-the relevant entries. A test selector proves only the assertions it contains.
+the relevant entries.
 
 A conversation summary is not the contract. After any context compaction, and
 again before recording evidence, re-read the task file and reconcile the
@@ -97,9 +97,13 @@ Drive the task in focused increments, including remediation:
    start with the first runnable boundary. Avoid throwaway scaffolding.
 2. Check the failure cause when available. A setup error or missing symbol
    proves no behavior. Investigate an unexpected pass before changing code.
-3. Make the test pass, refactor and rerun affected checks. Verify that the
-   real caller reached the owner and useful work occurred alongside any
-   measured limit. Empty selections and missing measurements prove nothing.
+3. Make the test pass, refactor and rerun affected checks. Before marking a
+   case complete, inspect the executed assertion and identify the plausible
+   incorrect behavior it would detect. Confirm the required setup occurred,
+   the real caller reached the owner and the specified trigger caused the
+   observation. For a limit, verify useful work occurred and the probe would
+   count prohibited behavior. Missing prerequisites must fail the required
+   selection, never silently skip the case. Leave unsupported claims open.
 4. Record results in place and continue through the entire task. Batch related
    cases when they exercise the same change. Keep independent expected values
    and existing safeguards intact.
@@ -107,8 +111,9 @@ Drive the task in focused increments, including remediation:
 Do not implement speculative requirements, optional improvements, or non-goals.
 Simplicity rules, including Ponytail and minimal-diff modes, govern how an
 obligation is met, never whether it is met.
-Do not weaken tests, hide gate failures, add sleeps for synchronization, mock
-away required behavior, or hand-edit generated artifacts.
+Use mocks where the test tier permits them without bypassing required behavior.
+Do not weaken tests, hide gate failures, add sleeps for synchronization or
+hand-edit generated artifacts.
 
 The plan's decisions are made; implementing them is your job. Before raising
 any question, search the spec, design notes, owning architecture and task for
@@ -219,9 +224,7 @@ changed. Record commands and material limits without narrating implementation.
 
 Before returning `IMPLEMENTED`, inspect your own diff and reconcile the assigned
 spec requirements, task scenarios, assertions, and recorded execution results.
-Check whether a plausible incomplete implementation could pass the recorded
-checks. If it could, strengthen the proof against the planned outcome
-and rerun affected checks before returning.
+Strengthen inadequate proof and rerun affected checks before returning.
 Resolve or mark `FAIL` every unproven requirement or case. This self-check does
 not grant independent acceptance and must not spawn a checker or reviewer.
 

@@ -383,31 +383,45 @@ fn collect_dict_slice_coords(
 /// creation, seal validation, segment-source creation, range stream creation,
 /// range scheduling, resident rebinds, in-place advances, live-source
 /// ownership, and actual object-store bytes read.
+///
+/// Only populated under `test` / `test-support`; production builds compile out
+/// all 11 atomic fields so scan hot paths perform zero lifecycle atomic writes.
 #[derive(Debug, Default)]
 pub struct ScanLifecycleCounters {
     /// Number of underlying `VortexReadAt` readers constructed.
+    #[cfg(any(test, feature = "test-support"))]
     reader_creations: std::sync::atomic::AtomicU64,
     /// Number of `validate_file` calls executed for fresh file opens.
+    #[cfg(any(test, feature = "test-support"))]
     validated_file_creations: std::sync::atomic::AtomicU64,
     /// Number of cold or generation-changed `VortexSeal::read_schema` runs.
+    #[cfg(any(test, feature = "test-support"))]
     seal_validations: std::sync::atomic::AtomicU64,
     /// Number of segment-source bindings constructed during file opens.
+    #[cfg(any(test, feature = "test-support"))]
     source_creations: std::sync::atomic::AtomicU64,
     /// Number of per-range batch streams constructed.
+    #[cfg(any(test, feature = "test-support"))]
     stream_creations: std::sync::atomic::AtomicU64,
     /// Number of ranges scheduled onto scan workers.
+    #[cfg(any(test, feature = "test-support"))]
     range_schedulings: std::sync::atomic::AtomicU64,
     /// Number of ranges that built a new stream or reader on an already
     /// anchored live file.
+    #[cfg(any(test, feature = "test-support"))]
     resident_rebinds: std::sync::atomic::AtomicU64,
     /// Number of contiguous windows installed on an already running retained
     /// reader, building nothing.
+    #[cfg(any(test, feature = "test-support"))]
     in_place_advances: std::sync::atomic::AtomicU64,
     /// Number of currently anchored live sources held by [`LiveScanRangeOpener`].
+    #[cfg(any(test, feature = "test-support"))]
     active_live_sources: std::sync::atomic::AtomicUsize,
     /// Number of currently active [`LiveScanBatchStream`] range streams.
+    #[cfg(any(test, feature = "test-support"))]
     active_range_streams: std::sync::atomic::AtomicUsize,
     /// Cumulative bytes returned by underlying object-store reads.
+    #[cfg(any(test, feature = "test-support"))]
     bytes_read: std::sync::atomic::AtomicU64,
 }
 
@@ -452,6 +466,7 @@ impl ScanLifecycleSnapshot {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ScanLifecycleCounters {
     /// Creates zeroed [`ScanLifecycleCounters`].
     #[must_use]
@@ -589,6 +604,7 @@ struct VortexScanLifecycleSession {
     /// Owning authenticated tenant for this scan source.
     tenant: DataTenantId,
     /// Separate lifecycle counters for this scan source.
+    #[cfg(any(test, feature = "test-support"))]
     counters: Arc<ScanLifecycleCounters>,
     /// Weak handle to the owning [`FileMetadataCache`] for zero-allocation
     /// lookup in [`OpenedVortexFileCache`].
@@ -769,6 +785,7 @@ pub struct LiveScanBatchStream {
         DataFusionResult<vortex_datafusion::VortexScanBatch>,
     >,
     /// Optional lifecycle counters decremented when this range stream drops.
+    #[cfg(any(test, feature = "test-support"))]
     counters: Option<Arc<ScanLifecycleCounters>>,
 }
 
@@ -789,6 +806,7 @@ impl LiveScanBatchStream {
     }
 
     /// Wraps `inner` and records acquisition on `counters` until drop.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     fn tracked(
         inner: futures_util::stream::BoxStream<
@@ -801,6 +819,18 @@ impl LiveScanBatchStream {
             c.record_range_stream_acquired();
         }
         Self { inner, counters }
+    }
+
+    /// Wraps `inner` with zero lifecycle-counter overhead in production builds.
+    #[cfg(not(any(test, feature = "test-support")))]
+    #[must_use]
+    fn from_stream(
+        inner: futures_util::stream::BoxStream<
+            'static,
+            DataFusionResult<vortex_datafusion::VortexScanBatch>,
+        >,
+    ) -> Self {
+        Self { inner }
     }
 }
 
@@ -815,6 +845,7 @@ impl futures_util::Stream for LiveScanBatchStream {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for LiveScanBatchStream {
     fn drop(&mut self) {
         if let Some(counters) = self.counters.take() {
@@ -839,6 +870,7 @@ pub struct LiveScanRangeOpener {
     /// dummy anchor streams or reconstructing openers.
     retained_scan: Option<vortex_datafusion::RetainedVortexFileScan>,
     /// Lifecycle counters tracking the retained live source pin until release.
+    #[cfg(any(test, feature = "test-support"))]
     anchor_counters: Option<Arc<ScanLifecycleCounters>>,
 }
 
@@ -855,6 +887,7 @@ impl LiveScanRangeOpener {
         Self {
             anchored_identity: None,
             retained_scan: None,
+            #[cfg(any(test, feature = "test-support"))]
             anchor_counters: None,
         }
     }
@@ -883,6 +916,7 @@ impl LiveScanRangeOpener {
         let matches_retained = self.anchored_identity.as_ref().is_some_and(|anchored| {
             anchored.matches_scan(source, store, file_scan_config, partition, &file)
         });
+        #[cfg(any(test, feature = "test-support"))]
         let counters = if matches_retained {
             self.anchor_counters.clone()
         } else {
@@ -891,6 +925,7 @@ impl LiveScanRangeOpener {
                 .get_opt::<VortexScanLifecycleSession>()
                 .map(|s| Arc::clone(&s.counters))
         };
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(counters) = counters.as_ref() {
             counters.record_range_scheduled();
         }
@@ -912,6 +947,7 @@ impl LiveScanRangeOpener {
             if let Some(retained) = retained {
                 self.anchored_identity = Some(identity);
                 self.retained_scan = Some(retained);
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(c) = counters.as_ref() {
                     c.record_live_source_acquired();
                     self.anchor_counters = Some(Arc::clone(c));
@@ -919,13 +955,17 @@ impl LiveScanRangeOpener {
             }
             (stream, false)
         };
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(counters) = counters.as_ref() {
             counters.record_stream_creation();
             if rebound {
                 counters.record_resident_rebind();
             }
         }
+        #[cfg(any(test, feature = "test-support"))]
         let stream = LiveScanBatchStream::tracked(raw_stream, counters);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let stream = LiveScanBatchStream::from_stream(raw_stream);
         Ok((stream, rebound))
     }
 
@@ -933,6 +973,7 @@ impl LiveScanRangeOpener {
     pub fn release(&mut self) {
         self.anchored_identity = None;
         self.retained_scan = None;
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(counters) = self.anchor_counters.take() {
             counters.record_live_source_released();
         }
@@ -998,6 +1039,7 @@ struct TenantVortexReaderFactory {
     /// Oracle metadata memory root for charging cached opened-file entries.
     metadata_resources: Option<OracleMetadataResources>,
     /// Separate scan lifecycle counters attached to this source.
+    #[cfg(any(test, feature = "test-support"))]
     counters: Arc<ScanLifecycleCounters>,
     /// Whether newly read segments should be admitted into `ranges`.
     cache_writes: bool,
@@ -1205,6 +1247,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         file: &PartitionedFile,
         session: &VortexSession,
     ) -> DataFusionResult<Arc<dyn VortexReadAt>> {
+        #[cfg(any(test, feature = "test-support"))]
         self.counters.record_reader_creation();
         // Object-store segment reads may be admitted into the long-lived
         // node-wide `RangeCache`, so allocate them from the static/global
@@ -1216,6 +1259,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             session.handle(),
             self.ranges.clone(),
             self.cache_writes,
+            #[cfg(any(test, feature = "test-support"))]
             Some(Arc::clone(&self.counters)),
         )))
     }
@@ -1223,6 +1267,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
     /// The node's byte cache for `file`'s segments when the leaf reads
     /// warehouse objects; staged runs read every segment from disk.
     fn segment_cache(&self, file: &PartitionedFile) -> Option<Arc<dyn SegmentCache>> {
+        #[cfg(any(test, feature = "test-support"))]
         self.counters.record_source_creation();
         if self.ranges.is_none() && self.immutable_file_cache.is_none() {
             return None;
@@ -1265,6 +1310,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         vortex_file: &VortexFile,
         _from_cache: bool,
     ) -> DataFusionResult<Option<SchemaRef>> {
+        #[cfg(any(test, feature = "test-support"))]
         self.counters.record_validated_file_creation();
         let (object, cache_key) = segment_cache_key_for_meta(&file.object_meta);
         if let Some(cache) = &self.metadata_cache
@@ -1290,6 +1336,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             }
             return Ok(Some(Arc::clone(cached.storage_schema())));
         }
+        #[cfg(any(test, feature = "test-support"))]
         self.counters.record_seal_validation();
         let schema =
             VortexSeal::read_schema(vortex_file, self.tenant).map_err(|refusal| match refusal {

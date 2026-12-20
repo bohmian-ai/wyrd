@@ -426,6 +426,7 @@ impl BlockStore {
     }
 
     /// Returns currently reserved bytes governing this store.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn reserved_bytes(&self) -> usize {

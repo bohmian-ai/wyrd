@@ -1056,7 +1056,7 @@ fn build_tenant_vortex_session(
     store: Arc<dyn ObjectStore>,
     tenant: DataTenantId,
     attempt: Arc<VortexAttemptContext>,
-    counters: Arc<ScanLifecycleCounters>,
+    #[cfg(any(test, feature = "test-support"))] counters: Arc<ScanLifecycleCounters>,
     metadata_cache: Option<Weak<FileMetadataCache>>,
     decode_depot: Option<DecodeBufferDepot>,
 ) -> VortexSession {
@@ -1066,6 +1066,7 @@ fn build_tenant_vortex_session(
         .with_some(VortexStoreSession(store))
         .with_some(VortexScanLifecycleSession {
             tenant,
+            #[cfg(any(test, feature = "test-support"))]
             counters,
             metadata_cache,
         })
@@ -1127,6 +1128,7 @@ fn tenant_reads(
         ),
     };
     let attempt = VortexAttemptContext::new();
+    #[cfg(any(test, feature = "test-support"))]
     let counters = ScanLifecycleCounters::new();
     let dict_slices = Arc::new(RwLock::new(HashMap::new()));
     let store_for_meta = Arc::downgrade(&store);
@@ -1134,6 +1136,7 @@ fn tenant_reads(
         Arc::clone(&store),
         tenant,
         Arc::clone(&attempt),
+        #[cfg(any(test, feature = "test-support"))]
         Arc::clone(&counters),
         cache.as_ref().map(Arc::downgrade),
         decode_depot,
@@ -1150,6 +1153,7 @@ fn tenant_reads(
         dict_slices: Arc::clone(&dict_slices),
         attempt: Arc::clone(&attempt),
         metadata_resources: metadata_resources.clone(),
+        #[cfg(any(test, feature = "test-support"))]
         counters,
         cache_writes,
         tenant,
@@ -1379,6 +1383,7 @@ pub(super) async fn cache_footer(
         session.handle(),
         ranges.cloned(),
         true,
+        #[cfg(any(test, feature = "test-support"))]
         None,
     ));
     let mut options = session.open_options().with_file_size(size);

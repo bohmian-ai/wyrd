@@ -15,9 +15,9 @@ use datafusion::physical_plan::RecordBatchStream;
 use futures_util::Stream;
 
 use datafusion::error::DataFusionError;
-#[cfg(any(test, feature = "test-support"))]
-use datafusion::execution::memory_pool::MemoryLimit;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use std::sync::Mutex;
 #[cfg(any(test, feature = "test-support"))]
@@ -1090,6 +1090,17 @@ impl MemoryPool for GovernedMemoryPool {
             0 => MemoryLimit::Infinite,
             limit => MemoryLimit::Finite(limit),
         }
+    }
+}
+
+/// Returns remaining headroom in `pool` (`usize::MAX` for infinite or unknown
+/// pool limits).
+#[inline]
+#[must_use]
+pub fn pool_available_bytes(pool: &Arc<dyn MemoryPool>) -> usize {
+    match pool.memory_limit() {
+        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
+        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
     }
 }
 

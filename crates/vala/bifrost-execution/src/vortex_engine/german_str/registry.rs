@@ -1471,11 +1471,4 @@ impl SharedBorrowedDicts {
     pub fn is_empty(&self) -> bool {
         self.dicts.is_empty()
     }
-
-    /// Returns pointer identities of every registered shared dictionary table.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn dict_identities(&self) -> Vec<usize> {
-        self.dicts.iter().map(BorrowedDict::identity_addr).collect()
-    }
 }

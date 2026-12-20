@@ -825,18 +825,6 @@ pub enum BorrowedDict {
 }
 
 impl BorrowedDict {
-    /// Returns a stable pointer identity for the underlying shared dictionary
-    /// backing this handle.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn identity_addr(&self) -> usize {
-        match self {
-            Self::Decoded(v) => Arc::as_ptr(v).addr(),
-            Self::Compressed(c) => Arc::as_ptr(c).addr(),
-            Self::FrontCodedFingerprints(fc) => Arc::as_ptr(&fc.table).addr(),
-        }
-    }
-
     /// Returns the raw comparison/hashing byte slice for entry `idx`
     /// (UTF-8/binary bytes for [`Self::Decoded`], compressed token bytes for
     /// [`Self::Compressed`]).

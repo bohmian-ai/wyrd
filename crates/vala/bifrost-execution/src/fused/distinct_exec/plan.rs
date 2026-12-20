@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
+use datafusion::execution::memory_pool::MemoryPool;
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::{ArrayRef as VortexArrayRef, VortexSessionExecute as _};
 
@@ -1209,10 +1209,7 @@ impl GroupRiderTable {
         if dense_bytes > Self::MAX_WORKER_DENSE_BYTES {
             return None;
         }
-        let avail = match pool.memory_limit() {
-            MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
-            MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-        };
+        let avail = crate::resources::memory::pool_available_bytes(pool);
         let worker_grant = avail / worker_count.max(1);
         if !dense_pays(
             slot_count as u64,
@@ -1254,10 +1251,7 @@ impl GroupRiderTable {
             .checked_next_power_of_two()
             .unwrap_or(65_536)
             .clamp(64, 131_072);
-        let avail = match pool.memory_limit() {
-            MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
-            MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-        };
+        let avail = crate::resources::memory::pool_available_bytes(pool);
         while cap > 8 && cap.saturating_mul(rec_bytes) > avail {
             cap /= 2;
         }

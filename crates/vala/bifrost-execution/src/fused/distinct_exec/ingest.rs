@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
+use datafusion::execution::memory_pool::MemoryPool;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::validity::Validity;
@@ -63,6 +63,7 @@ pub(crate) struct WorkerIngestResult {
     pub(crate) partitions: WorkerPartitions,
     /// Bytes `partitions` retains: the spilled store's reservation plus the
     /// resident `T1` storage while it holds records.
+    #[cfg(test)]
     pub(crate) partition_bytes: usize,
     /// Resident fingerprint runs pinned in place of complete dictionary
     /// domains' entries, folded by the plain distinct owner.
@@ -83,10 +84,12 @@ pub(crate) struct WorkerIngestResult {
     /// Total qualifying rows fed through `emit_distinct_pairs`.
     pub(crate) qualifying_rows: usize,
     /// Duplicate pairs absorbed locally by `T1`.
+    #[cfg(test)]
     pub(crate) local_duplicate_hits: usize,
     /// Pairs emitted by `emit_distinct_pairs`.
     pub(crate) emitted_pairs: usize,
     /// Rider contributions (1 per qualifying row * non-rep riders).
+    #[cfg(test)]
     pub(crate) rider_contributions: usize,
     /// Prepared 1,024-row tiles decoded.
     pub(crate) prepared_tiles_consumed: usize,
@@ -111,7 +114,7 @@ pub(crate) struct WorkerIngestResult {
     /// Identities appended straight into `T1`'s pool without a table probe.
     #[cfg(test)]
     pub(crate) direct_appends: usize,
-    /// Observed grouped-pair direct/staging/physical push counters.
+    /// Observed grouped-pair direct and physical push counters.
     #[cfg(test)]
     pub(crate) pair_emit: PairEmitCounters,
 }
@@ -427,10 +430,7 @@ pub(crate) fn plan_t1_budget(
     pool: &Arc<dyn MemoryPool>,
 ) -> DataFusionResult<T1PhasePlan> {
     let workers = worker_count.max(1);
-    let per_worker_grant = match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / workers,
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    };
+    let per_worker_grant = T1Plan::per_worker_grant(pool, workers);
     let mut phase_plan = T1Plan::plan_phase(
         &layout.fold.record,
         est_rows,
@@ -770,12 +770,11 @@ impl EngineIngestWorker {
     /// Never panics.
     pub(crate) async fn ingest_full_dict_domain_values(
         &mut self,
-        values: impl Into<super::FullDictValues>,
+        values: &super::FullDictValues,
         row_count: usize,
         is_front_coded: bool,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
-        let values = values.into();
         let values_arr = &values.array;
         let entry = if is_front_coded && self.layout.fp_keys == FingerprintKeys::process() {
             match crate::vortex_scan::try_resolve_front_coded_fingerprints(values_arr, ctx)? {
@@ -1478,6 +1477,7 @@ impl EngineIngestWorker {
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         close_worker_carry!(self, t1)?;
         let state = suspend_worker_t1!(self, t1);
+        #[cfg(test)]
         let spilled_bytes = self.block_store.reserved_bytes();
         let spilled = self.block_store.total_records();
         let storage = T1StorageGuard {
@@ -1485,6 +1485,7 @@ impl EngineIngestWorker {
             res: self.t1_res,
             region: Arc::clone(&self.t1_storage.1),
         };
+        #[cfg(test)]
         let resident_bytes = storage.buf.capacity() * size_of::<u64>();
         let partitions = WorkerPartitions::retain(
             self.block_store,
@@ -1495,7 +1496,9 @@ impl EngineIngestWorker {
         )?;
         let resident = usize::try_from(partitions.resident_records()).unwrap_or(usize::MAX);
         let emitted_pairs = spilled.saturating_add(resident);
+        #[cfg(test)]
         let local_duplicate_hits = self.emitted_pairs.saturating_sub(emitted_pairs);
+        #[cfg(test)]
         let partition_bytes = spilled_bytes + if resident > 0 { resident_bytes } else { 0 };
         if let Some(work) = self.tile_work.take() {
             work.emit(self.worker_idx);
@@ -1504,6 +1507,7 @@ impl EngineIngestWorker {
         Ok(WorkerIngestResult {
             worker_idx: self.worker_idx,
             partitions,
+            #[cfg(test)]
             partition_bytes,
             entry_runs: self.entry_runs,
             group_riders: self.group_riders,
@@ -1513,8 +1517,10 @@ impl EngineIngestWorker {
             partial_arg_reps: self.partial_arg_reps,
             input_rows: self.input_rows,
             qualifying_rows: self.qualifying_rows,
+            #[cfg(test)]
             local_duplicate_hits,
             emitted_pairs,
+            #[cfg(test)]
             rider_contributions: self.rider_contributions,
             prepared_tiles_consumed: self.prepared_tiles_consumed,
             hashes_computed: self.hashes_computed,

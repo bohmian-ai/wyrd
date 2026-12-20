@@ -88,18 +88,9 @@ use super::spec::AggregateOutputMode;
 use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 use crate::storage::dictionary::key::KeyHash;
 
-/// Pinned DataFusion `MetricValue::Count` name for scalar keys admitted into
-/// pass 2 by restricted two-pass candidate admission (REQ-011).
-pub(crate) const TWO_PASS_ADMITTED_KEYS_METRIC: &str = "two_pass_admitted_keys";
-
-/// Pinned DataFusion `MetricValue::Count` name for selected rows eliminated
-/// before pass 2 by restricted two-pass candidate admission (REQ-011).
-pub(crate) const TWO_PASS_ELIMINATED_ROWS_METRIC: &str = "two_pass_eliminated_rows";
-
-/// Pinned DataFusion `MetricValue::Count` name incremented when a candidate
-/// plan declines restricted two-pass admission and stays on ordinary
-/// aggregation (REQ-011).
-pub(crate) const TWO_PASS_DECLINED_METRIC: &str = "two_pass_declined";
+pub(crate) use crate::diagnostics::{
+    TWO_PASS_ADMITTED_KEYS_METRIC, TWO_PASS_DECLINED_METRIC, TWO_PASS_ELIMINATED_ROWS_METRIC,
+};
 
 /// Secondary tie-breaking order on the pass-1 scalar key for singleton
 /// (`count == 1`) candidate admission.
@@ -915,22 +906,14 @@ impl TwoBitPrefilter {
     #[inline]
     #[must_use]
     pub(crate) fn may_contain_hash(&self, h: u64) -> bool {
-        Self::may_contain_hoisted(&self.words, self.bit_mask, h)
-    }
-
-    /// Branchless 2-bit prefilter check using caller-hoisted `(words, bit_mask)`
-    /// registers so inner Pass-2 loops avoid reloading header fields per row.
-    #[inline]
-    #[must_use]
-    pub(crate) fn may_contain_hoisted(words: &[u64], bit_mask: u64, h: u64) -> bool {
-        if words.is_empty() {
+        if self.words.is_empty() {
             return false;
         }
-        let b0 = usize::try_from(h & bit_mask).expect("prefilter bit index fits in usize");
-        let b1 = usize::try_from(h.rotate_right(32) & bit_mask)
+        let b0 = usize::try_from(h & self.bit_mask).expect("prefilter bit index fits in usize");
+        let b1 = usize::try_from(h.rotate_right(32) & self.bit_mask)
             .expect("prefilter bit index fits in usize");
-        let w0 = words[b0 >> 6] >> (b0 & 63);
-        let w1 = words[b1 >> 6] >> (b1 & 63);
+        let w0 = self.words[b0 >> 6] >> (b0 & 63);
+        let w1 = self.words[b1 >> 6] >> (b1 & 63);
         ((w0 & w1) & 1) != 0
     }
 

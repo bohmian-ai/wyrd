@@ -891,10 +891,6 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
     for i in 0..10_000_u64 {
         let (fp0, fp1) = (i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x5555_aaaa);
         let (cnt, rep) = ((i % 7) + 1, i | (1 << 32));
-        assert_eq!(
-            crate::engine::t1_batch::hash_fp2(fp0, fp1),
-            KeyHash::of(&[fp0, fp1])
-        );
         match target.as_mut() {
             Some(Ok(w)) => w
                 .append([fp0, fp1, cnt, rep], &mut sink_fast, None)
@@ -1156,7 +1152,7 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
                 i,
             ]
         })
-        .filter(|r| r[3] % 8 == 0 || super::super::t1_batch::hash_fp2(r[0], r[1]).partition(3) == 0)
+        .filter(|r| r[3] % 8 == 0 || KeyHash::of(&[r[0], r[1]]).partition(3) == 0)
         .collect();
     let mut storage = vec![0x0000_0001_0000_0001_u64; (64 << 10) / 8];
     let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
@@ -2273,9 +2269,7 @@ fn bypass_writers_cancel_before_spare_block_rollover() -> DataFusionResult<()> {
         let geo = t1.geometry();
         let mut recs: Vec<[u64; 4]> = (0_u64..)
             .map(|i| [i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55, 1, i])
-            .filter(|r| {
-                super::super::t1_batch::hash_fp2(r[0], r[1]).partition(u32::from(geo.pbits)) == 0
-            })
+            .filter(|r| KeyHash::of(&[r[0], r[1]]).partition(u32::from(geo.pbits)) == 0)
             .take(geo.block_recs + 1)
             .collect();
         let mut sink = VecSink::new(4);

@@ -19,8 +19,6 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{ArrayRef, RecordBatch, StructArray, new_null_array};
-#[cfg(test)]
-use arrow::datatypes::Field;
 use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
@@ -80,9 +78,9 @@ use crate::diagnostics::{
 use crate::vortex_engine::morsel::{MorselScheduler, file_scanned_bytes};
 use crate::vortex_engine::vector::unwrap_shared;
 
+use self::metrics::DistinctExecutionMetrics;
 #[cfg(test)]
 pub(crate) use self::metrics::DistinctMetricsSnapshot;
-use self::metrics::{DistinctExecutionMetrics, FUSED_DISTINCT_RIDER_ROWS_METRIC};
 use self::spec::{DistinctValKind, FusedDistinctSpec};
 use super::PREPARED_TILES_CONSUMED_METRIC;
 use super::memory::{
@@ -91,6 +89,7 @@ use super::memory::{
 use super::merge::DistinctTopKSpec;
 use super::spec::AggregateOutputMode;
 use super::work_diagnostics_enabled;
+use crate::diagnostics::FUSED_DISTINCT_RIDER_ROWS_METRIC;
 
 /// Metric name for query-arena bytes copied/allocated on non-dictionary
 /// string fallback paths.
@@ -314,7 +313,10 @@ pub struct FusedDistinctRidersExec {
     properties: Arc<PlanProperties>,
     /// Per-execution metrics registry.
     metrics: ExecutionPlanMetricsSet,
-    /// Per-execution distinct telemetry counters (all 14 distinct dimensions).
+    /// Per-execution distinct telemetry counters (tests only; production
+    /// allocates conditionally inside [`Self::execute`] when work diagnostics
+    /// are enabled).
+    #[cfg(test)]
     exec_metrics: Arc<DistinctExecutionMetrics>,
     /// Optional unexecuted original child subtree retained ONLY when fused on a
     /// distributed Oracle worker so `datafusion-distributed` pre-order stage
@@ -344,6 +346,7 @@ impl FusedDistinctRidersExec {
             top_k: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -373,6 +376,7 @@ impl FusedDistinctRidersExec {
             top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -404,7 +408,7 @@ impl FusedDistinctRidersExec {
 
     /// Attaches a query-local [`ParallelScanProbe`] for testing concurrent
     /// worker overlap and exact worker count bounds.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[must_use]
     fn with_scan_probe(&self, probe: Arc<ParallelScanProbe>) -> Arc<Self> {
         Arc::new(Self {
@@ -412,6 +416,7 @@ impl FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             scan_probe: Some(probe),
@@ -463,6 +468,7 @@ impl FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -588,6 +594,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child,
             #[cfg(any(test, feature = "test-support"))]
@@ -601,6 +608,7 @@ impl ExecutionPlan for FusedDistinctRidersExec {
             top_k: self.top_k,
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            #[cfg(test)]
             exec_metrics: Arc::new(DistinctExecutionMetrics::default()),
             metric_topology_child: self.metric_topology_child.clone(),
             #[cfg(any(test, feature = "test-support"))]
@@ -668,7 +676,10 @@ impl ExecutionPlan for FusedDistinctRidersExec {
                 .then(|| MetricBuilder::new(&self.metrics).counter(MERGE_NS_METRIC, partition)),
             diag_counters: diag_enabled
                 .then(|| DistinctDiagCounters::register(&self.metrics, partition)),
-            exec_metrics: Arc::clone(&self.exec_metrics),
+            #[cfg(test)]
+            exec_metrics: Some(Arc::clone(&self.exec_metrics)),
+            #[cfg(not(test))]
+            exec_metrics: diag_enabled.then(|| Arc::new(DistinctExecutionMetrics::default())),
         };
 
         #[cfg(any(test, feature = "test-support"))]
@@ -735,49 +746,14 @@ impl FullDictValues {
     pub(crate) fn into_array(self) -> VortexArrayRef {
         self.array
     }
-}
 
-impl From<&FullDictValues> for FullDictValues {
-    /// Shares `values`' array and dictionary handles.
-    fn from(values: &FullDictValues) -> Self {
+    /// Wraps a bare dictionary value array with no located dictionary for tests.
+    #[cfg(test)]
+    pub(crate) fn from_array(array: VortexArrayRef) -> Self {
         Self {
-            array: values.array.clone(),
-            dictionary: values.dictionary.clone(),
-        }
-    }
-}
-
-impl From<&VortexArrayRef> for FullDictValues {
-    /// Wraps a bare dictionary value array with no located dictionary.
-    fn from(array: &VortexArrayRef) -> Self {
-        Self {
-            array: array.clone(),
+            array,
             dictionary: None,
         }
-    }
-}
-
-/// Outcome of whole-file full-dictionary-domain admission before opening a
-/// standard `VortexSource::open_scan_batches` stream.
-#[cfg(test)]
-#[derive(Debug)]
-enum FullDictFileAdmission {
-    /// Every slice in the file was ingested directly from its dictionary value
-    /// layout without opening row-code streams.
-    Admitted,
-    /// Full-dictionary-domain proof could not be established from the file
-    /// footer (partial byte range, `VortexAccessPlan`, flat layout, unproven
-    /// `all_values_referenced`, or nullable ancestor struct).
-    Declined,
-}
-
-#[cfg(test)]
-impl FullDictFileAdmission {
-    /// Returns `true` when the file was directly admitted without opening scan
-    /// batches.
-    #[must_use]
-    fn is_admitted(&self) -> bool {
-        matches!(self, Self::Admitted)
     }
 }
 
@@ -1068,81 +1044,10 @@ async fn inspect_file_full_dict_slices(
     })
 }
 
-/// Attempts full-dictionary-domain admission for an unfiltered global single-
-/// column `COUNT(DISTINCT bytes)` file, independent of execution-batch
-/// boundaries (`8K–65K` rows vs `1M`-row dictionary slices).
-///
-/// Opens `file` through [`crate::vortex_scan::open_session_vortex_file`],
-/// verifies there is no partial byte range, no [`VortexAccessPlan`] row
-/// selection, no nullable ancestor struct, and that every column slice is a
-/// `Dict` layout with `has_all_values_referenced() == true`. When eligible,
-/// reads each slice's dictionary value set once and ingests it directly into
-/// `worker` without reading per-row codes.
-///
-/// Returns [`FullDictFileAdmission::Declined`] without mutating `worker`
-/// whenever eligibility cannot be proven.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] on cancellation, Vortex I/O or decoding
-/// failure, or query memory-pool exhaustion.
-#[cfg(test)]
-async fn try_ingest_file_full_dict_domain(
-    file: &PartitionedFile,
-    col_field: &Field,
-    object_store: &Arc<dyn ObjectStore>,
-    worker: &mut ingest::EngineIngestWorker,
-    ctx: &mut ExecutionCtx,
-    cancel: Option<&CancellationToken>,
-) -> DataFusionResult<FullDictFileAdmission> {
-    let session = ctx.session().clone();
-    let (slices, segment_source) =
-        match inspect_file_full_dict_slices(file, col_field.name(), object_store, &session, cancel)
-            .await?
-        {
-            InspectedWholeDictFile::Proven {
-                slices,
-                segment_source,
-            } => (slices, segment_source),
-            InspectedWholeDictFile::Declined => {
-                return Ok(FullDictFileAdmission::Declined);
-            }
-        };
-    let reader_ctx = LayoutReaderContext::default();
-
-    for slice in slices {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        if slice.values_layout.row_count() == 0 {
-            worker.add_empty_input_rows(slice.row_count);
-            continue;
-        }
-        let raw_values = read_full_dict_slice_values(
-            &slice,
-            col_field.name(),
-            Arc::clone(&segment_source),
-            &session,
-            &reader_ctx,
-            cancel,
-        )
-        .await?;
-        worker
-            .ingest_full_dict_domain_values(&raw_values, slice.row_count, slice.is_front_coded, ctx)
-            .await?;
-    }
-
-    Ok(FullDictFileAdmission::Admitted)
-}
-
 #[cfg(feature = "test-support")]
 mod test_support_entry;
 #[cfg(feature = "test-support")]
-pub use test_support_entry::{
-    CompositeDistinctObservation, TopKMultiRunMergeObservation, observe_composite_distinct_topk,
-    observe_top_k_multi_run_merge, observe_top_k_scan_plan_admission,
-    warm_composite_distinct_fixtures,
-};
+pub use test_support_entry::{TopKMultiRunMergeObservation, observe_top_k_multi_run_merge};
 
 #[cfg(test)]
 mod tests;

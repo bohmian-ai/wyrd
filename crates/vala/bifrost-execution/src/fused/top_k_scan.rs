@@ -128,9 +128,7 @@ use crate::vortex_scan::prepared_lanes::df_vortex_err;
 /// Maximum `skip + fetch` eligible for 2-phase late-materialization [`VortexTopKScanExec`].
 pub const MAX_TOP_K_SCAN_FETCH: usize = 10_000;
 
-/// Pinned DataFusion `MetricValue::Count` name for exact payload rows gathered
-/// in Phase 2 (`Selection::IncludeByIndex`) when work diagnostics are enabled.
-pub(crate) const TOPK_PAYLOAD_ROWS_GATHERED_METRIC: &str = "topk_payload_rows_gathered";
+pub(crate) use crate::diagnostics::TOPK_PAYLOAD_ROWS_GATHERED_METRIC;
 
 /// DataFusion `MetricValue::Count` name for the exact `Selection::IncludeByIndex`
 /// selected-row count inspected at the Phase 2 Vortex `FileOpener::open`

@@ -887,6 +887,8 @@ fn probe_progress(
         filled: false,
         processed: 0,
         ops: 0,
+        compact_2x4_blocks: 0,
+        compact_2x4_records: 0,
         cand: CountCandidates::none(),
     };
     for b in block.chunks(chunk.max(1)) {

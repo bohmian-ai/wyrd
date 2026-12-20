@@ -892,10 +892,7 @@ fn plan_front_light_t1_budget(
     use crate::engine::t1::T1Plan;
 
     let workers = worker_count.max(1);
-    let per_worker_grant = match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / workers,
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    };
+    let per_worker_grant = T1Plan::per_worker_grant(pool, workers);
     let (total_file_bytes, mut est_rows, has_row_stats) = scan_config_size_stats(filtered_config);
     if !has_row_stats {
         est_rows = if total_file_bytes > 0 {

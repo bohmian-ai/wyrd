@@ -492,7 +492,9 @@ async fn ingest_global_text_domains(slices: &[&[Option<&str>]]) -> DataFusionRes
     let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
     for slice in slices {
-        let values = VarBinViewArray::from_iter_nullable_str(slice.iter().copied()).into_array();
+        let values = super::super::FullDictValues::from_array(
+            VarBinViewArray::from_iter_nullable_str(slice.iter().copied()).into_array(),
+        );
         worker
             .ingest_full_dict_domain_values(&values, 100, false, &mut ctx)
             .await?;
@@ -1733,7 +1735,7 @@ fn assert_const_window_100m_zero_alloc(pool: &Arc<dyn MemoryPool>) -> DataFusion
 /// # Panics
 ///
 /// Panics if any admission, record, rider, collision, window-end close,
-/// push-count, staging, allocation, or pool release invariant fails.
+/// push-count, allocation, or pool release invariant fails.
 #[test]
 fn grouped_distinct_pair_riders_100m() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));

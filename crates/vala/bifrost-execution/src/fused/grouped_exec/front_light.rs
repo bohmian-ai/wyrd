@@ -1830,24 +1830,7 @@ fn reduce_and_emit_engine_top_k(
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<RetainedBatches> {
     let cand = ReservedCandidates { rows: candidates, res: FusedReservation::new("test_cand", pool) };
-    reduce_and_emit_engine_top_k_reserved(cand, shared, tk, pool)
-}
-
-/// Applies late global Top-K tie resolution ONLY on boundary-tied candidates,
-/// sorts final winners, and renders `<= tk.limit` rows via batched dictionary
-/// decoding (no output offset skipped).
-///
-/// # Errors
-///
-/// Propagates cancellation, memory refusal, or string resolution errors.
-#[cfg(test)]
-fn reduce_and_emit_engine_top_k_reserved(
-    candidates: ReservedCandidates<EngineCandidateRow>,
-    shared: &EngineMergeShared,
-    tk: DictTopKSpec,
-    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-) -> DataFusionResult<RetainedBatches> {
-    reduce_and_emit_engine_top_k_with_offset_reserved(candidates, shared, tk, 0, pool)
+    reduce_and_emit_engine_top_k_with_offset_reserved(cand, shared, tk, 0, pool)
 }
 
 /// Applies late global Top-K tie resolution ONLY on boundary-tied candidates,
@@ -2030,7 +2013,8 @@ async fn run_engine_merge_phase(
     exec_cancel: &CancellationToken,
 ) -> DataFusionResult<MergeWorkerOut<EngineCandidateRow>> {
     let mut merge_join = JoinSet::new();
-    let span = crate::diagnostics::work_diagnostics_enabled().then(tracing::Span::current);
+    let span = crate::diagnostics::work_diagnostics_enabled()
+        .then(|| tracing::info_span!(target: "bifrost_execution::work_diag", "front_light_merge"));
     for m_idx in 0..merge_workers {
         let (s, sp) = (Arc::clone(&merge_shared), span.clone());
         merge_join.spawn(async move {

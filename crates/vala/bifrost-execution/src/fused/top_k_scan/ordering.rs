@@ -152,7 +152,7 @@ pub(crate) enum SharedPreparedFileIndex {
     Charged(Arc<ChargedEntry<PreparedFileIndex>>),
     /// Standalone uncharged index constructed directly by unit tests without a
     /// backing [`crate::storage::file_cache::ImmutableFileCache`].
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     Uncharged(Arc<PreparedFileIndex>),
 }
 
@@ -165,7 +165,7 @@ impl SharedPreparedFileIndex {
     }
 
     /// Wraps a standalone uncharged [`PreparedFileIndex`] for unit tests.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn from_uncharged(index: PreparedFileIndex) -> Self {
         Self::Uncharged(Arc::new(index))
@@ -177,7 +177,7 @@ impl SharedPreparedFileIndex {
     pub(crate) fn as_index(&self) -> &PreparedFileIndex {
         match self {
             Self::Charged(entry) => entry.value(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             Self::Uncharged(index) => index.as_ref(),
         }
     }

@@ -1279,9 +1279,10 @@ async fn execute_two_pass_top_k(
 
     // Pass 2: route every engine-eligible two-pass shape through the bounded
     // `oracle/engine/` pipeline (`T1` + `BlockStore` + parallel `OwnerFold`).
-    if supports_engine_pass2(&spec) {
+    if let Ok(Some(layout)) = EnginePass2Layout::try_from_spec(&spec) {
         return execute_engine_pass2(EnginePass2Args {
             spec,
+            layout: Arc::new(layout),
             object_store,
             pool,
             admission,

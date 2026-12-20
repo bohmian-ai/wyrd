@@ -2,8 +2,10 @@
 //! probing, adaptive bypass transitions, and window run-collapse carry.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use tokio_util::sync::CancellationToken;
 
 use super::distinct::{
@@ -530,6 +532,19 @@ pub(crate) struct T1Plan {
 }
 
 impl T1Plan {
+    /// Computes the per-worker memory grant from `pool` headroom, preserving
+    /// `usize::MAX` for infinite or unknown limits.
+    #[inline]
+    #[must_use]
+    pub(crate) fn per_worker_grant(pool: &Arc<dyn MemoryPool>, worker_count: usize) -> usize {
+        match pool.memory_limit() {
+            MemoryLimit::Finite(_) => {
+                crate::resources::memory::pool_available_bytes(pool) / worker_count.max(1)
+            }
+            MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
+        }
+    }
+
     /// Computes grant-aware shared `T1` fanout (`machine_bits`, `granted_bits`,
     /// `fit_bits`, `opened_bits`) and per-worker storage sizing once for a phase.
     ///
@@ -671,6 +686,7 @@ pub(crate) struct T1Geometry {
     /// Number of pool blocks currently available in `pool_words`.
     pub(crate) nblocks: usize,
     /// Number of chain links reserved in metadata (`>= nblocks`).
+    #[cfg(test)]
     pub(crate) reserved_blocks: usize,
     /// Byte offset of `table_words` inside `storage`.
     pub(crate) table_off: usize,
@@ -855,6 +871,7 @@ fn compute_t1_geometry(
         block_words,
         block_recs: block_bytes / rec,
         nblocks,
+        #[cfg(test)]
         reserved_blocks,
         table_off,
         side_off,
@@ -2449,28 +2466,7 @@ pub(super) fn check_opt_cancel(cancel: Option<&CancellationToken>) -> DataFusion
     cancel.map_or(Ok(()), check_cancel)
 }
 
-/// Span-scoped fixed-width append writer over one [`T1`] ([`T1::writer`]).
-/// Bypass mode costs one route hash, one packed head compare, `rw` stores into
-/// the reserved pool slot ([`Self::push_open`]; constant-width with
-/// [`Self::push_fixed`]), and one head advance; table mode stays on adaptive
-/// [`T1::push_cancellable`] and re-reads bypass state after each push. Block
-/// acquisition, flush, and retry run out of line in [`Self::append_cold`].
-/// Records count into `T1`'s `buffered` as written: nothing is outstanding at
-/// a flush, error, cancellation, or drop.
-pub(crate) struct T1Writer<'w, 'a> {
-    /// Table receiving every record.
-    pub(super) t1: &'w mut T1<'a>,
-    /// Token polled by general pushes and cold-path flushes.
-    pub(super) cancel: Option<&'w CancellationToken>,
-    /// Record width in words (`desc.words()`).
-    pub(super) rw: usize,
-    /// Leading key words hashed for partition routing.
-    pub(super) route_words: usize,
-    /// Partition exponent (`geo.pbits`).
-    pub(super) pbits: u32,
-    /// Whether `t1` is in append-only bypass mode (never reverts).
-    pub(super) bypass: bool,
-}
+pub(crate) use super::t1_batch::T1Writer;
 
 /// Validates `nblocks * block_words` fits in `u32`.
 /// # Errors

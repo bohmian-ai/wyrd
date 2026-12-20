@@ -11,7 +11,7 @@ use arrow::datatypes::DataType;
 use datafusion::common::DataFusionError;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -388,10 +388,7 @@ pub(crate) async fn run_engine_ingest(
         &mut scheduler_res,
         |file| partitionable_file_rows(&spec.vortex_source, &object_store, file),
     )?);
-    let per_worker_grant = match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / worker_count,
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    };
+    let per_worker_grant = T1Plan::per_worker_grant(&pool, worker_count);
     let est_groups = estimate_groups(&spec.layout, est_rows);
     let mut phase_plan = T1Plan::plan_phase(
         &plan.record,

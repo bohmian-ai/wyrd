@@ -105,14 +105,7 @@ impl DictCodes {
     /// FastLanes `BitPacked` or `FoR` integer array eligible for zero-allocation
     /// streaming chunk unpack.
     fn is_streamable_packed(arr: &VortexArrayRef) -> bool {
-        if !arr.dtype().is_primitive() {
-            return false;
-        }
-        let mut cur = arr;
-        while let Some(sliced) = cur.as_opt::<Slice>() {
-            cur = sliced.child();
-        }
-        cur.as_opt::<BitPacked>().is_some() || cur.as_opt::<FoR>().is_some()
+        is_streamable_packed_int(arr)
     }
 
     /// Returns `true` when `self` and `other` reference the exact same underlying
@@ -409,7 +402,7 @@ fn unwrap_ext_scalar(mut scalar: Scalar) -> Scalar {
 /// Returns `true` when `arr` (after peeling outer `Slice` wrappers) is a
 /// FastLanes `BitPacked` or `FoR` integer array eligible for zero-allocation
 /// streaming chunk unpack via [`vortex::encodings::fastlanes::unpack_primitive_chunks`].
-fn is_streamable_packed_int(arr: &VortexArrayRef) -> bool {
+pub(crate) fn is_streamable_packed_int(arr: &VortexArrayRef) -> bool {
     let DType::Primitive(ptype, _) = arr.dtype() else {
         return false;
     };
@@ -831,7 +824,7 @@ fn build_vortex_column(
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if code or validity mask execution fails.
-fn try_build_dict_column(
+pub(crate) fn try_build_dict_column(
     arr: &VortexArrayRef,
     offset: usize,
     len: usize,
@@ -897,7 +890,7 @@ fn try_build_dict_column(
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if ends, values, or validity execution fails.
-fn try_build_run_end_column(
+pub(crate) fn try_build_run_end_column(
     storage: &VortexArrayRef,
     unwrapped_off: usize,
     len: usize,

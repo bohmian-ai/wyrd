@@ -876,105 +876,6 @@ struct PreparedLaneColumnCtx<'a> {
     parent_validity: Option<(&'a vortex::mask::Mask, usize)>,
 }
 
-/// Returns `true` when `arr` (after peeling outer `Slice` wrappers) is a
-/// FastLanes `BitPacked` or `FoR` integer array eligible for streaming chunk
-/// unpack without prepared-lane materialization.
-fn is_streamable_packed_int_col(arr: &vortex::array::ArrayRef) -> bool {
-    use vortex::array::arrays::Slice;
-    use vortex::array::arrays::slice::SliceArraySlotsExt as _;
-    use vortex::dtype::{DType, PType};
-    use vortex::encodings::fastlanes::{BitPacked, FoR};
-
-    let DType::Primitive(ptype, _) = arr.dtype() else {
-        return false;
-    };
-    if !matches!(
-        ptype,
-        PType::I8
-            | PType::I16
-            | PType::I32
-            | PType::I64
-            | PType::U8
-            | PType::U16
-            | PType::U32
-            | PType::U64
-    ) {
-        return false;
-    }
-    let mut cur = arr;
-    while let Some(sliced) = cur.as_opt::<Slice>() {
-        cur = sliced.child();
-    }
-    cur.as_opt::<BitPacked>().is_some() || cur.as_opt::<FoR>().is_some()
-}
-
-/// Converts a native Vortex `Dict` leaf into [`vector::VortexColumn::Dict`]
-/// when its values are primitive or utf8/binary.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::External`] if code or validity execution fails.
-fn try_build_dict_column_native(
-    arr: &vortex::array::ArrayRef,
-    offset: usize,
-    len: usize,
-    ctx: &mut vortex::array::ExecutionCtx,
-) -> DataFusionResult<Option<vector::VortexColumn>> {
-    use vortex::array::arrays::dict::DictArraySlotsExt as _;
-    use vortex::array::arrays::runend::{RunEndArrayExt as _, RunEndArraySlotsExt as _};
-    use vortex::array::arrays::{Dict, PrimitiveArray, RunEnd};
-    use vortex::dtype::DType;
-
-    let Some(dict) = arr.as_opt::<Dict>() else {
-        return Ok(None);
-    };
-    let vals = vector::unwrap_prim_extension(vector::unwrap_shared(dict.values().clone()));
-    if !(vals.dtype().is_primitive() || matches!(vals.dtype(), DType::Utf8(_) | DType::Binary(_))) {
-        return Ok(None);
-    }
-    let raw_codes = dict.codes();
-    let codes_validity = raw_codes
-        .validity()
-        .map_err(df_vortex_err)?
-        .execute_mask(raw_codes.len(), ctx)
-        .map_err(df_vortex_err)?;
-    let codes = if is_streamable_packed_int_col(raw_codes) {
-        vector::DictCodes::Packed(raw_codes.clone())
-    } else if let Some(ree) = raw_codes.as_opt::<RunEnd>()
-        && ree.values().dtype().is_primitive()
-    {
-        vector::DictCodes::RunEnd {
-            ends: ree
-                .ends()
-                .clone()
-                .execute::<PrimitiveArray>(ctx)
-                .map_err(df_vortex_err)?,
-            values: ree
-                .values()
-                .clone()
-                .execute::<PrimitiveArray>(ctx)
-                .map_err(df_vortex_err)?,
-            ree_offset: ree.offset(),
-            source: raw_codes.clone(),
-        }
-    } else {
-        vector::DictCodes::Primitive(
-            raw_codes
-                .clone()
-                .execute::<PrimitiveArray>(ctx)
-                .map_err(df_vortex_err)?,
-        )
-    };
-    Ok(Some(vector::VortexColumn::Dict {
-        codes,
-        codes_validity,
-        values: vals,
-        compacted: None,
-        offset,
-        len,
-    }))
-}
-
 /// Attempts to build a native non-lane [`vector::VortexColumn`] (`Constant`,
 /// `Dict`, `OnPair`, `RunEnd`, or FastLanes `PackedPrimitive`) when no parent
 /// validity mask must be intersected.
@@ -988,9 +889,8 @@ fn try_build_native_column_without_lane(
     len: usize,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<Option<vector::VortexColumn>> {
-    use vortex::array::arrays::runend::{RunEndArrayExt as _, RunEndArraySlotsExt as _};
     use vortex::array::arrays::slice::SliceArraySlotsExt as _;
-    use vortex::array::arrays::{Constant, PrimitiveArray, RunEnd, Slice};
+    use vortex::array::arrays::{Constant, Slice};
 
     if let Some(constant) = arr.as_opt::<Constant>() {
         let mut scalar = constant.scalar().clone();
@@ -999,7 +899,7 @@ fn try_build_native_column_without_lane(
         }
         return Ok(Some(vector::VortexColumn::Constant { scalar, len }));
     }
-    if let Some(dict_col) = try_build_dict_column_native(arr, offset, len, ctx)? {
+    if let Some(dict_col) = vector::try_build_dict_column(arr, offset, len, ctx)? {
         return Ok(Some(dict_col));
     }
     let mut unwrapped_arr = vector::unwrap_shared(arr.clone());
@@ -1016,36 +916,10 @@ fn try_build_native_column_without_lane(
         }));
     }
     let storage = vector::unwrap_prim_extension(unwrapped_arr);
-    if let Some(ree) = storage.as_opt::<RunEnd>()
-        && ree.values().dtype().is_primitive()
-    {
-        let ends = ree
-            .ends()
-            .clone()
-            .execute::<PrimitiveArray>(ctx)
-            .map_err(df_vortex_err)?;
-        let values = ree
-            .values()
-            .clone()
-            .execute::<PrimitiveArray>(ctx)
-            .map_err(df_vortex_err)?;
-        let values_validity = values
-            .as_ref()
-            .validity()
-            .map_err(df_vortex_err)?
-            .execute_mask(values.len(), ctx)
-            .map_err(df_vortex_err)?;
-        return Ok(Some(vector::VortexColumn::RunEnd {
-            ends,
-            values,
-            values_validity,
-            offset: ree.offset() + unwrapped_off,
-            len,
-            source: storage,
-            source_offset: unwrapped_off,
-        }));
+    if let Some(ree_col) = vector::try_build_run_end_column(&storage, unwrapped_off, len, ctx)? {
+        return Ok(Some(ree_col));
     }
-    if is_streamable_packed_int_col(&storage) {
+    if vector::is_streamable_packed_int(&storage) {
         let validity = storage
             .validity()
             .map_err(df_vortex_err)?

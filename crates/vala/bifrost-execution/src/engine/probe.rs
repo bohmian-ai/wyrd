@@ -54,9 +54,13 @@ const fn fill_threshold(cap: usize) -> usize {
 }
 
 /// Compares `KW` fixed key words without calling dynamic slice `memcmp`.
+///
+/// # Panics
+///
+/// Panics if `a.len() < KW` or `b.len() < KW`.
 #[inline]
 #[must_use]
-fn keys_equal<const KW: usize>(a: &[u64], b: &[u64]) -> bool {
+pub(crate) fn keys_equal<const KW: usize>(a: &[u64], b: &[u64]) -> bool {
     match KW {
         1 => a[0] == b[0],
         2 => a[0] == b[0] && a[1] == b[1],
@@ -597,6 +601,10 @@ pub(super) struct TableProbe<'a> {
     pub(super) filled: bool,
     pub(super) processed: usize,
     pub(super) ops: usize,
+    /// Count of 2-key 4-word compact `CountRep` blocks folded by this probe.
+    pub(super) compact_2x4_blocks: u64,
+    /// Count of 2-key 4-word compact `CountRep` records folded by this probe.
+    pub(super) compact_2x4_records: u64,
     /// Count Top-K candidate list recorded while folding this table.
     pub(super) cand: CountCandidates<'a>,
 }

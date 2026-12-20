@@ -919,7 +919,19 @@ impl tracing::Subscriber for WorkDiagCapture {
         }
         let mut req = 0_u64;
         attrs.record(&mut IdVis(&mut req));
-        tracing::span::Id::from_u64(req.max(1))
+        let id = if req > 0 {
+            req
+        } else if attrs.is_contextual() {
+            self.1
+                .lock()
+                .expect("span lock")
+                .get(&std::thread::current().id())
+                .and_then(|s| s.last().copied())
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        tracing::span::Id::from_u64(id)
     }
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
@@ -1192,4 +1204,84 @@ fn assert_owner_lifecycle_and_dense_diag(pool: &Arc<dyn MemoryPool>, raw: &InMem
         ),
         ("ok", 24, 0, 6)
     );
+}
+
+/// Verifies multi-block 2-key 4-word compact `CountRep` folding summarizes
+/// dispatch counts once on `owner_work_summary` with zero per-block
+/// `compact_kernel_dispatch` log spam, and emits zero events when diagnostics
+/// are off.
+///
+/// # Panics
+///
+/// Panics if per-block events are emitted, summary totals diverge from exact
+/// folded blocks/records, mode isolation fails, or pool reservation leaks.
+#[test]
+fn compact_kernel_dispatch_summarized_without_per_block_spam() {
+    const BLOCKS: usize = 256;
+    const RECS_PER_BLOCK: usize = 64;
+    let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("2x4 CountRep desc");
+    assert_eq!(desc.words(), 4);
+
+    let mut input = InMemoryPartitionInput::new(4);
+    for b in 0..BLOCKS {
+        let mut words = Vec::with_capacity(RECS_PER_BLOCK * 4);
+        for r in 0..RECS_PER_BLOCK {
+            let k0 = u64::try_from((b * RECS_PER_BLOCK + r) % 32).expect("k0");
+            let k1 = 1_u64;
+            let count = 1_u64;
+            let rep = u64::try_from(r + 1).expect("rep");
+            words.extend_from_slice(&[k0, k1, count, rep]);
+        }
+        input.push_block(0, words);
+    }
+
+    let run = |pool: &Arc<dyn MemoryPool>| {
+        let plan = OwnerPlan {
+            fold: FoldDesc::ordinary(desc.clone()),
+            group_key: GroupKeyKind::Bytes,
+            groups: 64,
+            rows: Some(u64::try_from(BLOCKS * RECS_PER_BLOCK).expect("rows")),
+            pbits: 0,
+            result: ResultForm::Runs,
+            dense: None,
+            owners: 1,
+            table_cap_override: None,
+            key_cmp: None,
+        };
+        let reg = OwnerRegion::try_open(TrackedReservation::new("c2x4", pool), 2 << 20, &plan)
+            .expect("open region");
+        let mut fold = OwnerFold::try_open(plan, reg, CancellationToken::new()).expect("open fold");
+        fold.fold_partition(0, &input).expect("fold");
+        let out = fold.finish().expect("finish");
+        assert_eq!(decode_runs_u64(out.words(), 4).len(), 32);
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let off = crate::diagnostics::lock_work_diagnostics_off_for_test();
+    let ((), off_ev) = capture_work_diag(|| run(&pool));
+    assert!(off_ev.is_empty(), "diagnostics off must emit zero events");
+    drop(off);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("rt");
+    let _on = rt.block_on(crate::diagnostics::enable_work_diagnostics_for_test());
+    let ((), on_ev) = capture_work_diag(|| run(&pool));
+    assert!(
+        !on_ev.iter().any(|(n, _, _)| n == "compact_kernel_dispatch"),
+        "per-block compact_kernel_dispatch must never emit"
+    );
+    assert_eq!(on_ev.len(), 1, "expected exactly one owner_work_summary");
+    assert_eq!(on_ev[0].0, "owner_work_summary");
+    assert_eq!(on_ev[0].1["outcome"], "ok");
+    assert_eq!(
+        on_ev[0].2["compact_kernel_2x4_blocks"],
+        u64::try_from(BLOCKS).expect("blocks")
+    );
+    assert_eq!(
+        on_ev[0].2["compact_kernel_2x4_records"],
+        u64::try_from(BLOCKS * RECS_PER_BLOCK).expect("records")
+    );
+    assert_eq!(pool.reserved(), 0);
 }

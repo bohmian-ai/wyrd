@@ -59,6 +59,7 @@ pub(crate) struct StaleMarkingReads {
     /// [`StorageOrigin`] provenance tagging on every host read.
     path_hash: [u8; 32],
     /// Optional scan lifecycle counters recording actual store bytes read.
+    #[cfg(any(test, feature = "test-support"))]
     counters: Option<Arc<ScanLifecycleCounters>>,
 }
 
@@ -73,7 +74,7 @@ impl StaleMarkingReads {
         handle: vortex::io::runtime::Handle,
         ranges: Option<Arc<RangeCache>>,
         cache_writes: bool,
-        counters: Option<Arc<ScanLifecycleCounters>>,
+        #[cfg(any(test, feature = "test-support"))] counters: Option<Arc<ScanLifecycleCounters>>,
     ) -> Self {
         let coalesce = !is_local_filesystem_store(store.as_ref());
         let inner = Arc::new(ObjectStoreReadAt::new_with_allocator(
@@ -89,6 +90,7 @@ impl StaleMarkingReads {
             cache_writes,
             coalesce,
             path_hash,
+            #[cfg(any(test, feature = "test-support"))]
             counters,
         }
     }
@@ -101,13 +103,14 @@ impl StaleMarkingReads {
         cache_writes: bool,
         path_hash: [u8; 32],
         file_offset: u64,
-        counters: Option<&ScanLifecycleCounters>,
+        #[cfg(any(test, feature = "test-support"))] counters: Option<&ScanLifecycleCounters>,
         handle: BufferHandle,
     ) -> BufferHandle {
         if !handle.is_on_host() {
             return handle;
         }
         let mut buf = handle.unwrap_host();
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(counters) = counters {
             counters.record_bytes_read(u64::try_from(buf.len()).unwrap_or(u64::MAX));
         }
@@ -178,6 +181,7 @@ impl VortexReadAt for StaleMarkingReads {
         let ranges = self.ranges.clone();
         let cache_writes = self.cache_writes;
         let path_hash = self.path_hash;
+        #[cfg(any(test, feature = "test-support"))]
         let counters = self.counters.clone();
         self.inner
             .read_at(offset, length, alignment)
@@ -188,6 +192,7 @@ impl VortexReadAt for StaleMarkingReads {
                         cache_writes,
                         path_hash,
                         offset,
+                        #[cfg(any(test, feature = "test-support"))]
                         counters.as_deref(),
                         handle,
                     )
@@ -207,6 +212,7 @@ impl VortexReadAt for StaleMarkingReads {
         let ranges = self.ranges.clone();
         let cache_writes = self.cache_writes;
         let path_hash = self.path_hash;
+        #[cfg(any(test, feature = "test-support"))]
         let counters = self.counters.clone();
         self.inner
             .read_ranges(requests)
@@ -219,6 +225,7 @@ impl VortexReadAt for StaleMarkingReads {
                             cache_writes,
                             path_hash,
                             offset,
+                            #[cfg(any(test, feature = "test-support"))]
                             counters.as_deref(),
                             handle,
                         )
@@ -1517,25 +1524,6 @@ impl PreparedDecodeLane {
             }
         }
         Ok(())
-    }
-
-    /// Probes arbitrary `positions` in exact request order (including
-    /// nonmonotonic indices and duplicates) with automatic per-granule adaptive
-    /// gather-to-whole crossover, intersecting any bound parent validity and
-    /// rejecting out-of-bounds positions upfront.
-    ///
-    /// # Errors
-    ///
-    /// Returns a Vortex error if the lane is unbound, any position is out of
-    /// bounds, or scalar probing fails.
-    pub fn probe_positions(
-        &mut self,
-        positions: &[usize],
-        ctx: &mut vortex::array::ExecutionCtx,
-    ) -> VortexResult<Vec<vortex::scalar::Scalar>> {
-        let mut out = Vec::with_capacity(positions.len());
-        self.probe_positions_into(positions, &mut out, ctx)?;
-        Ok(out)
     }
 
     /// Returns a point-in-time adaptive execution report across all granules on

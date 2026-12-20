@@ -661,8 +661,9 @@ struct DistinctSubstrateMetrics {
     merge_ns: Option<datafusion::physical_plan::metrics::Count>,
     /// Optional opt-in counters for distinct routing, emissions, and retries.
     diag_counters: Option<DistinctDiagCounters>,
-    /// Execution-scoped distinct telemetry collector (all counters).
-    exec_metrics: Arc<DistinctExecutionMetrics>,
+    /// Optional opt-in distinct telemetry collector (allocated only when work
+    /// diagnostics are enabled or in unit tests).
+    exec_metrics: Option<Arc<DistinctExecutionMetrics>>,
 }
 
 /// Estimates conservative heap bytes needed for `coalesce_full_file_ranges`
@@ -1256,7 +1257,7 @@ impl PreparedDistinctScan {
     async fn execute_empty_merge(
         self,
         layout: Arc<plan::DistinctEngineLayout>,
-        metrics: Arc<DistinctExecutionMetrics>,
+        metrics: Option<Arc<DistinctExecutionMetrics>>,
     ) -> DataFusionResult<(RecordBatch, FusedReservation)> {
         let Self {
             pool,
@@ -1275,15 +1276,8 @@ impl PreparedDistinctScan {
         drop(scheduler);
         drop(scheduler_res);
         let cancel = attempt_cancel.unwrap_or_default();
-        merge::execute_engine_merge(
-            layout,
-            Vec::new(),
-            target_partitions,
-            pool,
-            cancel,
-            Some(metrics),
-        )
-        .await
+        merge::execute_engine_merge(layout, Vec::new(), target_partitions, pool, cancel, metrics)
+            .await
     }
 
     /// Estimates `(groups, top_group_share_q16, dense_domain)` from scan
@@ -1338,7 +1332,7 @@ impl PreparedDistinctScan {
         let layout = self.build_routed_layout(est_rows, est_groups, top_q16, dense_domain)?;
         if self.total_files == 0 {
             return self
-                .execute_empty_merge(layout, Arc::clone(&substrate.exec_metrics))
+                .execute_empty_merge(layout, substrate.exec_metrics.clone())
                 .await;
         }
         let (t1_est_groups, t1_est_rows) = if self.spec.has_filter && est_rows > 16_384 {
@@ -1378,7 +1372,7 @@ impl PreparedDistinctScan {
             .await?;
         if self.worker_count == 0 {
             return self
-                .execute_empty_merge(layout, Arc::clone(&substrate.exec_metrics))
+                .execute_empty_merge(layout, substrate.exec_metrics.clone())
                 .await;
         }
 
@@ -1507,7 +1501,7 @@ async fn merge_worker_results(
         target_partitions,
         Arc::clone(pool),
         invocation_cancel,
-        Some(Arc::clone(&substrate.exec_metrics)),
+        substrate.exec_metrics.clone(),
         collect_stats,
     )
     .await?;
@@ -1518,8 +1512,11 @@ async fn merge_worker_results(
     if let (Some(start), Some(counter)) = (merge_start, substrate.merge_ns.as_ref()) {
         counter.add(usize::try_from(start.elapsed().as_nanos()).unwrap_or(usize::MAX));
     }
-    if let Some(diag) = substrate.diag_counters.as_ref() {
-        diag.flush_from(&substrate.exec_metrics);
+    if let (Some(diag), Some(exec_metrics)) = (
+        substrate.diag_counters.as_ref(),
+        substrate.exec_metrics.as_ref(),
+    ) {
+        diag.flush_from(exec_metrics);
     }
     Ok((batch, out_res))
 }
@@ -1766,16 +1763,21 @@ impl DistinctScanWorker {
     fn record_metrics(&self, res: &ingest::WorkerIngestResult, counts: &WorkerScanCounts) {
         let effective_input_rows = counts.input_rows.max(res.input_rows);
         self.substrate.input_rows.add(effective_input_rows);
-        self.substrate.exec_metrics.record_ingest(
-            effective_input_rows,
-            res.qualifying_rows,
-            res.local_duplicate_hits,
-            res.emitted_pairs,
-            res.rider_contributions,
-        );
-        self.substrate
-            .exec_metrics
-            .record_pair_record_words(self.layout.fold.record.words());
+        if let Some(exec_metrics) = self.substrate.exec_metrics.as_ref() {
+            exec_metrics.record_ingest(
+                #[cfg(test)]
+                effective_input_rows,
+                #[cfg(test)]
+                res.qualifying_rows,
+                #[cfg(test)]
+                res.local_duplicate_hits,
+                res.emitted_pairs,
+                #[cfg(test)]
+                res.rider_contributions,
+            );
+            #[cfg(test)]
+            exec_metrics.record_pair_record_words(self.layout.fold.record.words());
+        }
         self.substrate.files_opened.add(counts.files_opened);
         self.substrate.scans_built.add(counts.scans_built);
         self.substrate.segments_scanned.add(counts.segments_scanned);

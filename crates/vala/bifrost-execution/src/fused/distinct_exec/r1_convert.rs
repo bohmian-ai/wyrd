@@ -18,7 +18,7 @@ use crate::engine::owner::{
     DENSE_SPAN_MAX, PartitionInput, SubState, dense_pays, fill_threshold, floor_pow2,
     table_cap_for, table_groups,
 };
-use crate::engine::probe::hash_fixed;
+use crate::engine::probe::{hash_fixed, keys_equal};
 use crate::engine::region::{
     GRANT_FLOOR_BYTES, GroupKeyKind, OWNER_TABLE_CAP_DEFAULT, dense_area_bytes,
 };
@@ -30,6 +30,7 @@ use crate::engine::topk::{CANCEL_POLL_INTERVAL, CancelFlag};
 use crate::engine::{RecordDesc, SlotKind, copy_words, fold_record};
 use crate::fused::memory::FusedReservation;
 use crate::resources::memory::TrackedReservation;
+use crate::resources::memory::pool_available_bytes;
 use crate::storage::dictionary::key::{KeyHash, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
 
 use super::merge::{OwnerFoldStats, ResplitPartBatcher};
@@ -147,28 +148,6 @@ impl<P: PartitionInput> R1OwnerCtx<'_, P> {
             self.table.resize(need_words, 0);
         }
         self.table_dirty_words = self.table_dirty_words.max(need_words);
-    }
-}
-
-/// Returns available pool headroom in bytes (`usize::MAX` if unbounded).
-#[inline]
-fn pool_available_bytes(pool: &Arc<dyn MemoryPool>) -> usize {
-    match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    }
-}
-
-/// Compares `KW` fixed key words without calling dynamic slice `memcmp`.
-#[inline]
-#[must_use]
-fn keys_equal<const KW: usize>(a: &[u64], b: &[u64]) -> bool {
-    match KW {
-        1 => a[0] == b[0],
-        2 => a[0] == b[0] && a[1] == b[1],
-        3 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
-        4 => a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3],
-        _ => a[..KW] == b[..KW],
     }
 }
 

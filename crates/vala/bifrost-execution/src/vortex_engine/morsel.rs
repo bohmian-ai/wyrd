@@ -245,9 +245,9 @@ pub(crate) struct ClaimCoalesceBinding {
     pub(crate) dict_binding_id: u64,
 }
 
-/// Borrowed span coordinates returned by [`RunningClaim::next_span_meta`]
+/// Borrowed span coordinates returned by [`RunningClaim::next_coalesced_span_meta`]
 /// without cloning `PartitionedFile` or `Extensions`.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) struct ClaimSpanMeta<'a> {
     /// Object path of the claimed file segment.
     pub(crate) location: &'a str,
@@ -318,7 +318,7 @@ impl ClaimSegment {
     /// Computes the [`ClaimSpanMeta`] coordinates for global unit span
     /// `[lo..hi)` within `[self.unit_start..self.unit_end)` without cloning
     /// `base_file` or `Extensions`.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn span_meta(&self, lo: u32, hi: u32) -> ClaimSpanMeta<'_> {
         debug_assert!(lo >= self.unit_start && lo < hi && hi <= self.unit_end);
         let rel_lo = u64::from(lo - self.unit_start);
@@ -480,20 +480,15 @@ impl ActiveClaimSlot {
         self.state.store(Self::pack(lo, hi), Ordering::Release);
     }
 
-    /// Sets the indivisible granule step (in units) for the active claim.
-    #[inline]
-    pub fn set_granule(&self, step: u32) {
-        self.granule
-            .store(u64::from(step.max(1)), Ordering::Relaxed);
-    }
-
     /// Sets the monotonic start timestamp (in nanoseconds) for the active claim.
+    #[cfg(test)]
     #[inline]
     pub fn set_started_ns(&self, ns: u64) {
         self.started_ns.store(ns, Ordering::Relaxed);
     }
 
     /// Returns the currently published `(cur, end)` unit range for this slot.
+    #[cfg(test)]
     #[inline]
     pub fn state_range(&self) -> (u32, u32) {
         Self::unpack(self.state.load(Ordering::Acquire))
@@ -757,19 +752,6 @@ impl RunningClaim {
         target_units
     }
 
-    /// Atomically advances this running claim using the same lock-free slot
-    /// transition as [`Self::next_morsel`] and returns the next span's
-    /// [`ClaimSpanMeta`] coordinates without allocating a cloned
-    /// [`PartitionedFile`].
-    #[cfg(feature = "test-support")]
-    #[must_use]
-    pub(crate) fn next_span_meta(&self) -> Option<ClaimSpanMeta<'_>> {
-        let slot = &self.scheduler.slots[self.slot_idx];
-        let (lo, hi) = slot.advance(slot.step())?;
-        let seg_idx = self.scheduler.segment_for_unit(lo)?;
-        Some(self.scheduler.segments[seg_idx].span_meta(lo, hi))
-    }
-
     /// Atomically advances up to `max_units` contiguous units (`>= 1`) of this
     /// running claim into one bounded [`Morsel`], preserving any unstarted tail
     /// units in the slot for idle peers to steal.
@@ -854,7 +836,7 @@ impl RunningClaim {
     }
 
     /// Returns the number of unstarted units currently remaining in this claim.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn remaining_units(&self) -> u32 {
         self.scheduler.slots[self.slot_idx].remaining()
@@ -1459,7 +1441,7 @@ impl MorselScheduler {
 
     /// Returns the number of worker slots currently holding an active running
     /// claim with unstarted units (test-only helper).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn active_slot_count(&self) -> usize {
         self.slots.iter().filter(|s| s.remaining() > 0).count()

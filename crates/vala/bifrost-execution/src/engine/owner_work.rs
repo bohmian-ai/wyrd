@@ -157,6 +157,10 @@ pub(super) struct OwnerWork {
     child_words: u64,
     pub(super) probe_ops: u64,
     maximum_depth: u64,
+    /// Total 2-key 4-word compact `CountRep` blocks folded across visits.
+    compact_kernel_2x4_blocks: u64,
+    /// Total 2-key 4-word compact `CountRep` records folded across visits.
+    compact_kernel_2x4_records: u64,
     emitted: bool,
 }
 
@@ -200,6 +204,13 @@ impl OwnerWork {
         self.dense_domain_replays = self.dense_domain_replays.saturating_add(1);
     }
 
+    /// Accumulates 2-key 4-word compact `CountRep` kernel dispatches for the
+    /// single owner lifecycle summary.
+    pub(super) fn record_compact_kernel_2x4(&mut self, blocks: u64, records: u64) {
+        self.compact_kernel_2x4_blocks = self.compact_kernel_2x4_blocks.saturating_add(blocks);
+        self.compact_kernel_2x4_records = self.compact_kernel_2x4_records.saturating_add(records);
+    }
+
     /// Emits the single numeric diagnostic summary for this owner lifecycle.
     pub(super) fn emit(&mut self, outcome: &'static str, failure: Option<OwnerFailureKind>) {
         if self.emitted {
@@ -229,6 +240,8 @@ impl OwnerWork {
             child_words = self.child_words,
             probe_ops = self.probe_ops,
             maximum_depth = self.maximum_depth,
+            compact_kernel_2x4_blocks = self.compact_kernel_2x4_blocks,
+            compact_kernel_2x4_records = self.compact_kernel_2x4_records,
         );
     }
 }

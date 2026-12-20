@@ -17,7 +17,7 @@ pub(crate) use work::TABLE_RETRIES;
 pub(crate) use work::{SubState, fill_threshold, floor_pow2, table_cap_for, table_groups};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
+use datafusion::execution::memory_pool::MemoryPool;
 use tokio_util::sync::CancellationToken;
 
 use crate::resources::memory::TrackedReservation;
@@ -989,6 +989,8 @@ impl OwnerExec<'_> {
             filled: false,
             processed: 0,
             ops: 0,
+            compact_2x4_blocks: 0,
+            compact_2x4_records: 0,
             cand: CountCandidates::open(plan.result, desc, &self.header, spare),
         };
         let track_work = self.work.is_some();
@@ -1001,6 +1003,8 @@ impl OwnerExec<'_> {
         });
         let (probe_ops, filled, observed_n, table_len) =
             (probe.ops, probe.filled, probe.observed_n, probe.table_len);
+        let (compact_blocks, compact_records) =
+            (probe.compact_2x4_blocks, probe.compact_2x4_records);
         if let Some(w) = self.work.as_mut() {
             w.record_visit(
                 state,
@@ -1010,6 +1014,7 @@ impl OwnerExec<'_> {
                 probe_ops,
                 filled && visit_res.is_ok(),
             );
+            w.record_compact_kernel_2x4(compact_blocks, compact_records);
         }
         visit_res?;
         let cands = probe.cand.finish(table_len);
@@ -1720,12 +1725,10 @@ impl OwnerExec<'_> {
         self.region.clear_dirty_table(acc_desc, dirty_prefix);
         let track_work = self.work.is_some();
         let mut input_words = 0_usize;
-        let (visit_res, filled, observed_n, live, probe_ops) = {
+        let (visit_res, (filled, observed_n, live, probe_ops), compact) = {
             let slices = self.region.split();
-            let table = &mut slices.table[..need_words];
-
             let mut probe = TableProbe {
-                table,
+                table: &mut slices.table[..need_words],
                 desc: acc_desc,
                 cancel: &self.cancel,
                 cap,
@@ -1740,6 +1743,8 @@ impl OwnerExec<'_> {
                 filled: false,
                 processed: 0,
                 ops: 0,
+                compact_2x4_blocks: 0,
+                compact_2x4_records: 0,
                 cand: CountCandidates::none(),
             };
             let visit_res = if self.round2_flushed {
@@ -1770,10 +1775,8 @@ impl OwnerExec<'_> {
             };
             (
                 visit_res,
-                probe.filled,
-                probe.observed_n,
-                probe.table_len,
-                probe.ops,
+                (probe.filled, probe.observed_n, probe.table_len, probe.ops),
+                (probe.compact_2x4_blocks, probe.compact_2x4_records),
             )
         };
         if let Some(w) = self.work.as_mut() {
@@ -1785,6 +1788,7 @@ impl OwnerExec<'_> {
                 probe_ops,
                 filled && visit_res.is_ok(),
             );
+            w.record_compact_kernel_2x4(compact.0, compact.1);
         }
         visit_res?;
 
@@ -1809,15 +1813,6 @@ impl OwnerExec<'_> {
 
 /// Maximum doubling growth retries during bounded one-round owner recovery.
 const MAX_RECOVERY_GROWTH_RETRIES: usize = 6;
-
-/// Returns remaining headroom in `pool` (`usize::MAX` for infinite/unknown pools).
-#[inline]
-fn pool_available_bytes(pool: &Arc<dyn MemoryPool>) -> usize {
-    match pool.memory_limit() {
-        MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
-        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
-    }
-}
 
 /// Computes `(held_bytes, max_part_bytes, total_records)` across `parts`.
 fn measure_partition_bytes(
@@ -2231,7 +2226,8 @@ fn fold_batch_with_recovery<I: PartitionInput>(
         .borrow()
         .as_ref()
         .map_or(0, OwnerRegion::reserved_bytes);
-    let avail = pool_available_bytes(ctx.pool).saturating_add(reusable_bytes);
+    let avail =
+        crate::resources::memory::pool_available_bytes(ctx.pool).saturating_add(reusable_bytes);
     if avail < min_bytes {
         drop(ctx.reusable_region.borrow_mut().take());
         if parts.len() > 1 {
@@ -2270,8 +2266,8 @@ fn fold_batch_with_recovery<I: PartitionInput>(
             None => return finish_recovery_output(ctx, fold, recycle_for_siblings, output),
             Some((DataFusionError::ResourcesExhausted(msg), failure_kind)) => {
                 let prev_region = fold.exec.region;
-                let avail_now =
-                    pool_available_bytes(ctx.pool).saturating_add(prev_region.reserved_bytes());
+                let avail_now = crate::resources::memory::pool_available_bytes(ctx.pool)
+                    .saturating_add(prev_region.reserved_bytes());
                 let step_grow = region_bytes
                     .saturating_mul(2)
                     .max(region_bytes.saturating_add(4096));

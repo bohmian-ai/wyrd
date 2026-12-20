@@ -13,6 +13,7 @@ use datafusion::prelude::SessionContext;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 
+use super::super::FullDictValues;
 use super::super::metrics::DistinctMetricsSnapshot;
 use super::super::plan::{DistinctEngineLayout, KeyNullability};
 use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
@@ -781,7 +782,12 @@ async fn q05_full_dict_domain_reuses_prepared_session_fingerprints() {
     let (hashes, count) = fx
         .count_distinct_on_two_workers(async |worker, ctx| {
             worker
-                .ingest_full_dict_domain_values(&fx.values, 400, false, ctx)
+                .ingest_full_dict_domain_values(
+                    &FullDictValues::from_array(fx.values.clone()),
+                    400,
+                    false,
+                    ctx,
+                )
                 .await
                 .expect("full dict ingest");
         })
@@ -1283,7 +1289,12 @@ async fn q05_count(
             match input {
                 Feed::Domain(v) => {
                     worker
-                        .ingest_full_dict_domain_values(*v, 8, true, &mut ctx)
+                        .ingest_full_dict_domain_values(
+                            &FullDictValues::from_array((*v).clone()),
+                            8,
+                            true,
+                            &mut ctx,
+                        )
                         .await?;
                 }
                 Feed::Rows(b) => worker.consume_arrow_batch(b)?,
@@ -1677,7 +1688,12 @@ async fn cancel_after_charged_run_pins_releases_the_query_pool() -> DataFusionRe
         let unpinned = pool.reserved();
         for domain in &domains {
             worker
-                .ingest_full_dict_domain_values(&domain.values, 2, true, &mut ctx)
+                .ingest_full_dict_domain_values(
+                    &FullDictValues::from_array(domain.values.clone()),
+                    2,
+                    true,
+                    &mut ctx,
+                )
                 .await?;
         }
         assert!(pool.reserved() > unpinned, "pins are charged first");

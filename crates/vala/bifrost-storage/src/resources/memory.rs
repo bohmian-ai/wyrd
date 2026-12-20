@@ -2441,7 +2441,7 @@ use stream::{ALIGNED_CARRIER_KINDS, EvictedBuffers, ParkedAlignedBuf, TypedParke
 pub use stream::{
     CancelOnDropGuard, IngestReservationPool, RetainedBatchStream, RetainedBatches,
     abort_and_drain_join_set, estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak,
-    vec_growth_bytes_for,
+    pool_available_bytes, vec_growth_bytes_for,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use stream::{GovernedMemoryPool, reclaim_target_bytes};

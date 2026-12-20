@@ -1786,8 +1786,6 @@ pub(crate) struct PartHavingEntry {
 /// resolving `MIN(text)` only for surviving multi-part groups.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PartHavingWinner<T> {
-    /// Canonical key image with `part` cleared (`0`).
-    pub(crate) key_image: [u64; 2],
     /// Summed group count across all parts.
     pub(crate) total_count: u64,
     /// Summed rider value across all parts.
@@ -1872,7 +1870,6 @@ pub(crate) fn reduce_parted_having_into<T>(
             }
             let rendered = render_winner(best)?;
             on_winner(PartHavingWinner {
-                key_image: img,
                 total_count: cnt,
                 total_rider: rider,
                 winning_rep: best,

@@ -1683,7 +1683,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
             return true;
         }
         if let Some(cancel) = self.cancel.as_ref() {
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             SCATTER_CANCEL_POLLS.with(|polls| polls.set(polls.get() + 1));
             if cancel.is_cancelled() {
                 self.oom_err = Some(DataFusionError::Execution("query cancelled".to_owned()));
@@ -2469,16 +2469,11 @@ thread_local! {
     static ACCOUNTING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 thread_local! {
     /// Cancellation-token polls evaluated at scatter block rollover boundaries.
     static SCATTER_CANCEL_POLLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-#[cfg(feature = "test-support")]
-mod test_support_entry;
-#[cfg(feature = "test-support")]
-pub use test_support_entry::{ScatterCancellationObservation, observe_scatter_cancellation};
 
 #[cfg(test)]
 mod tests;

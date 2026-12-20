@@ -76,8 +76,6 @@ pub(crate) use self::swwc::IngestSwwcRunStage;
 pub(crate) use self::swwc::IngestSwwcStage;
 use self::worker::FixedIntKey;
 pub use self::worker::WorkerKeyState;
-#[cfg(feature = "test-support")]
-pub use self::worker::{ScatterCancellationObservation, observe_scatter_cancellation};
 
 /// Computes the peak byte footprint of an L2 pre-aggregation table holding
 /// `entries` distinct keys of width `key_bytes` with `num_aggs` accumulators

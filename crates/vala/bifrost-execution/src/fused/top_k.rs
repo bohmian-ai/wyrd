@@ -792,24 +792,6 @@ impl<'a, K> StreamingTopK<'a, K> {
             .saturating_add(self.sort_kinds.heap_bytes())
     }
 
-    /// Resets this selector for a new `spec` while reusing its already
-    /// allocated `keys`, `flat_slots`, `sort_vals`, and `byte_arena` buffers
-    /// whenever capacity suffices.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// `tracked` cannot admit additional capacity required for `spec.limit`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn reset_for_spec(
-        &mut self,
-        spec: &TopKSpec,
-        tracked: &mut FusedReservation,
-        base_bytes: usize,
-    ) -> DataFusionResult<()> {
-        self.reset_with_cols(spec.limit, &spec.sort_cols, tracked, base_bytes)
-    }
-
     /// Resets this selector for a new `(limit, sort_cols)` slice while reusing
     /// its already allocated buffers whenever capacity suffices.
     ///
@@ -1371,7 +1353,7 @@ impl<'a, K> StreamingTopK<'a, K> {
 
     /// Finalizes the heap in place so `self.keys()` and `self.flat_slots()` are
     /// ordered best-to-worst while retaining buffer capacities for reuse via
-    /// [`Self::reset_for_spec`].
+    /// [`Self::reset_with_cols`].
     ///
     /// # Errors
     ///

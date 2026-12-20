@@ -1473,6 +1473,7 @@ pub(super) fn try_eval_native_timestamp_part_packed(
 
 /// Compact per-code boolean predicate bitset evaluated once over a dictionary's
 /// non-null entries and governed by a query [`MemoryReservation`].
+#[cfg(test)]
 pub struct DictPredicateBitmap {
     /// Bit-packed per-code predicate outcomes (`1` bit per dictionary code).
     words: Vec<u64>,
@@ -1482,6 +1483,7 @@ pub struct DictPredicateBitmap {
     evaluated_codes: usize,
 }
 
+#[cfg(test)]
 impl DictPredicateBitmap {
     /// Evaluates `predicate` once per non-null entry in `values`, pre-admitting
     /// the bitset allocation against `reservation` BEFORE allocating.
@@ -1600,6 +1602,7 @@ impl DictPredicateBitmap {
 /// # Panics
 ///
 /// Panics if a valid lane's code is out of bounds for `values`.
+#[cfg(test)]
 pub fn gather_i64_with_validity(values: &[i64], codes: &[usize], valid_mask: u64, out: &mut [i64]) {
     let lanes = codes.len().min(out.len()).min(64);
     for lane in 0..lanes {
@@ -1612,6 +1615,7 @@ pub fn gather_i64_with_validity(values: &[i64], codes: &[usize], valid_mask: u64
 /// Per-code derived hash table over a dictionary's entries, governed by a
 /// query [`MemoryReservation`] and using Bifrost's canonical
 /// [`crate::storage::dictionary::hash::BYTE_HASHER_SEED`].
+#[cfg(test)]
 pub struct DictHashTable {
     /// One 64-bit hash per dictionary code.
     hashes: Vec<u64>,
@@ -1619,6 +1623,7 @@ pub struct DictHashTable {
     evaluated_codes: usize,
 }
 
+#[cfg(test)]
 impl DictHashTable {
     /// Computes per-code 64-bit hashes over `values` after applying `transform`
     /// into a single reused scratch buffer, pre-admitting the hash table

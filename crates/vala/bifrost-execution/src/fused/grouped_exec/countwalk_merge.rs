@@ -2136,7 +2136,8 @@ mod fl_cw_tests {
             "push_null",
         )
         .expect("push_null");
-        let out = reduce_and_emit_engine_top_k_reserved(rows, &shared, tk, &pool).expect("emit");
+        let out = reduce_and_emit_engine_top_k_with_offset_reserved(rows, &shared, tk, 0, &pool)
+            .expect("emit");
         let batches = out.into_batches();
         let rb = &batches[0];
         assert_eq!(rb.num_rows(), 4);

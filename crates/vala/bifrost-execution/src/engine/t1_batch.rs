@@ -4,7 +4,7 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 
 use super::fold_record;
-use super::t1::{BlockSink, T1, T1_HDR_BYTES, T1PoolRef, T1Writer, check_opt_cancel};
+use super::t1::{BlockSink, T1, T1_HDR_BYTES, T1PoolRef, check_opt_cancel};
 use crate::storage::dictionary::key::{KeyHash, route_and_full};
 use tokio_util::sync::CancellationToken;
 
@@ -88,18 +88,6 @@ pub(super) fn eq_t1_words(a: &[u64], b: &[u64]) -> bool {
     }
 }
 
-/// Computes the 2-word complete-image [`KeyHash`] for `(fp_lo, fp_hi)` inline.
-#[inline]
-pub(super) const fn hash_fp2(fp_lo: u64, fp_hi: u64) -> KeyHash {
-    const PHI64: u64 = 0x9e37_79b9_7f4a_7c15;
-    const IMAGE_FOLD_SHIFT: u32 = 29;
-    let mut h = ((PHI64 ^ 2) ^ fp_lo).wrapping_mul(PHI64);
-    h ^= h >> IMAGE_FOLD_SHIFT;
-    h = (h ^ fp_hi).wrapping_mul(PHI64);
-    h ^= h >> IMAGE_FOLD_SHIFT;
-    KeyHash::from_bits(h.wrapping_mul(PHI64))
-}
-
 /// Scoped bypass writer for compact 4-word (`key_words == 2`,
 /// `route_words == 2`, no validity word) records `[fp_lo, fp_hi, count, rep]`,
 /// retained across a whole code walk.
@@ -173,7 +161,7 @@ impl T1Bypass4Writer<'_, '_> {
         sink: &mut impl BlockSink,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
-        let part = hash_fp2(rec[0], rec[1]).partition(self.pbits);
+        let part = KeyHash::of(&[rec[0], rec[1]]).partition(self.pbits);
         let head_idx = self.heads_at + part as usize;
         let Some((advanced, off)) = T1::advance_head(self.pool.meta_words[head_idx], 4) else {
             return self.append_cold(part, rec, sink, cancel);
@@ -374,6 +362,29 @@ impl<'w, 'a> CompactCountWriter<'w, 'a> {
         t1.push_cancellable(&rec, sink, cancel)?;
         Ok(t1.is_bypass_4w_eligible())
     }
+}
+
+/// Span-scoped fixed-width append writer over one [`T1`] ([`T1::writer`]).
+/// Bypass mode costs one route hash, one packed head compare, `rw` stores into
+/// the reserved pool slot ([`Self::push_open`]; constant-width with
+/// [`Self::push_fixed`]), and one head advance; table mode stays on adaptive
+/// [`T1::push_cancellable`] and re-reads bypass state after each push. Block
+/// acquisition, flush, and retry run out of line in [`Self::append_cold`].
+/// Records count into `T1`'s `buffered` as written: nothing is outstanding at
+/// a flush, error, cancellation, or drop.
+pub(crate) struct T1Writer<'w, 'a> {
+    /// Table receiving every record.
+    pub(super) t1: &'w mut T1<'a>,
+    /// Token polled by general pushes and cold-path flushes.
+    pub(super) cancel: Option<&'w CancellationToken>,
+    /// Record width in words (`desc.words()`).
+    pub(super) rw: usize,
+    /// Leading key words hashed for partition routing.
+    pub(super) route_words: usize,
+    /// Partition exponent (`geo.pbits`).
+    pub(super) pbits: u32,
+    /// Whether `t1` is in append-only bypass mode (never reverts).
+    pub(super) bypass: bool,
 }
 
 /// Record width that no `T1` record has: a loop monomorphized at

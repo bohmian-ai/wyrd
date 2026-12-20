@@ -3,10 +3,7 @@
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 
 use super::work_diagnostics_enabled;
-
-/// Pinned DataFusion `MetricValue::Count` name for locked unordered-LIMIT
-/// pilot groups when work diagnostics are explicitly enabled.
-pub(crate) const UNORDERED_LIMIT_LOCKED_GROUPS_METRIC: &str = "unordered_limit_locked_groups";
+pub(crate) use crate::diagnostics::UNORDERED_LIMIT_LOCKED_GROUPS_METRIC;
 
 /// Records `locked_groups` under [`UNORDERED_LIMIT_LOCKED_GROUPS_METRIC`] on
 /// `metrics` ONLY when [`work_diagnostics_enabled`] is `true`.

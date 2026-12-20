@@ -1389,6 +1389,7 @@ pub fn try_compact_str_values(
 /// Every capacity growth is admitted against the query [`MemoryReservation`]
 /// before the underlying `Vec<u8>` reallocates, so an expanding transform on a
 /// short input is refused before allocating the expanded buffer.
+#[cfg(test)]
 pub struct AdmittedByteScratch<'a> {
     /// Underlying byte buffer owned by [`try_eval_derived_str_values`].
     buf: &'a mut Vec<u8>,
@@ -1398,6 +1399,7 @@ pub struct AdmittedByteScratch<'a> {
     charged_cap: &'a mut usize,
 }
 
+#[cfg(test)]
 impl AdmittedByteScratch<'_> {
     /// Returns the number of bytes written to the scratch buffer.
     #[inline]
@@ -1486,6 +1488,7 @@ impl AdmittedByteScratch<'_> {
 
 /// Output of [`try_eval_derived_str_values`], reporting both the evaluated
 /// dictionary representation and exact distinct / evaluated counts.
+#[cfg(test)]
 pub struct DerivedStrEval {
     /// Derived string or binary dictionary values (either compacted unique
     /// values when `compacted` is `Some`, or the plain derived array).
@@ -1500,6 +1503,7 @@ pub struct DerivedStrEval {
 
 /// Memory-pool-admitted distinct byte set backed by a [`FlatTagTable`] and
 /// contiguous byte arena, tracking exact scratch charges for clean release.
+#[cfg(test)]
 struct AdmittedDistinctSet {
     /// Deterministic byte hasher matching Bifrost's canonical dictionary seed.
     hasher: LocalByteHasher,
@@ -1513,6 +1517,7 @@ struct AdmittedDistinctSet {
     charged_bytes: usize,
 }
 
+#[cfg(test)]
 impl AdmittedDistinctSet {
     /// Pre-admits initial table, entry descriptor, and arena capacities against
     /// `reservation` before allocating.
@@ -1633,6 +1638,7 @@ impl AdmittedDistinctSet {
 /// Returns [`DataFusionError::ResourcesExhausted`] if any scratch, output, or
 /// distinct-counting allocation exceeds `reservation`'s memory pool, or
 /// [`DataFusionError::External`] if Vortex validity execution fails.
+#[cfg(test)]
 pub fn try_eval_derived_str_values(
     values: &VarBinViewArray,
     mut transform: impl FnMut(&[u8], &mut AdmittedByteScratch<'_>) -> DataFusionResult<()>,
@@ -1741,6 +1747,7 @@ pub fn try_eval_derived_str_values(
 /// Returns [`DataFusionError::ResourcesExhausted`] if any remap, deduplication,
 /// or output allocation exceeds `reservation`'s memory pool, or
 /// [`DataFusionError::External`] if Vortex validity execution fails.
+#[cfg(test)]
 pub fn eval_native_prefix_delim_varbinview_codes(
     vbv: &VarBinViewArray,
     codes: &[u32],

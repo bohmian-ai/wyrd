@@ -1835,11 +1835,9 @@ async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
             .await;
     }
 
-    let tight_pool = Arc::new(crate::fused::test_support::PeakTrackingPool::new(
-        Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
-            16 * 1024,
-        )),
-    ));
+    let tight_pool = Arc::new(crate::fused::test_support::PeakTrackingPool::new(Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(16 * 1024),
+    )));
     let tight_ctx = register_zoned_vortex_table_ctx(
         session,
         store,
@@ -1870,6 +1868,447 @@ async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
         0,
         "MemoryPool must settle to 0 after tight-pool OOM refusal"
     );
+}
+
+/// Builds a front-coded sorted `DictLayout` write strategy suitable for Q25 tests.
+fn q25_dict_write_strategy(
+    session: &vortex::session::VortexSession,
+    sort_values: bool,
+) -> Arc<dyn vortex::layout::LayoutStrategy> {
+    use vortex::compressor::BtrBlocksCompressorBuilder;
+    use vortex::file::WriteStrategyBuilder;
+    use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+    WriteStrategyBuilder::from_session(session)
+        .with_row_block_size(32_768)
+        .with_data_block_target_bytes(None)
+        .with_segment_row_multiple(32_768)
+        .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .with_dict_options(DictLayoutOptions {
+            constraints: DictLayoutConstraints {
+                max_bytes: 64 << 20,
+                max_len: 32_768,
+            },
+            probe_len: 32_768,
+            strings_only: true,
+            max_ndv_ratio: Some(0.95),
+            max_rows: Some(32_768),
+            sort_values,
+        })
+        .with_btrblocks_builder(
+            BtrBlocksCompressorBuilder::from_session(session)
+                .with_compact()
+                .exclude_zstd(),
+        )
+        .build()
+}
+
+/// Stateful fixture handle for Q25 whole-dictionary Vortex tests.
+struct Q25Fix {
+    s: vortex::session::VortexSession,
+    schema: SchemaRef,
+    pool: Arc<dyn MemoryPool>,
+    store: Arc<dyn object_store::ObjectStore>,
+}
+
+impl Q25Fix {
+    /// Creates a fresh in-memory store sharing `s`, `schema`, and `pool`.
+    fn new(
+        s: &vortex::session::VortexSession,
+        schema: &SchemaRef,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Self {
+        Self {
+            s: s.clone(),
+            schema: Arc::clone(schema),
+            pool: Arc::clone(pool),
+            store: Arc::new(object_store::memory::InMemory::new()),
+        }
+    }
+
+    /// Writes `arr` at `path` with optional custom strategy.
+    ///
+    /// # Panics
+    ///
+    /// Panics on write or shutdown failure.
+    async fn put_arr(
+        &self,
+        path: &str,
+        arr: vortex::array::ArrayRef,
+        st: Option<Arc<dyn vortex::layout::LayoutStrategy>>,
+    ) {
+        use vortex::file::WriteOptionsSessionExt as _;
+        let mut w = vortex::io::object_store::ObjectStoreWrite::new(
+            Arc::clone(&self.store),
+            &object_store::path::Path::from(path),
+        )
+        .await
+        .expect("w");
+        let o = st.map_or_else(
+            || self.s.write_options(),
+            |x| self.s.write_options().with_strategy(x),
+        );
+        o.write(&mut w, arr.to_array_stream()).await.expect("wr");
+        vortex::io::VortexWrite::shutdown(&mut w).await.expect("sh");
+    }
+
+    /// Writes a `Zoned`-wrapped explicit `DictLayout`.
+    ///
+    /// # Panics
+    ///
+    /// Panics on invalid struct construction or write failure.
+    async fn put_dict(
+        &self,
+        path: &str,
+        vals: Vec<&str>,
+        codes: Option<Vec<u32>>,
+        const_pair: Option<(u32, usize)>,
+        ok: bool,
+    ) {
+        use vortex::array::arrays::{ConstantArray as Ca, StructArray as Sa};
+        use vortex::array::{IntoArray as _, validity::Validity::NonNullable as Nn};
+        use vortex::layout::layouts::zoned::writer::{
+            ZonedLayoutOptions as Zo, ZonedStrategy as Zs,
+        };
+        use vortex::layout::layouts::{
+            flat::writer::FlatLayoutStrategy as Fl, struct_::writer::StructStrategy as Ss,
+        };
+        let len = codes
+            .as_ref()
+            .map_or_else(|| const_pair.expect("n").1, Vec::len);
+        let arr = Sa::try_new(
+            ["SearchPhrase"].into(),
+            vec![Ca::new("x", len).into_array()],
+            len,
+            Nn,
+        )
+        .expect("s")
+        .into_array();
+        let ds = whole_dict_heads::ExplicitDictStrategy {
+            values: vals.into_iter().map(str::to_owned).collect(),
+            codes,
+            constant: const_pair,
+            all_values_referenced: ok,
+        };
+        let zoned = Zs::new(
+            ds,
+            Fl::default(),
+            Zo {
+                block_size: std::num::NonZeroUsize::new(len.max(1)).expect("nz"),
+                ..Default::default()
+            },
+        );
+        self.put_arr(
+            path,
+            arr,
+            Some(Arc::new(Ss::new(Arc::new(Fl::default()), Arc::new(zoned)))),
+        )
+        .await;
+    }
+
+    /// Writes `rows` under `path` using optional `st`.
+    async fn put_rows(
+        &self,
+        path: &str,
+        rows: Vec<&str>,
+        st: Option<Arc<dyn vortex::layout::LayoutStrategy>>,
+    ) {
+        let b = RecordBatch::try_new(
+            Arc::clone(&self.schema),
+            vec![Arc::new(StringArray::from(rows))],
+        )
+        .expect("b");
+        write_zoned_vortex_batch(&self.s, &self.store, path, &b, st).await;
+    }
+
+    /// Checks whether `path` proves full-dictionary `all_values_referenced` coverage.
+    async fn all_ref(&self, path: &str) -> bool {
+        use object_store::ObjectStoreExt as _;
+        let Ok(m) = self.store.head(&object_store::path::Path::from(path)).await else {
+            return false;
+        };
+        let pf = datafusion::datasource::listing::PartitionedFile::new(path, m.size);
+        let Ok(vxf) = crate::vortex_scan::open_session_vortex_file(&self.s, &self.store, &pf).await
+        else {
+            return false;
+        };
+        crate::fused::distinct_exec::collect_column_full_dict_slices(
+            vxf.footer().layout(),
+            "SearchPhrase",
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap_or(false)
+    }
+
+    /// Builds a `SessionContext` scanning `dir` under `ns` using `pool`.
+    fn ctx(
+        &self,
+        ns: &str,
+        dir: &str,
+        pool: Arc<dyn MemoryPool>,
+    ) -> datafusion::prelude::SessionContext {
+        register_zoned_vortex_table_ctx(
+            self.s.clone(),
+            Arc::clone(&self.store),
+            Arc::clone(&self.schema),
+            &format!("memory://{ns}/"),
+            &format!("memory://{ns}/{dir}/"),
+            Some(pool),
+        )
+    }
+
+    /// Runs baseline vs fused parity.
+    ///
+    /// # Panics
+    ///
+    /// Panics on parity mismatch or missing Top-K exec.
+    async fn parity(&self, dir: &str, sql: &str) -> (RecordBatch, WholeDictWorkSnapshot) {
+        let (b, f, p) =
+            collect_zoned_baseline_and_fused_topk(&self.ctx(dir, dir, Arc::clone(&self.pool)), sql)
+                .await;
+        assert_eq!(f, b, "{sql}");
+        (
+            f,
+            find_top_k_exec(&p)
+                .expect("exec")
+                .spec
+                .head_work
+                .whole_snapshot(),
+        )
+    }
+
+    /// Plans `sql` via `fuse_vortex_plans`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if SQL planning fails.
+    async fn fuse(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
+        super::super::planner::fuse_vortex_plans(
+            ctx.sql(sql)
+                .await
+                .expect("sql")
+                .create_physical_plan()
+                .await
+                .expect("plan"),
+        )
+    }
+}
+
+/// Asserts exact whole-dictionary work-budget counters.
+///
+/// # Panics
+///
+/// Panics if admission, visit, claim, or emitted-row counters do not match `want`.
+fn assert_q25_work(w: WholeDictWorkSnapshot, want: (usize, usize, usize, usize, usize)) {
+    assert!(
+        w.admitted
+            && w.ranking_code_visits == 0
+            && w.unselected_part_visits == 0
+            && w.duplicate_part_claims == 0,
+        "{w:?}"
+    );
+    assert_eq!(
+        (
+            w.slices_total,
+            w.selected_parts,
+            w.tallied_parts,
+            w.tally_code_visits,
+            w.emitted_rows
+        ),
+        want
+    );
+}
+
+include!("zoned/whole_dict_heads.rs");
+
+/// Verifies unref/flat refusal, sparse `> 4,096` spans, deep offset, tight pool, and refusals.
+///
+/// # Panics
+///
+/// Panics if any fixture, parity, refusal, budget, or settlement assertion fails.
+async fn assert_q25_closure_controls(
+    s: &vortex::session::VortexSession,
+    schema: &SchemaRef,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    use datafusion::execution::memory_pool::GreedyMemoryPool as Pool;
+    let sql_a = r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC LIMIT 5"#;
+    let u = Q25Fix::new(s, schema, pool);
+    u.put_dict(
+        "u/p.vortex",
+        vec!["!!!", "bbb", "ccc"],
+        Some(vec![1, 1, 2, 2, 2]),
+        None,
+        false,
+    )
+    .await;
+    assert!(!u.all_ref("u/p.vortex").await && !u.parity("u", sql_a).await.1.admitted);
+    let f = Q25Fix::new(s, schema, pool);
+    f.put_rows("f/p.vortex", vec!["", "b", "a", "a"], None)
+        .await;
+    assert!(!f.parity("f", sql_a).await.1.admitted);
+    let sp = Q25Fix::new(s, schema, pool);
+    let mut vals = vec!["a-0000".to_owned()];
+    vals.extend((1..4_109).map(|i| format!("m-{i:04}")));
+    vals.push("a-0001".to_owned());
+    let mut codes: Vec<u32> = (0..4_110_u32).collect();
+    codes.extend([0, 0, 4_109, 4_109, 4_109]);
+    sp.put_dict(
+        "sp/p.vortex",
+        vals.iter().map(String::as_str).collect(),
+        Some(codes),
+        None,
+        true,
+    )
+    .await;
+    assert_q25_work(sp.parity("sp", r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC LIMIT 5 OFFSET 1"#).await.1, (1, 1, 1, 4_115, 5));
+    let big = Q25Fix::new(s, schema, pool);
+    let key = "k".repeat(65_536);
+    big.put_dict(
+        "big/p.vortex",
+        vec![key.as_str()],
+        None,
+        Some((0, 10_000)),
+        true,
+    )
+    .await;
+    let counted = Arc::new(crate::fused::test_support::PeakTrackingPool::new(Arc::new(
+        Pool::new(4 << 20),
+    )));
+    let bctx = big.ctx("big", "big", Arc::clone(&counted) as _);
+    let sql_big = r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC LIMIT 1 OFFSET 9999"#;
+    let pbig = Q25Fix::fuse(&bctx, sql_big).await;
+    assert_eq!(
+        collect(Arc::clone(&pbig), bctx.task_ctx())
+            .await
+            .expect("ok")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum::<usize>(),
+        1
+    );
+    assert_q25_work(
+        find_top_k_exec(&pbig)
+            .expect("e")
+            .spec
+            .head_work
+            .whole_snapshot(),
+        (1, 1, 1, 10_000, 1),
+    );
+    assert!(counted.peak_reserved() < 4 << 20 && counted.reserved() == 0);
+    let tight: Arc<dyn MemoryPool> = Arc::new(Pool::new(32 << 10));
+    let tctx = big.ctx("t", "big", Arc::clone(&tight));
+    let err = collect(Q25Fix::fuse(&tctx, sql_big).await, tctx.task_ctx())
+        .await
+        .expect_err("oom");
+    assert!(
+        matches!(err, DataFusionError::ResourcesExhausted(_)) && tight.reserved() == 0,
+        "{err:?}"
+    );
+    assert_q25_refusals(&big, &bctx).await;
+}
+
+/// Exercises Q25 whole-dictionary entry ranking and selected-part multiplicity
+/// tally through real `VortexTopKScanExec`: ASC/DESC/LIKE/fallback parity,
+/// closure controls, and an actual 100,000,000-row execution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q25_whole_dictionary_heads_selected_parts_100m() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "SearchPhrase",
+        DataType::Utf8,
+        true,
+    )]));
+    let s = crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(64 << 20),
+    );
+    let strat = q25_dict_write_strategy(&s, true);
+    let rep = |gs: &[(&'static str, usize)]| {
+        gs.iter()
+            .flat_map(|&(v, n)| std::iter::repeat_n(v, n))
+            .collect::<Vec<_>>()
+    };
+    let p1 = rep(&[
+        ("", 2_000),
+        ("alpha-001", 4),
+        ("alpha-003", 3),
+        ("alpha-005", 2),
+        ("alpha-007", 2),
+        ("alpha-009", 1_503),
+    ]);
+    let p2 = rep(&[
+        ("", 1_500),
+        ("alpha-001", 2),
+        ("alpha-002", 5),
+        ("alpha-004", 2),
+        ("alpha-006", 2),
+        ("alpha-008", 1_501),
+    ]);
+    let fx = Q25Fix::new(&s, &schema, &pool);
+    for (p, rows) in [
+        (
+            "q25/p0.vortex",
+            rep(&[("", 18_000), ("z-u-a", 1_000), ("z-u-b", 1_000)]),
+        ),
+        ("q25/p1.vortex", p1.clone()),
+        ("q25/p2.vortex", p2.clone()),
+        (
+            "q25/p3.vortex",
+            rep(&[("", 18_000), ("m-u-a", 1_000), ("m-u-b", 1_000)]),
+        ),
+    ] {
+        fx.put_rows(p, rows, Some(Arc::clone(&strat))).await;
+        assert!(fx.all_ref(p).await);
+    }
+    let sql_asc = r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC LIMIT 7 OFFSET 3"#;
+    let (fa, wa) = fx.parity("q25", sql_asc).await;
+    assert_q25_work(wa, (4, 2, 2, 6_526, 7));
+    assert_q25_single_worker_multipart(&fx, sql_asc).await;
+    for (sql, want_rows) in [
+        (
+            r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" DESC LIMIT 6 OFFSET 2"#,
+            6,
+        ),
+        (
+            r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" LIKE '%alpha%' ORDER BY "SearchPhrase" LIMIT 10"#,
+            10,
+        ),
+    ] {
+        let (_, w) = fx.parity("q25", sql).await;
+        assert!(
+            w.admitted
+                && w.ranking_code_visits == 0
+                && w.tallied_parts == w.selected_parts
+                && w.unselected_part_visits + w.duplicate_part_claims == 0
+                && w.emitted_rows == want_rows,
+            "{sql}"
+        );
+    }
+    assert!(!fx.parity("q25", r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" IS NOT NULL ORDER BY "SearchPhrase" LIMIT 5"#).await.1.admitted);
+    let (h, u0) = (Q25Fix::new(&s, &schema, &pool), 49_996_737_usize);
+    for (p, v) in [("h/p0.vortex", "z-u"), ("h/p3.vortex", "m-u")] {
+        h.put_dict(p, vec![v], None, Some((0, u0)), true).await;
+        assert!(h.all_ref(p).await);
+    }
+    for (p, rows) in [("h/p1.vortex", p1), ("h/p2.vortex", p2)] {
+        h.put_rows(p, rows, Some(Arc::clone(&strat))).await;
+    }
+    assert_eq!(u0 + 3_514 + 3_012 + u0, 100_000_000);
+    let hctx = h.ctx("h", "h", Arc::clone(&pool));
+    let p100 = Q25Fix::fuse(&hctx, sql_asc).await;
+    let b100 = collect(Arc::clone(&p100), hctx.task_ctx())
+        .await
+        .expect("100m");
+    assert_eq!(concat_batches(&schema, &b100).expect("cat"), fa);
+    let w100 = find_top_k_exec(&p100)
+        .expect("e")
+        .spec
+        .head_work
+        .whole_snapshot();
+    assert_q25_work(w100, (4, 2, 2, 6_526, 7));
+    assert_eq!(pool.reserved(), 0);
+    assert_q25_closure_controls(&s, &schema, &pool).await;
 }
 
 include!("zoned/ordered_walk.rs");

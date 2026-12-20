@@ -1582,8 +1582,20 @@ async fn q25_entry_heads_match_datafusion_across_files_nulls_offset_and_filters(
         let work = find_top_k(&fused).map(|exec| Arc::clone(&exec.spec.head_work));
         let schema = fused.schema();
         let got = collect(fused, ctx.task_ctx()).await.expect("collect");
+        let whole_admitted = work.as_ref().is_some_and(|w| {
+            let ws = w.whole_snapshot();
+            ws.admitted
+                && ws.ranking_code_visits == 0
+                && ws.tallied_parts == ws.selected_parts
+                && ws.unselected_part_visits == 0
+                && ws.duplicate_part_claims == 0
+        });
         let ranked = work.map_or(0, |work| work.snapshot()[0]);
-        assert_eq!(ranked > 0, entry_level, "{sql}: entry-level heads");
+        assert_eq!(
+            whole_admitted || ranked > 0,
+            entry_level,
+            "{sql}: entry-level heads"
+        );
         let want = collect(reference, ctx.task_ctx()).await.expect("reference");
         assert_eq!(
             concat_batches(&schema, &got).expect("concat"),
@@ -1658,17 +1670,32 @@ async fn q25_heads_rank_entries_before_counting_and_bound_work() {
         let schema = fused.schema();
         let work = Arc::clone(&find_top_k(&fused).expect("fused top-k").spec.head_work);
         let got = collect(fused, ctx.task_ctx()).await.expect("collect");
-        let [segments, domain, counted, _, fallbacks, _] = work.snapshot();
-        assert!(segments > 0, "{sql}: entry-level heads");
-        assert!(
-            counted <= heap_limit * segments,
-            "{sql}: {counted} counted over {segments} passes"
-        );
-        assert!(
-            counted * 10 < domain,
-            "{sql}: {counted} of {domain} counted"
-        );
-        assert_eq!(fallbacks > 0, falls_back, "{sql}: row fallback");
+        let whole = work.whole_snapshot();
+        if whole.admitted {
+            assert_eq!(whole.ranking_code_visits, 0, "{sql}: 0 ranking code visits");
+            assert_eq!(
+                whole.tallied_parts, whole.selected_parts,
+                "{sql}: tally visits only selected parts"
+            );
+            assert_eq!(
+                whole.unselected_part_visits, 0,
+                "{sql}: no unselected visits"
+            );
+            assert_eq!(whole.duplicate_part_claims, 0, "{sql}: no duplicate claims");
+            assert!(whole.entries_ranked > 0, "{sql}: ranked entries");
+        } else {
+            let [segments, domain, counted, _, fallbacks, _] = work.snapshot();
+            assert!(segments > 0, "{sql}: entry-level heads");
+            assert!(
+                counted <= heap_limit * segments,
+                "{sql}: {counted} counted over {segments} passes"
+            );
+            assert!(
+                counted * 10 < domain,
+                "{sql}: {counted} of {domain} counted"
+            );
+            assert_eq!(fallbacks > 0, falls_back, "{sql}: row fallback");
+        }
         assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0, "{sql}: leak");
         let want = collect(reference, ctx.task_ctx()).await.expect("reference");
         assert_eq!(

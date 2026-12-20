@@ -122,7 +122,12 @@ impl DeferredDictHeads {
     /// record, the backing replacement, the dictionary values unless the
     /// previous suspension already retains the same values array, and the
     /// drain's resume scratch ([`Self::reserve_bytes`] of `resume`).
-    fn suspension_bytes(&self, column: &VortexColumn, rows: SegmentRows<'_>, resume: usize) -> usize {
+    fn suspension_bytes(
+        &self,
+        column: &VortexColumn,
+        rows: SegmentRows<'_>,
+        resume: usize,
+    ) -> usize {
         let (record, values) = Self::record_bytes(column, rows);
         record
             .saturating_add(self.growth_bytes())
@@ -140,7 +145,9 @@ impl DeferredDictHeads {
     /// doubled head window of `heap_limit`, and one id per row plus a slot
     /// table of up to `table_bound` entries.
     fn resume_bytes(rows: SegmentRows<'_>, heap_limit: usize, table_bound: usize) -> usize {
-        let window = heap_limit.max(1).saturating_mul(2 * size_of::<(u32, u32)>());
+        let window = heap_limit
+            .max(1)
+            .saturating_mul(2 * size_of::<(u32, u32)>());
         let ids = rows.seg.len.saturating_add(table_bound);
         window.saturating_add(ids.saturating_mul(size_of::<u32>()))
     }
@@ -190,7 +197,9 @@ impl DeferredDictHeads {
         } else {
             0
         };
-        self.charged = self.charged.saturating_sub(seg.bytes.saturating_add(values));
+        self.charged = self
+            .charged
+            .saturating_sub(seg.bytes.saturating_add(values));
     }
 
     /// Drops, without ranking or reading a code, every suspended segment
@@ -445,9 +454,11 @@ impl Phase1SegmentIngestor<'_> {
             .saturating_add(self.deferred.growth_bytes());
         let live = self.live_heap_bytes(rows.extra_scratch_bytes);
         let open_slots = self.spec.heap_limit().saturating_sub(self.heap.len());
-        let fill = open_slots.saturating_mul(size_of::<SortVal>().saturating_add(best.heap_bytes()));
+        let fill =
+            open_slots.saturating_mul(size_of::<SortVal>().saturating_add(best.heap_bytes()));
         let reserve = self.deferred.reserve_bytes(resume.saturating_add(fill));
-        self.tracked.sync(live.saturating_add(added).saturating_add(reserve))?;
+        self.tracked
+            .sync(live.saturating_add(added).saturating_add(reserve))?;
         let key = VortexColumn::Dict {
             codes: codes.clone(),
             codes_validity: codes_validity.clone(),
@@ -459,7 +470,9 @@ impl Phase1SegmentIngestor<'_> {
         let token = shared.unwrap_or_else(|| Arc::new(values_bytes));
         let deferred = &mut *self.deferred;
         if let Some(capacity) = deferred.grown_capacity() {
-            deferred.segments.reserve_exact(capacity - deferred.segments.len());
+            deferred
+                .segments
+                .reserve_exact(capacity - deferred.segments.len());
         }
         deferred.last_values = Some((values.addr(), Arc::downgrade(&token)));
         deferred.segments.push(DeferredDictSegment {
@@ -580,6 +593,36 @@ struct DictHeadWork {
     row_fallbacks: AtomicUsize,
     /// Codes decoded by those row fallbacks.
     fallback_visits: AtomicUsize,
+    /// Snapshot of the most recently completed whole-dictionary execution,
+    /// replaced atomically as a single unit so repeated plan executions never
+    /// mix cumulative counts with single-execution summaries.
+    whole_snapshot: std::sync::Mutex<WholeDictWorkSnapshot>,
+}
+
+/// Snapshot of execution-local whole-dictionary head work counters.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WholeDictWorkSnapshot {
+    /// Whether whole-dictionary heads admitted and ran.
+    admitted: bool,
+    /// Total proven dictionary slices discovered.
+    slices_total: usize,
+    /// Dictionary entries ranked.
+    entries_ranked: usize,
+    /// Row codes visited during ranking.
+    ranking_code_visits: usize,
+    /// Distinct winning `part_id`s selected.
+    selected_parts: usize,
+    /// Parts actually tallied.
+    tallied_parts: usize,
+    /// Row codes visited during tally.
+    tally_code_visits: usize,
+    /// Tallied part visits outside the selected set.
+    unselected_part_visits: usize,
+    /// Duplicate part claims during parallel tally.
+    duplicate_part_claims: usize,
+    /// Output rows materialized after applying `OFFSET` and `LIMIT`.
+    emitted_rows: usize,
 }
 
 #[cfg(test)]
@@ -601,5 +644,22 @@ impl DictHeadWork {
             &self.fallback_visits,
         ]
         .map(|c| c.load(AtomicOrdering::Relaxed))
+    }
+
+    /// Atomically publishes the complete snapshot from one whole-dictionary
+    /// execution.
+    fn publish_whole_snapshot(&self, snapshot: WholeDictWorkSnapshot) {
+        *self
+            .whole_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+    }
+
+    /// Returns the execution-local whole-dictionary head work snapshot.
+    fn whole_snapshot(&self) -> WholeDictWorkSnapshot {
+        *self
+            .whole_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

@@ -412,24 +412,23 @@ async fn reset_1e_lazy_sorted_dictionary() -> Result<(), Box<dyn std::error::Err
     let rows: Vec<String> = (0..4096).map(|r| keys[r * 7 % 300].clone()).collect();
     let table = Arc::new(LazySqlTable::new(rows.iter().cloned().map(Some).collect()).await?);
     let file_cache = table.warehouse.storage().immutable_file_cache().ok_or("file cache")?;
-    let proofs = global_sortedness_proof_runs();
-    for (descending, expansions, renders) in [(false, 1, 0), (false, 0, 301), (false, 0, 1), (true, 0, 12)] {
+    for descending in [false, false, false, true] {
         let dir = if descending { "DESC" } else { "ASC" };
         let sql = format!("SELECT s FROM t ORDER BY s {dir} LIMIT 4 OFFSET 1");
         let builds = file_cache.dict_hot_path_stats().flat_dict_builds;
-        let before = crate::vortex_scan::rendered_front_coded_entries();
         let (plan, got) = run_lazy_sql(&table, &sql).await?;
-        let rendered = crate::vortex_scan::rendered_front_coded_entries() - before;
         let exec = find_top_k(&plan).ok_or("admits VortexTopKScanExec")?;
         assert!(exec.spec.direct_emit_map.is_some(), "{sql}");
         let opts = SortOptions { descending, nulls_first: false };
         let want = reference_window(rows.iter().cloned().map(Some).collect(), 1, 4, opts);
         assert_eq!(got, want, "{sql}");
-        assert_eq!(file_cache.dict_hot_path_stats().flat_dict_builds - builds, expansions, "{sql}");
-        assert_eq!(rendered, renders, "{sql}: rendered entries");
+        let whole = exec.spec.head_work.whole_snapshot();
+        assert!(whole.admitted && whole.ranking_code_visits == 0, "{sql}");
+        assert_eq!(whole.tallied_parts, whole.selected_parts, "{sql}");
+        assert_eq!(whole.unselected_part_visits, 0, "{sql}");
+        assert_eq!(whole.duplicate_part_claims, 0, "{sql}");
+        assert_eq!(file_cache.dict_hot_path_stats().flat_dict_builds - builds, 0, "{sql}");
     }
-    let proofs = global_sortedness_proof_runs() - proofs;
-    assert_eq!(proofs, 2, "one proof each for the expanded and the lazy dictionary");
     Ok(())
 }
 
@@ -1617,10 +1616,16 @@ async fn assert_fused_lane_dispatch(nullable: bool, require_fused: bool) -> Resu
         let sql = format!("SELECT s FROM t WHERE s <> '' ORDER BY s {order} LIMIT 3 OFFSET 1");
         let before = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed);
         let (plan, got) = run_lazy_sql(&table, &sql).await?;
-        assert!(find_top_k(&plan).is_some(), "{sql}: plans the fused Top-K");
+        let exec = find_top_k(&plan).ok_or("plans the fused Top-K")?;
         assert_eq!(got, datafusion_strings(&rows, &sql).await?, "{sql}");
+        let w = exec.spec.head_work.whole_snapshot();
+        let whole_ok = w.admitted
+            && w.ranking_code_visits == 0
+            && w.tallied_parts == w.selected_parts
+            && w.unselected_part_visits == 0
+            && w.duplicate_part_claims == 0;
         let dispatched = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed) > before;
-        assert!(run == 0 || dispatched || !require_fused, "{sql}: takes the fused lane walk");
+        assert!(run == 0 || whole_ok || dispatched || !require_fused, "{sql}: takes whole_dict_heads or fused lane walk");
     }
     Ok(())
 }
@@ -1784,13 +1789,21 @@ fn topk_work_deferred_eligibility_and_disabled_control() -> Result<(), Box<dyn s
                 r
             };
             let _on = crate::diagnostics::enable_work_diagnostics_for_test().await;
-            let (_, on_rows) = run_lazy_sql(&tbl_nn, sql).instrument(tracing::info_span!("req", req_id = 1_u64)).await?;
+            let (nn_plan, on_rows) = run_lazy_sql(&tbl_nn, sql).instrument(tracing::info_span!("req", req_id = 1_u64)).await?;
             assert_eq!(off_rows, on_rows);
+            let nn_whole = find_top_k(&nn_plan).map(|e| e.spec.head_work.whole_snapshot());
             let nn = handle.take_events();
-            assert!(!nn.is_empty() && DiagEventCapture::sum_u64(&nn, "fused_lane_segments") > 0 && DiagEventCapture::sum_u64(&nn, "fused_lane_rows") > 0);
-            let _ = run_lazy_sql(&tbl_null, sql).instrument(tracing::info_span!("req", req_id = 2_u64)).await?;
+            assert!(
+                nn_whole.is_some_and(|w| w.admitted && w.ranking_code_visits == 0 && w.tallied_parts == w.selected_parts && w.unselected_part_visits == 0 && w.duplicate_part_claims == 0)
+                    || (!nn.is_empty() && DiagEventCapture::sum_u64(&nn, "fused_lane_segments") > 0 && DiagEventCapture::sum_u64(&nn, "fused_lane_rows") > 0)
+            );
+            let (nu_plan, _) = run_lazy_sql(&tbl_null, sql).instrument(tracing::info_span!("req", req_id = 2_u64)).await?;
+            let nu_whole = find_top_k(&nu_plan).map(|e| e.spec.head_work.whole_snapshot());
             let nu = handle.take_events();
-            assert!(!nu.is_empty() && DiagEventCapture::sum_u64(&nu, "fused_lane_segments") == 0 && DiagEventCapture::sum_u64(&nu, "fallback_segments") > 0);
+            assert!(
+                nu_whole.is_some_and(|w| w.admitted && w.ranking_code_visits == 0 && w.tallied_parts == w.selected_parts && w.unselected_part_visits == 0 && w.duplicate_part_claims == 0)
+                    || (!nu.is_empty() && DiagEventCapture::sum_u64(&nu, "fused_lane_segments") == 0 && DiagEventCapture::sum_u64(&nu, "fallback_segments") > 0)
+            );
             Ok(())
         })
     })

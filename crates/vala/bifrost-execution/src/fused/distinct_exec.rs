@@ -701,13 +701,17 @@ include!("distinct_exec/scan.rs");
 
 /// One verified full-dictionary-domain slice discovered in a Vortex file's
 /// column layout tree.
-struct FullDictSlice {
+pub(crate) struct FullDictSlice {
     /// Child layout storing the dictionary value table.
-    values_layout: LayoutRef,
+    pub(crate) values_layout: LayoutRef,
+    /// Child layout storing per-row dictionary codes (used by multiplicity tally).
+    pub(crate) codes_layout: LayoutRef,
+    /// Exact number of dictionary entries (`values_layout.row_count()`).
+    pub(crate) values_len: usize,
     /// Total rows covered by this dictionary slice (`codes.row_count()`).
-    row_count: usize,
+    pub(crate) row_count: usize,
     /// Whether `values_layout` is stored front-coded (`DictLayout::is_front_coded`).
-    is_front_coded: bool,
+    pub(crate) is_front_coded: bool,
     /// The front-coded dictionary located by its layout in the inspected
     /// file, through which its resident fingerprint runs are reached; `None`
     /// before inspection, for a dictionary not front-coded, or without a
@@ -722,6 +726,13 @@ pub(crate) struct FullDictValues {
     array: VortexArrayRef,
     /// Layout-located front-coded dictionary of `array`, if any.
     dictionary: Option<crate::vortex_scan::FullDomainDictionary>,
+}
+
+impl FullDictValues {
+    /// Consumes `self`, returning the raw dictionary value array.
+    pub(crate) fn into_array(self) -> VortexArrayRef {
+        self.array
+    }
 }
 
 impl From<&FullDictValues> for FullDictValues {
@@ -772,116 +783,152 @@ impl FullDictFileAdmission {
 /// is a [`DictLayoutTag`] proving `has_all_values_referenced() == true` over a
 /// `Utf8` or `Binary` dictionary value table.
 ///
-/// Returns `false` conservatively if any slice has `all_values_referenced ==
+/// When `res` is `Some`, each slice's backing capacity is pre-admitted via
+/// [`FusedReservation::reserve_list`] before pushing into `out`.
+///
+/// Returns `Ok(false)` conservatively if any slice has `all_values_referenced ==
 /// false`/absent, is flat-encoded, or uses an unrecognized layout wrapper so
 /// the caller falls back to full code scanning without mutating aggregator
 /// state.
-fn collect_field_full_dict_slices(layout: &LayoutRef, out: &mut Vec<FullDictSlice>) -> bool {
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit the
+/// next slice slot before pushing into `out`.
+fn collect_field_full_dict_slices(
+    layout: &LayoutRef,
+    out: &mut Vec<FullDictSlice>,
+    res: Option<&mut FusedReservation>,
+) -> DataFusionResult<bool> {
     let row_count_u64 = layout.row_count();
     if row_count_u64 == 0 {
-        return true;
+        return Ok(true);
     }
     if let Some(dict) = layout.as_opt::<DictLayoutTag>() {
         if !dict.has_all_values_referenced() {
-            return false;
+            return Ok(false);
         }
         let Ok(children) = layout.children() else {
-            return false;
+            return Ok(false);
         };
-        let Some(values_layout) = children.first() else {
-            return false;
+        let (Some(values_layout), Some(codes_layout)) = (children.first(), children.get(1)) else {
+            return Ok(false);
         };
-        if children.len() < 2 || !matches!(values_layout.dtype(), DType::Utf8(_) | DType::Binary(_))
+        if !matches!(values_layout.dtype(), DType::Utf8(_) | DType::Binary(_))
+            || codes_layout.row_count() != row_count_u64
         {
-            return false;
+            return Ok(false);
         }
-        let Ok(row_count) = usize::try_from(row_count_u64) else {
-            return false;
+        let (Ok(values_len), Ok(row_count)) = (
+            usize::try_from(values_layout.row_count()),
+            usize::try_from(row_count_u64),
+        ) else {
+            return Ok(false);
         };
+        if let Some(res) = res {
+            res.reserve_list(out, 1)?;
+        }
         out.push(FullDictSlice {
             values_layout: values_layout.clone(),
+            codes_layout: codes_layout.clone(),
+            values_len,
             row_count,
             is_front_coded: dict.is_front_coded(),
             dictionary: None,
         });
-        return true;
+        return Ok(true);
     }
     if layout.is::<ChunkedLayout>() {
         let Ok(children) = layout.children() else {
-            return false;
+            return Ok(false);
         };
+        let mut res = res;
         for child in children {
-            if child.row_count() > 0 && !collect_field_full_dict_slices(&child, out) {
-                return false;
+            if child.row_count() > 0
+                && !collect_field_full_dict_slices(&child, out, res.as_deref_mut())?
+            {
+                return Ok(false);
             }
         }
-        return true;
+        return Ok(true);
     }
     if layout.is::<ZonedLayoutTag>() {
         let Ok(children) = layout.children() else {
-            return false;
+            return Ok(false);
         };
         let Some(data_child) = children.first() else {
-            return false;
+            return Ok(false);
         };
-        return collect_field_full_dict_slices(data_child, out);
+        return collect_field_full_dict_slices(data_child, out, res);
     }
-    false
+    Ok(false)
 }
 
 /// Walks a file's root layout to locate `col_name` and verify that no ancestor
 /// struct/wrapper is nullable and every row in the file's column is covered by
 /// eligible [`FullDictSlice`]s.
 ///
-/// Returns `false` conservatively whenever ancestor nullability, missing field
-/// metadata, or non-dictionary slices prevent proving complete coverage.
-fn collect_column_full_dict_slices(
+/// When `res` is `Some`, each slice's backing capacity is pre-admitted via
+/// [`FusedReservation::reserve_list`] before pushing into `out`.
+///
+/// Returns `Ok(false)` conservatively whenever ancestor nullability, missing
+/// field metadata, or non-dictionary slices prevent proving complete coverage.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `res` cannot admit the
+/// next slice slot before pushing into `out`.
+pub(crate) fn collect_column_full_dict_slices(
     root: &LayoutRef,
     col_name: &str,
     out: &mut Vec<FullDictSlice>,
-) -> bool {
+    res: Option<&mut FusedReservation>,
+) -> DataFusionResult<bool> {
     if root.row_count() == 0 {
-        return true;
+        return Ok(true);
     }
     if root.dtype().is_nullable() {
-        return false;
+        return Ok(false);
     }
     if root.is::<StructLayoutTag>() {
         let Some(struct_fields) = root.dtype().as_struct_fields_opt() else {
-            return false;
+            return Ok(false);
         };
         let Some(field_idx) = struct_fields.find(col_name) else {
-            return false;
+            return Ok(false);
         };
         let Ok(children) = root.children() else {
-            return false;
+            return Ok(false);
         };
         let Some(field_layout) = children.get(field_idx) else {
-            return false;
+            return Ok(false);
         };
-        return collect_field_full_dict_slices(field_layout, out);
+        return collect_field_full_dict_slices(field_layout, out, res);
     }
     if root.is::<ChunkedLayout>() {
         let Ok(children) = root.children() else {
-            return false;
+            return Ok(false);
         };
+        let mut res = res;
         for child in children {
-            if child.row_count() > 0 && !collect_column_full_dict_slices(&child, col_name, out) {
-                return false;
+            if child.row_count() > 0
+                && !collect_column_full_dict_slices(&child, col_name, out, res.as_deref_mut())?
+            {
+                return Ok(false);
             }
         }
-        return true;
+        return Ok(true);
     }
     if root.is::<ZonedLayoutTag>() {
         let Ok(children) = root.children() else {
-            return false;
+            return Ok(false);
         };
         let Some(data_child) = children.first() else {
-            return false;
+            return Ok(false);
         };
-        return collect_column_full_dict_slices(data_child, col_name, out);
+        return collect_column_full_dict_slices(data_child, col_name, out, res);
     }
-    false
+    Ok(false)
 }
 
 /// Reads the raw dictionary value array for one [`FullDictSlice`] from an
@@ -892,7 +939,7 @@ fn collect_column_full_dict_slices(
 ///
 /// Returns [`DataFusionError::Execution`] on cancellation or
 /// [`DataFusionError::External`] if Vortex layout reading fails.
-async fn read_full_dict_slice_values(
+pub(crate) async fn read_full_dict_slice_values(
     slice: &FullDictSlice,
     col_name: &str,
     segment_source: Arc<dyn vortex::layout::segments::SegmentSource>,
@@ -1005,7 +1052,7 @@ async fn inspect_file_full_dict_slices(
         });
     }
     let mut slices = Vec::new();
-    if !collect_column_full_dict_slices(opened.footer().layout(), col_name, &mut slices) {
+    if !collect_column_full_dict_slices(opened.footer().layout(), col_name, &mut slices, None)? {
         return Ok(InspectedWholeDictFile::Declined);
     }
     for slice in slices.iter_mut().filter(|slice| slice.is_front_coded) {

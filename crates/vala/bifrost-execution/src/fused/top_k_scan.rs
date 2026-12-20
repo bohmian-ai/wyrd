@@ -682,6 +682,18 @@ impl VortexTopKScanExec {
             return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
         };
 
+        if let Some(retained) = whole_dict_heads::try_execute_whole_dict_heads(
+            &spec,
+            &mut schedule,
+            (pool, target_partitions, &worker_cancel),
+            &run_metrics,
+        )
+        .await?
+        {
+            drop(schedule);
+            return Ok(retained);
+        }
+
         let (all_winners, global_res) = execute_phase1_scan(
             &spec,
             &mut schedule,
@@ -1034,6 +1046,9 @@ include!("top_k_scan/gather.rs");
 include!("top_k_scan/scan.rs");
 
 include!("top_k_scan/candidates.rs");
+
+#[path = "top_k_scan/whole_dict_heads.rs"]
+mod whole_dict_heads;
 
 impl Debug for VortexTopKScanExec {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {

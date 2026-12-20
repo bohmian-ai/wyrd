@@ -829,11 +829,15 @@ async fn assert_section_b_nullable_struct_denial(
     .await
     .expect("open nullable struct file");
     let mut out_slices = Vec::new();
-    assert!(!super::collect_column_full_dict_slices(
-        opened_nullable.footer().layout(),
-        "phrase",
-        &mut out_slices
-    ));
+    assert!(
+        !super::collect_column_full_dict_slices(
+            opened_nullable.footer().layout(),
+            "phrase",
+            &mut out_slices,
+            None,
+        )
+        .expect("no reservation error")
+    );
     assert!(out_slices.is_empty());
 }
 

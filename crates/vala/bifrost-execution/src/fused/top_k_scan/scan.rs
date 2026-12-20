@@ -473,8 +473,25 @@ impl Phase1WorkerContext {
             if let (Some(t), Some(w)) = (peel_start, local.work.as_mut()) {
                 TopKWork::add_ns(&mut w.peel_ns, t);
             }
+            if !segs.is_empty()
+                && self
+                    .try_ingest_full_domain_batch(morsel.file_idx, &segs, local)
+                    .await?
+            {
+                if let Some(t) = decode_start {
+                    TopKWork::add_ns(&mut local.decode_ns, t);
+                }
+                continue;
+            }
             for seg in &segs {
                 if seg.len == 0 {
+                    continue;
+                }
+                let cand_start = local.work.as_ref().map(|_| std::time::Instant::now());
+                if self.try_ingest_candidate_filter(worker_slot, morsel.file_idx, seg, local)? {
+                    if let (Some(t), Some(w)) = (cand_start, local.work.as_mut()) {
+                        TopKWork::add_ns(&mut w.ordering_ns, t);
+                    }
                     continue;
                 }
                 let lane = match &self.phase1_scan.row_filter {
@@ -491,6 +508,250 @@ impl Phase1WorkerContext {
             if let Some(t) = decode_start { TopKWork::add_ns(&mut local.decode_ns, t); }
         }
         Ok(())
+    }
+
+    /// Evaluates candidate rows of a single primitive integer/temporal sort key
+    /// against the tightest qualifying threshold before resolving a full verdict
+    /// lane, reusing [`Phase1SegmentIngestor::dispatch_prepared_primary`] to
+    /// check the lifted literal predicate directly on surviving entries.
+    /// Returns `Ok(false)` before mutating worker state when ineligible or when
+    /// optional pre-entry memory admission fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, out-of-range codes, invalid
+    /// UTF-8, tile decode failure, or reservation failure after entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `seg` lacks its trailing row-index column when Phase 2 runs.
+    fn try_ingest_candidate_filter(
+        &self,
+        worker_slot: usize,
+        file_idx: u32,
+        seg: &DecodedSegment,
+        local: &mut Phase1WorkerLocal,
+    ) -> DataFusionResult<bool> {
+        let Some(filter) = &self.phase1_scan.row_filter else { return Ok(false); };
+        let primary_narrow = self.spec.sort_narrow_indices[0];
+        if self.spec.sort_options.len() != 1
+            || filter.seg_col == primary_narrow
+            || !matches!(filter.schema.field(0).data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+        {
+            return Ok(false);
+        }
+        let Some(literal) = LiteralMatch::classify(&filter.expr) else { return Ok(false); };
+        let VortexColumn::Dict { codes, codes_validity, values, compacted: None, offset: code_offset, .. } =
+            &seg.columns[filter.seg_col]
+        else { return Ok(false); };
+        let shared_worst = self.shared_bound.current_worst();
+        if (local.heap.len() < self.spec.heap_limit() || local.heap.peek().is_none()) && shared_worst.is_none() {
+            return Ok(false);
+        }
+        let (array, validity, offset, len) = match &seg.columns[primary_narrow] {
+            VortexColumn::PackedPrimitive { array, validity, offset, len } => (array.clone(), validity, *offset, *len),
+            VortexColumn::Primitive { array, validity, offset, len } => (array.clone().into_array(), validity, *offset, *len),
+            _ => return Ok(false),
+        };
+        let base_live = local.live_bytes();
+        let direct = match DirectDictValues::try_open(values, &mut local.ctx, false, |b| local.tracked.sync(base_live.saturating_add(b))) {
+            Ok(Some(d)) => d,
+            Ok(None) | Err(DataFusionError::ResourcesExhausted(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let pre_base = local.scratch_bytes().saturating_add(direct.mask_bytes());
+        let mut ingestor = Phase1SegmentIngestor {
+            spec: &self.spec, heap: &mut local.heap, heap_bytes: &mut local.heap_bytes, tracked: &mut local.tracked,
+            resolver: &mut local.resolver, deferred: &mut local.deferred, ctx: &mut local.ctx, cancel: Some(&self.worker_cancel),
+        };
+        let (row_indices, row_idx_bytes) = if self.spec.direct_emit_map.is_some() { (None, 0) } else {
+            let col = seg.columns.last().expect("row_index column present");
+            match ingestor.extract_row_indices(col, seg.len, &mut local.row_idx_buf, &mut local.row_idx_valid_buf, pre_base) {
+                Ok(pair) => (Some(pair.0), pair.1),
+                Err(DataFusionError::ResourcesExhausted(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        };
+        let rows = SegmentRows { seg, row_indices, file_idx, selected: None, extra_scratch_bytes: local.primary_tile_scratch.allocated_bytes().saturating_add(row_idx_bytes).saturating_add(direct.mask_bytes()) };
+        let direct_filter = Some(((codes, codes_validity, *code_offset, &direct, &literal), shared_worst.as_ref()));
+        let handled = ingestor.dispatch_prepared_primary(rows, (&array, validity, offset, len), row_idx_bytes.saturating_add(direct.mask_bytes()), &mut local.primary_tile_scratch, self.prepared_tiles_metric.as_ref(), direct_filter)?;
+        drop(direct);
+        if handled {
+            local.segments_scanned = local.segments_scanned.saturating_add(1);
+            local.resolver.retire_span();
+            self.publish_worker_bound(worker_slot, local)?;
+            #[cfg(test)] CANDIDATE_FIRST_SEGMENTS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        Ok(handled)
+    }
+
+    /// Collects the leading `n` eligible code IDs (sorted ascending) for `g`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on decode failure, cancellation, or lane error.
+    async fn select_domain_head_codes(
+        &self,
+        g: &DomainGroup<'_>,
+        n: usize,
+        opts: SortOptions,
+        emptiness: Option<bool>,
+        local: &mut Phase1WorkerLocal,
+    ) -> DataFusionResult<Option<Vec<u32>>> {
+        let dict_len = g.dict.len();
+        if dict_len == 0 { return Ok(Some(Vec::new())); }
+        let range = |s: usize, avail: usize, tracked: &mut FusedReservation, live: usize| -> DataFusionResult<Vec<u32>> {
+            let (lo, hi) = if opts.descending { (s + avail.saturating_sub(n), s + avail) } else { (s, s + avail.min(n)) };
+            let count = hi.saturating_sub(lo);
+            tracked.sync(live.saturating_add(count.saturating_mul(size_of::<u32>())))?;
+            let mut out = Vec::with_capacity(count);
+            out.extend((lo..hi).filter_map(|c| u32::try_from(c).ok()));
+            Ok(out)
+        };
+        let live = local.live_bytes();
+        let codes = match (&self.phase1_scan.row_filter, emptiness) {
+            (None, _) => range(0, dict_len, &mut local.tracked, live)?,
+            (Some(_), Some(sel_empty)) => {
+                let (mut first_empty, decode) = (false, local.resolver.str_slots.new_empty());
+                g.dict.visit_codes(&[0], &mut local.ctx, &decode, |_, e| { first_empty = e.is_some_and(<[u8]>::is_empty); Ok(()) })?;
+                if sel_empty { if first_empty { local.tracked.sync(live.saturating_add(size_of::<u32>()))?; vec![0] } else { Vec::new() } }
+                else { let s = usize::from(first_empty); range(s, dict_len.saturating_sub(s), &mut local.tracked, live)? }
+            }
+            (Some(filter), None) => {
+                let t0 = local.work.as_ref().map(|_| std::time::Instant::now());
+                let lane = filter.resolve_lane(g.first_seg, &mut local.ctx, &self.worker_cancel, local.work.as_mut()).await?;
+                if let (Some(t), Some(w)) = (t0, local.work.as_mut()) { TopKWork::add_ns(&mut w.verdict_ns, t); }
+                let Some(lane) = lane.filter(|l| l.lane.len() == dict_len) else { return Ok(None); };
+                let s = lane.lane.as_slice::<u8>();
+                let cap = n.min(dict_len);
+                local.tracked.sync(live.saturating_add(cap.saturating_mul(size_of::<u32>())))?;
+                let mut chosen = Vec::with_capacity(cap);
+                if opts.descending {
+                    chosen.extend(s.iter().enumerate().rev().filter(|&(_, &v)| v != 0).take(n).filter_map(|(c, _)| u32::try_from(c).ok()));
+                    chosen.reverse();
+                } else {
+                    chosen.extend(s.iter().enumerate().filter(|&(_, &v)| v != 0).take(n).filter_map(|(c, _)| u32::try_from(c).ok()));
+                }
+                chosen
+            }
+        };
+        Ok(Some(codes))
+    }
+
+    /// Direct key-only dictionary-order ingestion across complete proven
+    /// dictionary domains of one scan batch, suspending winning candidates in
+    /// `local.deferred` so coordinator [`PendingDictHeads::drain`] counts
+    /// multiplicity once per surviving global winner and never touches losing
+    /// domains. Returns `Ok(false)` before mutating state if ineligible or if
+    /// optional pre-strategy reservation fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, decode failure, or
+    /// reservation failure after strategy admission.
+    async fn try_ingest_full_domain_batch(
+        &self,
+        file_idx: u32,
+        segs: &[DecodedSegment],
+        local: &mut Phase1WorkerLocal,
+    ) -> DataFusionResult<bool> {
+        if self.phase1_scan.lazy_sort_col.is_none() || self.spec.direct_emit_map.is_none() || self.spec.sort_options.len() != 1 {
+            return Ok(false);
+        }
+        let Some(n) = self.spec.fetch.checked_add(self.spec.skip) else { return Ok(false); };
+        if n == 0 { return Ok(true); }
+        let primary_narrow = self.spec.sort_narrow_indices[0];
+        if let Some(f) = &self.phase1_scan.row_filter
+            && (f.seg_col != primary_narrow || !is_str_or_bin_sort_type(&self.spec.narrow_types[primary_narrow]))
+        {
+            return Ok(false);
+        }
+        let (mut groups, mut non_empty_segs, mut total_rows) = (Vec::<DomainGroup<'_>>::new(), 0_usize, 0_u64);
+        for seg in segs {
+            if seg.len == 0 { continue; }
+            let VortexColumn::Dict { codes, codes_validity, values, compacted: None, offset, .. } = &seg.columns[primary_narrow] else { return Ok(false); };
+            let Some(dict) = crate::vortex_scan::DeferredFrontCoded::detect(values, &local.ctx)
+                .filter(|d| !d.is_view() && local.resolver.has_full_domain(&d.key()))
+            else { return Ok(false); };
+            if self.phase1_scan.row_filter.is_none() && !codes_validity.all_true() { return Ok(false); }
+            let entry = (codes.clone(), codes_validity.clone(), *offset, seg.len);
+            if let Some(g) = groups.iter_mut().find(|g| g.dict.key() == dict.key()) {
+                let g_add = growth_bytes_for(g.segments.len(), g.segments.capacity(), size_of::<DomainCodeSeg>());
+                if g_add > 0 && local.tracked.sync(local.live_bytes().saturating_add(g_add)).is_err() { return Ok(false); }
+                g.segments.push(entry);
+            } else {
+                let g_add = growth_bytes_for(groups.len(), groups.capacity(), size_of::<DomainGroup<'_>>()).saturating_add(size_of::<DomainCodeSeg>());
+                if local.tracked.sync(local.live_bytes().saturating_add(g_add)).is_err() { return Ok(false); }
+                groups.push(DomainGroup { dict, values, first_seg: seg, segments: vec![entry] });
+            }
+            non_empty_segs += 1;
+            total_rows = total_rows.saturating_add(u64::try_from(seg.len).unwrap_or(u64::MAX));
+        }
+        if groups.is_empty() { return Ok(false); }
+        for g in &groups {
+            check_cancelled(Some(&self.worker_cancel))?;
+            if !local.resolver.is_deferred_dict_sorted(&g.dict, &mut local.ctx)? { return Ok(false); }
+        }
+        let (opts, ord_start) = (self.spec.sort_options[0], local.work.as_ref().map(|_| std::time::Instant::now()));
+        let emptiness = self.phase1_scan.row_filter.as_ref().and_then(|f| LiteralMatch::classify(&f.expr).and_then(|m| m.emptiness()));
+        let prep_bytes = groups.len().saturating_mul(size_of::<(DomainGroup<'_>, Vec<u32>)>());
+        if local.tracked.sync(local.live_bytes().saturating_add(prep_bytes)).is_err() { return Ok(false); }
+        let mut prepared = Vec::with_capacity(groups.len());
+        for g in groups {
+            check_cancelled(Some(&self.worker_cancel))?;
+            let codes = match self.select_domain_head_codes(&g, n, opts, emptiness, local).await {
+                Ok(Some(c)) => c,
+                Ok(None) | Err(DataFusionError::ResourcesExhausted(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if !codes.is_empty() { prepared.push((g, codes)); }
+        }
+        let mut admitted_any = false;
+        for (g, head_codes) in prepared {
+            let values_bytes = usize::try_from(g.values.nbytes()).unwrap_or(usize::MAX);
+            let seg_bytes = DeferredDomainRecord::segment_bytes(&g.segments);
+            let pre = values_bytes.saturating_add(seg_bytes).saturating_add(head_codes.len().saturating_mul(size_of::<(u32, SortVal)>()));
+            if let Err(err) = local.tracked.sync(local.live_bytes().saturating_add(pre)) {
+                return if admitted_any { Err(err) } else { Ok(false) };
+            }
+            let best_code = if opts.descending { head_codes[head_codes.len() - 1] } else { head_codes[0] };
+            let (decode, live_k) = (local.resolver.str_slots.new_empty(), local.live_bytes().saturating_add(pre));
+            let (mut best_vec, best_bytes) = decode_ordered_dict_keys(&g.dict, &[best_code], false, (&mut local.ctx, &decode), (&mut local.tracked, live_k))?;
+            let best_key = best_vec.pop().ok_or_else(|| DataFusionError::Internal("missing decoded best key".to_owned()))?.1;
+            let loses_local = local.heap.len() >= n && local.heap.peek().is_some_and(|w| best_key.cmp_with(&w.keys[0], opts) != Ordering::Less);
+            let loses_shared = self.shared_bound.current_worst().is_some_and(|w| best_key.cmp_with(&w, opts) == Ordering::Greater);
+            if loses_local || loses_shared {
+                #[cfg(test)] FULL_DOMAIN_SKIPPED_DOMAINS.fetch_add(1, AtomicOrdering::Relaxed);
+                continue;
+            }
+            let mut entries = Vec::with_capacity(head_codes.len());
+            let rest = if opts.descending { &head_codes[..head_codes.len() - 1] } else { &head_codes[1..] };
+            let decoded = if rest.is_empty() { Vec::new() } else {
+                decode_ordered_dict_keys(&g.dict, rest, opts.descending, (&mut local.ctx, &decode), (&mut local.tracked, live_k.saturating_add(best_bytes)))?.0
+            };
+            entries.push((best_code, best_key));
+            entries.extend(decoded);
+            let bound = (entries.len() >= n).then(|| entries[n - 1].1.clone());
+            let mut ingestor = Phase1SegmentIngestor {
+                spec: &self.spec, heap: &mut local.heap, heap_bytes: &mut local.heap_bytes, tracked: &mut local.tracked,
+                resolver: &mut local.resolver, deferred: &mut local.deferred, ctx: &mut local.ctx, cancel: Some(&self.worker_cancel),
+            };
+            let suspend = ingestor.suspend_full_domain((g.dict, file_idx, g.segments, entries, values_bytes), local.primary_tile_scratch.allocated_bytes().saturating_add(local.selected.capacity()));
+            if let Err(err) = suspend {
+                return if admitted_any { Err(err) } else { Ok(false) };
+            }
+            if let Some(b) = bound { self.shared_bound.tighten(&b); }
+            admitted_any = true;
+        }
+        local.segments_scanned = local.segments_scanned.saturating_add(non_empty_segs);
+        local.resolver.retire_span();
+        if let (Some(t), Some(w)) = (ord_start, local.work.as_mut()) {
+            TopKWork::add_ns(&mut w.ordering_ns, t);
+            w.fused_lane_segments = w.fused_lane_segments.saturating_add(u64::try_from(non_empty_segs).unwrap_or(u64::MAX));
+            w.fused_lane_rows = w.fused_lane_rows.saturating_add(total_rows);
+        }
+        #[cfg(test)] FUSED_LANE_SEGMENTS.fetch_add(non_empty_segs, AtomicOrdering::Relaxed);
+        Ok(true)
     }
 
     /// Ingests one non-empty peeled segment `file_seg.1` of file `file_seg.0`
@@ -1054,6 +1315,12 @@ struct Phase1SegmentIngestor<'a> {
     cancel: Option<&'a CancellationToken>,
 }
 
+/// Optional direct dictionary filter + shared bound for prepared-primitive ingestion.
+type DirectCandidateFilter<'a> = (
+    (&'a DictCodes, &'a Mask, usize, &'a DirectDictValues, &'a LiteralMatch<'a>),
+    Option<&'a SortVal>,
+);
+
 impl Phase1SegmentIngestor<'_> {
     /// Bytes retained by the bounded heap, its backing capacity, the
     /// resolver's dictionary-id scratch, and the suspended dictionary-head
@@ -1204,6 +1471,7 @@ impl Phase1SegmentIngestor<'_> {
         row_idx_buf_bytes: usize,
         tile_scratch: &mut PrimitiveTileScratch<T>,
         prepared_tiles_metric: Option<&datafusion::physical_plan::metrics::Count>,
+        direct_filter: Option<DirectCandidateFilter<'_>>,
     ) -> DataFusionResult<bool> {
         let (array, validity, offset, seg_len) = col;
         let sliced = if offset == 0 && seg_len == array.len() {
@@ -1217,8 +1485,13 @@ impl Phase1SegmentIngestor<'_> {
         let extra_scratch_bytes = size_of::<PrimitiveTileScratch<T>>()
             .saturating_add(row_idx_buf_bytes)
             .saturating_add(aux_bytes);
-        self.tracked
-            .sync(self.live_heap_bytes(extra_scratch_bytes))?;
+        if let Err(err) = self.tracked.sync(self.live_heap_bytes(extra_scratch_bytes)) {
+            return if direct_filter.is_some() && matches!(err, DataFusionError::ResourcesExhausted(_)) {
+                Ok(false)
+            } else {
+                Err(err)
+            };
+        }
 
         let Some(prepared) = PreparedPrimitive::<T>::try_new(sliced, &[], self.ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -1239,20 +1512,41 @@ impl Phase1SegmentIngestor<'_> {
                 tile_start = tile_end;
                 continue;
             }
-            let worst_primary = (self.heap.len() >= heap_limit)
+            let local_worst = (self.heap.len() >= heap_limit)
                 .then(|| self.heap.peek().map(|w| &w.keys[0]))
                 .flatten();
+            let shared_worst = direct_filter.and_then(|(_, sw)| sw);
+            let worst_primary = match (local_worst, shared_worst) {
+                (Some(l), Some(s)) if l.cmp_with(s, primary_opts) == Ordering::Less => Some(l),
+                (_, Some(s)) => Some(s),
+                (Some(l), None) => Some(l),
+                (None, None) => None,
+            };
+            let tile_metric = (direct_filter.is_none() || tile_start != 0).then_some(prepared_tiles_metric).flatten();
             let cand_len = filter_prepared_primary_tile(
                 &prepared,
                 validity,
                 (offset, tile_start, tile_end),
                 worst_primary,
                 primary_opts,
-                (tile_scratch, prepared_tiles_metric),
+                (tile_scratch, tile_metric),
                 &mut candidates,
             )?;
+            if let Some(((_, _, _, direct, _), _)) = direct_filter && tile_start == 0 {
+                if cand_len >= direct.len() { return Ok(false); }
+                if let Some(m) = prepared_tiles_metric { m.add(1); }
+            }
             for &(local_r_u16, val_opt) in &candidates[..cand_len] {
                 let r = tile_start + usize::from(local_r_u16);
+                if let Some(((codes, codes_validity, code_offset, direct, literal), _)) = direct_filter {
+                    let entry = if !codes_validity.all_true() && !codes_validity.value(code_offset + r) {
+                        None
+                    } else {
+                        direct.entry(codes.read_at(code_offset + r, self.ctx)?)?
+                    };
+                    #[cfg(test)] CANDIDATE_FIRST_CHECKS.fetch_add(1, AtomicOrdering::Relaxed);
+                    if !literal.matches(entry)? { continue; }
+                }
                 let row_idx = tile_rows.row_idx(r);
                 self.consider_primary_row(tile_rows, r, row_idx, val_opt)?;
             }
@@ -1275,64 +1569,17 @@ impl Phase1SegmentIngestor<'_> {
         row_idx_buf_bytes: usize,
         primary_tile_scratch: &mut TopKPrimaryScratch,
         prepared_tiles_metric: Option<&datafusion::physical_plan::metrics::Count>,
+        direct_filter: Option<DirectCandidateFilter<'_>>,
     ) -> DataFusionResult<bool> {
         match primary_tile_scratch {
-            TopKPrimaryScratch::I8(ts) => self.try_ingest_prepared_primary(
-                rows,
-                col,
-                row_idx_buf_bytes,
-                ts,
-                prepared_tiles_metric,
-            ),
-            TopKPrimaryScratch::I16(ts) => self.try_ingest_prepared_primary(
-                rows,
-                col,
-                row_idx_buf_bytes,
-                ts,
-                prepared_tiles_metric,
-            ),
-            TopKPrimaryScratch::I32(ts) => self.try_ingest_prepared_primary(
-                rows,
-                col,
-                row_idx_buf_bytes,
-                ts,
-                prepared_tiles_metric,
-            ),
-            TopKPrimaryScratch::I64(ts) => self.try_ingest_prepared_primary(
-                rows,
-                col,
-                row_idx_buf_bytes,
-                ts,
-                prepared_tiles_metric,
-            ),
-            TopKPrimaryScratch::U8(ts) => self.try_ingest_prepared_primary(
-                rows,
-                col,
-                row_idx_buf_bytes,
-                ts,
-                prepared_tiles_metric,
-            ),
-            TopKPrimaryScratch::U16(ts) => self.try_ingest_prepared_primary(
-                rows,
-                col,
-                row_idx_buf_bytes,
-                ts,
-                prepared_tiles_metric,
-            ),
-            TopKPrimaryScratch::U32(ts) => self.try_ingest_prepared_primary(
-                rows,
-                col,
-                row_idx_buf_bytes,
-                ts,
-                prepared_tiles_metric,
-            ),
-            TopKPrimaryScratch::U64(ts) => self.try_ingest_prepared_primary(
-                rows,
-                col,
-                row_idx_buf_bytes,
-                ts,
-                prepared_tiles_metric,
-            ),
+            TopKPrimaryScratch::I8(ts) => self.try_ingest_prepared_primary(rows, col, row_idx_buf_bytes, ts, prepared_tiles_metric, direct_filter),
+            TopKPrimaryScratch::I16(ts) => self.try_ingest_prepared_primary(rows, col, row_idx_buf_bytes, ts, prepared_tiles_metric, direct_filter),
+            TopKPrimaryScratch::I32(ts) => self.try_ingest_prepared_primary(rows, col, row_idx_buf_bytes, ts, prepared_tiles_metric, direct_filter),
+            TopKPrimaryScratch::I64(ts) => self.try_ingest_prepared_primary(rows, col, row_idx_buf_bytes, ts, prepared_tiles_metric, direct_filter),
+            TopKPrimaryScratch::U8(ts) => self.try_ingest_prepared_primary(rows, col, row_idx_buf_bytes, ts, prepared_tiles_metric, direct_filter),
+            TopKPrimaryScratch::U16(ts) => self.try_ingest_prepared_primary(rows, col, row_idx_buf_bytes, ts, prepared_tiles_metric, direct_filter),
+            TopKPrimaryScratch::U32(ts) => self.try_ingest_prepared_primary(rows, col, row_idx_buf_bytes, ts, prepared_tiles_metric, direct_filter),
+            TopKPrimaryScratch::U64(ts) => self.try_ingest_prepared_primary(rows, col, row_idx_buf_bytes, ts, prepared_tiles_metric, direct_filter),
             TopKPrimaryScratch::None => Ok(false),
         }
     }
@@ -1558,6 +1805,7 @@ impl Phase1SegmentIngestor<'_> {
                 row_idx_buf_bytes,
                 primary_tile_scratch,
                 prepared_tiles_metric,
+                None,
             )?
         {
             return Ok(());

@@ -1872,4 +1872,243 @@ async fn topk_phase2_coalesces_winner_reads_and_reuses_open_files() {
     );
 }
 
+/// Verifies Algorithm A candidate-first primitive ordering: prepopulated
+/// qualifying bound suppresses full verdict lane build on sparse segments,
+/// checks NULL dict / offset / negative predicate semantics, declines
+/// unsupported `ILIKE`, and propagates cancellation with pool settled to 0.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup or execution fails.
+#[tokio::test]
+async fn candidate_first_primitive_sparse_nulls_offsets_and_suppression(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use arrow::array::StringViewArray;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::physical_expr::expressions::{LikeExpr, lit};
+    use vortex::array::arrays::dict::DictArraySlotsExt as _;
+    use vortex::array::arrays::{Dict, DictArray, Primitive, PrimitiveArray, VarBinViewArray};
+    use vortex::array::IntoArray as _;
+
+    let n_rows = 2048_usize;
+    let dict_entries: Vec<Option<String>> = (0..128)
+        .map(|i| match i { 0 => None, 5 => Some("https://google.com/match".to_owned()), _ => Some(format!("https://other-{i:04}.example/path")) }).collect();
+    let event_times: Vec<Option<i64>> = (0..n_rows)
+        .map(|r| match r { 0 | 1 => Some(10), 2 => None, 3 | 4 => Some(50), _ => Some(1_000 + i64::try_from(r).unwrap_or(0)) }).collect();
+    let codes_vec: Vec<Option<u32>> = (0..n_rows)
+        .map(|r| match r { 0 | 2 | 3 => Some(5), 1 => Some(0), 4 => Some(1), _ => Some(u32::try_from(1 + (r % 127)).unwrap_or(1)) }).collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, true), Field::new("url", DataType::Utf8View, true), Field::new("payload", DataType::Int64, false),
+    ]));
+    let prim_arr = PrimitiveArray::from_option_iter(event_times).into_array();
+    let dict_vals = VarBinViewArray::from_iter_nullable_str(dict_entries.iter().map(|s| s.as_deref())).into_array();
+    let dict_arr = DictArray::try_new(PrimitiveArray::from_option_iter(codes_vec).into_array(), dict_vals)?.into_array();
+    let row_ids = PrimitiveArray::from_iter(0..u64::try_from(n_rows)?).into_array();
+    let (offset, seg_len) = (1_usize, n_rows - 1);
+    let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let seed = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![Some(1)])), Arc::new(StringViewArray::from(vec![Some("a")])), Arc::new(Int64Array::from(vec![1_i64]))])?;
+    let (_df, fsc, vs, _) = setup_vortex_scan_fixture(&[seed], None).await;
+    let sort = LexOrdering::new(vec![PhysicalSortExpr::new(Arc::new(Column::new("event_time", 0)), SortOptions { descending: false, nulls_first: false })]).ok_or("sort")?;
+    let exec = VortexTopKScanExec::try_new(sort, 0, 2, fsc, vs, Arc::clone(&schema), None).ok_or("exec")?;
+    let filter_schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8View, true)]));
+    let make_worker = |expr: Arc<dyn PhysicalExpr>, cancel: CancellationToken, p: &Arc<dyn MemoryPool>| {
+        let mut spec = (*exec.spec).clone();
+        spec.narrow_types = vec![DataType::Int64];
+        let verdicts = crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(p);
+        let filter = Phase1RowFilter { expr, schema: Arc::clone(&filter_schema), seg_col: 1, verdicts };
+        let phase1_scan = Arc::new(Phase1ScanHandle { source: spec.phase1_source.clone(), config: spec.phase1_config.clone(), row_filter: Some(filter), lazy_sort_col: None });
+        let shared_bound = Arc::new(SharedTopKBound {
+            primary_opts: spec.sort_options[0], primary_dt: DataType::Int64, primary_nullable: true,
+            heap_limit: spec.heap_limit(), track_cross_worker: false, armed: AtomicBool::new(false),
+            dynamic_filter: None, worst_primary: Mutex::new(None), worker_partials: Mutex::new(None),
+        });
+        Phase1WorkerContext {
+            spec: Arc::new(spec), phase1_scan, object_store: Arc::new(object_store::memory::InMemory::new()),
+            needed_cols: Arc::from([0, 1, 2]), pool: Arc::clone(p), shared_dicts: Arc::new(SharedProbeDictCache::new(p, None, None)),
+            shared_bound, granules_pruned_metric: None, prepared_tiles_metric: None, opened_file_flags: Arc::new(vec![AtomicBool::new(false)]),
+            substrate: TopKSubstrateMetrics { files_opened: Count::new(), scans_built: Count::new(), segments_scanned: Count::new(), bytes_read: Count::new(), scan_schedule_ns: None, decode_ns: None },
+            worker_cancel: cancel,
+        }
+    };
+    let (dict_obj, prim_obj, row_obj) = (dict_arr.as_opt::<Dict>().ok_or("dict")?, prim_arr.as_opt::<Primitive>().ok_or("prim")?, row_ids.as_opt::<Primitive>().ok_or("rows")?);
+    let seg = DecodedSegment {
+        len: seg_len,
+        columns: vec![
+            VortexColumn::Primitive { array: prim_obj.into_owned(), validity: prim_arr.validity()?.execute_mask(n_rows, &mut ctx)?, offset, len: seg_len },
+            VortexColumn::Dict {
+                codes: crate::vortex_engine::vector::DictCodes::Primitive(dict_obj.codes().clone().execute::<PrimitiveArray>(&mut ctx)?),
+                codes_validity: dict_obj.codes().validity()?.execute_mask(n_rows, &mut ctx)?,
+                values: dict_obj.values().clone(), compacted: None, offset, len: seg_len,
+            },
+            VortexColumn::Primitive { array: row_obj.into_owned(), validity: Mask::AllTrue(n_rows), offset, len: seg_len },
+        ],
+    };
+    let wctx = make_worker(Arc::new(LikeExpr::new(false, false, Arc::new(Column::new("url", 0)), lit("%google%"))), CancellationToken::new(), &pool);
+    wctx.shared_bound.tighten(&SortVal::I64(50));
+    let mut local = wctx.init_worker_local(None)?;
+    let worker_base = pool.reserved();
+    let (b_seg, b_chk) = (CANDIDATE_FIRST_SEGMENTS.load(AtomicOrdering::Relaxed), CANDIDATE_FIRST_CHECKS.load(AtomicOrdering::Relaxed));
+    assert!(wctx.try_ingest_candidate_filter(0, 0, &seg, &mut local)?);
+    assert_eq!(CANDIDATE_FIRST_SEGMENTS.load(AtomicOrdering::Relaxed) - b_seg, 1);
+    assert_eq!(CANDIDATE_FIRST_CHECKS.load(AtomicOrdering::Relaxed) - b_chk, 3, "offset=1 skips row 0; rows 1,3,4 have event_time<=50 (row 2 is NULL under NULLS LAST)");
+    assert_eq!(wctx.phase1_scan.row_filter.as_ref().ok_or("filter")?.verdicts.entry_count(), 0, "full verdict lane build suppressed");
+    assert_eq!(local.heap.into_sorted_vec().into_iter().map(|e| e.row_idx).collect::<Vec<_>>(), vec![3]);
+    drop((local.tracked, local.resolver, local.deferred, wctx));
+    assert_eq!(pool.reserved(), 0);
+
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(worker_base));
+    let wctx_t = make_worker(Arc::new(LikeExpr::new(false, false, Arc::new(Column::new("url", 0)), lit("%google%"))), CancellationToken::new(), &tight);
+    wctx_t.shared_bound.tighten(&SortVal::I64(50));
+    let mut local_t = wctx_t.init_worker_local(None)?;
+    assert!(!wctx_t.try_ingest_candidate_filter(0, 0, &seg, &mut local_t)?, "tight pool must decline optional Algorithm A scratch");
+    assert!(local_t.heap.is_empty());
+    drop((local_t, wctx_t));
+    assert_eq!(tight.reserved(), 0);
+
+    let wctx2 = make_worker(Arc::new(LikeExpr::new(false, true, Arc::new(Column::new("url", 0)), lit("%google%"))), CancellationToken::new(), &pool);
+    wctx2.shared_bound.tighten(&SortVal::I64(50));
+    let mut local2 = wctx2.init_worker_local(None)?;
+    assert!(!wctx2.try_ingest_candidate_filter(0, 0, &seg, &mut local2)?);
+    assert!(local2.heap.is_empty());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let wctx3 = make_worker(Arc::new(LikeExpr::new(true, false, Arc::new(Column::new("url", 0)), lit("%google%"))), cancel, &pool);
+    wctx3.shared_bound.tighten(&SortVal::I64(50));
+    let mut local3 = wctx3.init_worker_local(None)?;
+    assert!(wctx3.try_ingest_candidate_filter(0, 0, &seg, &mut local3).is_err());
+    drop((local2, local3, wctx2, wctx3));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Verifies Algorithm A SQL parity against DataFusion across early failing
+/// rows, cross-granule/file equal `event_time` ties, NULL sort values under both
+/// orderings, `NOT LIKE` with NULL dict entries, and late-file winners.
+///
+/// # Errors
+///
+/// Returns an error if fixture writing or SQL execution fails.
+#[tokio::test]
+async fn candidate_first_sql_parity_nulls_ties_and_late_file() -> Result<(), Box<dyn std::error::Error>> {
+    use arrow::array::StringViewArray;
+    use object_store::memory::InMemory;
+    let session = crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, true),
+        Field::new("url", DataType::Utf8View, true),
+        Field::new("p", DataType::Int64, false),
+    ]));
+    for f in 0_usize..2 {
+        let (mut et, mut url, mut p) = (Vec::new(), Vec::new(), Vec::new());
+        for g in 0_usize..4 {
+            for r in 0_usize..64 {
+                let (t, u) = match (f, g, r) {
+                    (0, 0, _) => (Some(i64::try_from(r)?), Some("https://miss.org/")),
+                    (0, 1, 0) => (None, Some("https://google.com/null_t")),
+                    (0, 2, 0..=2) => (Some(200), Some("https://google.com/tie0")),
+                    (0, 2, 3) => (Some(200), None),
+                    (1, 0, 0..=1) => (Some(10), Some("https://google.com/early_f1")),
+                    (1, 2, 0..=2) => (Some(200), Some("https://google.com/tie1")),
+                    _ => (Some(500 + i64::try_from(f * 300 + g * 64 + r)?), Some("https://other.org/")),
+                };
+                et.push(t); url.push(u); p.push(i64::try_from(f * 1000 + g * 64 + r)?);
+            }
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(et)), Arc::new(StringViewArray::from(url)), Arc::new(Int64Array::from(p))])?;
+        write_zoned_vortex_batch(&session, &store, &format!("cf/part-{f}.vortex"), &batch, Some(build_zoned_repartition_strategy(64, false))).await;
+    }
+    let ctx = register_zoned_vortex_table_ctx(session, store, schema, "memory://topk-cf/", "memory://topk-cf/cf/", None);
+    let (want, got, fused) = collect_zoned_baseline_and_fused_topk(&ctx, "SELECT event_time, url, p FROM t WHERE url LIKE '%google%' ORDER BY event_time ASC NULLS LAST LIMIT 5").await;
+    assert!(find_top_k_exec(&fused).is_some());
+    assert_eq!(got.column(0), want.column(0));
+    assert_eq!(got.column(2).as_any().downcast_ref::<Int64Array>().ok_or("p")?.values().as_ref(), &[1000, 1001, 128, 129, 130]);
+
+    for (sql, expect_google) in [
+        ("SELECT event_time, url, p FROM t WHERE url LIKE '%google%' ORDER BY event_time ASC NULLS LAST LIMIT 8", true),
+        ("SELECT event_time, url, p FROM t WHERE url LIKE '%google%' ORDER BY event_time ASC NULLS FIRST LIMIT 5", true),
+        ("SELECT event_time, url, p FROM t WHERE url NOT LIKE '%google%' ORDER BY event_time ASC NULLS LAST LIMIT 6", false),
+        ("SELECT event_time, url, p FROM t WHERE url LIKE '%google%' ORDER BY event_time DESC NULLS LAST LIMIT 5", true),
+    ] {
+        let (want, got, fused) = collect_zoned_baseline_and_fused_topk(&ctx, sql).await;
+        assert!(find_top_k_exec(&fused).is_some(), "{sql}");
+        assert_eq!(got.column(0), want.column(0), "{sql}");
+        let urls = got.column(1).as_any().downcast_ref::<StringViewArray>().ok_or("url")?;
+        for i in 0..urls.len() {
+            assert!(!urls.is_null(i), "{sql}: NULL dict entry must be rejected");
+            assert_eq!(urls.value(i).contains("google"), expect_google, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+/// Real morsel execution on a production-written `Dict<VarBin>` file with a
+/// prepopulated `shared_bound` must dispatch through candidate-first in
+/// `process_morsel` (suppressing full `resolve_lane` verdict construction).
+///
+/// # Errors
+///
+/// Returns an error if writing, planning, or morsel execution fails.
+#[tokio::test]
+async fn candidate_first_process_morsel_suppresses_resolve_lane() -> Result<(), Box<dyn std::error::Error>> {
+    use object_store::memory::InMemory;
+    let (sparse_store, sparse_session) = (
+        Arc::new(InMemory::new()) as Arc<dyn object_store::ObjectStore>,
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current()),
+    );
+    let sparse_schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("url", DataType::Utf8, false),
+        Field::new("p", DataType::Int64, false),
+    ]));
+    let s_n = 2048_usize;
+    let s_et: Vec<i64> = (0..s_n).map(|i| if i == 3 { 10 } else { 1_000 + i64::try_from(i).unwrap_or(0) }).collect();
+    let s_url: Vec<String> = (0..s_n).map(|i| if i == 3 { "https://google.com/hit".to_owned() } else { format!("https://miss-{:03}.example/", i % 64) }).collect();
+    let s_p: Vec<i64> = (0..s_n).map(|i| i64::try_from(i).unwrap_or(0)).collect();
+    let s_batch = RecordBatch::try_new(Arc::clone(&sparse_schema), vec![
+        Arc::new(Int64Array::from(s_et)),
+        Arc::new(StringArray::from(s_url)),
+        Arc::new(Int64Array::from(s_p)),
+    ])?;
+    let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(
+        Vec::new(), &sparse_schema, "cfs/part-0.vortex",
+        crate::vortex::VortexWriterOptions { two_layer_compact: true, ..crate::vortex::VortexWriterOptions::default() },
+    )?;
+    writer.write(&s_batch)?;
+    let s_bytes = bytes::Bytes::from(writer.finish(*crate::test_fixtures::FIXTURE_TENANT, None)?.2);
+    object_store::ObjectStoreExt::put(&*sparse_store, &object_store::path::Path::from("cfs/part-0.vortex"), s_bytes.into()).await?;
+    let s_ctx = register_zoned_vortex_table_ctx(sparse_session, Arc::clone(&sparse_store), sparse_schema, "memory://topk-cfs/", "memory://topk-cfs/cfs/", None);
+    let s_plan = s_ctx.sql("SELECT event_time, url, p FROM t WHERE url LIKE '%google%' ORDER BY event_time ASC LIMIT 2").await?.create_physical_plan().await?;
+    let s_fused = super::super::planner::fuse_vortex_plans(s_plan);
+    let s_exec = find_top_k_exec(&s_fused).ok_or("sparse fused exec")?;
+    let s_pool = Arc::clone(&s_ctx.runtime_env().memory_pool);
+    let (s_scan, s_bound) = build_phase1_scan_and_shared_bound(&s_exec.spec, 1, &CancellationToken::new(), &s_pool);
+    assert!(s_scan.row_filter.is_some(), "url LIKE lifted");
+    s_bound.tighten(&SortVal::I64(50));
+    let s_wctx = Phase1WorkerContext {
+        spec: Arc::clone(&s_exec.spec), phase1_scan: s_scan, object_store: sparse_store,
+        needed_cols: Arc::from([0, 1, 2]), pool: Arc::clone(&s_pool),
+        shared_dicts: Arc::new(SharedProbeDictCache::new(&s_pool, None, None)),
+        shared_bound: s_bound, granules_pruned_metric: None, prepared_tiles_metric: None,
+        opened_file_flags: Arc::new(vec![AtomicBool::new(false)]),
+        substrate: TopKSubstrateMetrics { files_opened: Count::new(), scans_built: Count::new(), segments_scanned: Count::new(), bytes_read: Count::new(), scan_schedule_ns: None, decode_ns: None },
+        worker_cancel: CancellationToken::new(),
+    };
+    let mut s_local = s_wctx.init_worker_local(None)?;
+    let mut s_cursor = crate::vortex_scan::WorkerScanCursor::new(&s_wctx.phase1_scan.source, Arc::clone(&s_wctx.object_store), &s_wctx.phase1_scan.config);
+    let s_file = s_wctx.phase1_scan.config.file_groups[0].files()[0].clone();
+    let s_morsel = TopKMorsel { file_idx: 0, group_idx: 0, file: s_file, granule_count: 1, granule_stats: None, ordered_prunable: false };
+    let b_cf = CANDIDATE_FIRST_SEGMENTS.load(AtomicOrdering::Relaxed);
+    s_wctx.process_morsel(0, s_morsel, &mut s_cursor, &mut s_local).await?;
+    assert!(CANDIDATE_FIRST_SEGMENTS.load(AtomicOrdering::Relaxed) > b_cf, "process_morsel must dispatch candidate-first");
+    assert_eq!(s_wctx.phase1_scan.row_filter.as_ref().ok_or("filter")?.verdicts.entry_count(), 0, "process_morsel suppresses full resolve_lane build");
+    let got_rows: Vec<u64> = s_local.heap.into_sorted_vec().into_iter().map(|e| e.row_idx).collect();
+    assert_eq!(got_rows, vec![3]);
+    s_cursor.release();
+    drop(s_cursor);
+    drop((s_local.tracked, s_local.resolver, s_local.deferred, s_wctx));
+    Ok(())
+}
+
 include!("zoned/ordered_walk.rs");

@@ -1533,53 +1533,60 @@ fn count_dict_heads(
     code_col: (&DictCodes, &Mask, usize, usize),
     dict: (Option<&[u32]>, usize),
     selected: Option<&[bool]>,
-    ctx: &mut ExecutionCtx,
+    ctx: (&mut ExecutionCtx, Option<&CancellationToken>),
     heads: &mut [(u32, u32)],
     table: &[u32],
     classify: (impl Fn(usize) -> bool, impl Fn(usize) -> bool),
 ) -> DataFusionResult<DictHeadCount> {
+    let (ctx, cancel) = ctx;
     let (codes, codes_validity, offset, len) = code_col;
     let (remap, dict_len) = dict;
     let (null_entry, spills) = classify;
     let all_valid = matches!(codes_validity, Mask::AllTrue(_));
-    let (mut nulls, mut spilled) = (0_usize, false);
-    let mut out_of_range = None;
+    let (mut nulls, mut spilled, mut out_of_range) = (0_usize, false, None);
     #[cfg(test)]
     let mut visits = 0_usize;
-    crate::vortex_engine::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
-        #[cfg(test)]
-        {
-            visits += 1;
-        }
-        if selected.is_some_and(|sel| !sel[r]) {
-            return;
-        }
-        if !all_valid && !codes_validity.value(offset + r) {
-            nulls += 1;
-            return;
-        }
-        let id = match remap.map(|map| map.get(code)) {
-            None => code,
-            Some(Some(&cid)) if cid == COMPACT_NULL_ID => {
+    let mut done = 0_usize;
+    while done < len {
+        check_cancelled(cancel)?;
+        let step = (len - done).min(CANCEL_POLL_ROW_MASK + 1);
+        crate::vortex_engine::vector::visit_dict_codes(codes, offset + done, step, ctx, |r, code| {
+            let r = done + r;
+            #[cfg(test)]
+            {
+                visits += 1;
+            }
+            if selected.is_some_and(|sel| !sel[r]) {
+                return;
+            }
+            if !all_valid && !codes_validity.value(offset + r) {
                 nulls += 1;
                 return;
             }
-            Some(Some(&cid)) => cid as usize,
-            Some(None) => {
-                out_of_range = Some(code);
-                return;
+            let id = match remap.map(|map| map.get(code)) {
+                None => code,
+                Some(Some(&cid)) if cid == COMPACT_NULL_ID => {
+                    nulls += 1;
+                    return;
+                }
+                Some(Some(&cid)) => cid as usize,
+                Some(None) => {
+                    out_of_range = Some(code);
+                    return;
+                }
+            };
+            if id >= dict_len {
+                out_of_range = Some(id);
+            } else if let Some(slot) = head_slot(heads, table, id) {
+                heads[slot].1 = heads[slot].1.saturating_add(1);
+            } else if null_entry(id) {
+                nulls += 1;
+            } else {
+                spilled = spilled || spills(id);
             }
-        };
-        if id >= dict_len {
-            out_of_range = Some(id);
-        } else if let Some(slot) = head_slot(heads, table, id) {
-            heads[slot].1 = heads[slot].1.saturating_add(1);
-        } else if null_entry(id) {
-            nulls += 1;
-        } else {
-            spilled = spilled || spills(id);
-        }
-    })?;
+        })?;
+        done += step;
+    }
     match out_of_range {
         Some(code) => Err(DataFusionError::Execution(format!(
             "dictionary code {code} out of range for {dict_len}-entry dictionary"
@@ -1957,26 +1964,15 @@ impl Phase1SegmentIngestor<'_> {
             ascending.reverse();
         }
         let live = self.live_heap_bytes(rows.extra_scratch_bytes);
-        let (tracked, mut key_bytes) = (&mut *self.tracked, 0_usize);
-        let mut keys = Vec::with_capacity(ascending.len());
         let decode = self.resolver.str_slots.new_empty();
-        dict.visit_codes(&ascending, self.ctx, &decode, |_, entry| {
-            let bytes = entry.ok_or_else(|| {
-                DataFusionError::Internal("sorted front-coded dictionary holds a NULL".to_owned())
-            })?;
-            key_bytes = key_bytes.saturating_add(bytes.len());
-            tracked.sync(live.saturating_add(key_bytes))?;
-            keys.push(SortVal::Bytes(bytes.to_vec()));
-            Ok(())
-        })?;
-        if opts.descending {
-            keys.reverse();
-        }
+        let (decoded, key_bytes) = decode_ordered_dict_keys(
+            dict, &ascending, opts.descending, (self.ctx, &decode), (&mut *self.tracked, live),
+        )?;
         let rows = rows.with_extra_scratch(rows.extra_scratch_bytes.saturating_add(key_bytes));
         if opts.nulls_first {
             self.admit_key_copies(rows, (u64::MAX, &SortVal::Null), nulls)?;
         }
-        for (&(code, count), key) in heads.iter().zip(&keys) {
+        for (&(code, count), (_, key)) in heads.iter().zip(&decoded) {
             if !self.admit_key_copies(rows, (u64::from(code), key), count as usize)? {
                 break;
             }
@@ -2260,7 +2256,7 @@ impl Phase1SegmentIngestor<'_> {
             code_col.0,
             (code_col.1, dict_len),
             rows.selected,
-            self.ctx,
+            (self.ctx, self.cancel),
             heads,
             table,
             (

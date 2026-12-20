@@ -210,6 +210,7 @@ fn build_register_tile_test_plan() -> (EngineAggPlan, Vec<AggKind>) {
         SlotKind::MinCode,
     ];
     let plan = EngineAggPlan {
+        packed_str_null_bit: None,
         str_rep_slot_idx: Some(5),
         agg_slot_indices: vec![0, 1, 2, 3, 4],
         record: RecordDesc::try_new(5, 5, &slots, Some(0), true).expect("desc"),
@@ -249,12 +250,9 @@ fn build_register_tile_test_plan() -> (EngineAggPlan, Vec<AggKind>) {
 ///
 /// Panics if `fixed` is not a valid fixed-key schema within 128 bits.
 pub(in super::super) fn dict_count_plan(fixed: &[(usize, DataType, bool)]) -> EngineAggPlan {
-    use crate::vortex_engine::engine_exec::FingerprintKeys;
     use crate::vortex_engine::key_layout::FixedPlusStrOutputSlot as Slot;
     use crate::vortex_engine::key_layout::{FixedKeySchema, FixedPlusStrSchema, StrKeySchema};
     let fixed_schema = FixedKeySchema::try_new(fixed, 128, false).expect("fixed");
-    let fixed_words = if fixed_schema.total_bits <= 64 { 1 } else { 2 };
-    let kw = fixed_words + 3;
     let str_col = StrKeySchema {
         proj_col: fixed.len(),
         data_type: DataType::Utf8,
@@ -266,21 +264,17 @@ pub(in super::super) fn dict_count_plan(fixed: &[(usize, DataType, bool)]) -> En
         str_col,
         output_order: output_order.collect(),
     });
-    let slots = [SlotKind::Count, SlotKind::MinCode];
-    EngineAggPlan {
-        layout,
-        fp_keys: FingerprintKeys::process(),
-        fixed_words,
-        str_proj_col: Some(fixed.len()),
-        str_rep_slot_idx: Some(1),
-        agg_slot_indices: vec![0],
-        record: RecordDesc::try_new(kw, kw, &slots, Some(0), false).expect("desc"),
-    }
+    let spec = VortexAggregateSpec {
+        aggs: vec![AggKind::CountStar],
+        ..test_agg_spec(&[], vec![], layout, (vec![], 1))
+    };
+    EngineAggPlan::try_compile(&spec).expect("compile dict_count_plan")
 }
 
-/// `COUNT(*)` plus a string representative compiles to the compact record the stack kernel and
-/// fused probe expect (`7` words over a two-word fixed key, `6` over one) with no validity word,
-/// while `SUM`, `AVG`, `MIN`, and `MAX` riders keep validity.
+/// `COUNT(*)` plus a string representative packs string nullability into bit
+/// `63` of the last fixed word when room exists (`5` words narrow, `6` wide),
+/// keeps explicit nullability for exact `64`/`128`-bit keys, and keeps validity
+/// when `SUM`, `AVG`, `MIN`, or `MAX` riders are present.
 ///
 /// # Panics
 /// Panics if a plan fails to compile or an assertion does not hold.
@@ -292,14 +286,21 @@ fn count_rep_plans_compile_compact_and_riders_keep_validity() {
     };
     let compile = |spec| EngineAggPlan::try_compile(&spec).expect("compile").record;
     let wide = [(0, DataType::Int64, false), (1, DataType::Int16, false)];
-    let narrow = [(0, DataType::Int64, false)];
-    for (fixed, words) in [
-        (&wide[..], 7),
-        (&narrow[..], 6),
-        (&[(0, DataType::Int16, false)], 6),
+    let narrow_exact = [(0, DataType::Int64, false)];
+    let wide_exact = [(0, DataType::Int64, false), (1, DataType::Int64, false)];
+    for (fixed, key_words, words) in [
+        (&wide[..], 4, 6),
+        (&narrow_exact[..], 4, 6),
+        (&wide_exact[..], 5, 7),
+        (&[(0, DataType::Int16, false)], 3, 5),
+        (&[(0, DataType::Int32, true)], 3, 5),
+        (&[(0, DataType::Int64, true)], 4, 6),
     ] {
         let record = compile(spec(fixed, vec![AggKind::CountStar]));
-        assert_eq!((record.words(), record.validity), (words, None));
+        assert_eq!(
+            (record.key_words, record.words(), record.validity),
+            (key_words, words, None)
+        );
         assert_eq!(
             record,
             dict_count_plan(fixed).record,
@@ -331,7 +332,7 @@ fn count_rep_plans_compile_compact_and_riders_keep_validity() {
         },
     ];
     for rider in riders {
-        let record = compile(spec(&narrow, vec![AggKind::CountStar, rider]));
+        let record = compile(spec(&narrow_exact, vec![AggKind::CountStar, rider]));
         assert!(record.validity.is_some(), "{:?}", record.slots);
     }
 }
@@ -609,6 +610,7 @@ pub(in super::super) fn build_numeric_tile_test_plan() -> (EngineAggPlan, Vec<Ag
         layout: KeyLayout::FixedU64(schema),
         fp_keys: FingerprintKeys::process(),
         fixed_words: 1,
+        packed_str_null_bit: None,
         str_proj_col: None,
         str_rep_slot_idx: None,
         agg_slot_indices: vec![0, 1, 2, 3, 4],
@@ -1576,4 +1578,385 @@ fn estimate_groups_caps_quarter_rows_by_fixed_key_domain() {
         estimate_groups(&fixed(&[(0, DataType::Int32, false)]), 40),
         16
     );
+}
+
+/// Checks `EngineAggPlan::try_compile` packing eligibility, exact `64`/`128`-bit
+/// and non-int/null-side/3-col/`Count(col)` negative controls, and bit-63 tag
+/// hygiene (dirty reuse, high occupied bit `62`, valid `[0, 0]` fp vs `NULL`).
+///
+/// # Panics
+/// Panics if any compiled layout or string-image invariant fails.
+#[test]
+fn packed_str_null_eligibility_and_image_invariants() {
+    use crate::vortex_engine::key_layout::{FixedKeySchema, FixedPlusStrSchema, StrKeySchema};
+    use DataType::{Boolean, Float64, Int8, Int16, Int32, Int64, Utf8};
+    type S = (usize, DataType, bool);
+    let elig: &[(&[S], usize, usize)] = &[
+        (&[(0, Int8, false)], 1, 5),
+        (&[(0, Int32, true)], 1, 5),
+        (&[(0, Int64, true)], 2, 6),
+        (&[(0, Int64, false), (1, Int16, false)], 2, 6),
+        (&[(0, Int64, false), (1, Int32, true)], 2, 6),
+    ];
+    for &(cols, fw, rw) in elig {
+        let p = dict_count_plan(cols);
+        assert_eq!(
+            (p.fixed_words, p.string_key_words(), p.record.words()),
+            (fw, 2, rw)
+        );
+        let (tw, hi, mut r) = (fw - 1, (1_u64 << 62) | 0x1234, vec![u64::MAX; rw]);
+        r[tw] = hi | (1_u64 << 63);
+        p.write_string_image(&mut r, [0, 0], false);
+        assert!(!p.string_is_null(&r) && r[tw] == hi && r[fw..fw + 2] == [0, 0]);
+        p.write_string_image(&mut r, [9, 8], true);
+        assert!(p.string_is_null(&r) && r[tw] == hi | (1_u64 << 63) && r[fw..fw + 2] == [0, 0]);
+        p.write_string_image(&mut r, [11, 22], false);
+        assert!(!p.string_is_null(&r) && r[tw] == hi && r[fw..fw + 2] == [11, 22]);
+    }
+    let e64 = dict_count_plan(&[(0, Int64, false)]);
+    let mut r64 = [u64::MAX, 0, 0, 0, 1, 0];
+    e64.write_string_image(&mut r64, [0, 0], false);
+    assert_eq!(
+        (e64.string_key_words(), e64.string_is_null(&r64), r64[0]),
+        (3, false, u64::MAX)
+    );
+    e64.write_string_image(&mut r64, [9, 9], true);
+    assert!(e64.string_is_null(&r64) && r64[0] == u64::MAX && r64[1..3] == [0, 0]);
+    let e128 = dict_count_plan(&[(0, Int64, false), (1, Int64, false)]);
+    assert_eq!((e128.string_key_words(), e128.record.words()), (3, 7));
+    let raw = |fs: FixedKeySchema, aggs| {
+        let str_col = StrKeySchema {
+            proj_col: fs.cols.len(),
+            data_type: Utf8,
+            nullable: true,
+        };
+        let layout = KeyLayout::FixedPlusStr(FixedPlusStrSchema {
+            fixed_schema: fs,
+            str_col,
+            output_order: vec![],
+        });
+        let spec = VortexAggregateSpec {
+            aggs,
+            ..test_agg_spec(&[], vec![], layout, (vec![], 1))
+        };
+        EngineAggPlan::try_compile(&spec)
+            .expect("compile")
+            .string_key_words()
+    };
+    let (ns, f64k, bk) = (
+        [(0, Int64, true)],
+        [(0, Float64, false)],
+        [(0, Boolean, false)],
+    );
+    let c3 = [(0, Int16, false), (1, Int16, false), (2, Int16, false)];
+    for (fs, cap, nside) in [
+        (&ns[..], 64, true),
+        (&f64k[..], 128, false),
+        (&bk[..], 128, false),
+        (&c3[..], 128, false),
+    ] {
+        assert_eq!(
+            raw(
+                FixedKeySchema::try_new(fs, cap, nside).expect("fs"),
+                vec![AggKind::CountStar]
+            ),
+            3
+        );
+    }
+    let cnt = AggKind::Count {
+        proj_col: 0,
+        input_type: Int32,
+    };
+    assert_eq!(
+        raw(
+            FixedKeySchema::try_new(&[(0, Int32, false)], 128, false).expect("i32"),
+            vec![cnt]
+        ),
+        3
+    );
+}
+
+/// Packed narrow (`3x5`) and wide (`4x6`) keep valid `[0, 0]` fp distinct from
+/// `NULL` through `OwnerFold` (via `visit_owned_recs`), cancel cleanly, and
+/// refuse a tight pool via `WorkerLaunchCtx::open_t1_runtime`.
+///
+/// # Panics
+/// Panics if grouping, cancellation, or `T1` refusal differs.
+#[test]
+fn packed_zero_fp_vs_null_alternating_carry_cancel_and_refusal() {
+    use crate::engine::owner::{InMemoryPartitionInput, fold_one_round_with_recovery};
+    use crate::engine::region::{GroupKeyKind, OwnerPlan, ResultForm};
+    use crate::engine::{FoldDesc, MINCODE_NONE};
+    use crate::resources::memory::RegionDepot;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    for (col, hi) in [
+        ((0, DataType::Int32, true), (1_u64 << 62) | 7),
+        ((0, DataType::Int64, true), (1_u64 << 62) | 9),
+    ] {
+        let plan = dict_count_plan(&[col]);
+        let (rw, kw) = (plan.record.words(), plan.record.key_words);
+        let mut flat = Vec::with_capacity(4 * rw);
+        for (is_null, rep) in [
+            (false, 10_u64),
+            (true, MINCODE_NONE),
+            (false, 5),
+            (true, MINCODE_NONE),
+        ] {
+            let mut rec = vec![u64::MAX; rw];
+            rec[0] = if plan.fixed_words == 1 { hi } else { 42 };
+            if plan.fixed_words == 2 {
+                rec[1] = hi;
+            }
+            plan.write_string_image(&mut rec, [0, 0], is_null);
+            (rec[kw], rec[kw + 1]) = (1, rep);
+            flat.extend_from_slice(&rec);
+        }
+        let op = OwnerPlan {
+            fold: FoldDesc::ordinary(plan.record.clone()),
+            group_key: GroupKeyKind::Composite,
+            groups: 0,
+            rows: Some(4),
+            pbits: 0,
+            result: ResultForm::Runs,
+            dense: None,
+            owners: 1,
+            table_cap_override: None,
+            key_cmp: None,
+        };
+        let mut inp = InMemoryPartitionInput::new(rw);
+        inp.push_block(0, flat);
+        let (mut groups, cancel) = (Vec::new(), CancellationToken::new());
+        fold_one_round_with_recovery("packed_fp", &op, &inp, &[0], &pool, &cancel, |out| {
+            super::super::visit_owned_recs(&out, ResultForm::Runs, rw, &cancel, |r| {
+                groups.push((plan.string_is_null(r), r[kw], r[kw + 1]));
+                Ok(())
+            })
+        })
+        .expect("fold");
+        groups.sort_unstable();
+        assert_eq!(groups, vec![(false, 2, 5), (true, 2, MINCODE_NONE)]);
+        cancel.cancel();
+        assert!(
+            fold_one_round_with_recovery("cancel", &op, &inp, &[0], &pool, &cancel, |_| Ok(()))
+                .is_err()
+        );
+        let spec = Arc::new(test_agg_spec(&[], vec![], plan.layout, (vec![0, 1], 1)));
+        let mut phase = T1Plan::plan_phase(
+            &plan.record,
+            100_000,
+            10_000,
+            1,
+            1 << 26,
+            MachineFacts::reference(),
+        )
+        .expect("phase");
+        phase.fit_open_bytes(&plan.record, super::t1_open_floor_bytes(&spec));
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let ctx = launch_ctx(&spec, phase, &tight);
+        let (pco, wctx, mut worker) = ctx.open_light_state();
+        let hog = MemoryConsumer::new("hog").register(&tight);
+        hog.try_grow(
+            (64 << 20) - tight.reserved() - (RegionDepot::region_bytes(phase.min_open_bytes) - 1),
+        )
+        .expect("hog");
+        assert!(matches!(
+            ctx.open_t1_runtime(1_024, &mut worker),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        drop((hog, worker, wctx, pco));
+        assert_eq!(tight.reserved(), 0);
+    }
+}
+
+/// Collects sorted typed `(fixed_keys, Option<String>, count)` rows from
+/// `batches`, keeping SQL `NULL` and `""` distinct without string formatting.
+fn collect_typed_rows(
+    batches: &[arrow::record_batch::RecordBatch],
+    nf: usize,
+) -> Vec<(Vec<Option<i64>>, Option<String>, i64)> {
+    use arrow::array::{Array, Int32Array, Int64Array, StringArray};
+    let mut rows = Vec::new();
+    for b in batches {
+        let s = b
+            .column(nf)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        let c = b
+            .column(nf + 1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt");
+        for r in 0..b.num_rows() {
+            let f = (0..nf)
+                .map(|i| {
+                    let a = b.column(i);
+                    let i32v = |x: &dyn Array| {
+                        i64::from(
+                            x.as_any()
+                                .downcast_ref::<Int32Array>()
+                                .expect("i32")
+                                .value(r),
+                        )
+                    };
+                    (!a.is_null(r)).then(|| {
+                        a.as_any()
+                            .downcast_ref::<Int64Array>()
+                            .map_or_else(|| i32v(a.as_ref()), |x| x.value(r))
+                    })
+                })
+                .collect();
+            rows.push((
+                f,
+                (!s.is_null(r)).then(|| s.value(r).to_owned()),
+                c.value(r),
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// Writes two 8-row Vortex files with reordered dictionaries, independent
+/// fixed/string NULLs, `""`, and `i64::MIN` high-bit keys, returning a table context.
+///
+/// # Errors
+/// Returns Vortex encoding, object-store, or DataFusion registration errors.
+async fn packed_parts_ctx() -> DataFusionResult<datafusion::prelude::SessionContext> {
+    use arrow::datatypes::{Field, Schema};
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use object_store::ObjectStoreExt as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray as P, StructArray, VarBinViewArray};
+    use vortex::file::WriteOptionsSessionExt as _;
+    let (store, session) = (
+        Arc::new(object_store::memory::InMemory::new()),
+        crate::vortex_scan::oracle_vortex_session(),
+    );
+    let ext = |e: Box<dyn std::error::Error + Send + Sync>| DataFusionError::External(e);
+    for p in 0..2_usize {
+        let vals = [["beta", "", "alpha"], ["alpha", "beta", ""]][p];
+        let off = u32::try_from(p).expect("p");
+        let codes = (0..8_u32).map(|i| ((i + off) % 4 != 0).then(|| (i + off) % 3));
+        let dict = DictArray::try_new(
+            P::from_option_iter(codes).into_array(),
+            VarBinViewArray::from_iter_str(vals).into_array(),
+        )
+        .map_err(|e| ext(e.into()))?
+        .into_array();
+        let kn = P::from_option_iter([
+            None,
+            None,
+            None,
+            Some(1_i32),
+            Some(1),
+            Some(i32::MIN),
+            Some(i32::MIN),
+            Some(i32::MAX),
+        ]);
+        let kw = P::from_option_iter([
+            None,
+            None,
+            None,
+            Some(i64::MIN),
+            Some(i64::MIN),
+            Some(i64::MAX),
+            Some(0),
+            Some(0),
+        ]);
+        let k64 = P::from_iter([i64::MIN, i64::MIN, i64::MIN, 0, 0, i64::MAX, -1, -1]);
+        let k64b = P::from_iter([i64::MIN, i64::MIN, i64::MIN, i64::MIN, i64::MIN, 1, 2, 2]);
+        let cols = vec![
+            kn.into_array(),
+            kw.into_array(),
+            k64.into_array(),
+            k64b.into_array(),
+            dict,
+        ];
+        let v = vortex::array::validity::Validity::NonNullable;
+        let st = StructArray::try_new(["kn", "kw", "k64", "k64b", "s"].into(), cols, 8, v)
+            .map_err(|e| ext(e.into()))?
+            .into_array();
+        let mut buf = Vec::new();
+        session
+            .write_options()
+            .write(&mut buf, st.to_array_stream())
+            .await
+            .map_err(|e| ext(e.into()))?;
+        let path = object_store::path::Path::from(format!("parts/p{p}.vortex"));
+        store.put(&path, bytes::Bytes::from(buf).into()).await?;
+    }
+    let rt = datafusion::execution::runtime_env::RuntimeEnvBuilder::new().build_arc()?;
+    let url = url::Url::parse("memory://m1/").map_err(|e| ext(e.into()))?;
+    rt.register_object_store(&url, store);
+    let ctx =
+        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
+    let f = |name: &str, dt, n| Field::new(name, dt, n);
+    let schema = Arc::new(Schema::new(vec![
+        f("kn", DataType::Int32, true),
+        f("kw", DataType::Int64, true),
+        f("k64", DataType::Int64, false),
+        f("k64b", DataType::Int64, false),
+        f("s", DataType::Utf8, true),
+    ]));
+    let opts = ListingOptions::new(Arc::new(vortex_datafusion::VortexFormat::new(session)))
+        .with_file_extension(".vortex");
+    ctx.register_table(
+        "t",
+        Arc::new(ListingTable::try_new(
+            ListingTableConfig::new(ListingTableUrl::parse("memory://m1/parts/")?)
+                .with_listing_options(opts)
+                .with_schema(schema),
+        )?),
+    )?;
+    Ok(ctx)
+}
+
+/// Fused `VortexAggregateExec` parity across two Vortex files for packed
+/// `3x5`, packed `4x6`, exact 64-bit (`i64::MIN`), and exact 128-bit keys.
+///
+/// # Errors
+/// Returns fixture, planning, or execution errors.
+///
+/// # Panics
+/// Panics if fused execution falls back or typed rows differ from DataFusion.
+#[tokio::test]
+async fn packed_and_exact_width_fixed_plus_str_match_datafusion_across_parts()
+-> DataFusionResult<()> {
+    use datafusion::physical_plan::{collect, displayable};
+    let ctx = packed_parts_ctx().await?;
+    for (sql, nf) in [
+        ("SELECT kn, s, COUNT(*) AS c FROM t GROUP BY kn, s", 1),
+        ("SELECT kw, s, COUNT(*) AS c FROM t GROUP BY kw, s", 1),
+        ("SELECT k64, s, COUNT(*) AS c FROM t GROUP BY k64, s", 1),
+        (
+            "SELECT k64, k64b, s, COUNT(*) AS c FROM t GROUP BY k64, k64b, s",
+            2,
+        ),
+    ] {
+        let fused =
+            crate::fused::fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
+        assert!(
+            displayable(fused.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("VortexAggregateExec"),
+            "{sql}"
+        );
+        let got = collect_typed_rows(&collect(fused, ctx.task_ctx()).await?, nf);
+        let want = collect_typed_rows(
+            &collect(
+                ctx.sql(sql).await?.create_physical_plan().await?,
+                ctx.task_ctx(),
+            )
+            .await?,
+            nf,
+        );
+        assert_eq!(got, want, "{sql}");
+    }
+    Ok(())
 }

@@ -161,6 +161,24 @@ fn is_multi_key_front_light_eligible(spec: &VortexAggregateSpec) -> bool {
     total_words <= 64
 }
 
+/// Returns `true` when `dt` stores raw two's-complement or unsigned integer bits directly.
+const fn is_plain_int_key_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Date32
+            | DataType::Date64
+            | DataType::Timestamp(_, _)
+    )
+}
+
 /// Compiled `oracle/engine/` descriptors for one [`VortexAggregateSpec`].
 pub(crate) struct EngineAggPlan {
     /// Logical key layout from [`VortexAggregateSpec`].
@@ -169,6 +187,10 @@ pub(crate) struct EngineAggPlan {
     pub(crate) fp_keys: FingerprintKeys,
     /// Number of `u64` words occupied by packed fixed key columns (and nullable side flag).
     pub(crate) fixed_words: usize,
+    /// Bit position inside `record[fixed_words - 1]` storing string nullability
+    /// when a `FixedPlusStr` `COUNT(*)` key packs its string-null flag into an
+    /// unused high fixed-key bit; `None` keeps an explicit string-null word.
+    packed_str_null_bit: Option<u8>,
     /// Needed-column projection index of the string key column, when present.
     pub(crate) str_proj_col: Option<usize>,
     /// Slot index holding `SlotKind::MinCode` for the string key representative.
@@ -181,6 +203,13 @@ pub(crate) struct EngineAggPlan {
 
 impl EngineAggPlan {
     /// Compiles `spec` into validated `oracle/engine/` descriptors.
+    ///
+    /// For `KeyLayout::FixedPlusStr` with a single `AggKind::CountStar`, one
+    /// or two plain-integer fixed columns, no `single_col_null_side`, no
+    /// validity word, and `total_bits` in `1..=63` or `65..=127`, bit `63` of
+    /// the last fixed key word carries string nullability so the record drops
+    /// the separate string-null word (`5` words narrow, `6` words wide). Exact
+    /// `64`-bit and `128`-bit keys retain the explicit string-null word.
     ///
     /// # Errors
     ///
@@ -212,7 +241,6 @@ impl EngineAggPlan {
             KeyLayout::FixedPlusStr(s) => Some(s.str_col.proj_col),
             _ => None,
         };
-        let key_words = fixed_words + if str_proj_col.is_some() { 3 } else { 0 };
 
         let mut slots = Vec::with_capacity(spec.aggs.len() + usize::from(str_proj_col.is_some()));
         let mut agg_slot_indices = Vec::with_capacity(spec.aggs.len());
@@ -233,6 +261,28 @@ impl EngineAggPlan {
         let has_validity = slots
             .iter()
             .any(|s| !matches!(s, SlotKind::Count | SlotKind::MinCode));
+        let packed_str_null_bit = match (&spec.layout, spec.aggs.as_slice()) {
+            (KeyLayout::FixedPlusStr(s), [AggKind::CountStar])
+                if !has_validity
+                    && !s.fixed_schema.single_col_null_side
+                    && (1..=2).contains(&s.fixed_schema.cols.len())
+                    && s.fixed_schema
+                        .cols
+                        .iter()
+                        .all(|c| is_plain_int_key_type(&c.data_type))
+                    && matches!(s.fixed_schema.total_bits, 1..=63 | 65..=127)
+                    && matches!(slots.as_slice(), [SlotKind::Count, SlotKind::MinCode]) =>
+            {
+                Some(63)
+            }
+            _ => None,
+        };
+        let str_key_words = match (str_proj_col.is_some(), packed_str_null_bit.is_some()) {
+            (false, _) => 0,
+            (true, true) => 2,
+            (true, false) => 3,
+        };
+        let key_words = fixed_words + str_key_words;
         let record =
             RecordDesc::try_new(key_words, key_words, &slots, sentinel_slot, has_validity)?;
 
@@ -240,11 +290,66 @@ impl EngineAggPlan {
             layout: spec.layout.clone(),
             fp_keys: FingerprintKeys::process(),
             fixed_words,
+            packed_str_null_bit,
             str_proj_col,
             str_rep_slot_idx,
             agg_slot_indices,
             record,
         })
+    }
+
+    /// Returns the number of dedicated `u64` key words occupied by the string
+    /// key (`0` without a string key, `2` packed, `3` explicit null word).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn string_key_words(&self) -> usize {
+        self.record.key_words - self.fixed_words
+    }
+
+    /// Returns whether `record` encodes a SQL `NULL` string key under this
+    /// plan's packed or explicit string-null representation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `record` is shorter than the plan's string-null word offset
+    /// or if a packed null bit is set with `fixed_words == 0`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn string_is_null(&self, record: &[u64]) -> bool {
+        debug_assert!(self.str_proj_col.is_some());
+        match self.packed_str_null_bit {
+            Some(bit) => ((record[self.fixed_words - 1] >> bit) & 1) != 0,
+            None => record[self.fixed_words + 2] != 0,
+        }
+    }
+
+    /// Writes the 128-bit string fingerprint and nullability image into
+    /// `record` using this plan's compiled layout.
+    ///
+    /// For packed layouts, clears the tag bit in `record[fixed_words - 1]`
+    /// before applying `is_null`, preserving all lower fixed-key bits. For
+    /// `NULL`, writes zero fingerprint words; for non-null strings, writes
+    /// `fp` verbatim including an all-zero fingerprint.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `record` is shorter than `fixed_words + string_key_words()`
+    /// or if a packed null bit is set with `fixed_words == 0`.
+    #[inline]
+    pub(crate) fn write_string_image(&self, record: &mut [u64], fp: [u64; 2], is_null: bool) {
+        debug_assert!(self.str_proj_col.is_some());
+        let (fp_lo, fp_hi) = if is_null { (0, 0) } else { (fp[0], fp[1]) };
+        if let Some(bit) = self.packed_str_null_bit {
+            let tag = 1_u64 << bit;
+            let tag_word = &mut record[self.fixed_words - 1];
+            *tag_word = (*tag_word & !tag) | if is_null { tag } else { 0 };
+            record[self.fixed_words] = fp_lo;
+            record[self.fixed_words + 1] = fp_hi;
+        } else {
+            record[self.fixed_words] = fp_lo;
+            record[self.fixed_words + 1] = fp_hi;
+            record[self.fixed_words + 2] = u64::from(is_null);
+        }
     }
 
     /// Returns the `FixedKeySchema` when this layout includes fixed keys.
@@ -1148,12 +1253,11 @@ fn measure_standard_key_bytes(
                 DataFusionError::Internal("missing MinCode slot for FixedPlusStr".to_owned())
             })?;
             let rep_off = plan.record.slots[rep_slot].offset;
-            let null_word = plan.fixed_words + 2;
             let (payload, arrow_b) = measure_std_str_col_bytes(
                 &s.str_col.data_type,
                 records,
                 rep_off,
-                |rec| rec[null_word] != 0,
+                |rec| plan.string_is_null(rec),
                 worker_parts,
                 cancel,
             )?;
@@ -1357,7 +1461,7 @@ enum KeyDecodeSource<'a> {
 ///
 /// Returns [`DataFusionError`] on cancellation, out-of-bounds `OwnedOutput`
 /// slices, or visitor failure.
-fn visit_owned_recs<'a>(
+pub(super) fn visit_owned_recs<'a>(
     owned_out: &'a OwnedOutput,
     form: ResultForm,
     rec_words: usize,
@@ -1707,10 +1811,9 @@ fn cmp_sort_col(
                     DataFusionError::Internal("missing MinCode rep slot for string sort".to_owned())
                 })?;
                 let rep_off = desc.slots[rep_slot].offset;
-                let null_word = plan.fixed_words + 2;
-                let a_rep = (lhs.0[null_word] == 0 && lhs.0[rep_off] != MINCODE_NONE)
+                let a_rep = (!plan.string_is_null(lhs.0) && lhs.0[rep_off] != MINCODE_NONE)
                     .then_some(lhs.0[rep_off]);
-                let b_rep = (rhs.0[null_word] == 0 && rhs.0[rep_off] != MINCODE_NONE)
+                let b_rep = (!plan.string_is_null(rhs.0) && rhs.0[rep_off] != MINCODE_NONE)
                     .then_some(rhs.0[rep_off]);
                 return crate::fused::top_k::try_cmp_opt(
                     a_rep,
@@ -1919,12 +2022,11 @@ fn build_key_arrays(
                     DataFusionError::Internal("missing MinCode slot for FixedPlusStr".to_owned())
                 })?;
                 let rep_off = plan.record.slots[rep_slot].offset;
-                let null_word = plan.fixed_words + 2;
                 let str_array = build_measured_std_str_col(
                     &s.str_col.data_type,
                     records,
                     rep_off,
-                    |rec| rec[null_word] != 0,
+                    |rec| plan.string_is_null(rec),
                     worker_parts,
                     str_payloads.first().copied().unwrap_or(0),
                     cancel,

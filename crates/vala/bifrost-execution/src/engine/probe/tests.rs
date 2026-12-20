@@ -1818,9 +1818,9 @@ fn hits_file() -> DataFusionResult<arrow::record_batch::RecordBatch> {
     Ok(arrow::record_batch::RecordBatch::try_new(schema, columns)?)
 }
 
-/// Q30 (`1x6`) and Q31 (`2x7`) select the `CountSumAvg` kernel, and Q16
-/// (`4x6`) and Q18 with its computed minute key (`5x7`) the `CountRep`
-/// kernel, each for its exact descriptor shape, returning DataFusion's rows.
+/// Q30 (`1x6`) and Q31 (`2x7`) select `CountSumAvg`; packed narrow (`3x5`),
+/// exact 64-bit Q16 (`4x6`), and packed Q18 (`4x6`) select `CountRep`,
+/// matching DataFusion's rows.
 ///
 /// # Errors
 ///
@@ -1841,13 +1841,15 @@ async fn hits_shapes_select_exact_fused_kernels_and_match_datafusion() -> DataFu
              WHERE search_phrase <> '' GROUP BY {keys} ORDER BY c DESC LIMIT 10"
         )
     };
+    let q_narrow = "SELECT search_engine_id, search_phrase, COUNT(*) FROM t \
+                    GROUP BY search_engine_id, search_phrase ORDER BY COUNT(*) DESC LIMIT 10";
     let q16 = "SELECT user_id, search_phrase, COUNT(*) FROM t GROUP BY user_id, search_phrase \
                ORDER BY COUNT(*) DESC LIMIT 10";
     let q18 = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                search_phrase, COUNT(*) FROM t GROUP BY user_id, m, search_phrase \
                ORDER BY COUNT(*) DESC LIMIT 10";
     let q30_slots = |kw| vec![(Count, kw), (SumI64, kw + 1), (AvgF64, kw + 2)];
-    let cases: [(String, KernelId, Shape); 4] = [
+    let cases: [(String, KernelId, Shape); 5] = [
         (
             q30("search_engine_id, client_ip"),
             (CountSumAvg, 1, 6),
@@ -1859,14 +1861,19 @@ async fn hits_shapes_select_exact_fused_kernels_and_match_datafusion() -> DataFu
             (2, 7, q30_slots(2), 2, Some(6), false),
         ),
         (
+            q_narrow.to_owned(),
+            (CountRep, 3, 5),
+            (3, 5, vec![(Count, 3), (MinCode, 4)], 3, None, false),
+        ),
+        (
             q16.to_owned(),
             (CountRep, 4, 6),
             (4, 6, vec![(Count, 4), (MinCode, 5)], 4, None, false),
         ),
         (
             q18.to_owned(),
-            (CountRep, 5, 7),
-            (5, 7, vec![(Count, 5), (MinCode, 6)], 5, None, false),
+            (CountRep, 4, 6),
+            (4, 6, vec![(Count, 4), (MinCode, 5)], 4, None, false),
         ),
     ];
     let compact_before = kernel_blocks((CountRep, 2, 4), None);

@@ -1,6 +1,6 @@
 //! Fused, software-pipelined probe loops whose hit update is a kernel
 //! monomorphized per admitted record layout and key width: compact
-//! count/representative records (`2x4`, `4x6`, `5x7`), `COUNT` / `SUM` / `AVG`
+//! count/representative records (`2x4`, `3x5`, `4x6`, `5x7`), `COUNT` / `SUM` / `AVG`
 //! records (`1x6`, `2x7`), `AVG` / `COUNT` records with an implicit count
 //! sentinel (`1x6`, `2x7`), and single-representative `COUNT(DISTINCT)`
 //! pair records (Q11's identity `4x6` and nullable `5x8`).
@@ -335,6 +335,9 @@ impl TableProbe<'_> {
                     );
                 }
                 self.fold_fixed_block::<CountRepHit, 2, 4>(block)
+            }
+            (HitLayout::CountRep, 3) if self.desc.words() == 5 => {
+                self.fold_fixed_block::<CountRepHit, 3, 5>(block)
             }
             (HitLayout::CountRep, 4) => self.fold_fixed_block::<CountRepHit, 4, 6>(block),
             (HitLayout::CountRep, 5) => self.fold_fixed_block::<CountRepHit, 5, 7>(block),

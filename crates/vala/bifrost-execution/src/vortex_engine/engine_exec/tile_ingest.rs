@@ -43,8 +43,8 @@ use crate::vortex_engine::vector::{
 use crate::vortex_scan::prepared_lanes::dict::{PreparedDictCodeTile, PreparedDictLane};
 use crate::vortex_scan::prepared_lanes::{PreparedPrimitiveTile, TILE_ROWS, tile_row_valid};
 
-use super::EngineAggPlan;
 use super::ingest::recycle_vec;
+use super::{EngineAggPlan, is_plain_int_key_type};
 
 /// Dispatches once on a [`PreparedPrimitiveTile`] and calls
 /// `$f(values[..$len], validity, to_u64, $args..)`, `to_u64` widening the native
@@ -485,20 +485,26 @@ pub(super) fn push_decoded_tile_fast(
             .cols
             .iter()
             .all(|c| is_plain_int_key_type(&c.data_type))
-        && let Some(wide) =
-            dict_count_stack_layout(&plan.record, schema, plan.agg_slot_indices[0], rep_slot)
+        && let Some(stack) =
+            dict_count_stack_layout(plan, schema, plan.agg_slot_indices[0], rep_slot)
     {
         prepare_fixed_tile_fast(schema, tile_cols, tile_len, bufs, ctx)?;
         let t = DictCountTile {
             codes: tile,
             fps: lane.binding().fingerprints_slice(),
             part_id,
-            wide,
+            wide: stack.0,
         };
-        return if wide {
-            push_fixed_dict_count_tile(&t, tile_len, bufs, &mut sink, DictCountRun::wide)
-        } else {
-            push_fixed_dict_count_tile(&t, tile_len, bufs, &mut sink, DictCountRun::narrow)
+        macro_rules! push_w {
+            ($w:literal) => {
+                push_fixed_dict_count_tile::<$w>(&t, tile_len, bufs, &mut sink, |r| r.encode(plan))
+            };
+        }
+        return match stack {
+            (false, 5) => push_w!(5),
+            (_, 6) => push_w!(6),
+            (true, 7) => push_w!(7),
+            _ => unreachable!("dict_count_stack_layout validates (wide, words)"),
         };
     }
     let keys = TileKeyAccess {
@@ -572,29 +578,33 @@ struct DictCountTile<'a> {
     fps: Option<&'a [[u64; 2]]>,
     /// Dictionary part the codes index into.
     part_id: u32,
-    /// Whether packed fixed keys span two words, selecting the seven-word record.
+    /// Whether packed fixed keys span two words (`6`-word packed or `7`-word unpacked record).
     wide: bool,
 }
 
-/// Returns `Some(wide)` when `desc` is the compact stack-built `[COUNT(*)]` dictionary record
-/// `[fixed key, fp_lo, fp_hi, str_null, count, rep]` over a one-word (`false`) or two-word
-/// (`true`) fixed key, `COUNT(*)` slot `count` being the sentinel slot 0 and `MinCode` slot `rep`
-/// slot 1 with no validity word (`MINCODE_NONE` marks an absent representative), and `None` for
-/// any other layout, which takes the general row path.
+/// Validates `plan` for a stack-built `[COUNT(*)]` dictionary record over a
+/// one- or two-word fixed key, returning `Some((wide, record_words))` or `None`.
 fn dict_count_stack_layout(
-    desc: &RecordDesc,
+    plan: &EngineAggPlan,
     schema: &FixedKeySchema,
     count: usize,
     rep: usize,
-) -> Option<bool> {
+) -> Option<(bool, usize)> {
     let wide = schema.total_bits > 64;
-    let kw = 4 + usize::from(wide);
+    let fixed_words = 1 + usize::from(wide);
+    let str_words = plan.string_key_words();
+    let valid_str =
+        matches!(str_words, 2 | 3) && (plan.packed_str_null_bit.is_some() == (str_words == 2));
+    let kw = fixed_words + str_words;
+    let desc = &plan.record;
     let slots = desc.slots.iter().map(|s| (s.kind, s.offset, s.words));
     let stack = !schema.single_col_null_side
+        && valid_str
+        && plan.fixed_words == fixed_words
         && (count, rep, desc.key_words, desc.sentinel) == (0, 1, kw, kw)
         && slots.eq([(SlotKind::Count, kw, 1), (SlotKind::MinCode, kw + 1, 1)])
         && (desc.implicit_count, desc.validity, desc.words()) == (false, None, kw + 2);
-    stack.then_some(wide)
+    stack.then_some((wide, kw + 2))
 }
 
 /// Register-resident open run of [`push_fixed_dict_count_tile`].
@@ -650,18 +660,22 @@ impl DictCountRun {
         }
     }
 
-    /// Six-word record of the run over a one-word fixed key.
+    /// Encodes the run into a `RW`-word stack record using `plan`'s compiled
+    /// string-image writer.
+    ///
+    /// # Panics
+    /// Panics if `RW` does not match `plan.record.words()`.
     #[inline]
-    fn narrow(&self) -> [u64; 6] {
-        let (fp, null) = (self.fp, u64::from(self.null));
-        [self.fixed.lo, fp[0], fp[1], null, self.count, self.rep]
-    }
-
-    /// Seven-word record of the run over a two-word fixed key.
-    #[inline]
-    fn wide(&self) -> [u64; 7] {
-        let (fp, null, k) = (self.fp, u64::from(self.null), self.fixed);
-        [k.lo, k.hi, fp[0], fp[1], null, self.count, self.rep]
+    fn encode<const RW: usize>(&self, plan: &EngineAggPlan) -> [u64; RW] {
+        let mut rec = [0_u64; RW];
+        rec[0] = self.fixed.lo;
+        if plan.fixed_words > 1 {
+            rec[1] = self.fixed.hi;
+        }
+        plan.write_string_image(&mut rec, self.fp, self.null);
+        rec[RW - 2] = self.count;
+        rec[RW - 1] = self.rep;
+        rec
     }
 }
 
@@ -1411,28 +1425,23 @@ fn write_fixed_key_words(
     kw
 }
 
-/// Writes string key words and updates `carry_key` string fields.
+/// Writes string key words via [`EngineAggPlan::write_string_image`] and updates `carry_key`.
+///
+/// # Errors
+/// Returns [`DataFusionError`] when interning raw Arrow key bytes fails.
 fn write_str_key_words(
     plan: &EngineAggPlan,
     s_row: StrKeyRow<'_>,
     kw: &mut usize,
     bufs: &mut TileIngestBuffers,
 ) -> DataFusionResult<()> {
-    match s_row {
+    let (fp, is_null, src, rep_slot, rep_off, word) = match s_row {
         StrKeyRow::None => {
             bufs.carry_key.str_null = false;
             bufs.carry_key.str_dict_src = None;
+            return Ok(());
         }
-        StrKeyRow::Null { rep_off } => {
-            bufs.carry_rec[*kw] = 0;
-            bufs.carry_rec[*kw + 1] = 0;
-            bufs.carry_rec[*kw + 2] = 1;
-            bufs.carry_rec[rep_off] = MINCODE_NONE;
-            *kw += 3;
-            bufs.carry_key.str_fp = [0, 0];
-            bufs.carry_key.str_null = true;
-            bufs.carry_key.str_dict_src = None;
-        }
+        StrKeyRow::Null { rep_off } => ([0, 0], true, None, None, rep_off, MINCODE_NONE),
         StrKeyRow::Dict {
             fp,
             part_id,
@@ -1440,15 +1449,15 @@ fn write_str_key_words(
             rep_slot,
             rep_off,
         } => {
-            bufs.carry_rec[*kw] = fp[0];
-            bufs.carry_rec[*kw + 1] = fp[1];
-            bufs.carry_rec[*kw + 2] = 0;
-            bufs.carry_rec[rep_off] = CodeRepresentative::new(part_id, code).word();
-            set_record_valid(&plan.record, &mut bufs.carry_rec, rep_slot);
-            *kw += 3;
-            bufs.carry_key.str_fp = fp;
-            bufs.carry_key.str_null = false;
-            bufs.carry_key.str_dict_src = Some((part_id, code));
+            let word = CodeRepresentative::new(part_id, code).word();
+            (
+                fp,
+                false,
+                Some((part_id, code)),
+                Some(rep_slot),
+                rep_off,
+                word,
+            )
         }
         StrKeyRow::Arrow {
             fp,
@@ -1456,19 +1465,21 @@ fn write_str_key_words(
             rep_slot,
             rep_off,
         } => {
-            bufs.carry_rec[*kw] = fp[0];
-            bufs.carry_rec[*kw + 1] = fp[1];
-            bufs.carry_rec[*kw + 2] = 0;
-            bufs.carry_rec[rep_off] = bufs
+            let word = bufs
                 .text_reg
                 .intern_raw_bytes_admitted(bytes, &mut bufs.text_res)?;
-            set_record_valid(&plan.record, &mut bufs.carry_rec, rep_slot);
-            *kw += 3;
-            bufs.carry_key.str_fp = fp;
-            bufs.carry_key.str_null = false;
-            bufs.carry_key.str_dict_src = None;
+            (fp, false, None, Some(rep_slot), rep_off, word)
         }
+    };
+    plan.write_string_image(&mut bufs.carry_rec, fp, is_null);
+    bufs.carry_rec[rep_off] = word;
+    if let Some(slot) = rep_slot {
+        set_record_valid(&plan.record, &mut bufs.carry_rec, slot);
     }
+    *kw += plan.string_key_words();
+    bufs.carry_key.str_fp = fp;
+    bufs.carry_key.str_null = is_null;
+    bufs.carry_key.str_dict_src = src;
     Ok(())
 }
 
@@ -2032,24 +2043,6 @@ const fn fixed_col_bit_mask(bit_width: u8) -> u64 {
     }
 }
 
-/// Returns `true` when `dt` stores raw two's-complement/unsigned integer bits directly.
-const fn is_plain_int_key_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
-    )
-}
-
 /// Materializes projected tile column `proj_col` as a `tile_len`-row Arrow array.
 fn tile_col_to_arrow(tile_cols: &[TileCol<'_>], proj_col: usize, tile_len: usize) -> ArrayRef {
     match &tile_cols[proj_col] {
@@ -2373,47 +2366,50 @@ mod tests {
         let codes = rows.iter().map(|r| r.1).collect();
         DictTile { fixed, dict, codes }
     }
-    /// The differential plans take the six- or seven-word kernel, other layouts (implicit or
-    /// validity-tracked counts) the general row path, and a code without a fingerprint fails.
+    /// Differential plans select packed `5`/`6` or unpacked `6`/`7` stack
+    /// kernels; invalid descriptors take the general path, and unknown codes fail.
     #[test]
     fn dict_count_kernel_takes_only_stack_layouts_and_rejects_unknown_codes() {
         let layout = |fixed: &[(usize, DataType, bool)], count| {
             let plan = dict_count_plan(fixed);
             let schema = plan.fixed_schema().expect("fixed");
-            dict_count_stack_layout(&plan.record, schema, count, 1)
+            dict_count_stack_layout(&plan, schema, count, 1)
         };
-        let (int64, int16) = ((0, DataType::Int64, false), (1, DataType::Int16, false));
-        assert_eq!(layout(&[(0, DataType::Int32, true)], 0), Some(false));
-        assert_eq!(layout(&[(0, DataType::Int64, true)], 0), Some(true));
-        assert_eq!(layout(&[int64.clone(), int16], 0), Some(true));
-        assert_eq!(layout(&[(0, DataType::Int32, true)], 1), None); // COUNT(*) is slot 0.
-        let plan = dict_count_plan(&[int64]);
+        let (i64_k, i16_k) = ((0, DataType::Int64, false), (1, DataType::Int16, false));
+        assert_eq!(layout(&[(0, DataType::Int32, true)], 0), Some((false, 5)));
+        assert_eq!(layout(&[(0, DataType::Int64, true)], 0), Some((true, 6)));
+        assert_eq!(layout(&[i64_k.clone(), i16_k], 0), Some((true, 6)));
+        assert_eq!(layout(std::slice::from_ref(&i64_k), 0), Some((false, 6)));
+        assert_eq!(
+            layout(&[i64_k.clone(), (1, DataType::Int64, false)], 0),
+            Some((true, 7))
+        );
+        assert_eq!(layout(&[(0, DataType::Int32, true)], 1), None);
+        let mut plan = dict_count_plan(&[i64_k]);
+        let schema = plan.fixed_schema().expect("fixed").clone();
         let slots = [SlotKind::Count, SlotKind::MinCode];
-        let schema = plan.fixed_schema().expect("fixed");
         for (sentinel, validity) in [(None, false), (Some(0), true)] {
-            let other = RecordDesc::try_new(5, 5, &slots, sentinel, validity).expect("desc");
-            assert_eq!(dict_count_stack_layout(&other, schema, 0, 1), None);
+            plan.record = RecordDesc::try_new(4, 4, &slots, sentinel, validity).expect("desc");
+            assert_eq!(dict_count_stack_layout(&plan, &schema, 0, 1), None);
         }
+        let codes = PreparedDictCodeTile {
+            codes: &[0, 1],
+            validity: TileValidity::AllValid,
+        };
         let t = DictCountTile {
-            codes: PreparedDictCodeTile {
-                codes: &[0, 1],
-                validity: TileValidity::AllValid,
-            },
+            codes,
             fps: Some(&[[1, 2]]),
             part_id: 0,
             wide: false,
         };
         let err = fold_dict_count_rows(&t, &[7, 7], None, |_| Ok(())).expect_err("unknown code");
-        let msg = err.to_string();
-        assert!(msg.contains("code 1 fingerprint missing"), "{msg}");
+        assert!(err.to_string().contains("code 1 fingerprint missing"));
     }
 
-    /// Six- and seven-word kernel folds match general rows over singletons, NULL keys, NULL and
-    /// "" strings, a run across codes, tiles, and parts, and one unbroken 1,024 + 1,024 + 300 run.
+    /// Packed (`5`/`6`) and unpacked (`6`/`7`) kernel folds match general rows
+    /// over singletons, NULL keys, NULL and "" strings, and cross-part runs.
     #[test]
     fn dict_count_kernel_matches_general_rows_across_nulls_runs_and_dictionaries() {
-        // Part 0: a 600-row "a" run resumed under a lower duplicate code, singletons, NULL keys
-        // over alternating NULL and "" strings, then "a"; part 1's 300-row tail continues the run.
         let part0: Vec<_> = (0..1024_i64)
             .map(|r| match r {
                 600..700 => (Some(7), Some(1)),
@@ -2429,18 +2425,25 @@ mod tests {
                 _ => (Some(r / 10), Some(u32::try_from(r % 2).expect("code"))),
             })
             .collect();
-        for (dt, words) in [(DataType::Int32, 6), (DataType::Int64, 7)] {
-            let plan = dict_count_plan(&[(0, dt.clone(), true)]);
+        for (dt, nullable, words) in [
+            (DataType::Int32, true, 5),
+            (DataType::Int64, true, 6),
+            (DataType::Int64, false, 6),
+        ] {
+            let plan = dict_count_plan(&[(0, dt.clone(), nullable)]);
             assert_eq!(plan.record.words(), words);
+            let p0: Vec<_> = part0
+                .iter()
+                .map(|&(k, s)| (k.or_else(|| (!nullable).then_some(i64::MIN)), s))
+                .collect();
             let tiles = [
-                single_key_tile(&part0, vec!["", "a", "b", "a"], &dt),
+                single_key_tile(&p0, vec!["", "a", "b", "a"], &dt),
                 single_key_tile(&part1, vec!["a", ""], &dt),
             ];
             let (groups, _) = dict_count_differential(&plan, &tiles);
             let has = |g: (u64, u64)| groups.values().any(|&v| v == g);
             let a = CodeRepresentative::new(0, 1).word();
             assert!(has((824, a)), "one \"a\" run spans codes, tiles, and parts");
-            // NULL strings keep no representative; "" under a NULL key keeps code 0.
             assert!(has((100, MINCODE_NONE)) && has((50, MINCODE_NONE)));
             assert!(has((50, CodeRepresentative::new(0, 0).word())));
             assert_eq!(groups.values().filter(|g| g.0 == 1).count(), 200);
@@ -2448,17 +2451,16 @@ mod tests {
             let full = single_key_tile(&vec![(Some(7), Some(0)); 1024], vec!["a"], &dt);
             let tail = single_key_tile(&vec![(Some(7), Some(0)); 300], vec!["a"], &dt);
             let (groups, pushes) = dict_count_differential(&plan, &[full.clone(), full, tail]);
-            let one = (2348, CodeRepresentative::new(0, 0).word());
-            let run = (groups.into_values().collect::<Vec<_>>(), pushes);
-            assert_eq!(run, (vec![one], 0), "the run never closes");
+            let want = (vec![(2348, CodeRepresentative::new(0, 0).word())], 0);
+            assert_eq!((groups.into_values().collect::<Vec<_>>(), pushes), want);
         }
     }
 
-    /// Kernel folds on 5x7 composite keys match a row-at-a-time count model.
+    /// Kernel folds on packed `4x6` composite keys match a row-at-a-time count model.
     #[test]
     fn dict_count_kernel_matches_general_rows_on_composite_minute_keys() {
         let plan = dict_count_plan(&[(0, DataType::Int64, false), (1, DataType::Int16, false)]);
-        assert_eq!((plan.record.key_words, plan.record.words()), (5, 7));
+        assert_eq!((plan.record.key_words, plan.record.words()), (4, 6));
         let narrow = |v: i64| i16::try_from(v).expect("minute");
         let code = |v: i64| u32::try_from(v).expect("code");
         // 16-row runs, a singleton tile, long runs, and a run crossing into the other part.

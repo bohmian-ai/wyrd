@@ -1248,9 +1248,16 @@ impl BifrostRuntimeResources {
             root.clone(),
             transport_message_limit_bytes,
         )?;
+        let memory_root = Arc::new(GovernedMemoryRoot::new(root.clone()));
+        if crate::profile_v2::work_diagnostics_enabled() {
+            let _ = root
+                .inner
+                .oracle_depot_observer
+                .set(Arc::downgrade(&memory_root));
+        }
         Ok(Self {
             transport,
-            memory_root: Arc::new(GovernedMemoryRoot::new(root.clone())),
+            memory_root,
             governor: root,
             volumes,
             oracle_spill,

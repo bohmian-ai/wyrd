@@ -1695,3 +1695,98 @@ fn put_vecs_drops_undersized_elements_outside_the_lock() {
     depot.put_vecs([Vec::with_capacity(REGION_MIN), undersized]);
     assert_eq!(depot.entries(), 2);
 }
+
+/// Diagnostic depot observation returns `None` when diagnostics were off at
+/// root init, when disabled at query time, or after the root drops, and
+/// separates parked bytes from active root reservations when enabled.
+///
+/// # Panics
+///
+/// Panics if the test runtime, Oracle composition, or reservation fails.
+#[test]
+fn region_depot_diagnostic_snapshot_respects_diagnostics_gate() {
+    use crate::resources::{BifrostRole, BifrostRuntimeResources, MIB, MemoryHolder};
+
+    let oracle_off = {
+        let _off = crate::profile_v2::lock_work_diagnostics_off_for_test();
+        let oracle_off =
+            BifrostRuntimeResources::composed_for_test(64 * MIB, 1 << 30, [BifrostRole::Oracle])
+                .oracle()
+                .expect("Oracle role");
+        assert!(
+            oracle_off
+                .metadata()
+                .region_depot_diagnostic_snapshot()
+                .is_none()
+        );
+        oracle_off
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let (active, view, depot, oracle, metadata) = rt.block_on(async {
+        let _on = crate::profile_v2::enable_work_diagnostics_for_test().await;
+        assert!(
+            oracle_off
+                .metadata()
+                .region_depot_diagnostic_snapshot()
+                .is_none(),
+            "root initialized with diagnostics disabled must not register observer"
+        );
+        let oracle =
+            BifrostRuntimeResources::composed_for_test(64 * MIB, 1 << 30, [BifrostRole::Oracle])
+                .oracle()
+                .expect("Oracle role");
+        let metadata = oracle.metadata();
+        let view = oracle.memory_root.query_view(
+            MemoryHolder::Oracle,
+            64 * MIB,
+            &Arc::new(AtomicUsize::new(0)),
+        );
+        let mut active = TrackedReservation::new("active", &view);
+        active.sync_exact(8 * MIB).expect("8 MiB active");
+        let depot = Arc::clone(oracle.memory_root.region_depot());
+        depot.put(Vec::<u8>::with_capacity(2 * MIB));
+
+        let (managed_cap, root_reserved, stats) = metadata
+            .region_depot_diagnostic_snapshot()
+            .expect("snapshot present when diagnostics enabled");
+        assert_eq!(managed_cap, 64 * MIB);
+        assert_eq!(stats.parked_bytes, 2 * MIB);
+        assert_eq!(root_reserved, 10 * MIB);
+        assert_eq!(stats.returned_bytes, (2 * MIB) as u64);
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(stats.pressure_rejections, 0);
+
+        assert_eq!(depot.trim_to(0), 2 * MIB);
+        let (_, trimmed_reserved, trimmed_stats) = metadata
+            .region_depot_diagnostic_snapshot()
+            .expect("snapshot present after trim");
+        assert_eq!(trimmed_stats.parked_bytes, 0);
+        assert_eq!(trimmed_reserved, 8 * MIB);
+        assert_eq!(trimmed_stats.evictions, 1);
+        assert_eq!(trimmed_stats.trims, 1);
+
+        (active, view, depot, oracle, metadata)
+    });
+
+    {
+        let _off = crate::profile_v2::lock_work_diagnostics_off_for_test();
+        assert!(
+            metadata.region_depot_diagnostic_snapshot().is_none(),
+            "live observer must return None while diagnostics are disabled"
+        );
+    }
+
+    drop((active, view, depot, oracle));
+    rt.block_on(async {
+        let _on = crate::profile_v2::enable_work_diagnostics_for_test().await;
+        assert!(
+            metadata.region_depot_diagnostic_snapshot().is_none(),
+            "expired weak root must return None"
+        );
+    });
+}

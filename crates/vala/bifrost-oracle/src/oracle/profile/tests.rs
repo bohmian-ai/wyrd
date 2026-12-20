@@ -765,7 +765,8 @@ impl tracing::Subscriber for WorkEventCaptureSubscriber {
         };
         event.record(&mut visitor);
         if captured.target == "bifrost_oracle::oracle::profile"
-            && captured.message == "Oracle query work diagnostics"
+            && (captured.message == "Oracle query work diagnostics"
+                || captured.message == "Oracle query region depot diagnostics")
         {
             self.events.lock().expect("events lock").push(captured);
         }
@@ -1640,19 +1641,14 @@ fn partial_operator_metrics_are_not_credited_as_complete() {
     assert_eq!(v2_mixed.evidence_status, EvidenceCompleteness::Partial);
 }
 
-/// Verifies `new_if_enabled_with_trace_and_storage` captures real
-/// `BifrostStorage::cache_profile_snapshots()` deltas into `QueryProfileV2`
-/// when work diagnostics are enabled and does not retain storage when disabled.
-#[test]
-fn query_profile_captures_storage_cache_deltas_when_enabled() {
-    use bifrost_storage::profile_v2::{CacheOwner, TerminalOutcome};
-    use bifrost_storage::resources::OracleResources;
+/// Builds a local [`BifrostStorage`] wired to `oracle`'s caches and metadata
+/// resources for profile diagnostics tests.
+fn oracle_storage_for_test(
+    oracle: &bifrost_storage::resources::OracleResources,
+    root: &std::path::Path,
+) -> Arc<bifrost_storage::storage::BifrostStorage> {
     use bifrost_storage::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
-    use bytes::Bytes;
-    use object_store::path::Path;
 
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let oracle = OracleResources::for_test();
     let managed_bytes = oracle
         .snapshot()
         .expect("oracle resource snapshot")
@@ -1661,17 +1657,32 @@ fn query_profile_captures_storage_cache_deltas_when_enabled() {
     let policy =
         BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), managed_bytes, true)
             .expect("resolve storage policy");
-    let storage = Arc::new(
+    Arc::new(
         BifrostStorage::new(
             &wyrd_storage::BackendConfig::Local {
-                root: tmp.path().to_path_buf(),
+                root: root.to_path_buf(),
             },
             policy,
         )
         .expect("create BifrostStorage")
         .with_oracle_caches(&oracle.metadata())
         .expect("wire oracle caches"),
-    );
+    )
+}
+
+/// Verifies `new_if_enabled_with_trace_and_storage` captures real
+/// `BifrostStorage::cache_profile_snapshots()` deltas into `QueryProfileV2`
+/// when work diagnostics are enabled and does not retain storage when disabled.
+#[test]
+fn query_profile_captures_storage_cache_deltas_when_enabled() {
+    use bifrost_storage::profile_v2::{CacheOwner, TerminalOutcome};
+    use bifrost_storage::resources::OracleResources;
+    use bytes::Bytes;
+    use object_store::path::Path;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let oracle = OracleResources::for_test();
+    let storage = oracle_storage_for_test(&oracle, tmp.path());
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -1698,6 +1709,107 @@ fn query_profile_captures_storage_cache_deltas_when_enabled() {
         assert_eq!(range_profile.misses, Some(1));
         assert_eq!(range_profile.hits, Some(1));
         assert_eq!(range_profile.admissions, Some(1));
+    });
+}
+
+/// Verifies settled profiles emit one region-depot diagnostic event carrying
+/// exact canonical values (with reverse-order attribution and no duplicate on
+/// drop) while unsettled `Drop` emits zero depot events and preserves fallback
+/// work diagnostics.
+///
+/// # Panics
+///
+/// Panics if temporary storage, resource composition, reservation, or event
+/// capture fails.
+#[test]
+fn query_profile_emits_depot_diagnostics_only_when_settled() {
+    use bifrost_storage::profile_v2::TerminalOutcome;
+    use bifrost_storage::resources::memory::RegionDepot;
+    use bifrost_storage::resources::{BifrostRole, BifrostRuntimeResources};
+    use datafusion::execution::memory_pool::MemoryConsumer;
+
+    const MIB: usize = 1024 * 1024;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let _on = super::enable_work_diagnostics_for_test().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let roles = BifrostRuntimeResources::composed_for_test(
+            64 * MIB,
+            1 << 30,
+            [BifrostRole::Oracle, BifrostRole::Forge],
+        );
+        let oracle = roles.oracle().expect("Oracle role");
+        let forge = roles.forge().expect("Forge role");
+        let storage = oracle_storage_for_test(&oracle, tmp.path());
+        let pool = forge.rewrite_memory_pool();
+        let active = MemoryConsumer::new("active").register(&pool);
+        active.try_grow(8 * MIB).expect("8 MiB active");
+        RegionDepot::governing(&pool).put(Vec::<u8>::with_capacity(2 * MIB));
+
+        let expected_cap = oracle.shared_memory_limit() as u64;
+        let expected_parked = (2 * MIB) as u64;
+        let expected_reserved = oracle.shared_memory_reserved() as u64;
+        assert_eq!(expected_reserved, (10 * MIB) as u64);
+
+        let (subscriber, events) = WorkEventCaptureSubscriber::new();
+        tracing::subscriber::with_default(subscriber, || {
+            let trace_a =
+                QueryProfile::new_if_enabled_with_trace_and_storage(Some("depot-a"), &storage)
+                    .expect("profile a enabled");
+            let trace_b =
+                QueryProfile::new_if_enabled_with_trace_and_storage(Some("depot-b"), &storage)
+                    .expect("profile b enabled");
+            trace_b.settle_with_outcome(TerminalOutcome::Succeeded);
+            trace_a.settle_with_outcome(TerminalOutcome::Succeeded);
+            drop((trace_a, trace_b));
+
+            let dropped =
+                QueryProfile::new_if_enabled_with_trace_and_storage(Some("depot-drop"), &storage)
+                    .expect("drop profile enabled");
+            drop(dropped);
+        });
+
+        let captured = events.lock().expect("events lock");
+        let depot_events: Vec<_> = captured
+            .iter()
+            .filter(|e| e.message == "Oracle query region depot diagnostics")
+            .collect();
+        let traces: Vec<_> = depot_events
+            .iter()
+            .map(|e| e.strings.get("trace_id").map(String::as_str))
+            .collect();
+        assert_eq!(traces, vec![Some("depot-b"), Some("depot-a")]);
+        for depot in depot_events {
+            assert_eq!(
+                depot.counts.get("managed_capacity_bytes"),
+                Some(&expected_cap)
+            );
+            assert_eq!(depot.counts.get("parked_bytes"), Some(&expected_parked));
+            assert_eq!(
+                depot.counts.get("root_reserved_bytes"),
+                Some(&expected_reserved)
+            );
+            assert_ne!(
+                depot.counts.get("root_reserved_bytes"),
+                depot.counts.get("parked_bytes")
+            );
+            for key in ["current_rss_bytes", "peak_rss_bytes"] {
+                assert!(depot.counts.contains_key(key), "missing {key}: {depot:?}");
+            }
+            assert!(
+                depot.strings.contains_key("depot_stats"),
+                "missing depot_stats: {depot:?}"
+            );
+        }
+        assert!(
+            captured.iter().any(|e| {
+                e.message == "Oracle query work diagnostics"
+                    && e.strings.get("trace_id").map(String::as_str) == Some("depot-drop")
+            }),
+            "unsettled drop must preserve fallback work diagnostics: {captured:?}"
+        );
     });
 }
 

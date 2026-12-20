@@ -607,6 +607,8 @@ struct ResourceGovernorInner {
     /// [`MemoryReservation`] to a [`MetadataReservation`] on the same ledger
     /// without a transient `2x` reservation or uncharged window.
     query_views: Mutex<Vec<Weak<GovernedMemoryView>>>,
+    /// Weak diagnostic handle to the shared governed memory root.
+    oracle_depot_observer: OnceLock<Weak<GovernedMemoryRoot>>,
 }
 
 impl Drop for ResourceGovernorInner {
@@ -814,6 +816,7 @@ impl BifrostResourceGovernor {
                 decode_depot_reserved_bytes: AtomicUsize::new(0),
                 memory_metrics: OnceLock::new(),
                 query_views: Mutex::new(Vec::new()),
+                oracle_depot_observer: OnceLock::new(),
             }),
         };
         root.record_plan_metrics();

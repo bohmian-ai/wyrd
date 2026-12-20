@@ -147,6 +147,23 @@ impl OracleMetadataResources {
         self.governor.decode_depot()
     }
 
+    /// Captures `(managed_capacity_bytes, root_reserved_bytes, depot_stats)`
+    /// from the shared [`GovernedMemoryRoot`] when work diagnostics are active.
+    #[must_use]
+    pub fn region_depot_diagnostic_snapshot(
+        &self,
+    ) -> Option<(usize, usize, memory::RegionDepotStats)> {
+        if !crate::profile_v2::work_diagnostics_enabled() {
+            return None;
+        }
+        let root = self.governor.inner.oracle_depot_observer.get()?.upgrade()?;
+        Some((
+            root.limit_bytes(),
+            root.reserved(),
+            root.region_depot().stats(),
+        ))
+    }
+
     /// Constructs an Oracle metadata resource root for `test-support` harnesses
     /// with a fixed `memory_limit_bytes` snapshot.
     ///

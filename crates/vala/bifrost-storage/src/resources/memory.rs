@@ -268,7 +268,6 @@ impl MemoryPool for ReclaimingMemoryPool {
 }
 
 /// Point-in-time observability counters for [`RegionDepot`].
-#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegionDepotStats {
     /// Total resident buffer checkouts served from parked entries.
@@ -559,7 +558,6 @@ impl RegionDepot {
     }
 
     /// Returns the number of returns refused by governed pool pressure.
-    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn pressure_rejections(&self) -> u64 {
         self.pressure_rejections.load(AtomicOrdering::Relaxed)
@@ -589,7 +587,6 @@ impl RegionDepot {
 
     /// Returns the number of checkout requests that bypassed depot lookup
     /// (requests below [`REGION_MIN`] or exceeding `max_bytes`).
-    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub fn bypasses(&self) -> u64 {
@@ -608,7 +605,6 @@ impl RegionDepot {
 
     /// Returns cumulative backing capacity bytes returned and parked in this
     /// depot.
-    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub fn returned_bytes(&self) -> u64 {
@@ -617,7 +613,6 @@ impl RegionDepot {
 
     /// Returns cumulative bytes admitted onto this depot's governed memory-pool
     /// reservation.
-    #[cfg(any(test, feature = "test-support"))]
     #[inline]
     #[must_use]
     pub fn reservation_growth_bytes(&self) -> u64 {
@@ -635,7 +630,6 @@ impl RegionDepot {
 
     /// Returns a point-in-time snapshot of all reuse, bypass, miss-by-class,
     /// return, eviction, and reservation-growth counters on this depot.
-    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn stats(&self) -> RegionDepotStats {
         RegionDepotStats {

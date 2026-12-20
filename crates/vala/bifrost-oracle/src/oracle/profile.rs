@@ -1689,13 +1689,16 @@ impl QueryProfile {
         true
     }
 
-    /// Records active work diagnostics on the current `bifrost.oracle.stream`
-    /// span and emits the structured `INFO` work-diagnostics record; a record
-    /// with evidence also carries the process-wide finalized and emitted
-    /// profile counts, so duplicate or Drop-fallback records are visible.
+    /// Records active work diagnostics on `bifrost.oracle.stream` and emits the
+    /// structured `INFO` work-diagnostics record (with process-wide finalized
+    /// and emitted counts when evidence exists). When `settled` and the depot
+    /// observer is bound, also emits one `INFO` depot snapshot event carrying
+    /// `managed_capacity_bytes`, `parked_bytes`, `root_reserved_bytes`,
+    /// `depot_stats`, `current_rss_bytes`, and `peak_rss_bytes`.
     fn emit_work_diagnostics(
         diag: &WorkDiagnostics,
         substrate: SubstrateDiagnosticsSnapshot,
+        settled: bool,
         outcome: TerminalOutcome,
     ) {
         let evidence_status = diag.evidence_status();
@@ -1703,6 +1706,22 @@ impl QueryProfile {
         let span = tracing::Span::current();
         span.record("evidence_status", evidence_status.as_str());
         let trace_id = diag.trace_id.as_deref().unwrap_or_default();
+        if settled
+            && let Some((managed_capacity_bytes, root_reserved_bytes, depot_stats)) = diag
+                .storage
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .and_then(|s| s.metadata_resources()?.region_depot_diagnostic_snapshot())
+        {
+            tracing::info!(
+                target: "bifrost_oracle::oracle::profile",
+                trace_id = %trace_id,
+                managed_capacity_bytes, parked_bytes = depot_stats.parked_bytes,
+                root_reserved_bytes, depot_stats = ?depot_stats,
+                current_rss_bytes = rss.current_rss_bytes, peak_rss_bytes = rss.peak_rss_bytes,
+                "Oracle query region depot diagnostics"
+            );
+        }
         let profile_v2 = diag.snapshot_v2(substrate, outcome);
         let profile_v2_json = serde_json::to_string(&profile_v2).unwrap_or_default();
         if evidence_status == WorkEvidenceStatus::Unavailable {
@@ -1859,7 +1878,7 @@ impl QueryProfile {
         EMITTED_PROFILES.fetch_add(1, Ordering::Relaxed);
         let substrate = self.substrate_snapshot();
         if let Some(diag) = self.work_diagnostics.as_deref() {
-            Self::emit_work_diagnostics(diag, substrate, outcome);
+            Self::emit_work_diagnostics(diag, substrate, settled, outcome);
         }
         if tracing::enabled!(tracing::Level::DEBUG) {
             ProfileFamily::ORACLE_QUERY.emit(&self.events());

@@ -106,6 +106,12 @@ struct WholeDictRunCounters {
     unselected_part_visits: AtomicUsize,
     /// Duplicate part claims observed during parallel selected-part tally.
     duplicate_part_claims: AtomicUsize,
+    /// Dictionary entries decoded by `decode_dict_values_range` during ranking.
+    values_decoded: AtomicUsize,
+    /// Ranking workers that claimed at least one dictionary part.
+    ranking_workers_used: AtomicUsize,
+    /// Maximum entries ranked in any single dictionary slice during this run.
+    max_slice_ranked: AtomicUsize,
 }
 
 #[cfg(test)]
@@ -117,6 +123,9 @@ impl Default for WholeDictRunCounters {
             tally_code_visits: AtomicUsize::new(0),
             unselected_part_visits: AtomicUsize::new(0),
             duplicate_part_claims: AtomicUsize::new(0),
+            values_decoded: AtomicUsize::new(0),
+            ranking_workers_used: AtomicUsize::new(0),
+            max_slice_ranked: AtomicUsize::new(0),
         }
     }
 }
@@ -663,8 +672,342 @@ fn visit_codes_chunk(
     Ok(())
 }
 
+/// Result of attempting sorted early-stop ranking on one decoded value slice.
+enum SortedSliceOutcome {
+    /// Early-stop ranking completed cleanly, inspecting `visited` entries.
+    Done(usize),
+    /// Slice contained nulls or lacked `window` eligible entries; caller must
+    /// fall back to full-slice decoding without mutating its heap.
+    Fallback,
+}
+
+/// Computes the self-contained front-coded range needed to inspect the leading
+/// `window + 2` entries for `ASC` (or `= ''`) or the anchor-aligned trailing
+/// entries for `DESC`.
+///
+/// For `DESC`, `range.start` is rounded down to a multiple of
+/// [`vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE`] so index `0` of the
+/// sliced array remains a valid front-coding restart anchor.
+fn sorted_front_coded_range(
+    values_len: usize,
+    window: usize,
+    (descending, empties): (bool, Option<bool>),
+) -> std::ops::Range<usize> {
+    let prefix_len = window.saturating_add(2).min(values_len);
+    if !descending || empties == Some(true) {
+        return 0..prefix_len;
+    }
+    let block = vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+    let raw_start = values_len.saturating_sub(prefix_len);
+    let tail_start = (raw_start / block) * block;
+    tail_start..values_len
+}
+
+/// Decodes `raw[range]` into a canonical `VarBinViewArray` and its validity
+/// mask, applying front-coded UTF-8 decoding when `is_front_coded` is `true`
+/// (which requires `range.start` to be a multiple of
+/// [`vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE`]).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on slice, decode, or memory-admission failure.
+fn decode_dict_values_range(
+    raw: &VortexArrayRef,
+    range: std::ops::Range<usize>,
+    is_front_coded: bool,
+    ctx: &mut ExecutionCtx,
+    (base_est, read_res): (usize, &mut FusedReservation),
+    #[cfg(test)] counters: &WholeDictRunCounters,
+) -> DataFusionResult<(VortexArrayRef, VarBinViewArray, vortex::mask::Mask)> {
+    let slice_len = range.end.saturating_sub(range.start);
+    #[cfg(test)]
+    DictHeadWork::add(&counters.values_decoded, slice_len);
+    let target = if range.start == 0 && range.end == raw.len() {
+        raw.clone()
+    } else {
+        raw.slice(range)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+    };
+    let decoded_arr = if is_front_coded {
+        let fc = if target
+            .as_opt::<vortex::array::arrays::VarBinView>()
+            .is_some()
+        {
+            target
+        } else {
+            target
+                .execute::<VarBinViewArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .into_array()
+        };
+        vortex::layout::layouts::dict::decode_front_coded_utf8_default(fc, ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+    } else {
+        target
+    };
+    let vbv = decoded_arr
+        .clone()
+        .execute::<VarBinViewArray>(ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let validity = vbv
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(slice_len, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    read_res.try_grow_to(
+        base_est.saturating_add(usize::try_from(decoded_arr.nbytes()).unwrap_or(usize::MAX)),
+    )?;
+    Ok((decoded_arr, vbv, validity))
+}
+
+/// Ranks all leading `""` entries on a sorted non-null dictionary value slice
+/// (`= ''` predicate), stopping on the first non-empty entry or after `window`
+/// accepted marks.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory-pool exhaustion.
+///
+/// # Panics
+///
+/// Panics if `slice_base + local_idx` exceeds `u32::MAX` (checked during
+/// `validate_topk_slice`).
+fn rank_sorted_empties_only(
+    vbv: &VarBinViewArray,
+    (slice_base, is_subslice): (usize, bool),
+    (part_id, opts, window): (u32, SortOptions, usize),
+    cancel: &CancellationToken,
+    (heap, heap_bytes, heap_res): (
+        &mut BinaryHeap<WholeDictMark>,
+        &mut usize,
+        &mut FusedReservation,
+    ),
+) -> DataFusionResult<SortedSliceOutcome> {
+    let (mut visited, mut accepted) = (0_usize, 0_usize);
+    // In ascending sorted order, every "" entry sits at the front (0..);
+    // tie-breaking keeps the smallest `code` for both ASC and DESC.
+    for local_idx in 0..vbv.len() {
+        if (visited & CANCEL_POLL_ROW_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        visited += 1;
+        let bytes = crate::storage::dictionary::onpair::varbinview_bytes_at(vbv, local_idx);
+        if !bytes.is_empty() {
+            return Ok(SortedSliceOutcome::Done(visited));
+        }
+        let code = u32::try_from(slice_base + local_idx).expect("validated values_len");
+        offer_entry_mark(
+            Some(bytes),
+            (part_id, code, opts, window),
+            (heap, heap_bytes, heap_res),
+        )?;
+        accepted += 1;
+        if accepted >= window {
+            return Ok(SortedSliceOutcome::Done(visited));
+        }
+    }
+    Ok(if is_subslice {
+        SortedSliceOutcome::Fallback
+    } else {
+        SortedSliceOutcome::Done(visited)
+    })
+}
+
+/// Attempts early-stop ranking over a lexicographically sorted, non-null
+/// dictionary value slice `(slice_base..slice_base + vbv.len())` for
+/// [`WholeDictPredicate::All`] or [`LiteralMatch::emptiness`].
+///
+/// Returns [`SortedSliceOutcome::Fallback`] without mutating `heap` when
+/// `validity` contains nulls or when a proper sub-slice lacks `window`
+/// eligible entries.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or memory-pool exhaustion.
+///
+/// # Panics
+///
+/// Panics if `slice_base + local_idx` exceeds `u32::MAX` (checked during
+/// `validate_topk_slice`).
+fn try_rank_sorted_slice(
+    vbv: &VarBinViewArray,
+    validity: &vortex::mask::Mask,
+    (slice_base, is_subslice): (usize, bool),
+    (part_id, opts, window, empties): (u32, SortOptions, usize, Option<bool>),
+    cancel: &CancellationToken,
+    (heap, heap_bytes, heap_res): (
+        &mut BinaryHeap<WholeDictMark>,
+        &mut usize,
+        &mut FusedReservation,
+    ),
+) -> DataFusionResult<SortedSliceOutcome> {
+    if !validity.all_true() {
+        return Ok(SortedSliceOutcome::Fallback);
+    }
+    if empties == Some(true) {
+        return rank_sorted_empties_only(
+            vbv,
+            (slice_base, is_subslice),
+            (part_id, opts, window),
+            cancel,
+            (heap, heap_bytes, heap_res),
+        );
+    }
+    let slice_len = vbv.len();
+    let (mut start, mut end, mut visited, mut accepted) = (0_usize, slice_len, 0_usize, 0_usize);
+    if empties == Some(false) {
+        while start < end {
+            if (visited & CANCEL_POLL_ROW_MASK) == 0 {
+                check_cancelled(Some(cancel))?;
+            }
+            let edge = if opts.descending { end - 1 } else { start };
+            if crate::storage::dictionary::onpair::varbinview_bytes_at(vbv, edge).is_empty() {
+                visited += 1;
+                if opts.descending {
+                    end -= 1;
+                } else {
+                    start += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    if is_subslice && end.saturating_sub(start) < window {
+        return Ok(SortedSliceOutcome::Fallback);
+    }
+    let mut step = 0_usize;
+    let remaining = end.saturating_sub(start);
+    while step < remaining {
+        if (visited & CANCEL_POLL_ROW_MASK) == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        let local_idx = if opts.descending {
+            end - 1 - step
+        } else {
+            start + step
+        };
+        step += 1;
+        visited += 1;
+        let bytes = crate::storage::dictionary::onpair::varbinview_bytes_at(vbv, local_idx);
+        if empties == Some(false) && bytes.is_empty() {
+            if opts.descending {
+                break;
+            }
+            continue;
+        }
+        let code = u32::try_from(slice_base + local_idx).expect("validated values_len");
+        offer_entry_mark(
+            Some(bytes),
+            (part_id, code, opts, window),
+            (heap, heap_bytes, heap_res),
+        )?;
+        accepted += 1;
+        if accepted >= window {
+            break;
+        }
+    }
+    Ok(SortedSliceOutcome::Done(visited))
+}
+
+/// Attempts prefix-only (`ASC` / `= ''`) or anchor-aligned tail-only (`DESC`)
+/// front-coded decode and early-stop ranking over a proper sub-slice of `raw`.
+///
+/// Returns `Ok(Some(visited))` when satisfied, or `Ok(None)` after releasing
+/// sub-slice decode memory back to `raw_nbytes` so the caller can fall back to
+/// full-slice decoding.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, decode failure, or memory-pool
+/// exhaustion.
+fn try_rank_sorted_front_coded_subslice(
+    raw: &VortexArrayRef,
+    (values_len, raw_nbytes): (usize, usize),
+    (part_id, opts, window, empties): (u32, SortOptions, usize, Option<bool>),
+    (ctx, cancel, read_res): (&mut ExecutionCtx, &CancellationToken, &mut FusedReservation),
+    (heap, heap_bytes, heap_res): (
+        &mut BinaryHeap<WholeDictMark>,
+        &mut usize,
+        &mut FusedReservation,
+    ),
+    #[cfg(test)] counters: &WholeDictRunCounters,
+) -> DataFusionResult<Option<usize>> {
+    // Vortex sorts NULL dictionary values last, so unfiltered `All` must not
+    // rely on prefix-only validity when `raw` is nullable (would miss a
+    // trailing NULL under ASC NULLS FIRST).
+    if values_len <= window || (empties.is_none() && raw.dtype().is_nullable()) {
+        return Ok(None);
+    }
+    let range = sorted_front_coded_range(values_len, window, (opts.descending, empties));
+    if range.start == 0 && range.end == values_len {
+        return Ok(None);
+    }
+    let sub_est = raw_nbytes.max(range.len().saturating_mul(size_of::<u128>()));
+    read_res.try_grow_to(sub_est)?;
+    let slice_base = range.start;
+    let (sub_arr, sub_vbv, sub_validity) = decode_dict_values_range(
+        raw,
+        range,
+        true,
+        ctx,
+        (sub_est, read_res),
+        #[cfg(test)]
+        counters,
+    )?;
+    if let SortedSliceOutcome::Done(visited) = try_rank_sorted_slice(
+        &sub_vbv,
+        &sub_validity,
+        (slice_base, true),
+        (part_id, opts, window, empties),
+        cancel,
+        (heap, heap_bytes, heap_res),
+    )? {
+        return Ok(Some(visited));
+    }
+    drop((sub_validity, sub_vbv, sub_arr));
+    read_res.sync_exact(raw_nbytes)?;
+    Ok(None)
+}
+
+/// Evaluates a non-literal single-column predicate over `decoded_arr` using an
+/// admitted memory reservation.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on Arrow conversion, memory exhaustion, or
+/// predicate evaluation failure.
+fn eval_arrow_predicate(
+    predicate: &WholeDictPredicate,
+    literal: Option<&LiteralMatch>,
+    decoded_arr: &VortexArrayRef,
+    ctx: &mut ExecutionCtx,
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<Option<arrow::array::BooleanArray>> {
+    use vortex::arrow::ExecuteArrowExt as _;
+    let WholeDictPredicate::Filter(f) = predicate else {
+        return Ok(None);
+    };
+    if literal.is_some() {
+        return Ok(None);
+    }
+    let decoded = decoded_arr
+        .clone()
+        .execute_arrow(None, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let eval_res = MemoryConsumer::new("VortexTopKScanExec[whole_dict_eval]").register(pool);
+    eval_res.try_grow(decoded.get_array_memory_size())?;
+    Ok(Some(f.evaluate(f.cast_admitted(decoded, &eval_res)?)?))
+}
+
 /// Decodes `part`'s dictionary entries via [`read_full_dict_slice_values`] and
 /// ranks eligible entries into `heap` without reading or visiting row codes.
+///
+/// For sorted dictionaries with [`WholeDictPredicate::All`] or
+/// [`LiteralMatch::emptiness`], front-coded dictionaries decode only the
+/// leading `window + 2` entries (or an anchor-aligned tail block for `DESC`)
+/// and stop once `window` eligible entries are ranked; any null entry or
+/// insufficient sub-slice falls back cleanly to full-slice decoding.
 ///
 /// # Errors
 ///
@@ -688,14 +1031,20 @@ async fn rank_part_entries(
     ),
     #[cfg(test)] counters: &WholeDictRunCounters,
 ) -> DataFusionResult<usize> {
-    use vortex::arrow::ExecuteArrowExt as _;
     check_cancelled(Some(cancel))?;
     #[cfg(test)]
     let _ = counters;
     let values_len = part.slice.values_len;
-    if values_len == 0 {
+    if values_len == 0 || window == 0 {
         return Ok(0);
     }
+    let literal = match predicate {
+        WholeDictPredicate::Filter(f) => LiteralMatch::classify(&f.expr),
+        WholeDictPredicate::All => None,
+    };
+    let empties = literal.as_ref().and_then(LiteralMatch::emptiness);
+    let can_early_stop =
+        part.slice.is_sorted && (matches!(predicate, WholeDictPredicate::All) || empties.is_some());
     let raw = read_full_dict_slice_values(
         &part.slice,
         col_name,
@@ -707,54 +1056,48 @@ async fn rank_part_entries(
     .await?
     .into_array();
     let mut read_res = FusedReservation::new("VortexTopKScanExec[whole_dict_values]", pool);
-    let est = usize::try_from(raw.nbytes())
-        .unwrap_or(usize::MAX)
-        .max(values_len.saturating_mul(size_of::<u128>()));
-    read_res.try_grow_to(est)?;
+    let raw_nbytes = usize::try_from(raw.nbytes()).unwrap_or(usize::MAX);
     let mut ctx = session.create_execution_ctx();
-    let decoded_arr = if part.slice.is_front_coded {
-        let fc = if raw.as_opt::<vortex::array::arrays::VarBinView>().is_some() {
-            raw
-        } else {
-            raw.execute::<VarBinViewArray>(&mut ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .into_array()
-        };
-        vortex::layout::layouts::dict::decode_front_coded_utf8_default(fc, &mut ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-    } else {
-        raw
-    };
-    let vbv = decoded_arr
-        .clone()
-        .execute::<VarBinViewArray>(&mut ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let validity = vbv
-        .validity()
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .execute_mask(values_len, &mut ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    read_res.try_grow_to(
-        est.saturating_add(usize::try_from(decoded_arr.nbytes()).unwrap_or(usize::MAX)),
+    if can_early_stop
+        && part.slice.is_front_coded
+        && let Some(visited) = try_rank_sorted_front_coded_subslice(
+            &raw,
+            (values_len, raw_nbytes),
+            (part_id, opts, window, empties),
+            (&mut ctx, cancel, &mut read_res),
+            (heap, heap_bytes, heap_res),
+            #[cfg(test)]
+            counters,
+        )?
+    {
+        return Ok(visited);
+    }
+    let est = raw_nbytes.max(values_len.saturating_mul(size_of::<u128>()));
+    read_res.try_grow_to(est)?;
+    let (decoded_arr, vbv, validity) = decode_dict_values_range(
+        &raw,
+        0..values_len,
+        part.slice.is_front_coded,
+        &mut ctx,
+        (est, &mut read_res),
+        #[cfg(test)]
+        counters,
     )?;
+    if can_early_stop
+        && let SortedSliceOutcome::Done(visited) = try_rank_sorted_slice(
+            &vbv,
+            &validity,
+            (0, false),
+            (part_id, opts, window, empties),
+            cancel,
+            (heap, heap_bytes, heap_res),
+        )?
+    {
+        return Ok(visited);
+    }
     let all_valid = validity.all_true();
-    let literal = match predicate {
-        WholeDictPredicate::Filter(f) => LiteralMatch::classify(&f.expr),
-        WholeDictPredicate::All => None,
-    };
-    let arrow_verdict = match predicate {
-        WholeDictPredicate::Filter(f) if literal.is_none() => {
-            let decoded = decoded_arr
-                .execute_arrow(None, &mut ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let eval_res =
-                MemoryConsumer::new("VortexTopKScanExec[whole_dict_eval]").register(pool);
-            eval_res.try_grow(decoded.get_array_memory_size())?;
-            Some(f.evaluate(f.cast_admitted(decoded, &eval_res)?)?)
-        }
-        _ => None,
-    };
-    let empties = literal.as_ref().and_then(LiteralMatch::emptiness);
+    let arrow_verdict =
+        eval_arrow_predicate(predicate, literal.as_ref(), &decoded_arr, &mut ctx, pool)?;
     for (idx, code) in (0..values_len).zip(0_u32..) {
         if (idx & CANCEL_POLL_ROW_MASK) == 0 {
             check_cancelled(Some(cancel))?;
@@ -778,6 +1121,34 @@ async fn rank_part_entries(
         )?;
     }
     Ok(values_len)
+}
+
+/// Pre-admits replacement payload bytes and any backing `BinaryHeap` growth on
+/// `heap_res` before mutating `heap`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `heap_res` refuses growth.
+fn reserve_heap_slot(
+    heap: &BinaryHeap<WholeDictMark>,
+    window: usize,
+    new_key_bytes: usize,
+    (heap_bytes, heap_res): (usize, &mut FusedReservation),
+) -> DataFusionResult<()> {
+    let old_cap_bytes = heap.capacity().saturating_mul(size_of::<WholeDictMark>());
+    let needed_cap_bytes = if heap.len() < window && heap.len() == heap.capacity() {
+        heap.capacity()
+            .saturating_mul(2)
+            .max(HEAP_MIN_GROWTH_CAP)
+            .saturating_mul(size_of::<WholeDictMark>())
+    } else {
+        old_cap_bytes
+    };
+    heap_res.try_grow_to(
+        heap_bytes
+            .saturating_add(new_key_bytes)
+            .saturating_add(needed_cap_bytes),
+    )
 }
 
 /// Offers one eligible dictionary entry into the bounded `window` max-heap,
@@ -811,18 +1182,7 @@ fn offer_entry_mark(
         return Ok(());
     }
     let new_key_bytes = entry.map_or(0, <[u8]>::len);
-    let old_cap_bytes = heap.capacity().saturating_mul(size_of::<WholeDictMark>());
-    let needed_cap_bytes = if heap.len() < window && heap.len() == heap.capacity() {
-        let next_cap = heap.capacity().saturating_mul(2).max(HEAP_MIN_GROWTH_CAP);
-        next_cap.saturating_mul(size_of::<WholeDictMark>())
-    } else {
-        old_cap_bytes
-    };
-    heap_res.try_grow_to(
-        heap_bytes
-            .saturating_add(new_key_bytes)
-            .saturating_add(needed_cap_bytes),
-    )?;
+    reserve_heap_slot(heap, window, new_key_bytes, (*heap_bytes, heap_res))?;
     let key = entry.map_or(SortVal::Null, |b| SortVal::Bytes(b.to_vec()));
     let next_bytes = if heap.len() < window {
         heap_bytes.saturating_add(key.heap_bytes())
@@ -842,6 +1202,48 @@ fn offer_entry_mark(
     heap_res.sync_exact(
         heap_bytes.saturating_add(heap.capacity().saturating_mul(size_of::<WholeDictMark>())),
     )?;
+    Ok(())
+}
+
+/// Moves winning marks from one worker's bounded `window` heap into the
+/// coordinator's global bounded `window` heap without cloning key payloads,
+/// pre-admitting replacement bytes and backing growth on `heap_res`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `heap_res` refuses growth.
+///
+/// # Panics
+///
+/// Does not panic: eviction only runs when `heap.len() >= window > 0`.
+fn merge_worker_heap(
+    worker_heap: BinaryHeap<WholeDictMark>,
+    window: usize,
+    (heap, heap_bytes, heap_res): (
+        &mut BinaryHeap<WholeDictMark>,
+        &mut usize,
+        &mut FusedReservation,
+    ),
+) -> DataFusionResult<()> {
+    for mark in worker_heap {
+        if heap.len() >= window && heap.peek().is_some_and(|worst| mark >= *worst) {
+            continue;
+        }
+        let new_key_bytes = mark.key.heap_bytes();
+        reserve_heap_slot(heap, window, new_key_bytes, (*heap_bytes, heap_res))?;
+        let evicted_bytes = if heap.len() < window {
+            0
+        } else {
+            heap.pop().expect("non-empty full heap").key.heap_bytes()
+        };
+        *heap_bytes = heap_bytes
+            .saturating_sub(evicted_bytes)
+            .saturating_add(new_key_bytes);
+        heap.push(mark);
+        heap_res.sync_exact(
+            heap_bytes.saturating_add(heap.capacity().saturating_mul(size_of::<WholeDictMark>())),
+        )?;
+    }
     Ok(())
 }
 
@@ -945,8 +1347,7 @@ async fn tally_selected_part(
         res.sync_exact(working_bytes)?;
         start = end;
     }
-    drop(table);
-    drop(heads);
+    drop((table, heads));
     res.sync_exact(retained_bytes.saturating_add(counts_bytes))?;
     if let Some(code) = oor {
         return Err(DataFusionError::Execution(format!(
@@ -983,53 +1384,42 @@ fn build_tally_claim_guards(
     }
 }
 
-/// Tallies selected parts once per parallel owner without cloning target code
-/// lists, holding worker reservations until merged into the charged `counts`
-/// vector.
+/// Drains `join_set`, passing each successful worker payload to `on_ok` and
+/// prioritizing any non-cache-miss fatal error over a concurrent
+/// [`CacheOnlySegmentMiss`].
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`] on worker failure, join panic, cancellation, or
-/// memory-pool exhaustion.
-/// Result returned by one parallel tally worker task.
-type TallyWorkerOutput =
-    DataFusionResult<(Vec<(usize, Vec<u64>)>, FusedReservation, FusedReservation)>;
-
-/// Drains `join_set`, merging completed part counts and prioritizing any
-/// non-cache-miss fatal error over a concurrent [`CacheOnlySegmentMiss`].
+/// Returns the first non-cache-miss error (or join panic) immediately
+/// (cancelling `child_cancel` and aborting siblings), any error returned by
+/// `on_ok`, or the first [`CacheOnlySegmentMiss`] once all in-flight workers
+/// have finished.
 ///
-/// # Errors
+/// # Panics
 ///
-/// Returns the first non-cache-miss error immediately (cancelling `tally_cancel`
-/// and aborting siblings), or the first [`CacheOnlySegmentMiss`] once all
-/// in-flight workers have finished.
-async fn drain_tally_join_set(
-    join_set: &mut tokio::task::JoinSet<TallyWorkerOutput>,
-    selected: &[SelectedPart],
-    counts: &mut [u64],
+/// Does not panic in production; under `#[cfg(test)]`, panics if the test-only
+/// cache-miss acknowledgement mutex is poisoned.
+async fn drain_worker_join_set<T: 'static>(
+    join_set: &mut tokio::task::JoinSet<DataFusionResult<T>>,
     stop_claiming: &AtomicBool,
-    (parent_cancel, tally_cancel): (&CancellationToken, &CancellationToken),
-) -> DataFusionResult<usize> {
-    let mut tallied_parts = 0_usize;
-    let mut worker_res = Vec::new();
+    (parent_cancel, child_cancel): (&CancellationToken, &CancellationToken),
+    mut on_ok: impl FnMut(T) -> DataFusionResult<()>,
+) -> DataFusionResult<()> {
     let mut first_cache_miss: Option<DataFusionError> = None;
     while let Some(joined) = join_set.join_next().await {
         let step = match joined {
             Ok(res) => res,
             Err(e) => Err(DataFusionError::Execution(format!(
-                "whole-dict tally join error: {e}"
+                "whole-dict worker join error: {e}"
             ))),
         };
         match step {
-            Ok((rows, lres, out_res)) => {
-                for (sel_idx, part_counts) in rows {
-                    tallied_parts += 1;
-                    let (_, targets) = &selected[sel_idx];
-                    for (&(_, mark_idx), count) in targets.iter().zip(part_counts) {
-                        counts[mark_idx] = count;
-                    }
+            Ok(payload) => {
+                if let Err(err) = on_ok(payload) {
+                    child_cancel.cancel();
+                    abort_and_drain_join_set(join_set).await;
+                    return Err(err);
                 }
-                worker_res.push((lres, out_res));
             }
             Err(err) if is_cache_only_miss(&err, parent_cancel) => {
                 // Stop claiming new parts, but let in-flight workers finish so
@@ -1048,7 +1438,7 @@ async fn drain_tally_join_set(
                 }
             }
             Err(err) => {
-                tally_cancel.cancel();
+                child_cancel.cancel();
                 abort_and_drain_join_set(join_set).await;
                 return Err(err);
             }
@@ -1057,10 +1447,140 @@ async fn drain_tally_join_set(
     if let Some(miss) = first_cache_miss {
         return Err(miss);
     }
-    drop(worker_res);
-    Ok(tallied_parts)
+    Ok(())
 }
 
+/// Spawns `future` onto `join_set`, inheriting `lanes` when active.
+fn spawn_laned<T: Send + 'static>(
+    join_set: &mut tokio::task::JoinSet<T>,
+    lanes: Option<wyrd_runtime::resources::Inherited>,
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) {
+    match lanes {
+        Some(l) => join_set.spawn(l.laned(future)),
+        None => join_set.spawn(future),
+    };
+}
+
+/// Ranks entries across `parts_arc` in parallel using up to `target_partitions`
+/// workers inheriting any active [`wyrd_runtime::resources::Inherited`] CPU
+/// lanes, each maintaining an independent bounded `window` heap and
+/// [`FusedReservation`] before merging into the coordinator's global heap.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on worker failure, join panic, cancellation, or
+/// memory-pool exhaustion.
+///
+/// # Panics
+///
+/// Panics if a validated part ordinal exceeds `u32::MAX` (checked during
+/// `inspect_opened_files`).
+async fn rank_parts_parallel(
+    parts_arc: &Arc<Vec<WholeDictPart>>,
+    predicate: &Arc<WholeDictPredicate>,
+    spec: &TopKScanSpec,
+    (pool, target_partitions, rctx, parent_cancel): (
+        &Arc<dyn MemoryPool>,
+        usize,
+        &vortex::layout::LayoutReaderContext,
+        &CancellationToken,
+    ),
+    #[cfg(test)] counters: &Arc<WholeDictRunCounters>,
+) -> DataFusionResult<(BinaryHeap<WholeDictMark>, usize, FusedReservation, usize)> {
+    let window = spec.skip.saturating_add(spec.fetch);
+    let opts = spec.sort_options[0];
+    let mut heap_res = FusedReservation::new("VortexTopKScanExec[whole_dict_heap]", pool);
+    let (mut heap, mut heap_bytes, mut entries_ranked) = (BinaryHeap::new(), 0_usize, 0_usize);
+    if parts_arc.is_empty() || window == 0 {
+        return Ok((heap, heap_bytes, heap_res, 0));
+    }
+    let rank_cancel = parent_cancel.child_token();
+    let stop_claiming = Arc::new(AtomicBool::new(false));
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let inherited = wyrd_runtime::resources::Inherited::current();
+    let mut join_set = tokio::task::JoinSet::new();
+    for _ in 0..target_partitions.min(parts_arc.len()).max(1) {
+        let p_arc = Arc::clone(parts_arc);
+        let pred_arc = Arc::clone(predicate);
+        let c_arc = Arc::clone(&cursor);
+        let stop_arc = Arc::clone(&stop_claiming);
+        let col = spec.leading_col_name.clone();
+        let sess = spec.phase1_source.vortex_session().clone();
+        let rc = rctx.clone();
+        let tok = rank_cancel.clone();
+        let wp = Arc::clone(pool);
+        #[cfg(test)]
+        let w_counters = Arc::clone(counters);
+        let worker = async move {
+            let mut local_heap = BinaryHeap::new();
+            let mut local_bytes = 0_usize;
+            let mut local_ranked = 0_usize;
+            #[cfg(test)]
+            let mut claimed_any = false;
+            let mut lres = FusedReservation::new("VortexTopKScanExec[whole_dict_rank_heap]", &wp);
+            loop {
+                if stop_arc.load(AtomicOrdering::Acquire) {
+                    break;
+                }
+                let idx = c_arc.fetch_add(1, AtomicOrdering::Relaxed);
+                let Some(part) = p_arc.get(idx) else {
+                    break;
+                };
+                #[cfg(test)]
+                if !claimed_any {
+                    claimed_any = true;
+                    DictHeadWork::add(&w_counters.ranking_workers_used, 1);
+                }
+                let part_id = u32::try_from(idx).expect("validated part_id");
+                let ranked = rank_part_entries(
+                    part_id,
+                    part,
+                    (&col, opts, window),
+                    pred_arc.as_ref(),
+                    (&sess, &rc, &wp, &tok),
+                    (&mut local_heap, &mut local_bytes, &mut lres),
+                    #[cfg(test)]
+                    w_counters.as_ref(),
+                )
+                .await?;
+                #[cfg(test)]
+                w_counters
+                    .max_slice_ranked
+                    .fetch_max(ranked, AtomicOrdering::Relaxed);
+                local_ranked = local_ranked.saturating_add(ranked);
+            }
+            Ok::<_, DataFusionError>((local_heap, local_ranked, lres))
+        };
+        spawn_laned(&mut join_set, inherited.clone(), worker);
+    }
+    drain_worker_join_set(
+        &mut join_set,
+        &stop_claiming,
+        (parent_cancel, &rank_cancel),
+        |(local_heap, local_ranked, lres)| {
+            entries_ranked = entries_ranked.saturating_add(local_ranked);
+            merge_worker_heap(
+                local_heap,
+                window,
+                (&mut heap, &mut heap_bytes, &mut heap_res),
+            )?;
+            drop(lres);
+            Ok(())
+        },
+    )
+    .await?;
+    Ok((heap, heap_bytes, heap_res, entries_ranked))
+}
+
+/// Tallies selected parts once per parallel owner without cloning target code
+/// lists, holding worker reservations until merged into the charged `counts`
+/// vector.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on worker failure, join panic, cancellation, or
+/// memory-pool exhaustion.
 async fn tally_selected_parts_parallel(
     parts_arc: &Arc<Vec<WholeDictPart>>,
     selected: Arc<Vec<SelectedPart>>,
@@ -1090,6 +1610,7 @@ async fn tally_selected_parts_parallel(
     let tally_cancel = parent_cancel.child_token();
     let stop_claiming = Arc::new(AtomicBool::new(false));
     let cursor = Arc::new(AtomicUsize::new(0));
+    let inherited = wyrd_runtime::resources::Inherited::current();
     let mut join_set = tokio::task::JoinSet::new();
     for _ in 0..target_partitions.min(selected_len).max(1) {
         let p_arc = Arc::clone(parts_arc);
@@ -1103,7 +1624,7 @@ async fn tally_selected_parts_parallel(
         let wp = Arc::clone(pool);
         #[cfg(test)]
         let w_guards = Arc::clone(&guards);
-        join_set.spawn(async move {
+        spawn_laned(&mut join_set, inherited.clone(), async move {
             let mut out: Vec<(usize, Vec<u64>)> = Vec::new();
             let mut retained = 0_usize;
             let mut lres = FusedReservation::new("VortexTopKScanExec[whole_dict_tally]", &wp);
@@ -1141,14 +1662,26 @@ async fn tally_selected_parts_parallel(
             Ok::<_, DataFusionError>((out, lres, out_res))
         });
     }
-    let tallied_parts = drain_tally_join_set(
+    let mut tallied_parts = 0_usize;
+    let mut worker_res = Vec::new();
+    drain_worker_join_set(
         &mut join_set,
-        &selected,
-        &mut counts,
         &stop_claiming,
         (parent_cancel, &tally_cancel),
+        |(rows, lres, out_res)| {
+            for (sel_idx, part_counts) in rows {
+                tallied_parts += 1;
+                let (_, targets) = &selected[sel_idx];
+                for (&(_, mark_idx), count) in targets.iter().zip(part_counts) {
+                    counts[mark_idx] = count;
+                }
+            }
+            worker_res.push((lres, out_res));
+            Ok(())
+        },
     )
     .await?;
+    drop(worker_res);
     Ok((tallied_parts, counts, counts_res))
 }
 
@@ -1501,8 +2034,7 @@ fn emit_marks_in_batches(
         (&mut batches, &mut actual_bytes, &mut emit_res),
         cancel,
     )?;
-    drop(runs);
-    drop(runs_res);
+    drop((runs, runs_res));
     Ok((
         RetainedBatches::from_parts(batches, vec![emit_res]),
         emitted_rows,
@@ -1562,45 +2094,37 @@ async fn rank_and_emit_whole_dict(
     spec: &Arc<TopKScanSpec>,
     parts: Vec<WholeDictPart>,
     parts_res: FusedReservation,
-    predicate: &WholeDictPredicate,
+    predicate: Arc<WholeDictPredicate>,
     (pool, target_partitions, worker_cancel): (&Arc<dyn MemoryPool>, usize, &CancellationToken),
     #[cfg(test)] run_counters: &Arc<WholeDictRunCounters>,
 ) -> DataFusionResult<Option<WholeDictOutcome>> {
-    let window = spec.skip.saturating_add(spec.fetch);
-    let opts = spec.sort_options[0];
-    let session = spec.phase1_source.vortex_session();
     let rctx = vortex::layout::LayoutReaderContext::default();
-    let mut heap_res = FusedReservation::new("VortexTopKScanExec[whole_dict_heap]", pool);
-    let (mut heap, mut heap_bytes, mut entries_ranked) = (BinaryHeap::new(), 0_usize, 0_usize);
-    for (idx, part) in parts.iter().enumerate() {
-        let part_id = u32::try_from(idx).expect("validated part_id");
-        let res = rank_part_entries(
-            part_id,
-            part,
-            (&spec.leading_col_name, opts, window),
-            predicate,
-            (session, &rctx, pool, worker_cancel),
-            (&mut heap, &mut heap_bytes, &mut heap_res),
-            #[cfg(test)]
-            run_counters,
-        )
-        .await;
-        match res {
-            Ok(n) => entries_ranked = entries_ranked.saturating_add(n),
-            Err(err) if is_cache_only_miss(&err, worker_cancel) => {
-                log_whole_dict_decline("cached_segment_miss", &spec.leading_col_name);
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
+    let slices_total = parts.len();
+    let parts_arc = Arc::new(parts);
+    let rank_res = rank_parts_parallel(
+        &parts_arc,
+        &predicate,
+        spec,
+        (pool, target_partitions, &rctx, worker_cancel),
+        #[cfg(test)]
+        run_counters,
+    )
+    .await;
+    let (heap, heap_bytes, mut heap_res, entries_ranked) = match rank_res {
+        Ok(res) => res,
+        Err(err) if is_cache_only_miss(&err, worker_cancel) => {
+            log_whole_dict_decline("cached_segment_miss", &spec.leading_col_name);
+            return Ok(None);
         }
-    }
+        Err(err) => return Err(err),
+    };
     let marks = heap.into_sorted_vec();
     heap_res.sync_exact(
         heap_bytes.saturating_add(marks.capacity().saturating_mul(size_of::<WholeDictMark>())),
     )?;
     let (selected, sel_res) = group_marks_by_part(&marks, pool)?;
-    let (slices_total, selected_len) = (parts.len(), selected.len());
-    let (parts_arc, selected_arc) = (Arc::new(parts), Arc::new(selected));
+    let selected_len = selected.len();
+    let selected_arc = Arc::new(selected);
     #[cfg(test)]
     run_counters.enter_tally_phase();
     let tally_res = tally_selected_parts_parallel(
@@ -1693,7 +2217,7 @@ pub(super) async fn try_execute_whole_dict_heads(
         spec,
         parts,
         parts_res,
-        &predicate,
+        Arc::new(predicate),
         (pool, target_partitions, worker_cancel),
         #[cfg(test)]
         &run_counters,
@@ -1738,8 +2262,31 @@ pub(super) async fn try_execute_whole_dict_heads(
     Ok(Some(outcome.retained))
 }
 
+/// Test-only `(values_decoded, ranking_workers_used, max_slice_ranked)`
+/// recorded by the most recent [`record_whole_dict_work`] invocation.
+#[cfg(test)]
+static LAST_RANK_TEST_STATS: std::sync::Mutex<(usize, usize, usize)> =
+    std::sync::Mutex::new((0, 0, 0));
+
+/// Returns `(values_decoded, ranking_workers_used, max_slice_ranked)` from the
+/// most recent admitted [`try_execute_whole_dict_heads`] run in this process.
+///
+/// # Panics
+///
+/// Panics if the test-only stats mutex is poisoned.
+#[cfg(test)]
+pub(super) fn last_rank_test_stats() -> (usize, usize, usize) {
+    *LAST_RANK_TEST_STATS
+        .lock()
+        .expect("last rank test stats lock")
+}
+
 /// Publishes the complete execution-local whole-dictionary snapshot atomically
 /// into `head_work` after completion.
+///
+/// # Panics
+///
+/// Panics if the test-only stats mutex is poisoned.
 #[cfg(test)]
 fn record_whole_dict_work(
     head_work: &DictHeadWork,
@@ -1752,6 +2299,13 @@ fn record_whole_dict_work(
         usize,
     ),
 ) {
+    *LAST_RANK_TEST_STATS
+        .lock()
+        .expect("last rank test stats lock") = (
+        counters.values_decoded.load(AtomicOrdering::Relaxed),
+        counters.ranking_workers_used.load(AtomicOrdering::Relaxed),
+        counters.max_slice_ranked.load(AtomicOrdering::Relaxed),
+    );
     head_work.publish_whole_snapshot(WholeDictWorkSnapshot {
         admitted: true,
         slices_total,
@@ -1771,7 +2325,7 @@ fn record_whole_dict_work(
 #[cfg(test)]
 /// Fixed two-child `LayoutChildren` adapter for test-built `DictLayout` files.
 #[derive(Clone)]
-struct TwoLayoutChildren([vortex::layout::LayoutRef; 2]);
+pub(super) struct TwoLayoutChildren(pub(super) [vortex::layout::LayoutRef; 2]);
 
 #[cfg(test)]
 impl vortex::layout::LayoutChildren for TwoLayoutChildren {

@@ -1588,3 +1588,530 @@ async fn q25_whole_dict_skips_fully_pruned_files_without_cold_value_reads() {
     )
     .await;
 }
+
+/// Verifies `path`'s footer proves a single full-dictionary slice with the
+/// expected `(is_sorted, is_front_coded, values_len)`.
+///
+/// # Panics
+///
+/// Panics if opening, slice collection, or any expected flag differs.
+async fn assert_part_dict_flags(
+    fx: &Q25Fix,
+    path: &str,
+    want: (bool, bool, usize),
+) {
+    use object_store::ObjectStoreExt as _;
+    let meta = fx
+        .store
+        .head(&object_store::path::Path::from(path))
+        .await
+        .expect("head");
+    let vxf = crate::vortex_scan::open_session_vortex_file(
+        &fx.s,
+        &fx.store,
+        &datafusion::datasource::listing::PartitionedFile::new(path, meta.size),
+    )
+    .await
+    .expect("open");
+    let mut slices = Vec::new();
+    let admitted = crate::fused::distinct_exec::collect_column_full_dict_slices(
+        vxf.footer().layout(),
+        "SearchPhrase",
+        &mut slices,
+        None,
+    )
+    .expect("collect slices");
+    assert!(admitted && slices.len() == 1, "{path}: admitted={admitted}, len={}", slices.len());
+    let s = &slices[0];
+    assert_eq!(
+        (s.is_sorted, s.is_front_coded, s.values_len),
+        want,
+        "{path}: unexpected dict flags"
+    );
+}
+
+/// Runs `sql` through both DataFusion baseline and fused `VortexTopKScanExec`,
+/// asserting identical output, `whole_dict_heads` admission, zero ranking code
+/// visits, zero duplicate claims, zero leaked memory, and returning
+/// `(snapshot, values_decoded, ranking_workers_used, max_slice_ranked)`.
+///
+/// # Panics
+///
+/// Panics on parity mismatch, missing Top-K exec, admission/work violations, or
+/// leaked memory.
+async fn run_parallel_rank_parity(
+    ctx: &datafusion::prelude::SessionContext,
+    pool: &Arc<dyn MemoryPool>,
+    sql: &str,
+) -> (WholeDictWorkSnapshot, usize, usize, usize) {
+    let (base, fused, plan) = collect_zoned_baseline_and_fused_topk(ctx, sql).await;
+    assert_eq!(fused, base, "{sql}");
+    let w = find_top_k_exec(&plan)
+        .expect("top-k exec")
+        .spec
+        .head_work
+        .whole_snapshot();
+    let (values_decoded, workers_used, max_slice_ranked) = whole_dict_heads::last_rank_test_stats();
+    assert!(
+        w.admitted
+            && w.ranking_code_visits == 0
+            && w.unselected_part_visits == 0
+            && w.duplicate_part_claims == 0,
+        "{sql}: {w:?}"
+    );
+    assert_eq!(pool.reserved(), 0, "{sql}: pool must settle to 0 B");
+    (w, values_decoded, workers_used, max_slice_ranked)
+}
+
+/// Test `SegmentSource` synchronizing two ranking workers on `barrier` before
+/// forwarding `inner.request(id)`. Deadlocks (fails via timeout) if ranking
+/// executes sequentially.
+struct BarrierPassSource {
+    /// Underlying segment source.
+    inner: Arc<dyn vortex::layout::segments::SegmentSource>,
+    /// Segment IDs synchronized across concurrent ranking workers.
+    sync_ids: std::collections::HashSet<vortex::layout::segments::SegmentId>,
+    /// Barrier requiring both ranking workers simultaneously.
+    barrier: Arc<tokio::sync::Barrier>,
+}
+
+impl vortex::layout::segments::SegmentSource for BarrierPassSource {
+    fn request(
+        &self,
+        id: vortex::layout::segments::SegmentId,
+    ) -> vortex::layout::segments::SegmentFuture {
+        use futures_util::FutureExt as _;
+        if !self.sync_ids.contains(&id) {
+            return self.inner.request(id);
+        }
+        let inner = Arc::clone(&self.inner);
+        let barrier = Arc::clone(&self.barrier);
+        async move {
+            let _ = barrier.wait().await;
+            inner.request(id).await
+        }
+        .boxed()
+    }
+}
+
+/// Collects `values_layout` segment IDs for the `SearchPhrase` column of `vxf`.
+///
+/// # Panics
+///
+/// Panics if full-dictionary slices or their segment IDs cannot be collected.
+fn values_segment_ids(
+    vxf: &vortex::file::VortexFile,
+) -> std::collections::HashSet<vortex::layout::segments::SegmentId> {
+    let mut slices = Vec::new();
+    let ok = crate::fused::distinct_exec::collect_column_full_dict_slices(
+        vxf.footer().layout(),
+        "SearchPhrase",
+        &mut slices,
+        None,
+    )
+    .expect("collect slices");
+    assert!(ok && !slices.is_empty(), "expected full dict slices");
+    let mut ids = std::collections::HashSet::new();
+    for slice in &slices {
+        collect_layout_segment_ids(&slice.values_layout, &mut ids);
+    }
+    assert!(!ids.is_empty(), "expected values segment IDs");
+    ids
+}
+
+/// Proves ranking runs concurrently across `>= 2` workers via a two-part
+/// `Barrier(2)` gated on `values_layout` segment reads (times out if
+/// sequential).
+///
+/// # Panics
+///
+/// Panics on timeout, worker count `< 2`, wrong winners, or leaked memory.
+async fn assert_parallel_ranking_barrier_proof(
+    fx: &Q25Fix,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    let ctx = fx.ctx("prbar", "srank", Arc::clone(pool));
+    let plan = Q25Fix::fuse(
+        &ctx,
+        r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC LIMIT 10"#,
+    )
+    .await;
+    let exec = find_top_k_exec(&plan).expect("top-k exec");
+    let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
+    let rm = TopKRunMetrics::new(&metrics);
+    let mut sc = build_top_k_schedule(&exec.spec, &fx.store, pool, 2, &rm, &cancel)
+        .await
+        .expect("schedule")
+        .expect("nonempty schedule");
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let sess = exec.spec.phase1_source.vortex_session().clone();
+    // Keep only the first two files active with barrier-gated value reads.
+    for slot in sc.opened_files.iter_mut().take(2) {
+        let vxf = slot.take().expect("opened file");
+        let src: Arc<dyn vortex::layout::segments::SegmentSource> = Arc::new(BarrierPassSource {
+            inner: vxf.segment_source(),
+            sync_ids: values_segment_ids(&vxf),
+            barrier: Arc::clone(&barrier),
+        });
+        *slot = Some(Arc::new(vortex::file::VortexFile::new(
+            vxf.footer().clone(),
+            src,
+            sess.clone(),
+        )));
+    }
+    let retained = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        whole_dict_heads::try_execute_whole_dict_heads(&exec.spec, &mut sc, (pool, 2, &cancel), &rm),
+    )
+    .await
+    .expect("parallel ranking barrier timed out (ranking must not be sequential)")
+    .expect("whole_dict ok")
+    .expect("whole_dict admitted");
+    let (_values_decoded, workers_used, _max_slice_ranked) =
+        whole_dict_heads::last_rank_test_stats();
+    assert!(workers_used >= 2, "expected >= 2 ranking workers, got {workers_used}");
+    drop((retained, sc));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Test `LayoutStrategy` writing a sorted front-coded `DictLayout` with a
+/// trailing `NULL` entry in `values` and non-null `codes` (matching Vortex's
+/// `sort_slice_values_and_remap_codes` null-last order).
+struct TrailingNullFrontCodedDictStrategy {
+    /// Non-null sorted values followed by a trailing `None`.
+    values: Vec<Option<String>>,
+    /// Non-null dictionary codes covering every entry in `values`.
+    codes: Vec<u32>,
+}
+
+#[async_trait::async_trait]
+impl vortex::layout::LayoutStrategy for TrailingNullFrontCodedDictStrategy {
+    /// Writes a sorted, front-coded `DictLayout` with nullable `values` and
+    /// non-nullable `codes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns Vortex errors if layout writing or deserialization fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if row count overflows `u64`.
+    async fn write_stream(
+        &self,
+        ctx: vortex::layout::LayoutWriterContext,
+        sink: vortex::layout::segments::SegmentSinkRef,
+        mut stream: vortex::layout::sequence::SendableSequentialStream,
+        mut eof: vortex::layout::sequence::SequencePointer,
+        session: &vortex::session::VortexSession,
+    ) -> vortex::error::VortexResult<vortex::layout::LayoutRef> {
+        use futures_util::StreamExt as _;
+        use vortex::array::{
+            DeserializeMetadata as _, IntoArray as _, ProstMetadata,
+            arrays::{PrimitiveArray, VarBinViewArray},
+            validity::Validity,
+        };
+        use vortex::dtype::{DType, Nullability::{NonNullable, Nullable}, PType};
+        use vortex::layout::{
+            LayoutDeserializeArgs, LayoutParts, VTable as _,
+            layouts::{
+                dict::{Dict, DictLayoutMetadata, FRONT_CODE_BLOCK_SIZE},
+                flat::writer::FlatLayoutStrategy,
+            },
+            sequence::SequentialStreamAdapter,
+        };
+        let dtype = stream.dtype().clone();
+        while stream.next().await.is_some() {}
+        let encoded: Vec<Option<Vec<u8>>> = self
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                opt.as_ref().map(|s| {
+                    if i % FRONT_CODE_BLOCK_SIZE == 0 {
+                        s.as_bytes().to_vec()
+                    } else {
+                        let mut v = Vec::with_capacity(1 + s.len());
+                        v.push(0_u8);
+                        v.extend_from_slice(s.as_bytes());
+                        v
+                    }
+                })
+            })
+            .collect();
+        let va = VarBinViewArray::from_iter(
+            encoded.iter().map(|o| o.as_deref()),
+            DType::Utf8(Nullable),
+        )
+        .into_array();
+        let flat = FlatLayoutStrategy::default();
+        let mut ve = eof.split_off();
+        let vs = ve.advance();
+        let vstr = Box::pin(SequentialStreamAdapter::new(
+            DType::Utf8(Nullable),
+            futures_util::stream::once(async move { Ok((vs, va)) }),
+        ));
+        let vl = flat
+            .write_stream(ctx.clone(), Arc::clone(&sink), vstr, ve, session)
+            .await?;
+        let rc = u64::try_from(self.codes.len()).expect("rc");
+        let ca = PrimitiveArray::new(
+            vortex::buffer::Buffer::from(self.codes.clone()),
+            Validity::NonNullable,
+        )
+        .into_array();
+        let cs = eof.advance();
+        let cstr = Box::pin(SequentialStreamAdapter::new(
+            DType::Primitive(PType::U32, NonNullable),
+            futures_util::stream::once(async move { Ok((cs, ca)) }),
+        ));
+        let cl = flat.write_stream(ctx, sink, cstr, eof, session).await?;
+        let kids: Arc<dyn vortex::layout::LayoutChildren> =
+            Arc::new(whole_dict_heads::TwoLayoutChildren([vl, cl]));
+        let rctx = vortex::session::registry::ReadContext::new(Vec::new());
+        let mb = [0x08_u8, PType::U32 as u8, 0x10, 0x00, 0x18, 0x01, 0x20, 0x01, 0x28, 0x01];
+        let meta = ProstMetadata::<DictLayoutMetadata>::deserialize(&mb)?;
+        let args = LayoutDeserializeArgs {
+            session,
+            array_read_ctx: &rctx,
+            dtype: &dtype,
+            row_count: rc,
+            segment_ids: Vec::new(),
+            children: kids.as_ref(),
+        };
+        let data = Dict.deserialize(&args, &meta)?;
+        Ok(LayoutParts::new(Dict, dtype, rc, Vec::new(), kids, data).into_layout())
+    }
+}
+
+/// Verifies a sorted front-coded dictionary with a trailing `NULL` value
+/// (non-null codes) produces exact DataFusion parity on `ASC NULLS FIRST`,
+/// `DESC NULLS LAST`, `DESC NULLS FIRST`, and `<> ''`.
+///
+/// # Panics
+///
+/// Panics if flags, parity, null ordering, or pool settlement fail.
+async fn assert_trailing_null_sorted_dict_parity(
+    s: &vortex::session::VortexSession,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::StructArray;
+    use vortex::array::validity::Validity::NonNullable;
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+    use vortex::layout::layouts::struct_::writer::StructStrategy;
+    use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+
+    const NON_NULLS: usize = 64;
+    let null_schema = Arc::new(Schema::new(vec![Field::new(
+        "SearchPhrase",
+        DataType::Utf8,
+        true,
+    )]));
+    let nfx = Q25Fix::new(s, &null_schema, pool);
+    let mut values: Vec<Option<String>> = (0..NON_NULLS).map(|i| Some(format!("a-{i:03}"))).collect();
+    values.push(None);
+    let codes: Vec<u32> = (0..=u32::try_from(NON_NULLS).expect("fits u32")).collect();
+    let len = codes.len();
+    let arr = StructArray::try_new(
+        ["SearchPhrase"].into(),
+        vec![
+            vortex::array::arrays::VarBinViewArray::from_iter(
+                std::iter::repeat_n(Some("x"), len),
+                vortex::dtype::DType::Utf8(vortex::dtype::Nullability::Nullable),
+            )
+            .into_array(),
+        ],
+        len,
+        NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let zoned = ZonedStrategy::new(
+        TrailingNullFrontCodedDictStrategy {
+            values: values.clone(),
+            codes,
+        },
+        FlatLayoutStrategy::default(),
+        ZonedLayoutOptions {
+            block_size: std::num::NonZeroUsize::new(len).expect("nonzero"),
+            ..Default::default()
+        },
+    );
+    nfx.put_arr(
+        "nnull/p00.vortex",
+        arr,
+        Some(Arc::new(StructStrategy::new(
+            Arc::new(FlatLayoutStrategy::default()),
+            Arc::new(zoned),
+        ))),
+    )
+    .await;
+    assert_part_dict_flags(&nfx, "nnull/p00.vortex", (true, true, NON_NULLS + 1)).await;
+    let nctx = nfx.ctx("nnull", "nnull", Arc::clone(pool));
+    for (sql, want_first_null) in [
+        (r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" ASC NULLS FIRST LIMIT 5"#, true),
+        (r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" DESC NULLS LAST LIMIT 5"#, false),
+        (r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" DESC NULLS FIRST LIMIT 5"#, true),
+        (r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC NULLS FIRST LIMIT 5"#, false),
+        (r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" DESC NULLS LAST LIMIT 5"#, false),
+    ] {
+        let (nw, _decoded, _workers, _max_slice) = run_parallel_rank_parity(&nctx, pool, sql).await;
+        assert_eq!(nw.emitted_rows, 5, "{sql}");
+        let fused = concat_batches(
+            &null_schema,
+            &collect(Q25Fix::fuse(&nctx, sql).await, nctx.task_ctx())
+                .await
+                .expect("collect"),
+        )
+        .expect("concat");
+        let col = fused
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(col.is_null(0), want_first_null, "{sql}: got {col:?}");
+    }
+}
+
+/// Negative controls for unsorted dictionaries (full rank) and nullable sorted
+/// front-coded dictionaries (exact parity without misordering nulls).
+///
+/// # Panics
+///
+/// Panics if dictionary flags, parity, full-rank counts, or pool settlement fail.
+async fn assert_unsorted_and_nullable_controls(
+    fx: &Q25Fix,
+    s: &vortex::session::VortexSession,
+    pool: &Arc<dyn MemoryPool>,
+    entries_per_part: usize,
+) {
+    const UNSORTED_PARTS: usize = 2;
+    let unsorted_strat = q25_dict_write_strategy(s, false);
+    for p in 0..UNSORTED_PARTS {
+        let mut unique = Vec::with_capacity(entries_per_part);
+        for i in (0..entries_per_part).rev() {
+            unique.push(format!("u{p:02}-term-{i:04}"));
+        }
+        let mut rows = Vec::with_capacity(entries_per_part * 2);
+        for v in &unique {
+            rows.push(v.as_str());
+            rows.push(v.as_str());
+        }
+        let path = format!("urank/p{p:02}.vortex");
+        fx.put_rows(&path, rows, Some(Arc::clone(&unsorted_strat))).await;
+        assert_part_dict_flags(fx, &path, (false, false, entries_per_part)).await;
+    }
+    let uctx = fx.ctx("urank", "urank", Arc::clone(pool));
+    let (uw, u_decoded, _u_workers, _u_max_slice) = run_parallel_rank_parity(
+        &uctx,
+        pool,
+        r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" ASC LIMIT 10"#,
+    )
+    .await;
+    assert_eq!(uw.slices_total, UNSORTED_PARTS);
+    assert_eq!(uw.entries_ranked, UNSORTED_PARTS * entries_per_part);
+    assert_eq!(u_decoded, UNSORTED_PARTS * entries_per_part);
+
+    assert_trailing_null_sorted_dict_parity(s, pool).await;
+}
+
+/// Verifies parallel multi-part ranking and sorted front-coded early stop
+/// (prefix-only `ASC` / anchor-aligned tail `DESC`) through real
+/// `VortexTopKScanExec`, plus unsorted full-rank and trailing-NULL fallback
+/// negative controls.
+///
+/// # Panics
+///
+/// Panics if dictionary flags, parity, work-budget bounds, parallel worker
+/// proof, or pool settlement fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q25_whole_dict_parallel_ranking_and_sorted_early_stop() {
+    const PARTS: usize = 8;
+    const ENTRIES_PER_PART: usize = 4_096;
+    const LIMIT: usize = 10;
+
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "SearchPhrase",
+        DataType::Utf8,
+        false,
+    )]));
+    let s = crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(64 << 20),
+    );
+    let fx = Q25Fix::new(&s, &schema, &pool);
+    let sorted_strat = q25_dict_write_strategy(&s, true);
+    for p in 0..PARTS {
+        let mut unique = Vec::with_capacity(ENTRIES_PER_PART);
+        unique.push(String::new());
+        for i in 1..ENTRIES_PER_PART {
+            unique.push(format!("p{p:02}-term-{i:04}-query-prefix"));
+        }
+        // Repeat every entry twice so ndv_ratio == 0.5 <= 0.95.
+        let mut rows = Vec::with_capacity(ENTRIES_PER_PART * 2);
+        for v in &unique {
+            rows.push(v.as_str());
+            rows.push(v.as_str());
+        }
+        let path = format!("srank/p{p:02}.vortex");
+        fx.put_rows(&path, rows, Some(Arc::clone(&sorted_strat))).await;
+        assert_part_dict_flags(&fx, &path, (true, true, ENTRIES_PER_PART)).await;
+    }
+
+    let ctx = fx.ctx("srank", "srank", Arc::clone(&pool));
+    let max_budget = PARTS * (LIMIT + 2);
+    let desc_decode_budget = PARTS * vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+    for (sql, want_rows, decode_budget) in [
+        (
+            r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" ASC LIMIT 10"#,
+            LIMIT,
+            max_budget,
+        ),
+        (
+            r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" <> '' ORDER BY "SearchPhrase" DESC LIMIT 10"#,
+            LIMIT,
+            desc_decode_budget,
+        ),
+        (
+            r#"SELECT "SearchPhrase" FROM t ORDER BY "SearchPhrase" ASC LIMIT 10"#,
+            LIMIT,
+            max_budget,
+        ),
+        (
+            r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" = '' ORDER BY "SearchPhrase" ASC LIMIT 10"#,
+            LIMIT,
+            max_budget,
+        ),
+        (
+            r#"SELECT "SearchPhrase" FROM t WHERE "SearchPhrase" = '' ORDER BY "SearchPhrase" DESC LIMIT 10"#,
+            LIMIT,
+            max_budget,
+        ),
+    ] {
+        let (w, values_decoded, workers_used, max_slice_ranked) =
+            run_parallel_rank_parity(&ctx, &pool, sql).await;
+        assert_eq!(w.slices_total, PARTS, "{sql}");
+        assert_eq!(w.emitted_rows, want_rows, "{sql}");
+        assert!(
+            w.entries_ranked > 0 && w.entries_ranked <= max_budget,
+            "{sql}: expected sorted early stop 0 < entries_ranked <= {max_budget}, got {}",
+            w.entries_ranked
+        );
+        assert!(
+            max_slice_ranked > 0 && max_slice_ranked <= LIMIT + 2,
+            "{sql}: expected per-slice bound 0 < max_slice_ranked <= {}, got {max_slice_ranked}",
+            LIMIT + 2
+        );
+        assert!(
+            values_decoded > 0 && values_decoded <= decode_budget,
+            "{sql}: expected sub-slice decode 0 < values_decoded <= {decode_budget}, got {values_decoded}"
+        );
+        assert!(
+            workers_used >= 2,
+            "{sql}: expected multi-worker ranking (>= 2), got {workers_used}"
+        );
+    }
+
+    assert_parallel_ranking_barrier_proof(&fx, &pool).await;
+    assert_unsorted_and_nullable_controls(&fx, &s, &pool, ENTRIES_PER_PART).await;
+}

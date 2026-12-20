@@ -712,6 +712,8 @@ pub(crate) struct FullDictSlice {
     pub(crate) row_count: usize,
     /// Whether `values_layout` is stored front-coded (`DictLayout::is_front_coded`).
     pub(crate) is_front_coded: bool,
+    /// Whether `values_layout` is strictly lexicographically sorted (`DictLayout::is_sorted`).
+    pub(crate) is_sorted: bool,
     /// The front-coded dictionary located by its layout in the inspected
     /// file, through which its resident fingerprint runs are reached; `None`
     /// before inspection, for a dictionary not front-coded, or without a
@@ -834,6 +836,7 @@ fn collect_field_full_dict_slices(
             values_len,
             row_count,
             is_front_coded: dict.is_front_coded(),
+            is_sorted: dict.is_sorted(),
             dictionary: None,
         });
         return Ok(true);

@@ -109,6 +109,9 @@ pub(crate) struct WorkerIngestResult {
     /// Identities appended straight into `T1`'s pool without a table probe.
     #[cfg(test)]
     pub(crate) direct_appends: usize,
+    /// Fixed-batch pushes: `[grouped_int, rider_runs, dict_group_pairs]`.
+    #[cfg(test)]
+    pub(crate) fixed_batch_pushes: [usize; 3],
 }
 
 impl WorkerIngestResult {
@@ -282,6 +285,8 @@ struct TileIngestSink<'a> {
     typed_pair_pushes: &'a mut usize,
     #[cfg(any(test, feature = "test-support"))]
     dict_int_pushes: &'a mut usize,
+    #[cfg(test)]
+    pub(super) fixed_batch_pushes: &'a mut [usize; 3],
 }
 
 /// Builds a [`TileIngestSink`] over disjoint field borrows of the worker `$w`.
@@ -324,6 +329,8 @@ macro_rules! tile_ingest_sink {
             typed_pair_pushes: &mut $w.typed_pair_pushes,
             #[cfg(any(test, feature = "test-support"))]
             dict_int_pushes: &mut $w.dict_int_pushes,
+            #[cfg(test)]
+            fixed_batch_pushes: &mut $w.fixed_batch_pushes,
         }
     };
 }
@@ -468,6 +475,9 @@ pub(crate) struct EngineIngestWorker {
     /// Identities appended straight into `T1`'s pool without a table probe.
     #[cfg(test)]
     direct_appends: usize,
+    /// Fixed-batch pushes: `[grouped_int, rider_runs, dict_group_pairs]`.
+    #[cfg(test)]
+    fixed_batch_pushes: [usize; 3],
 }
 
 impl EngineIngestWorker {
@@ -611,6 +621,7 @@ impl EngineIngestWorker {
             && global_text_pair_template(&layout.fold, &mut scratch.pair)
                 == Some(([0, 0, 1, 0], 3));
 
+        let res = |n| FusedReservation::new(format!("{n}[{worker_idx}]"), pool);
         Ok(Self {
             scratch_pair: scratch.pair,
             scratch_group: scratch.group,
@@ -642,11 +653,8 @@ impl EngineIngestWorker {
             entry_runs: EntryRunSet::new(format!("DistinctEntryRuns[{worker_idx}]"), pool),
             group_riders,
             text_reg: WorkerTextRegistry::new(worker_u32),
-            text_res: FusedReservation::new(format!("DistinctText[{worker_idx}]"), pool),
-            span_fallback_res: FusedReservation::new(
-                format!("DistinctSpanFallback[{worker_idx}]"),
-                pool,
-            ),
+            text_res: res("DistinctText"),
+            span_fallback_res: res("DistinctSpanFallback"),
             partial_arg_reps: HashMap::new(),
             input_rows: 0,
             qualifying_rows: 0,
@@ -675,6 +683,8 @@ impl EngineIngestWorker {
             dict_int_pushes: 0,
             #[cfg(test)]
             direct_appends: 0,
+            #[cfg(test)]
+            fixed_batch_pushes: [0; 3],
         })
     }
 
@@ -1441,6 +1451,8 @@ impl EngineIngestWorker {
             forced_composite_hash_hits: self.forced_composite_hash_hits,
             #[cfg(test)]
             direct_appends: self.direct_appends,
+            #[cfg(test)]
+            fixed_batch_pushes: self.fixed_batch_pushes,
         })
     }
 }
@@ -2026,22 +2038,9 @@ fn flush_carried_pair(
     sink: &mut TileIngestSink<'_>,
     t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
-    flush_carried_pair_as::<UNLIFTED>(sink, t1)
-}
-
-/// [`flush_carried_pair`] through [`T1Writer::push_lifted`]`::<W>`, for
-/// loops that lifted the pair width to `W` once per tile.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] if `t1` insertion fails.
-fn flush_carried_pair_as<const W: usize>(
-    sink: &mut TileIngestSink<'_>,
-    t1: &mut T1Writer<'_, '_>,
-) -> DataFusionResult<()> {
     if sink.carried_key.take().is_some() {
         let pair_rw = sink.layout.fold.record.words();
-        t1.push_lifted::<W>(&sink.carried_pair[..pair_rw], sink.block_store)?;
+        t1.push_lifted::<UNLIFTED>(&sink.carried_pair[..pair_rw], sink.block_store)?;
     }
     Ok(())
 }

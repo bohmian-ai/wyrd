@@ -36,6 +36,20 @@ fn ingest_int_distinct(
     riders: &[RiderColSpec],
     batches: &[(&[Option<i32>], &ArrayRef)],
 ) -> DataFusionResult<Stored> {
+    Ok(ingest_int_distinct_with_pushes(grouped, riders, batches)?.0)
+}
+
+/// Exact output records and worker-owned fixed-batch push counters for one
+/// integer distinct run.
+///
+/// # Errors
+///
+/// Propagates setup, ingest, finish, or visit failures.
+fn ingest_int_distinct_with_pushes(
+    grouped: bool,
+    riders: &[RiderColSpec],
+    batches: &[(&[Option<i32>], &ArrayRef)],
+) -> DataFusionResult<(Stored, [usize; 3])> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let data_type = batches[0].1.data_type().clone();
     let spec = FusedDistinctSpec {
@@ -66,6 +80,7 @@ fn ingest_int_distinct(
     }
     let res = worker.finish()?;
     assert_eq!(res.input_rows, rows);
+    let pushes = res.fixed_batch_pushes;
     let mut stored = Stored::new();
     for part in 0..1_u32 << res.pbits {
         let recs = stored.entry(part).or_default();
@@ -80,7 +95,7 @@ fn ingest_int_distinct(
     }
     drop(res);
     assert_eq!(pool.reserved(), 0, "dropped result releases the pool");
-    Ok(stored)
+    Ok((stored, pushes))
 }
 
 /// Signed `(i32 group, i64 distinct)` tiles with null groups and args,
@@ -565,5 +580,576 @@ fn dict_fingerprint_domain_walk_skips_nulls_and_refuses_missing_fps() -> DataFus
         .for_each_valid(&cancel, |_| false, |_| Ok(()))
         .expect_err("cancelled walk past the fingerprints stops");
     assert!(err.to_string().contains("query cancelled"), "{err}");
+    Ok(())
+}
+
+/// Builds a Vortex chunk of `(grp: DictArray<u32, VarBinView>, uid: Int64)` rows.
+fn make_dict_int_chunk(
+    codes: &[u32],
+    dict: &[&str],
+    g_valid: &[bool],
+    uids: &[Option<i64>],
+) -> VortexArrayRef {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::dtype::FieldNames;
+
+    let dict_arr = DictArray::try_new(
+        PrimitiveArray::new(
+            Buffer::from_iter(codes.iter().copied()),
+            Validity::from_iter(g_valid.iter().copied()),
+        )
+        .into_array(),
+        VarBinViewArray::from_iter_str(dict.iter().copied()).into_array(),
+    )
+    .expect("dict")
+    .into_array();
+    let uid_arr = PrimitiveArray::new(
+        Buffer::from_iter(uids.iter().map(|u| u.unwrap_or(0))),
+        Validity::from_iter(uids.iter().map(Option::is_some)),
+    )
+    .into_array();
+    StructArray::try_new(
+        FieldNames::from(["grp", "uid"]),
+        vec![dict_arr, uid_arr],
+        codes.len(),
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array()
+}
+
+/// Verifies `15/16/17` and `31/32/33` closed-record counts flush partial and
+/// full `T1FixedBatch` chunks identically to the reference set for no-rider
+/// grouped integer tiles, mid-batch `T1` bypass preserves every suffix record,
+/// and global integer distinct stays outside the fixed batcher.
+///
+/// # Errors
+///
+/// Propagates fixture ingest failures.
+///
+/// # Panics
+///
+/// Panics if stored records, bypass parity, or batch participation counters
+/// diverge from expected.
+#[test]
+fn batched_grouped_int_boundaries_bypass_and_excluded_global() -> DataFusionResult<()> {
+    for &n in &[15_usize, 16, 17, 31, 32, 33, 64] {
+        let g: Vec<Option<i32>> = (0..n)
+            .map(|i| Some(i32::try_from(i).expect("i32")))
+            .collect();
+        let d: Vec<Option<i64>> = (0..n)
+            .map(|i| Some(i64::try_from(i * 31 + 7).expect("i64")))
+            .collect();
+        let v: ArrayRef = Arc::new(Int64Array::from(d.clone()));
+        let (got, pushes) = ingest_int_distinct_with_pushes(true, &[], &[(&g, &v)])?;
+        let mut actual: Vec<Vec<u64>> = got.into_values().flatten().collect();
+        actual.sort_unstable();
+        let mut expect: Vec<Vec<u64>> = g
+            .iter()
+            .zip(&d)
+            .map(|(gi, di)| {
+                vec![
+                    i64::from(gi.expect("g")).cast_unsigned(),
+                    di.expect("d").cast_unsigned(),
+                    0,
+                    1,
+                ]
+            })
+            .collect();
+        expect.sort_unstable();
+        assert_eq!(actual, expect, "n={n}");
+        assert_eq!(pushes, [n, 0, 0], "grouped int n={n} must batch");
+    }
+
+    // Trigger T1 bypass mid-chunk with many distinct keys.
+    let n = 40_000_usize;
+    let g: Vec<Option<i32>> = (0..n)
+        .map(|i| Some(i32::try_from(i % 257).expect("i32")))
+        .collect();
+    let d: Vec<Option<i64>> = (0..n)
+        .map(|i| Some(i64::try_from(i).expect("i64")))
+        .collect();
+    let v: ArrayRef = Arc::new(Int64Array::from(d.clone()));
+    let (got, pushes) = ingest_int_distinct_with_pushes(true, &[], &[(&g, &v)])?;
+    let mut actual: Vec<Vec<u64>> = got.into_values().flatten().collect();
+    actual.sort_unstable();
+    let mut expect: Vec<Vec<u64>> = g
+        .iter()
+        .zip(&d)
+        .map(|(gi, di)| {
+            vec![
+                i64::from(gi.expect("g")).cast_unsigned(),
+                di.expect("d").cast_unsigned(),
+                0,
+                1,
+            ]
+        })
+        .collect();
+    expect.sort_unstable();
+    assert_eq!(actual, expect);
+    assert_eq!(pushes[0], n, "mid-batch bypass keeps batching contract");
+
+    // Global integer distinct is intentionally excluded from T1FixedBatch.
+    let nulls = vec![None; 33];
+    let v33: ArrayRef = Arc::new(Int64Array::from((0..33_i64).map(Some).collect::<Vec<_>>()));
+    let (_, global_pushes) = ingest_int_distinct_with_pushes(false, &[], &[(&nulls, &v33)])?;
+    assert_eq!(global_pushes, [0, 0, 0], "global int stays unbatched");
+    Ok(())
+}
+
+/// Verifies batched closed rider runs across `15/16/17` and `31/32/33`
+/// boundaries, cross-tile carried pairs (never flushed early at tile end),
+/// widened `SUM`/`AVG`/`COUNT(*)` folding, `SUM` overflow error propagation,
+/// and unlifted (`> 8` word) exclusion.
+///
+/// # Errors
+///
+/// Propagates non-overflow ingest failures.
+///
+/// # Panics
+///
+/// Panics if run counts, rider sums/counts, overflow refusal, or batch
+/// participation counters diverge.
+#[test]
+fn batched_grouped_int_riders_carry_boundaries_and_overflow() -> DataFusionResult<()> {
+    let sum_count = [
+        RiderColSpec {
+            col_idx: Some(1),
+            kind: RiderKind::Sum {
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+            },
+        },
+        RiderColSpec {
+            col_idx: None,
+            kind: RiderKind::CountStar,
+        },
+    ];
+    let avg_count = [
+        RiderColSpec {
+            col_idx: Some(1),
+            kind: RiderKind::Avg {
+                input_type: DataType::Int64,
+            },
+        },
+        RiderColSpec {
+            col_idx: None,
+            kind: RiderKind::CountStar,
+        },
+    ];
+    for &closed in &[15_usize, 16, 17, 31, 32, 33] {
+        let total_runs = closed + 1;
+        let g: Vec<Option<i32>> = (0..total_runs)
+            .map(|i| Some(i32::try_from(i).expect("i32")))
+            .collect();
+        let d: Vec<Option<i64>> = (0..total_runs)
+            .map(|i| Some(i64::try_from(i + 1).expect("i64")))
+            .collect();
+        let v: ArrayRef = Arc::new(Int64Array::from(d));
+        for riders in [&sum_count[..], &avg_count[..]] {
+            let (got, pushes) = ingest_int_distinct_with_pushes(true, riders, &[(&g, &v)])?;
+            assert_eq!(got.values().map(Vec::len).sum::<usize>(), total_runs);
+            assert_eq!(
+                pushes[1], closed,
+                "closed={closed} stages only closed runs, never open carry"
+            );
+        }
+    }
+
+    // Cross-tile repeated pair with SUM + COUNT(*) (width 7) and AVG + COUNT(*) (width 8):
+    // tile 1 ends with (7, 70), tile 2 continues (7, 70) for 3 more rows then (8, 80).
+    let g1 = [Some(1), Some(7), Some(7)];
+    let d1: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), Some(70), Some(70)]));
+    let g2 = [Some(7), Some(7), Some(7), Some(8)];
+    let d2: ArrayRef = Arc::new(Int64Array::from(vec![
+        Some(70),
+        Some(70),
+        Some(70),
+        Some(80),
+    ]));
+    let (got, pushes) =
+        ingest_int_distinct_with_pushes(true, &sum_count, &[(&g1, &d1), (&g2, &d2)])?;
+    let all: Vec<Vec<u64>> = got.into_values().flatten().collect();
+    assert_eq!(all.len(), 3, "cross-tile pair folds to one record");
+    let rec7 = all
+        .iter()
+        .find(|r| r[0] == 7 && r[1] == 70)
+        .expect("pair (7,70)");
+    assert_eq!(rec7[3], 350, "SUM across both tiles");
+    assert_eq!(rec7[4], 5, "COUNT(*) across both tiles");
+    assert_eq!(pushes[1], 2, "only (1,10) and (7,70) closed via batch");
+
+    let (got_avg, avg_pushes) =
+        ingest_int_distinct_with_pushes(true, &avg_count, &[(&g1, &d1), (&g2, &d2)])?;
+    let avg_all: Vec<Vec<u64>> = got_avg.into_values().flatten().collect();
+    let avg7 = avg_all
+        .iter()
+        .find(|r| r[0] == 7 && r[1] == 70)
+        .expect("avg pair (7,70)");
+    assert_eq!(f64::from_bits(avg7[3]).to_bits(), 350.0_f64.to_bits());
+    assert_eq!((avg7[4], avg7[5], avg_pushes[1]), (5, 5, 2));
+
+    // SUM(i64) overflow wraps identically to the scalar rider fold.
+    let g_ov = [Some(1), Some(1), Some(2)];
+    let d_ov: ArrayRef = Arc::new(Int64Array::from(vec![
+        Some(i64::MAX),
+        Some(i64::MAX),
+        Some(1),
+    ]));
+    let (ov, _) = ingest_int_distinct_with_pushes(true, &sum_count[..1], &[(&g_ov, &d_ov)])?;
+    let ov_rec = ov
+        .values()
+        .flatten()
+        .find(|r| r[0] == 1)
+        .expect("overflow pair");
+    assert_eq!(ov_rec[3], i64::MAX.wrapping_add(i64::MAX).cast_unsigned());
+
+    // Unlifted (> 8 word) rider record (SUM + AVG + COUNT(*)) stays off T1FixedBatch.
+    let wide_riders = [
+        sum_count[0].clone(),
+        avg_count[0].clone(),
+        sum_count[1].clone(),
+    ];
+    let g_w = [Some(1), Some(2), Some(3)];
+    let d_w: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), Some(20), Some(30)]));
+    let (got_w, pushes_w) = ingest_int_distinct_with_pushes(true, &wide_riders, &[(&g_w, &d_w)])?;
+    assert_eq!(got_w.values().map(Vec::len).sum::<usize>(), 3);
+    assert_eq!(pushes_w[1], 0, "unlifted width stays off T1FixedBatch");
+    Ok(())
+}
+
+/// Verifies `TypedPairTile::push_batched` over `15/16/17` and `31/32/33`
+/// distinct pairs, forced hash collisions, cross-part equal strings with
+/// different dictionary codes, and nullable group/argument flags.
+///
+/// # Errors
+///
+/// Propagates Vortex fixture or ingest failures.
+///
+/// # Panics
+///
+/// Panics if stored records, representative counts, or batch pushes diverge.
+#[test]
+fn batched_dict_group_pairs_collisions_reps_and_boundaries() -> DataFusionResult<()> {
+    use vortex::array::VortexSessionExecute as _;
+
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Utf8)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
+    let rw = layout.fold.record.words();
+    let kw = layout.fold.record.key_words;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let session = VortexSession::empty();
+    let mut ctx = session.create_execution_ctx();
+
+    for &n in &[15_usize, 16, 17, 31, 32, 33] {
+        let words: Vec<String> = (0..n).map(|i| format!("k{i:03}")).collect();
+        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+        let codes: Vec<u32> = (0..n).map(|i| u32::try_from(i).expect("u32")).collect();
+        let g_valid = vec![true; n];
+        let uids: Vec<Option<i64>> = (0..n)
+            .map(|i| Some(i64::try_from(i).expect("i64")))
+            .collect();
+        let chunk = make_dict_int_chunk(&codes, &refs, &g_valid, &uids);
+        let mut w = EngineIngestWorker::try_new(
+            Arc::clone(&layout),
+            0,
+            64,
+            0,
+            1,
+            &pool,
+            CancellationToken::new(),
+        )?;
+        w.consume_vortex_chunk(chunk, &session, &mut ctx)?;
+        let res = w.finish()?;
+        let pushes = res.fixed_batch_pushes;
+        let mut count = 0_usize;
+        for p in 0..1_u32 << res.pbits {
+            res.visit_partition(&layout.fold.record, p, &mut |s| {
+                count += s.chunks_exact(rw).len();
+                Ok(ControlFlow::Continue(()))
+            })?;
+        }
+        assert_eq!(count, n, "n={n}");
+        assert_eq!(pushes[2], n, "dict pair n={n} must batch");
+    }
+
+    // Forced hash collision + equal strings under reversed dictionary codes + nulls.
+    let mut w = EngineIngestWorker::try_new(
+        Arc::clone(&layout),
+        0,
+        64,
+        0,
+        1,
+        &pool,
+        CancellationToken::new(),
+    )?;
+    w.set_forced_composite_hash(Some(0xDEAD_BEEF));
+    let c1 = make_dict_int_chunk(
+        &[0, 1, 0, 2],
+        &["alpha", "beta", "gamma"],
+        &[true, true, false, true],
+        &[Some(1), Some(2), Some(3), None],
+    );
+    let c2 = make_dict_int_chunk(
+        &[2, 1, 0],
+        &["gamma", "beta", "alpha"],
+        &[true, true, true],
+        &[Some(1), Some(2), Some(4)],
+    );
+    w.consume_vortex_chunk(c1, &session, &mut ctx)?;
+    w.consume_vortex_chunk(c2, &session, &mut ctx)?;
+    let res = w.finish()?;
+    let pushes = res.fixed_batch_pushes;
+    let mut keys = BTreeSet::new();
+    for p in 0..1_u32 << res.pbits {
+        res.visit_partition(&layout.fold.record, p, &mut |s| {
+            for r in s.chunks_exact(rw) {
+                keys.insert(r[..kw].to_vec());
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+    }
+    assert_eq!(keys.len(), 5, "distinct (fp, arg, flags) under collision");
+    assert!(pushes[2] >= 5, "dict collision path must batch");
+    drop(res);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Builds a [`WorkerPartitions`] holding either one resident-only record or
+/// one spill-only record at `part`, or an empty worker when `rec` is `None`.
+fn make_worker_partitions(
+    desc: &crate::engine::RecordDesc,
+    pbits: u8,
+    pool: &Arc<dyn MemoryPool>,
+    part: u32,
+    rec: Option<&[u64]>,
+    resident_only: bool,
+) -> DataFusionResult<WorkerPartitions> {
+    use crate::engine::owner::PartitionInput as _;
+    use crate::engine::t1::BlockSink as _;
+
+    let num_parts = 1_usize << pbits;
+    let rw = desc.words();
+    let mut store = BlockStore::new(num_parts, rw, TrackedReservation::new("TestStore", pool))?;
+    let depot = RegionDepot::governing(pool);
+    let mut buf = Vec::new();
+    let mut res = TrackedReservation::new("TestT1", pool);
+    let words = 1_usize << 20;
+    buf.resize(words, 0);
+    res.sync_exact(words * 8)?;
+    let plan = T1Plan {
+        partition_bits: Some(pbits),
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(&mut buf, desc, plan)?;
+    if let Some(r) = rec {
+        if resident_only {
+            t1.writer(None).push(r, &mut store)?;
+            assert_eq!(store.estimated_records(part), 0, "must stay resident-only");
+        } else {
+            store.flush_block(part, r, 1)?;
+        }
+    }
+    let state = t1.suspend();
+    let guard = T1StorageGuard {
+        buf,
+        res,
+        region: depot,
+    };
+    WorkerPartitions::retain(store, guard, state, desc, &CancellationToken::new())
+}
+
+/// Collects every record across `num_parts` partitions of `stores`.
+fn collect_store_records(stores: &[BlockStore], num_parts: u32, rw: usize) -> BTreeSet<Vec<u64>> {
+    use crate::engine::owner::PartitionInput as _;
+
+    let mut set = BTreeSet::new();
+    for s in stores {
+        for p in 0..num_parts {
+            s.visit_partition(p, &mut |b| {
+                set.extend(b.chunks_exact(rw).map(<[u64]>::to_vec));
+                Ok(ControlFlow::Continue(()))
+            })
+            .expect("visit");
+        }
+    }
+    set
+}
+
+/// Verifies sparse 2,048-partition skew resplit filters `nonempty_parts` to
+/// only populated roots across resident-only and spill-only shards, skips
+/// batcher and recovery on empty shards, falls back cleanly to the full
+/// directory when the identifier list reservation is refused, and cancels
+/// promptly with zero leaked pool bytes.
+///
+/// # Errors
+///
+/// Propagates unexpected setup or resplit failures.
+///
+/// # Panics
+///
+/// Panics if filtering, empty-shard skipping, fallback parity, cancellation,
+/// or pool settlement differs from expected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sparse_2048_resplit_filters_roots_skips_empty_falls_back_and_cancels()
+-> DataFusionResult<()> {
+    use super::super::merge::{MergeShape, MergeStores, ShardedBlockStores};
+    use crate::engine::topk::CancelFlag;
+
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int32)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
+    let desc = &layout.fold.record;
+    let (pbits, num_parts) = (11_u8, 2_048_usize);
+    let (rw, route) = (desc.words(), desc.route_words.min(desc.key_words));
+    let (rec_res, rec_spill) = ([11_u64, 101, 0, 1], [22_u64, 202, 0, 1]);
+    let part_res = KeyHash::of(&rec_res[..route]).partition(u32::from(pbits));
+    let part_spill = KeyHash::of(&rec_spill[..route]).partition(u32::from(pbits));
+
+    let base_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 << 20));
+    let stores = Arc::new(MergeStores::Workers(vec![
+        make_worker_partitions(desc, pbits, &base_pool, part_res, Some(&rec_res), true)?,
+        make_worker_partitions(desc, pbits, &base_pool, part_spill, Some(&rec_spill), false)?,
+        make_worker_partitions(desc, pbits, &base_pool, 0, None, false)?,
+        make_worker_partitions(desc, pbits, &base_pool, 0, None, false)?,
+    ]));
+    let all_parts: Vec<u32> = (0..2_048_u32).collect();
+    let live_cancel = CancelFlag::new(CancellationToken::new());
+    for (owner_id, expect) in [vec![part_res], vec![part_spill], Vec::new(), Vec::new()]
+        .iter()
+        .enumerate()
+    {
+        let shard = ShardedBlockStores {
+            stores: &stores,
+            desc,
+            cancel: &live_cancel,
+            owner_id,
+            owners: 4,
+        };
+        let mut r = TrackedReservation::new("NonemptyTest", &base_pool);
+        assert_eq!(&shard.nonempty_parts(&all_parts, &mut r)?, expect);
+    }
+    let cancelled_token = CancellationToken::new();
+    cancelled_token.cancel();
+    let cancelled = CancelFlag::new(cancelled_token);
+    let shard0 = ShardedBlockStores {
+        stores: &stores,
+        desc,
+        cancel: &cancelled,
+        owner_id: 0,
+        owners: 4,
+    };
+    let mut r_cancel = TrackedReservation::new("CancelFilter", &base_pool);
+    assert!(shard0.nonempty_parts(&all_parts, &mut r_cancel).is_err());
+    drop(r_cancel);
+
+    let shape = MergeShape {
+        pbits,
+        num_parts,
+        owners: 4,
+        est_groups: 4,
+        total_rows: 2,
+    };
+    assert!(
+        super::super::merge::resplit_skewed_group_stores(
+            Arc::clone(&layout),
+            Arc::clone(&stores),
+            shape,
+            &base_pool,
+            &cancelled,
+            None,
+            None,
+        )
+        .await
+        .is_err()
+    );
+    assert_sparse_resplit_and_fallback(
+        layout,
+        stores,
+        shape,
+        (part_res, part_spill, rw),
+        base_pool,
+        &live_cancel,
+    )
+    .await
+}
+
+/// Exercises normal sparse resplit (resident-only, spill-only, empty shards)
+/// and refused list-reservation fallback to the full 2,048-part directory.
+async fn assert_sparse_resplit_and_fallback(
+    layout: Arc<DistinctEngineLayout>,
+    stores: Arc<super::super::merge::MergeStores>,
+    shape: super::super::merge::MergeShape,
+    (part_res, part_spill, rw): (u32, u32, usize),
+    base_pool: Arc<dyn MemoryPool>,
+    live_cancel: &crate::engine::topk::CancelFlag,
+) -> DataFusionResult<()> {
+    use super::super::merge::{ResplitTrace, resplit_skewed_group_stores};
+    use crate::fused::test_support::PeakTrackingPool;
+
+    let (trace, trace_fb): (ResplitTrace, ResplitTrace) = (Arc::default(), Arc::default());
+    let out_sparse = resplit_skewed_group_stores(
+        Arc::clone(&layout),
+        Arc::clone(&stores),
+        shape,
+        &base_pool,
+        live_cancel,
+        None,
+        Some(Arc::clone(&trace)),
+    )
+    .await?;
+    let mut seen = trace.lock().expect("trace").clone();
+    seen.sort_by_key(|e| e.0);
+    assert_eq!(
+        seen,
+        vec![
+            (0, false, vec![part_res], true),
+            (1, false, vec![part_spill], true),
+            (2, false, Vec::new(), false),
+            (3, false, Vec::new(), false),
+        ]
+    );
+    let expect_recs = collect_store_records(&out_sparse, 2_048, rw);
+    assert_eq!(expect_recs.len(), 2);
+    let refuse_pool: Arc<dyn MemoryPool> = Arc::new(
+        PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(128 << 20)))
+            .with_consumer_cap("DistinctSkewResplitParts", 0),
+    );
+    let out_fb = resplit_skewed_group_stores(
+        layout,
+        Arc::clone(&stores),
+        shape,
+        &refuse_pool,
+        live_cancel,
+        None,
+        Some(Arc::clone(&trace_fb)),
+    )
+    .await?;
+    let fb_seen = trace_fb.lock().expect("trace").clone();
+    assert!(fb_seen.iter().all(|e| e.1 && e.2.len() == 2_048 && e.3));
+    assert_eq!(collect_store_records(&out_fb, 2_048, rw), expect_recs);
+    drop((out_sparse, out_fb, stores));
+    assert_eq!((refuse_pool.reserved(), base_pool.reserved()), (0, 0));
     Ok(())
 }

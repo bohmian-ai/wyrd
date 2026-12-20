@@ -10,7 +10,7 @@ use crate::engine::block_store::BlockStore;
 use crate::engine::distinct::{SINGLE_ARG_PAIR_MAX_WORDS, SingleArgPairLayout};
 use crate::engine::key::CodeRepresentative;
 use crate::engine::t1::T1Writer;
-use crate::engine::t1_batch::UNLIFTED;
+use crate::engine::t1_batch::T1FixedBatch;
 use crate::vortex_scan::prepared_lanes::dict::PreparedDictLane;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -21,9 +21,28 @@ use super::super::extract::{
 };
 use super::super::plan::{DistinctEngineLayout, GroupColRep};
 use super::super::spec::DistinctValKind;
-use super::{
-    TileIngestSink, flush_carried_pair, flush_carried_pair_as, fold_adjacent_riders_into_carried,
-};
+use super::{TileIngestSink, flush_carried_pair, fold_adjacent_riders_into_carried};
+
+/// Stages one fixed-width record into `batch`, counting test participation
+/// only on the batched path so reverting to scalar `T1Writer` pushes fails.
+///
+/// # Errors
+///
+/// Propagates [`T1FixedBatch::push`] errors.
+#[inline]
+fn push_batched_rec<const W: usize>(
+    batch: &mut T1FixedBatch<W>,
+    rec: [u64; W],
+    t1: &mut T1Writer<'_, '_>,
+    store: &mut BlockStore,
+    #[cfg(test)] counter: &mut usize,
+) -> DataFusionResult<()> {
+    #[cfg(test)]
+    {
+        *counter += 1;
+    }
+    batch.push(rec, t1, store)
+}
 
 /// Reads canonical `(group, distinct, flags)` words for one integer tile row, zeroing nulls.
 ///
@@ -71,16 +90,17 @@ const fn grouped_pair<const W: usize>(g: u64, d: u64, flags: u64) -> [u64; W] {
     rec
 }
 
-/// Pushes an all-valid `(group, distinct)` typed slice pair into `t1` as
-/// [`grouped_pair`]`::<W>` records with adjacent duplicate collapse and zero
-/// per-row slice enum dispatch.
+/// Stages an all-valid `(group, distinct)` typed slice pair into a tile-local
+/// [`T1FixedBatch`]`::<W>` as [`grouped_pair`]`::<W>` records with adjacent
+/// duplicate collapse and zero per-row slice enum dispatch, flushing once at
+/// successful tile exit.
 ///
 /// `tile_len` rows are read from each slice, and `W` is the pair record
 /// width the writer's descriptor declares.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`](datafusion::error::DataFusionError) if `t1` insertion fails.
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) if `t1` insertion or flush fails.
 ///
 /// # Panics
 ///
@@ -91,7 +111,9 @@ fn push_grouped_int_all_valid_slices<const W: usize, G: Copy, D: Copy>(
     to_d: impl Fn(D) -> u64,
     t1: &mut T1Writer<'_, '_>,
     block_store: &mut BlockStore,
+    #[cfg(test)] counter: &mut usize,
 ) -> DataFusionResult<()> {
+    let mut batch = T1FixedBatch::<W>::new();
     let mut prev: Option<(u64, u64)> = None;
     for (&gr, &dr) in g_slice[..tile_len].iter().zip(&d_slice[..tile_len]) {
         let g = to_g(gr);
@@ -100,19 +122,26 @@ fn push_grouped_int_all_valid_slices<const W: usize, G: Copy, D: Copy>(
             continue;
         }
         prev = Some((g, d));
-        t1.push_fixed(grouped_pair::<W>(g, d, 0), block_store)?;
+        push_batched_rec(
+            &mut batch,
+            grouped_pair::<W>(g, d, 0),
+            t1,
+            block_store,
+            #[cfg(test)]
+            counter,
+        )?;
     }
-    Ok(())
+    batch.flush(t1, block_store)
 }
 
-/// Pushes one no-rider grouped integer tile into `t1` as
-/// [`grouped_pair`]`::<W>` records with adjacent duplicate collapse: typed
-/// slice loops for all-valid `I32`/`I64` groups over `I64` arguments,
-/// otherwise per-row lane reads with null flags.
+/// Pushes one no-rider grouped integer tile into `t1` through a tile-local
+/// [`T1FixedBatch`]`::<W>` as [`grouped_pair`]`::<W>` records with adjacent
+/// duplicate collapse: typed slice loops for all-valid `I32`/`I64` groups over
+/// `I64` arguments, otherwise per-row lane reads with null flags.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`](datafusion::error::DataFusionError) if `t1` insertion fails.
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) if `t1` insertion or flush fails.
 ///
 /// # Panics
 ///
@@ -123,6 +152,7 @@ fn push_grouped_int_pairs<const W: usize>(
     tile_len: usize,
     t1: &mut T1Writer<'_, '_>,
     bs: &mut BlockStore,
+    #[cfg(test)] counter: &mut usize,
 ) -> DataFusionResult<()> {
     let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
         && matches!(distinct_lane.1, ResolvedValidity::AllValid);
@@ -130,21 +160,45 @@ fn push_grouped_int_pairs<const W: usize>(
     let s64 = i64::cast_unsigned;
     match (group_lane.0, distinct_lane.0) {
         (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) if all_valid => {
-            push_grouped_int_all_valid_slices::<W, _, _>((g, d, tile_len), s32, s64, t1, bs)
+            push_grouped_int_all_valid_slices::<W, _, _>(
+                (g, d, tile_len),
+                s32,
+                s64,
+                t1,
+                bs,
+                #[cfg(test)]
+                counter,
+            )
         }
         (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) if all_valid => {
-            push_grouped_int_all_valid_slices::<W, _, _>((g, d, tile_len), s64, s64, t1, bs)
+            push_grouped_int_all_valid_slices::<W, _, _>(
+                (g, d, tile_len),
+                s64,
+                s64,
+                t1,
+                bs,
+                #[cfg(test)]
+                counter,
+            )
         }
         _ => {
+            let mut batch = T1FixedBatch::<W>::new();
             let mut prev: Option<(u64, u64, u64)> = None;
             for row in 0..tile_len {
                 let k = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
                 if prev != Some(k) {
                     prev = Some(k);
-                    t1.push_fixed(grouped_pair::<W>(k.0, k.1, k.2), bs)?;
+                    push_batched_rec(
+                        &mut batch,
+                        grouped_pair::<W>(k.0, k.1, k.2),
+                        t1,
+                        bs,
+                        #[cfg(test)]
+                        counter,
+                    )?;
                 }
             }
-            Ok(())
+            batch.flush(t1, bs)
         }
     }
 }
@@ -245,9 +299,25 @@ pub(super) fn try_ingest_grouped_int_distinct_tile(
         // `resolve_grouped_int_lanes` admits only 2- or 3-word keys here.
         let bs = &mut *sink.block_store;
         if pair_rw == 3 {
-            push_grouped_int_pairs::<3>(group_lane, distinct_lane, tile_len, t1, bs)?;
+            push_grouped_int_pairs::<3>(
+                group_lane,
+                distinct_lane,
+                tile_len,
+                t1,
+                bs,
+                #[cfg(test)]
+                &mut sink.fixed_batch_pushes[0],
+            )?;
         } else {
-            push_grouped_int_pairs::<4>(group_lane, distinct_lane, tile_len, t1, bs)?;
+            push_grouped_int_pairs::<4>(
+                group_lane,
+                distinct_lane,
+                tile_len,
+                t1,
+                bs,
+                #[cfg(test)]
+                &mut sink.fixed_batch_pushes[0],
+            )?;
         }
         *sink.input_rows += tile_len;
         *sink.qualifying_rows += tile_len;
@@ -263,22 +333,55 @@ pub(super) fn try_ingest_grouped_int_distinct_tile(
     Ok(true)
 }
 
-/// Folds grouped integer distinct tiles one run of identical
-/// `(group, distinct, flags)` keys at a time through tile-bound `riders`,
-/// carrying the open pair across tile boundaries.
-///
-/// Lane width and validity are resolved once per tile: all-valid `I32`/`I64`
-/// groups over `I64` arguments read typed slices with zero flags, and any
-/// other lane pair reads per row through [`read_grouped_int_keys`].
+/// Stages the completed carried pair in `sink` into `batch` for fixed width
+/// `W`, clearing `sink.carried_key` once after staging succeeds so a refused
+/// push or flush leaves the carry untouched.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`](datafusion::error::DataFusionError) on rider fold failure or `T1` insertion failure.
+/// Returns [`DataFusionError`] if staging or flushing a full batch fails.
 ///
 /// # Panics
 ///
-/// Panics if `tile_len` exceeds a lane or `sink.carried_pair` is shorter
-/// than the pair record.
+/// Panics if `W` does not equal the layout's pair record width or if
+/// `sink.carried_pair` is shorter than `W`.
+fn stage_closed_pair<const W: usize>(
+    sink: &mut TileIngestSink<'_>,
+    t1: &mut T1Writer<'_, '_>,
+    batch: &mut T1FixedBatch<W>,
+) -> DataFusionResult<()> {
+    if sink.carried_key.is_some() {
+        let pair_rw = sink.layout.fold.record.words();
+        assert_eq!(W, pair_rw, "fixed rider batch width mismatch");
+        let mut rec = [0_u64; W];
+        rec.copy_from_slice(&sink.carried_pair[..W]);
+        push_batched_rec(
+            batch,
+            rec,
+            t1,
+            sink.block_store,
+            #[cfg(test)]
+            &mut sink.fixed_batch_pushes[1],
+        )?;
+        *sink.carried_key = None;
+    }
+    Ok(())
+}
+
+/// Folds grouped integer distinct tiles one run of identical
+/// `(group, distinct, flags)` keys at a time through tile-bound `riders`,
+/// staging each closed run in a tile-local [`T1FixedBatch`]`::<W>` that
+/// flushes once on successful exit while keeping the open pair carried
+/// across tile boundaries.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) on rider fold, `T1` insertion, or batch flush failure.
+///
+/// # Panics
+///
+/// Panics if `tile_len` exceeds a lane, `W` does not equal the layout's pair
+/// record width, or `sink.carried_pair` is shorter than the pair record.
 fn ingest_grouped_int_runs<const W: usize>(
     sink: &mut TileIngestSink<'_>,
     riders: &RunRiders<'_>,
@@ -287,6 +390,41 @@ fn ingest_grouped_int_runs<const W: usize>(
     tile_len: usize,
     t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
+    let mut batch = T1FixedBatch::<W>::new();
+    dispatch_grouped_int_runs(
+        sink,
+        riders,
+        group_lane,
+        distinct_lane,
+        tile_len,
+        t1,
+        |s, w| stage_closed_pair(s, w, &mut batch),
+    )?;
+    batch.flush(t1, sink.block_store)
+}
+
+/// Selects the lane-specialized key reader for one tile and drives
+/// [`fold_grouped_int_runs`] with `close_pair`. Keeping `close_pair` generic
+/// lets variable-width layouts call [`flush_carried_pair`] without
+/// instantiating a fixed-width [`T1FixedBatch`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) on rider fold or `close_pair` failure.
+///
+/// # Panics
+///
+/// Panics if `tile_len` exceeds a lane or `sink.carried_pair` is shorter
+/// than the pair record.
+fn dispatch_grouped_int_runs(
+    sink: &mut TileIngestSink<'_>,
+    riders: &RunRiders<'_>,
+    group_lane: GroupedIntLane<'_>,
+    distinct_lane: GroupedIntLane<'_>,
+    tile_len: usize,
+    t1: &mut T1Writer<'_, '_>,
+    close_pair: impl FnMut(&mut TileIngestSink<'_>, &mut T1Writer<'_, '_>) -> DataFusionResult<()>,
+) -> DataFusionResult<()> {
     let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
         && matches!(distinct_lane.1, ResolvedValidity::AllValid);
     let s64 = i64::cast_unsigned;
@@ -294,41 +432,40 @@ fn ingest_grouped_int_runs<const W: usize>(
         (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) if all_valid => {
             let (g, d) = (&g[..tile_len], &d[..tile_len]);
             let key_at = |row: usize| (s64(i64::from(g[row])), s64(d[row]), 0);
-            fold_grouped_int_runs::<W>(sink, riders, key_at, tile_len, t1)
+            fold_grouped_int_runs(sink, riders, key_at, tile_len, t1, close_pair)
         }
         (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) if all_valid => {
             let (g, d) = (&g[..tile_len], &d[..tile_len]);
             let key_at = |row: usize| (s64(g[row]), s64(d[row]), 0);
-            fold_grouped_int_runs::<W>(sink, riders, key_at, tile_len, t1)
+            fold_grouped_int_runs(sink, riders, key_at, tile_len, t1, close_pair)
         }
         _ => {
             let key_at = |row| read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
-            fold_grouped_int_runs::<W>(sink, riders, key_at, tile_len, t1)
+            fold_grouped_int_runs(sink, riders, key_at, tile_len, t1, close_pair)
         }
     }
 }
 
-/// Run loop of [`ingest_grouped_int_runs`] over one tile whose canonical
-/// `(group, distinct, flags)` row keys come from the lane-specialized
-/// `key_at`: each maximal run of equal keys opens (or extends) the carried
-/// pair and folds every run row into its riders, so repeated pairs keep each
-/// row's rider contribution. Each closed run's pair goes through
-/// [`T1Writer::push_lifted`]`::<W>`.
+/// Run loop of [`dispatch_grouped_int_runs`] over one tile whose canonical
+/// `(group, distinct, flags)` row keys come from `key_at`: each maximal run
+/// of equal keys opens (or extends) the carried pair and folds every run row
+/// into its riders, closing any prior carried pair via `close_pair`.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`](datafusion::error::DataFusionError) on rider fold failure or `T1` insertion failure.
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) on rider fold or `close_pair` failure.
 ///
 /// # Panics
 ///
 /// Panics if `key_at` panics for a row below `tile_len` or
 /// `sink.carried_pair` is shorter than the pair record.
-fn fold_grouped_int_runs<const W: usize>(
+fn fold_grouped_int_runs(
     sink: &mut TileIngestSink<'_>,
     riders: &RunRiders<'_>,
     key_at: impl Fn(usize) -> (u64, u64, u64),
     tile_len: usize,
     t1: &mut T1Writer<'_, '_>,
+    mut close_pair: impl FnMut(&mut TileIngestSink<'_>, &mut T1Writer<'_, '_>) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
     let pair_desc = &sink.layout.fold.record;
     let (pair_rw, sentinel) = (pair_desc.words(), pair_desc.sentinel());
@@ -340,7 +477,7 @@ fn fold_grouped_int_runs<const W: usize>(
             end += 1;
         }
         if *sink.carried_key != Some(key) {
-            flush_carried_pair_as::<W>(sink, t1)?;
+            close_pair(sink, t1)?;
             let carried = &mut sink.carried_pair[..pair_rw];
             carried.fill(0);
             (carried[0], carried[1]) = (key.0, key.1);
@@ -392,7 +529,15 @@ fn ingest_grouped_int_with_riders(
             6 => ingest_grouped_int_runs::<6>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
             7 => ingest_grouped_int_runs::<7>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
             8 => ingest_grouped_int_runs::<8>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
-            _ => ingest_grouped_int_runs::<UNLIFTED>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
+            _ => dispatch_grouped_int_runs(
+                sink,
+                &runs,
+                lanes.0,
+                lanes.1,
+                tile_len,
+                t1,
+                flush_carried_pair,
+            )?,
         }
     } else {
         let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
@@ -1187,19 +1332,60 @@ impl<'a> TypedPairTile<'a> {
             self.dict_int_pushes += 1;
         }
     }
+
+    /// Pushes this tile's pairs through a tile-local [`T1FixedBatch`]`::<W>`,
+    /// validating each record width against `W` and flushing before returning
+    /// on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] when a record's width does not match `W`,
+    /// on a missing fingerprint, on a SQL `NULL` reaching a non-null identity
+    /// layout, or if `t1` insertion or flush fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tile_len` exceeds any bound lane length.
+    fn push_batched<const W: usize>(
+        &mut self,
+        tile_len: usize,
+        last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
+        t1: &mut T1Writer<'_, '_>,
+        store: &mut BlockStore,
+        #[cfg(test)] counter: &mut usize,
+    ) -> DataFusionResult<()> {
+        let mut batch = T1FixedBatch::<W>::new();
+        self.push_pairs(tile_len, last, |rec| {
+            let fixed = <[u64; W]>::try_from(rec).map_err(|_| {
+                DataFusionError::Internal(format!(
+                    "typed pair record width {} != batch width {W}",
+                    rec.len()
+                ))
+            })?;
+            push_batched_rec(
+                &mut batch,
+                fixed,
+                t1,
+                store,
+                #[cfg(test)]
+                counter,
+            )
+        })?;
+        batch.flush(t1, store)
+    }
 }
 
-/// Pushes a [`TypedPairTile`]-shaped tile's pairs straight into `t1` with
-/// the pair width lifted to a constant once per tile (widths `2..=8`),
-/// retaining the last pair across compatible tiles. Returns `false`
-/// (nothing ingested, retained run dropped) when the tile does not bind.
-/// Test builds credit the pushes of both specialized loops, [`DictIntPair`]
-/// and [`IntDictIntPair`], to the sink's dictionary integer-argument tally.
+/// Pushes a [`TypedPairTile`]-shaped tile's pairs straight into `t1` through
+/// [`TypedPairTile::push_batched`] for widths `2..=8`, retaining the last pair
+/// across compatible tiles. Returns `false` (nothing ingested, retained run
+/// dropped) when the tile does not bind. Test builds credit the pushes of both
+/// specialized loops, [`DictIntPair`] and [`IntDictIntPair`], to the sink's
+/// dictionary integer-argument tally.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError`] on a missing fingerprint, a SQL `NULL`
-/// reaching a non-null identity layout, or `T1` insertion failure.
+/// reaching a non-null identity layout, or `T1` insertion or flush failure.
 ///
 /// # Panics
 ///
@@ -1225,14 +1411,65 @@ pub(super) fn try_ingest_dict_group_pairs(
         tile.forced_hash = sink.forced_composite_hash;
     }
     let (bs, last) = (&mut *sink.block_store, &mut *sink.typed_pair_run);
+    #[cfg(test)]
+    let cnt = &mut sink.fixed_batch_pushes[2];
     match sink.layout.fold.record.words() {
-        2 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<2>(rec, bs)),
-        3 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<3>(rec, bs)),
-        4 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<4>(rec, bs)),
-        5 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<5>(rec, bs)),
-        6 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<6>(rec, bs)),
-        7 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<7>(rec, bs)),
-        8 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<8>(rec, bs)),
+        2 => tile.push_batched::<2>(
+            tile_len,
+            last,
+            t1,
+            bs,
+            #[cfg(test)]
+            cnt,
+        ),
+        3 => tile.push_batched::<3>(
+            tile_len,
+            last,
+            t1,
+            bs,
+            #[cfg(test)]
+            cnt,
+        ),
+        4 => tile.push_batched::<4>(
+            tile_len,
+            last,
+            t1,
+            bs,
+            #[cfg(test)]
+            cnt,
+        ),
+        5 => tile.push_batched::<5>(
+            tile_len,
+            last,
+            t1,
+            bs,
+            #[cfg(test)]
+            cnt,
+        ),
+        6 => tile.push_batched::<6>(
+            tile_len,
+            last,
+            t1,
+            bs,
+            #[cfg(test)]
+            cnt,
+        ),
+        7 => tile.push_batched::<7>(
+            tile_len,
+            last,
+            t1,
+            bs,
+            #[cfg(test)]
+            cnt,
+        ),
+        8 => tile.push_batched::<8>(
+            tile_len,
+            last,
+            t1,
+            bs,
+            #[cfg(test)]
+            cnt,
+        ),
         _ => tile.push_pairs(tile_len, last, |rec| t1.push(rec, bs)),
     }?;
     #[cfg(any(test, feature = "test-support"))]

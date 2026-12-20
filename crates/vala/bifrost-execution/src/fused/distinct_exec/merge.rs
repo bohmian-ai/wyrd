@@ -47,12 +47,12 @@ const MAX_REGION_GROWTH_RETRIES: usize = 5;
 
 /// Partitioning and cardinality shape shared across parallel owner stages.
 #[derive(Clone, Copy)]
-struct MergeShape {
-    pbits: u8,
-    num_parts: usize,
-    owners: usize,
-    est_groups: u64,
-    total_rows: u64,
+pub(super) struct MergeShape {
+    pub(super) pbits: u8,
+    pub(super) num_parts: usize,
+    pub(super) owners: usize,
+    pub(super) est_groups: u64,
+    pub(super) total_rows: u64,
 }
 
 /// Partition input multiplexing all workers' [`BlockStore`]s for a given
@@ -233,15 +233,30 @@ impl MergeProbeStats {
     }
 }
 
-/// Extracts `(groups_folded, records_folded, emitted_len)` from an [`OwnedOutput`]
-/// header (`OwnerHeader`).
-fn read_owned_output_stats(out: &OwnedOutput) -> (u64, u64, usize) {
-    let words = out.words();
-    if words.len() < 6 {
-        return (0, 0, 0);
+impl OwnerFoldStats {
+    /// Absorbs one emitted [`OwnedOutput`] batch's header stats and size.
+    fn record_output(&mut self, out: &OwnedOutput) {
+        let words = out.words();
+        if words.len() >= 6 {
+            let (len, _) = unpack_u32_pair(words[0]);
+            self.groups_folded += words[4];
+            self.records_folded += words[5];
+            self.max_heap_len = self.max_heap_len.max(len as usize);
+        }
+        self.cap_bytes = self.cap_bytes.max(out.reserved_bytes());
     }
-    let (len, _) = unpack_u32_pair(words[0]);
-    (words[4], words[5], len as usize)
+
+    /// Merges one completed owner's telemetry into `self`.
+    fn merge(&mut self, other: &Self) {
+        self.cap_bytes = self.cap_bytes.max(other.cap_bytes);
+        self.scratch_reuses += other.scratch_reuses;
+        self.groups_folded += other.groups_folded;
+        self.records_folded += other.records_folded;
+        self.insert_failures += other.insert_failures;
+        self.sub_retries += other.sub_retries;
+        self.region_growth_retries += other.region_growth_retries;
+        self.max_heap_len = self.max_heap_len.max(other.max_heap_len);
+    }
 }
 
 /// Measures `(assigned_records, max_part_records)` across `parts` from `input`.
@@ -334,11 +349,7 @@ fn fold_one_round_batches(
     let mut stats = OwnerFoldStats::default();
     let mut batch_count = 0_usize;
     let mut on_out = |out: OwnedOutput| {
-        let (groups_folded, records_folded, max_heap_len) = read_owned_output_stats(&out);
-        stats.cap_bytes = stats.cap_bytes.max(out.reserved_bytes());
-        stats.groups_folded += groups_folded;
-        stats.records_folded += records_folded;
-        stats.max_heap_len = stats.max_heap_len.max(max_heap_len);
+        stats.record_output(&out);
         batch_count += 1;
         outputs.push(out);
         Ok(())
@@ -577,27 +588,21 @@ pub(crate) fn fold_two_round_with_retry(
         }
         match fold_res {
             Ok(out) => {
-                let (groups_folded, records_folded, max_heap_len) = read_owned_output_stats(&out);
-                return Ok((
-                    out,
-                    OwnerFoldStats {
-                        cap_bytes: region_bytes,
-                        scratch_reuses: u64::try_from(parts.len().saturating_sub(1)).unwrap_or(0),
-                        groups_folded,
-                        records_folded,
-                        insert_failures: total_insert_failures,
-                        sub_retries: total_sub_retries,
-                        region_growth_retries: total_region_growth_retries,
-                        max_heap_len,
-                        #[cfg(test)]
-                        round2_spilled_records: u64::try_from(spill.total_records())
-                            .unwrap_or(u64::MAX),
-                        #[cfg(test)]
-                        round2_replayed_words: spill.replayed_words(),
-                        #[cfg(any(test, feature = "test-support"))]
-                        dense_r1_converted: false,
-                    },
-                ));
+                let mut stats = OwnerFoldStats {
+                    scratch_reuses: u64::try_from(parts.len().saturating_sub(1)).unwrap_or(0),
+                    insert_failures: total_insert_failures,
+                    sub_retries: total_sub_retries,
+                    region_growth_retries: total_region_growth_retries,
+                    #[cfg(test)]
+                    round2_spilled_records: u64::try_from(spill.total_records())
+                        .unwrap_or(u64::MAX),
+                    #[cfg(test)]
+                    round2_replayed_words: spill.replayed_words(),
+                    ..OwnerFoldStats::default()
+                };
+                stats.record_output(&out);
+                stats.cap_bytes = region_bytes;
+                return Ok((out, stats));
             }
             Err((DataFusionError::ResourcesExhausted(msg), failure_kind))
                 if attempt < MAX_REGION_GROWTH_RETRIES =>
@@ -1031,29 +1036,27 @@ async fn dispatch_final_merge_owners(
             )
             .await?;
             (outs, layout.final_result_form(), stats)
-        } else if skewed_group_partitions {
-            let pair_stores = resplit_skewed_group_stores(
-                Arc::clone(layout),
-                Arc::new(stores),
-                shape,
-                pool,
-                cancel,
-                metrics,
-            )
-            .await?;
-            run_parallel_pair_routed_two_stage(
-                Arc::clone(layout),
-                Arc::new(MergeStores::Owned(pair_stores)),
-                shape,
-                pool,
-                cancel,
-                metrics,
-            )
-            .await?
         } else {
+            let pair_stores = if skewed_group_partitions {
+                Arc::new(MergeStores::Owned(
+                    resplit_skewed_group_stores(
+                        Arc::clone(layout),
+                        Arc::new(stores),
+                        shape,
+                        pool,
+                        cancel,
+                        metrics,
+                        #[cfg(test)]
+                        None,
+                    )
+                    .await?,
+                ))
+            } else {
+                Arc::new(stores)
+            };
             run_parallel_pair_routed_two_stage(
                 Arc::clone(layout),
-                Arc::new(stores),
+                pair_stores,
                 shape,
                 pool,
                 cancel,
@@ -1822,35 +1825,14 @@ async fn run_global_single_distinct_scalar(
     }
 
     let mut total_count = 0_u64;
-    let mut total_stats = OwnerFoldStats::default();
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok((cnt, stats))) => {
-                if let Some(m) = metrics {
-                    m.record_owner_telemetry(&stats);
-                }
-                total_count += cnt;
-                total_stats.cap_bytes = total_stats.cap_bytes.max(stats.cap_bytes);
-                total_stats.scratch_reuses += stats.scratch_reuses;
-                total_stats.groups_folded += stats.groups_folded;
-                total_stats.records_folded += stats.records_folded;
-                total_stats.insert_failures += stats.insert_failures;
-                total_stats.sub_retries += stats.sub_retries;
-            }
-            Ok(Err(e)) => {
-                cancel.token().cancel();
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(e);
-            }
-            Err(e) => {
-                cancel.token().cancel();
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(DataFusionError::Execution(format!(
-                    "plain distinct owner join error: {e}"
-                )));
-            }
-        }
-    }
+    drain_join_set(
+        &mut join_set,
+        cancel.token(),
+        "plain distinct owner join error",
+        metrics,
+        |cnt| total_count += cnt,
+    )
+    .await?;
     drop((stores, runs));
 
     let schema = Arc::new(arrow::datatypes::Schema::new(vec![
@@ -1886,13 +1868,13 @@ async fn run_global_single_distinct_scalar(
 /// Worker-sharded [`PartitionInput`] view over every `owners`-th worker
 /// output of a [`MergeStores`], starting at `owner_id`, used when runtime
 /// partition skew splits a hot group-routed partition across parallel owners.
-struct ShardedBlockStores<'a> {
-    stores: &'a MergeStores,
-    desc: &'a RecordDesc,
+pub(super) struct ShardedBlockStores<'a> {
+    pub(super) stores: &'a MergeStores,
+    pub(super) desc: &'a RecordDesc,
     /// The merge's shared flag, borrowed by every per-shard input.
-    cancel: &'a CancelFlag,
-    owner_id: usize,
-    owners: usize,
+    pub(super) cancel: &'a CancelFlag,
+    pub(super) owner_id: usize,
+    pub(super) owners: usize,
 }
 
 impl ShardedBlockStores<'_> {
@@ -1901,6 +1883,27 @@ impl ShardedBlockStores<'_> {
         (self.owner_id..self.stores.len())
             .step_by(self.owners.max(1))
             .map(|idx| self.stores.input(idx..idx + 1, self.desc, self.cancel))
+    }
+
+    /// Returns `parts` with records in this shard, preserving order. Valid on
+    /// concrete [`BlockStore`] and worker-resident shards, not generic [`PartitionInput`].
+    ///
+    /// # Errors
+    /// Propagates cancellation or reservation refusal errors.
+    pub(super) fn nonempty_parts(
+        &self,
+        parts: &[u32],
+        reservation: &mut TrackedReservation,
+    ) -> DataFusionResult<Vec<u32>> {
+        let mut kept = Vec::new();
+        reservation.reserve_list(&mut kept, parts.len())?;
+        for (i, &part) in parts.iter().enumerate() {
+            self.cancel.check_hot(i)?;
+            if self.shards().any(|s| s.estimated_records(part) != 0) {
+                kept.push(part);
+            }
+        }
+        Ok(kept)
     }
 }
 
@@ -2114,26 +2117,24 @@ impl Drop for ResplitPartBatcher {
     }
 }
 
-/// Splits runtime-skewed group-routed worker [`BlockStore`]s across owners by
-/// worker store shard, deduplicating pairs per shard and repartitioning by full
-/// pair key so pair-routed Round 1 + Round 2 execute without collapsing onto 1
-/// thread and without double-counting pairs present in multiple stores.
-/// Each owner folds its shard on a blocking task and stages pairs through a
-/// [`ResplitPartBatcher`]; the first failure cancels `cancel` and aborts and
-/// drains the remaining owners before returning, so no partial store escapes.
+#[cfg(test)]
+pub(super) type ResplitTrace = Arc<std::sync::Mutex<Vec<(usize, bool, Vec<u32>, bool)>>>;
+
+/// Splits runtime-skewed group-routed worker [`BlockStore`]s by worker shard,
+/// deduplicating pairs per shard and repartitioning by full pair key so Round 1
+/// and Round 2 run in parallel without double-counting shared pairs. First
+/// failure cancels and drains remaining owners before returning.
 ///
 /// # Errors
-///
-/// Propagates owner store and batcher admission, Round-1 fold, cancellation,
-/// and block-flush errors, and returns [`DataFusionError::Execution`] when an
-/// owner task fails to join.
-async fn resplit_skewed_group_stores(
+/// Propagates admission, fold, cancellation, flush, and join errors.
+pub(super) async fn resplit_skewed_group_stores(
     layout: Arc<DistinctEngineLayout>,
     stores: Arc<MergeStores>,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancelFlag,
     metrics: Option<&DistinctExecutionMetrics>,
+    #[cfg(test)] trace: Option<ResplitTrace>,
 ) -> DataFusionResult<Vec<BlockStore>> {
     let mut pair_desc = layout.fold.record.clone();
     pair_desc.route_words = pair_desc.key_words;
@@ -2148,14 +2149,11 @@ async fn resplit_skewed_group_stores(
     let dir = OwnerPartitionDirectory::try_new(shape.num_parts, 1, pool)?;
     let mut join_set = tokio::task::JoinSet::new();
     for owner_id in 0..shape.owners {
-        let dir_o = Arc::clone(&dir);
-        let layout_o = Arc::clone(&layout);
-        let plan_o = r1_plan.clone();
-        let stores_o = Arc::clone(&stores);
-        let pool_o = Arc::clone(pool);
-        let cancel_o = cancel.clone();
+        let (dir_o, layout_o, plan_o) = (Arc::clone(&dir), Arc::clone(&layout), r1_plan.clone());
+        let (stores_o, pool_o, cancel_o) = (Arc::clone(&stores), Arc::clone(pool), cancel.clone());
+        #[cfg(test)]
+        let trace_o = trace.clone();
         join_set.spawn_blocking(move || {
-            let parts = dir_o.owner(0);
             let input = ShardedBlockStores {
                 stores: &stores_o,
                 desc: &layout_o.fold.record,
@@ -2163,74 +2161,89 @@ async fn resplit_skewed_group_stores(
                 owner_id,
                 owners: shape.owners,
             };
-            let pair_rw = layout_o.fold.record.words();
-            let kw = layout_o.fold.record.key_words;
-            let pbits = u32::from(shape.pbits);
-            let mut out_store = BlockStore::new(
-                shape.num_parts,
-                pair_rw,
-                TrackedReservation::new("DistinctSkewResplit", &pool_o),
-            )?;
-            let mut batcher = ResplitPartBatcher::try_new(
-                shape.num_parts,
-                pair_rw,
-                "DistinctSkewResplitBatch",
-                &pool_o,
-            )?;
-            let mut stats = OwnerFoldStats::default();
-            fold_one_round_with_recovery(
-                "DistinctSkewResplitOwner",
-                &plan_o,
+            resplit_owner_shard(
                 &input,
-                parts,
+                &plan_o,
+                dir_o.owner(0),
+                shape,
                 &pool_o,
-                cancel_o.token(),
-                |r1_out| {
-                    let (g, r, mh) = read_owned_output_stats(&r1_out);
-                    stats.cap_bytes = stats.cap_bytes.max(r1_out.reserved_bytes());
-                    stats.groups_folded += g;
-                    stats.records_folded += r;
-                    stats.max_heap_len = stats.max_heap_len.max(mh);
-                    visit_owned_output_records(
-                        &r1_out,
-                        ResultForm::Runs,
-                        pair_rw,
-                        cancel_o.token(),
-                        |pair| {
-                            let part = KeyHash::of(&pair[..kw]).partition(pbits);
-                            batcher.push(part, pair, &mut out_store)
-                        },
-                    )
-                },
-            )?;
-            batcher.flush_all(&mut out_store, cancel_o.token())?;
-            Ok((out_store, stats))
+                #[cfg(test)]
+                trace_o.as_ref(),
+            )
         });
     }
-    let mut pair_stores = Vec::with_capacity(shape.owners);
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok((store, stats))) => {
-                if let Some(m) = metrics {
-                    m.record_owner_telemetry(&stats);
-                }
-                pair_stores.push(store);
-            }
-            Ok(Err(e)) => {
-                cancel.token().cancel();
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(e);
-            }
-            Err(e) => {
-                cancel.token().cancel();
-                abort_and_drain_join_set(&mut join_set).await;
-                return Err(DataFusionError::Execution(format!(
-                    "skew resplit join error: {e}"
-                )));
-            }
+    let mut ps = Vec::with_capacity(shape.owners);
+    drain_join_set(
+        &mut join_set,
+        cancel.token(),
+        "skew resplit",
+        metrics,
+        |s| {
+            ps.push(s);
+        },
+    )
+    .await?;
+    Ok(ps)
+}
+
+/// Folds one worker shard, skipping empty shards and falling back on refusal.
+///
+/// # Errors
+/// Propagates cancellation, admission, fold, and flush errors.
+fn resplit_owner_shard(
+    input: &ShardedBlockStores<'_>,
+    plan: &OwnerPlan,
+    parts: &[u32],
+    shape: MergeShape,
+    pool: &Arc<dyn MemoryPool>,
+    #[cfg(test)] trace: Option<&ResplitTrace>,
+) -> DataFusionResult<(BlockStore, OwnerFoldStats)> {
+    let (pair_rw, kw) = (input.desc.words(), input.desc.key_words);
+    let (tok, pbits) = (input.cancel.token(), u32::from(shape.pbits));
+    let mut list_res = TrackedReservation::new("DistinctSkewResplitParts", pool);
+    let filtered = match input.nonempty_parts(parts, &mut list_res) {
+        Ok(kept) => Some(kept),
+        Err(DataFusionError::ResourcesExhausted(_)) => None,
+        Err(e) => return Err(e),
+    };
+    let active = filtered.as_deref().unwrap_or(parts);
+    let store_res = TrackedReservation::new("DistinctSkewResplit", pool);
+    let (mut out_store, mut stats) = (
+        BlockStore::new(shape.num_parts, pair_rw, store_res)?,
+        OwnerFoldStats::default(),
+    );
+    if active.is_empty() {
+        #[cfg(test)]
+        if let Some(t) = trace {
+            let mut g = t.lock().expect("trace");
+            g.push((input.owner_id, filtered.is_none(), Vec::new(), false));
         }
+        return Ok((out_store, stats));
     }
-    Ok(pair_stores)
+    let mut batcher =
+        ResplitPartBatcher::try_new(shape.num_parts, pair_rw, "DistinctSkewResplitBatch", pool)?;
+    let mut on_out = |r1_out: OwnedOutput| {
+        stats.record_output(&r1_out);
+        visit_owned_output_records(&r1_out, ResultForm::Runs, pair_rw, tok, |p| {
+            batcher.push(KeyHash::of(&p[..kw]).partition(pbits), p, &mut out_store)
+        })
+    };
+    #[cfg(test)]
+    if let Some(t) = trace {
+        let mut g = t.lock().expect("trace");
+        g.push((input.owner_id, filtered.is_none(), active.to_vec(), true));
+    }
+    fold_one_round_with_recovery(
+        "DistinctSkewResplitOwner",
+        plan,
+        input,
+        active,
+        pool,
+        tok,
+        &mut on_out,
+    )?;
+    batcher.flush_all(&mut out_store, tok)?;
+    Ok((out_store, stats))
 }
 
 /// Runs Round-1 pair-dedup and parallel per-owner `T1` -> `BlockStore` conversion
@@ -2274,30 +2287,14 @@ async fn run_r1_pair_dedup_and_convert_stage(
     }
 
     let mut r2_stores = Vec::with_capacity(shape.owners);
-    while let Some(joined) = r1_set.join_next().await {
-        match joined {
-            Ok(Ok((r2_store_opt, stats))) => {
-                if let Some(m) = metrics {
-                    m.record_owner_telemetry(&stats);
-                }
-                if let Some(store) = r2_store_opt {
-                    r2_stores.push(store);
-                }
-            }
-            Ok(Err(e)) => {
-                cancel.token().cancel();
-                abort_and_drain_join_set(&mut r1_set).await;
-                return Err(e);
-            }
-            Err(e) => {
-                cancel.token().cancel();
-                abort_and_drain_join_set(&mut r1_set).await;
-                return Err(DataFusionError::Execution(format!(
-                    "owner R1 join error: {e}"
-                )));
-            }
-        }
-    }
+    drain_join_set(
+        &mut r1_set,
+        cancel.token(),
+        "owner R1 join error",
+        metrics,
+        |store| r2_stores.extend(store),
+    )
+    .await?;
     Ok(r2_stores)
 }
 
@@ -2443,44 +2440,55 @@ fn fold_global_r2_stores(
     Ok(final_out_store)
 }
 
+/// Joins every task in `join_set`, recording and merging owner telemetry,
+/// passing payloads to `on_ok`, and cancelling/draining siblings on failure.
+///
+/// # Errors
+///
+/// Propagates the first task error or returns [`DataFusionError::Execution`]
+/// tagged with `label` when a task fails to join.
+async fn drain_join_set<T: 'static>(
+    join_set: &mut tokio::task::JoinSet<DataFusionResult<(T, OwnerFoldStats)>>,
+    cancel: &CancellationToken,
+    label: &str,
+    metrics: Option<&DistinctExecutionMetrics>,
+    mut on_ok: impl FnMut(T),
+) -> DataFusionResult<OwnerFoldStats> {
+    let mut total = OwnerFoldStats::default();
+    while let Some(joined) = join_set.join_next().await {
+        let err = match joined {
+            Ok(Ok((val, stats))) => {
+                if let Some(m) = metrics {
+                    m.record_owner_telemetry(&stats);
+                }
+                total.merge(&stats);
+                on_ok(val);
+                continue;
+            }
+            Ok(Err(e)) => e,
+            Err(e) => DataFusionError::Execution(format!("{label}: {e}")),
+        };
+        cancel.cancel();
+        abort_and_drain_join_set(join_set).await;
+        return Err(err);
+    }
+    Ok(total)
+}
+
 /// Joins all spawned owner tasks, cancelling siblings on first failure.
+///
+/// # Errors
+/// Propagates the first owner task or join error.
 async fn collect_owner_outputs(
     join_set: &mut tokio::task::JoinSet<DataFusionResult<(Vec<OwnedOutput>, OwnerFoldStats)>>,
     cancel: &CancellationToken,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<(Vec<OwnedOutput>, OwnerFoldStats)> {
     let mut out = Vec::new();
-    let mut total = OwnerFoldStats::default();
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(Ok((owner_outs, stats))) => {
-                if let Some(m) = metrics {
-                    m.record_owner_telemetry(&stats);
-                }
-                total.cap_bytes = total.cap_bytes.max(stats.cap_bytes);
-                total.scratch_reuses += stats.scratch_reuses;
-                total.groups_folded += stats.groups_folded;
-                total.records_folded += stats.records_folded;
-                total.insert_failures += stats.insert_failures;
-                total.sub_retries += stats.sub_retries;
-                total.region_growth_retries += stats.region_growth_retries;
-                total.max_heap_len = total.max_heap_len.max(stats.max_heap_len);
-                out.extend(owner_outs);
-            }
-            Ok(Err(e)) => {
-                cancel.cancel();
-                abort_and_drain_join_set(join_set).await;
-                return Err(e);
-            }
-            Err(e) => {
-                cancel.cancel();
-                abort_and_drain_join_set(join_set).await;
-                return Err(DataFusionError::Execution(format!(
-                    "owner fold join error: {e}"
-                )));
-            }
-        }
-    }
+    let total = drain_join_set(join_set, cancel, "owner fold join error", metrics, |o| {
+        out.extend(o);
+    })
+    .await?;
     Ok((out, total))
 }
 

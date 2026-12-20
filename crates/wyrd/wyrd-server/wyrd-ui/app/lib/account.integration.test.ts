@@ -1367,23 +1367,21 @@ test('Visual & responsive check covers all six assigned studies at 1280, 1440, a
     await submitPasswordLogin(page, tenant.username, 'wrong-password-for-visual-check');
     await expect.poll(() => page.locator('[role="alert"]').first().isVisible()).toBe(true);
     await capture('workspace-login', 'failure');
-    if (fixture.mandatorySsoTenant) {
-      await page.goto(new URL(`/t/${fixture.mandatorySsoTenant.key}/login`, fixture.server).href);
-      await page.getByRole('button', { name: 'Sign in with SSO', exact: true }).waitFor();
-      await capture('workspace-login', 'mandatory-sso');
-    }
+    expect(fixture.mandatorySsoTenant, 'mandatorySsoTenant fixture required for visual audit').toBeTruthy();
+    await page.goto(new URL(`/t/${fixture.mandatorySsoTenant!.key}/login`, fixture.server).href);
+    await page.getByRole('button', { name: 'Sign in with SSO', exact: true }).waitFor();
+    await capture('workspace-login', 'mandatory-sso');
 
     // 3. invitation: form & expired refusal
     await page.goto(new URL(`/t/${tenant.key}/signup`, fixture.server).href);
     await capture('invitation', 'default');
-    if (tenant.expiredInvitationCode) {
-      await page.goto(new URL(`/t/${tenant.key}/signup#invitation=${encodeURIComponent(tenant.expiredInvitationCode)}`, fixture.server).href);
-      await page.getByLabel('Username').fill('visual-expired');
-      await page.getByLabel('Password').fill('visual-expired-pass-123');
-      await page.getByRole('button', { name: 'Create account', exact: true }).click();
-      await expect.poll(() => page.locator('[role="alert"]').first().isVisible()).toBe(true);
-      await capture('invitation', 'expired');
-    }
+    expect(tenant.expiredInvitationCode, 'expiredInvitationCode fixture required for visual audit').toBeTruthy();
+    await page.goto(new URL(`/t/${tenant.key}/signup#invitation=${encodeURIComponent(tenant.expiredInvitationCode!)}`, fixture.server).href);
+    await page.getByLabel('Username').fill('visual-expired');
+    await page.getByLabel('Password').fill('visual-expired-pass-123');
+    await page.getByRole('button', { name: 'Create account', exact: true }).click();
+    await expect.poll(() => page.locator('[role="alert"]').first().isVisible()).toBe(true);
+    await capture('invitation', 'expired');
 
     // 4. password-reset: mail/direct-code entry
     await page.goto(new URL(`/t/${tenant.key}/reset`, fixture.server).href);
@@ -1427,12 +1425,11 @@ test('Visual & responsive check covers all six assigned studies at 1280, 1440, a
     await capture('account', 'editor-modal');
     await page.keyboard.press('Escape');
     const recBtn = page.getByRole('button', { name: /recovery email/i });
-    if ((await recBtn.count()) > 0) {
-      await recBtn.first().click();
-      await page.getByRole('dialog').waitFor();
-      await capture('account', 'recovery');
-      await page.keyboard.press('Escape');
-    }
+    expect(await recBtn.count(), 'recovery email button required for visual audit').toBeGreaterThan(0);
+    await recBtn.first().click();
+    await page.getByRole('dialog').waitFor();
+    await capture('account', 'recovery');
+    await page.keyboard.press('Escape');
 
     // Empty credentials state on a clean throwaway user across all 3 widths × 2 themes.
     const emptyUser = `empty-vis-${Date.now()}`;

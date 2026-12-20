@@ -1215,6 +1215,7 @@ fn layouts_register_stats_context(
         object_store_url: url,
         file_groups,
         session,
+        source: None,
     };
     ctx.register_table("t", Arc::new(provider))
         .expect("register");

@@ -1871,7 +1871,7 @@ fn try_match_case_dict_key(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use arrow::array::{Int32Array, RecordBatch};
     use arrow::compute::concat_batches;
@@ -1879,7 +1879,9 @@ mod tests {
     use datafusion::physical_plan::{collect, displayable};
 
     /// Finds the first [`VortexAggregateExec`] anywhere in `plan`.
-    fn find_vortex_agg(plan: &Arc<dyn ExecutionPlan>) -> Option<&VortexAggregateExec> {
+    pub(in crate::vortex_engine) fn find_vortex_agg(
+        plan: &Arc<dyn ExecutionPlan>,
+    ) -> Option<&VortexAggregateExec> {
         if let Some(agg) = plan.downcast_ref::<VortexAggregateExec>() {
             return Some(agg);
         }

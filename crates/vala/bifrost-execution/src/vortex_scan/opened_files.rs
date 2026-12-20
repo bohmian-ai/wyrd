@@ -773,7 +773,8 @@ pub struct LiveScanBatchStream {
 }
 
 impl LiveScanBatchStream {
-    /// Wraps `inner` without lifecycle-counter tracking (used for replay streams).
+    /// Wraps `inner` without lifecycle-counter tracking (used by tests).
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn untracked(
         inner: futures_util::stream::BoxStream<

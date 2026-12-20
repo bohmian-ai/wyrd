@@ -1533,11 +1533,20 @@ impl IngestWorkerRunner {
     }
 }
 
-/// Runs one work-stealing Phase-1 ingest worker to completion.
+/// Runs one work-stealing Phase-1 ingest worker to completion through one
+/// retained [`crate::vortex_scan::WorkerScanCursor`].
+///
+/// Drains any pilot replay prefix and inherited remainder stream before
+/// claiming scheduled work via [`MorselScheduler::claim_for_worker`]. For
+/// each claimed morsel, captures object identity and scanned bytes before
+/// transferring ownership to [`crate::vortex_scan::WorkerScanCursor::advance`],
+/// drains batches into [`IngestWorkerRunner::ingest_batch`], and records
+/// skipped units only when a window yields zero batches.
 ///
 /// # Errors
 ///
-/// Propagates scan, decoding, aggregation, and memory-pool errors.
+/// Propagates cancellation, scan, decoding, aggregation, and memory-pool
+/// errors; every error path releases the cursor.
 async fn run_ingest_worker(
     worker_idx: usize,
     shared: Arc<IngestWorkerShared>,
@@ -1545,14 +1554,18 @@ async fn run_ingest_worker(
     tail: PilotRemainder,
 ) -> Result<IngestWorkerOutput, IngestError> {
     let mut runner = IngestWorkerRunner::new(worker_idx, &shared)?;
-    let mut range_opener = crate::vortex_scan::LiveScanRangeOpener::new();
-    let mut w_files_opened = 0usize;
-    let mut w_scans_built = 0usize;
+    let cancel = shared.attempt_cancel.clone().unwrap_or_default();
+    let mut cursor = crate::vortex_scan::WorkerScanCursor::new(
+        &shared.spec.vortex_source,
+        Arc::clone(&shared.object_store),
+        &shared.spec.file_scan_config,
+    );
     let mut w_bytes_read = 0usize;
 
     // Workers share the charged prefix. Only the first worker inherits
     // the open stream, which starts immediately after the last replay batch.
-    let mut pending = replay.map(|prefix| {
+    if let Some(prefix) = replay {
+        runner.current_file_identity = None;
         let batches = std::iter::from_fn(move || {
             prefix
                 .0
@@ -1561,58 +1574,52 @@ async fn run_ingest_worker(
                 .next()
                 .map(Ok)
         });
-        futures_util::stream::iter(batches)
+        let mut pending = futures_util::stream::iter(batches)
             .chain(futures_util::stream::iter(tail).flatten())
-            .boxed()
-    });
-    loop {
-        let (mut stream, morsel_units) = if let Some(stream) = pending.take() {
-            runner.current_file_identity = None;
-            (
-                crate::vortex_scan::LiveScanBatchStream::untracked(stream),
-                0,
-            )
-        } else {
-            let Some(morsel) = shared.scheduler.next_for_worker(worker_idx) else {
-                range_opener.release();
-                break;
-            };
+            .boxed();
+        while let Some(item) = pending.next().await {
+            cursor.check_cancel(&cancel).map_err(IngestError::from_df)?;
+            let batch = item.map_err(IngestError::from_df)?;
+            runner.ingest_batch(batch, &shared)?;
+        }
+    }
+
+    let allow_coalesce = shared.spec.file_scan_config.limit.is_none();
+    while let Some(mut claim) = {
+        cursor.check_cancel(&cancel).map_err(IngestError::from_df)?;
+        MorselScheduler::claim_for_worker(&shared.scheduler, worker_idx)
+    } {
+        while let Some(morsel) = {
+            cursor.check_cancel(&cancel).map_err(IngestError::from_df)?;
+            claim.next_scan_morsel(allow_coalesce)
+        } {
             let units = morsel.units;
             runner.current_file_identity =
                 Some(crate::storage::file_cache::ObjectIdentity::from_path(
                     morsel.file.object_meta.location.as_ref(),
                     morsel.file.object_meta.e_tag.as_deref(),
                 ));
-            w_scans_built = w_scans_built.saturating_add(1);
             w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-            let (stream, rebound) = range_opener
-                .open_range(
-                    &shared.spec.vortex_source,
-                    &shared.object_store,
-                    &shared.spec.file_scan_config,
-                    morsel.group_idx,
-                    morsel.file,
-                )
+            cursor
+                .advance(morsel, &cancel)
                 .await
                 .map_err(IngestError::from_df)?;
-            if !rebound {
-                w_files_opened = w_files_opened.saturating_add(1);
+            let mut morsel_batches = 0usize;
+            while let Some(batch) = cursor
+                .next_batch(&cancel)
+                .await
+                .map_err(IngestError::from_df)?
+            {
+                morsel_batches = morsel_batches.saturating_add(1);
+                runner.ingest_batch(batch, &shared)?;
             }
-            (stream, units)
-        };
-        let mut morsel_batches = 0usize;
-        while let Some(item) = stream.next().await {
-            morsel_batches = morsel_batches.saturating_add(1);
-            let batch = item.map_err(IngestError::from_df)?;
-            runner.ingest_batch(batch, &shared)?;
-        }
-        if morsel_batches == 0 && morsel_units > 0 {
-            shared
-                .scheduler
-                .record_skipped_for_worker(worker_idx, morsel_units);
+            if morsel_batches == 0 && units > 0 {
+                claim.record_skipped(units);
+            }
         }
     }
-    range_opener.release();
+    cursor.release();
+    let (w_files_opened, w_scans_built) = cursor.stats().plan_metrics();
     runner.finish(&shared, w_files_opened, w_scans_built, w_bytes_read)
 }
 

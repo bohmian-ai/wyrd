@@ -97,18 +97,42 @@ pub(super) async fn setup_vortex_table(
         object_store_url: url,
         file_groups,
         session,
+        source: None,
     };
     ctx.register_table("t", Arc::new(provider))
         .expect("register table");
     ctx
 }
 
-#[derive(Debug)]
+/// Test [`datafusion::datasource::TableProvider`] serving pre-built Vortex
+/// file groups through either a fresh [`VortexSource`] built from `session`
+/// or an optional caller-configured `source` (such as a sealed warehouse
+/// source carrying lifecycle counters).
 struct TestVortexProvider {
     schema: SchemaRef,
     object_store_url: ObjectStoreUrl,
     file_groups: Vec<FileGroup>,
     session: vortex::session::VortexSession,
+    /// Optional pre-configured source carrying lifecycle counters or tenant wiring.
+    source: Option<Arc<VortexSource>>,
+}
+
+impl std::fmt::Debug for TestVortexProvider {
+    /// Formats schema, object-store URL, file groups, and whether a custom
+    /// [`VortexSource`] is attached; omits the source value itself because
+    /// [`VortexSource`] does not implement [`std::fmt::Debug`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates formatting errors returned by `f`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestVortexProvider")
+            .field("schema", &self.schema)
+            .field("object_store_url", &self.object_store_url)
+            .field("file_groups", &self.file_groups)
+            .field("has_source", &self.source.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[async_trait::async_trait]
@@ -119,6 +143,14 @@ impl datafusion::datasource::TableProvider for TestVortexProvider {
     fn table_type(&self) -> datafusion::datasource::TableType {
         datafusion::datasource::TableType::Base
     }
+    /// Builds a [`DataSourceExec`] over `self.file_groups`, reusing
+    /// `self.source` when supplied (or creating a fresh [`VortexSource`] from
+    /// `self.session` otherwise), and applying optional `projection` indices
+    /// and scan `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if applying `projection` indices fails.
     async fn scan(
         &self,
         _state: &dyn datafusion::catalog::Session,
@@ -126,14 +158,18 @@ impl datafusion::datasource::TableProvider for TestVortexProvider {
         _filters: &[datafusion::prelude::Expr],
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let source = VortexSource::new(
-            datafusion_datasource::TableSchema::from(Arc::clone(&self.schema)),
-            self.session.clone(),
-        );
-        let mut builder =
-            FileScanConfigBuilder::new(self.object_store_url.clone(), Arc::new(source))
-                .with_file_groups(self.file_groups.clone())
-                .with_projection_indices(projection.map(<[usize]>::to_vec))?;
+        let source = self.source.clone().unwrap_or_else(|| {
+            Arc::new(VortexSource::new(
+                datafusion_datasource::TableSchema::from(Arc::clone(&self.schema)),
+                self.session.clone(),
+            ))
+        });
+        let mut builder = FileScanConfigBuilder::new(
+            self.object_store_url.clone(),
+            source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .with_file_groups(self.file_groups.clone())
+        .with_projection_indices(projection.map(<[usize]>::to_vec))?;
         if let Some(l) = limit {
             builder = builder.with_limit(Some(l));
         }
@@ -1028,4 +1064,468 @@ fn ingest_metrics_are_global() {
     let registered = metrics.clone_inner();
     assert!(registered.iter().next().is_some(), "counters registered");
     assert!(registered.iter().all(|metric| metric.partition().is_none()));
+}
+
+/// Builds the interleaved `(group_id, filter_kind)` schedule for the 200,000-row
+/// Q39 fixture so every window sees composite CASE and filter coverage.
+///
+/// # Panics
+///
+/// Panics if filter-kind conversion or the exact 200,000-row invariant fails.
+fn q39_fixture_entries() -> Vec<(usize, u8)> {
+    const HIGH_GROUPS: usize = 990;
+    const HIGH_COUNT: usize = 190;
+    const TAIL_GROUPS: usize = 25;
+    const FILTERED_OUT: usize = 9_075;
+
+    let mut entries = Vec::with_capacity(200_000);
+    for g in 0..HIGH_GROUPS {
+        entries.extend(std::iter::repeat_n((g, 0_u8), HIGH_COUNT));
+    }
+    for t in 0..TAIL_GROUPS {
+        entries.extend(std::iter::repeat_n((HIGH_GROUPS + t, 0_u8), 125 - t));
+    }
+    for i in 0..FILTERED_OUT {
+        let kind = u8::try_from((i % 3) + 1).expect("filter kind fits u8");
+        entries.push((i % (HIGH_GROUPS + TAIL_GROUPS), kind));
+    }
+    assert_eq!(entries.len(), 200_000);
+    entries
+}
+
+/// Builds a 200,000-row nullable Q39 fixture batch with 1,015 matching groups
+/// interleaved across the entire row range so every scheduled window carries
+/// composite CASE and filter coverage, with strictly unique counts for ranks
+/// `990..1015` so `ORDER BY PageViews DESC LIMIT 10 OFFSET 1000` is tie-free.
+///
+/// # Panics
+///
+/// Panics if integer conversions or [`RecordBatch`] construction fail.
+fn build_q39_fixture_batch() -> RecordBatch {
+    const JULY_START: i32 = 15_887; // 2013-07-01
+    const STRIDE: usize = 997;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("TraficSourceID", DataType::Int16, true),
+        Field::new("SearchEngineID", DataType::Int16, true),
+        Field::new("AdvEngineID", DataType::Int16, true),
+        Field::new("Referer", DataType::Utf8, true),
+        Field::new("URL", DataType::Utf8, true),
+        Field::new("CounterID", DataType::Int32, true),
+        Field::new("EventDate", DataType::Date32, true),
+        Field::new("IsRefresh", DataType::Int16, true),
+    ]));
+    let entries = q39_fixture_entries();
+    let total = entries.len();
+    let mut trafic = Vec::with_capacity(total);
+    let mut search_engine = Vec::with_capacity(total);
+    let mut adv_engine = Vec::with_capacity(total);
+    let mut referer: Vec<Option<String>> = Vec::with_capacity(total);
+    let mut url: Vec<Option<String>> = Vec::with_capacity(total);
+    let mut counter_id = Vec::with_capacity(total);
+    let mut event_date = Vec::with_capacity(total);
+    let mut is_refresh = Vec::with_capacity(total);
+
+    for slot in 0..total {
+        let (g, filter_kind) = entries[(slot * STRIDE) % total];
+        trafic.push(Some(i16::try_from(g).expect("group fits i16")));
+        let (se, ae, rf, dst) = match g % 5 {
+            0 => (
+                Some(0),
+                Some(0),
+                Some(format!("https://ref.example/{g}")),
+                Some(format!("https://dst.example/{g}")),
+            ),
+            1 => (
+                Some(0),
+                Some(0),
+                None,
+                Some(format!("https://dst.example/{g}")),
+            ),
+            2 => (
+                Some(1),
+                Some(0),
+                Some(format!("https://ignored.example/{g}")),
+                Some(format!("https://dst.example/{g}")),
+            ),
+            3 => (
+                None,
+                Some(0),
+                Some(format!("https://nullcond.example/{g}")),
+                Some(format!("https://dst.example/{g}")),
+            ),
+            _ => (
+                Some(0),
+                Some(0),
+                Some(format!("https://ref.example/{g}")),
+                None,
+            ),
+        };
+        search_engine.push(se);
+        adv_engine.push(ae);
+        referer.push(rf);
+        url.push(dst);
+        let (cid, day_off, ref_flag) = match filter_kind {
+            0 => (62, i32::try_from(slot % 31).expect("day"), 0),
+            1 => (99, 0, 0),
+            2 => (62, 31, 0),
+            _ => (62, 0, 1),
+        };
+        counter_id.push(Some(cid));
+        event_date.push(Some(JULY_START + day_off));
+        is_refresh.push(Some(ref_flag));
+    }
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int16Array::from(trafic)),
+            Arc::new(Int16Array::from(search_engine)),
+            Arc::new(Int16Array::from(adv_engine)),
+            Arc::new(StringArray::from(referer)),
+            Arc::new(StringArray::from(url)),
+            Arc::new(Int32Array::from(counter_id)),
+            Arc::new(Date32Array::from(event_date)),
+            Arc::new(Int16Array::from(is_refresh)),
+        ],
+    )
+    .expect("q39 batch")
+}
+
+/// Concatenates non-empty `batches` and asserts ordered, typed equality against
+/// `expected`, preserving `NULL` vs `""` validity on every column.
+///
+/// # Panics
+///
+/// Panics if concatenation, row/column counts, null bitmaps, or values differ.
+fn assert_ordered_typed_batches_eq(
+    actual_batches: &[RecordBatch],
+    expected_batches: &[RecordBatch],
+    label: &str,
+) -> RecordBatch {
+    use arrow::compute::{cast, concat_batches};
+
+    let actual =
+        concat_batches(&actual_batches[0].schema(), actual_batches).expect("concat actual");
+    let expected =
+        concat_batches(&expected_batches[0].schema(), expected_batches).expect("concat expected");
+    assert_eq!(actual.num_rows(), expected.num_rows(), "{label}: row count");
+    assert_eq!(
+        actual.num_columns(),
+        expected.num_columns(),
+        "{label}: column count"
+    );
+    for col in 0..actual.num_columns() {
+        let lhs = actual.column(col);
+        let rhs = expected.column(col);
+        let (lhs, rhs) = if matches!(lhs.data_type(), DataType::Utf8View)
+            || matches!(rhs.data_type(), DataType::Utf8View)
+        {
+            (
+                cast(lhs, &DataType::Utf8).expect("cast actual utf8"),
+                cast(rhs, &DataType::Utf8).expect("cast expected utf8"),
+            )
+        } else {
+            (Arc::clone(lhs), Arc::clone(rhs))
+        };
+        assert_eq!(lhs.data_type(), rhs.data_type(), "{label}: col {col} type");
+        assert_eq!(
+            lhs.null_count(),
+            rhs.null_count(),
+            "{label}: col {col} null count"
+        );
+        assert_eq!(lhs.as_ref(), rhs.as_ref(), "{label}: col {col} values");
+    }
+    actual
+}
+
+/// Asserts retained-cursor lifecycle counters, plan metrics, and pool
+/// settlement for one Q39 execution.
+///
+/// # Panics
+///
+/// Panics if any construction, advance, rebind, metric, or leak invariant fails.
+fn assert_q39_cursor_counters(
+    target_partitions: usize,
+    agg: &VortexAggregateExec,
+    before: crate::vortex_scan::ScanLifecycleSnapshot,
+    after: crate::vortex_scan::ScanLifecycleSnapshot,
+    pool: &Arc<dyn MemoryPool>,
+) {
+    let stream_creations = after.stream_creations - before.stream_creations;
+    let in_place_advances = after.in_place_advances - before.in_place_advances;
+    let resident_rebinds = after.resident_rebinds - before.resident_rebinds;
+    let range_schedulings = after.range_schedulings - before.range_schedulings;
+    let metrics = agg.metrics().expect("agg metrics");
+    let files_opened = metrics
+        .sum_by_name(super::FILES_OPENED_METRIC)
+        .expect("files_opened metric")
+        .as_usize();
+    let scans_built = metrics
+        .sum_by_name(super::SCANS_BUILT_METRIC)
+        .expect("scans_built metric")
+        .as_usize();
+    let file_groups = agg.file_scan_config().file_groups.len();
+    let max_runs = (target_partitions * file_groups) as u64;
+    let diag = format!(
+        "target_partitions={target_partitions} range_schedulings={range_schedulings} \
+         stream_creations={stream_creations} in_place_advances={in_place_advances} \
+         resident_rebinds={resident_rebinds} files_opened={files_opened} \
+         scans_built={scans_built} reader_creations={} source_creations={} \
+         validated_file_creations={}",
+        after.reader_creations - before.reader_creations,
+        after.source_creations - before.source_creations,
+        after.validated_file_creations - before.validated_file_creations,
+    );
+
+    assert_eq!(
+        stream_creations, files_opened as u64,
+        "expected 1 reader construction per worker/file run: {diag}"
+    );
+    assert!(
+        stream_creations <= max_runs,
+        "too many reader constructions (max {max_runs} for {file_groups} groups): {diag}"
+    );
+    if target_partitions == 1 {
+        assert_eq!(range_schedulings, 1, "single-worker unsplit window: {diag}");
+        assert_eq!(in_place_advances, 0, "{diag}");
+    } else {
+        assert!(range_schedulings >= 4, "expected multi-window scan: {diag}");
+        assert!(in_place_advances > 0, "expected in-place advances: {diag}");
+    }
+    assert_eq!(resident_rebinds, 0, "expected 0 resident rebinds: {diag}");
+    assert_eq!(
+        range_schedulings,
+        stream_creations + in_place_advances,
+        "every window must construct once or advance in place: {diag}"
+    );
+    assert_eq!(
+        scans_built as u64, stream_creations,
+        "scans_built must match reader constructions: {diag}"
+    );
+    assert_eq!(after.live_ownership_count(), 0, "no leaked pins: {diag}");
+    assert_eq!(pool.reserved(), 0, "pool must settle to 0: {diag}");
+}
+
+/// Executes one Q39 SQL query against baseline and fused generic ingest,
+/// asserting ordered typed parity, `NULL` vs `""` preservation, generic
+/// ingest routing, retained cursor reuse, and full pool settlement.
+///
+/// # Panics
+///
+/// Panics if planning, execution, parity, route, counter, or pool checks fail.
+async fn assert_q39_query(
+    ctx: &SessionContext,
+    pool: &Arc<dyn MemoryPool>,
+    counters: &crate::vortex_scan::ScanLifecycleCounters,
+    sql: &str,
+    label: &str,
+    expected_rows: usize,
+) -> RecordBatch {
+    let target_partitions = ctx.copied_config().target_partitions();
+    let baseline_plan = ctx
+        .sql(sql)
+        .await
+        .expect("baseline sql")
+        .create_physical_plan()
+        .await
+        .expect("baseline plan");
+    let baseline = collect(baseline_plan, ctx.task_ctx())
+        .await
+        .expect("baseline collect");
+
+    let before = counters.snapshot();
+    let fused_plan = fuse_vortex_plans(
+        ctx.sql(sql)
+            .await
+            .expect("fused sql")
+            .create_physical_plan()
+            .await
+            .expect("fused plan"),
+    );
+    let fused = collect(Arc::clone(&fused_plan), ctx.task_ctx())
+        .await
+        .expect("fused collect");
+    let after = counters.snapshot();
+
+    let result = assert_ordered_typed_batches_eq(&fused, &baseline, label);
+    assert_eq!(result.num_rows(), expected_rows, "{label}: expected rows");
+    let agg = super::planner::tests::find_vortex_agg(&fused_plan)
+        .expect("VortexAggregateExec in fused plan");
+    assert!(
+        agg.ingest.get().is_some(),
+        "{label}: must use generic ingest"
+    );
+    assert!(
+        agg.engine_ingest.get().is_none(),
+        "{label}: composite CASE must not route to engine_exec"
+    );
+    assert_q39_cursor_counters(target_partitions, agg, before, after, pool);
+    result
+}
+
+/// Asserts both paginated (`OFFSET 1000 LIMIT 10`) and full unpaginated
+/// (`1,015` groups, `190,925` matched rows) Q39 executions for one
+/// `target_partitions` configuration.
+///
+/// # Panics
+///
+/// Panics if row parity, `NULL` vs `""` validity, total counts, route
+/// selection, lifecycle counts, or pool release fail.
+async fn assert_q39_cursor_run(
+    target_partitions: usize,
+    provider: Arc<TestVortexProvider>,
+    store: &Arc<dyn ObjectStore>,
+    counters: &crate::vortex_scan::ScanLifecycleCounters,
+) {
+    use arrow::array::{Array as _, AsArray as _};
+    use arrow::datatypes::Int64Type;
+
+    const PAGED_SQL: &str = r#"
+        SELECT "TraficSourceID", "SearchEngineID", "AdvEngineID",
+               CASE WHEN ("SearchEngineID" = 0 AND "AdvEngineID" = 0) THEN "Referer" ELSE '' END AS Src,
+               "URL" AS Dst,
+               COUNT(*) AS PageViews
+        FROM hits
+        WHERE "CounterID" = 62
+          AND "EventDate" >= '2013-07-01'
+          AND "EventDate" <= '2013-07-31'
+          AND "IsRefresh" = 0
+        GROUP BY "TraficSourceID", "SearchEngineID", "AdvEngineID", Src, Dst
+        ORDER BY PageViews DESC
+        LIMIT 10 OFFSET 1000
+    "#;
+    const FULL_SQL: &str = r#"
+        SELECT "TraficSourceID", "SearchEngineID", "AdvEngineID",
+               CASE WHEN ("SearchEngineID" = 0 AND "AdvEngineID" = 0) THEN "Referer" ELSE '' END AS Src,
+               "URL" AS Dst,
+               COUNT(*) AS PageViews
+        FROM hits
+        WHERE "CounterID" = 62
+          AND "EventDate" >= '2013-07-01'
+          AND "EventDate" <= '2013-07-31'
+          AND "IsRefresh" = 0
+        GROUP BY "TraficSourceID", "SearchEngineID", "AdvEngineID", Src, Dst
+        ORDER BY PageViews DESC, "TraficSourceID", "SearchEngineID", "AdvEngineID", Src, Dst
+    "#;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(256 * 1024 * 1024));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::clone(&pool))
+        .build_arc()
+        .expect("runtime");
+    runtime.register_object_store(provider.object_store_url.as_ref(), Arc::clone(store));
+    let ctx = SessionContext::new_with_config_rt(
+        SessionConfig::new().with_target_partitions(target_partitions),
+        runtime,
+    );
+    ctx.register_table("hits", provider).expect("register hits");
+
+    let paged = assert_q39_query(
+        &ctx,
+        &pool,
+        counters,
+        PAGED_SQL,
+        &format!("q39_paged_tp{target_partitions}"),
+        10,
+    )
+    .await;
+    let src_col = arrow::compute::cast(paged.column(3), &DataType::Utf8).expect("cast src");
+    let src_arr = src_col.as_string::<i32>();
+    let observed_src: Vec<Option<&str>> = (0..10)
+        .map(|r| src_arr.is_valid(r).then(|| src_arr.value(r)))
+        .collect();
+    assert!(
+        observed_src.contains(&None),
+        "NULL Src missing: {observed_src:?}"
+    );
+    assert!(
+        observed_src.contains(&Some("")),
+        "empty-string Src missing: {observed_src:?}"
+    );
+    assert!(
+        observed_src
+            .iter()
+            .any(|s| s.is_some_and(|v| v.starts_with("https://ref.example/"))),
+        "Referer Src missing: {observed_src:?}"
+    );
+    drop(paged);
+
+    let full = assert_q39_query(
+        &ctx,
+        &pool,
+        counters,
+        FULL_SQL,
+        &format!("q39_full_tp{target_partitions}"),
+        1_015,
+    )
+    .await;
+    let total_views: i64 = full
+        .column(5)
+        .as_primitive::<Int64Type>()
+        .iter()
+        .flatten()
+        .sum();
+    assert_eq!(total_views, 190_925, "all matched rows must be preserved");
+}
+
+/// Runs Q39 through the real generic `vortex_engine` ingest path over a
+/// sealed multi-window warehouse Vortex file, asserting retained
+/// [`crate::vortex_scan::WorkerScanCursor`] reuse (1 reader construction per
+/// compatible worker/file run, positive in-place advances, zero rebinds,
+/// zero leaked live ownership or pool bytes) and ordered typed row parity.
+///
+/// # Panics
+///
+/// Panics if planning, execution, row parity, lifecycle counters, or memory
+/// settlement assertions fail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q39_composite_case_retained_cursor_100m() {
+    use crate::test_fixtures::{FIXTURE_TENANT, warehouse_objects};
+    use crate::vortex::tests::write_sealed;
+    use crate::vortex_scan::{scan_lifecycle_counters, vortex_source_with_options};
+    use datafusion::common::stats::Precision;
+
+    let batch = build_q39_fixture_batch();
+    let total_rows = batch.num_rows();
+    let schema = batch.schema();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let warehouse = warehouse_objects(dir.path());
+    let store = Arc::clone(warehouse.storage().objects());
+    let path = ObjectPath::from("tenant/q39-hits.vortex");
+    let raw = write_sealed(&batch, &[], *FIXTURE_TENANT);
+    store
+        .put(&path, bytes::Bytes::from(raw).into())
+        .await
+        .expect("put sealed q39 file");
+    let meta = store.head(&path).await.expect("head q39 file");
+    let mut stats = datafusion::common::Statistics::new_unknown(&schema);
+    stats.num_rows = Precision::Exact(total_rows);
+    let mut part = PartitionedFile::from(meta).with_statistics(Arc::new(stats));
+    part.extensions.insert(
+        vortex_datafusion::VortexAccessPlan::default().with_row_range(0..(total_rows as u64)),
+    );
+
+    let objects = crate::hot_files::HotObjects::Warehouse(warehouse);
+    let file_source = vortex_source_with_options(&objects, *FIXTURE_TENANT, &schema, true, Some(1));
+    let vortex_source = Arc::new(
+        file_source
+            .downcast_ref::<VortexSource>()
+            .expect("VortexSource")
+            .clone(),
+    );
+    let counters = scan_lifecycle_counters(&vortex_source).expect("lifecycle counters");
+    let url = ObjectStoreUrl::local_filesystem();
+    let session = vortex_source.vortex_session().clone();
+
+    for target_partitions in [1usize, 2usize] {
+        let provider = Arc::new(TestVortexProvider {
+            schema: Arc::clone(&schema),
+            object_store_url: url.clone(),
+            file_groups: vec![FileGroup::new(vec![part.clone()])],
+            session: session.clone(),
+            source: Some(Arc::clone(&vortex_source)),
+        });
+        assert_q39_cursor_run(target_partitions, provider, &store, &counters).await;
+    }
 }

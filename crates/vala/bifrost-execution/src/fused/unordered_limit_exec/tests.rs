@@ -1612,7 +1612,7 @@ async fn phase_b_coalesces_adjacent_granules_and_proves_each_file_once() {
     let matcher = user_id_matcher(&[Some(5)], &config);
     let stats = user_id_stats(100, 200, Some(0), true);
     for (location, _) in &spans {
-        assert!(matcher.excludes_file(location, |f| Some(f.excludes_file_stats(&stats, rows))));
+        assert!(matcher.excludes_file(location, |f| Some(f.excludes_stats(&stats, rows))));
     }
     assert_eq!(matcher.census.evaluations.load(AtomicOrdering::Relaxed), 1);
 }
@@ -1655,9 +1655,9 @@ async fn phase_b_census_retains_files_without_usable_stats() {
     assert_eq!(matcher.census.evaluations.load(AtomicOrdering::Relaxed), 0);
 
     let filter = matcher.primary_fixed.as_ref().expect("primary filter");
-    assert!(!filter.excludes_file_stats(&user_id_stats(100, 200, Some(0), false), 10_000));
-    assert!(!filter.excludes_file_stats(&user_id_stats(100, 200, None, true), 10_000));
-    assert!(!filter.excludes_file_stats(&user_id_stats(1, 200, Some(0), true), 10_000));
+    assert!(!filter.excludes_stats(&user_id_stats(100, 200, Some(0), false), 10_000));
+    assert!(!filter.excludes_stats(&user_id_stats(100, 200, None, true), 10_000));
+    assert!(!filter.excludes_stats(&user_id_stats(1, 200, Some(0), true), 10_000));
     assert!(!matcher.excludes_file("hits/unknown.vortex", |_| Some(true)));
 }
 
@@ -1669,14 +1669,14 @@ async fn phase_b_census_respects_null_locked_groups() {
     let (_, config, _res) = phase_b_scheduler(&files, 1);
     let with_null = user_id_matcher(&[Some(5), None], &config);
     let filter = with_null.primary_fixed.as_ref().expect("primary filter");
-    assert!(!filter.excludes_file_stats(&user_id_stats(100, 200, Some(3), true), 10_000));
-    assert!(filter.excludes_file_stats(&user_id_stats(100, 200, Some(0), true), 10_000));
-    assert!(!filter.excludes_file_stats(&user_id_stats(0, 0, Some(10_000), true), 10_000));
+    assert!(!filter.excludes_stats(&user_id_stats(100, 200, Some(3), true), 10_000));
+    assert!(filter.excludes_stats(&user_id_stats(100, 200, Some(0), true), 10_000));
+    assert!(!filter.excludes_stats(&user_id_stats(0, 0, Some(10_000), true), 10_000));
 
     let non_null = user_id_matcher(&[Some(5)], &config);
     let filter = non_null.primary_fixed.as_ref().expect("primary filter");
-    assert!(filter.excludes_file_stats(&user_id_stats(0, 0, Some(10_000), true), 10_000));
-    assert!(filter.excludes_file_stats(&user_id_stats(100, 200, Some(3), true), 10_000));
+    assert!(filter.excludes_stats(&user_id_stats(0, 0, Some(10_000), true), 10_000));
+    assert!(filter.excludes_stats(&user_id_stats(100, 200, Some(3), true), 10_000));
 }
 
 /// Decisions belong to one locked predicate: a matcher for different locked
@@ -1686,7 +1686,7 @@ async fn phase_b_census_is_rebuilt_for_a_changed_locked_predicate() {
     let files = [("hits/e.vortex", 10_000, None)];
     let (_, config, _res) = phase_b_scheduler(&files, 1);
     let stats = user_id_stats(100, 200, Some(0), true);
-    let decide = |f: &PrimaryFixedFilter| Some(f.excludes_file_stats(&stats, 10_000));
+    let decide = |f: &PrimaryFixedFilter| Some(f.excludes_stats(&stats, 10_000));
 
     let first = user_id_matcher(&[Some(5)], &config);
     assert!(first.excludes_file("hits/e.vortex", decide));
@@ -1832,10 +1832,10 @@ async fn phase_b_census_retains_files_whose_reused_name_has_another_field_id() {
     let matcher = user_id_matcher(&[Some(5)], &config);
     let filter = matcher.primary_fixed.as_ref().expect("primary filter");
     let other_column_stats = user_id_stats(100, 200, Some(0), true);
-    assert!(filter.excludes_file_stats(&other_column_stats, 10_000));
+    assert!(filter.excludes_stats(&other_column_stats, 10_000));
     assert!(!matcher.excludes_file("hits/reused.vortex", |f| {
         workers::file_column_name(&table_field, &reused).map_or(Some(false), |_| {
-            Some(f.excludes_file_stats(&other_column_stats, 10_000))
+            Some(f.excludes_stats(&other_column_stats, 10_000))
         })
     }));
 }
@@ -2287,4 +2287,205 @@ fn unordered_limit_work_routes_and_disabled_control() {
             assert_eq!((route(es), num(es, "pilot_rows")), ("pilot_escape", 4));
         });
     });
+}
+
+/// Verifies `excludes_range` proofs across edge, null, overlap, and cancel cases.
+#[test]
+fn phase_b_excludes_range_validates_bounds_exactness_nulls_and_cancel() {
+    let (_, cfg, _r) = phase_b_scheduler(&[("hits/r.vortex", 24_576, None)], 1);
+    let mk = user_id_matcher(&[Some(150)], &cfg);
+    let mn = user_id_matcher(&[Some(7), None], &cfg);
+    let fk = mk.primary_fixed.as_ref().expect("k");
+    let fn_ = mn.primary_fixed.as_ref().expect("n");
+    let g = |s, e, lo, hi, n, ex| GranuleStats {
+        row_range: (s, e),
+        ..user_id_stats(lo, hi, n, ex)
+    };
+    let ex = |f: &PrimaryFixedFilter, gs: &[GranuleStats], r, n| f.excludes_range(gs, r, n, None);
+    let g0 = g(0, 8192, 1000, 2000, Some(0), true);
+    let gs = [g0.clone(), g(8192, 16384, 100, 200, Some(0), true)];
+    let nul = [g(0, 8192, 1000, 2000, Some(1), true)];
+    assert!(ex(fk, &gs, 0..8192, 16384).expect("ok") && ex(fn_, &[g0], 0..8192, 8192).expect("ok"));
+    assert!(!ex(fn_, &nul, 0..8192, 8192).expect("ok") && !ex(fk, &[], 0..100, 100).expect("ok"));
+    // Partial overlap uses full 8192-row granule count, not 4096.
+    for (s, e, lo, hi, n, exact, rs, re, total) in [
+        (0, 8192, 100, 200, Some(4096), true, 0, 4096, 8192),
+        (0, 8192, 1000, 2000, None, true, 0, 8192, 8192),
+        (0, 8192, 1000, 2000, Some(0), false, 0, 8192, 8192),
+        (0, 100, 1000, 2000, Some(101), true, 0, 100, 100),
+        (200, 100, 1000, 2000, Some(0), true, 100, 200, 300),
+        (0, 400, 1000, 2000, Some(0), true, 0, 100, 300),
+        (0, 50, 1000, 2000, Some(0), true, 0, 100, 100),
+        (0, 8192, 1000, 2000, Some(0), true, 100, 100, 8192),
+        (0, 8192, 1000, 2000, Some(0), true, 200, 100, 8192),
+        (0, 8192, 1000, 2000, Some(0), true, 0, 9000, 8192),
+        (0, 8192, 2000, 1000, Some(0), true, 0, 8192, 8192),
+    ] {
+        assert!(!ex(fk, &[g(s, e, lo, hi, n, exact)], rs..re, total).expect("ok"));
+    }
+    let g2 = |s, e| g(s, e, 1000, 2000, Some(0), true);
+    let ok = |x: &[GranuleStats], r, n| ex(fk, x, r, n).expect("ok");
+    assert!(!ok(&[g2(0, 100), g2(200, 300)], 50..250, 300));
+    assert!(!ok(&[g2(0, 100), g2(50, 150)], 0..100, 150));
+    assert!(!ok(&gs, 8192..16384, 16384) && !ok(&gs, 4096..12288, 16384));
+    let rev = g(0, 8192, 2000, 1000, Some(0), true);
+    let uk = [vec![CompositeKeyVal::UInt64(150)]];
+    let uf = build_primary_fixed_filter(0, 0, &DataType::UInt64, &uk);
+    let (mut ug, c) = (rev.clone(), CancellationToken::new());
+    (ug.min, ug.max) = (Some(StatScalar::U64(2000)), Some(StatScalar::U64(1000)));
+    assert!(!fk.excludes_stats(&rev, 8192) && !uf.excludes_stats(&ug, 8192));
+    assert!(!ex(&uf, &[ug], 0..8192, 8192).expect("ok"));
+    let long: Vec<_> = (0..1026).map(|i| g2(i, i + 1)).collect();
+    c.cancel();
+    assert!(fk.excludes_range(&long, 0..1026, 1026, Some(&c)).is_err());
+}
+
+/// Runs one `run_phase_b_worker` pass returning `(counts, opens, scans)`.
+/// # Errors
+/// Returns [`DataFusionError`] on cancellation, scan, or pool failure.
+/// # Panics
+/// Panics if lifecycle counters are absent or pool bytes remain after drop.
+async fn run_warmed_worker(
+    (vx, store, meta): (
+        &Arc<VortexSource>,
+        &Arc<dyn ObjectStore>,
+        &object_store::ObjectMeta,
+    ),
+    rs: Vec<std::ops::Range<u64>>,
+    (key, sch): (Option<i64>, &SchemaRef),
+    (init, attempt_cancel): (Option<VortexBatchStream>, Option<CancellationToken>),
+) -> DataFusionResult<(Vec<i64>, u64, usize)> {
+    use datafusion::common::stats::{Precision::Exact, Statistics};
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{FileScanConfigBuilder as Fsc, FileSource};
+    use datafusion::execution::memory_pool::GreedyMemoryPool as Gmp;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    let mut file = PartitionedFile::from(meta.clone());
+    file.statistics = Some(Arc::new(Statistics {
+        num_rows: Exact(57344),
+        ..Default::default()
+    }));
+    file.extensions
+        .insert(vortex_datafusion::VortexAccessPlan::default().with_row_ranges(rs));
+    let src = Arc::clone(vx) as Arc<dyn FileSource>;
+    let fsc = Fsc::new(ObjectStoreUrl::local_filesystem(), src);
+    let cfg = Arc::new(fsc.with_file_group(FileGroup::new(vec![file])).build());
+    let pool: Arc<dyn MemoryPool> = Arc::new(Gmp::new(64 << 20));
+    let mut sr = FusedReservation::new("sched", &pool);
+    let sched = Arc::new(MorselScheduler::try_new_reserved(&cfg, 1, 0, &mut sr).expect("s"));
+    let cols = vec![(0, DataType::Int64), (1, DataType::Utf8)];
+    let k0 = key.map_or(CompositeKeyVal::Null, CompositeKeyVal::Int64);
+    let k1 = CompositeKeyVal::Str(if key.is_some() { "hit" } else { "nul" }.into());
+    let lk = vec![vec![k0, k1]];
+    let matcher = Arc::new(LockedGroupMatcher::new(cols.clone(), lk, &cfg));
+    let metrics = ExecutionPlanMetricsSet::new();
+    let ctr = |name| MetricBuilder::new(&metrics).counter(name, 0);
+    let scans = ctr("scans_built");
+    let spec = Arc::new(FusedUnorderedLimitSpec {
+        file_scan_config: (*cfg).clone(),
+        vortex_source: Arc::clone(vx),
+        raw_schema: Arc::clone(sch),
+        group_scan_cols: cols,
+        limit: 1,
+        output_col_map: vec![],
+        output_schema: Arc::clone(sch),
+        has_filter: false,
+    });
+    let substrate = UnorderedLimitSubstrateMetrics {
+        files_opened: ctr("files_opened"),
+        scans_built: scans.clone(),
+        segments_scanned: ctr("segments_scanned"),
+        bytes_read: ctr("bytes_read"),
+    };
+    let shared_dicts = Arc::new(SharedProbeDictCache::new(&pool, None, None));
+    let shared = Arc::new(PhaseBShared {
+        scheduler: sched,
+        spec,
+        phase_b_source: Arc::clone(vx),
+        phase_b_config: cfg,
+        _pushdown_res: None,
+        matcher,
+        object_store: Arc::clone(store),
+        shared_dicts,
+        pool: Arc::clone(&pool),
+        substrate,
+        diag_enabled: false,
+        attempt_cancel,
+    });
+    let lc = crate::vortex_scan::scan_lifecycle_counters(vx).expect("lifecycle");
+    let before = lc.snapshot().range_schedulings;
+    let (cnt, wr, _) = run_phase_b_worker(0, init, None, shared).await?;
+    drop((wr, sr));
+    assert_eq!(pool.reserved(), 0);
+    Ok((cnt, lc.snapshot().range_schedulings - before, scans.value()))
+}
+
+/// Real multi-granule Vortex Phase B proof for range exclusion and invariants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase_b_range_exclusion_skips_disjoint_morsels_and_counts_final_range() {
+    use crate::test_fixtures::{FIXTURE_TENANT as T, warehouse_objects};
+    use crate::vortex_scan::{LiveScanRangeOpener, lookup_cached_prepared_index_for_test as lpi};
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::FileScanConfigBuilder as Fsc;
+    use object_store::ObjectStoreExt as _;
+    let mk_s = |id| {
+        let ph = Field::new("p", DataType::Utf8, false);
+        Arc::new(Schema::new(vec![field_with_id("user_id", id), ph]))
+    };
+    let schema = mk_s("1");
+    let cell = |i: i64| match (i / 8192, i % 8192) {
+        (0, 0..3) | (6, 0..4) => (Some(7), "hit"),
+        (6, 4..6) => (None, "nul"),
+        (gr, r) => (Some((gr + 1) * 1000 + r % 500), "x"),
+    };
+    let uid = Arc::new(Int64Array::from_iter((0..57344).map(|i| cell(i).0)));
+    let phr = Arc::new(StringArray::from_iter_values((0..57344).map(|i| cell(i).1)));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![uid, phr]).expect("b");
+    let dir = tempfile::tempdir().expect("d");
+    let path = object_store::path::Path::from("t/rp.vx");
+    let wh = warehouse_objects(dir.path());
+    let store = Arc::clone(wh.storage().objects());
+    let raw = crate::vortex::tests::write_sealed(&batch, &[], *T).into();
+    store.put(&path, raw).await.expect("put");
+    let meta = store.head(&path).await.expect("head");
+    let hot = crate::hot_files::HotObjects::Warehouse(Arc::clone(&wh));
+    let src = crate::vortex_scan::vortex_source_with_options(&hot, *T, &schema, true, Some(1));
+    let vx = Arc::new(src.downcast_ref::<VortexSource>().expect("vx").clone());
+    let gran = |idx: u64| idx * 8192..(idx + 1) * 8192;
+    let mut f0 = PartitionedFile::from(meta.clone());
+    f0.extensions
+        .insert(vortex_datafusion::VortexAccessPlan::default().with_row_range(gran(0)));
+    let fs = datafusion::execution::object_store::ObjectStoreUrl::local_filesystem();
+    let cfg0 = Fsc::new(fs, src)
+        .with_file_group(FileGroup::new(vec![f0.clone()]))
+        .build();
+    let mut op = LiveScanRangeOpener::new();
+    let (p_s, _) = op.open_range(&vx, &store, &cfg0, 0, f0).await.expect("w");
+    let mc = wh.storage().metadata_cache().expect("mc");
+    let pi = lpi(mc, &path, *T, meta.size).expect("i");
+    assert_eq!(pi.value().columns[0].granules.len(), 7);
+    let (env, bad, m2) = ((&vx, &store, &meta), mk_s("99"), [gran(2), gran(6)]);
+    let (r0, c) = (
+        vec![gran(0), gran(2), gran(4), gran(6)],
+        CancellationToken::new(),
+    );
+    let p_in: Option<VortexBatchStream> = Some(Box::pin(p_s));
+    for (rs, k, sch, init, want) in [
+        (r0, Some(7), &schema, None, (vec![7], 2, 2)),
+        (m2.to_vec(), Some(7), &schema, None, (vec![4], 1, 1)),
+        (m2.to_vec(), None, &schema, None, (vec![2], 1, 1)),
+        (m2.to_vec(), Some(7), &bad, None, (vec![4], 2, 2)),
+        (m2.to_vec(), Some(7), &schema, p_in, (vec![7], 1, 1)),
+    ] {
+        let g = run_warmed_worker(env, rs, (k, sch), (init, None)).await;
+        assert_eq!(g.expect("ok"), want);
+    }
+    op.release();
+    crate::vortex_scan::invalidate_opened_vortex_file_and_sync(&path, *T);
+    let cold = run_warmed_worker(env, m2.to_vec(), (Some(7), &schema), (None, None)).await;
+    assert_eq!(cold.expect("cold"), (vec![4], 2, 2));
+    c.cancel();
+    let ce = run_warmed_worker(env, m2.to_vec(), (Some(7), &schema), (None, Some(c))).await;
+    assert!(ce.is_err());
+    crate::vortex_scan::invalidate_opened_vortex_file_and_sync(&path, *T);
 }

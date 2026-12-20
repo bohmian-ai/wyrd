@@ -490,23 +490,20 @@ impl PrimaryFixedFilter {
         }
     }
 
-    /// Returns `true` only when exact file-level `stats` over `row_count`
-    /// rows prove no row of the file can carry a locked primary value or,
-    /// when a locked group has a `NULL` primary key, a `NULL`.
-    ///
-    /// Inexact or missing bounds, unknown null counts, and bound types that do
-    /// not match this filter's width class all retain the file.
-    fn excludes_file_stats(&self, stats: &GranuleStats, row_count: u64) -> bool {
+    /// Returns `true` only when exact `stats` over `row_count` rows prove no
+    /// row can carry a locked primary value (or `NULL` when a locked group is
+    /// `NULL`). Inexact, missing, out-of-range, or mismatched bounds retain.
+    fn excludes_stats(&self, stats: &GranuleStats, row_count: u64) -> bool {
         if !stats.exact {
             return false;
         }
         let Some(nulls) = stats.null_count.map(u64::from) else {
             return false;
         };
-        if self.has_null() && nulls > 0 {
+        if nulls > row_count || (self.has_null() && nulls > 0) {
             return false;
         }
-        if nulls >= row_count {
+        if nulls == row_count {
             return true;
         }
         match (self, &stats.min, &stats.max) {
@@ -514,14 +511,54 @@ impl PrimaryFixedFilter {
                 Self::Signed { values, .. },
                 Some(StatScalar::I64(min)),
                 Some(StatScalar::I64(max)),
-            ) => !values.iter().any(|v| (min..=max).contains(&v)),
+            ) => min <= max && !values.iter().any(|v| (min..=max).contains(&v)),
             (
                 Self::Unsigned { values, .. },
                 Some(StatScalar::U64(min)),
                 Some(StatScalar::U64(max)),
-            ) => !values.iter().any(|v| (min..=max).contains(&v)),
+            ) => min <= max && !values.iter().any(|v| (min..=max).contains(&v)),
             _ => false,
         }
+    }
+
+    /// Returns `true` only when exact, ordered, non-overlapping `granules`
+    /// cover `rows` within `file_rows` and every overlapping granule excludes
+    /// all locked primary values via [`Self::excludes_stats`] using full
+    /// granule row counts. Polls `cancel` every `CANCEL_POLL_ROW_MASK + 1`
+    /// granules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` fires during the walk.
+    fn excludes_range(
+        &self,
+        granules: &[GranuleStats],
+        rows: std::ops::Range<u64>,
+        file_rows: u64,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<bool> {
+        if granules.is_empty() || rows.start >= rows.end || rows.end > file_rows {
+            return Ok(false);
+        }
+        let start_idx = granules.partition_point(|g| g.row_range.1 <= rows.start);
+        let (mut covered, mut prev_end) = (rows.start, None);
+        for (walked, g) in granules[start_idx..].iter().enumerate() {
+            if walked & CANCEL_POLL_ROW_MASK == 0 {
+                check_cancelled(cancel)?;
+            }
+            let (s, e) = g.row_range;
+            if s >= e || e > file_rows || prev_end.is_some_and(|p| s < p) {
+                return Ok(false);
+            }
+            if covered >= rows.end {
+                break;
+            }
+            if s > covered || !self.excludes_stats(g, e - s) {
+                return Ok(false);
+            }
+            (prev_end, covered) = (Some(e), e);
+        }
+        Ok(covered >= rows.end)
     }
 }
 

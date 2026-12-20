@@ -40,6 +40,7 @@ use super::{
     unwrap_shared, vortex_col_row_eq_key_val,
 };
 use crate::fused::top_k_scan::elapsed_ns;
+use crate::storage::file_cache::PreparedColumnStats;
 use crate::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Shared immutable state owned by every spawned Phase B parallel worker.
@@ -967,18 +968,16 @@ pub(super) fn next_phase_b_morsel(
     }
 }
 
-/// Decides from the validated, resident footer statistics of `file` whether
-/// `filter` excludes it, without any object-store read.
-///
-/// Returns `None` while the file, its prepared statistics, or the primary
-/// column is not resolvable, so the census retains the file and retries.
-/// Returns `Some(false)` (retain) when the file's sealed schema cannot prove
-/// the primary column's stable field identity, since that schema is immutable.
-fn decide_file_exclusion(
+/// Resolves resident [`PreparedColumnStats`] and row count for `filter`'s
+/// primary column without object-store IO: `None` while unresolved,
+/// `Some(mismatch)` on immutable field-ID mismatch, or `Some(decide(...))`.
+fn with_primary_stats<R>(
     shared: &PhaseBShared,
     filter: &PrimaryFixedFilter,
     file: &PartitionedFile,
-) -> Option<bool> {
+    mismatch: R,
+    decide: impl FnOnce(&PreparedColumnStats, u64) -> R,
+) -> Option<R> {
     let cached = crate::vortex_scan::lookup_cached_opened_vortex_file(
         shared.phase_b_source.vortex_session(),
         &shared.object_store,
@@ -986,7 +985,7 @@ fn decide_file_exclusion(
     )?;
     let table_field = shared.spec.raw_schema.fields().get(filter.scan_col())?;
     let Some(name) = file_column_name(table_field, cached.storage_schema()) else {
-        return Some(false);
+        return Some(mismatch);
     };
     let col = cached
         .file()
@@ -995,8 +994,51 @@ fn decide_file_exclusion(
         .as_struct_fields_opt()?
         .find(name)?;
     let index = cached.prepared_index()?.value();
-    let stats = &index.columns.get(col)?.file_stats;
-    Some(filter.excludes_file_stats(stats, index.row_count))
+    Some(decide(index.columns.get(col)?, index.row_count))
+}
+
+/// Evaluates file-level exclusion from resident stats (`None` retries later;
+/// `Some(false)` retains permanently on immutable field-ID mismatch).
+fn decide_file_exclusion(
+    shared: &PhaseBShared,
+    filter: &PrimaryFixedFilter,
+    file: &PartitionedFile,
+) -> Option<bool> {
+    with_primary_stats(shared, filter, file, false, |col, rows| {
+        filter.excludes_stats(&col.file_stats, rows)
+    })
+}
+
+/// Returns `true` when resident file or granule stats prove `morsel` cannot
+/// contain a locked primary key. Range verdicts are never cached in the census.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if cancellation fires mid-walk.
+fn should_skip_morsel(shared: &PhaseBShared, morsel: &Morsel) -> DataFusionResult<bool> {
+    let file = &morsel.file;
+    if shared
+        .matcher
+        .excludes_file(file.object_meta.location.as_ref(), |filter| {
+            decide_file_exclusion(shared, filter, file)
+        })
+    {
+        return Ok(true);
+    }
+    let Some(filter) = shared.matcher.primary_fixed.as_ref() else {
+        return Ok(false);
+    };
+    let Some(rows) = file
+        .extensions
+        .get::<vortex_datafusion::VortexAccessPlan>()
+        .and_then(vortex_datafusion::VortexAccessPlan::row_range)
+    else {
+        return Ok(false);
+    };
+    with_primary_stats(shared, filter, file, Ok(false), |col, n| {
+        filter.excludes_range(&col.granules, rows, n, shared.attempt_cancel.as_ref())
+    })
+    .unwrap_or(Ok(false))
 }
 
 /// Resolves the file-local column name that stores `table_field` in a file
@@ -1092,12 +1134,7 @@ pub(super) async fn run_phase_b_worker(
     while let Some(morsel) = next_phase_b_morsel(&shared.scheduler, worker_idx, &mut claim) {
         check_cancelled(shared.attempt_cancel.as_ref())?;
         let morsel_units = morsel.units;
-        if shared
-            .matcher
-            .excludes_file(morsel.file.object_meta.location.as_ref(), |filter| {
-                decide_file_exclusion(&shared, filter, &morsel.file)
-            })
-        {
+        if should_skip_morsel(&shared, &morsel)? {
             shared
                 .scheduler
                 .record_skipped_for_worker(worker_idx, morsel_units);

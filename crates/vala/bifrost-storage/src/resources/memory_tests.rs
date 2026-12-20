@@ -1613,27 +1613,27 @@ fn warm_depot_t1_leases_stay_within_half_grant() {
 #[test]
 fn governed_root_reclaims_parked_buffers_before_refusing_and_drops_to_zero() {
     const MIB: usize = 1 << 20;
-    let (root, pool) = crate::resources::GovernedMemoryRoot::view_for_test(160 * MIB);
+    let (root, pool) = crate::resources::GovernedMemoryRoot::view_for_test(64 * MIB);
     let depot = Arc::clone(root.region_depot());
     for _ in 0..4 {
         depot.put_initialized_u64_vec(vec![0_u64; 2 * MIB / 8]);
     }
     assert_eq!((depot.parked_bytes(), root.reserved()), (8 * MIB, 8 * MIB));
     let mut occupant = TrackedReservation::new("occupant", &pool);
-    occupant.sync_exact(152 * MIB).expect("fits beside parked");
+    occupant.sync_exact(56 * MIB).expect("fits beside parked");
     assert_eq!(depot.parked_bytes(), 8 * MIB, "no reclaim while it fits");
     occupant
-        .sync_exact(155 * MIB)
+        .sync_exact(59 * MIB)
         .expect("reclaims parked bytes");
     assert_eq!(depot.parked_bytes(), 4 * MIB, "trims only the deficit");
-    assert_eq!(root.reserved(), 159 * MIB);
-    occupant.sync_exact(160 * MIB).expect("reclaims the rest");
-    assert_eq!((depot.parked_bytes(), root.reserved()), (0, 160 * MIB));
+    assert_eq!(root.reserved(), 63 * MIB);
+    occupant.sync_exact(64 * MIB).expect("reclaims the rest");
+    assert_eq!((depot.parked_bytes(), root.reserved()), (0, 64 * MIB));
     assert!(matches!(
-        occupant.sync_exact(160 * MIB + 1),
+        occupant.sync_exact(64 * MIB + 1),
         Err(DataFusionError::ResourcesExhausted(_))
     ));
-    assert_eq!(root.reserved(), 160 * MIB, "a refusal holds nothing");
+    assert_eq!(root.reserved(), 64 * MIB, "a refusal holds nothing");
     drop(occupant);
     assert_eq!(root.reserved(), 0);
     depot.put_initialized_u64_vec(vec![0_u64; 2 * MIB / 8]);
@@ -1669,17 +1669,17 @@ fn take_m(d: &RegionDepot, m: usize) -> Vec<u64> {
     d.try_take_initialized_u64_bounded(m * M / 8, m * M)
         .expect("kept")
 }
-/// Shared governed root enforces `C / 20` (`96 MiB / 20`), evicting oldest.
+/// Shared governed root enforces `C / 8` (`12 MiB` on `96 MiB`), evicting oldest.
 /// # Panics
 /// Panics if soft-cap accounting or oldest-first eviction disagrees.
 #[test]
-fn governed_root_enforces_one_twentieth_soft_ceiling_and_evicts_oldest() {
+fn governed_root_enforces_one_eighth_soft_ceiling_and_evicts_oldest() {
     let (root, _) = root96();
     let d = root.region_depot();
-    let ptrs: Vec<_> = (1_u64..=5).map(|t| put_m(d, 1, t)).collect();
-    assert_eq!(d.max_bytes(), 96 * M / 20);
-    assert_eq!(stats(d, root.reserved()), (4, 4 * M, 4 * M, 1));
-    let kept: Vec<_> = (0..4).map(|_| take_m(d, 1)).collect();
+    let ptrs: Vec<_> = (1_u64..=5).map(|t| put_m(d, 3, t)).collect();
+    assert_eq!(d.max_bytes(), 12 * M);
+    assert_eq!(stats(d, root.reserved()), (4, 12 * M, 12 * M, 1));
+    let kept: Vec<_> = (0..4).map(|_| take_m(d, 3)).collect();
     let ps: Vec<_> = kept.iter().map(Vec::as_ptr).collect();
     assert!(!ps.contains(&ptrs[0]) && !kept.iter().any(|b| b[0] == 1));
     assert!(ptrs[1..].iter().all(|p| ps.contains(p)));
@@ -1696,7 +1696,7 @@ fn for_pool_keeps_one_sixth_soft_ceiling() {
     assert_eq!(d.max_bytes(), 16 * M);
     assert_eq!(stats(&d, pool.reserved()), (5, 15 * M, 15 * M, 0));
 }
-/// Refuses `> C / 2` without leak; keeps sole newest over `C / 20` until replaced.
+/// Refuses `> C / 2` without leak; keeps sole newest over `C / 8` until replaced.
 /// # Panics
 /// Panics if oversized parking leaks or the sole-newest rule is violated.
 #[test]
@@ -1720,21 +1720,21 @@ fn governed_root_refuses_over_half_and_preserves_sole_newest() {
 fn governed_root_transfers_reservation_on_exact_reuse_and_return() {
     let (root, pool) = root96();
     let d = root.region_depot();
-    put_m(d, 2, 1);
-    let newest = put_m(d, 2, 42);
+    put_m(d, 3, 1);
+    let newest = put_m(d, 3, 42);
     let mut occ = TrackedReservation::new("occ", &pool);
-    occ.sync_exact(91 * M).expect("occupant");
+    occ.sync_exact(88 * M).expect("occupant");
     let mut r = TrackedReservation::new("reuse", &pool);
-    let b = d.try_take_initialized_u64_vec(2 * M / 8, &mut r);
+    let b = d.try_take_initialized_u64_vec(3 * M / 8, &mut r);
     let b = b.expect("hit");
     let got = (b.as_ptr(), b[0], d.takes(), d.allocs());
     assert_eq!(got, (newest, 42, 1, 0));
-    assert_eq!((d.trims(), r.reserved()), (1, 2 * M));
-    assert_eq!(stats(d, root.reserved()), (0, 0, 93 * M, 1));
+    assert_eq!((d.trims(), r.reserved()), (1, 3 * M));
+    assert_eq!(stats(d, root.reserved()), (0, 0, 91 * M, 1));
     drop(occ);
     d.put_initialized_u64_vec(b);
     drop(r);
-    assert_eq!(stats(d, root.reserved()), (1, 2 * M, 2 * M, 1));
+    assert_eq!(stats(d, root.reserved()), (1, 3 * M, 3 * M, 1));
 }
 /// Concurrent checkout/return/trim settles on `retire()`, rejects late puts, drops.
 /// # Panics

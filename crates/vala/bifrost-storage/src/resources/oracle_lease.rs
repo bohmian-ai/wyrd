@@ -415,7 +415,7 @@ impl GovernedMemoryRoot {
             pool,
             governor,
             limit_bytes,
-            region_depot: RegionDepot::governed_by(parking, limit_bytes / 20),
+            region_depot: RegionDepot::governed_by(parking, limit_bytes / 8),
         }
     }
 

@@ -931,7 +931,7 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
 }
 
 /// Bypass plan pinning eight partitions for direct pool-append tests.
-fn bypass_plan_8_parts() -> T1Plan {
+pub(in crate::engine) fn bypass_plan_8_parts() -> T1Plan {
     T1Plan {
         pinned_partition_bits: Some(3),
         policy: T1BypassPolicy {

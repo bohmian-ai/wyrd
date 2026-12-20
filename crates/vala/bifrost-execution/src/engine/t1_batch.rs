@@ -120,10 +120,6 @@ pub(crate) struct T1Bypass4Writer<'w, 'a> {
     pending: u64,
     /// Word index of partition 0's packed write head inside `meta_words`.
     heads_at: usize,
-    /// Whole records per pool block (`geo.block_recs`).
-    block_recs: usize,
-    /// Word stride of one pool block (`geo.block_words`).
-    block_words: usize,
 }
 
 impl T1PoolRef<'_, '_> {
@@ -159,11 +155,11 @@ impl T1Bypass4Writer<'_, '_> {
     /// Writes `[fp_lo, fp_hi, count, rep_word]` once, into the next slot of
     /// its routed partition's open pool block, without staging or sorting.
     ///
-    /// The packed head's low half holds the block's used records, so one
-    /// compare both rejects `HEAD_EMPTY` and detects a full block; the slot is
-    /// written before the advanced head is stored, so a record is never
-    /// visible half-written. Opening a block and flushing an exhausted pool
-    /// run out of line in [`Self::append_cold`].
+    /// The packed head stores `(remaining_words << 32) | word_offset`, so one
+    /// compare both rejects `HEAD_EMPTY` (`0`) and detects a full block; the
+    /// slot is written before the advanced head is stored, so a record is
+    /// never visible half-written. Opening a block and flushing an exhausted
+    /// pool run out of line in [`Self::append_cold`].
     ///
     /// # Errors
     ///
@@ -179,14 +175,11 @@ impl T1Bypass4Writer<'_, '_> {
     ) -> DataFusionResult<()> {
         let part = hash_fp2(rec[0], rec[1]).partition(self.pbits);
         let head_idx = self.heads_at + part as usize;
-        let head = self.pool.meta_words[head_idx];
-        let (block, used) = T1::unpack_head(head);
-        if used as usize >= self.block_recs {
+        let Some((advanced, off)) = T1::advance_head(self.pool.meta_words[head_idx], 4) else {
             return self.append_cold(part, rec, sink, cancel);
-        }
-        let off = block as usize * self.block_words + used as usize * 4;
+        };
         self.pool.pool_words[off..off + 4].copy_from_slice(&rec);
-        self.pool.meta_words[head_idx] = head + 1;
+        self.pool.meta_words[head_idx] = advanced;
         self.pending += 1;
         Ok(())
     }
@@ -198,7 +191,7 @@ impl T1Bypass4Writer<'_, '_> {
             return false;
         };
         self.pool.pool_words[off..off + 4].copy_from_slice(&rec);
-        self.pool.publish_slot(part, head);
+        self.pool.publish_slot(part, head, 4);
         self.pending += 1;
         true
     }
@@ -468,6 +461,46 @@ impl<'w, 'a> CompactCountWriter<'w, 'a> {
 pub(crate) const UNLIFTED: usize = 0;
 
 impl T1Writer<'_, '_> {
+    /// Pushes one `rec` exactly as [`T1::push_cancellable`] would.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on a width mismatch, cancellation, fold
+    /// overflow, `sink` failure, or a pool still full after flushing; a
+    /// refused record is not written and may be retried.
+    #[inline]
+    pub(crate) fn push(&mut self, rec: &[u64], sink: &mut impl BlockSink) -> DataFusionResult<()> {
+        if !self.bypass || rec.len() != self.rw {
+            let res = self.t1.push_cancellable(rec, sink, self.cancel);
+            self.bypass = self.t1.is_bypass();
+            return res;
+        }
+        self.push_open(rec, sink)
+    }
+
+    /// Pushes `[arg, 0, 1]` for every `args` word: direct slot writes via
+    /// [`Self::push_fixed`] in 3-word bypass mode, otherwise
+    /// [`T1::push_fixed_3_batch`]'s hoisted probe, which polls the writer's
+    /// token at every flush, drain, and eviction it triggers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] as [`Self::push`] does.
+    pub(crate) fn push_args3(
+        &mut self,
+        args: &[u64],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        if self.bypass && self.rw == 3 {
+            return args
+                .iter()
+                .try_for_each(|&arg| self.push_fixed([arg, 0, 1], sink));
+        }
+        let res = self.t1.push_fixed_3_batch(args, sink, self.cancel);
+        self.bypass = self.t1.is_bypass();
+        res
+    }
+
     /// Pushes one `W`-word record the caller assembled by value, so in bypass
     /// mode each word is stored once, straight into its reserved pool slot,
     /// at a compile-time-constant width and stride: no staging buffer and no
@@ -645,29 +678,23 @@ impl T1Writer<'_, '_> {
     }
 
     /// Derives `part`'s next writable `rw`-word slot straight from its packed
-    /// head as `(head index, head, slot word offset)`; `None` when the head
-    /// is `HEAD_EMPTY` (whose `u32::MAX` used count never passes the compare)
-    /// or its block is full, so block acquisition stays out of line.
+    /// head `(remaining_words << 32) | word_offset` as `(head index, advanced
+    /// head, slot word offset)`; `None` when the head is `HEAD_EMPTY` (`0`) or
+    /// its block lacks `rw` remaining words, so block acquisition stays out of
+    /// line.
     #[inline]
     fn open_slot(&self, part: u32, rw: usize) -> Option<(usize, u64, usize)> {
         let at = T1_HDR_BYTES / 8 + part as usize;
-        let head = self.t1.meta_words[at];
-        let (block, used) = T1::unpack_head(head);
-        ((used as usize) < self.block_recs).then(|| {
-            (
-                at,
-                head,
-                block as usize * self.block_words + used as usize * rw,
-            )
-        })
+        let (advanced, off) = T1::advance_head(self.t1.meta_words[at], rw)?;
+        Some((at, advanced, off))
     }
 
-    /// Publishes the slot [`Self::open_slot`] derived from `head` once its
-    /// words are written: advances the packed head at `at` and counts the
-    /// record into `buffered`.
+    /// Publishes the slot [`Self::open_slot`] reserved once its words are
+    /// written: stores `advanced` at `at` and counts the record into
+    /// `buffered`.
     #[inline]
-    fn publish_open(&mut self, at: usize, head: u64) {
-        self.t1.meta_words[at] = head + 1;
+    fn publish_open(&mut self, at: usize, advanced: u64) {
+        self.t1.meta_words[at] = advanced;
         self.t1.buffered += 1;
     }
 
@@ -854,6 +881,10 @@ impl<const W: usize> T1FixedBatch<W> {
         w: &mut T1Writer<'_, '_>,
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<()> {
+        #[cfg(test)]
+        {
+            w.t1.fixed_batch_calls += 1;
+        }
         if self.len == T1_FIXED_BATCH {
             self.flush(w, sink)?;
         }
@@ -877,6 +908,10 @@ impl<const W: usize> T1FixedBatch<W> {
         w: &mut T1Writer<'_, '_>,
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<()> {
+        #[cfg(test)]
+        {
+            w.t1.fixed_batch_calls += 1;
+        }
         let mut done = 0;
         let res = w.push_fixed_batch(&self.recs[..self.len], &mut done, sink);
         self.recs.copy_within(done..self.len, 0);
@@ -908,8 +943,6 @@ impl<'a> T1<'a> {
             rw: self.desc.words(),
             route_words: self.desc.route_words.min(self.desc.key_words),
             pbits: u32::from(self.geo.pbits),
-            block_recs: self.geo.block_recs,
-            block_words: self.geo.block_words,
             bypass: self.is_bypass(),
             cancel,
             t1: self,
@@ -923,6 +956,9 @@ impl<'a> T1<'a> {
     /// both cached.
     #[inline]
     pub(crate) fn prefetch_home(&self, full: KeyHash) {
+        #[cfg(test)]
+        self.prefetch_home_calls
+            .set(self.prefetch_home_calls.get() + 1);
         let mask = self.geo.cap - 1;
         let rw = self.desc.words();
         let home = full.home(self.geo.cap.trailing_zeros(), 0);
@@ -948,8 +984,8 @@ impl<'a> T1<'a> {
         sink: &mut impl BlockSink,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
-        let (_, used) = T1::unpack_head(self.meta_words[T1_HDR_BYTES / 8 + part as usize]);
-        if used as usize >= self.geo.block_recs {
+        let (threshold, _) = T1::head_step(record.len());
+        if self.meta_words[T1_HDR_BYTES / 8 + part as usize] < threshold {
             check_opt_cancel(cancel)?;
         }
         if self.try_append_record(part, record) {
@@ -994,8 +1030,6 @@ impl<'a> T1<'a> {
                 pbits: u32::from(geo.pbits),
                 pending: 0,
                 heads_at: T1_HDR_BYTES / 8,
-                block_recs: geo.block_recs,
-                block_words: geo.block_words,
             })
         } else {
             Err(self)
@@ -1175,6 +1209,7 @@ mod tests {
             batch.flush(&mut w, &mut sink).expect("healed flush");
             t1.flush_and_drain(&mut sink).expect("drain");
             assert_eq!((t1.buffered, batch.len), (0, 0));
+            assert!(t1.fixed_batch_calls() > 0, "W={W} observes T1FixedBatch");
             assert_eq!(sink.words, recs.concat(), "W={W}");
         }
         check::<6>();
@@ -1258,5 +1293,350 @@ mod tests {
         let (_, batched, batched_words) = run_table_to_bypass(&recs, true);
         assert_eq!(batched, scalar);
         assert_eq!(batched_words, words);
+    }
+
+    /// Builds a deterministic `W`-word record with `W - 1` key words (non-routing
+    /// words strongly derived from `k`) and trailing count `1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `W < 3` or a shift count exceeds `u32::MAX`.
+    #[inline]
+    fn make_stream_rec<const W: usize>(k: u64) -> [u64; W] {
+        let mut rec = [1_u64; W];
+        rec[0] = k;
+        rec[1] = k.rotate_left(13) ^ 0x517c_c1b7_2722_0a95;
+        for (j, word) in rec[2..W - 1].iter_mut().enumerate() {
+            *word = k.rotate_left(7 * u32::try_from(j + 1).expect("j")) ^ ((j as u64) + 1);
+        }
+        rec
+    }
+
+    /// Streams `start..total` records of width `W` through real `BlockStore`
+    /// checkpoints, proving exact 1-to-1 delivery via a bounded bitmap
+    /// inverting `r[0]` with `0xf1de_83e1_9937_733d` (rejecting out-of-range,
+    /// duplicate, and missing indices) plus full-word and routing checks.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any index is out of range, duplicated, missing, misrouted,
+    /// word-corrupted, or if memory leaks after dropping `BlockStore`.
+    fn stream_width_checkpoints<const W: usize>(
+        t1: &mut T1<'_>,
+        pool: &std::sync::Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        route_words: usize,
+        start: u64,
+        total: u64,
+    ) {
+        use crate::engine::block_store::BlockStore;
+        use crate::engine::owner::PartitionInput as _;
+        use crate::resources::memory::TrackedReservation;
+        use std::ops::ControlFlow;
+
+        const CHUNK: u64 = 1_000_000;
+        const INV_PHI: u64 = 0xf1de_83e1_9937_733d;
+        let geo = t1.geometry();
+        let pbits = u32::from(geo.pbits);
+        let mut seen = vec![0_u64; usize::try_from(CHUNK.div_ceil(64)).expect("bitmap")];
+        let mut i = start;
+        while i < total {
+            let end = total.min(i + CHUNK);
+            let span = end - i;
+            let words = usize::try_from(span.div_ceil(64)).expect("words");
+            seen[..words].fill(0);
+            let res = TrackedReservation::new("stream", pool);
+            let mut store = BlockStore::new(geo.parts, W, res).expect("store");
+            let mut w = t1.writer(None);
+            for idx in i..end {
+                let k = idx.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                w.push_fixed(make_stream_rec::<W>(k), &mut store)
+                    .expect("stream push");
+            }
+            t1.flush_and_drain(&mut store).expect("checkpoint drain");
+            for p in 0..u32::try_from(geo.parts).expect("parts") {
+                let mut visit = |slice: &[u64]| {
+                    for r in slice.as_chunks::<W>().0 {
+                        assert_eq!(KeyHash::of(&r[..route_words]).partition(pbits), p);
+                        assert_eq!(*r, make_stream_rec::<W>(r[0]), "W={W} word corruption");
+                        assert_eq!(r[W - 1], 1, "W={W} count word");
+                        let idx = r[0].wrapping_mul(INV_PHI);
+                        assert!(idx >= i && idx < end, "W={W} out-of-range idx={idx}");
+                        let rel = usize::try_from(idx - i).expect("rel");
+                        let bit = 1_u64 << (rel % 64);
+                        assert_eq!(seen[rel / 64] & bit, 0, "W={W} duplicate idx={idx}");
+                        seen[rel / 64] |= bit;
+                    }
+                    Ok(ControlFlow::Continue(()))
+                };
+                store.visit_partition(p, &mut visit).expect("visit");
+            }
+            let full_words = usize::try_from(span / 64).expect("full");
+            assert!(
+                seen[..full_words].iter().all(|&w| w == u64::MAX),
+                "W={W} missing index in {i}..{end}"
+            );
+            let rem = span % 64;
+            if rem > 0 {
+                assert_eq!(
+                    seen[full_words],
+                    (1_u64 << rem) - 1,
+                    "W={W} missing tail index in {i}..{end}"
+                );
+            }
+            drop(store);
+            assert_eq!(pool.reserved(), 0, "W={W} checkpoint leaked");
+            i = end;
+        }
+    }
+
+    /// Drives one width `W` through an exact-record `BlockStore` parity phase
+    /// (with duplicate hot keys, held-to-bypass transition, zero-alloc bypass
+    /// check, and metadata-word check) followed by `total` records streamed in
+    /// bounded `BlockStore` checkpoints verifying every word of every record.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any routing, record-word, allocation, metadata, or leak check fails.
+    fn run_stream_width<const W: usize>(total: u64, route_words: usize) {
+        use crate::engine::SlotKind;
+        use crate::engine::block_store::BlockStore;
+        use crate::engine::owner::PartitionInput as _;
+        use crate::fused::test_support::count_thread_allocations;
+        use crate::resources::memory::TrackedReservation;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::collections::BTreeMap;
+        use std::ops::ControlFlow;
+        use std::sync::Arc;
+
+        let desc = RecordDesc::try_new(W - 1, route_words, &[SlotKind::Count], Some(0), false)
+            .expect("desc");
+        let plan = T1Plan {
+            pinned_partition_bits: Some(3),
+            groups: 256,
+            ..T1Plan::default()
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 << 20));
+        let mut storage = vec![0_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("open");
+        let geo = t1.geometry();
+        // Exactly one u64 packed head word per partition (zero extra metadata words).
+        assert_eq!(
+            geo.table_off,
+            (T1_HDR_BYTES + 12 * geo.parts + 4 * geo.reserved_blocks + 7) & !7
+        );
+        let pbits = u32::from(geo.pbits);
+
+        let mut model: BTreeMap<[u64; W], u64> = BTreeMap::new();
+        let res = TrackedReservation::new("parity", &pool);
+        let mut store = BlockStore::new(geo.parts, W, res).expect("store");
+        let mut w = t1.writer(None);
+        for i in 0..16_384_u64 {
+            let k = if i < 4_096 {
+                i % 32
+            } else {
+                i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            };
+            let rec = make_stream_rec::<W>(k);
+            let mut key = rec;
+            key[W - 1] = 0;
+            *model.entry(key).or_insert(0) += 1;
+            w.push_fixed(rec, &mut store).expect("phase A push");
+        }
+        assert!(t1.is_bypass(), "W={W} transitions to bypass");
+        assert!(t1.flushes() > 0, "W={W} exhausts pool");
+        assert_eq!(t1.fixed_batch_calls(), 0, "W={W} never stages T1FixedBatch");
+        t1.flush_and_drain(&mut store).expect("drain phase A");
+        let mut got: BTreeMap<[u64; W], u64> = BTreeMap::new();
+        for p in 0..u32::try_from(geo.parts).expect("parts") {
+            let mut visit = |slice: &[u64]| {
+                for r in slice.as_chunks::<W>().0 {
+                    assert_eq!(KeyHash::of(&r[..route_words]).partition(pbits), p);
+                    let mut key = *r;
+                    key[W - 1] = 0;
+                    *got.entry(key).or_insert(0) += r[W - 1];
+                }
+                Ok(ControlFlow::Continue(()))
+            };
+            store.visit_partition(p, &mut visit).expect("visit");
+        }
+        assert_eq!(got, model, "W={W} exact full-record parity");
+        drop(store);
+        assert_eq!(pool.reserved(), 0, "W={W} phase A leaked");
+
+        let res = TrackedReservation::new("alloc", &pool);
+        let mut store = BlockStore::new(geo.parts, W, res).expect("store");
+        let (pushed, allocs) = count_thread_allocations(|| {
+            let mut w = t1.writer(None);
+            for i in 0..64_u64 {
+                w.push_fixed(make_stream_rec::<W>(i.wrapping_add(1 << 40)), &mut store)?;
+            }
+            Ok::<(), DataFusionError>(())
+        });
+        pushed.expect("alloc push");
+        assert_eq!(allocs, 0, "W={W} steady bypass must not allocate");
+        t1.flush_and_drain(&mut store).expect("drain phase B");
+        drop(store);
+        assert_eq!(pool.reserved(), 0, "W={W} phase B leaked");
+
+        stream_width_checkpoints::<W>(&mut t1, &pool, route_words, 16_384, total);
+    }
+
+    /// Verifies exact full/partial block decoding, failed-init non-publication,
+    /// and oversized pool-offset rejection on the packed write head.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any head-decode, visit, flush, or error assertion fails.
+    fn verify_block_boundaries_and_failed_init() {
+        use crate::engine::t1::T1View;
+        use crate::engine::t1::tests::bypass_plan_8_parts;
+        use std::ops::ControlFlow;
+
+        let desc = RecordDesc::try_new(2, 1, &[], None, false).expect("desc");
+        let plan = bypass_plan_8_parts();
+        let mut storage = vec![0_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("open");
+        let brecs = t1.geometry().block_recs;
+        let part = KeyHash::of(&[7]).partition(3);
+        let cancel = CancellationToken::new();
+        for want_recs in [1, brecs - 1, brecs, brecs + 1, 2 * brecs] {
+            let mut st = vec![0_u64; (64 << 10) / 8];
+            let mut t = T1::try_open(&mut st, &desc, plan).expect("open");
+            let mut sink = ToggleSink {
+                words: Vec::new(),
+                refuse: false,
+            };
+            let mut w = t.writer(None);
+            for i in 0..want_recs as u64 {
+                w.push_fixed([7, i, 1], &mut sink).expect("push");
+            }
+            let head = t.meta_words[T1_HDR_BYTES / 8 + part as usize];
+            let want_block = u32::try_from((want_recs - 1) / brecs).expect("block");
+            let want_used = (want_recs - 1) % brecs + 1;
+            assert_eq!(
+                T1::decode_head(head, t.geometry().block_words, 3),
+                (want_block, want_used),
+                "decode_head want_recs={want_recs}"
+            );
+            let state = t.suspend();
+            let view = T1View::from_state(&st, &desc, &state).expect("view");
+            let mut poll = crate::engine::topk::CancelPoll::new(&cancel);
+            assert_eq!(
+                view.chain_records(part, &mut poll).expect("chain"),
+                want_recs,
+                "want_recs={want_recs}"
+            );
+            let mut seen = Vec::new();
+            let _ = view
+                .visit_chain(part, &mut || Ok(()), &mut |slice| {
+                    seen.extend_from_slice(slice);
+                    Ok(ControlFlow::Continue(()))
+                })
+                .expect("visit");
+            assert_eq!(seen.len(), want_recs * 3, "visit len want_recs={want_recs}");
+            let mut t = T1::resume(&mut st, &desc, state).expect("resume");
+            t.flush_and_drain(&mut sink).expect("drain");
+            assert_eq!(sink.words, seen, "flush matches visit for {want_recs}");
+            assert_eq!(sink.words.len(), want_recs * 3);
+        }
+
+        let mut pool = t1.pool_ref();
+        let err = pool.try_append_with(3, part, |slot| {
+            slot.copy_from_slice(&[7, 99, 1]);
+            Err(DataFusionError::Execution("init boom".to_owned()))
+        });
+        assert!(err.is_err());
+        assert_eq!(t1.buffered, 0);
+        let mut sink = ToggleSink {
+            words: Vec::new(),
+            refuse: false,
+        };
+        t1.flush_and_drain(&mut sink)
+            .expect("drain after failed init");
+        assert!(sink.words.is_empty(), "failed init must not publish slot");
+
+        // Must specifically hit packed-offset validation (not backing-slice length).
+        let mut bad_state = t1.suspend();
+        bad_state.geo.nblocks = usize::from(u16::MAX) + 1;
+        bad_state.geo.block_words = usize::from(u16::MAX) + 1;
+        let Err(err) = T1::resume(&mut storage, &desc, bad_state) else {
+            panic!("oversized pool must fail");
+        };
+        assert!(
+            err.to_string().contains("32-bit packed head offset"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Streams 100,000,000 records across mixed widths `3..=8` through real
+    /// `BlockStore` + `TrackedReservation`, verifying full-record parity,
+    /// route-prefix partitioning, zero steady-state allocations, bypass
+    /// transitions, full/partial block decoding, failed-init non-publication,
+    /// and 32-bit pool offset rejection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any invariant, boundary, or parity assertion fails.
+    #[test]
+    fn radix_direct_append_100m_mixed_widths() {
+        verify_block_boundaries_and_failed_init();
+        let base = 100_000_000_u64 / 6;
+        let rem = 100_000_000_u64 % 6;
+        run_stream_width::<3>(base + rem, 1);
+        run_stream_width::<4>(base, 1);
+        run_stream_width::<5>(base, 2);
+        run_stream_width::<6>(base, 2);
+        run_stream_width::<7>(base, 3);
+        run_stream_width::<8>(base, 3);
+    }
+
+    /// Verifies `CompactCountWriter::push_all` calls `T1::prefetch_home` once
+    /// per remaining held candidate (normal and resumed) and zero times in
+    /// bypass mode.
+    ///
+    /// # Panics
+    ///
+    /// Panics if prefetch counts diverge from remaining held candidates.
+    #[test]
+    fn compact_writer_push_all_prefetches_once_per_held_candidate() {
+        let desc = RecordDesc::try_new(3, 2, &[], None, false).expect("desc");
+        let recs: Vec<[u64; 4]> = (0..10_u64).map(|i| [i + 1, i + 100, 1, 0]).collect();
+        let mut sink = ToggleSink {
+            words: Vec::new(),
+            refuse: false,
+        };
+        let held_plan = T1Plan {
+            pinned_partition_bits: Some(3),
+            groups: 256,
+            ..T1Plan::default()
+        };
+        let mut st = vec![0_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut st, &desc, held_plan).expect("open held");
+        let mut done = 0;
+        CompactCountWriter::open(&mut t1)
+            .push_all(&recs, &mut done, &mut sink, None)
+            .expect("push_all held");
+        assert_eq!((done, t1.prefetch_home_calls()), (10, 10), "normal");
+
+        let mut st = vec![0_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut st, &desc, held_plan).expect("open resumed");
+        let mut done = 4;
+        CompactCountWriter::open(&mut t1)
+            .push_all(&recs, &mut done, &mut sink, None)
+            .expect("push_all resumed");
+        assert_eq!((done, t1.prefetch_home_calls()), (10, 6), "resumed");
+
+        let mut st = vec![0_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(
+            &mut st,
+            &desc,
+            crate::engine::t1::tests::bypass_plan_8_parts(),
+        )
+        .expect("open bypass");
+        let mut done = 0;
+        CompactCountWriter::open(&mut t1)
+            .push_all(&recs, &mut done, &mut sink, None)
+            .expect("push_all bypass");
+        assert_eq!((done, t1.prefetch_home_calls()), (10, 0), "bypass");
     }
 }

@@ -76,7 +76,8 @@ const OBSERVE_MAX_RECORD_BYTES: usize = 256;
 const NO_BLOCK: u32 = u32::MAX;
 /// `opened` marker: the opened-slot list overflowed, so walks scan the table.
 pub(super) const OPENED_OVER: u32 = u32::MAX;
-const HEAD_EMPTY: u64 = u64::MAX;
+const HEAD_EMPTY: u64 = 0;
+const HEAD_SHIFT: u32 = 32;
 
 const T1_FLAG_BYPASS: u8 = 1;
 const T1_FLAG_HOLD: u8 = 2;
@@ -841,6 +842,8 @@ fn compute_t1_geometry(
             "T1 pool exceeds storage bounds".to_owned(),
         ));
     }
+    let block_words = block_bytes / 8;
+    validate_packed_pool(nblocks, block_words)?;
     flags |= compute_initial_bypass_flags(plan, rec, cap);
 
     Ok(T1Geometry {
@@ -849,7 +852,7 @@ fn compute_t1_geometry(
         cap,
         open_cap,
         block_bytes,
-        block_words: block_bytes / 8,
+        block_words,
         block_recs: block_bytes / rec,
         nblocks,
         reserved_blocks,
@@ -1063,13 +1066,13 @@ impl<'a> T1View<'a> {
             return Ok(ControlFlow::Continue(()));
         }
         let rw = self.desc.words();
-        let (last_b, last_recs) = T1::unpack_head(self.head(p));
+        let (last_b, last_recs) = T1::decode_head(self.head(p), self.geo.block_words, rw);
         let mut b = self.first(p);
         while b != NO_BLOCK {
             poll()?;
             let next_b = self.next(b as usize);
             let recs = if next_b == NO_BLOCK && b == last_b {
-                last_recs as usize
+                last_recs
             } else {
                 self.geo.block_recs
             };
@@ -1128,7 +1131,8 @@ impl<'a> T1View<'a> {
                 poll.charge(CANCEL_POLL_INTERVAL)?;
             }
         }
-        Ok(full * self.geo.block_recs + T1::unpack_head(self.head(p)).1 as usize)
+        let last_recs = T1::decode_head(self.head(p), self.geo.block_words, self.desc.words()).1;
+        Ok(full * self.geo.block_recs + last_recs)
     }
 
     #[inline]
@@ -1198,42 +1202,34 @@ impl T1PoolRef<'_, '_> {
         let link = if head == HEAD_EMPTY {
             part_idx
         } else {
-            self.geo.parts + (T1::unpack_head(head).0 as usize)
+            self.geo.parts + T1::last_block(head, self.geo.block_words) as usize
         };
         T1::write_u32(self.meta_words, chain_base, link, nb);
     }
 
     /// Reserves the next `rw`-word slot of `part` through its packed write
-    /// head, returning the precomputed advanced head and the slot's word
-    /// offset in `pool_words`; `None` when the pool has no free block.
-    ///
-    /// An open block with room needs one compare on the head's low half
-    /// (`HEAD_EMPTY`'s `u32::MAX` never passes it) and no chain bookkeeping.
-    /// The reservation mutates nothing — not even a fresh block's chain link:
-    /// the caller initializes the slot, then publishes it with
-    /// [`Self::publish_slot`], so a failed initialization leaves the pool
-    /// exactly as it was and never exposes the slot to a flush.
+    /// head `(remaining_words << 32) | word_offset`, returning `(advanced, off)`.
+    /// Never mutates pool links; caller initializes then calls [`Self::publish_slot`].
     #[inline]
     pub(super) fn reserve_packed(&self, part: u32, rw: usize) -> Option<(u64, usize)> {
         let head = self.meta_words[T1_HDR_BYTES / 8 + part as usize];
-        let (block, used) = match T1::unpack_head(head) {
-            (block, used) if (used as usize) < self.geo.block_recs => (block, used),
-            _ => (self.free_block()?, 0),
-        };
-        let off = (block as usize) * self.geo.block_words + (used as usize) * rw;
-        Some((T1::pack_head(block, used + 1), off))
+        if let Some(slot) = T1::advance_head(head, rw) {
+            return Some(slot);
+        }
+        let block = self.free_block()?;
+        let off = (block as usize) * self.geo.block_words;
+        let fresh = ((self.geo.block_words as u64) << HEAD_SHIFT) | (off as u64);
+        T1::advance_head(fresh, rw)
     }
 
-    /// Publishes an initialized slot from [`Self::reserve_packed`] by storing
-    /// its advanced write `head`, first linking the block when the slot opens
-    /// a fresh one (a published head never holds zero records); record
-    /// accounting stays with the caller so batch writers can settle
-    /// `buffered` once.
+    /// Publishes an initialized `rw`-word slot from [`Self::reserve_packed`],
+    /// linking a fresh block when `remaining + rw == block_words`.
+    /// # Panics
+    /// Panics if `head` is [`HEAD_EMPTY`] when linking a fresh block.
     #[inline]
-    pub(super) fn publish_slot(&mut self, part: u32, head: u64) {
-        let (block, used) = T1::unpack_head(head);
-        if used == 1 {
-            self.link_block(part, block);
+    pub(super) fn publish_slot(&mut self, part: u32, head: u64, rw: usize) {
+        if T1::head_remaining(head) + rw == self.geo.block_words {
+            self.link_block(part, T1::last_block(head, self.geo.block_words));
         }
         self.meta_words[T1_HDR_BYTES / 8 + part as usize] = head;
     }
@@ -1250,7 +1246,7 @@ impl T1PoolRef<'_, '_> {
             return false;
         };
         self.pool_words[off..off + N].copy_from_slice(&src[..N]);
-        self.publish_slot(part, head);
+        self.publish_slot(part, head, N);
         *self.buffered += 1;
         true
     }
@@ -1262,7 +1258,7 @@ impl T1PoolRef<'_, '_> {
             return false;
         };
         super::t1_batch::copy_t1_words(&mut self.pool_words[off..off + rw], &src[..rw]);
-        self.publish_slot(part, head);
+        self.publish_slot(part, head, rw);
         *self.buffered += 1;
         true
     }
@@ -1299,7 +1295,7 @@ impl T1PoolRef<'_, '_> {
             return Ok(false);
         };
         init(&mut self.pool_words[off..off + rw])?;
-        self.publish_slot(part, head);
+        self.publish_slot(part, head, rw);
         *self.buffered += 1;
         Ok(true)
     }
@@ -1329,14 +1325,15 @@ impl T1PoolRef<'_, '_> {
             if b == NO_BLOCK {
                 continue;
             }
-            let (last_block, last_recs) = T1::unpack_head(self.meta_words[hdr_words + part]);
+            let (last_block, last_recs) =
+                T1::decode_head(self.meta_words[hdr_words + part], self.geo.block_words, rw);
             let part_u32 = u32::try_from(part).expect("part fits in u32");
             while b != NO_BLOCK {
                 check_opt_cancel(cancel)?;
                 let next_b =
                     T1::read_u32(self.meta_words, chain_base, self.geo.parts + (b as usize));
                 let recs = if next_b == NO_BLOCK && b == last_block {
-                    last_recs as usize
+                    last_recs
                 } else {
                     self.geo.block_recs
                 };
@@ -1403,6 +1400,12 @@ pub(crate) struct T1<'a> {
     /// no-flush drain poll (`1`-based).
     #[cfg(test)]
     drain_trip_after_polls: Option<usize>,
+    /// Test-only count of `T1FixedBatch::{push, flush}` invocations on this table.
+    #[cfg(test)]
+    pub(super) fixed_batch_calls: usize,
+    /// Test-only count of `T1::prefetch_home` calls on this table.
+    #[cfg(test)]
+    pub(super) prefetch_home_calls: std::cell::Cell<usize>,
 }
 
 impl<'a> T1<'a> {
@@ -1473,6 +1476,7 @@ impl<'a> T1<'a> {
         let table_words_len = geo.cap * desc.words();
         let side_words_len = (geo.carry_off - geo.side_off) / 8;
         let carry_words_len = geo.carry_words;
+        validate_packed_pool(geo.nblocks, geo.block_words)?;
         let pool_words_len = geo.nblocks * geo.block_words;
         let need =
             meta_words_len + table_words_len + side_words_len + carry_words_len + pool_words_len;
@@ -1513,6 +1517,10 @@ impl<'a> T1<'a> {
             straight_pushes: state.straight_pushes,
             #[cfg(test)]
             drain_trip_after_polls: None,
+            #[cfg(test)]
+            fixed_batch_calls: 0,
+            #[cfg(test)]
+            prefetch_home_calls: std::cell::Cell::new(0),
         })
     }
 
@@ -1552,19 +1560,53 @@ impl<'a> T1<'a> {
         }
     }
 
-    /// Packs `(block_idx, recs_used)` into a little-endian `u64` write-head word.
+    /// Returns `(threshold, delta)` for advancing a packed write head by `rw` words.
     #[inline]
-    pub(super) fn pack_head(block_idx: u32, recs_used: u32) -> u64 {
-        (u64::from(block_idx) << 32) | u64::from(recs_used)
+    pub(super) const fn head_step(rw: usize) -> (u64, u64) {
+        let threshold = (rw as u64) << HEAD_SHIFT;
+        (threshold, (rw as u64).wrapping_sub(threshold))
     }
 
-    /// Unpacks `(block_idx, recs_used)` from a `u64` write-head word.
+    /// Reads the low 32-bit pool word offset from a packed write head.
     #[inline]
-    pub(super) fn unpack_head(head: u64) -> (u32, u32) {
+    pub(super) const fn head_offset(head: u64) -> usize {
         let bs = head.to_le_bytes();
-        let recs_used = u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]]);
-        let block_idx = u32::from_le_bytes([bs[4], bs[5], bs[6], bs[7]]);
-        (block_idx, recs_used)
+        u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]]) as usize
+    }
+
+    /// Reads the high 32-bit remaining word count from a packed write head.
+    #[inline]
+    pub(super) const fn head_remaining(head: u64) -> usize {
+        let bs = head.to_le_bytes();
+        u32::from_le_bytes([bs[4], bs[5], bs[6], bs[7]]) as usize
+    }
+
+    /// Returns `(advanced_head, word_offset)` if `head` holds at least `rw` words.
+    #[inline]
+    pub(super) const fn advance_head(head: u64, rw: usize) -> Option<(u64, usize)> {
+        let (threshold, delta) = Self::head_step(rw);
+        if head >= threshold {
+            Some((head.wrapping_add(delta), Self::head_offset(head)))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the last written block index of a non-empty packed write head.
+    /// # Panics
+    /// Panics if `head` is [`HEAD_EMPTY`], `block_words == 0`, or the block exceeds `u32::MAX`.
+    #[inline]
+    pub(super) fn last_block(head: u64, block_words: usize) -> u32 {
+        u32::try_from((Self::head_offset(head) - 1) / block_words).expect("block fits in u32")
+    }
+
+    /// Decodes a non-empty packed write head into `(block_idx, recs_used)`.
+    /// # Panics
+    /// Panics if `head` is [`HEAD_EMPTY`] or `block_words`/`rw` is zero.
+    #[inline]
+    pub(super) fn decode_head(head: u64, block_words: usize, rw: usize) -> (u32, usize) {
+        let used = (block_words - Self::head_remaining(head)) / rw;
+        (Self::last_block(head, block_words), used)
     }
 
     /// Reads the `idx`-th packed `u32` from `words[base_word..]`.
@@ -2382,6 +2424,19 @@ impl<'a> T1<'a> {
         self.flushes
     }
 
+    /// Returns test count of `T1FixedBatch::{push, flush}` calls.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn fixed_batch_calls(&self) -> usize {
+        self.fixed_batch_calls
+    }
+    /// Returns test count of `T1::prefetch_home` calls.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn prefetch_home_calls(&self) -> usize {
+        self.prefetch_home_calls.get()
+    }
+
     /// Configures deterministic test cancellation on the `n`-th poll (`1`-based)
     /// inside [`Self::try_drain_to_pool_no_flush`].
     #[cfg(test)]
@@ -2419,56 +2474,25 @@ pub(crate) struct T1Writer<'w, 'a> {
     pub(super) route_words: usize,
     /// Partition exponent (`geo.pbits`).
     pub(super) pbits: u32,
-    /// Whole records per pool block (`geo.block_recs`).
-    pub(super) block_recs: usize,
-    /// Word stride of one pool block (`geo.block_words`).
-    pub(super) block_words: usize,
     /// Whether `t1` is in append-only bypass mode (never reverts).
     pub(super) bypass: bool,
 }
 
-impl T1Writer<'_, '_> {
-    /// Pushes one `rec` exactly as [`T1::push_cancellable`] would.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on a width mismatch, cancellation, fold
-    /// overflow, `sink` failure, or a pool still full after flushing; a
-    /// refused record is not written and may be retried.
-    #[inline]
-    pub(crate) fn push(&mut self, rec: &[u64], sink: &mut impl BlockSink) -> DataFusionResult<()> {
-        if !self.bypass || rec.len() != self.rw {
-            let res = self.t1.push_cancellable(rec, sink, self.cancel);
-            self.bypass = self.t1.is_bypass();
-            return res;
-        }
-        self.push_open(rec, sink)
+/// Validates `nblocks * block_words` fits in `u32`.
+/// # Errors
+/// Returns [`DataFusionError::ResourcesExhausted`] if it overflows `u32::MAX`.
+fn validate_packed_pool(nblocks: usize, block_words: usize) -> DataFusionResult<()> {
+    if nblocks
+        .checked_mul(block_words)
+        .is_none_or(|words| u32::try_from(words).is_err())
+    {
+        return Err(DataFusionError::ResourcesExhausted(
+            "T1 pool exceeds 32-bit packed head offset".to_owned(),
+        ));
     }
-
-    /// Pushes `[arg, 0, 1]` for every `args` word: direct slot writes via
-    /// [`Self::push_fixed`] in 3-word bypass mode, otherwise
-    /// [`T1::push_fixed_3_batch`]'s hoisted probe, which polls the writer's
-    /// token at every flush, drain, and eviction it triggers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] as [`Self::push`] does.
-    pub(crate) fn push_args3(
-        &mut self,
-        args: &[u64],
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        if self.bypass && self.rw == 3 {
-            return args
-                .iter()
-                .try_for_each(|&arg| self.push_fixed([arg, 0, 1], sink));
-        }
-        let res = self.t1.push_fixed_3_batch(args, sink, self.cancel);
-        self.bypass = self.t1.is_bypass();
-        res
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 #[path = "t1_tests.rs"]
-mod tests;
+pub(super) mod tests;

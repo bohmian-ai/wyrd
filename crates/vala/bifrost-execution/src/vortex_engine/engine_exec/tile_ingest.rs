@@ -27,7 +27,6 @@ use vortex::{dtype::PType, mask::Mask, scalar::Scalar};
 use crate::engine::block_store::BlockStore;
 use crate::engine::key::CodeRepresentative;
 use crate::engine::t1::T1Writer;
-use crate::engine::t1_batch::T1FixedBatch;
 use crate::engine::{
     MINCODE_NONE, RecordDesc, SlotKind, float4_pl, float8_pl, record_valid, set_record_valid,
 };
@@ -733,9 +732,9 @@ fn fold_dict_count_rows(
 }
 
 /// Folds one `[COUNT(*)]` tile keyed by one or two fixed integer columns plus one prepared
-/// dictionary string, staging each closed run's stack `record` in a [`T1FixedBatch`] flushed to
-/// `T1` by the tile end, and publishing only the run still open at the tile end as the carry.
-/// Every tile collapses, since each extra `T1` record costs owner hashing, probing, and merging.
+/// dictionary string, emitting each closed run's stack `record` straight to `T1` via
+/// [`T1Writer::push_fixed`] without staging, and publishing only the run still open at the tile
+/// end as the carry. The closed-run counter increments only after `T1` accepts the run.
 ///
 /// # Errors
 /// Returns [`DataFusionError`] when a code has no fingerprint or `T1` push fails.
@@ -750,13 +749,13 @@ fn push_fixed_dict_count_tile<const RW: usize>(
     record: impl Fn(&DictCountRun) -> [u64; RW],
 ) -> DataFusionResult<()> {
     let run = bufs.carry_open.then(|| DictCountRun::load(bufs));
-    let (mut closed, mut batch) = (0, T1FixedBatch::new());
-    let open = fold_dict_count_rows(t, &bufs.scratch_fixed[..tile_len], run, |run| {
-        closed += 1;
-        batch.push(record(run), &mut sink.t1, sink.store)
+    let keys = &bufs.scratch_fixed[..tile_len];
+    let hashes = &mut bufs.hashes;
+    let open = fold_dict_count_rows(t, keys, run, |run| {
+        sink.t1.push_fixed(record(run), sink.store)?;
+        *hashes += 1;
+        Ok(())
     })?;
-    batch.flush(&mut sink.t1, sink.store)?;
-    bufs.hashes += closed;
     if let Some(open) = open {
         bufs.carry_rec.copy_from_slice(&record(&open));
         bufs.carry_key = CarryKey {

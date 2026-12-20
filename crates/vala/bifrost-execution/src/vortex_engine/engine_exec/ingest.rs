@@ -785,11 +785,7 @@ impl WorkerLaunchCtx {
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1 state".to_owned()))?;
         let mut t1 = T1::resume(&mut rt.t1_buf.buf, &self.plan.record, state)?;
-        if worker.bufs.carry_open {
-            t1.push_cancellable(&worker.bufs.carry_rec, &mut rt.store, Some(&self.cancel))?;
-            worker.bufs.hashes += 1;
-            worker.bufs.carry_open = false;
-        }
+        worker.close_open_carry(&mut t1, &mut rt.store)?;
         let state = t1.suspend();
         WorkerPartitions::retain(rt.store, rt.t1_buf, state, &self.plan.record, &self.cancel)
     }
@@ -1378,15 +1374,15 @@ impl EngineWorkerState {
         self.ingest_retained_span(seg.len, None, ctx, t1, store)
     }
 
-    /// Ingests the span opened into `span_cols`, then clears `span_cols` and
-    /// releases the span's `span_window` charge, keeping both (and the
-    /// vector's capacity) for the worker's next span whether or not ingest
-    /// succeeds. A span whose opening fails leaves its columns for the
-    /// failing worker to drop.
+    /// Ingests the span opened into `span_cols`, closes any open carry run at
+    /// this source-window boundary, then clears `span_cols` and releases the
+    /// span's `span_window` charge, keeping both (and the vector's capacity)
+    /// for the worker's next span whether or not ingest succeeds. A span whose
+    /// opening fails leaves its columns for the failing worker to drop.
     ///
     /// # Errors
     ///
-    /// Propagates [`Self::ingest_span_cols`] errors.
+    /// Propagates [`Self::ingest_span_cols`] and [`Self::close_open_carry`] errors.
     fn ingest_retained_span(
         &mut self,
         len: usize,
@@ -1396,12 +1392,33 @@ impl EngineWorkerState {
         store: &mut crate::engine::block_store::BlockStore,
     ) -> DataFusionResult<()> {
         let mut cols = std::mem::take(&mut self.span_cols);
-        let ingested = self.ingest_span_cols(&cols, len, ancestors, ctx, t1, store);
+        let ingested = self
+            .ingest_span_cols(&cols, len, ancestors, ctx, t1, store)
+            .and_then(|()| self.close_open_carry(t1, store));
         cols.clear();
         self.span_cols = cols;
         let held = self.span_window.reserved();
         self.span_window.shrink_up_to(held);
         ingested
+    }
+
+    /// Closes any open carry run at a source-window or finalization boundary,
+    /// incrementing `bufs.hashes` only after `T1` accepts the record.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation or `T1` push/flush errors without clearing `carry_open`.
+    fn close_open_carry(
+        &mut self,
+        t1: &mut T1<'_>,
+        store: &mut crate::engine::block_store::BlockStore,
+    ) -> DataFusionResult<()> {
+        if self.bufs.carry_open {
+            t1.push_cancellable(&self.bufs.carry_rec, store, Some(&self.cancel))?;
+            self.bufs.hashes += 1;
+            self.bufs.carry_open = false;
+        }
+        Ok(())
     }
 
     /// Adapts decoded segment column `col` (projected column `proj_col`) to a
@@ -2188,5 +2205,183 @@ mod metrics_tests {
         let registered = metrics.clone_inner();
         assert!(registered.iter().next().is_some(), "counters registered");
         assert!(registered.iter().all(|metric| metric.partition().is_none()));
+    }
+}
+
+/// Pins source-window carry closure at `EngineWorkerState::ingest_retained_span`
+/// and `EngineWorkerState::close_open_carry`.
+#[cfg(test)]
+mod source_window_close_tests {
+    use super::*;
+    use crate::engine::t1::{T1, T1BypassPolicy, T1Plan};
+    use crate::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
+
+    /// Builds a minimal single-column `COUNT(*)` worker over `pool` and `cancel`.
+    fn test_worker(
+        pool: &Arc<dyn MemoryPool>,
+        cancel: &CancellationToken,
+    ) -> (EngineWorkerState, crate::engine::RecordDesc) {
+        use crate::vortex_engine::ScatterSpec;
+        use crate::vortex_engine::agg_state::AggKind;
+        use datafusion::datasource::object_store::ObjectStoreUrl;
+        use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource};
+        use datafusion::datasource::table_schema::TableSchema;
+
+        let schema =
+            FixedKeySchema::try_new(&[(0, DataType::Int32, false)], 64, false).expect("schema");
+        let arrow_schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("k", DataType::Int32, false),
+        ]));
+        let aggs = vec![AggKind::CountStar];
+        let record = crate::engine::RecordDesc::try_new(
+            1,
+            1,
+            &[crate::engine::SlotKind::Count],
+            Some(0),
+            false,
+        )
+        .expect("desc");
+        let layout = KeyLayout::FixedU64(schema);
+        let plan = Arc::new(EngineAggPlan {
+            layout: layout.clone(),
+            fp_keys: super::super::FingerprintKeys::process(),
+            fixed_words: 1,
+            packed_str_null_bit: None,
+            str_proj_col: None,
+            str_rep_slot_idx: None,
+            agg_slot_indices: vec![0],
+            record: record.clone(),
+        });
+        let vx_session = crate::vortex_scan::oracle_vortex_session();
+        let source = Arc::new(vortex_datafusion::VortexSource::new(
+            TableSchema::from(Arc::clone(&arrow_schema)),
+            vx_session.clone(),
+        ));
+        let source_dyn: Arc<dyn FileSource> = Arc::clone(&source) as Arc<dyn FileSource>;
+        let spec = Arc::new(VortexAggregateSpec {
+            file_scan_config: FileScanConfigBuilder::new(
+                ObjectStoreUrl::local_filesystem(),
+                source_dyn,
+            )
+            .build(),
+            vortex_source: source,
+            needed_scan_cols: vec![0],
+            computed_cols: Vec::new(),
+            layout,
+            scatter_spec: ScatterSpec::build(&aggs),
+            aggs,
+            output_mode: crate::vortex_engine::AggregateOutputMode::Partial,
+            having: Vec::new(),
+            top_k: None,
+            unordered_limit: None,
+            output_partitions: 1,
+            output_schema: arrow_schema,
+        });
+        let worker = EngineWorkerState {
+            spec,
+            plan,
+            pool: Arc::clone(pool),
+            cancel: cancel.clone(),
+            vx_session,
+            shared_eval: Arc::new(SharedDictEvalRegistry::new(pool)),
+            eval_cache: DictEvalCache::default(),
+            run_end_cache: WorkerRunEndCache::new(pool),
+            dense_bufs: vec![None],
+            prepared_lanes: vec![PreparedDecodeLane::new()],
+            span_cols: Vec::new(),
+            span_window: FusedReservation::new("test[span]", pool),
+            col_storages: vec![None],
+            bufs: TileIngestBuffers {
+                dict_cache: DictValuesCache::new(pool),
+                text_reg: WorkerTextRegistry::new(0),
+                text_res: FusedReservation::new("test[text]", pool),
+                carry_rec: vec![0_u64; record.words()],
+                carry_key: CarryKey::default(),
+                carry_open: false,
+                scratch_fixed: Vec::new(),
+                scratch_valid: Vec::new(),
+                agg_ops: Vec::new(),
+                hashes: 0,
+                fallback_rows: 0,
+                short_runs: false,
+            },
+            tile_cols: Vec::new(),
+            rows: 0,
+            segments: 0,
+            dict_slices: 0,
+            arrow_fallback_spans: 0,
+            dict_value_gathers: 0,
+            unread_span_cols: 0,
+            run_end_cache_hits: 0,
+            run_end_decodes: 0,
+            scratch_res: FusedReservation::new("test[scratch]", pool),
+        };
+        (worker, record)
+    }
+
+    /// Two equal-key tiles inside one source window close once, two equal-key
+    /// windows close twice, and refusal during `close_open_carry` propagates
+    /// without clearing `carry_open` or counting the refused record.
+    #[test]
+    fn equal_keys_merge_across_tiles_but_close_at_window_boundary() {
+        use arrow::array::Array as _;
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use vortex::array::VortexSessionExecute as _;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let cancel = CancellationToken::new();
+        let (mut worker, record) = test_worker(&pool, &cancel);
+        let mut ctx = worker.vx_session.create_execution_ctx();
+        let mut storage = vec![0_u64; (64 << 10) / 8];
+        let t1_plan = T1Plan {
+            pinned_partition_bits: Some(3),
+            policy: T1BypassPolicy {
+                declared_bypass: true,
+                ..T1BypassPolicy::default()
+            },
+            ..T1Plan::default()
+        };
+        let mut t1 = T1::try_open(&mut storage, &record, t1_plan).expect("t1");
+        let res = crate::resources::memory::TrackedReservation::new("win", &pool);
+        let mut store =
+            crate::engine::block_store::BlockStore::new(8, record.words(), res).expect("store");
+
+        let one_win = Arc::new(arrow::array::Int32Array::from_iter_values(vec![
+            7_i32;
+            TILE_ROWS
+                + 16
+        ])) as arrow::array::ArrayRef;
+        worker.span_cols.push(SpanCol::Arrow(Arc::clone(&one_win)));
+        worker
+            .ingest_retained_span(one_win.len(), None, &mut ctx, &mut t1, &mut store)
+            .expect("window 1");
+        assert!(!worker.bufs.carry_open, "window 1 closed open carry");
+        assert_eq!(worker.bufs.hashes, 1, "two tiles in one window => 1 record");
+
+        worker.span_cols.push(SpanCol::Arrow(Arc::clone(&one_win)));
+        worker
+            .ingest_retained_span(one_win.len(), None, &mut ctx, &mut t1, &mut store)
+            .expect("window 2");
+        assert!(!worker.bufs.carry_open, "window 2 closed open carry");
+        assert_eq!(worker.bufs.hashes, 2, "two equal-key windows => 2 records");
+
+        // Refusal driven directly through `ingest_retained_span` (cancelled rollover
+        // on an empty partition block) leaves carry_open true and hashes exact.
+        let p7 = crate::storage::dictionary::key::KeyHash::of(&[7]).partition(3);
+        let other = (8_i32..1_024)
+            .find(|&k| {
+                crate::storage::dictionary::key::KeyHash::of(&[i64::from(k).cast_unsigned()])
+                    .partition(3)
+                    != p7
+            })
+            .expect("distinct partition");
+        let other_win = Arc::new(arrow::array::Int32Array::from_iter_values(vec![other; 4]))
+            as arrow::array::ArrayRef;
+        worker.span_cols.push(SpanCol::Arrow(other_win));
+        worker.cancel.cancel();
+        let err = worker.ingest_retained_span(4, None, &mut ctx, &mut t1, &mut store);
+        assert!(err.is_err(), "cancelled ingest_retained_span must fail");
+        assert!(worker.bufs.carry_open, "refusal preserves carry_open");
+        assert_eq!(worker.bufs.hashes, 2, "refusal must not count record");
     }
 }

@@ -52,7 +52,7 @@ use crate::vortex_scan::{
 use vortex::array::VortexSessionExecute as _;
 
 /// Builds a single-key nullable `(Count, MinCode)` descriptor and plan.
-fn single_str_layout() -> (RecordDesc, FrontPlan) {
+pub(super) fn single_str_layout() -> (RecordDesc, FrontPlan) {
     let desc = RecordDesc::try_new(3, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), true)
         .expect("desc");
     let plan = FrontPlan::single_str(
@@ -86,7 +86,7 @@ fn open_t1_and_store<'a>(
 }
 
 /// Generates deterministic `[u64; 2]` fingerprints `[lo, hi]`.
-fn make_fps(count: usize, seed: u64) -> Arc<[[u64; 2]]> {
+pub(super) fn make_fps(count: usize, seed: u64) -> Arc<[[u64; 2]]> {
     let fps: Vec<[u64; 2]> = (0..count)
         .map(|i| fp128_bytes(format!("k-{seed}-{i:06}").as_bytes()))
         .collect();
@@ -94,7 +94,7 @@ fn make_fps(count: usize, seed: u64) -> Arc<[[u64; 2]]> {
 }
 
 /// Builds a [`CodeKeyWindow`] with all-valid entries.
-fn valid_kw<'a>(
+pub(super) fn valid_kw<'a>(
     codes: &'a [u32],
     dict_len: usize,
     dict_id: u64,
@@ -111,7 +111,7 @@ fn valid_kw<'a>(
 }
 
 /// Folds all `8` partitions of `store` and returns `([fp0, fp1, flag], count, rep)`.
-fn fold_single_partition(
+pub(super) fn fold_single_partition(
     desc: &RecordDesc,
     store: &BlockStore,
     pool: &Arc<dyn MemoryPool>,
@@ -230,7 +230,7 @@ fn verify_multi_key_boundaries(
     let k4_b = [0_u32, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0];
     let w_bad = CodeWindow {
         part_id: 0,
-        claim_rows: 31,
+        claim_rows: 32,
         window_rows: 12,
         bounds: 0..12,
         selection: None,
@@ -248,19 +248,20 @@ fn verify_multi_key_retention(
     mk_fl: &mut FrontLight<'_>,
     fps: &Arc<[[u64; 2]]>,
     k4_a: &[u32],
-    k4_b: &[u32],
+    _k4_b: &[u32],
     t1: &mut T1<'_>,
     store: &mut BlockStore,
 ) {
+    let zeros = [0_u32; 10];
     let w1 = CodeWindow {
         part_id: 1,
-        claim_rows: 32,
+        claim_rows: 10,
         window_rows: 10,
         bounds: 0..10,
         selection: None,
         keys: &[
             valid_kw(&k4_a[..10], 4, 11, fps),
-            valid_kw(&k4_b[..10], 4, 21, fps),
+            valid_kw(&zeros, 1, 21, fps),
         ],
     };
     assert_eq!(
@@ -268,15 +269,14 @@ fn verify_multi_key_retention(
         FrontDecision::Consumed
     );
 
-    let k5_a = [0_u32, 1, 2, 3, 0, 1, 2, 3, 0, 1];
-    let k5_b = [0_u32, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+    let k5_a = [0_u32, 1, 2, 3, 4, 0, 1, 2, 3, 4];
     let w2 = CodeWindow {
         part_id: 2,
-        claim_rows: 32,
+        claim_rows: 10,
         window_rows: 10,
         bounds: 0..10,
         selection: None,
-        keys: &[valid_kw(&k5_a, 4, 12, fps), valid_kw(&k5_b, 4, 22, fps)],
+        keys: &[valid_kw(&k5_a, 5, 12, fps), valid_kw(&zeros, 1, 22, fps)],
     };
     assert_eq!(
         mk_fl.consume(w2, t1, store).expect("part 2"),
@@ -285,13 +285,13 @@ fn verify_multi_key_retention(
 
     let w3 = CodeWindow {
         part_id: 3,
-        claim_rows: 32,
+        claim_rows: 10,
         window_rows: 10,
         bounds: 0..10,
         selection: None,
         keys: &[
             valid_kw(&k4_a[..10], 4, 13, fps),
-            valid_kw(&k4_b[..10], 4, 23, fps),
+            valid_kw(&zeros, 1, 23, fps),
         ],
     };
     assert_eq!(
@@ -314,7 +314,7 @@ fn claim_product_and_retention_boundaries() {
         Err(DataFusionError::ResourcesExhausted(_))
     ));
 
-    let mut storage = vec![0_u64; 4_096];
+    let mut storage = vec![0_u64; 4_097];
     let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
     let fps = make_fps(300, 1);
     let codes = [0_u32; 100];
@@ -510,7 +510,7 @@ fn part_change_flushes_and_clears_touched_codes() {
 /// `FrontCodedDictCache::decode_front_coded` (hash-only emptiness mode), and
 /// returns `(PreparedDictBinding, CachedFrontCodedFingerprintsEntry, keepalive_pool)`
 /// where `binding` is directly backed by that exact `entry`.
-fn build_prod_fp_binding_and_entry() -> (
+pub(super) fn build_prod_fp_binding_and_entry() -> (
     Arc<PreparedDictBinding>,
     Arc<CachedFrontCodedFingerprintsEntry>,
     Arc<dyn MemoryPool>,
@@ -612,7 +612,7 @@ fn run_measured_fl_conversion(
     let (desc, plan) = single_str_layout();
     let mut t1_buf = vec![0_u64; 16_384];
     let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, pool);
-    let mut storage = vec![0_u64; 4_096];
+    let mut storage = vec![0_u64; 4_097];
     let codes: Vec<u32> = (0..256_u32).map(|i| i % 32).collect();
     let kw = CodeKeyWindow {
         codes: &codes,
@@ -705,7 +705,7 @@ fn decline_and_pool_exhaustion_preserve_rows() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
     let mut t1_buf = vec![0_u64; 8_192];
     let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, &pool);
-    let mut storage = vec![0_u64; 2_048];
+    let mut storage = vec![0_u64; 2_049];
     let mut fl = FrontLight::try_open(&mut storage, plan.clone()).expect("open");
     let fps = make_fps(120, 42);
     let codes = [3_u32; 30];
@@ -1121,7 +1121,7 @@ fn bounded_cancel_and_multi_key_lookahead_preserve_parity() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
     let mut t1_buf = vec![0_u64; 8_192];
     let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, &pool);
-    let mut storage = vec![0_u64; 4_096];
+    let mut storage = vec![0_u64; 4_097];
     let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
     let fps = make_fps(64, 5);
     let codes: Vec<u32> = (0..128_u32).map(|i| i % 16).collect();
@@ -1181,22 +1181,34 @@ fn single_claim_route_admits_by_reuse_and_budget() {
 
     let (_, plan) = single_str_layout();
     let max = LIGHT_MAX_CODES;
-    let (max_rows, max_words) = (max as u64, max);
-    for (front_words, rows, dict_len, want) in [
-        (65_536, 4_096, 4_096, Front),
-        (65_536, 1_366, 4_096, Front),
-        (65_536, 1_365, 4_096, Direct),
-        (1_024, 4_096, 4_096, Direct),
-        (0, 4_096, 4_096, Direct),
-        (max_words, max_rows, max, Front),
-        (max_words, max_rows / 3, max, Direct),
-        (max_words - 2, max_rows, max, Direct),
-        (usize::MAX, u64::MAX, max + 1, Direct),
-        (usize::MAX, u64::MAX, 1 << 21, Direct),
-        (65_536, 4_096, 0, Direct),
+    let max_words = FrontPlan::workspace_geometry(max, false)
+        .expect("max geometry")
+        .3;
+    assert_eq!(max_words, max + 1);
+    for (front_words, claim_rows, window_rows, dict_len, want) in [
+        (65_536, 4_096, 4_096, 4_096, Front),
+        (65_536, 1_366, 1_366, 4_096, Front),
+        (65_536, 1_365, 1_365, 4_096, Direct),
+        (1_024, 4_096, 4_096, 4_096, Direct),
+        (1_025, 1_024, 1_024, 1_024, Front),
+        (1_024, 1_024, 1_024, 1_024, Direct),
+        // 4,096-row claim with 1,024-row first window sizes 1-way (1,025), not 4-way (2,561).
+        (1_025, 4_096, 1_024, 1_024, Front),
+        (2_561, 4_096, 4_096, 1_024, Front),
+        (2_560, 4_096, 4_096, 1_024, Direct),
+        (0, 4_096, 4_096, 4_096, Direct),
+        (max_words, max as u64, max as u64, max, Front),
+        (max_words, (max / 3) as u64, (max / 3) as u64, max, Direct),
+        (max_words - 1, max as u64, max as u64, max, Direct),
+        (usize::MAX, u64::MAX, u64::MAX, max + 1, Direct),
+        (usize::MAX, u64::MAX, u64::MAX, 1 << 21, Direct),
+        (65_536, 4_096, 4_096, 0, Direct),
     ] {
-        let got = plan.single_claim_route(front_words, rows, dict_len);
-        assert_eq!(got, want, "front={front_words} rows={rows} dict={dict_len}");
+        let got = plan.single_claim_route(front_words, claim_rows, window_rows, dict_len);
+        assert_eq!(
+            got, want,
+            "front={front_words} claim={claim_rows} win={window_rows} dict={dict_len}"
+        );
     }
 }
 
@@ -1353,7 +1365,7 @@ fn compact_counted_plan_is_exactly_the_four_word_count_rep_layout() {
         !plan(&wide, Some(1), Some(2), false).is_compact_counted(),
         "non-null count"
     );
-    let mut storage = vec![0_u64; 4_096];
+    let mut storage = vec![0_u64; 4_097];
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
     let (_, two_key) = open_two_key_front_light(&mut storage, &pool);
     assert!(!two_key.plan.is_compact_counted(), "multi-key");
@@ -1407,10 +1419,10 @@ type PreFlushLanes = (Vec<[u32; 4]>, u64);
 /// part is bound or it counts one-way.
 fn pre_flush_lanes(fl: &mut FrontLight<'_>) -> Option<PreFlushLanes> {
     let bound = fl.bound.as_ref().filter(|b| b.four_way)?;
-    let (dict_len, nulls) = (bound.product, bound.null_count);
+    let (dict_len, stride, nulls) = (bound.product, bound.capacity, bound.null_count);
     let words = fl.storage.words();
     let lanes = (0..dict_len)
-        .map(|code| std::array::from_fn(|lane| T1::read_u32(words, 0, lane * dict_len + code)))
+        .map(|code| std::array::from_fn(|lane| T1::read_u32(words, 0, lane * stride + code)))
         .collect();
     Some((lanes, nulls))
 }
@@ -1436,7 +1448,7 @@ fn flush_light_walks<C: Copy + Into<u32>>(
 ) -> Result<(Option<PreFlushLanes>, BlockStore), DataFusionError> {
     let mut t1_buf = vec![0_u64; 16_384];
     let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, desc, pool);
-    let mut storage = vec![0_u64; 4_096];
+    let mut storage = vec![0_u64; 4_097];
     let mut fl = FrontLight::try_open(&mut storage, plan)?;
     let mut lanes = None;
     let mut four_way = true;
@@ -1881,7 +1893,7 @@ fn run_compact_walk<C: Copy + Into<u32>>(
     let mut t1 = T1::try_open(&mut t1_buf, &desc, t1_plan)?;
     assert!(!t1.is_bypass(), "T1 opens probing");
     let mut store = BlockStore::new(8, 4, TrackedReservation::new("fl_compact", pool))?;
-    let mut storage = vec![0_u64; 131_072];
+    let mut storage = vec![0_u64; 131_073];
     let mut fl = FrontLight::try_open(&mut storage, plan)?;
     let kw = valid_kw(&[], dict_len, 1, fps).retyped(codes);
     let win = CodeWindow {
@@ -1982,7 +1994,7 @@ fn stored_parts(store: &BlockStore) -> Result<[Vec<u64>; 8], DataFusionError> {
 }
 
 /// A [`CompactCountWriter`] over a probing 4-word `T1`, fed 64-record runs
-/// through [`CompactCountWriter::push_all`], folds duplicate keys while held,
+/// through [`CompactCountWriter::push`], folds duplicate keys while held,
 /// switches to its bypass writer mid-run on the push that enters bypass, and
 /// stores exactly what [`T1::push_cancellable`] stores. Every input count
 /// fits `u32`, so held folds whose sums pass `u32::MAX` prove the count
@@ -2033,10 +2045,8 @@ fn compact_count_writer_holds_then_bypasses_like_push() -> Result<(), DataFusion
     for rec in &recs {
         t_r.push_cancellable(rec, &mut store_r, None)?;
     }
-    for run in recs.chunks(64) {
-        let mut done = 0;
-        writer.push_all(run, &mut done, &mut store_w, None)?;
-        assert_eq!(done, run.len());
+    for &rec in &recs {
+        writer.push(rec, &mut store_w, None)?;
     }
     assert!(writer.is_bypass());
     drop(writer);
@@ -2139,7 +2149,7 @@ fn multi_key_held_home_lookahead_emits_every_tuple() -> Result<(), DataFusionErr
         let mut t1 = T1::try_open(&mut t1_buf, &desc, t1_plan)?;
         let mut store = BlockStore::new(8, desc.words, TrackedReservation::new("mk_pf", &pool))?;
         assert!(!t1.is_bypass(), "T1 must probe so the home lookahead runs");
-        let mut storage = vec![0_u64; 4_096];
+        let mut storage = vec![0_u64; 4_097];
         let mut fl = FrontLight::try_open(&mut storage, plan)?;
         let win = CodeWindow {
             part_id: 0,
@@ -2185,7 +2195,7 @@ fn multi_key_held_home_lookahead_emits_every_tuple() -> Result<(), DataFusionErr
 /// # Panics
 ///
 /// Panics if `T1` or the store cannot open.
-fn open_bypass_t1_and_store<'a>(
+pub(super) fn open_bypass_t1_and_store<'a>(
     buf: &'a mut [u64],
     desc: &'a RecordDesc,
     pool: &Arc<dyn MemoryPool>,
@@ -2207,7 +2217,11 @@ fn open_bypass_t1_and_store<'a>(
 }
 
 /// Builds a contiguous single-key window over every row of `kw`.
-fn whole_window<'a>(part_id: u32, claim_rows: u64, kw: &'a CodeKeyWindow<'a>) -> CodeWindow<'a> {
+pub(super) fn whole_window<'a>(
+    part_id: u32,
+    claim_rows: u64,
+    kw: &'a CodeKeyWindow<'a>,
+) -> CodeWindow<'a> {
     let rows = kw.codes.len();
     CodeWindow {
         part_id,
@@ -2303,7 +2317,7 @@ fn overflow_and_layout_transitions_keep_exact_counts() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
     let mut t1_buf = vec![0_u64; 16_384];
     let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, &pool);
-    let mut storage = vec![0_u64; 4_096];
+    let mut storage = vec![0_u64; 4_097];
     let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
     let (fps_a, fps_b, fps_c) = (make_fps(64, 21), make_fps(3_000, 22), make_fps(30, 23));
     let a1_codes: Vec<u32> = (0..64).chain([7]).collect();
@@ -2368,77 +2382,4 @@ fn overflow_and_layout_transitions_keep_exact_counts() {
         "B's masked row is NULL"
     );
     assert_eq!(out, expected);
-}
-
-/// Parked counts fold by code only into a part over the same dictionary: two
-/// parts over one dictionary emit each touched code once on the absorbing
-/// part, while a distinct dictionary (other values under the same codes) and
-/// a reordered one (the same values under reversed codes) emit on their own
-/// parts, as does a fold that would overflow the `u32` counter. Parking
-/// charges the pool exactly one `[code, count]` per touched code.
-///
-/// # Panics
-///
-/// Panics if a window is not consumed, a part does not park, the pool charge
-/// differs, a fold changes the absorbing part's rows unexpectedly, a code is
-/// emitted more than once, or the folded groups differ.
-#[test]
-fn parked_parts_fold_by_code_only_within_one_dictionary() {
-    let (desc, plan) = single_str_layout();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-    let mut t1_buf = vec![0_u64; 8_192];
-    let (mut t1, mut store) = open_bypass_t1_and_store(&mut t1_buf, &desc, &pool);
-    let (fps, other) = (make_fps(16, 30), make_fps(16, 31));
-    let reversed: Arc<[[u64; 2]]> = fps.iter().rev().copied().collect();
-    // Parts 0, 1, and 4 share dictionary 1; 2 is distinct, 3 is reordered.
-    let kws = [
-        valid_kw(&[2, 5, 5], 16, 1, &fps),
-        valid_kw(&[5, 9], 16, 1, &fps),
-        valid_kw(&[2, 5], 16, 2, &other),
-        valid_kw(&[13, 2], 16, 3, &reversed),
-        valid_kw(&[9], 16, 1, &fps),
-    ];
-    let mut bufs = vec![vec![0_u64; 2_048]; kws.len()];
-    let mut fls = Vec::new();
-    for ((buf, kw), part) in bufs.iter_mut().zip(&kws).zip(0_u32..) {
-        let mut fl = FrontLight::try_open(buf, plan.clone()).expect("open");
-        let got = fl.consume(whole_window(part, 16, kw), &mut t1, &mut store);
-        assert_eq!(got.expect("consume"), FrontDecision::Consumed);
-        fls.push(fl);
-    }
-    let before = pool.reserved();
-    let [a, d, r, over] = [0, 2, 3, 4].map(|i| fls[i].park(&pool).expect("park").expect("parked"));
-    assert_eq!(
-        pool.reserved() - before,
-        7 * 8,
-        "one [code, count] per touched code"
-    );
-    assert_eq!(fls[0].bound_part_id(), None, "parking unbinds the part");
-    let w1 = &mut fls[1];
-    w1.absorb(a, &mut t1, &mut store).expect("fold A");
-    assert_eq!(w1.bound_counted_rows_mut().copied(), Some(5), "A folds");
-    for parked in [d, r] {
-        w1.absorb(parked, &mut t1, &mut store).expect("emit");
-    }
-    *w1.bound_counted_rows_mut().expect("bound") = u64::from(u32::MAX);
-    w1.absorb(over, &mut t1, &mut store).expect("emit overflow");
-    assert_eq!(w1.bound_part_id(), Some(1), "only A folded into part 1");
-    for fl in fls {
-        fl.finish(&mut t1, &mut store).expect("finish fl");
-    }
-    t1.finish(&mut store).expect("finish t1");
-    // Part 1 emits 2, 5, 9 once; D, R, and the overflow part emit their own.
-    assert_eq!(store.total_records(), 3 + 2 + 2 + 1);
-    let rec = |fp: [u64; 2], n: u64, part, code| {
-        ([fp[0], fp[1], 0], (n, CodeRepresentative::new(part, code)))
-    };
-    let expected = BTreeMap::from([
-        rec(fps[2], 2, 1, 2),
-        rec(fps[5], 3, 1, 5),
-        rec(fps[9], 2, 1, 9),
-        rec(fps[13], 1, 3, 2),
-        rec(other[2], 1, 2, 2),
-        rec(other[5], 1, 2, 5),
-    ]);
-    assert_eq!(fold_single_partition(&desc, &store, &pool), expected);
 }

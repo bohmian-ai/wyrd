@@ -1949,6 +1949,9 @@ fn run_fl_worker_merge(
         let route = lay.front_plan.single_claim_route(
             w.front.storage_words(),
             codes.len() as u64,
+            codes
+                .len()
+                .min(crate::vortex_scan::prepared_lanes::TILE_ROWS) as u64,
             vals.len(),
         );
         assert_eq!(
@@ -1976,14 +1979,9 @@ fn run_fl_worker_merge(
     )
 }
 
-/// Retains one worker's `(store, T1 state, T1 storage)` as
-/// [`super::WorkerPartitions`] and folds it through `OwnerFold` into `(key -> (c0, c1))`.
-///
-/// # Panics
-///
-/// Panics if retention, a fold, an output column downcast, or charge release fails.
+/// Retains one worker's `(store, T1 state, T1 storage)` and folds it through `OwnerFold`.
 fn merge_fl_worker_store_to_map(
-    (st, state, buf): (
+    resident: (
         crate::engine::block_store::BlockStore,
         crate::engine::t1::T1State,
         Vec<u64>,
@@ -1993,79 +1991,7 @@ fn merge_fl_worker_store_to_map(
     spec: Arc<FusedDictGroupSpec>,
     pool: &Arc<dyn MemoryPool>,
 ) -> BTreeMap<Option<String>, (i64, i64)> {
-    use super::{
-        EngineMergeShared, EnginePartitionInput, FRONT_LIGHT_PARTS, FRONT_LIGHT_PBITS,
-        MergeWorkerOut, WorkerPartitions, fold_engine_partition,
-    };
-
-    let storage = crate::engine::resident::T1StorageGuard {
-        buf,
-        res: crate::resources::memory::TrackedReservation::new("fl_t1", pool),
-        region: crate::resources::memory::RegionDepot::governing(pool),
-    };
-    let parts = WorkerPartitions::retain(st, storage, state, &lay.desc, &CancellationToken::new())
-        .expect("retain");
-    let mut parts_by_id: Vec<_> = (0..local_parts.len()).map(|_| None).collect();
-    for (pid, entry) in local_parts {
-        parts_by_id[pid as usize] = entry.into_single();
-    }
-    let merge_shared = EngineMergeShared {
-        stores: vec![parts],
-        parts_by_id,
-        layout: lay,
-        spec,
-        pbits: FRONT_LIGHT_PBITS,
-        top_k: None,
-        global_floor: None,
-        next_part: std::sync::atomic::AtomicUsize::new(0),
-        cancel: CancellationToken::new(),
-        cancel_flag: crate::engine::topk::CancelFlag::new(CancellationToken::new()),
-        pool: Arc::clone(pool),
-        work_diag: None,
-        render_metrics: None,
-    };
-    let input = EnginePartitionInput::new(
-        &merge_shared.stores,
-        &merge_shared.layout.desc,
-        &merge_shared.cancel_flag,
-    );
-    let (mut fc_scratch, mut reusable, mut out) = (None, None, MergeWorkerOut::new("m", pool));
-    for p in 0..FRONT_LIGHT_PARTS {
-        fold_engine_partition(
-            (0, p, 64),
-            &input,
-            &merge_shared,
-            &mut fc_scratch,
-            &mut reusable,
-            &mut out,
-        )
-        .expect("fold");
-    }
-    let mut map = BTreeMap::new();
-    for rb in &out.batches {
-        let ks = rb
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("ks");
-        let c0 = rb
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("c0");
-        let c1 = rb
-            .columns()
-            .get(2)
-            .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
-        for row in 0..rb.num_rows() {
-            let k = (!ks.is_null(row)).then(|| ks.value(row).to_owned());
-            let v1 = c1.map_or(c0.value(row), |a| a.value(row));
-            map.insert(k, (c0.value(row), v1));
-        }
-    }
-    drop((out, reusable, merge_shared));
-    assert_eq!(pool.reserved(), 0);
-    map
+    merge_fl_worker_stores_to_map(vec![(resident, local_parts)], lay, spec, pool)
 }
 
 /// A Direct `FrontLight` claim counts `COUNT(*)` over every row, including
@@ -2328,12 +2254,20 @@ fn test_fl_split_claim_routes_first_span_front_on_scheduled_claim_rows() {
         make_fl_worker_test_shared(vec![DictGroupAggKind::CountStar], true, &pool);
     let plan = &lay.front_plan;
     assert!(
-        plan.single_claim_words(u64::from(span_rows), codes_len as usize)
-            .is_none()
+        plan.single_claim_words(
+            u64::from(span_rows),
+            u64::from(span_rows),
+            codes_len as usize
+        )
+        .is_none()
     );
     assert!(
-        plan.single_claim_words(u64::from(4 * span_rows), codes_len as usize)
-            .is_some()
+        plan.single_claim_words(
+            u64::from(4 * span_rows),
+            u64::from(span_rows),
+            codes_len as usize
+        )
+        .is_some()
     );
     let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
     let t1 = T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1");

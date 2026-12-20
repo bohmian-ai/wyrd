@@ -69,7 +69,8 @@ impl SingleTileCodes<'_> {
     }
 
     /// Feeds this tile to `front` as one window of `part_id`'s claim of
-    /// `claim_rows` rows, keyed by `key`'s validity and dictionary identity
+    /// `claim_rows` rows and `window_rows` source-window rows (before any
+    /// compaction), keyed by `key`'s validity and dictionary identity
     /// (`key`'s own codes are replaced), at the tile's own code width.
     ///
     /// # Errors
@@ -79,15 +80,20 @@ impl SingleTileCodes<'_> {
         self,
         front: &mut crate::engine::front_light::FrontLight<'_>,
         key: crate::engine::front_light::CodeKeyWindow<'_>,
-        (part_id, claim_rows): (u32, u64),
+        (part_id, claim_rows, window_rows): (u32, u64, u64),
         (t1, sink): (&mut crate::engine::t1::T1<'_>, &mut impl crate::engine::t1::BlockSink),
     ) -> DataFusionResult<crate::engine::FrontDecision> {
         use crate::engine::front_light::{CodeKeyWindow, CodeWindow};
-        /// Wraps one whole-tile key of `rows` rows as an unselected window.
-        fn window<'k, C>((part_id, claim_rows): (u32, u64), rows: usize, keys: &'k [CodeKeyWindow<'k, C>]) -> CodeWindow<'k, C> {
-            CodeWindow { part_id, claim_rows, window_rows: rows as u64, bounds: 0..rows, selection: None, keys }
+        /// Wraps one whole-tile key of `rows` active rows and `window_rows`
+        /// source-window rows as an unselected window.
+        fn window<'k, C>(
+            (part_id, claim_rows, window_rows): (u32, u64, u64),
+            rows: usize,
+            keys: &'k [CodeKeyWindow<'k, C>],
+        ) -> CodeWindow<'k, C> {
+            CodeWindow { part_id, claim_rows, window_rows, bounds: 0..rows, selection: None, keys }
         }
-        let (claim, rows) = ((part_id, claim_rows), self.len());
+        let (claim, rows) = ((part_id, claim_rows, window_rows), self.len());
         match self {
             Self::U8(c) => front.consume(window(claim, rows, &[key.retyped(c)]), t1, sink),
             Self::U16(c) => front.consume(window(claim, rows, &[key.retyped(c)]), t1, sink),
@@ -674,11 +680,12 @@ fn prepare_front_light_seeds(
     use_plan_phase: bool,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<Option<PreparedFrontLightSeeds>> {
-    use crate::engine::front_light::{LIGHT_MIN_CODES, detect_host_machine_facts};
+    use crate::engine::front_light::detect_host_machine_facts;
     use crate::engine::t1::T1Plan;
 
     let per_worker_min =
-        (MIN_T1_WORDS + active_front_words(&layout.front_plan, LIGHT_MIN_CODES)) * size_of::<u64>();
+        (MIN_T1_WORDS + active_front_words(&layout.front_plan, min_front_words()))
+            * size_of::<u64>();
     let Some(PreparedGroupedScan {
         scheduler,
         scan_pool,
@@ -938,6 +945,18 @@ fn active_front_words(plan: &crate::engine::front_light::FrontPlan, planned: usi
     if plan.is_bypass_only() { 0 } else { planned }
 }
 
+/// Returns the minimum [`FrontLight`](crate::engine::front_light::FrontLight)
+/// workspace words derived from [`FrontPlan::workspace_geometry`], covering
+/// rounded minimum capacity plus the overrun word.
+const fn min_front_words() -> usize {
+    use crate::engine::front_light::{FrontPlan, LIGHT_MIN_CODES};
+
+    match FrontPlan::workspace_geometry(LIGHT_MIN_CODES, false) {
+        Some((_, _, _, words)) => words,
+        None => LIGHT_MIN_CODES + 1,
+    }
+}
+
 /// Chooses bounded per-worker `T1` and [`FrontLight`] word sizes based on
 /// input volume, finite pool headroom, and active worker count.
 fn choose_engine_worker_words(
@@ -945,20 +964,19 @@ fn choose_engine_worker_words(
     worker_count: usize,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> (usize, usize) {
-    use crate::engine::front_light::LIGHT_MIN_CODES;
-
     const SMALL_T1_WORDS: usize = 4_096;
+    let min_words = min_front_words();
 
     let (total_file_bytes, est_rows, has_row_stats) = scan_config_size_stats(filtered_config);
     if (has_row_stats && est_rows <= 16_384) || total_file_bytes <= 512 * 1024 {
-        return (SMALL_T1_WORDS, LIGHT_MIN_CODES);
+        return (SMALL_T1_WORDS, min_words);
     }
 
     if let MemoryLimit::Finite(limit) = pool.memory_limit() {
         let avail = limit.saturating_sub(pool.reserved());
         let per_worker = avail / worker_count.max(1);
         let t1_words = (per_worker / 4 / 8).clamp(MIN_T1_WORDS, DEFAULT_T1_WORDS);
-        let front_words = (per_worker / 4 / 8).clamp(LIGHT_MIN_CODES, DEFAULT_FRONT_WORDS);
+        let front_words = (per_worker / 4 / 8).clamp(min_words, DEFAULT_FRONT_WORDS);
         (t1_words, front_words)
     } else {
         (DEFAULT_T1_WORDS, DEFAULT_FRONT_WORDS)

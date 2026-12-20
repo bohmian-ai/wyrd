@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -21,22 +22,32 @@ fn decode_runs_u64(words: &[u64], rw: usize) -> Vec<Vec<u64>> {
     out
 }
 
-struct UnderestimatedInput {
-    inner: InMemoryPartitionInput,
-    reported_est: usize,
+/// Overrides `estimated_records` and optionally counts `visit_partition` calls.
+pub(super) struct FixedEst<'a> {
+    pub(super) inner: &'a InMemoryPartitionInput,
+    pub(super) est: Option<usize>,
+    pub(super) visits: Option<&'a Cell<usize>>,
 }
 
-impl PartitionInput for UnderestimatedInput {
-    fn estimated_records(&self, _partition: u32) -> usize {
-        self.reported_est
+impl PartitionInput for FixedEst<'_> {
+    fn estimated_records(&self, p: u32) -> usize {
+        self.est.unwrap_or_else(|| self.inner.estimated_records(p))
     }
 
+    /// Visits `p` in `inner`, incrementing `visits` when attached.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from `inner` or `v`.
     fn visit_partition(
         &self,
-        partition: u32,
-        visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+        p: u32,
+        v: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
     ) -> DataFusionResult<()> {
-        self.inner.visit_partition(partition, visitor)
+        if let Some(visits) = self.visits {
+            visits.set(visits.get() + 1);
+        }
+        self.inner.visit_partition(p, v)
     }
 }
 
@@ -79,9 +90,10 @@ fn high_cardinality_partition_recovers_without_duplicates_or_omissions() {
         }
     }
     raw.push_block(0, blk);
-    let input = UnderestimatedInput {
-        inner: raw,
-        reported_est: 64,
+    let input = FixedEst {
+        inner: &raw,
+        est: Some(64),
+        visits: None,
     };
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
     let mut got = BTreeMap::new();
@@ -439,9 +451,10 @@ fn poisoned_reuse_matches_exact_runs_for_every_table_size() {
     let mut raw = InMemoryPartitionInput::new(2);
     raw.push_block(0, (0..3_000_u64).flat_map(|k| [k, 1 + k % 3]).collect());
     raw.push_block(2, (5_000..5_040_u64).flat_map(|k| [k, 2]).collect());
-    let input = UnderestimatedInput {
-        inner: raw,
-        reported_est: 16,
+    let input = FixedEst {
+        inner: &raw,
+        est: Some(16),
+        visits: None,
     };
     let mut want: BTreeMap<u64, u64> = (0..3_000_u64).map(|k| (k, 1 + k % 3)).collect();
     want.extend((5_000..5_040_u64).map(|k| (k, 2)));
@@ -524,9 +537,10 @@ fn reused_recovery_regrows_after_saturation_with_exact_runs() {
     let mut raw = InMemoryPartitionInput::new(2);
     raw.push_block(0, (0..20_u64).flat_map(|k| [k, 1]).collect());
     raw.push_block(1, (100..20_100_u64).flat_map(|k| [k, 1 + k % 2]).collect());
-    let input = UnderestimatedInput {
-        inner: raw,
-        reported_est: 16,
+    let input = FixedEst {
+        inner: &raw,
+        est: Some(16),
+        visits: None,
     };
     let (mut reusable, mut got) = (None, BTreeMap::new());
     let mut primed = 0;

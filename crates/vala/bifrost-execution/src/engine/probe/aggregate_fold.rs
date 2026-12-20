@@ -19,8 +19,8 @@ use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 
 use super::{
     CANCEL_POLL_INTERVAL, CancelFlag, KeyHash, MOVING_BIT, PROBE_RING_LEN, PROBE_RING_MASK,
-    RecordDesc, SlotKind, TableProbe, ValidFold, fold_count_min, hash_fixed, is_count_rep_layout,
-    keys_equal,
+    ProbeLoopParams, RecordDesc, SlotKind, TableProbe, ValidFold, fold_count_min, hash_fixed,
+    is_count_rep_layout, keys_equal,
 };
 
 /// Monomorphized fused kernel instance: layout, key words, record words.
@@ -362,17 +362,9 @@ impl TableProbe<'_> {
         }
     }
 
-    /// Fused probe loop over `[u64; RW]` records with `KW` key words whose
-    /// hits fold through kernel `K`.
-    ///
-    /// The ring is seeded with the key hashes of the first
-    /// [`PROBE_RING_LEN`] records, each home slot prefetched. Record `i` then
-    /// takes its hash from ring position `i`, refills that position with
-    /// record `i + PROBE_RING_LEN`'s hash (prefetching its home slot), and is
-    /// probed and folded inline, so the loop runs exactly once per record.
-    /// Subdivision routing is checked when a record is probed; a record sent
-    /// to another sub-partition is skipped. Records are counted as processed,
-    /// and cancellation polled, as they are hashed.
+    /// Dispatches `block` through [`Self::fold_fixed_block_inner`], specializing
+    /// `ROOT` so root blocks retain prefetched home slots and skip subdivision
+    /// route checks.
     ///
     /// # Errors
     ///
@@ -381,33 +373,98 @@ impl TableProbe<'_> {
     /// # Panics
     ///
     /// Panics if `K`'s layout at `KW` or the descriptor's sentinel lies past
-    /// `RW` words.
+    /// `RW` words, or if a non-root route prefix reads past `rec`.
     fn fold_fixed_block<K: HitKernel, const KW: usize, const RW: usize>(
         &mut self,
         block: &[u64],
     ) -> DataFusionResult<ControlFlow<()>> {
         #[cfg(any(test, feature = "test-support"))]
         self.note_kernel::<K, KW, RW>();
+        if self.depth == 0 {
+            self.fold_fixed_block_inner::<K, KW, RW, true>(block)
+        } else {
+            self.fold_fixed_block_inner::<K, KW, RW, false>(block)
+        }
+    }
+
+    /// Hashes `rec` with cancellation polling, computes and prefetches its home
+    /// slot, and encodes either the home slot index (`ROOT`) or full 64-bit
+    /// hash word for the probe ring.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] on cancellation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rec` is shorter than `KW` words or a home slot index does not
+    /// fit in `u64`.
+    #[inline]
+    fn prepare_ring_entry<const KW: usize, const RW: usize, const ROOT: bool>(
+        cancel: &CancelFlag,
+        processed: &mut usize,
+        params: &ProbeLoopParams,
+        table: &[[u64; RW]],
+        rec: &[u64; RW],
+    ) -> DataFusionResult<u64> {
+        let h = hash_counted::<KW>(cancel, processed, rec)?;
+        let home = params.home(h);
+        prefetch_slice_element(table, home);
+        Ok(if ROOT {
+            u64::try_from(home).expect("home slot fits in u64")
+        } else {
+            h.bits()
+        })
+    }
+
+    /// Fused probe loop over `[u64; RW]` records with `KW` key words whose
+    /// hits fold through kernel `K`.
+    ///
+    /// The ring is seeded with the first [`PROBE_RING_LEN`] records, each home
+    /// slot prefetched. When `ROOT` is `true`, the ring stores prefetched home
+    /// slot indices directly so root blocks hash and compute `home` once and
+    /// skip subdivision route checks; when `ROOT` is `false`, it stores full
+    /// 64-bit key hashes so subdivisions preserve `params.keeps` semantics for
+    /// narrower route prefixes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] on cancellation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `K`'s layout at `KW` or the descriptor's sentinel lies past
+    /// `RW` words, if a home slot index does not fit in the ring word, or if a
+    /// non-root route prefix reads past `rec`.
+    fn fold_fixed_block_inner<K: HitKernel, const KW: usize, const RW: usize, const ROOT: bool>(
+        &mut self,
+        block: &[u64],
+    ) -> DataFusionResult<ControlFlow<()>> {
         let params = self.loop_params::<RW>();
         let recs = block.as_chunks::<RW>().0;
         let table = self.table.as_chunks_mut::<RW>().0;
         let (cancel, processed) = (self.cancel, &mut self.processed);
-        let mut ring = [KeyHash::word(0); PROBE_RING_LEN];
-        for (h, rec) in ring.iter_mut().zip(recs) {
-            *h = hash_counted::<KW>(cancel, processed, rec)?;
-            prefetch_slice_element(table, params.home(*h));
+        let mut ring = [0_u64; PROBE_RING_LEN];
+        for (entry, rec) in ring.iter_mut().zip(recs) {
+            *entry =
+                Self::prepare_ring_entry::<KW, RW, ROOT>(cancel, processed, &params, table, rec)?;
         }
         for (i, rec) in recs.iter().enumerate() {
-            let h = ring[i & PROBE_RING_MASK];
+            let entry = ring[i & PROBE_RING_MASK];
             if let Some(ahead) = recs.get(i + PROBE_RING_LEN) {
-                let next = hash_counted::<KW>(cancel, processed, ahead)?;
-                prefetch_slice_element(table, params.home(next));
-                ring[i & PROBE_RING_MASK] = next;
+                ring[i & PROBE_RING_MASK] = Self::prepare_ring_entry::<KW, RW, ROOT>(
+                    cancel, processed, &params, table, ahead,
+                )?;
             }
-            if !params.keeps::<KW>(h, rec) {
-                continue;
-            }
-            let mut slot = params.home(h);
+            let mut slot = if ROOT {
+                usize::try_from(entry).expect("home slot fits in usize")
+            } else {
+                let h = KeyHash::from_bits(entry);
+                if !params.keeps::<KW>(h, rec) {
+                    continue;
+                }
+                params.home(h)
+            };
             for _ in 0..params.cap {
                 if self.ops.is_multiple_of(CANCEL_POLL_INTERVAL) {
                     cancel.check_hot(self.ops)?;

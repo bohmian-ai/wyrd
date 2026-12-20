@@ -248,14 +248,9 @@ pub(crate) struct OwnerFold<'a> {
 }
 
 impl<'a> OwnerFold<'a> {
-    /// Opens a bounded one-round [`OwnerFold`] (or empty-schedule two-round
-    /// probe) over `region` using `plan` and `cancel`.
-    ///
+    /// Opens a bounded one-round [`OwnerFold`] (or empty-schedule two-round probe) over `region`.
     /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if `plan` is invalid, `cancel` is already
-    /// triggered, or initializing round-2 / dense structures inside `region`
-    /// fails.
+    /// Returns [`DataFusionError`] if `plan` is invalid, `cancel` fired, or region init fails.
     pub(crate) fn try_open(
         plan: OwnerPlan,
         region: OwnerRegion,
@@ -265,15 +260,10 @@ impl<'a> OwnerFold<'a> {
         Self::try_open_with(plan, region, &[], None, false, false, cancel)
     }
 
-    /// Opens a bounded two-round [`OwnerFold`] binding an immutable caller-owned
-    /// `schedule` and optional caller-owned `round2_spill` block sink/store
-    /// with zero heap allocations.
-    ///
+    /// Opens a bounded two-round [`OwnerFold`] binding caller-owned `schedule` and `round2_spill`.
     /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if `plan` is invalid, any scheduled partition
-    /// exceeds `1 << pbits`, `cancel` is triggered, or region initialization
-    /// fails.
+    /// Returns [`DataFusionError`] if `plan` is invalid, a partition exceeds `1 << pbits`,
+    /// `cancel` fired, or region init fails.
     pub(crate) fn try_open_two_round(
         plan: OwnerPlan,
         region: OwnerRegion,
@@ -286,16 +276,11 @@ impl<'a> OwnerFold<'a> {
         Self::try_open_with(plan, region, schedule, round2_spill, false, false, cancel)
     }
 
-    /// Opens a bounded distinct [`OwnerFold`] where every input partition in
-    /// `schedule` is already colocated by full group key (`pair_desc.route_words
-    /// <= distinct.group_words`), enabling direct Round-1-to-result reduction
-    /// without opening or spilling Round-2 `T1` on the hot path.
-    ///
+    /// Opens a bounded distinct [`OwnerFold`] whose `schedule` is colocated by full group key
+    /// (`pair_desc.route_words <= distinct.group_words`) for direct Round-1-to-result reduction.
     /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if `plan` is invalid, lacks a distinct
-    /// descriptor with group-only routing, any scheduled partition exceeds
-    /// `1 << pbits`, `cancel` is triggered, or region initialization fails.
+    /// Returns [`DataFusionError`] if `plan` lacks a colocated distinct descriptor, a partition
+    /// exceeds `1 << pbits`, `cancel` fired, or region init fails.
     pub(crate) fn try_open_group_colocated(
         plan: OwnerPlan,
         region: OwnerRegion,
@@ -318,14 +303,9 @@ impl<'a> OwnerFold<'a> {
         Self::try_open_with(plan, region, schedule, round2_spill, false, true, cancel)
     }
 
-    /// Shared internal constructor binding `schedule` and `round2_spill` with
-    /// fixed cursor state only. Takes an already-built [`CancelFlag`] so
-    /// recovery attempts over one query share a single cancellation watcher.
-    ///
+    /// Shared constructor binding `schedule`, `round2_spill`, and a reused [`CancelFlag`].
     /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if `plan` is invalid, `cancel` is triggered,
-    /// or initializing round-2 / dense structures inside `region` fails.
+    /// Returns [`DataFusionError`] if `plan` is invalid, `cancel` fired, or region init fails.
     fn try_open_with(
         plan: OwnerPlan,
         mut region: OwnerRegion,
@@ -501,22 +481,15 @@ impl<'a> OwnerFold<'a> {
         Ok(())
     }
 
-    /// Folds all blocks of `partition` from `input`, replaying once on under-sized
-    /// estimates and subdividing up to 63 route bits before returning exhaustion.
-    ///
-    /// For two-round plans, `partition` and `input` must match the next entry in
-    /// the caller-owned replay schedule bound at [`Self::try_open_two_round`].
-    /// On a dense out-of-domain key, discards the entire failed dense attempt
-    /// and replays `schedule[..=cursor]` from its original inputs through
-    /// ordinary reduction.
-    ///
+    /// Folds all blocks of `partition` from `input`, replaying once on under-sized estimates and
+    /// subdividing up to 63 route bits before returning exhaustion. For two-round plans, `partition`
+    /// and `input` must match the next entry in the replay schedule bound at
+    /// [`Self::try_open_two_round`]; a dense out-of-domain key discards the dense attempt and
+    /// replays `schedule[..=cursor]` through ordinary reduction.
     /// # Errors
-    ///
-    /// Returns [`DataFusionError::Plan`] if `partition` exceeds `1 << pbits` or
-    /// does not match the bound schedule cursor, [`DataFusionError::Execution`]
-    /// on cancellation or float overflow, and
-    /// [`DataFusionError::ResourcesExhausted`] if scratch capacity, Round-2
-    /// spill availability, or 63-bit route depth is exhausted.
+    /// Returns [`DataFusionError::Plan`] if `partition` exceeds `1 << pbits` or mismatches the
+    /// schedule cursor, [`DataFusionError::Execution`] on cancellation or float overflow, and
+    /// [`DataFusionError::ResourcesExhausted`] on scratch, spill, or 63-bit route exhaustion.
     pub(crate) fn fold_partition(
         &mut self,
         partition: u32,
@@ -563,18 +536,50 @@ impl<'a> OwnerFold<'a> {
             return Ok(());
         }
         let est = input.estimated_records(partition);
-        let rec_bytes = self.plan.fold.record.bytes();
-        let root_g = table_groups(est, self.plan.pbits, rec_bytes);
+        let root_g = self
+            .initial_root_groups(
+                est,
+                table_groups(est, self.plan.pbits, self.plan.fold.record.bytes()),
+            )
+            .inspect_err(|_| self.exec.last_failure = Some(OwnerFailureKind::TableSaturated))?;
         let state = SubState::root(partition, est, root_g);
         let mut target = Round1Target::FinalResult;
-        let _ = self.exec.fold_sub_ordinary(
-            &self.plan,
-            state,
-            &self.plan.fold.record,
-            input,
-            &mut target,
-        )?;
-        Ok(())
+        self.exec
+            .fold_sub_ordinary(
+                &self.plan,
+                state,
+                &self.plan.fold.record,
+                input,
+                &mut target,
+            )
+            .map(|_| ())
+    }
+
+    /// Promotes a clipped one-round ordinary root estimate to `est` when the
+    /// already-admitted region fits a strictly larger table covering `est`.
+    /// # Errors
+    /// Returns [`DataFusionError::ResourcesExhausted`] if table fit is below 2.
+    fn initial_root_groups(&self, est: usize, root_groups: usize) -> DataFusionResult<usize> {
+        let p = &self.plan;
+        if root_groups == est
+            || p.is_two_round()
+            || p.table_cap_override.is_some()
+            || self.exec.dense.is_some()
+            || self.exec.round2_t1.is_some()
+        {
+            return Ok(root_groups);
+        }
+        let fit = super::distinct::round1_table_fit(
+            false,
+            self.exec.region.layout().table_bytes(),
+            p.fold.record.words(),
+            p.fold.accumulator.words(),
+            0,
+            0,
+        );
+        let (base, full) = (table_cap_for(root_groups, fit)?, table_cap_for(est, fit)?);
+        let fits = full > base && fill_threshold(full) >= est && est >= fill_threshold(base);
+        Ok(if fits { est } else { root_groups })
     }
 
     /// Finalizes two-round distinct (draining dense/round2 through Round 2)
@@ -589,14 +594,9 @@ impl<'a> OwnerFold<'a> {
         self.exec.last_failure
     }
 
-    /// Finishes the owner fold, returning the structured [`OwnerFailureKind`]
-    /// alongside any error so recovery callers can prove constrained-resource
-    /// growth without string matching.
-    ///
+    /// Finishes the owner fold, returning `(DataFusionError, Option<OwnerFailureKind>)` on failure.
     /// # Errors
-    ///
-    /// Returns `(DataFusionError, Option<OwnerFailureKind>)` on cancellation,
-    /// float overflow, or resource exhaustion during Round 2.
+    /// Returns an error on cancellation, float overflow, or Round-2 resource exhaustion.
     pub(crate) fn finish_with_failure(
         mut self,
     ) -> Result<OwnedOutput, (DataFusionError, Option<OwnerFailureKind>)> {

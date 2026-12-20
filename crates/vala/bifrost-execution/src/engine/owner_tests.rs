@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
+use super::recovery_tests::FixedEst;
 use super::*;
 use crate::engine::block_store::BlockStore;
 use crate::engine::distinct::{DistinctArg, RiderInput, emit_distinct_pairs};
@@ -71,20 +72,6 @@ pub(super) fn wide_count_block(count: u64) -> Vec<u64> {
 ///
 /// Panics if region opening, folding, finishing, or output count fails.
 pub(super) fn run_growing_reread_check(pool: &Arc<dyn MemoryPool>) -> usize {
-    struct CountedInput<'a>(&'a InMemoryPartitionInput, Cell<usize>);
-    impl PartitionInput for CountedInput<'_> {
-        fn estimated_records(&self, p: u32) -> usize {
-            self.0.estimated_records(p)
-        }
-        fn visit_partition(
-            &self,
-            p: u32,
-            v: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
-        ) -> DataFusionResult<()> {
-            self.1.set(self.1.get() + 1);
-            self.0.visit_partition(p, v)
-        }
-    }
     let desc = RecordDesc::try_new(1023, 1, &[SlotKind::Count], Some(0), false).expect("desc");
     let mut plan = make_ordinary_plan(4, 250);
     plan.fold = FoldDesc::ordinary(desc);
@@ -94,13 +81,18 @@ pub(super) fn run_growing_reread_check(pool: &Arc<dyn MemoryPool>) -> usize {
     let mut fold = OwnerFold::try_open(plan, region, CancellationToken::new()).expect("fold");
     let mut raw = InMemoryPartitionInput::new(1024);
     raw.push_block(0, wide_count_block(250));
-    let counted = CountedInput(&raw, Cell::new(0));
-    fold.fold_partition(0, &counted).expect("fold");
+    let visits = Cell::new(0);
+    let input = FixedEst {
+        inner: &raw,
+        est: None,
+        visits: Some(&visits),
+    };
+    fold.fold_partition(0, &input).expect("fold");
     assert_eq!(
         unpack_u32_pair(fold.finish().expect("finish").words()[0]).0,
         250
     );
-    counted.1.get()
+    visits.get()
 }
 
 #[test]
@@ -114,28 +106,13 @@ fn fill_threshold_and_single_reread() {
 }
 
 /// Folds `block` in a 64-slot grant-clamped owner and returns observed subdivisions.
-///
 /// # Panics
-///
 /// Panics if region opening, folding, or mutex locking fails.
 pub(super) fn run_sub_branch_check(
     pool: &Arc<dyn MemoryPool>,
     est_override: Option<usize>,
     block: Vec<u64>,
 ) -> Vec<(usize, usize, u8, u8)> {
-    struct FixedEst<'a>(&'a InMemoryPartitionInput, Option<usize>);
-    impl PartitionInput for FixedEst<'_> {
-        fn estimated_records(&self, p: u32) -> usize {
-            self.1.unwrap_or_else(|| self.0.estimated_records(p))
-        }
-        fn visit_partition(
-            &self,
-            p: u32,
-            v: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
-        ) -> DataFusionResult<()> {
-            self.0.visit_partition(p, v)
-        }
-    }
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut plan = make_ordinary_plan(4, 250);
     plan.fold = FoldDesc::ordinary(
@@ -148,8 +125,12 @@ pub(super) fn run_sub_branch_check(
     fold.set_sub_observer(move |est, g, d, rr| seen_c.lock().expect("l").push((est, g, d, rr)));
     let mut raw = InMemoryPartitionInput::new(1024);
     raw.push_block(0, block);
-    fold.fold_partition(0, &FixedEst(&raw, est_override))
-        .expect("fold");
+    let input = FixedEst {
+        inner: &raw,
+        est: est_override,
+        visits: None,
+    };
+    fold.fold_partition(0, &input).expect("fold");
     seen.lock().expect("l").clone()
 }
 
@@ -2464,4 +2445,53 @@ fn poisoned_region_dense_domain_miss_replays_through_round2_spill() {
     assert!(seen.contains(&20_000));
     drop(spill);
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Promotes a clipped one-round root when the region fits `est` (0 rereads)
+/// and keeps clipping when `est` exceeds the fit ceiling.
+/// # Panics
+/// Panics if root sizing, reread behavior, or output counts diverge.
+#[test]
+fn initial_root_groups_promotes_within_fit_and_keeps_clip_when_tight() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let mut raw = InMemoryPartitionInput::new(2);
+    raw.push_block(0, (0_u64..120_000).flat_map(|k| [k, 1]).collect());
+    for (est, want_visits, want) in [
+        (120_000, 1, vec![(120_000, 120_000, 0, 0)]),
+        (
+            240_000,
+            2,
+            vec![(240_000, 65_536, 0, 0), (240_000, 240_000, 0, 1)],
+        ),
+    ] {
+        let plan = make_ordinary_plan(4, 120_000);
+        let reg = OwnerRegion::try_open(TrackedReservation::new("ir", &pool), 12 << 20, &plan)
+            .expect("open");
+        let mut fold = OwnerFold::try_open(plan, reg, CancellationToken::new()).expect("fold");
+        let admitted = fold.region_mut().reserved_bytes();
+        let visits = Cell::new(0);
+        let input = FixedEst {
+            inner: &raw,
+            est: Some(est),
+            visits: Some(&visits),
+        };
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sc = Arc::clone(&seen);
+        fold.set_sub_observer(move |e, g, d, r| sc.lock().expect("lock").push((e, g, d, r)));
+        fold.fold_partition(0, &input).expect("fold");
+        assert_eq!(
+            (fold.region_mut().reserved_bytes(), visits.get()),
+            (admitted, want_visits)
+        );
+        assert_eq!(*seen.lock().expect("lock"), want);
+        let mut recs = decode_runs_u64(fold.finish().expect("fin").words(), 2);
+        recs.sort_unstable_by_key(|r| r[0]);
+        assert!(
+            recs.len() == 120_000
+                && recs
+                    .iter()
+                    .enumerate()
+                    .all(|(k, r)| r[0] == k as u64 && r[1] == 1)
+        );
+    }
 }

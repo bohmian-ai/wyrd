@@ -1469,6 +1469,9 @@ fn fused_adds_probe_matches_scalar_across_ring_lengths_and_collisions() -> DataF
             PROBE_RING_LEN - 1,
             PROBE_RING_LEN,
             PROBE_RING_LEN + 1,
+            31,
+            32,
+            33,
             49,
         ] {
             let n = n as u64;

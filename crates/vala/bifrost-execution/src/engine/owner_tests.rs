@@ -24,7 +24,8 @@ use crate::storage::dictionary::key::KeyHash;
 /// body storage.
 const REGION_ALLOCS: usize = 2;
 
-fn make_ordinary_plan(pbits: u8, groups: usize) -> OwnerPlan {
+/// Builds a default one-round signed-int `COUNT` owner plan for tests.
+pub(super) fn make_ordinary_plan(pbits: u8, groups: usize) -> OwnerPlan {
     let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
     OwnerPlan {
         fold: FoldDesc::ordinary(desc),
@@ -53,52 +54,71 @@ fn decode_runs_u64(words: &[u64], rw: usize) -> Vec<Vec<u64>> {
     out
 }
 
-#[test]
-fn fill_threshold_and_single_reread() {
-    struct CountedInput<'a>(&'a InMemoryPartitionInput, Cell<usize>);
-    impl PartitionInput for CountedInput<'_> {
-        fn estimated_records(&self, partition: u32) -> usize {
-            self.0.estimated_records(partition)
-        }
-        fn visit_partition(
-            &self,
-            partition: u32,
-            visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
-        ) -> DataFusionResult<()> {
-            self.1.set(self.1.get() + 1);
-            self.0.visit_partition(partition, visitor)
-        }
-    }
-
-    assert_eq!(fill_threshold(2), 1);
-    assert_eq!(fill_threshold(8), 7);
-    assert_eq!(fill_threshold(64), 56);
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-    let desc = RecordDesc::try_new(1023, 1, &[SlotKind::Count], Some(0), false).expect("desc");
-    let rw = desc.words();
-    let mut plan = make_ordinary_plan(4, 250);
-    plan.fold = FoldDesc::ordinary(desc);
-    plan.table_cap_override = Some(TABLE_HDR_BYTES + 1024 * 8192);
-    let region = OwnerRegion::try_open(TrackedReservation::new("reread", &pool), 12 << 20, &plan)
-        .expect("open");
-    let mut fold = OwnerFold::try_open(plan, region, CancellationToken::new()).expect("fold");
-    let mut block = Vec::with_capacity(250 * rw);
-    for k in 0..250_u64 {
+/// Builds `count` distinct 1024-word count records for owner replay tests.
+pub(super) fn wide_count_block(count: u64) -> Vec<u64> {
+    let mut block = Vec::with_capacity(usize::try_from(count).expect("count") * 1024);
+    for k in 0..count {
         block.push(k);
         block.extend(std::iter::repeat_n(0_u64, 1022));
         block.push(1);
     }
-    let mut raw = InMemoryPartitionInput::new(rw);
-    raw.push_block(0, block);
-    let counted = CountedInput(&raw, Cell::new(0));
-    fold.fold_partition(0, &counted).expect("fold");
-    assert_eq!(counted.1.get(), 2);
-    let out = fold.finish().expect("finish");
-    assert_eq!(unpack_u32_pair(out.words()[0]).0, 250);
+    block
 }
 
-fn run_sub_branch_check(
+/// Runs the 250-group growing-reread fixture, returning partition visit count.
+///
+/// # Panics
+///
+/// Panics if region opening, folding, finishing, or output count fails.
+pub(super) fn run_growing_reread_check(pool: &Arc<dyn MemoryPool>) -> usize {
+    struct CountedInput<'a>(&'a InMemoryPartitionInput, Cell<usize>);
+    impl PartitionInput for CountedInput<'_> {
+        fn estimated_records(&self, p: u32) -> usize {
+            self.0.estimated_records(p)
+        }
+        fn visit_partition(
+            &self,
+            p: u32,
+            v: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+        ) -> DataFusionResult<()> {
+            self.1.set(self.1.get() + 1);
+            self.0.visit_partition(p, v)
+        }
+    }
+    let desc = RecordDesc::try_new(1023, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+    let mut plan = make_ordinary_plan(4, 250);
+    plan.fold = FoldDesc::ordinary(desc);
+    plan.table_cap_override = Some(TABLE_HDR_BYTES + 1024 * 8192);
+    let region = OwnerRegion::try_open(TrackedReservation::new("reread", pool), 12 << 20, &plan)
+        .expect("open");
+    let mut fold = OwnerFold::try_open(plan, region, CancellationToken::new()).expect("fold");
+    let mut raw = InMemoryPartitionInput::new(1024);
+    raw.push_block(0, wide_count_block(250));
+    let counted = CountedInput(&raw, Cell::new(0));
+    fold.fold_partition(0, &counted).expect("fold");
+    assert_eq!(
+        unpack_u32_pair(fold.finish().expect("finish").words()[0]).0,
+        250
+    );
+    counted.1.get()
+}
+
+#[test]
+fn fill_threshold_and_single_reread() {
+    assert_eq!(
+        (fill_threshold(2), fill_threshold(8), fill_threshold(64)),
+        (1, 7, 56)
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    assert_eq!(run_growing_reread_check(&pool), 2);
+}
+
+/// Folds `block` in a 64-slot grant-clamped owner and returns observed subdivisions.
+///
+/// # Panics
+///
+/// Panics if region opening, folding, or mutex locking fails.
+pub(super) fn run_sub_branch_check(
     pool: &Arc<dyn MemoryPool>,
     est_override: Option<usize>,
     block: Vec<u64>,

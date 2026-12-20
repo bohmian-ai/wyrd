@@ -325,19 +325,7 @@ fn group_colocated_nullable_avg_domain_miss_recovers() {
 #[test]
 fn fold_one_round_with_recovery_reusing_avoids_reinit_and_grows() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
-    let plan = OwnerPlan {
-        fold: FoldDesc::ordinary(desc),
-        group_key: GroupKeyKind::SignedInt,
-        groups: 64,
-        rows: None,
-        pbits: 3,
-        result: ResultForm::Runs,
-        dense: None,
-        owners: 1,
-        table_cap_override: None,
-        key_cmp: None,
-    };
+    let plan = super::tests::make_ordinary_plan(3, 64);
     let mut input = InMemoryPartitionInput::new(2);
     input.push_block(0, (0..20_u64).flat_map(|k| [k, 1]).collect());
     input.push_block(1, (100..600_u64).flat_map(|k| [k, 2]).collect());
@@ -383,19 +371,7 @@ fn fold_one_round_with_recovery_reusing_avoids_reinit_and_grows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_flag_aborts_owner_probe_in_tokio_runtime() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
-    let plan = OwnerPlan {
-        fold: FoldDesc::ordinary(desc),
-        group_key: GroupKeyKind::SignedInt,
-        groups: 64,
-        rows: None,
-        pbits: 3,
-        result: ResultForm::Runs,
-        dense: None,
-        owners: 1,
-        table_cap_override: None,
-        key_cmp: None,
-    };
+    let plan = super::tests::make_ordinary_plan(3, 64);
     let cancel = CancellationToken::new();
     let region = OwnerRegion::try_open(TrackedReservation::new("cflag", &pool), 256 << 10, &plan)
         .expect("open");
@@ -901,4 +877,305 @@ async fn split_recovery_shares_one_flag_and_sees_unyielded_cancel() -> DataFusio
     assert!(matches!(err, Err(DataFusionError::Execution(_))));
     assert_eq!(pool.reserved(), 0);
     Ok(())
+}
+
+/// Captured diagnostic event `(event_name, string_fields, numeric_fields)`.
+pub(crate) type WorkDiagEvent = (String, BTreeMap<String, String>, BTreeMap<String, u64>);
+
+/// Captured diagnostic events emitted to `bifrost_execution::work_diag`.
+#[derive(Clone, Default)]
+struct WorkDiagCapture(
+    Arc<std::sync::Mutex<Vec<WorkDiagEvent>>>,
+    Arc<std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, Vec<u64>>>>,
+);
+
+impl tracing::Subscriber for WorkDiagCapture {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        meta.is_span() || meta.target() == "bifrost_execution::work_diag"
+    }
+    fn new_span(&self, attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        struct IdVis<'a>(&'a mut u64);
+        impl tracing::field::Visit for IdVis<'_> {
+            fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
+                if f.name() == "req" {
+                    *self.0 = v;
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut req = 0_u64;
+        attrs.record(&mut IdVis(&mut req));
+        tracing::span::Id::from_u64(req.max(1))
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Vis {
+            name: String,
+            strs: BTreeMap<String, String>,
+            nums: BTreeMap<String, u64>,
+        }
+        impl tracing::field::Visit for Vis {
+            fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
+                self.nums.insert(f.name().to_owned(), v);
+            }
+            fn record_i64(&mut self, f: &tracing::field::Field, v: i64) {
+                if let Ok(u) = u64::try_from(v) {
+                    self.nums.insert(f.name().to_owned(), u);
+                }
+            }
+            fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+                if f.name() == "event" {
+                    self.name = v.to_owned();
+                } else {
+                    self.strs.insert(f.name().to_owned(), v.to_owned());
+                }
+            }
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+        }
+        let mut vis = Vis {
+            name: String::new(),
+            strs: BTreeMap::new(),
+            nums: BTreeMap::new(),
+        };
+        event.record(&mut vis);
+        if let Some(&id) = self
+            .1
+            .lock()
+            .expect("span lock")
+            .get(&std::thread::current().id())
+            .and_then(|s| s.last())
+        {
+            vis.nums.insert("span_req".to_owned(), id);
+        }
+        self.0
+            .lock()
+            .expect("capture lock")
+            .push((vis.name, vis.strs, vis.nums));
+    }
+    fn enter(&self, id: &tracing::span::Id) {
+        self.1
+            .lock()
+            .expect("span lock")
+            .entry(std::thread::current().id())
+            .or_default()
+            .push(id.into_u64());
+    }
+    fn exit(&self, _: &tracing::span::Id) {
+        if let Some(s) = self
+            .1
+            .lock()
+            .expect("span lock")
+            .get_mut(&std::thread::current().id())
+        {
+            let _ = s.pop();
+        }
+    }
+}
+
+/// Runs `f` with a thread-local subscriber capturing `bifrost_execution::work_diag` events.
+///
+/// # Panics
+///
+/// Panics if the capture mutex is poisoned.
+pub(crate) fn capture_work_diag<R>(f: impl FnOnce() -> R) -> (R, Vec<WorkDiagEvent>) {
+    let cap = WorkDiagCapture::default();
+    let res = tracing::subscriber::with_default(cap.clone(), f);
+    let events = cap.0.lock().expect("capture lock").clone();
+    (res, events)
+}
+
+/// Verifies mode isolation, growing reread (`unchanged_cap_rereads == 0`), grant-clamped
+/// saturation (`unchanged_cap_rereads == 1`), borrowed reuse (`outcome == "ok"`), and
+/// failure/cancellation attribution with zero retained charge.
+///
+/// # Panics
+///
+/// Panics if mode isolation, event counts, outcomes, or reread counters diverge.
+#[test]
+fn owner_diagnostics_mode_isolation_and_saturation_attribution() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let off = crate::diagnostics::lock_work_diagnostics_off_for_test();
+    let (visits, off_ev) = capture_work_diag(|| super::tests::run_growing_reread_check(&pool));
+    drop(off);
+    assert_eq!(visits, 2);
+    assert!(off_ev.is_empty(), "disabled emitted: {off_ev:?}");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("rt");
+    let _on = rt.block_on(crate::diagnostics::enable_work_diagnostics_for_test());
+    let (visits, grow_ev) = capture_work_diag(|| super::tests::run_growing_reread_check(&pool));
+    assert_eq!((visits, grow_ev.len()), (2, 1));
+    assert_eq!(
+        (
+            grow_ev[0].1["outcome"].as_str(),
+            grow_ev[0].1["failure"].as_str()
+        ),
+        ("ok", "none")
+    );
+    let g = &grow_ev[0].2;
+    assert_eq!(
+        (
+            g["root_visits"],
+            g["rereads"],
+            g["unchanged_cap_rereads"],
+            g["saturated_visits"],
+            g["reread_words"],
+            g["input_words"]
+        ),
+        (1, 1, 0, 1, 256_000, 512_000)
+    );
+
+    let (_, clamp_ev) = capture_work_diag(|| {
+        super::tests::run_sub_branch_check(&pool, Some(250), super::tests::wide_count_block(120))
+    });
+    assert_eq!(clamp_ev.len(), 1);
+    let c = &clamp_ev[0].2;
+    assert_eq!(
+        (
+            c["root_visits"],
+            c["rereads"],
+            c["unchanged_cap_rereads"],
+            c["child_visits"]
+        ),
+        (1, 1, 1, 8)
+    );
+    assert_eq!(
+        (c["reread_words"], c["child_words"], c["maximum_depth"]),
+        (122_880, 983_040, 1)
+    );
+
+    let plan = super::tests::make_ordinary_plan(3, 64);
+    let mut raw = InMemoryPartitionInput::new(2);
+    raw.push_block(0, (0..16_u64).flat_map(|k| [k, 1]).collect());
+    let mut reusable = None;
+    let ((), reuse_ev) = capture_work_diag(|| {
+        fold_one_round_with_recovery_reusing(
+            "reuse",
+            &plan,
+            &raw,
+            &[0],
+            (&pool, &CancellationToken::new()),
+            &mut reusable,
+            |_| Ok(()),
+        )
+        .expect("reuse");
+    });
+    drop(reusable);
+    assert_eq!(reuse_ev.len(), 1);
+    assert_eq!(
+        (
+            reuse_ev[0].1["outcome"].as_str(),
+            reuse_ev[0].2["input_words"]
+        ),
+        ("ok", 32)
+    );
+
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(300 << 10));
+    let ((), fail_ev) = capture_work_diag(|| {
+        let p = super::tests::make_ordinary_plan(3, 8);
+        let reg = OwnerRegion::try_open(TrackedReservation::new("post", &tight), 256 << 10, &p)
+            .expect("open");
+        let mut f = OwnerFold::try_open(p, reg, CancellationToken::new()).expect("fold");
+        let mut big = InMemoryPartitionInput::new(2);
+        big.push_block(0, (0..10_000_u64).flat_map(|i| [i, 1]).collect());
+        assert!(matches!(
+            f.fold_partition(0, &big),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+    });
+    assert_eq!(fail_ev.len(), 1);
+    assert_eq!(
+        (
+            fail_ev[0].1["outcome"].as_str(),
+            fail_ev[0].1["failure"].as_str()
+        ),
+        ("error", "result_exhausted")
+    );
+
+    assert_owner_lifecycle_and_dense_diag(&pool, &raw);
+    assert_eq!((pool.reserved(), tight.reserved()), (0, 0));
+}
+
+/// Asserts pre-partition cancellation (`outcome = "error"`), recycled completion
+/// (`outcome = "ok"`), and dense `probe_ops` attribution with diagnostics enabled.
+fn assert_owner_lifecycle_and_dense_diag(pool: &Arc<dyn MemoryPool>, raw: &InMemoryPartitionInput) {
+    // Pre-partition cancellation emits outcome = "error", never "dropped".
+    let ((), cancel_ev) = capture_work_diag(|| {
+        let p = super::tests::make_ordinary_plan(3, 8);
+        let reg = OwnerRegion::try_open(TrackedReservation::new("pre", pool), 256 << 10, &p)
+            .expect("open");
+        let tok = CancellationToken::new();
+        tok.cancel();
+        let mut f = OwnerFold::try_open(p, reg, CancellationToken::new()).expect("fold");
+        f.exec.cancel = CancelFlag::new(tok);
+        assert!(matches!(
+            f.fold_partition(0, raw),
+            Err(DataFusionError::Execution(_))
+        ));
+    });
+    assert_eq!(
+        (
+            cancel_ev.len(),
+            cancel_ev[0].1["outcome"].as_str(),
+            cancel_ev[0].1["failure"].as_str()
+        ),
+        (1, "error", "none")
+    );
+
+    // Recycled completion (finish_recycling) emits outcome = "ok" with exact input_words.
+    let ((), recyc_ev) = capture_work_diag(|| {
+        let mut p = super::tests::make_ordinary_plan(3, 16);
+        p.result = ResultForm::CountTopK {
+            k: 4,
+            count_slot: 0,
+        };
+        let reg = OwnerRegion::try_open(TrackedReservation::new("rcy", pool), 256 << 10, &p)
+            .expect("open");
+        let mut f = OwnerFold::try_open(p, reg, CancellationToken::new()).expect("fold");
+        f.fold_partition(0, raw).expect("fold");
+        let (_out, _kept) = f.finish_recycling("rcy", pool).expect("recycle");
+    });
+    assert_eq!(
+        (
+            recyc_ev.len(),
+            recyc_ev[0].1["outcome"].as_str(),
+            recyc_ev[0].2["input_words"]
+        ),
+        (1, "ok", 32)
+    );
+
+    // Dense fold records exact probe_ops (collisions + unique inserts).
+    let ((), dense_ev) = capture_work_diag(|| {
+        let mut p = super::tests::make_distinct_sum_plan(3, 16, ResultForm::Runs);
+        p.rows = Some(100);
+        p.dense = Some(DensePlan {
+            lo: 10,
+            span: 4,
+            rider_entries: 1,
+        });
+        let reg =
+            OwnerRegion::try_open(TrackedReservation::new("dn", pool), 4 << 20, &p).expect("open");
+        let mut din = InMemoryPartitionInput::new(4);
+        din.push_block(0, vec![10, 1, 5, 1, 10, 1, 5, 1, 12, 9, 3, 1, 10, 1, 5, 1]);
+        let sched = [PartitionEntry {
+            partition: 0,
+            input: &din,
+        }];
+        let mut f = OwnerFold::try_open_two_round(p, reg, &sched, None, CancellationToken::new())
+            .expect("open");
+        f.fold_partition(0, &din).expect("dense fold");
+        let _ = f.finish().expect("finish");
+    });
+    assert_eq!(dense_ev.len(), 1);
+    assert_eq!(
+        (
+            dense_ev[0].1["outcome"].as_str(),
+            dense_ev[0].2["input_words"],
+            dense_ev[0].2["dense_domain_replays"],
+            dense_ev[0].2["probe_ops"]
+        ),
+        ("ok", 24, 0, 6)
+    );
 }

@@ -2461,3 +2461,40 @@ fn q28_capped_sparse_mapping_promotes_on_reuse_of_prepared_codes() {
     drop(cache);
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Verifies 2x4 dispatch, `front_light_summary`, mode isolation, concurrent spans, parity, and `COUNT(url)` exclusion.
+///
+/// # Panics
+///
+/// Panics if mode isolation, dispatch attribution, span correlation, or parity fails.
+#[test]
+fn compact_route_diagnostics_and_mode_isolation() {
+    use crate::engine::owner::recovery_tests::capture_work_diag;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    let (store, fgs, schema, session, exp, _) = rt.block_on(build_q34_q13_vortex_fixture());
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let env = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool)).build_arc().expect("env");
+    env.register_object_store(ObjectStoreUrl::parse("memory://test/").expect("url").as_ref(), store);
+    let ctx = SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), env);
+    let off = crate::diagnostics::lock_work_diagnostics_off_for_test();
+    assert!(capture_work_diag(|| rt.block_on(verify_q34_constant_projection_top_k(&schema, fgs.clone(), &session, &ctx, exp.clone()))).1.is_empty());
+    drop(off);
+    let _on = rt.block_on(crate::diagnostics::enable_work_diagnostics_for_test());
+    let c2x4 = |ev: &[crate::engine::owner::recovery_tests::WorkDiagEvent]| ev.iter().filter(|(n, _, f)| n == "compact_kernel_dispatch" && f.get("record_words") == Some(&4) && f.get("records").copied().unwrap_or(0) > 0).count();
+    let ((p1, p2), evs) = capture_work_diag(|| rt.block_on(async {
+        use tracing::Instrument as _;
+        let run = |id| collect(Arc::new(make_exec(&schema, fgs.clone(), &session, AggregateOutputMode::Single, None)), ctx.task_ctx()).instrument(tracing::info_span!("req", req = id));
+        tokio::join!(run(42_u64), run(43_u64))
+    }));
+    assert_eq!((batches_to_map(&p1.expect("p1")), batches_to_map(&p2.expect("p2"))), (exp.clone(), exp.clone()));
+    for id in [42_u64, 43_u64] {
+        let fl: Vec<_> = evs.iter().filter(|(n, _, f)| n == "front_light_summary" && f.get("span_req") == Some(&id)).collect();
+        assert_eq!((fl.len(), fl[0].2["fallback_calls"], fl[0].2["fallback_ns"]), (1, 0, 0));
+    }
+    assert!(c2x4(&evs) >= 2 && evs.iter().filter(|(n, _, _)| n == "owner_work_summary").count() >= 2);
+    let q34_ev = capture_work_diag(|| rt.block_on(verify_q34_constant_projection_top_k(&schema, fgs.clone(), &session, &ctx, exp))).1;
+    let mut cn_spec = make_spec(&schema, fgs, &session, AggregateOutputMode::Single);
+    cn_spec.aggs = vec![DictGroupAggKind::CountSameCol];
+    let cn_ev = capture_work_diag(|| rt.block_on(collect(Arc::new(FusedDictGroupExec::from_spec(cn_spec)), ctx.task_ctx())).expect("cn")).1;
+    assert_eq!((c2x4(&q34_ev) > 0, q34_ev.iter().any(|(n, _, _)| n == "front_light_summary"), c2x4(&cn_ev), pool.reserved()), (true, true, 0, 0));
+}

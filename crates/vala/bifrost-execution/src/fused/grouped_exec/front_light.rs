@@ -108,11 +108,28 @@ impl FoldSlots {
     }
 }
 
+/// Diagnostic counters for `push_arrow_fallback`, scoped per single-key scan worker.
+#[derive(Default, Clone, Copy)]
+struct FallbackDiag { calls: u64, elapsed_ns: u64 }
+tokio::task_local! { static FALLBACK_DIAG: std::cell::Cell<FallbackDiag>; }
+
+impl FallbackDiag {
+    /// Emits the single numeric completion summary for `execute_front_light_count_group`.
+    fn emit_summary(self, scan_ns: u64, merge_ns: u64, finalize_ns: u64) {
+        tracing::info!(
+            target: "bifrost_execution::work_diag", event = "front_light_summary",
+            scan_ns, merge_ns, finalize_ns,
+            fallback_calls = self.calls, fallback_ns = self.elapsed_ns,
+        );
+    }
+}
+
 /// Worker-local output returned from [`run_front_light_scan_worker`].
 struct FrontLightWorkerOutput {
     store: WorkerPartitions,
     parts: WorkerParts<WorkerPartEntry>,
     null_rows: u64,
+    fallback_diag: Option<FallbackDiag>,
 }
 
 /// Mutable state owned exclusively by one scan worker task.
@@ -994,7 +1011,13 @@ impl FrontLightWorkerState<'_> {
         if len == 0 {
             return Ok(());
         }
-        if let Some(diag) = self.shared.work_diag.as_ref() {
+        let fb_t0 = if crate::diagnostics::work_diagnostics_enabled() {
+            FALLBACK_DIAG.try_with(|_| std::time::Instant::now()).ok()
+        } else {
+            None
+        };
+        let res = (|| -> DataFusionResult<()> {
+            if let Some(diag) = self.shared.work_diag.as_ref() {
             diag.full_string_fallback_rows.add(len);
         }
         let source = if cols.len() == 1 {
@@ -1051,6 +1074,15 @@ impl FrontLightWorkerState<'_> {
             push_engine_row_rec(&self.shared.layout, &row_rec, &mut self.t1, &mut self.store)?;
         }
         Ok(())
+        })();
+        if let Some(t0) = fb_t0 {
+            let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let _ = FALLBACK_DIAG.try_with(|c| c.set(FallbackDiag {
+                calls: c.get().calls.saturating_add(1),
+                elapsed_ns: c.get().elapsed_ns.saturating_add(ns),
+            }));
+        }
+        res
     }
 }
 
@@ -1354,6 +1386,11 @@ async fn run_front_light_scan_worker(
         store: WorkerPartitions::retain(store, storage, state, &shared.layout.desc, &cancel)?,
         parts: (local_parts, part_charge),
         null_rows,
+        fallback_diag: if crate::diagnostics::work_diagnostics_enabled() {
+            FALLBACK_DIAG.try_with(std::cell::Cell::get).ok()
+        } else {
+            None
+        },
     })
 }
 
@@ -2038,6 +2075,7 @@ async fn join_front_light_scan_workers(
     mut scan_join: JoinSet<DataFusionResult<FrontLightWorkerOutput>>,
     exec_cancel: &CancellationToken,
     worker_count: usize,
+    mut fallback_diag: Option<&mut FallbackDiag>,
 ) -> DataFusionResult<(
     Vec<WorkerPartitions>,
     Vec<WorkerParts<WorkerPartEntry>>,
@@ -2055,6 +2093,10 @@ async fn join_front_light_scan_workers(
             stores.push(out.store);
             all_parts.push(out.parts);
             null_rows = null_rows.saturating_add(out.null_rows);
+            if let (Some(dst), Some(src)) = (fallback_diag.as_deref_mut(), out.fallback_diag) {
+                dst.calls = dst.calls.saturating_add(src.calls);
+                dst.elapsed_ns = dst.elapsed_ns.saturating_add(src.elapsed_ns);
+            }
             Ok(())
         },
     )
@@ -2073,9 +2115,17 @@ async fn run_engine_merge_phase(
     exec_cancel: &CancellationToken,
 ) -> DataFusionResult<MergeWorkerOut<EngineCandidateRow>> {
     let mut merge_join = JoinSet::new();
+    let span = crate::diagnostics::work_diagnostics_enabled().then(tracing::Span::current);
     for m_idx in 0..merge_workers {
-        let s = Arc::clone(&merge_shared);
-        merge_join.spawn(async move { run_engine_merge_worker(m_idx, s) });
+        let (s, sp) = (Arc::clone(&merge_shared), span.clone());
+        merge_join.spawn(async move {
+            if let Some(sp) = sp {
+                let _g = sp.enter();
+                run_engine_merge_worker(m_idx, s)
+            } else {
+                run_engine_merge_worker(m_idx, s)
+            }
+        });
     }
     let mut merged = MergeWorkerOut::new("FusedDictGroupExec[engine_candidates]", &merge_shared.pool);
     collect_engine_join(
@@ -2138,7 +2188,7 @@ async fn launch_front_light_workers(
     object_store: &Arc<dyn ObjectStore>,
     target_partitions: usize,
     scan_cancel: &CancellationToken,
-    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    (pool, fallback_diag): (&Arc<dyn datafusion::execution::memory_pool::MemoryPool>, Option<&mut FallbackDiag>),
     #[cfg(test)] spawned_workers: Option<&AtomicUsize>,
 ) -> DataFusionResult<Option<RawFrontLightWorkersOut>> {
     let Some(PreparedFrontLightSeeds {
@@ -2196,10 +2246,17 @@ async fn launch_front_light_workers(
     let next_part_id = Arc::clone(&shared_scan.next_part_id);
     let mut scan_join = JoinSet::new();
     let fold = Arc::new(std::sync::Mutex::new(FoldSlots::new(worker_count)));
+    let span = fallback_diag.is_some().then(tracing::Span::current);
     for (worker_idx, seed) in bundle.seeds {
-        scan_join.spawn(run_front_light_scan_worker(worker_idx, seed, Arc::clone(&shared_scan), Arc::clone(&fold)));
+        let fut = run_front_light_scan_worker(worker_idx, seed, Arc::clone(&shared_scan), Arc::clone(&fold));
+        if let Some(sp) = span.clone() {
+            use tracing::Instrument as _;
+            scan_join.spawn(FALLBACK_DIAG.scope(std::cell::Cell::new(FallbackDiag::default()), fut).instrument(sp));
+        } else {
+            scan_join.spawn(fut);
+        }
     }
-    let (stores, parts, null_rows) = join_front_light_scan_workers(scan_join, scan_cancel, worker_count).await?;
+    let (stores, parts, null_rows) = join_front_light_scan_workers(scan_join, scan_cancel, worker_count, fallback_diag).await?;
     drop((shared_scan, bundle.reservation));
     let total_parts = usize::try_from(next_part_id.load(Ordering::Relaxed)).unwrap_or(0);
     Ok(Some(RawFrontLightWorkersOut { stores, pbits, total_parts, parts, null_rows }))
@@ -2218,7 +2275,7 @@ async fn run_front_light_scan_phase(
     target_partitions: usize,
     exec_cancel: &CancellationToken,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    allow_fp_only: bool,
+    (allow_fp_only, fallback_diag): (bool, Option<&mut FallbackDiag>),
 ) -> DataFusionResult<Option<FrontLightScanPhaseOutput>> {
     let scan_cancel = exec_cancel.child_token();
     let layout = Arc::new(EngineCountLayout::try_new_with_config(
@@ -2248,7 +2305,7 @@ async fn run_front_light_scan_phase(
         object_store,
         target_partitions,
         &scan_cancel,
-        pool,
+        (pool, fallback_diag),
         #[cfg(test)]
         ctx.test_hooks.as_ref().map(|h| h.spawned_workers.as_ref()),
     )
@@ -2300,7 +2357,7 @@ pub(crate) async fn run_multi_key_front_light_scan(
         object_store,
         target_partitions,
         &scan_cancel,
-        pool,
+        (pool, None),
         #[cfg(test)]
         None,
     )
@@ -2317,6 +2374,40 @@ pub(crate) async fn run_multi_key_front_light_scan(
         parts_table: FrontLightPartTable { parts_by_id, _charges: charges },
         groups_est: layout.groups_est,
     }))
+}
+
+/// Appends the null-key group row to `merged` when present and past `HAVING`.
+///
+/// # Errors
+///
+/// Propagates candidate-push, reservation, or output-batch errors.
+fn absorb_front_light_null_group(
+    null_rows: u64,
+    is_top_k: bool,
+    merged: &mut MergeWorkerOut<EngineCandidateRow>,
+    merge_shared: &EngineMergeShared,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<()> {
+    if null_rows == 0
+        || (merge_shared.layout.having_count_agg_offset.is_some()
+            && null_rows < merge_shared.layout.having_min_count)
+    {
+        return Ok(());
+    }
+    let mut null_cand = EngineCandidateRow {
+        is_null: true, count_star: null_rows, count_nonnull: 0, sort_cnt: null_rows,
+        rep: crate::engine::key::CodeRepresentative::from_word(crate::engine::MINCODE_NONE),
+        resolved_bytes: None,
+    };
+    if is_top_k {
+        return merged.candidates.push(null_cand, "front_light null group");
+    }
+    let mut null_res = FusedReservation::new("FusedDictGroupExec[null_batch]", pool);
+    let mut fc_scratch = None;
+    let b = build_engine_output_batch(std::slice::from_mut(&mut null_cand), merge_shared, &mut fc_scratch, &mut null_res, false)?;
+    merged.batches.push(b);
+    merged.batch_res.push(null_res);
+    Ok(())
 }
 
 /// Executes [`FrontLight`] + `T1` + [`BlockStore`] + [`OwnerFold`] end-to-end
@@ -2336,19 +2427,14 @@ async fn execute_front_light_count_group(
     // FrontLight specs are plain non-derived counts, so `true` only admits a
     // key-column emptiness predicate, kept encoded as fingerprints + emptiness.
     let (fc_guard, allow_fp_only) = bind_compact_front_coded_guard(&ctx.spec, true);
-    let Some(scan_out) = run_front_light_scan_phase(
-        ctx,
-        filtered_config,
-        object_store,
-        target_partitions,
-        exec_cancel,
-        pool,
-        allow_fp_only,
-    )
-    .await?
-    else {
+    let diag_on = crate::diagnostics::work_diagnostics_enabled();
+    let (mut fb_diag, scan_t0) = (diag_on.then(FallbackDiag::default), diag_on.then(std::time::Instant::now));
+    let elapsed_ns = |t: Option<std::time::Instant>| t.map_or(0, |s| u64::try_from(s.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    let Some(scan_out) = run_front_light_scan_phase(ctx, filtered_config, object_store, target_partitions, exec_cancel, pool, (allow_fp_only, fb_diag.as_mut())).await? else {
+        if let Some(fb) = fb_diag { fb.emit_summary(elapsed_ns(scan_t0), 0, 0); }
         return Ok(RetainedBatches::empty(Arc::clone(&ctx.spec.output_schema)));
     };
+    let scan_ns = elapsed_ns(scan_t0);
     let FrontLightScanPhaseOutput {
         layout,
         pbits,
@@ -2393,40 +2479,13 @@ async fn execute_front_light_count_group(
         render_metrics,
     });
     let merge_workers = target_partitions.clamp(1, num_parts);
+    let merge_t0 = diag_on.then(std::time::Instant::now);
     let mut merged = run_engine_merge_phase(Arc::clone(&merge_shared), merge_workers, exec_cancel).await?;
-    if null_rows > 0
-        && (merge_shared.layout.having_count_agg_offset.is_none()
-            || null_rows >= merge_shared.layout.having_min_count)
-    {
-        let mut null_cand = EngineCandidateRow {
-            is_null: true,
-            count_star: null_rows,
-            count_nonnull: 0,
-            sort_cnt: null_rows,
-            rep: crate::engine::key::CodeRepresentative::from_word(
-                crate::engine::MINCODE_NONE,
-            ),
-            resolved_bytes: None,
-        };
-        if ctx.top_k.is_some() {
-            merged
-                .candidates
-                .push(null_cand, "front_light null group")?;
-        } else {
-            let mut null_res = FusedReservation::new("FusedDictGroupExec[null_batch]", pool);
-            let mut fc_scratch = None;
-            let b = build_engine_output_batch(
-                std::slice::from_mut(&mut null_cand),
-                &merge_shared,
-                &mut fc_scratch,
-                &mut null_res,
-                false,
-            )?;
-            merged.batches.push(b);
-            merged.batch_res.push(null_res);
-        }
-    }
+    let merge_ns = elapsed_ns(merge_t0);
+    absorb_front_light_null_group(null_rows, ctx.top_k.is_some(), &mut merged, &merge_shared, pool)?;
+    let fin_t0 = diag_on.then(std::time::Instant::now);
     let result = finalize_engine_batches(ctx, merged, &merge_shared, pool)?;
+    if let Some(fb) = fb_diag { fb.emit_summary(scan_ns, merge_ns, elapsed_ns(fin_t0)); }
     drop(fc_guard);
     drop(merge_shared);
     drop((floor_res, part_charges));

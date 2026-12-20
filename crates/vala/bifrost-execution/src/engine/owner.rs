@@ -6,7 +6,15 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[path = "owner_work.rs"]
+mod work;
+#[cfg(test)]
+pub(crate) use work::TABLE_RETRIES;
+pub(crate) use work::fill_threshold;
+use work::{OwnerWork, SubState, floor_pow2, table_cap_for, table_groups};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
@@ -122,37 +130,6 @@ fn validate_schedule_parts(pbits: u8, schedule: &[PartitionEntry<'_>]) -> DataFu
     Ok(())
 }
 
-/// Computes `floor_pow2(x.max(1))`.
-#[inline]
-#[must_use]
-const fn floor_pow2(x: usize) -> usize {
-    if x <= 1 {
-        1
-    } else {
-        1_usize << (usize::BITS - 1 - x.leading_zeros())
-    }
-}
-
-/// Computes root partition group estimate (`min(est, 1 MiB / rec)` below 11 bits).
-#[inline]
-#[must_use]
-const fn table_groups(est: usize, pbits: u8, rec_bytes: usize) -> usize {
-    if pbits >= 11 {
-        est
-    } else {
-        let cap = (1_usize << 20) / if rec_bytes == 0 { 1 } else { rec_bytes };
-        if est < cap { est } else { cap }
-    }
-}
-
-/// Computes `full_at = cap - max(1, cap / 8)`.
-#[inline]
-#[must_use]
-pub(crate) const fn fill_threshold(cap: usize) -> usize {
-    let slack = cap / 8;
-    cap - if slack == 0 { 1 } else { slack }
-}
-
 /// Opens shared [`T1`] over `slices.round2` using `layout.round2_hot_bytes()`
 /// and the owner-calculated `spill_bits(max(groups, 1), acc_bytes).max(3)`.
 ///
@@ -255,6 +232,7 @@ struct OwnerExec<'a> {
     table_dirty_words: usize,
     direct_obs: (usize, usize),
     last_failure: Option<OwnerFailureKind>,
+    work: Option<OwnerWork>,
     #[cfg(test)]
     sort_trip_polls: Option<usize>,
     #[cfg(test)]
@@ -436,6 +414,7 @@ impl<'a> OwnerFold<'a> {
                 table_dirty_words,
                 direct_obs: (0, 0),
                 last_failure: None,
+                work: crate::diagnostics::work_diagnostics_enabled().then(OwnerWork::default),
                 #[cfg(test)]
                 sort_trip_polls: None,
                 #[cfg(test)]
@@ -504,15 +483,20 @@ impl<'a> OwnerFold<'a> {
     /// propagates any folding, flush, overflow, or cancellation error.
     pub(crate) fn fold_scheduled(&mut self) -> DataFusionResult<()> {
         if !self.plan.is_two_round() {
+            self.exec.emit_work(false);
             return Err(DataFusionError::Plan(
                 "fold_scheduled requires a two-round owner plan".to_owned(),
             ));
         }
         while self.exec.schedule_cursor < self.exec.schedule.len() {
-            self.exec.cancel.check_boundary()?;
-            let idx = self.exec.schedule_cursor;
-            self.exec.fold_two_round_entry(&self.plan, idx)?;
-            self.exec.schedule_cursor = idx + 1;
+            if let Err(err) = self.exec.cancel.check_boundary().and_then(|()| {
+                self.exec
+                    .fold_two_round_entry(&self.plan, self.exec.schedule_cursor)
+            }) {
+                self.exec.emit_work(false);
+                return Err(err);
+            }
+            self.exec.schedule_cursor += 1;
         }
         Ok(())
     }
@@ -534,6 +518,19 @@ impl<'a> OwnerFold<'a> {
     /// [`DataFusionError::ResourcesExhausted`] if scratch capacity, Round-2
     /// spill availability, or 63-bit route depth is exhausted.
     pub(crate) fn fold_partition(
+        &mut self,
+        partition: u32,
+        input: &'a impl PartitionInput,
+    ) -> DataFusionResult<()> {
+        let res = self.fold_partition_inner(partition, input);
+        if res.is_err() {
+            self.exec.emit_work(false);
+        }
+        res
+    }
+
+    /// Inner body of [`Self::fold_partition`] routing every error through one emit boundary.
+    fn fold_partition_inner(
         &mut self,
         partition: u32,
         input: &'a impl PartitionInput,
@@ -603,16 +600,19 @@ impl<'a> OwnerFold<'a> {
     pub(crate) fn finish_with_failure(
         mut self,
     ) -> Result<OwnedOutput, (DataFusionError, Option<OwnerFailureKind>)> {
-        if let Err(err) = self.exec.cancel.check_boundary() {
-            return Err((err, self.exec.last_failure));
-        }
-        if self.plan.is_two_round()
-            && let Err(err) = self.exec.finish_two_round(&self.plan)
-        {
-            return Err((err, self.exec.last_failure));
-        }
+        let res = self.exec.cancel.check_boundary().and_then(|()| {
+            if self.plan.is_two_round() {
+                self.exec.finish_two_round(&self.plan)?;
+            }
+            self.finalize_used_words()
+        });
         let failure = self.exec.last_failure;
-        self.finalize_output().map_err(|err| (err, failure))
+        let mut work = self.exec.work.take();
+        let out = res.and_then(|w| self.exec.region.into_output(w));
+        if let Some(w) = work.as_mut() {
+            w.emit(if out.is_ok() { "ok" } else { "error" }, failure);
+        }
+        out.map_err(|err| (err, failure))
     }
 
     /// Finishes the owner fold and returns the [`OwnedOutput`] holding the
@@ -688,34 +688,42 @@ impl<'a> OwnerFold<'a> {
         Ok(used_words)
     }
 
-    fn finalize_output(mut self) -> DataFusionResult<OwnedOutput> {
-        let used_words = self.finalize_used_words()?;
-        self.exec.region.into_output(used_words)
-    }
-
     /// Finalizes output into a compact [`OwnedOutput`] when `CountTopK` results
     /// occupy well under half of `region`, returning the backing [`OwnerRegion`]
     /// for reuse across subsequent partition batches.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, Round-2 completion, sorting, or output errors.
     fn finish_recycling(
         mut self,
         label: &'static str,
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<(OwnedOutput, Option<OwnerRegion>)> {
-        self.exec.cancel.check_boundary()?;
-        if self.plan.is_two_round() {
-            self.exec.finish_two_round(&self.plan)?;
+        let res = self.exec.cancel.check_boundary().and_then(|()| {
+            if self.plan.is_two_round() {
+                self.exec.finish_two_round(&self.plan)?;
+            }
+            self.finalize_used_words()
+        });
+        let failure = self.exec.last_failure;
+        let mut work = self.exec.work.take();
+        let out = res.and_then(|used_words| {
+            if matches!(self.plan.result, ResultForm::CountTopK { .. })
+                && used_words.saturating_mul(4) <= self.exec.region.layout().total_words()
+                && let Ok(compact) = self
+                    .exec
+                    .region
+                    .clone_compact_output_and_keep(used_words, TrackedReservation::new(label, pool))
+            {
+                return Ok((compact, Some(self.exec.region)));
+            }
+            Ok((self.exec.region.into_output(used_words)?, None))
+        });
+        if let Some(w) = work.as_mut() {
+            w.emit(if out.is_ok() { "ok" } else { "error" }, failure);
         }
-        let used_words = self.finalize_used_words()?;
-        if matches!(self.plan.result, ResultForm::CountTopK { .. })
-            && used_words.saturating_mul(4) <= self.exec.region.layout().total_words()
-            && let Ok(compact) = self
-                .exec
-                .region
-                .clone_compact_output_and_keep(used_words, TrackedReservation::new(label, pool))
-        {
-            return Ok((compact, Some(self.exec.region)));
-        }
-        Ok((self.exec.region.into_output(used_words)?, None))
+        out
     }
 }
 
@@ -784,6 +792,13 @@ impl OwnerExec<'_> {
         self.fold_sub_ordinary(plan, state, pair_desc, input, &mut target)
     }
 
+    /// Emits the optional owner diagnostic summary once with authoritative failure state.
+    fn emit_work(&mut self, ok: bool) {
+        if let Some(w) = self.work.as_mut() {
+            w.emit(if ok { "ok" } else { "error" }, self.last_failure);
+        }
+    }
+
     /// Discards the entire failed dense attempt and replays `schedule[..=up_to_idx]`
     /// from its original inputs through ordinary reduction with fresh state.
     ///
@@ -796,6 +811,9 @@ impl OwnerExec<'_> {
         plan: &OwnerPlan,
         up_to_idx: usize,
     ) -> DataFusionResult<()> {
+        if let Some(work) = self.work.as_mut() {
+            work.record_dense_domain_replay();
+        }
         self.domain_missed = true;
         self.dense = None;
         self.round2_flushed = false;
@@ -880,7 +898,7 @@ impl OwnerExec<'_> {
 
         let final_result = matches!(target, Round1Target::FinalResult);
         let (filled, observed_n, table_len, cands) =
-            self.fill_table_from_input(plan, state, cap, desc, input, final_result)?;
+            self.fill_table_from_input(plan, state, (cap, fit), desc, input, final_result)?;
 
         if filled {
             if state.should_reread() {
@@ -937,7 +955,7 @@ impl OwnerExec<'_> {
         &mut self,
         plan: &OwnerPlan,
         state: SubState,
-        cap: usize,
+        (cap, fit): (usize, usize),
         desc: &RecordDesc,
         input: &dyn PartitionInput,
         final_result: bool,
@@ -973,9 +991,29 @@ impl OwnerExec<'_> {
             ops: 0,
             cand: CountCandidates::open(plan.result, desc, &self.header, spare),
         };
-        input.visit_partition(state.partition, &mut |block| probe.visit_block(block))?;
-        let cands = probe.cand.finish(probe.table_len);
-        Ok((probe.filled, probe.observed_n, probe.table_len, cands))
+        let track_work = self.work.is_some();
+        let mut input_words = 0_usize;
+        let visit_res = input.visit_partition(state.partition, &mut |block| {
+            if track_work {
+                input_words = input_words.saturating_add(block.len());
+            }
+            probe.visit_block(block)
+        });
+        let (probe_ops, filled, observed_n, table_len) =
+            (probe.ops, probe.filled, probe.observed_n, probe.table_len);
+        if let Some(w) = self.work.as_mut() {
+            w.record_visit(
+                state,
+                cap,
+                fit,
+                input_words,
+                probe_ops,
+                filled && visit_res.is_ok(),
+            );
+        }
+        visit_res?;
+        let cands = probe.cand.finish(table_len);
+        Ok((filled, observed_n, table_len, cands))
     }
 
     /// Dense identity-fold subdivision loop for Round 1 (`[ri + 1, arg]`).
@@ -1002,7 +1040,7 @@ impl OwnerExec<'_> {
         let used_bits = state.used_bits(plan.pbits);
         let full_at = fill_threshold(cap);
         let (filled, observed_n, outcome) =
-            self.fill_dense_ident_from_input(plan, state, used_bits, cap, full_at, input)?;
+            self.fill_dense_ident_from_input(plan, state, used_bits, (cap, fit), full_at, input)?;
         if outcome == DenseOutcome::InvalidDomain {
             return Ok(DenseOutcome::InvalidDomain);
         }
@@ -1040,7 +1078,7 @@ impl OwnerExec<'_> {
         plan: &OwnerPlan,
         state: SubState,
         used_bits: u32,
-        cap: usize,
+        (cap, fit): (usize, usize),
         full_at: usize,
         input: &dyn PartitionInput,
     ) -> DataFusionResult<(bool, usize, DenseOutcome)> {
@@ -1073,13 +1111,19 @@ impl OwnerExec<'_> {
             used_bits,
             table_len: 0,
             observed_n: 0,
+            ops: 0,
             records: &mut self.header.records,
         };
         let mut filled = false;
         let mut domain_miss = false;
         let mut processed = 0_usize;
+        let track_work = self.work.is_some();
+        let mut input_words = 0_usize;
 
-        input.visit_partition(state.partition, &mut |block| {
+        let visit_res = input.visit_partition(state.partition, &mut |block| {
+            if track_work {
+                input_words = input_words.saturating_add(block.len());
+            }
             let nrecs = block.len() / pair_rw;
             let quiet = DenseAreaMeta::quiet_records(ctx.dense, state.depth, state.reread);
             for (i, rec) in block.chunks_exact(pair_rw).enumerate() {
@@ -1106,8 +1150,19 @@ impl OwnerExec<'_> {
             }
             DenseAreaMeta::advance_stream(ctx.dense, state.depth, nrecs, None);
             Ok(ControlFlow::Continue(()))
-        })?;
-        let observed_n = ctx.observed_n;
+        });
+        let (observed_n, probe_ops) = (ctx.observed_n, ctx.ops);
+        if let Some(w) = self.work.as_mut() {
+            w.record_visit(
+                state,
+                cap,
+                fit,
+                input_words,
+                probe_ops,
+                filled && !domain_miss && visit_res.is_ok(),
+            );
+        }
+        visit_res?;
         if domain_miss {
             return Ok((false, observed_n, DenseOutcome::InvalidDomain));
         }
@@ -1707,7 +1762,9 @@ impl OwnerExec<'_> {
         let dirty_prefix = need_words.min(self.table_dirty_words);
         self.table_dirty_words = self.table_dirty_words.max(need_words);
         self.region.clear_dirty_table(acc_desc, dirty_prefix);
-        let (filled, observed_n, live) = {
+        let track_work = self.work.is_some();
+        let mut input_words = 0_usize;
+        let (visit_res, filled, observed_n, live, probe_ops) = {
             let slices = self.region.split();
             let table = &mut slices.table[..need_words];
 
@@ -1729,25 +1786,51 @@ impl OwnerExec<'_> {
                 ops: 0,
                 cand: CountCandidates::none(),
             };
-            if self.round2_flushed {
+            let visit_res = if self.round2_flushed {
                 let spill = self.round2_spill.as_deref().ok_or_else(|| {
                     DataFusionError::Plan("missing round2 spill store".to_owned())
                 })?;
                 self.cancel.check_boundary()?;
-                spill.visit_partition(state.partition, &mut |block| probe.visit_block(block))?;
+                spill.visit_partition(state.partition, &mut |block| {
+                    if track_work {
+                        input_words = input_words.saturating_add(block.len());
+                    }
+                    probe.visit_block(block)
+                })
             } else {
                 let r2_state = self
                     .round2_t1
                     .ok_or_else(|| DataFusionError::Plan("missing round2 T1 state".to_owned()))?;
                 let view = T1View::from_state(slices.round2, acc_desc, &r2_state)?;
                 let mut poll = CancelPoll::with_flag(&self.cancel, self.cancel_ops);
-                view.visit_partition(state.partition, &mut poll, &mut |block| {
+                let res = view.visit_partition(state.partition, &mut poll, &mut |block| {
+                    if track_work {
+                        input_words = input_words.saturating_add(block.len());
+                    }
                     probe.visit_block(block)
-                })?;
+                });
                 self.cancel_ops = poll.ops();
-            }
-            (probe.filled, probe.observed_n, probe.table_len)
+                res
+            };
+            (
+                visit_res,
+                probe.filled,
+                probe.observed_n,
+                probe.table_len,
+                probe.ops,
+            )
         };
+        if let Some(w) = self.work.as_mut() {
+            w.record_visit(
+                state,
+                cap,
+                fit,
+                input_words,
+                probe_ops,
+                filled && visit_res.is_ok(),
+            );
+        }
+        visit_res?;
 
         if filled {
             if state.should_reread() {
@@ -1793,6 +1876,7 @@ struct DenseIdentProbe<'a> {
     used_bits: u32,
     table_len: usize,
     observed_n: usize,
+    ops: usize,
     records: &'a mut u64,
 }
 
@@ -1843,6 +1927,7 @@ impl DenseIdentProbe<'_> {
             if step > 0 && step.is_multiple_of(CANCEL_POLL_INTERVAL) {
                 self.cancel.check_hot(step)?;
             }
+            self.ops = self.ops.saturating_add(1);
             let off = slot * 2;
             if self.table[off] == 0 {
                 if self.table_len >= self.full_at {
@@ -1880,108 +1965,6 @@ impl DenseIdentProbe<'_> {
         }
         Ok(DenseProbeStep::InsertedOrFolded)
     }
-}
-
-/// Process-wide count of owner saturation retries: a filled table sized
-/// below its estimate (`groups < est`) rereading its partition at the same
-/// depth with `groups = est`. Diagnostics read it to see how often group
-/// estimates undersize owner tables; it never affects a fold.
-pub(crate) static TABLE_RETRIES: AtomicU64 = AtomicU64::new(0);
-
-/// Recursive partition/sub-partition state bundled to keep fold calls concise.
-#[derive(Clone, Copy)]
-struct SubState {
-    partition: u32,
-    depth: u8,
-    reread: u8,
-    sub: u64,
-    est: usize,
-    groups: usize,
-}
-
-impl SubState {
-    /// Creates the root [`SubState`] at `depth = 0`, `reread = 0` for `partition`.
-    const fn root(partition: u32, est: usize, groups: usize) -> Self {
-        Self {
-            partition,
-            depth: 0,
-            reread: 0,
-            sub: 0,
-            est,
-            groups,
-        }
-    }
-
-    /// Returns total consumed route bits (`pbits + 3 * depth`).
-    const fn used_bits(self, pbits: u8) -> u32 {
-        (pbits as u32) + (self.depth as u32) * crate::storage::dictionary::key::SUB_SPLIT_BITS
-    }
-
-    /// Returns total route bits that a child subdivision would consume.
-    const fn next_used_bits(self, pbits: u8) -> u32 {
-        (pbits as u32) + ((self.depth as u32) + 1) * crate::storage::dictionary::key::SUB_SPLIT_BITS
-    }
-
-    /// Returns `true` when a filled table was sized below the estimate
-    /// (`groups < est`), so the node rereads once at the same depth with
-    /// `groups = est` before splitting, even when grant clamping yields the
-    /// same capacity in Round 1 or Round 2. The reread sets `groups = est`,
-    /// so it never retries again.
-    const fn should_reread(self) -> bool {
-        self.groups < self.est
-    }
-
-    /// Promotes `self` into its single same-depth reread (`reread = 1`,
-    /// `groups = est`), counting the retry in [`TABLE_RETRIES`]. Call it only
-    /// when the reread runs.
-    fn into_reread(self) -> Self {
-        TABLE_RETRIES.fetch_add(1, Ordering::Relaxed);
-        Self {
-            reread: 1,
-            groups: self.est,
-            ..self
-        }
-    }
-
-    /// Derives child branch `branch` (`0..8`) using `child_groups = n / 8 + 1`
-    /// and `child_est = max(est / 8 + 1, child_groups)`.
-    const fn child(self, branch: u64, observed_n: usize) -> Self {
-        let child_groups = observed_n / 8 + 1;
-        let est_div = self.est / 8 + 1;
-        let child_est = if est_div > child_groups {
-            est_div
-        } else {
-            child_groups
-        };
-        Self {
-            partition: self.partition,
-            depth: self.depth + 1,
-            reread: 0,
-            sub: (self.sub << 3) | branch,
-            est: child_est,
-            groups: child_groups,
-        }
-    }
-}
-
-/// Computes open-addressed table capacity clamped to `[2, fit]`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if `fit < 2`.
-fn table_cap_for(groups: usize, fit: usize) -> DataFusionResult<usize> {
-    let cap = groups
-        .saturating_mul(2)
-        .checked_next_power_of_two()
-        .unwrap_or(fit)
-        .max(64)
-        .min(fit);
-    if cap < 2 {
-        return Err(DataFusionError::ResourcesExhausted(
-            "owner fold table capacity below 2".to_owned(),
-        ));
-    }
-    Ok(cap)
 }
 
 /// Maximum doubling growth retries during bounded one-round owner recovery.
@@ -2345,6 +2328,10 @@ fn run_recovery_fold_attempt<'a, I: PartitionInput>(
 
 /// Finalizes a successful recovery fold attempt into `output`, recycling the
 /// backing [`OwnerRegion`] when appropriate.
+///
+/// # Errors
+///
+/// Propagates cancellation, Round-2 completion, sorting, or callback errors.
 fn finish_recovery_output<I>(
     ctx: &RecoveryCtx<'_, I>,
     mut fold: OwnerFold<'_>,
@@ -2364,12 +2351,18 @@ fn finish_recovery_output<I>(
             on_output(out)
         }
         RecoveryOutput::Borrowed(on_words) => {
-            fold.exec.cancel.check_boundary()?;
-            if fold.plan.is_two_round() {
-                fold.exec.finish_two_round(&fold.plan)?;
-            }
-            let used_words = fold.finalize_used_words()?;
-            let res = on_words(fold.exec.region.active_words(used_words));
+            let res = fold
+                .exec
+                .cancel
+                .check_boundary()
+                .and_then(|()| {
+                    if fold.plan.is_two_round() {
+                        fold.exec.finish_two_round(&fold.plan)?;
+                    }
+                    fold.finalize_used_words()
+                })
+                .and_then(|used_words| on_words(fold.exec.region.active_words(used_words)));
+            fold.exec.emit_work(res.is_ok());
             if res.is_ok() {
                 *ctx.reusable_region.borrow_mut() = Some(fold.exec.region);
             }
@@ -2497,4 +2490,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "owner_recovery_tests.rs"]
-mod recovery_tests;
+pub(crate) mod recovery_tests;

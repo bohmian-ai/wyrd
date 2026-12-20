@@ -678,179 +678,6 @@ impl T1Writer<'_, '_> {
     ) -> DataFusionResult<()> {
         self.t1.append_with_flush(part, rec, sink, self.cancel)
     }
-
-    /// Writes `recs[*done..]` in order, advancing `done` past each record
-    /// written, exactly as [`Self::push_fixed`] would one by one. The width
-    /// and mode are dispatched per slice, not per record: a width other than
-    /// the writer's takes [`Self::push`]; table-mode chunks of up to
-    /// [`T1_FIXED_BATCH`] records take [`Self::probe_fixed_chunk`] until one
-    /// turns `T1` to bypass (which never reverts); every record left then
-    /// takes [`Self::append_open_fixed`] directly.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] as [`Self::push`] does; `done` then
-    /// indexes the refused record, which is not written.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `*done > recs.len()`.
-    #[cfg(test)]
-    fn push_fixed_batch<const W: usize>(
-        &mut self,
-        recs: &[[u64; W]],
-        done: &mut usize,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        if W != self.rw {
-            for rec in &recs[*done..] {
-                self.push(rec, sink)?;
-                *done += 1;
-            }
-            return Ok(());
-        }
-        while *done < recs.len() && !self.bypass {
-            let end = recs.len().min(*done + T1_FIXED_BATCH);
-            self.probe_fixed_chunk(&recs[*done..end], done, sink)?;
-        }
-        for &rec in &recs[*done..] {
-            self.append_open_fixed(rec, sink)?;
-            *done += 1;
-        }
-        Ok(())
-    }
-
-    /// Table-mode body of [`Self::push_fixed_batch`] for at most
-    /// [`T1_FIXED_BATCH`] `rw`-word records: hashes every key image once with
-    /// the hoisted key and route widths and prefetches its home slot, then
-    /// probes each record with those hashes through [`T1::push_with_hashes`].
-    /// It stops right after a record that turns `T1` to bypass, leaving the
-    /// rest of the chunk to [`Self::push_fixed_batch`]'s bypass loop.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] as [`T1::push_cancellable`] does; `done`
-    /// then indexes the refused record, which is not written.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `recs` holds more than [`T1_FIXED_BATCH`] records or `W` is
-    /// not the record width, whose key words it would overrun.
-    #[cfg(test)]
-    fn probe_fixed_chunk<const W: usize>(
-        &mut self,
-        recs: &[[u64; W]],
-        done: &mut usize,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        let (kw, route_words) = (self.t1.desc.key_words, self.route_words);
-        let mut hashes = [(KeyHash::from_bits(0), KeyHash::from_bits(0)); T1_FIXED_BATCH];
-        for (hash, rec) in hashes[..recs.len()].iter_mut().zip(recs) {
-            *hash = route_and_full(&rec[..kw], route_words);
-            self.t1.prefetch_home(hash.1);
-        }
-        for (&(route, full), rec) in hashes.iter().zip(recs) {
-            let res = self
-                .t1
-                .push_with_hashes(rec, route, full, sink, self.cancel);
-            self.bypass = self.t1.is_bypass();
-            res?;
-            *done += 1;
-            if self.bypass {
-                break;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Records a [`T1FixedBatch`] stages per flush: enough lookahead for each
-/// prefetched table home to land before its probe.
-// ponytail: fixed prefetch distance; tune per host if owner probes still stall.
-const T1_FIXED_BATCH: usize = 16;
-
-/// Up to [`T1_FIXED_BATCH`] `W`-word records staged for one hashed and
-/// prefetched [`T1Writer`] flush, so a tile kernel closing many short runs
-/// pays the width and mode dispatch once per flush and overlaps the table
-/// misses of a whole chunk instead of stalling on each record's probe.
-///
-/// Every record reaches `T1` in staging order exactly as
-/// [`T1Writer::push_fixed`] would deliver it, so `T1`'s adaptive bypass sees
-/// the same inserts and evictions. Staged records are not yet counted by
-/// `T1`: callers [`Self::flush`] before dropping a batch.
-#[cfg(test)]
-pub(crate) struct T1FixedBatch<const W: usize> {
-    /// Staged records; `recs[..len]` are not yet written.
-    recs: [[u64; W]; T1_FIXED_BATCH],
-    /// Staged record count.
-    len: usize,
-}
-
-#[cfg(test)]
-impl<const W: usize> T1FixedBatch<W> {
-    /// Returns an empty batch.
-    #[must_use]
-    pub(crate) const fn new() -> Self {
-        Self {
-            recs: [[0; W]; T1_FIXED_BATCH],
-            len: 0,
-        }
-    }
-
-    /// Stages `rec`, first flushing a full batch through `w`. With nothing
-    /// staged (including right after a flush that turned `w` to bypass) and
-    /// `w` in bypass at width `W`, there is no probe to prefetch for, so
-    /// `rec` is written once straight into its partition's open pool slot
-    /// instead of being copied through the batch.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] as [`Self::flush`] does; a refused `rec`
-    /// is neither staged nor written and may be retried.
-    #[inline]
-    pub(crate) fn push(
-        &mut self,
-        rec: [u64; W],
-        w: &mut T1Writer<'_, '_>,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        #[cfg(test)]
-        {
-            w.t1.fixed_batch_calls += 1;
-        }
-        if self.len == T1_FIXED_BATCH {
-            self.flush(w, sink)?;
-        }
-        if self.len == 0 && w.bypass && W == w.rw {
-            return w.append_open_fixed(rec, sink);
-        }
-        self.recs[self.len] = rec;
-        self.len += 1;
-        Ok(())
-    }
-
-    /// Writes every staged record through `w` in staging order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] as [`T1Writer::push`] does; the refused
-    /// record and every later one stay staged, in order, so a retried flush
-    /// delivers each record exactly once.
-    pub(crate) fn flush(
-        &mut self,
-        w: &mut T1Writer<'_, '_>,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        #[cfg(test)]
-        {
-            w.t1.fixed_batch_calls += 1;
-        }
-        let mut done = 0;
-        let res = w.push_fixed_batch(&self.recs[..self.len], &mut done, sink);
-        self.recs.copy_within(done..self.len, 0);
-        self.len -= done;
-        res
-    }
 }
 
 /// Settles the writer's `pending` records into `T1`'s `buffered` count on
@@ -863,13 +690,6 @@ impl Drop for T1Bypass4Writer<'_, '_> {
 }
 
 impl<'a> T1<'a> {
-    /// Returns test count of `T1FixedBatch::{push, flush}` calls.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn fixed_batch_calls(&self) -> usize {
-        self.fixed_batch_calls
-    }
-
     /// Returns test count of successful [`T1Writer::push_fixed`] calls.
     #[cfg(test)]
     #[must_use]
@@ -1060,8 +880,8 @@ impl<'a> T1<'a> {
     }
 }
 
-/// [`T1FixedBatch`] staging, flush retention, and parity with
-/// [`T1Writer::push_fixed`] across `T1`'s table-to-bypass transition.
+/// Direct [`T1Writer`] bypass refusal/retry and parity across `T1`'s
+/// table-to-bypass transition without staging buffers.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1135,48 +955,45 @@ mod tests {
                 words: Vec::new(),
                 refuse: true,
             };
-            let mut batch = T1FixedBatch::new();
             let mut w = t1.writer(None);
             let err = recs
                 .iter()
-                .position(|&r| batch.push(r, &mut w, &mut sink).is_err());
+                .position(|&r| w.push_fixed(r, &mut sink).is_err());
             let err = err.expect("refusal");
-            assert_eq!((t1.buffered, batch.len), (err as u64, 0), "W={W}");
+            assert_eq!(t1.buffered, err as u64, "W={W}");
             let cancelled = CancellationToken::new();
             cancelled.cancel();
             sink.refuse = false;
-            let res = batch.push(recs[err], &mut t1.writer(Some(&cancelled)), &mut sink);
+            let res = t1.writer(Some(&cancelled)).push_fixed(recs[err], &mut sink);
             assert!(matches!(res, Err(DataFusionError::Execution(_))), "{res:?}");
-            assert_eq!((t1.buffered, batch.len), (err as u64, 0), "W={W}");
+            assert_eq!(t1.buffered, err as u64, "W={W}");
             assert!(sink.words.is_empty());
             let mut w = t1.writer(None);
             for &rec in &recs[err..] {
-                batch.push(rec, &mut w, &mut sink).expect("healed push");
+                w.push_fixed(rec, &mut sink).expect("healed push");
             }
-            batch.flush(&mut w, &mut sink).expect("healed flush");
             t1.flush_and_drain(&mut sink).expect("drain");
-            assert_eq!((t1.buffered, batch.len), (0, 0));
-            assert!(t1.fixed_batch_calls() > 0, "W={W} observes T1FixedBatch");
+            assert_eq!(t1.buffered, 0);
+            assert_eq!(t1.fixed_push_calls(), recs.len(), "W={W}");
             assert_eq!(sink.words, recs.concat(), "W={W}");
         }
         check::<6>();
         check::<7>();
     }
 
-    /// Pushes `recs` through [`T1Writer::push_fixed`] (`batched == false`)
-    /// or a flushed [`T1FixedBatch`] that stages nothing once `T1` bypasses,
-    /// over a fresh table-mode `T1`, returning
-    /// the index of the record that turned `T1` to bypass (scalar only), the
-    /// bypass state, flush count, buffered records, and delivered words.
+    /// Pushes `recs` directly through [`T1Writer::push`] (`mode == 0`),
+    /// [`T1Writer::push_fixed`] (`mode == 1`), or [`T1Writer::push_lifted`]
+    /// (`mode == 2`) over a fresh table-mode `T1`, returning the index of the
+    /// record that turned `T1` to bypass, the `(is_bypass, flushes, buffered)`
+    /// state, `fixed_push_calls`, and delivered words.
     ///
     /// # Panics
     ///
-    /// Panics if `T1` fails to open, a push, flush, or drain fails, or a
-    /// batched record is staged after `T1` turns to bypass.
+    /// Panics if `T1` fails to open or a push or drain fails.
     fn run_table_to_bypass(
         recs: &[[u64; 4]],
-        batched: bool,
-    ) -> (Option<usize>, (bool, u64, u64), Vec<u64>) {
+        mode: u8,
+    ) -> (Option<usize>, (bool, u64, u64), usize, Vec<u64>) {
         let desc = RecordDesc::try_new(3, 1, &[], None, false).expect("desc");
         let plan = T1Plan {
             pinned_partition_bits: Some(3),
@@ -1189,34 +1006,33 @@ mod tests {
             words: Vec::new(),
             refuse: false,
         };
-        let (mut w, mut batch, mut turned) = (t1.writer(None), T1FixedBatch::new(), None);
+        let (mut w, mut turned) = (t1.writer(None), None);
         for (i, &rec) in recs.iter().enumerate() {
-            if batched {
-                batch.push(rec, &mut w, &mut sink).expect("batch push");
-                assert!(!w.bypass || batch.len == 0, "nothing staged in bypass");
-            } else {
-                w.push_fixed(rec, &mut sink).expect("push");
-                turned = turned.or(w.bypass.then_some(i));
+            match mode {
+                0 => w.push(&rec, &mut sink),
+                1 => w.push_fixed(rec, &mut sink),
+                _ => w.push_lifted::<4>(&rec, &mut sink),
             }
+            .expect("push");
+            turned = turned.or(w.bypass.then_some(i));
         }
-        batch.flush(&mut w, &mut sink).expect("flush");
         let state = (t1.is_bypass(), t1.flushes(), t1.buffered);
+        let fixed_calls = t1.fixed_push_calls();
         t1.flush_and_drain(&mut sink).expect("drain");
-        (turned, state, sink.words)
+        (turned, state, fixed_calls, sink.words)
     }
 
-    /// Hot keys whose implicit counts start at `i64::MAX` wrap as they fold
-    /// in table mode, then a unique flood turns `T1` to bypass partway
-    /// through a [`T1_FIXED_BATCH`] chunk with records still trailing it;
-    /// the batched flush delivers exactly the scalar words, mode, flushes,
-    /// and buffered count.
+    /// Direct [`T1Writer`] appends (`push`, `push_fixed`, and `push_lifted`)
+    /// deliver identical words, bypass mode, flushes, and buffered counts
+    /// across table-mode `i64::MAX` count overflow and the adaptive bypass
+    /// transition with trailing bypass records.
     ///
     /// # Panics
     ///
-    /// Panics if the transition lands on a chunk's last record, no count
-    /// wraps, or the batched and scalar runs differ.
+    /// Panics if no transition or count wrap occurs, push counters drift, or
+    /// any direct writer path disagrees with `T1Writer::push`.
     #[test]
-    fn t1_batch_matches_scalar_across_mid_chunk_bypass_and_count_overflow() {
+    fn direct_writer_only_parity_without_fixed_batch() {
         let max = i64::MAX.cast_unsigned();
         let hot = (0..64_u64).map(|i| [i % 4, 1, 2, max]);
         let flood = (0..20_000_u64).map(|i| {
@@ -1224,11 +1040,11 @@ mod tests {
             [k, k.rotate_left(7), k.rotate_left(14), max - i % 3]
         });
         let recs: Vec<[u64; 4]> = hot.chain(flood).collect();
-        let (turned, scalar, words) = run_table_to_bypass(&recs, false);
+        let (turned, scalar, scalar_fixed, words) = run_table_to_bypass(&recs, 0);
         let turned = turned.expect("the unique flood turns T1 to bypass");
-        assert_ne!(turned % T1_FIXED_BATCH, T1_FIXED_BATCH - 1, "mid-chunk");
-        assert!(turned + T1_FIXED_BATCH < recs.len(), "records trail it");
+        assert!(turned + 16 < recs.len(), "records trail it");
         assert!(scalar.0, "T1 ends in bypass");
+        assert_eq!(scalar_fixed, 0, "general push does not count fixed pushes");
         assert!(
             words
                 .as_chunks::<4>()
@@ -1237,9 +1053,16 @@ mod tests {
                 .any(|r| r[1..3] == [1, 2] && r[3] >> 63 == 1),
             "a hot count wraps past i64::MAX"
         );
-        let (_, batched, batched_words) = run_table_to_bypass(&recs, true);
-        assert_eq!(batched, scalar);
-        assert_eq!(batched_words, words);
+        let (fixed_turned, fixed, fixed_calls, fixed_words) = run_table_to_bypass(&recs, 1);
+        assert_eq!(fixed_turned, Some(turned));
+        assert_eq!(fixed, scalar);
+        assert_eq!(fixed_calls, recs.len());
+        assert_eq!(fixed_words, words);
+        let (lifted_turned, lifted, lifted_fixed, lifted_words) = run_table_to_bypass(&recs, 2);
+        assert_eq!(lifted_turned, Some(turned));
+        assert_eq!(lifted, scalar);
+        assert_eq!(lifted_fixed, recs.len());
+        assert_eq!(lifted_words, words);
     }
 
     /// Builds a deterministic `W`-word record with `W - 1` key words (non-routing
@@ -1391,7 +1214,6 @@ mod tests {
         }
         assert!(t1.is_bypass(), "W={W} transitions to bypass");
         assert!(t1.flushes() > 0, "W={W} exhausts pool");
-        assert_eq!(t1.fixed_batch_calls(), 0, "W={W} never stages T1FixedBatch");
         t1.flush_and_drain(&mut store).expect("drain phase A");
         let mut got: BTreeMap<[u64; W], u64> = BTreeMap::new();
         for p in 0..u32::try_from(geo.parts).expect("parts") {

@@ -110,8 +110,6 @@ enum WindowRunRoute {
 pub(crate) struct PairEmitCounters {
     /// Direct `T1Writer::push_fixed` calls: `[grouped_int, rider_closed_runs, dict_group_pairs]`.
     pub(crate) direct_pair_pushes: [usize; 3],
-    /// `T1FixedBatch::{push, flush}` calls observed via `T1::fixed_batch_calls()`.
-    pub(crate) staged_pair_records: usize,
     /// Total successful physical `T1` push calls (fixed pushes observed via
     /// `T1::fixed_push_calls()`, plus runtime-width pushes).
     pub(crate) physical_t1_pushes: usize,

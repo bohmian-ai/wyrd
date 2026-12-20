@@ -1542,7 +1542,6 @@ fn fixed_width_recs<const W: usize>(n: u64, unique: bool) -> Vec<[u64; W]> {
 }
 
 /// Pushes `recs` through [`T1Writer::push_fixed`], [`T1Writer::push_lifted`],
-/// a flushed [`T1FixedBatch`](crate::engine::t1_batch::T1FixedBatch),
 /// and the runtime-width [`T1Writer::push`] over identical `words`-word
 /// storage and `plan`, asserting identical bypass state, flushes, buffered
 /// records, and delivered partition blocks; returns the flush count.
@@ -1553,22 +1552,19 @@ fn fixed_width_recs<const W: usize>(n: u64, unique: bool) -> Vec<[u64; W]> {
 fn assert_fixed_matches_push<const W: usize>(plan: T1Plan, words: usize, recs: &[[u64; W]]) -> u64 {
     let desc = RecordDesc::try_new(W - 1, 1, &[], None, false).expect("desc");
     assert_eq!(desc.words(), W);
-    let runs = [0, 1, 2, 3].map(|path| {
+    let runs = [0, 1, 2].map(|path| {
         let mut storage = vec![0_u64; words];
         let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("open");
         let mut sink = VecSink::new(W);
         let mut w = t1.writer(None);
-        let mut batch = crate::engine::t1_batch::T1FixedBatch::new();
         for rec in recs {
             match path {
                 0 => w.push(rec, &mut sink),
                 1 => w.push_fixed(*rec, &mut sink),
-                2 => w.push_lifted::<W>(rec, &mut sink),
-                _ => batch.push(*rec, &mut w, &mut sink),
+                _ => w.push_lifted::<W>(rec, &mut sink),
             }
             .expect("push");
         }
-        batch.flush(&mut w, &mut sink).expect("flush");
         let state = (t1.is_bypass(), t1.flushes(), t1.buffered);
         t1.flush_and_drain(&mut sink).expect("finish");
         assert_eq!((t1.buffered, t1.len()), (0, 0));
@@ -1579,10 +1575,15 @@ fn assert_fixed_matches_push<const W: usize>(plan: T1Plan, words: usize, recs: &
     general.0.1
 }
 
-/// Fixed-width, lifted, and batched pushes of widths `2..=8` match the
+/// Fixed-width and lifted pushes of widths `2..=8` match the
 /// runtime-width push exactly for duplicate-heavy and unique streams in table mode (with
 /// its adaptive bypass transition) and in declared bypass over a pool small
 /// enough to exhaust repeatedly across partition and block boundaries.
+///
+/// # Panics
+///
+/// Panics if any push path disagrees or the bypass pool does not exhaust more
+/// than once.
 #[test]
 fn push_fixed_matches_push_for_widths_2_through_8() {
     fn check<const W: usize>() {

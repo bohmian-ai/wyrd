@@ -316,14 +316,12 @@ macro_rules! close_worker_carry {
     };
 }
 
-/// Accumulates `T1::fixed_batch_calls()` into `pair_emit.staged_pair_records`
-/// and `T1::fixed_push_calls()` into `pair_emit.physical_t1_pushes`, then
-/// suspends `$t1` on worker `$w`.
+/// Accumulates `T1::fixed_push_calls()` into `pair_emit.physical_t1_pushes`,
+/// then suspends `$t1` on worker `$w`.
 macro_rules! suspend_worker_t1 {
     ($w:ident, $t1:expr) => {{
         #[cfg(test)]
         {
-            $w.pair_emit.staged_pair_records += $t1.fixed_batch_calls();
             $w.pair_emit.physical_t1_pushes += $t1.fixed_push_calls();
         }
         $t1.suspend()

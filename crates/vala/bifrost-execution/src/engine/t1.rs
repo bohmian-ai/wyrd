@@ -1400,9 +1400,6 @@ pub(crate) struct T1<'a> {
     /// no-flush drain poll (`1`-based).
     #[cfg(test)]
     drain_trip_after_polls: Option<usize>,
-    /// Test-only count of `T1FixedBatch::{push, flush}` invocations on this table.
-    #[cfg(test)]
-    pub(super) fixed_batch_calls: usize,
     /// Test-only count of `T1::prefetch_home` calls on this table.
     #[cfg(test)]
     pub(super) prefetch_home_calls: std::cell::Cell<usize>,
@@ -1520,8 +1517,6 @@ impl<'a> T1<'a> {
             straight_pushes: state.straight_pushes,
             #[cfg(test)]
             drain_trip_after_polls: None,
-            #[cfg(test)]
-            fixed_batch_calls: 0,
             #[cfg(test)]
             prefetch_home_calls: std::cell::Cell::new(0),
             #[cfg(test)]

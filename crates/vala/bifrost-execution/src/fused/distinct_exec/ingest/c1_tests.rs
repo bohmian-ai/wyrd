@@ -75,6 +75,11 @@ fn collect_partition_records(
 /// # Errors
 ///
 /// Propagates setup, ingest, finish, or visit failures.
+///
+/// # Panics
+///
+/// Panics if `batches` is empty, `res.input_rows` does not match the input
+/// row count, or memory remains reserved after dropping `res`.
 fn ingest_int_distinct_with_pushes(
     grouped: bool,
     riders: &[RiderColSpec],
@@ -110,10 +115,6 @@ fn ingest_int_distinct_with_pushes(
     let res = worker.finish()?;
     assert_eq!(res.input_rows, rows);
     let pushes = res.pair_emit.direct_pair_pushes;
-    assert_eq!(
-        res.pair_emit.staged_pair_records, 0,
-        "no tile-local fixed pair staging"
-    );
     let stored = collect_partition_records(&res, &d)?;
     drop(res);
     assert_eq!(pool.reserved(), 0, "dropped result releases the pool");
@@ -894,10 +895,6 @@ fn batched_dict_group_pairs_collisions_reps_and_boundaries() -> DataFusionResult
         w.consume_vortex_chunk(chunk, &session, &mut ctx)?;
         let res = w.finish()?;
         let pushes = res.pair_emit.direct_pair_pushes;
-        assert_eq!(
-            res.pair_emit.staged_pair_records, 0,
-            "no fixed pair staging"
-        );
         let count: usize = collect_partition_records(&res, &layout.fold.record)?
             .values()
             .map(Vec::len)
@@ -933,10 +930,6 @@ fn batched_dict_group_pairs_collisions_reps_and_boundaries() -> DataFusionResult
     w.consume_vortex_chunk(c2, &session, &mut ctx)?;
     let res = w.finish()?;
     let pushes = res.pair_emit.direct_pair_pushes;
-    assert_eq!(
-        res.pair_emit.staged_pair_records, 0,
-        "no fixed pair staging"
-    );
     let keys: BTreeSet<Vec<u64>> = collect_partition_records(&res, &layout.fold.record)?
         .into_values()
         .flatten()
@@ -1359,7 +1352,6 @@ fn assert_int_riders_carry_and_direct(pool: &Arc<dyn MemoryPool>) -> DataFusionR
     assert_eq!(w.carried_key, None, "window end must close open carry");
     assert_eq!(w.carried_state, RunState::Closed, "window end resets state");
     let res = w.finish()?;
-    assert_eq!(res.pair_emit.staged_pair_records, 0);
     assert_eq!(res.pair_emit.direct_pair_pushes[1], 8);
     assert_eq!(res.pair_emit.physical_t1_pushes, 8);
     let recs = key_map(&res, &layout.fold.record)?;
@@ -1396,7 +1388,7 @@ fn assert_int_riders_carry_and_direct(pool: &Arc<dyn MemoryPool>) -> DataFusionR
 ///
 /// # Panics
 ///
-/// Panics if forced collisions merge distinct keys or any staging occurs.
+/// Panics if forced collisions merge distinct keys.
 fn assert_dict_and_composite_collisions(pool: &Arc<dyn MemoryPool>) -> DataFusionResult<()> {
     use vortex::array::VortexSessionExecute as _;
 
@@ -1441,7 +1433,6 @@ fn assert_dict_and_composite_collisions(pool: &Arc<dyn MemoryPool>) -> DataFusio
     );
     w_di.consume_vortex_chunk(di_chunk, &session, &mut ctx)?;
     let res_di = w_di.finish()?;
-    assert_eq!(res_di.pair_emit.staged_pair_records, 0);
     assert_eq!(
         count_keys(&res_di, &di_layout)?,
         4,
@@ -1474,7 +1465,6 @@ fn assert_dict_and_composite_collisions(pool: &Arc<dyn MemoryPool>) -> DataFusio
         make_int_dict_int_chunk(&[10, 10, 10, 11], &[0, 1, 0, 0], &["x", "y"], &[5, 5, 6, 5]);
     w_c.consume_vortex_chunk(comp_chunk, &session, &mut ctx)?;
     let res_c = w_c.finish()?;
-    assert_eq!(res_c.pair_emit.staged_pair_records, 0);
     assert_eq!(
         count_keys(&res_c, &comp_layout)?,
         4,
@@ -1492,7 +1482,7 @@ fn assert_dict_and_composite_collisions(pool: &Arc<dyn MemoryPool>) -> DataFusio
 ///
 /// # Panics
 ///
-/// Panics if wide records use fixed pushes, stage records, or corrupt sums.
+/// Panics if wide records use fixed pushes or corrupt sums.
 fn assert_wide_unlifted_riders(pool: &Arc<dyn MemoryPool>) -> DataFusionResult<()> {
     let wide_spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Int32)],
@@ -1548,7 +1538,6 @@ fn assert_wide_unlifted_riders(pool: &Arc<dyn MemoryPool>) -> DataFusionResult<(
     w_wide.consume_arrow_batch(&wb)?;
     let res_wide = w_wide.finish()?;
     assert_eq!(res_wide.pair_emit.direct_pair_pushes[1], 0);
-    assert_eq!(res_wide.pair_emit.staged_pair_records, 0);
     let wide_recs: Vec<_> = collect_partition_records(&res_wide, &wide_layout.fold.record)?
         .into_values()
         .flatten()
@@ -1638,7 +1627,6 @@ fn assert_wide_17_word_generic_and_empty_finish(
     w.consume_arrow_batch(&batch)?;
     let res = w.finish()?;
     assert_eq!(res.pair_emit.direct_pair_pushes[1], 0);
-    assert_eq!(res.pair_emit.staged_pair_records, 0);
     let recs: Vec<_> = collect_partition_records(&res, &wide.fold.record)?
         .into_values()
         .flatten()
@@ -1649,8 +1637,8 @@ fn assert_wide_17_word_generic_and_empty_finish(
 
 /// Streams 100M rows through a constant-key Vortex window prepared via
 /// production [`EngineIngestWorker::prepare_sub_span_cols`], asserting exact
-/// `100_000_000.div_ceil(TILE_ROWS)` direct and physical pushes, zero staged
-/// pair records, and zero per-row heap allocations during steady-state tiles.
+/// `100_000_000.div_ceil(TILE_ROWS)` direct and physical pushes and zero
+/// per-row heap allocations during steady-state tiles.
 ///
 /// # Errors
 ///
@@ -1724,7 +1712,6 @@ fn assert_const_window_100m_zero_alloc(pool: &Arc<dyn MemoryPool>) -> DataFusion
     let res100 = w100.finish()?;
     assert_eq!(res100.input_rows, total_rows);
     assert_eq!(res100.rider_contributions, total_rows * 2);
-    assert_eq!(res100.pair_emit.staged_pair_records, 0);
     assert_eq!(res100.pair_emit.direct_pair_pushes[1], expect_windows);
     assert_eq!(res100.pair_emit.physical_t1_pushes, expect_windows);
     let expect_sum = tile_sum * (full_tiles as u64) + tail_sum;

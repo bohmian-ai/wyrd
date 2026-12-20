@@ -438,11 +438,6 @@ pub(in super::super) fn ingest_tiles_sorted(
     if bufs.carry_open {
         t1.push(&bufs.carry_rec, &mut store).expect("flush carry");
     }
-    assert_eq!(
-        t1.fixed_batch_calls(),
-        0,
-        "tile ingest must emit directly without staging T1FixedBatch"
-    );
     t1.flush_and_drain_with_cancel(&mut store, &CancellationToken::new())
         .expect("drain");
     let mut recs = Vec::new();

@@ -9,13 +9,14 @@ use arrow::array::{Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use async_trait::async_trait;
 use bifrost_execution::hot_files::HotObjects;
-use bifrost_execution::test_fixtures::{FIXTURE_TENANT, large_batch, logged_warehouse};
+use bifrost_execution::test_fixtures::{
+    FIXTURE_TENANT, large_batch, logged_warehouse, swap_leaf_scans_with_projection,
+};
 use bifrost_execution::vortex_scan::{
     bind_warehouse_source, invalidate_opened_vortex_file_and_sync, oracle_vortex_session,
     vortex_source_with_options,
 };
 use bytes::Bytes;
-use datafusion::common::tree_node::{Transformed, TreeNode as _};
 use datafusion::datasource::physical_plan::FileSource;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::physical_plan::ExecutionPlan;
@@ -320,41 +321,14 @@ async fn r3_cancel_build_dict_agg_plan(
         None,
     )
     .expect("base scan");
-    let swapped = df_ctx
+    let raw = df_ctx
         .sql("SELECT cat, COUNT(*) FROM t GROUP BY cat")
         .await
         .expect("sql")
         .create_physical_plan()
         .await
-        .expect("plan")
-        .transform_up(|node| {
-            if !node.children().is_empty() {
-                return Ok(Transformed::no(node));
-            }
-            let cols = node
-                .schema()
-                .fields()
-                .iter()
-                .map(|f| {
-                    let idx = schema.index_of(f.name()).expect("col");
-                    datafusion::physical_expr::projection::ProjectionExpr::new(
-                        Arc::new(datafusion::physical_expr::expressions::Column::new(
-                            f.name(),
-                            idx,
-                        )),
-                        f.name(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            Ok(Transformed::yes(Arc::new(
-                datafusion::physical_plan::projection::ProjectionExec::try_new(
-                    cols,
-                    Arc::clone(&base_scan),
-                )?,
-            )))
-        })
-        .expect("swap")
-        .data;
+        .expect("plan");
+    let swapped = swap_leaf_scans_with_projection(raw, &schema, &base_scan);
     bifrost_execution::fused::fuse_vortex_engine_plans_for_test(swapped)
 }
 

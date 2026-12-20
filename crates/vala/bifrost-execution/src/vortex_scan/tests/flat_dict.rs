@@ -179,47 +179,6 @@ fn build_front_coded_base_scan(
     .expect("base scan")
 }
 
-/// Replaces leaf scans in `plan` with a projection over `base_scan` matching
-/// each leaf node's schema.
-///
-/// # Panics
-///
-/// Panics if any projected column is missing from `schema` or tree rewrite fails.
-fn swap_front_coded_leaf_scans(
-    plan: Arc<dyn ExecutionPlan>,
-    schema: &Arc<Schema>,
-    base_scan: &Arc<dyn ExecutionPlan>,
-) -> Arc<dyn ExecutionPlan> {
-    plan.transform_up(|node| {
-        if !node.children().is_empty() {
-            return Ok(Transformed::no(node));
-        }
-        let cols = node
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| {
-                let idx = schema.index_of(f.name()).expect("col");
-                datafusion::physical_expr::projection::ProjectionExpr::new(
-                    Arc::new(datafusion::physical_expr::expressions::Column::new(
-                        f.name(),
-                        idx,
-                    )),
-                    f.name(),
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(Transformed::yes(Arc::new(
-            datafusion::physical_plan::projection::ProjectionExec::try_new(
-                cols,
-                Arc::clone(base_scan),
-            )?,
-        )))
-    })
-    .expect("swap")
-    .data
-}
-
 /// Executes `sql` against a single sealed Vortex file in `warehouse` for
 /// `tenant` using the production physical optimizer and fused Vortex
 /// scan/aggregate plan, returning the raw [`DataFusionResult`] so callers
@@ -261,7 +220,7 @@ async fn run_front_coded_test_sql_result(
         .create_physical_plan()
         .await
         .expect("plan");
-    let swapped = swap_front_coded_leaf_scans(physical, &schema, &base_scan);
+    let swapped = swap_leaf_scans_with_projection(physical, &schema, &base_scan);
     let filtered = datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
         .optimize(swapped, &opts)
         .expect("filter pushdown");

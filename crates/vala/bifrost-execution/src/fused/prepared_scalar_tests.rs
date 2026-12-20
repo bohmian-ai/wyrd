@@ -14,16 +14,13 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use datafusion::catalog::Session;
-use datafusion::datasource::TableProvider;
-use datafusion::datasource::TableType;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::physical_plan::{ExecutionPlan, collect};
-use datafusion::prelude::{Expr, SessionConfig, SessionContext};
+use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as ObjectPath;
 use vortex::array::ArrayRef as VortexArrayRef;
@@ -37,18 +34,15 @@ use vortex::layout::layouts::zoned::Zoned;
 use wyrd_spec::DataTenantId;
 
 use crate::attempt::{ExecutionAttempt, bind_test_attempt};
-use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::diagnostics::{GENERIC_DECODE_SPANS_METRIC, PREPARED_TILES_CONSUMED_METRIC};
 use crate::fused::fuse_vortex_plans;
-use crate::hot_files::{HotFileSource, HotObjects, hot_file_scan};
-use crate::resources::{OracleResources, OracleSessionShape};
+use crate::resources::OracleResources;
 use crate::storage::file_cache::{ObjectIdentity, UnwrappedSegmentKey};
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
+use crate::test_fixtures::HotVortexFilesTable;
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
-use crate::vortex_scan::{
-    bind_plan_attempt_context, oracle_vortex_session, vortex_source_with_options,
-};
+use crate::vortex_scan::{bind_plan_attempt_context, oracle_vortex_session};
 
 /// Process-launch environment variable that opts into Oracle query work
 /// diagnostics capture. An ordinary `metrics` recorder alone must leave work
@@ -115,85 +109,6 @@ impl RealFileFixture {
             .snapshot()
             .expect("oracle resource snapshot")
             .oracle_memory_used_bytes
-    }
-}
-
-/// Thin `TableProvider` serving one real Vortex file through the production
-/// `vortex_source_with_options` + `hot_file_scan` seam.
-#[derive(Debug)]
-struct RealHotVortexTable {
-    /// Table Arrow schema.
-    schema: SchemaRef,
-    /// Production warehouse owning the object store and `ImmutableFileCache`.
-    warehouse: Arc<BifrostIcebergStorage>,
-    /// Owning tenant identity for cache keying and seal validation.
-    tenant: DataTenantId,
-    /// Object path inside the warehouse store.
-    location: String,
-    /// Persisted object size in bytes.
-    size_bytes: usize,
-    /// Whether cache misses admit unwrapped segments into `ImmutableFileCache`.
-    cache_writes: bool,
-}
-
-#[async_trait::async_trait]
-impl TableProvider for RealHotVortexTable {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        _state: &dyn Session,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _limit: Option<usize>,
-    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let source = vortex_source_with_options(
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            self.tenant,
-            &self.schema,
-            self.cache_writes,
-            None,
-        );
-        let plan = hot_file_scan(
-            source,
-            vec![HotFileSource {
-                location: self.location.clone(),
-                size_bytes: self.size_bytes,
-                row_count: None,
-                event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
-            }],
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            &self.schema,
-            Some("wyrd_ingested_at"),
-            &Arc::new(OracleSessionShape::for_test().config_options()),
-            None,
-        )?;
-        if let Some(indices) = projection {
-            let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = indices
-                .iter()
-                .map(|&idx| {
-                    let field = self.schema.field(idx);
-                    (
-                        Arc::new(datafusion::physical_expr::expressions::Column::new(
-                            field.name(),
-                            idx,
-                        ))
-                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-                        field.name().clone(),
-                    )
-                })
-                .collect();
-            return Ok(Arc::new(
-                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
-            ));
-        }
-        Ok(plan)
     }
 }
 
@@ -324,7 +239,7 @@ fn build_eligible_scalar_batch() -> (RecordBatch, i64, i64, f64, i8, i8) {
     (batch, count, sum, avg, min_v, max_v)
 }
 
-/// Executes a SQL query against a registered `RealHotVortexTable`, fusing via
+/// Executes a SQL query against a registered [`HotVortexFilesTable`], fusing via
 /// `fuse_vortex_plans` and returning `(fused_plan, batches)`.
 async fn execute_fused_scalar_sql(
     warehouse: Arc<BifrostIcebergStorage>,
@@ -335,14 +250,12 @@ async fn execute_fused_scalar_sql(
     sql: &str,
 ) -> (Arc<dyn ExecutionPlan>, Vec<RecordBatch>) {
     let ctx = SessionContext::new();
-    let table = Arc::new(RealHotVortexTable {
+    let table = Arc::new(HotVortexFilesTable::new(
         schema,
         warehouse,
         tenant,
-        location: location.to_owned(),
-        size_bytes,
-        cache_writes: true,
-    });
+        vec![(location.to_owned(), size_bytes)],
+    ));
     ctx.register_table("t", table).expect("register real table");
     let df = ctx.sql(sql).await.expect("parse scalar SQL");
     let baseline_plan = df.create_physical_plan().await.expect("plan scalar SQL");
@@ -664,7 +577,7 @@ fn build_unsupported_float64_batch() -> RecordBatch {
 }
 
 /// Executes an un-fused baseline DataFusion SQL query against one persisted
-/// `RealHotVortexTable`.
+/// [`HotVortexFilesTable`].
 ///
 /// # Panics
 ///
@@ -681,14 +594,12 @@ async fn execute_baseline_scalar_sql(
     baseline_ctx
         .register_table(
             "t",
-            Arc::new(RealHotVortexTable {
+            Arc::new(HotVortexFilesTable::new(
                 schema,
                 warehouse,
                 tenant,
-                location: location.to_owned(),
-                size_bytes,
-                cache_writes: true,
-            }),
+                vec![(location.to_owned(), size_bytes)],
+            )),
         )
         .expect("register baseline table");
     let baseline_plan = baseline_ctx
@@ -951,86 +862,6 @@ impl MemoryPool for PeakTrackingMemoryPool {
     }
 }
 
-/// Thin `TableProvider` serving multiple real Vortex files through the
-/// production `vortex_source_with_options` + `hot_file_scan` seam.
-#[derive(Debug)]
-struct RealHotVortexMultiFileTable {
-    /// Table Arrow schema.
-    schema: SchemaRef,
-    /// Production warehouse owning the object store and `ImmutableFileCache`.
-    warehouse: Arc<BifrostIcebergStorage>,
-    /// Owning tenant identity for cache keying and seal validation.
-    tenant: DataTenantId,
-    /// Persisted `(location, size_bytes)` pairs backing this table.
-    files: Vec<(String, usize)>,
-}
-
-#[async_trait::async_trait]
-impl TableProvider for RealHotVortexMultiFileTable {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        _state: &dyn Session,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _limit: Option<usize>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let source = vortex_source_with_options(
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            self.tenant,
-            &self.schema,
-            true,
-            None,
-        );
-        let hot_files = self
-            .files
-            .iter()
-            .map(|(location, size_bytes)| HotFileSource {
-                location: location.clone(),
-                size_bytes: *size_bytes,
-                row_count: None,
-                event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
-            })
-            .collect();
-        let plan = hot_file_scan(
-            source,
-            hot_files,
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            &self.schema,
-            Some("wyrd_ingested_at"),
-            &Arc::new(OracleSessionShape::for_test().config_options()),
-            None,
-        )?;
-        if let Some(indices) = projection {
-            let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = indices
-                .iter()
-                .map(|&idx| {
-                    let field = self.schema.field(idx);
-                    (
-                        Arc::new(datafusion::physical_expr::expressions::Column::new(
-                            field.name(),
-                            idx,
-                        ))
-                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-                        field.name().clone(),
-                    )
-                })
-                .collect();
-            return Ok(Arc::new(
-                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
-            ));
-        }
-        Ok(plan)
-    }
-}
-
 /// Executes a fused scalar SQL query against `files` under a caller-supplied
 /// [`MemoryPool`] and `target_partitions`.
 async fn execute_fused_scalar_with_pool(
@@ -1043,12 +874,7 @@ async fn execute_fused_scalar_with_pool(
     target_partitions: usize,
 ) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>)> {
     let ctx = SessionContext::new();
-    let table = Arc::new(RealHotVortexMultiFileTable {
-        schema,
-        warehouse,
-        tenant,
-        files,
-    });
+    let table = Arc::new(HotVortexFilesTable::new(schema, warehouse, tenant, files));
     ctx.register_table("t", table)?;
     let df = ctx.sql(sql).await?;
     let baseline_plan = df.create_physical_plan().await?;

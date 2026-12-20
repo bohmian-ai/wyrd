@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileSource, ParquetSource};
@@ -21,6 +21,7 @@ use crate::storage::file_cache::{
     GranuleStats, ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey,
     StatScalar,
 };
+use crate::test_fixtures::exact_stats_batch;
 
 /// Returns the Arrow write schema of the spans projection fixture: optional
 /// `unused_payload`, `duration_ms`, and `status_code`, and the required
@@ -49,30 +50,6 @@ fn projection_schema() -> SchemaRef {
         .build()
         .expect("fixture Iceberg schema");
     Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("fixture Arrow schema"))
-}
-
-/// Builds a projection-fixture `RecordBatch` with explicit `duration_ms`
-/// (nullable) and `event_time` values.
-///
-/// # Panics
-///
-/// Panics if `durations` and `times` have different lengths or fail Arrow
-/// `RecordBatch` validation against `schema`.
-fn exact_stats_batch(schema: &SchemaRef, durations: &[Option<i64>], times: &[i64]) -> RecordBatch {
-    let n = durations.len();
-    let payloads: Vec<&str> = (0..n).map(|_| "payload").collect();
-    let statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
-    RecordBatch::try_new(
-        Arc::clone(schema),
-        vec![
-            Arc::new(StringArray::from(payloads)) as ArrayRef,
-            Arc::new(Int64Array::from(durations.to_vec())) as ArrayRef,
-            Arc::new(StringArray::from(statuses)) as ArrayRef,
-            Arc::new(TimestampMicrosecondArray::from(times.to_vec()).with_timezone("+00:00"))
-                as ArrayRef,
-        ],
-    )
-    .expect("fixture batch")
 }
 
 /// Writes `batches` as sealed Vortex objects for their tenants under a

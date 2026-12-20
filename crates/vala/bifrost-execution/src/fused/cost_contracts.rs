@@ -16,13 +16,11 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use datafusion::catalog::Session;
-use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::physical_plan::{ExecutionPlan, collect};
-use datafusion::prelude::{Expr, SessionConfig, SessionContext};
+use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as ObjectPath;
 use vortex::array::arrays::{
@@ -53,18 +51,17 @@ use super::{
     fuse_vortex_plans,
 };
 use crate::attempt::{ExecutionAttempt, bind_test_attempt};
-use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::diagnostics;
-use crate::hot_files::{HotFileSource, HotObjects, hot_file_scan};
+use crate::resources::OracleResources;
 use crate::resources::memory::{
     IngestReservationPool, ReservationCounts, ReservationScope, TrackedReservation,
     count_reservation_work,
 };
-use crate::resources::{OracleResources, OracleSessionShape};
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
+use crate::test_fixtures::HotVortexFilesTable;
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
-use crate::vortex_scan::{bind_plan_attempt_context, vortex_source_with_options};
+use crate::vortex_scan::bind_plan_attempt_context;
 
 // Compile-time layout ceilings for hot-path descriptors exposed across
 // `oracle/fused/`. Private hot-path structs (`GlobalDictEntry <= 16`,
@@ -229,93 +226,6 @@ impl EncodedRouteFixture {
     }
 }
 
-/// Thin `TableProvider` serving persisted Vortex files through the production
-/// `vortex_source_with_options` + `hot_file_scan` seam.
-#[derive(Debug)]
-struct EncodedVortexTable {
-    /// Table Arrow schema.
-    schema: SchemaRef,
-    /// Production warehouse owning the object store and `ImmutableFileCache`.
-    warehouse: Arc<BifrostIcebergStorage>,
-    /// Owning tenant identity for cache keying and seal validation.
-    tenant: DataTenantId,
-    /// Persisted `(location, size_bytes)` pairs backing this table.
-    files: Vec<(String, usize)>,
-}
-
-#[async_trait::async_trait]
-impl TableProvider for EncodedVortexTable {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    /// Builds a physical scan plan over the persisted Vortex files, applying
-    /// optional column projection.
-    ///
-    /// # Errors
-    ///
-    /// Returns any [`DataFusionError`] raised by [`hot_file_scan`] or
-    /// `ProjectionExec::try_new`.
-    async fn scan(
-        &self,
-        _state: &dyn Session,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _limit: Option<usize>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let source = vortex_source_with_options(
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            self.tenant,
-            &self.schema,
-            true,
-            None,
-        );
-        let hot_files = self
-            .files
-            .iter()
-            .map(|(location, size_bytes)| HotFileSource {
-                location: location.clone(),
-                size_bytes: *size_bytes,
-                row_count: None,
-                event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
-            })
-            .collect();
-        let plan = hot_file_scan(
-            source,
-            hot_files,
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            &self.schema,
-            Some("wyrd_ingested_at"),
-            &Arc::new(OracleSessionShape::for_test().config_options()),
-            None,
-        )?;
-        if let Some(indices) = projection {
-            let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = indices
-                .iter()
-                .map(|&idx| {
-                    let field = self.schema.field(idx);
-                    (
-                        Arc::new(datafusion::physical_expr::expressions::Column::new(
-                            field.name(),
-                            idx,
-                        ))
-                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-                        field.name().clone(),
-                    )
-                })
-                .collect();
-            return Ok(Arc::new(
-                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
-            ));
-        }
-        Ok(plan)
-    }
-}
-
 /// Writes `batch` into a two-layer compact Vortex file.
 ///
 /// # Panics
@@ -411,12 +321,7 @@ async fn execute_fused_sql(
     pool: Arc<dyn MemoryPool>,
 ) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>)> {
     let ctx = SessionContext::new();
-    let table = Arc::new(EncodedVortexTable {
-        schema,
-        warehouse,
-        tenant,
-        files,
-    });
+    let table = Arc::new(HotVortexFilesTable::new(schema, warehouse, tenant, files));
     ctx.register_table("t", table)?;
     let df = ctx.sql(sql).await?;
     let baseline_plan = df.create_physical_plan().await?;

@@ -93,29 +93,7 @@ fn exact_stats_context(tenant: DataTenantId) -> AuthorizedQueryContext {
     .expect("query context")
 }
 
-/// Builds a projection-fixture `RecordBatch` with explicit `duration_ms`
-/// (nullable) and `event_time` values.
-///
-/// # Panics
-///
-/// Panics if `durations` and `times` have different lengths or fail Arrow
-/// `RecordBatch` validation against `schema`.
-fn exact_stats_batch(schema: &SchemaRef, durations: &[Option<i64>], times: &[i64]) -> RecordBatch {
-    let n = durations.len();
-    let payloads: Vec<&str> = (0..n).map(|_| "payload").collect();
-    let statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
-    RecordBatch::try_new(
-        Arc::clone(schema),
-        vec![
-            Arc::new(StringArray::from(payloads)) as ArrayRef,
-            Arc::new(Int64Array::from(durations.to_vec())) as ArrayRef,
-            Arc::new(StringArray::from(statuses)) as ArrayRef,
-            Arc::new(TimestampMicrosecondArray::from(times.to_vec()).with_timezone("+00:00"))
-                as ArrayRef,
-        ],
-    )
-    .expect("fixture batch")
-}
+use bifrost_execution::test_fixtures::exact_stats_batch;
 
 /// Builds the shared projection-fixture Iceberg table and its Arrow write schema.
 ///

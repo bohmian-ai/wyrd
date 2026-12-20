@@ -1404,7 +1404,6 @@ pub(crate) mod tests {
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use async_trait::async_trait;
     use bytes::Bytes;
-    use datafusion::common::tree_node::{Transformed, TreeNode as _};
     use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
     use object_store::ObjectStoreExt as _;
     use object_store::path::Path;
@@ -1424,7 +1423,9 @@ pub(crate) mod tests {
     use crate::storage::file_cache::CacheOutcome;
     use crate::tables::fields::PARQUET_FIELD_ID;
     use crate::test_fixtures::FIXTURE_TENANT;
-    use crate::test_fixtures::{HotTable, large_batch, logged_warehouse, texts, variant_of};
+    use crate::test_fixtures::{
+        HotTable, large_batch, logged_warehouse, swap_leaf_scans_with_projection, texts, variant_of,
+    };
     use crate::vortex::KEY_TENANT;
     use crate::vortex::tests::{
         FOOTER_WINDOW, LoggedStore, ReadLog, overlaps, payload_ranges, segment_ranges,

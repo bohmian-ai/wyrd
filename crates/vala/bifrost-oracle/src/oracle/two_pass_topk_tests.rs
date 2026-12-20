@@ -14,26 +14,23 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
-use datafusion::catalog::Session;
-use datafusion::datasource::{TableProvider, TableType};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::physical_plan::{ExecutionPlan, collect};
-use datafusion::prelude::{Expr, SessionConfig, SessionContext};
+use datafusion::prelude::{SessionConfig, SessionContext};
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as ObjectPath;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::QueryClass;
 
 use super::bindings::{OracleExecutionGrant, bind_test_session};
-use super::exec::{HotFileSource, HotObjects, hot_file_scan};
-use super::vortex_scan::{bind_plan_attempt_context, vortex_source_with_options};
-use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
+use super::vortex_scan::bind_plan_attempt_context;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::oracle::fused::fuse_vortex_plans;
-use crate::resources::{OracleResources, OracleSessionShape};
+use crate::resources::OracleResources;
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+use bifrost_execution::test_fixtures::HotVortexFilesTable;
 
 /// Pinned REQ-011 work-diagnostic counter name for scalar keys admitted by
 /// restricted two-pass grouped Top-K pass 1.
@@ -96,96 +93,13 @@ impl TwoPassFixture {
     }
 }
 
-/// Persisted Vortex file handle registered with [`RealMultiFileVortexTable`].
+/// Persisted Vortex file handle registered with [`HotVortexFilesTable`].
 #[derive(Debug, Clone)]
 struct PersistedVortexFile {
     /// Object path inside the warehouse store.
     location: String,
     /// Persisted object size in bytes.
     size_bytes: usize,
-}
-
-/// Thin `TableProvider` serving an ordered list of real persisted Vortex files
-/// through the production `vortex_source_with_options` + `hot_file_scan` seam.
-#[derive(Debug)]
-struct RealMultiFileVortexTable {
-    /// Table Arrow schema.
-    schema: SchemaRef,
-    /// Production warehouse owning the object store and `ImmutableFileCache`.
-    warehouse: Arc<BifrostIcebergStorage>,
-    /// Owning tenant identity for cache keying and seal validation.
-    tenant: DataTenantId,
-    /// Ordered persisted Vortex files belonging to this table.
-    files: Vec<PersistedVortexFile>,
-    /// Optional partition cap; `Some(1)` forces sequential visitation in the
-    /// exact order of [`Self::files`].
-    max_partitions: Option<usize>,
-}
-
-#[async_trait::async_trait]
-impl TableProvider for RealMultiFileVortexTable {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        _state: &dyn Session,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _limit: Option<usize>,
-    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-        let source = vortex_source_with_options(
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            self.tenant,
-            &self.schema,
-            true,
-            None,
-        );
-        let hot_files = self
-            .files
-            .iter()
-            .map(|file| HotFileSource {
-                location: file.location.clone(),
-                size_bytes: file.size_bytes,
-                row_count: None,
-                event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
-            })
-            .collect();
-        let plan = hot_file_scan(
-            source,
-            hot_files,
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            &self.schema,
-            Some("wyrd_ingested_at"),
-            &Arc::new(OracleSessionShape::for_test().config_options()),
-            self.max_partitions,
-        )?;
-        if let Some(indices) = projection {
-            let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = indices
-                .iter()
-                .map(|&idx| {
-                    let field = self.schema.field(idx);
-                    (
-                        Arc::new(datafusion::physical_expr::expressions::Column::new(
-                            field.name(),
-                            idx,
-                        ))
-                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-                        field.name().clone(),
-                    )
-                })
-                .collect();
-            return Ok(Arc::new(
-                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
-            ));
-        }
-        Ok(plan)
-    }
 }
 
 /// Returns the Arrow schema `(wyrd_ingested_at, scalar, composite)` used by
@@ -260,7 +174,7 @@ async fn write_vortex_file(
     }
 }
 
-/// Executes `sql` against a registered [`RealMultiFileVortexTable`] through
+/// Executes `sql` against a registered [`HotVortexFilesTable`] through
 /// `fuse_vortex_plans` and returns `(fused_plan, batches)`.
 ///
 /// # Panics
@@ -273,32 +187,17 @@ async fn execute_fused_two_pass_sql(
     max_partitions: Option<usize>,
     sql: &str,
 ) -> (Arc<dyn ExecutionPlan>, Vec<RecordBatch>) {
-    let ctx = SessionContext::new();
-    let table = Arc::new(RealMultiFileVortexTable {
-        schema: two_pass_schema(),
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let (fused, result) = try_execute_fused_two_pass_sql_with_pool(
         warehouse,
         tenant,
         files,
         max_partitions,
-    });
-    ctx.register_table("t", table)
-        .expect("register multi-file table");
-    let df = ctx.sql(sql).await.expect("parse two-pass SQL");
-    let baseline_plan = df.create_physical_plan().await.expect("plan two-pass SQL");
-    let fused = fuse_vortex_plans(baseline_plan);
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
-    bind_plan_attempt_context(
-        fused.as_ref(),
-        Some(grant.cancellation.clone()),
-        Some(Arc::clone(&pool)),
-    );
-    let task_ctx = bind_test_session(SessionConfig::new(), pool, grant);
-    let batches = collect(Arc::clone(&fused), task_ctx)
-        .await
-        .expect("execute fused two-pass plan");
-    (fused, batches)
+        sql,
+        pool,
+    )
+    .await;
+    (fused, result.expect("execute fused two-pass plan"))
 }
 
 /// Sums every `MetricValue::Count` matching `metric_name` across an executed
@@ -812,13 +711,18 @@ async fn try_execute_fused_two_pass_sql_with_pool(
     datafusion::error::Result<Vec<RecordBatch>>,
 ) {
     let ctx = SessionContext::new();
-    let table = Arc::new(RealMultiFileVortexTable {
-        schema: two_pass_schema(),
-        warehouse,
-        tenant,
-        files,
-        max_partitions,
-    });
+    let table = Arc::new(
+        HotVortexFilesTable::new(
+            two_pass_schema(),
+            warehouse,
+            tenant,
+            files
+                .into_iter()
+                .map(|file| (file.location, file.size_bytes))
+                .collect(),
+        )
+        .with_max_partitions(max_partitions),
+    );
     ctx.register_table("t", table)
         .expect("register multi-file table");
     let df = ctx.sql(sql).await.expect("parse two-pass SQL");

@@ -1846,33 +1846,14 @@ impl datafusion::datasource::TableProvider for PersistedTextTable {
         _filters: &[datafusion::prelude::Expr],
         _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
-        use crate::hot_files::{HotFileSource, HotObjects};
-        let objects = HotObjects::Warehouse(Arc::clone(&self.warehouse));
-        let tenant = *crate::test_fixtures::FIXTURE_TENANT;
-        let source = crate::vortex_scan::vortex_source_with_options(
-            &objects,
-            tenant,
-            &self.schema,
-            true,
-            None,
-        );
-        let file = HotFileSource {
-            location: self.file.0.clone(),
-            size_bytes: self.file.1,
-            row_count: None,
-            event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
-        };
-        let options = Arc::new(crate::resources::OracleSessionShape::for_test().config_options());
-        crate::hot_files::hot_file_scan(
-            source,
-            vec![file],
-            &objects,
-            &self.schema,
-            None,
-            &options,
-            None,
+        crate::test_fixtures::HotVortexFilesTable::new(
+            Arc::clone(&self.schema),
+            Arc::clone(&self.warehouse),
+            *crate::test_fixtures::FIXTURE_TENANT,
+            vec![self.file.clone()],
         )
+        .with_event_time_column(None)
+        .unprojected_scan()
     }
 }
 

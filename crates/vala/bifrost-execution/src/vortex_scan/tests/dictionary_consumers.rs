@@ -94,48 +94,6 @@ async fn fc_consumers_write_vortex_file(
     Bytes::from(sink)
 }
 
-/// Replaces leaf `MemTable` scans in `plan` with a `ProjectionExec` over
-/// `base_scan` matching the leaf schema.
-///
-/// # Panics
-///
-/// Panics if a projected column is missing from `schema` or plan rewriting
-/// fails.
-fn fc_consumers_swap_memtable_with_scan(
-    plan: Arc<dyn ExecutionPlan>,
-    schema: &Arc<Schema>,
-    base_scan: &Arc<dyn ExecutionPlan>,
-) -> Arc<dyn ExecutionPlan> {
-    plan.transform_up(|node| {
-        if !node.children().is_empty() {
-            return Ok(Transformed::no(node));
-        }
-        let cols = node
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| {
-                let idx = schema.index_of(f.name()).expect("col");
-                datafusion::physical_expr::projection::ProjectionExpr::new(
-                    Arc::new(datafusion::physical_expr::expressions::Column::new(
-                        f.name(),
-                        idx,
-                    )),
-                    f.name(),
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(Transformed::yes(Arc::new(
-            datafusion::physical_plan::projection::ProjectionExec::try_new(
-                cols,
-                Arc::clone(base_scan),
-            )?,
-        )))
-    })
-    .expect("swap")
-    .data
-}
-
 /// Shared logged-warehouse fixture for running fused Vortex SQL queries over a
 /// single sealed front-coded test file.
 struct FcConsumerSqlHarness {
@@ -257,7 +215,7 @@ impl FcConsumerSqlHarness {
             .create_physical_plan()
             .await
             .expect("plan");
-        let swapped = fc_consumers_swap_memtable_with_scan(initial_plan, &self.schema, &base_scan);
+        let swapped = swap_leaf_scans_with_projection(initial_plan, &self.schema, &base_scan);
         let filtered = datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
             .optimize(swapped, &opts)
             .expect("filter pushdown");

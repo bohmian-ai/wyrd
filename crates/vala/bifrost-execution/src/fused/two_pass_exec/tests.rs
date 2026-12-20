@@ -28,7 +28,6 @@ use wyrd_spec::DataTenantId;
 
 use super::*;
 use crate::attempt::{ExecutionAttempt, bind_test_attempt};
-use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::fused::admission::{
     DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind, ScalarKeyMembership,
@@ -37,14 +36,12 @@ use crate::fused::admission::{
 use crate::fused::fuse_vortex_plans;
 use crate::fused::spec::AggregateOutputMode;
 use crate::fused::test_support::ControlledObjectStore;
-use crate::hot_files::{HotFileSource, HotObjects, hot_file_scan};
-use crate::resources::{OracleResources, OracleSessionShape};
+use crate::resources::OracleResources;
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
+use crate::test_fixtures::HotVortexFilesTable;
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
 use crate::vortex_engine::planner::fuse_vortex_plans as fuse_vortex_engine_plans;
-use crate::vortex_scan::{
-    bind_plan_attempt_context, oracle_vortex_session, vortex_source_with_options,
-};
+use crate::vortex_scan::{bind_plan_attempt_context, oracle_vortex_session};
 
 /// Temporary local warehouse fixture backing two-pass Vortex parity tests.
 struct ParityFixture {
@@ -141,70 +138,10 @@ impl MultiFileTable {
     ///
     /// Panics if DataFusion table registration fails.
     fn register(self, ctx: &SessionContext, name: &str) {
-        ctx.register_table(name, Arc::new(self)).expect("register");
-    }
-}
-
-#[async_trait::async_trait]
-impl TableProvider for MultiFileTable {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        _state: &dyn Session,
-        projection: Option<&[usize]>,
-        _filters: &[Expr],
-        _limit: Option<usize>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let source = vortex_source_with_options(
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            self.tenant,
-            &self.schema,
-            true,
-            None,
-        );
-        let hot_files = self
-            .files
-            .iter()
-            .map(|(location, size_bytes)| HotFileSource {
-                location: location.clone(),
-                size_bytes: *size_bytes,
-                row_count: None,
-                event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
-            })
-            .collect();
-        let plan = hot_file_scan(
-            source,
-            hot_files,
-            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
-            &self.schema,
-            Some("ts"),
-            &Arc::new(OracleSessionShape::for_test().config_options()),
-            self.max_partitions,
-        )?;
-        if let Some(indices) = projection {
-            let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = indices
-                .iter()
-                .map(|&idx| {
-                    let field = self.schema.field(idx);
-                    (
-                        Arc::new(Column::new(field.name(), idx))
-                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-                        field.name().clone(),
-                    )
-                })
-                .collect();
-            return Ok(Arc::new(
-                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
-            ));
-        }
-        Ok(plan)
+        let table = HotVortexFilesTable::new(self.schema, self.warehouse, self.tenant, self.files)
+            .with_event_time_column(Some("ts"))
+            .with_max_partitions(self.max_partitions);
+        ctx.register_table(name, Arc::new(table)).expect("register");
     }
 }
 

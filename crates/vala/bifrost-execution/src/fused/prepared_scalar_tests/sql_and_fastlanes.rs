@@ -124,12 +124,7 @@ async fn run_edge_scalar_single_mode(
 ) {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-    let table = Arc::new(RealHotVortexMultiFileTable {
-        schema,
-        warehouse,
-        tenant,
-        files,
-    });
+    let table = Arc::new(HotVortexFilesTable::new(schema, warehouse, tenant, files));
     ctx.register_table("t", table).expect("register table");
     let baseline = ctx
         .sql(sql)
@@ -183,12 +178,7 @@ async fn run_edge_scalar_partial_final_mode(
 ) {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
-    let table = Arc::new(RealHotVortexMultiFileTable {
-        schema,
-        warehouse,
-        tenant,
-        files,
-    });
+    let table = Arc::new(HotVortexFilesTable::new(schema, warehouse, tenant, files));
     ctx.register_table("t", table).expect("register table");
     let baseline = ctx
         .sql(sql)
@@ -781,12 +771,12 @@ pub(super) async fn run_scalar_planner_rejection_matrix_and_limited_scan_decline
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let ctx = SessionContext::new();
-    let table = Arc::new(RealHotVortexMultiFileTable {
-        schema: Arc::clone(&schema),
-        warehouse: Arc::clone(&fixture.warehouse),
+    let table = Arc::new(HotVortexFilesTable::new(
+        Arc::clone(&schema),
+        Arc::clone(&fixture.warehouse),
         tenant,
-        files: vec![],
-    });
+        vec![],
+    ));
     ctx.register_table("t", table).expect("register table");
 
     let rejected_queries = [

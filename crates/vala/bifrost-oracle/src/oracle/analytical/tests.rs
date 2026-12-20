@@ -666,7 +666,7 @@ impl OracleStageAuthority for VerifyingStageAuthority {
 /// # Panics
 ///
 /// Panics when the injected observation cannot compose an Oracle role.
-fn fixture_oracle_role() -> OracleResources {
+pub(crate) fn fixture_oracle_role() -> OracleResources {
     let snapshot = crate::resources::SystemResourceSnapshot {
         memory_limit_bytes: 4 * 1024 * 1024 * 1024,
         effective_cpu: 8,

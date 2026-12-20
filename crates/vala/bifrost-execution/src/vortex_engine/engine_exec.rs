@@ -1652,10 +1652,21 @@ fn cmp_sort_col(
 ) -> DataFusionResult<Ordering> {
     let num_keys = spec.layout.num_key_cols();
     if col.output_col >= num_keys {
-        let agg_idx = col.output_col - num_keys;
-        let va = agg_sort_val(&spec.aggs[agg_idx], lhs.1[agg_idx]);
-        let vb = agg_sort_val(&spec.aggs[agg_idx], rhs.1[agg_idx]);
-        return Ok(cmp_borrowed_vals(va, vb, col.descending, col.nulls_first));
+        let va = crate::fused::top_k::eval_borrowed_sort_col(
+            col,
+            num_keys,
+            &spec.aggs,
+            &|_| unreachable!(),
+            lhs.1,
+        );
+        let vb = crate::fused::top_k::eval_borrowed_sort_col(
+            col,
+            num_keys,
+            &spec.aggs,
+            &|_| unreachable!(),
+            rhs.1,
+        );
+        return Ok(va.cmp_numeric(vb, col.descending, col.nulls_first));
     }
 
     match decode {
@@ -1674,27 +1685,21 @@ fn cmp_sort_col(
             let null_word = comp.str_cols.len() * 2;
             let null_bit = 1_u64 << k;
             let rep_off = desc.slots[rep_slots[k]].offset;
-            let a_null = (lhs.0[null_word] & null_bit) != 0 || lhs.0[rep_off] == MINCODE_NONE;
-            let b_null = (rhs.0[null_word] & null_bit) != 0 || rhs.0[rep_off] == MINCODE_NONE;
-            match (a_null, b_null) {
-                (true, true) => Ok(Ordering::Equal),
-                (true, false) => Ok(if col.nulls_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }),
-                (false, true) => Ok(if col.nulls_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }),
-                (false, false) => {
-                    parts_table.resolve_key_bytes_at(lhs.0[rep_off], k, scratch.0, exec_ctx)?;
-                    parts_table.resolve_key_bytes_at(rhs.0[rep_off], k, scratch.1, exec_ctx)?;
-                    let ord = scratch.0.as_slice().cmp(scratch.1.as_slice());
-                    Ok(if col.descending { ord.reverse() } else { ord })
-                }
-            }
+            let a_rep = ((lhs.0[null_word] & null_bit) == 0 && lhs.0[rep_off] != MINCODE_NONE)
+                .then_some(lhs.0[rep_off]);
+            let b_rep = ((rhs.0[null_word] & null_bit) == 0 && rhs.0[rep_off] != MINCODE_NONE)
+                .then_some(rhs.0[rep_off]);
+            crate::fused::top_k::try_cmp_opt(
+                a_rep,
+                b_rep,
+                col.descending,
+                col.nulls_first,
+                |&a, &b| {
+                    parts_table.resolve_key_bytes_at(a, k, scratch.0, exec_ctx)?;
+                    parts_table.resolve_key_bytes_at(b, k, scratch.1, exec_ctx)?;
+                    Ok(scratch.0.as_slice().cmp(scratch.1.as_slice()))
+                },
+            )
         }
         KeyDecodeSource::Standard { plan, worker_parts } => {
             if is_str_output_col(&spec.layout, col.output_col) {
@@ -1703,27 +1708,21 @@ fn cmp_sort_col(
                 })?;
                 let rep_off = desc.slots[rep_slot].offset;
                 let null_word = plan.fixed_words + 2;
-                let a_null = lhs.0[null_word] != 0 || lhs.0[rep_off] == MINCODE_NONE;
-                let b_null = rhs.0[null_word] != 0 || rhs.0[rep_off] == MINCODE_NONE;
-                return match (a_null, b_null) {
-                    (true, true) => Ok(Ordering::Equal),
-                    (true, false) => Ok(if col.nulls_first {
-                        Ordering::Less
-                    } else {
-                        Ordering::Greater
-                    }),
-                    (false, true) => Ok(if col.nulls_first {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }),
-                    (false, false) => with_resolved_rep_bytes(worker_parts, lhs.0[rep_off], |ba| {
-                        with_resolved_rep_bytes(worker_parts, rhs.0[rep_off], |bb| {
-                            let ord = ba.cmp(bb);
-                            Ok(if col.descending { ord.reverse() } else { ord })
+                let a_rep = (lhs.0[null_word] == 0 && lhs.0[rep_off] != MINCODE_NONE)
+                    .then_some(lhs.0[rep_off]);
+                let b_rep = (rhs.0[null_word] == 0 && rhs.0[rep_off] != MINCODE_NONE)
+                    .then_some(rhs.0[rep_off]);
+                return crate::fused::top_k::try_cmp_opt(
+                    a_rep,
+                    b_rep,
+                    col.descending,
+                    col.nulls_first,
+                    |&a, &b| {
+                        with_resolved_rep_bytes(worker_parts, a, |ba| {
+                            with_resolved_rep_bytes(worker_parts, b, |bb| Ok(ba.cmp(bb)))
                         })
-                    }),
-                };
+                    },
+                );
             }
             let fixed_schema = plan.fixed_schema().ok_or_else(|| {
                 DataFusionError::Internal("expected FixedKeySchema for key sort".to_owned())
@@ -1731,7 +1730,7 @@ fn cmp_sort_col(
             let fixed_idx = fixed_col_index(&spec.layout, col.output_col);
             let va = extract_fixed_sort_val(fixed_schema, plan.fixed_words, lhs.0, fixed_idx);
             let vb = extract_fixed_sort_val(fixed_schema, plan.fixed_words, rhs.0, fixed_idx);
-            Ok(cmp_borrowed_vals(va, vb, col.descending, col.nulls_first))
+            Ok(va.cmp_numeric(vb, col.descending, col.nulls_first))
         }
     }
 }
@@ -1784,79 +1783,6 @@ fn empty_sort_val(dt: &DataType) -> BorrowedSortVal<'static> {
         }
         DataType::Float32 | DataType::Float64 => BorrowedSortVal::F64(None),
         _ => BorrowedSortVal::I64(None),
-    }
-}
-
-fn agg_sort_val(agg: &AggKind, slot: AccSlot) -> BorrowedSortVal<'static> {
-    match agg {
-        AggKind::CountStar | AggKind::Count { .. } => {
-            BorrowedSortVal::I64(Some(slot.lo.cast_signed()))
-        }
-        AggKind::Sum { output_type, .. } => match output_type {
-            DataType::UInt64 => BorrowedSortVal::U64((slot.hi != 0).then_some(slot.lo)),
-            DataType::Float32 | DataType::Float64 => {
-                BorrowedSortVal::F64((slot.hi != 0).then_some(f64::from_bits(slot.lo)))
-            }
-            _ => BorrowedSortVal::I64((slot.hi != 0).then_some(slot.lo.cast_signed())),
-        },
-        AggKind::Avg { .. } => {
-            BorrowedSortVal::F64((slot.hi != 0).then(|| f64::from_bits(slot.lo) / (slot.hi as f64)))
-        }
-        AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => match data_type {
-            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                BorrowedSortVal::U64((slot.hi != 0).then_some(slot.lo))
-            }
-            DataType::Float32 | DataType::Float64 => {
-                BorrowedSortVal::F64((slot.hi != 0).then_some(f64::from_bits(slot.lo)))
-            }
-            _ => BorrowedSortVal::I64((slot.hi != 0).then_some(slot.lo.cast_signed())),
-        },
-        AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => BorrowedSortVal::Slice(None),
-    }
-}
-
-fn cmp_borrowed_vals(
-    a: BorrowedSortVal<'_>,
-    b: BorrowedSortVal<'_>,
-    desc: bool,
-    nulls_first: bool,
-) -> Ordering {
-    let cmp_opt =
-        |ord_some: Option<Ordering>, is_a_null: bool, is_b_null: bool| match (is_a_null, is_b_null)
-        {
-            (true, true) => Ordering::Equal,
-            (true, false) => {
-                if nulls_first {
-                    Ordering::Less
-                } else {
-                    Ordering::Greater
-                }
-            }
-            (false, true) => {
-                if nulls_first {
-                    Ordering::Greater
-                } else {
-                    Ordering::Less
-                }
-            }
-            (false, false) => {
-                let o = ord_some.unwrap_or(Ordering::Equal);
-                if desc { o.reverse() } else { o }
-            }
-        };
-    match (a, b) {
-        (BorrowedSortVal::I64(x), BorrowedSortVal::I64(y)) => {
-            cmp_opt(x.zip(y).map(|(l, r)| l.cmp(&r)), x.is_none(), y.is_none())
-        }
-        (BorrowedSortVal::U64(x), BorrowedSortVal::U64(y)) => {
-            cmp_opt(x.zip(y).map(|(l, r)| l.cmp(&r)), x.is_none(), y.is_none())
-        }
-        (BorrowedSortVal::F64(x), BorrowedSortVal::F64(y)) => cmp_opt(
-            x.zip(y).map(|(l, r)| l.total_cmp(&r)),
-            x.is_none(),
-            y.is_none(),
-        ),
-        _ => Ordering::Equal,
     }
 }
 

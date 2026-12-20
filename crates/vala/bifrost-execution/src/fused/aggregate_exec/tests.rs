@@ -1644,95 +1644,6 @@ async fn byte_governed_morsel_limit_and_dict_eval_contract() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Thin `TableProvider` serving one real sealed Vortex file through
-/// `vortex_source_with_options` + `hot_file_scan` for warmed SQL parity tests.
-#[derive(Debug)]
-struct NestedStructHotTable {
-    /// Arrow schema containing `[s: Struct<{a, b}>, target: Utf8]`.
-    schema: arrow::datatypes::SchemaRef,
-    /// Warehouse owning the object store, `FileMetadataCache`, and `ImmutableFileCache`.
-    warehouse: Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
-    /// Tenant identity for seal validation and cache keying.
-    tenant: DataTenantId,
-    /// Object path inside the warehouse store.
-    location: String,
-    /// Persisted file size in bytes.
-    size_bytes: usize,
-}
-
-#[async_trait::async_trait]
-impl datafusion::datasource::TableProvider for NestedStructHotTable {
-    fn schema(&self) -> arrow::datatypes::SchemaRef {
-        Arc::clone(&self.schema)
-    }
-
-    fn table_type(&self) -> datafusion::datasource::TableType {
-        datafusion::datasource::TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        _state: &dyn datafusion::catalog::Session,
-        projection: Option<&[usize]>,
-        filters: &[datafusion::prelude::Expr],
-        _limit: Option<usize>,
-    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
-        use crate::hot_files::HotFileSource;
-        use crate::hot_files::{HotObjects, hot_file_scan};
-        use crate::resources::OracleSessionShape;
-        use crate::vortex_scan::vortex_source_with_options;
-
-        let objects = HotObjects::Warehouse(Arc::clone(&self.warehouse));
-        let source = vortex_source_with_options(&objects, self.tenant, &self.schema, true, None);
-        let plan = hot_file_scan(
-            source,
-            vec![HotFileSource {
-                location: self.location.clone(),
-                size_bytes: self.size_bytes,
-                row_count: None,
-                event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
-            }],
-            &objects,
-            &self.schema,
-            None,
-            &Arc::new(OracleSessionShape::for_test().config_options()),
-            None,
-        )?;
-        let _ = filters;
-        if let Some(indices) = projection {
-            let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = indices
-                .iter()
-                .map(|&idx| {
-                    let field = self.schema.field(idx);
-                    (
-                        Arc::new(datafusion::physical_expr::expressions::Column::new(
-                            field.name(),
-                            idx,
-                        ))
-                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-                        field.name().clone(),
-                    )
-                })
-                .collect();
-            return Ok(Arc::new(
-                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
-            ));
-        }
-        Ok(plan)
-    }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&datafusion::prelude::Expr],
-    ) -> DataFusionResult<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
-        Ok(vec![
-            datafusion::logical_expr::TableProviderFilterPushDown::Inexact;
-            filters.len()
-        ])
-    }
-}
-
 /// Builds a `[s: Struct<{a: Utf8, b: Utf8}>, target: Utf8]` batch where `s.b`
 /// values (`"alpha"`..`"beta"`) are strictly disjoint from `target` values
 /// (`"yak"`, `"zebra"`), optionally making the predecessor struct `s` nullable.
@@ -1798,13 +1709,16 @@ async fn assert_nested_count_sql_parity(
     use datafusion::prelude::SessionContext;
 
     let ctx = SessionContext::new();
-    let table = Arc::new(NestedStructHotTable {
-        schema: batch.schema(),
-        warehouse: Arc::clone(warehouse),
-        tenant,
-        location: location.to_owned(),
-        size_bytes,
-    });
+    let table = Arc::new(
+        crate::test_fixtures::HotVortexFilesTable::new(
+            batch.schema(),
+            Arc::clone(warehouse),
+            tenant,
+            vec![(location.to_owned(), size_bytes)],
+        )
+        .with_event_time_column(None)
+        .with_inexact_filter_pushdown(true),
+    );
     ctx.register_table("t", table).expect("register hot table");
     let baseline_plan = ctx
         .sql(sql)

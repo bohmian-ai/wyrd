@@ -1292,14 +1292,12 @@ mod tests {
     use wyrd_spec::vala::api::QueryClass;
 
     use super::*;
+    use crate::oracle::analytical::tests::fixture_oracle_role as oracle_role;
     #[cfg(feature = "test-support")]
     use crate::oracle::analytical::{
         AnalyticalGraphLifecycle, AnalyticalGraphLifecycleOwners, AnalyticalGraphMetricFold,
     };
-    use crate::resources::{
-        BifrostResourcePolicy, BifrostRole, BifrostRuntimeResources, OracleResourceRequest,
-        OracleResources, ResourceSource, SystemResourceSnapshot,
-    };
+    use crate::resources::OracleResourceRequest;
     #[cfg(feature = "test-support")]
     use datafusion::common::Result as DataFusionResult;
     #[cfg(feature = "test-support")]
@@ -1313,45 +1311,6 @@ mod tests {
 
     /// Bytes each fixture attempt charges as its exchange-buffer child.
     const FIXTURE_EXCHANGE_BYTES: usize = 64 * 1024;
-
-    /// Builds one live Oracle role owner from an injected resource observation.
-    ///
-    /// This is the production composition stage, not a stub: the returned owner
-    /// issues real admitted query envelopes whose nested children the supervisor
-    /// splits and must return.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the injected observation cannot compose an Oracle role.
-    fn oracle_role() -> OracleResources {
-        let snapshot = SystemResourceSnapshot {
-            memory_limit_bytes: 4 * 1024 * 1024 * 1024,
-            effective_cpu: 8,
-            scratch_capacity_bytes: 2 * 1024 * 1024 * 1024,
-            scratch_available_bytes: 2 * 1024 * 1024 * 1024,
-            memory_source: ResourceSource::Injected,
-            cpu_source: ResourceSource::Injected,
-        };
-        let policy = BifrostResourcePolicy {
-            roles: [BifrostRole::Oracle].into_iter().collect(),
-            process_memory_limit_bytes: None,
-            server_memory_min_bytes: None,
-            bifrost_memory_limit_bytes: None,
-            scratch_limit_bytes: None,
-            effective_cpu: None,
-            scribe_workers: crate::resources::ScribeWorkerOverrides::default(),
-            oracle_query_slot_limit: None,
-            oracle_partition_scan_bytes: None,
-            scratch_root: None,
-            volume_roots: None,
-        };
-        BifrostRuntimeResources::from_snapshot(snapshot, policy)
-            .expect("an injected Oracle observation composes the production root")
-            .compose_roles()
-            .expect("role composition is issued from an unpoisoned root")
-            .oracle()
-            .expect("the Oracle role is active in this policy")
-    }
 
     /// Names one stage-scoped attempt zero for `graph`.
     fn attempt_zero(graph: AnalyticalGraphKey, stage: usize) -> AnalyticalAttemptKey {

@@ -1296,5 +1296,6 @@ fn install_graph_runtime(
         .build()
 }
 
+/// Unit tests for distributed analytical execution and shared test fixtures.
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

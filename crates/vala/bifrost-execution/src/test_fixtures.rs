@@ -7,11 +7,16 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
+    TimestampMicrosecondArray,
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use bytes::Bytes;
+use datafusion::catalog::Session;
 use datafusion::config::ConfigOptions;
+use datafusion::datasource::{TableProvider, TableType};
+use datafusion::error::Result as DataFusionResult;
+use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_plan::ExecutionPlan;
 use parquet::arrow::ArrowWriter;
@@ -22,10 +27,13 @@ use wyrd_queue::variant::variant_cell_to_json;
 use wyrd_spec::DataTenantId;
 use wyrd_types::variant::variant_field;
 
+use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
-use crate::hot_files::{HotFileSource, HotObjects};
+use crate::hot_files::{HotFileSource, HotObjects, hot_file_scan};
+use crate::resources::OracleSessionShape;
 use crate::storage::BifrostStorage;
 use crate::vortex::tests::{LoggedStore, ReadLog};
+use crate::vortex_scan::vortex_source_with_options;
 
 /// Builds a warehouse store over a fresh temporary root, composed the way
 /// an Oracle-serving node composes it.
@@ -497,45 +505,18 @@ impl HotTable {
     /// # Panics
     /// Panics when the query does not plan.
     async fn plan_with(&self, sql: &str, options: &ConfigOptions) -> Arc<dyn ExecutionPlan> {
-        use datafusion::common::tree_node::{Transformed, TreeNode as _};
         use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
 
-        let swapped = self
+        let raw = self
             .context
             .sql(sql)
             .await
             .expect(sql)
             .create_physical_plan()
             .await
-            .expect(sql)
-            .transform_up(|node| {
-                if !node.children().is_empty() {
-                    return Ok(Transformed::no(node));
-                }
-                let columns = node
-                    .schema()
-                    .fields()
-                    .iter()
-                    .map(|field| {
-                        let index = self.schema.index_of(field.name()).expect("scan column");
-                        ProjectionExpr::new(
-                            Arc::new(datafusion::physical_expr::expressions::Column::new(
-                                field.name(),
-                                index,
-                            )),
-                            field.name(),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                Ok(Transformed::yes(Arc::new(
-                    datafusion::physical_plan::projection::ProjectionExec::try_new(
-                        columns,
-                        self.scan(options),
-                    )?,
-                )))
-            })
-            .expect("swap scan")
-            .data;
+            .expect(sql);
+        let swapped =
+            swap_leaf_scans_with_projection_from(raw, &self.schema, || self.scan(options));
         let filtered = datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
             .optimize(swapped, options)
             .expect("filter pushdown");
@@ -658,6 +639,245 @@ pub fn q11_columns(nulls: bool, rows: std::ops::Range<i64>) -> Vec<ArrayRef> {
             rows.map(|i| (!null(i, 7)).then_some((i * 7_919) % 211 - 100)),
         )),
     ]
+}
+
+/// Builds a projection-fixture `RecordBatch` with explicit `duration_ms`
+/// (nullable) and `event_time` values.
+///
+/// # Panics
+///
+/// Panics if `durations` and `times` have different lengths or fail Arrow
+/// `RecordBatch` validation against `schema`.
+pub fn exact_stats_batch(
+    schema: &SchemaRef,
+    durations: &[Option<i64>],
+    times: &[i64],
+) -> RecordBatch {
+    let n = durations.len();
+    let payloads: Vec<&str> = (0..n).map(|_| "payload").collect();
+    let statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(StringArray::from(payloads)) as ArrayRef,
+            Arc::new(Int64Array::from(durations.to_vec())) as ArrayRef,
+            Arc::new(StringArray::from(statuses)) as ArrayRef,
+            Arc::new(TimestampMicrosecondArray::from(times.to_vec()).with_timezone("+00:00"))
+                as ArrayRef,
+        ],
+    )
+    .expect("fixture batch")
+}
+
+/// Replaces every leaf scan in `plan` with a `ProjectionExec` over the scan
+/// returned by `make_scan`, matching each leaf node's output schema against
+/// `schema`.
+///
+/// # Panics
+///
+/// Panics if any projected column is missing from `schema` or tree rewrite
+/// fails.
+pub fn swap_leaf_scans_with_projection_from(
+    plan: Arc<dyn ExecutionPlan>,
+    schema: &SchemaRef,
+    mut make_scan: impl FnMut() -> Arc<dyn ExecutionPlan>,
+) -> Arc<dyn ExecutionPlan> {
+    use datafusion::common::tree_node::{Transformed, TreeNode as _};
+
+    plan.transform_up(|node| {
+        if !node.children().is_empty() {
+            return Ok(Transformed::no(node));
+        }
+        let cols = node
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| {
+                let idx = schema.index_of(field.name()).expect("scan column");
+                ProjectionExpr::new(
+                    Arc::new(datafusion::physical_expr::expressions::Column::new(
+                        field.name(),
+                        idx,
+                    )),
+                    field.name(),
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok(Transformed::yes(Arc::new(
+            datafusion::physical_plan::projection::ProjectionExec::try_new(cols, make_scan())?,
+        )))
+    })
+    .expect("swap scan")
+    .data
+}
+
+/// Replaces every leaf scan in `plan` with a `ProjectionExec` over shared
+/// `base_scan`, matching each leaf node's output schema against `schema`.
+///
+/// # Panics
+///
+/// Panics if any projected column is missing from `schema` or tree rewrite
+/// fails.
+pub fn swap_leaf_scans_with_projection(
+    plan: Arc<dyn ExecutionPlan>,
+    schema: &SchemaRef,
+    base_scan: &Arc<dyn ExecutionPlan>,
+) -> Arc<dyn ExecutionPlan> {
+    swap_leaf_scans_with_projection_from(plan, schema, || Arc::clone(base_scan))
+}
+
+/// Thin [`TableProvider`] serving persisted Vortex files through the
+/// production `vortex_source_with_options` + `hot_file_scan` seam.
+#[derive(Debug)]
+pub struct HotVortexFilesTable {
+    /// Table Arrow schema.
+    pub schema: SchemaRef,
+    /// Production warehouse owning the object store and `ImmutableFileCache`.
+    pub warehouse: Arc<BifrostIcebergStorage>,
+    /// Owning tenant identity for cache keying and seal validation.
+    pub tenant: DataTenantId,
+    /// Persisted `(location, size_bytes)` pairs backing this table.
+    pub files: Vec<(String, usize)>,
+    /// Optional event-time column name forwarded to [`hot_file_scan`].
+    pub event_time_column: Option<&'static str>,
+    /// Optional partition cap forwarded to [`hot_file_scan`].
+    pub max_partitions: Option<usize>,
+    /// Whether `supports_filters_pushdown` advertises `Inexact` instead of `Unsupported`.
+    pub inexact_filter_pushdown: bool,
+}
+
+impl HotVortexFilesTable {
+    /// Creates a [`TableProvider`] over persisted `(location, size_bytes)`
+    /// Vortex files using `"wyrd_ingested_at"` as the event-time column,
+    /// unbounded partitions, and cache writes enabled.
+    #[must_use]
+    pub fn new(
+        schema: SchemaRef,
+        warehouse: Arc<BifrostIcebergStorage>,
+        tenant: DataTenantId,
+        files: Vec<(String, usize)>,
+    ) -> Self {
+        Self {
+            schema,
+            warehouse,
+            tenant,
+            files,
+            event_time_column: Some("wyrd_ingested_at"),
+            max_partitions: None,
+            inexact_filter_pushdown: false,
+        }
+    }
+
+    /// Overrides the event-time column name forwarded to [`hot_file_scan`].
+    #[must_use]
+    pub const fn with_event_time_column(mut self, event_time_column: Option<&'static str>) -> Self {
+        self.event_time_column = event_time_column;
+        self
+    }
+
+    /// Overrides the optional partition cap forwarded to [`hot_file_scan`].
+    #[must_use]
+    pub const fn with_max_partitions(mut self, max_partitions: Option<usize>) -> Self {
+        self.max_partitions = max_partitions;
+        self
+    }
+
+    /// Enables advertising `TableProviderFilterPushDown::Inexact` for filters.
+    #[must_use]
+    pub const fn with_inexact_filter_pushdown(mut self, inexact_filter_pushdown: bool) -> Self {
+        self.inexact_filter_pushdown = inexact_filter_pushdown;
+        self
+    }
+
+    /// Builds the unprojected production hot-file scan over `self.files`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`datafusion::error::DataFusionError`] raised by
+    /// [`hot_file_scan`].
+    pub fn unprojected_scan(&self) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let objects = HotObjects::Warehouse(Arc::clone(&self.warehouse));
+        let source = vortex_source_with_options(&objects, self.tenant, &self.schema, true, None);
+        let hot_files = self
+            .files
+            .iter()
+            .map(|(location, size_bytes)| HotFileSource {
+                location: location.clone(),
+                size_bytes: *size_bytes,
+                row_count: None,
+                event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
+            })
+            .collect();
+        hot_file_scan(
+            source,
+            hot_files,
+            &objects,
+            &self.schema,
+            self.event_time_column,
+            &Arc::new(OracleSessionShape::for_test().config_options()),
+            self.max_partitions,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl TableProvider for HotVortexFilesTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    /// Builds a physical scan plan over the persisted Vortex files, applying
+    /// optional column projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`datafusion::error::DataFusionError`] raised by
+    /// [`Self::unprojected_scan`] or `ProjectionExec::try_new`.
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let plan = self.unprojected_scan()?;
+        if let Some(indices) = projection {
+            let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = indices
+                .iter()
+                .map(|&idx| {
+                    let field = self.schema.field(idx);
+                    (
+                        Arc::new(datafusion::physical_expr::expressions::Column::new(
+                            field.name(),
+                            idx,
+                        ))
+                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                        field.name().clone(),
+                    )
+                })
+                .collect();
+            return Ok(Arc::new(
+                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
+            ));
+        }
+        Ok(plan)
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DataFusionResult<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
+        let mode = if self.inexact_filter_pushdown {
+            datafusion::logical_expr::TableProviderFilterPushDown::Inexact
+        } else {
+            datafusion::logical_expr::TableProviderFilterPushDown::Unsupported
+        };
+        Ok(vec![mode; filters.len()])
+    }
 }
 
 /// A file too large for the opening footer read: `rows` ids and names.

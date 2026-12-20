@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use prost::Message as _;
 use tower::Service as _;
 
+use super::super::analytical::tests::fixture_oracle_role;
 use super::super::analytical::{AnalyticalStageIngressConfig, DataFusionQueryId, PublicQueryId};
 use super::super::peer::AuthorizedStage;
 use super::*;
@@ -320,46 +321,6 @@ where
             Ok(Response::new(()))
         })
     }
-}
-
-/// Composes one injected, idle Oracle role for fixture graph reservations.
-///
-/// Injected rather than observed so the reservation this fixture takes is
-/// the same on every machine.
-///
-/// # Panics
-///
-/// Panics when the injected observation cannot compose an active Oracle role.
-fn fixture_oracle_role() -> crate::resources::OracleResources {
-    let snapshot = crate::resources::SystemResourceSnapshot {
-        memory_limit_bytes: 4 * 1024 * 1024 * 1024,
-        effective_cpu: 8,
-        scratch_capacity_bytes: 2 * 1024 * 1024 * 1024,
-        scratch_available_bytes: 2 * 1024 * 1024 * 1024,
-        memory_source: crate::resources::ResourceSource::Injected,
-        cpu_source: crate::resources::ResourceSource::Injected,
-    };
-    let policy = crate::resources::BifrostResourcePolicy {
-        roles: [crate::resources::BifrostRole::Oracle]
-            .into_iter()
-            .collect(),
-        process_memory_limit_bytes: None,
-        server_memory_min_bytes: None,
-        bifrost_memory_limit_bytes: None,
-        scratch_limit_bytes: None,
-        effective_cpu: None,
-        scribe_workers: crate::resources::ScribeWorkerOverrides::default(),
-        oracle_query_slot_limit: None,
-        oracle_partition_scan_bytes: None,
-        scratch_root: None,
-        volume_roots: None,
-    };
-    crate::resources::BifrostRuntimeResources::from_snapshot(snapshot, policy)
-        .expect("an injected Oracle observation composes the production root")
-        .compose_roles()
-        .expect("role composition is issued from an unpoisoned root")
-        .oracle()
-        .expect("the Oracle role is active in this policy")
 }
 
 /// A stage authority that enforces exactly the real binding and digest rules.

@@ -89,6 +89,20 @@ impl BorrowedSortVal<'_> {
         }
     }
 
+    /// Compares two numeric [`BorrowedSortVal`] values (`I64`, `U64`, or `F64`)
+    /// according to `descending` and `nulls_first`; returns `Ordering::Equal`
+    /// for non-numeric or mismatched variants.
+    #[inline]
+    #[must_use]
+    pub(crate) fn cmp_numeric(self, other: Self, descending: bool, nulls_first: bool) -> Ordering {
+        match (self, other) {
+            (Self::I64(a), Self::I64(b)) => cmp_opt(a, b, descending, nulls_first, Ord::cmp),
+            (Self::U64(a), Self::U64(b)) => cmp_opt(a, b, descending, nulls_first, Ord::cmp),
+            (Self::F64(a), Self::F64(b)) => cmp_opt(a, b, descending, nulls_first, f64::total_cmp),
+            _ => Ordering::Equal,
+        }
+    }
+
     /// Returns `true` when this borrowed value is SQL `NULL`.
     #[inline]
     const fn is_null(self) -> bool {
@@ -337,36 +351,53 @@ fn cmp_compact_val(
     if spec.descending { ord.reverse() } else { ord }
 }
 
+/// Compares two optional values according to `descending` and `nulls_first`,
+/// propagating any fallible inner comparison error.
+///
+/// # Errors
+///
+/// Propagates any error returned by `cmp_inner` when both values are `Some`.
+#[inline]
+pub(crate) fn try_cmp_opt<T, E>(
+    a: Option<T>,
+    b: Option<T>,
+    descending: bool,
+    nulls_first: bool,
+    cmp_inner: impl FnOnce(&T, &T) -> Result<Ordering, E>,
+) -> Result<Ordering, E> {
+    match (a, b) {
+        (None, None) => Ok(Ordering::Equal),
+        (None, Some(_)) => Ok(if nulls_first {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }),
+        (Some(_), None) => Ok(if nulls_first {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }),
+        (Some(av), Some(bv)) => {
+            let ord = cmp_inner(&av, &bv)?;
+            Ok(if descending { ord.reverse() } else { ord })
+        }
+    }
+}
+
 /// Compares two optional values according to `descending` and `nulls_first`.
 #[inline]
-fn cmp_opt<T>(
+pub(crate) fn cmp_opt<T>(
     a: Option<T>,
     b: Option<T>,
     descending: bool,
     nulls_first: bool,
     cmp_inner: impl FnOnce(&T, &T) -> Ordering,
 ) -> Ordering {
-    match (a, b) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => {
-            if nulls_first {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            }
-        }
-        (Some(_), None) => {
-            if nulls_first {
-                Ordering::Greater
-            } else {
-                Ordering::Less
-            }
-        }
-        (Some(av), Some(bv)) => {
-            let ord = cmp_inner(&av, &bv);
-            if descending { ord.reverse() } else { ord }
-        }
-    }
+    let Ok(ord) =
+        try_cmp_opt::<T, std::convert::Infallible>(a, b, descending, nulls_first, |av, bv| {
+            Ok(cmp_inner(av, bv))
+        });
+    ord
 }
 
 /// Snapshot of an active integer primary-word rejection threshold exported by
@@ -436,7 +467,7 @@ impl FastNumericGate {
     /// Builds a [`FastNumericGate`] from `limit`, `sort_cols`, `num_key_cols`,
     /// and `aggs`.
     #[must_use]
-    fn new_from_cols(
+    pub(crate) fn new_from_cols(
         limit: usize,
         sort_cols: &[TopKSortCol],
         num_key_cols: usize,
@@ -486,24 +517,24 @@ impl FastNumericGate {
         }
     }
 
-    /// Returns `true` when `slots` is strictly worse than (or equal without a
-    /// tiebreaker to) the current worst heap entry and can be rejected immediately.
+    /// Returns `true` when the primary aggregate `slot` is strictly worse than
+    /// (or equal without a tiebreaker to) the active worst heap entry.
     #[inline]
     #[must_use]
-    pub(crate) fn fast_reject(self, slots: &[AccSlot]) -> bool {
+    pub(crate) fn fast_reject_slot(self, slot: AccSlot) -> bool {
         match self {
             Self::None => false,
             Self::Count {
-                agg_idx,
                 descending,
                 has_tiebreaker,
                 threshold,
                 active,
+                ..
             } => {
                 if !active {
                     return false;
                 }
-                let val = slots[agg_idx].lo;
+                let val = slot.lo;
                 match (descending, has_tiebreaker) {
                     (true, false) => val <= threshold,
                     (true, true) => val < threshold,
@@ -512,17 +543,16 @@ impl FastNumericGate {
                 }
             }
             Self::SumI64 {
-                agg_idx,
                 descending,
                 nulls_first,
                 has_tiebreaker,
                 threshold,
                 active,
+                ..
             } => {
                 if !active {
                     return false;
                 }
-                let slot = slots[agg_idx];
                 let cand = (slot.hi != 0).then(|| slot.lo.cast_signed());
                 let ord = cmp_opt(cand, threshold, descending, nulls_first, Ord::cmp);
                 if has_tiebreaker {
@@ -532,17 +562,16 @@ impl FastNumericGate {
                 }
             }
             Self::AvgF64 {
-                agg_idx,
                 descending,
                 nulls_first,
                 has_tiebreaker,
                 threshold,
                 active,
+                ..
             } => {
                 if !active {
                     return false;
                 }
-                let slot = slots[agg_idx];
                 let cand = (slot.hi != 0).then(|| f64::from_bits(slot.lo) / (slot.hi as f64));
                 let ord = cmp_opt(cand, threshold, descending, nulls_first, f64::total_cmp);
                 if has_tiebreaker {
@@ -551,6 +580,19 @@ impl FastNumericGate {
                     ord != Ordering::Less
                 }
             }
+        }
+    }
+
+    /// Returns `true` when `slots` is strictly worse than (or equal without a
+    /// tiebreaker to) the current worst heap entry and can be rejected immediately.
+    #[inline]
+    #[must_use]
+    pub(crate) fn fast_reject(self, slots: &[AccSlot]) -> bool {
+        match self {
+            Self::None => false,
+            Self::Count { agg_idx, .. }
+            | Self::SumI64 { agg_idx, .. }
+            | Self::AvgF64 { agg_idx, .. } => self.fast_reject_slot(slots[agg_idx]),
         }
     }
 
@@ -1367,7 +1409,7 @@ impl<'a, K> StreamingTopK<'a, K> {
 
 /// Evaluates one [`TopKSortCol`] to a zero-allocation [`BorrowedSortVal`].
 #[inline]
-fn eval_borrowed_sort_col<'b>(
+pub(crate) fn eval_borrowed_sort_col<'b>(
     sc: TopKSortCol,
     num_key_cols: usize,
     aggs: &[AggKind],

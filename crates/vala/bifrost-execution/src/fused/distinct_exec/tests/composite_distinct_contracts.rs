@@ -5,7 +5,6 @@ use arrow::array::{Array as _, Int32Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
-use datafusion::common::tree_node::{Transformed, TreeNode as _};
 use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
@@ -486,41 +485,6 @@ async fn write_persisted_front_coded_hits_fixture() -> PersistedFrontCodedHitsFi
     }
 }
 
-fn swap_leaf_with_hot_scan(
-    plan: Arc<dyn ExecutionPlan>,
-    schema: &Arc<Schema>,
-    base_scan: &Arc<dyn ExecutionPlan>,
-) -> Arc<dyn ExecutionPlan> {
-    plan.transform_up(|node| {
-        if !node.children().is_empty() {
-            return Ok(Transformed::no(node));
-        }
-        let cols = node
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| {
-                let idx = schema.index_of(f.name()).expect("col");
-                datafusion::physical_expr::projection::ProjectionExpr::new(
-                    Arc::new(datafusion::physical_expr::expressions::Column::new(
-                        f.name(),
-                        idx,
-                    )),
-                    f.name(),
-                )
-            })
-            .collect::<Vec<_>>();
-        Ok(Transformed::yes(Arc::new(
-            datafusion::physical_plan::projection::ProjectionExec::try_new(
-                cols,
-                Arc::clone(base_scan),
-            )?,
-        )))
-    })
-    .expect("swap")
-    .data
-}
-
 async fn run_persisted_hits_sql(
     fixture: &PersistedFrontCodedHitsFixture,
     sql: &str,
@@ -569,7 +533,11 @@ async fn run_persisted_hits_sql(
         .create_physical_plan()
         .await
         .expect("plan");
-    let swapped = swap_leaf_with_hot_scan(raw_plan, &fixture.schema, &base_scan);
+    let swapped = crate::test_fixtures::swap_leaf_scans_with_projection(
+        raw_plan,
+        &fixture.schema,
+        &base_scan,
+    );
     let filtered = datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
         .optimize(swapped, &opts)
         .expect("filter pushdown");

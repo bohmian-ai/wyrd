@@ -31,6 +31,7 @@ jobs:
       full_gate: ${{ steps.filter.outputs.full_gate }}
       rust_packages: ${{ steps.filter.outputs.rust_packages }}
       ci_jobs: ${{ steps.filter.outputs.ci_jobs }}
+      change_base: ${{ steps.filter.outputs.change_base }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,7 +43,9 @@ jobs:
         env:
           WYRD_CHANGE_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
           WYRD_CHANGE_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-        run: .github/scripts/detect-changes.sh
+        run: |
+          echo "change_base=${WYRD_CHANGE_BASE}" >> "$GITHUB_OUTPUT"
+          .github/scripts/detect-changes.sh
 
   # The full gate's shards already run every Linux lane, so a full-gate change
   # runs the SDK platform jobs on macOS only; a selected change runs them on
@@ -115,6 +118,8 @@ jobs:
         job: ${{ fromJSON(needs.changes.outputs.ci_jobs) }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: ./.github/actions/setup-rust-ci
         with:
@@ -143,6 +148,7 @@ jobs:
         env:
           RUST_LOG: info,bifrost_oracle::oracle=debug,wyrd_server::http::router=debug
           WYRD_TEST_PACKAGES: ${{ needs.changes.outputs.rust_packages }}
+          WYRD_CHANGE_BASE: ${{ needs.changes.outputs.change_base }}
           CI_LANES: ${{ matrix.job.lanes }}
         run: |
           printf '### Lane timings\n\n| lane | duration |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"

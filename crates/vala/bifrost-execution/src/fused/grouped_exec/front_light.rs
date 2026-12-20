@@ -1684,6 +1684,10 @@ fn resolve_candidate_rows_batched(
                     };
                     out_res.try_grow(lo.resolved_bytes.as_ref().map_or(0, Vec::len))?;
                     hi.resolved_bytes.clone_from(&lo.resolved_bytes);
+                    #[cfg(test)]
+                    if let Some(metrics) = render_metrics {
+                        metrics.payload_resolutions.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             continue;
@@ -1702,11 +1706,19 @@ fn resolve_candidate_rows_batched(
             Some(ResolvedPartBytes::Borrowed(bytes)) => {
                 out_res.try_grow(bytes.len())?;
                 rows[row_idx].resolved_bytes = Some(bytes.to_vec());
+                #[cfg(test)]
+                if let Some(metrics) = render_metrics {
+                    metrics.payload_resolutions.fetch_add(1, Ordering::Relaxed);
+                }
                 prev = Some((src_key, code, Some(row_idx)));
             }
             Some(ResolvedPartBytes::Scratch) => {
                 out_res.try_grow(scratch.len())?;
                 rows[row_idx].resolved_bytes = Some(scratch.clone());
+                #[cfg(test)]
+                if let Some(metrics) = render_metrics {
+                    metrics.payload_resolutions.fetch_add(1, Ordering::Relaxed);
+                }
                 prev = Some((src_key, code, Some(row_idx)));
             }
             None => {
@@ -1823,15 +1835,34 @@ fn reduce_and_emit_engine_top_k(
 
 /// Applies late global Top-K tie resolution ONLY on boundary-tied candidates,
 /// sorts final winners, and renders `<= tk.limit` rows via batched dictionary
-/// decoding.
+/// decoding (no output offset skipped).
 ///
 /// # Errors
 ///
 /// Propagates cancellation, memory refusal, or string resolution errors.
+#[cfg(test)]
 fn reduce_and_emit_engine_top_k_reserved(
+    candidates: ReservedCandidates<EngineCandidateRow>,
+    shared: &EngineMergeShared,
+    tk: DictTopKSpec,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<RetainedBatches> {
+    reduce_and_emit_engine_top_k_with_offset_reserved(candidates, shared, tk, 0, pool)
+}
+
+/// Applies late global Top-K tie resolution ONLY on boundary-tied candidates,
+/// sorts final winners, consumes `top_k_offset` once after full aggregation
+/// and cutoff tie resolution, and renders only the surviving visible winners
+/// via batched dictionary decoding.
+///
+/// # Errors
+///
+/// Propagates cancellation, memory refusal, or string resolution errors.
+fn reduce_and_emit_engine_top_k_with_offset_reserved(
     mut candidates: ReservedCandidates<EngineCandidateRow>,
     shared: &EngineMergeShared,
     tk: DictTopKSpec,
+    top_k_offset: usize,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<RetainedBatches> {
     if candidates.rows.is_empty() {
@@ -1901,8 +1932,13 @@ fn reduce_and_emit_engine_top_k_reserved(
         });
     }
 
+    if top_k_offset >= candidates.rows.len() {
+        return Ok(RetainedBatches::empty(Arc::clone(
+            &shared.spec.output_schema,
+        )));
+    }
     let batch = build_engine_output_batch(
-        &mut candidates.rows,
+        &mut candidates.rows[top_k_offset..],
         shared,
         &mut fc_scratch,
         &mut out_res,
@@ -2030,7 +2066,13 @@ fn finalize_engine_batches(
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<RetainedBatches> {
     if let Some(tk) = ctx.top_k {
-        return reduce_and_emit_engine_top_k_reserved(merged.candidates, merge_shared, tk, pool);
+        return reduce_and_emit_engine_top_k_with_offset_reserved(
+            merged.candidates,
+            merge_shared,
+            tk,
+            ctx.top_k_offset,
+            pool,
+        );
     }
     if merged.batches.is_empty() {
         return Ok(RetainedBatches::empty(Arc::clone(&ctx.spec.output_schema)));

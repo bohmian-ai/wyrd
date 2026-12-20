@@ -173,7 +173,7 @@ fn compact_4w_tile_codes(
 /// column `GROUP BY` (no `key_expr`) with `COUNT(*)` / `COUNT(col)` aggregates
 /// in `Single`/`Final` mode.
 #[must_use]
-fn is_front_light_engine_eligible(
+pub(crate) fn is_front_light_engine_eligible(
     spec: &FusedDictGroupSpec,
     top_k: Option<DictTopKSpec>,
     having_count_floor: Option<DictHavingCountFloor>,
@@ -1169,6 +1169,8 @@ struct DictGroupScanCtx {
     partition_filter: Option<usize>,
     /// Optional count-descending Top-K contract.
     top_k: Option<DictTopKSpec>,
+    /// Output row offset consumed once during final `FrontLight` rendering.
+    top_k_offset: usize,
     /// Optional `HAVING COUNT(*) >= min_count` lower bound.
     having_count_floor: Option<DictHavingCountFloor>,
     /// Optional REQ-011 work-diagnostic counters.
@@ -1455,6 +1457,10 @@ async fn execute_dict_group_scan(ctx: DictGroupScanCtx) -> DataFusionResult<Reta
     {
         return Ok(RetainedBatches::empty(Arc::clone(&ctx.spec.output_schema)));
     }
+    validate_top_k_offset_contract(&ctx)?;
+    if ctx.top_k_offset > 0 && ctx.top_k.is_some_and(|tk| ctx.top_k_offset >= tk.limit) {
+        return Ok(RetainedBatches::empty(Arc::clone(&ctx.spec.output_schema)));
+    }
 
     if let Some(retained) = try_execute_engine_group(
         &ctx,
@@ -1504,6 +1510,30 @@ async fn execute_dict_group_scan(ctx: DictGroupScanCtx) -> DataFusionResult<Reta
     }
 
     ctx.merge_sequential_and_emit(partials, &pool)
+}
+
+/// Validates that a nonzero `top_k_offset` only enters the single-key
+/// `FrontLight` count-DESC path without `HAVING` or a secondary sort key.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] if `top_k_offset > 0` is paired with
+/// an ineligible plan shape, `HAVING`, a secondary sort key, or missing Top-K.
+fn validate_top_k_offset_contract(ctx: &DictGroupScanCtx) -> DataFusionResult<()> {
+    if ctx.top_k_offset == 0 {
+        return Ok(());
+    }
+    let valid = ctx.having_count_floor.is_none()
+        && ctx
+            .top_k
+            .is_some_and(|tk| tk.key_tie_break.is_none() && tk.limit > 0)
+        && is_front_light_engine_eligible(&ctx.spec, ctx.top_k, ctx.having_count_floor);
+    if !valid {
+        return Err(DataFusionError::Internal(
+            "FusedDictGroupExec top_k_offset > 0 requires eligible single-key FrontLight count-DESC Top-K without HAVING or secondary sort key".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Attempts fast-path dictionary execution via `FrontLight` or `CountWalk`,

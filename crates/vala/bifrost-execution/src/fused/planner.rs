@@ -120,6 +120,12 @@ fn rewrite_fused_plans(
         if let Some(rewritten) = try_fuse_unordered_grouped_limit(&node) {
             return rewritten;
         }
+        // Journey 3.3 deep-offset Top-K pushdown: carry `OFFSET` into final
+        // single-key `FrontLight` count-DESC rendering (without `HAVING` or a
+        // secondary sort key) and consume offset once.
+        if let Some(rewritten) = try_push_dict_group_top_k_with_offset(&node) {
+            return rewritten;
+        }
         // Journey 3.3 Top-K pushdown: `SortExec(ORDER BY count DESC, fetch=N)`
         // over a fused dictionary-group aggregate materializes only `<= N`
         // winning output strings while keeping the outer `SortExec` intact.
@@ -481,6 +487,16 @@ fn try_fuse_dict_group_aggregate(
 /// Peeled optional pure projection and underlying candidate node below a sort.
 type PureProjUnderSort<'a> = (Option<Arc<dyn ExecutionPlan>>, &'a Arc<dyn ExecutionPlan>);
 
+/// Returns `true` when `proj` contains only pure [`Column`] or [`Literal`]
+/// expressions, guaranteeing skipped rows cannot elide fallible or volatile
+/// computations.
+fn is_pure_col_or_lit_proj(proj: &ProjectionExec) -> bool {
+    proj.expr().iter().all(|pe| {
+        let expr_any = pe.expr.as_ref() as &dyn Any;
+        expr_any.downcast_ref::<Column>().is_some() || expr_any.downcast_ref::<Literal>().is_some()
+    })
+}
+
 /// Peels an optional exchange and an optional pure `Column`/`Literal`
 /// `ProjectionExec` below `sort.input()`, returning `(between_proj, agg_candidate)`.
 ///
@@ -489,12 +505,7 @@ type PureProjUnderSort<'a> = (Option<Arc<dyn ExecutionPlan>>, &'a Arc<dyn Execut
 fn peel_pure_proj_under_sort(sort: &SortExec) -> Option<PureProjUnderSort<'_>> {
     let after_sort_exchange = peel_exchange(sort.input());
     if let Some(proj) = after_sort_exchange.downcast_ref::<ProjectionExec>() {
-        let is_pure_col_or_lit = proj.expr().iter().all(|pe| {
-            let expr_any = pe.expr.as_ref() as &dyn Any;
-            expr_any.downcast_ref::<Column>().is_some()
-                || expr_any.downcast_ref::<Literal>().is_some()
-        });
-        if !is_pure_col_or_lit {
+        if !is_pure_col_or_lit_proj(proj) {
             return None;
         }
         Some((
@@ -504,6 +515,242 @@ fn peel_pure_proj_under_sort(sort: &SortExec) -> Option<PureProjUnderSort<'_>> {
     } else {
         Some((None, after_sort_exchange))
     }
+}
+
+/// Wrapper node peeled between an outer `GlobalLimitExec` and `SortExec`.
+enum LimitSortWrapper {
+    /// Pure `Column`/`Literal` projection preserved above the rewritten sort.
+    Projection(Arc<dyn ExecutionPlan>),
+    /// Partition-local limit whose fetch is rewritten to the visible `fetch`.
+    LocalLimit,
+}
+
+/// Checks that a peeled `SortPreservingMergeExec` carries `retention_limit`
+/// and orders on the exact same single column and options as `sort` after
+/// mapping through any intervening pure projections.
+fn spm_matches_sort(
+    spm: &SortPreservingMergeExec,
+    sort: &SortExec,
+    retention_limit: usize,
+    wrappers_after_spm: &[LimitSortWrapper],
+) -> bool {
+    if spm.fetch() != Some(retention_limit) || spm.expr().len() != 1 || sort.expr().len() != 1 {
+        return false;
+    }
+    let spm_primary = spm.expr().first();
+    let sort_primary = sort.expr().first();
+    if spm_primary.options != sort_primary.options {
+        return false;
+    }
+    let Some(mut col_idx) = (spm_primary.expr.as_ref() as &dyn Any)
+        .downcast_ref::<Column>()
+        .map(Column::index)
+    else {
+        return false;
+    };
+    for wrapper in wrappers_after_spm {
+        if let LimitSortWrapper::Projection(proj_plan) = wrapper {
+            let Some(next_idx) = map_sort_col_through_proj(Some(proj_plan), col_idx) else {
+                return false;
+            };
+            col_idx = next_idx;
+        }
+    }
+    (sort_primary.expr.as_ref() as &dyn Any)
+        .downcast_ref::<Column>()
+        .is_some_and(|c| c.index() == col_idx)
+}
+
+/// Peeled wrapper chain between an outer `GlobalLimitExec` and its underlying
+/// `SortExec`, plus the optional `SortPreservingMergeExec` info.
+type PeeledLimitSort<'a> = (
+    Vec<LimitSortWrapper>,
+    Option<(&'a SortPreservingMergeExec, usize)>,
+    &'a SortExec,
+);
+
+/// Peels pure `ProjectionExec`, matching `LocalLimitExec`, and an optional
+/// `SortPreservingMergeExec` between `glim` and its underlying `SortExec`.
+fn peel_limit_to_sort(
+    glim: &GlobalLimitExec,
+    retention_limit: usize,
+) -> Option<PeeledLimitSort<'_>> {
+    let mut wrappers = Vec::new();
+    let mut spm_info: Option<(&SortPreservingMergeExec, usize)> = None;
+    let mut cur = glim.input();
+    loop {
+        if let Some(proj) = cur.downcast_ref::<ProjectionExec>() {
+            if !is_pure_col_or_lit_proj(proj) {
+                return None;
+            }
+            wrappers.push(LimitSortWrapper::Projection(Arc::clone(cur)));
+            cur = proj.input();
+        } else if let Some(llim) = cur.downcast_ref::<LocalLimitExec>() {
+            if llim.fetch() != retention_limit {
+                return None;
+            }
+            wrappers.push(LimitSortWrapper::LocalLimit);
+            cur = llim.input();
+        } else if let Some(spm) = cur.downcast_ref::<SortPreservingMergeExec>() {
+            if spm_info.is_some() || spm.fetch() != Some(retention_limit) {
+                return None;
+            }
+            spm_info = Some((spm, wrappers.len()));
+            cur = spm.input();
+        } else {
+            break;
+        }
+    }
+    let sort = cur.downcast_ref::<SortExec>()?;
+    if sort.fetch()? != retention_limit {
+        return None;
+    }
+    match spm_info {
+        Some((spm, spm_idx)) => {
+            if !spm_matches_sort(spm, sort, retention_limit, &wrappers[spm_idx..]) {
+                return None;
+            }
+        }
+        None if cur.properties().output_partitioning().partition_count() != 1 => return None,
+        None => {}
+    }
+    Some((wrappers, spm_info, sort))
+}
+
+/// Matched `(between_proj, fused_dict_exec, top_k)` for a `SortExec` sitting
+/// over a completed count-descending [`FusedDictGroupExec`] aggregate.
+type MatchedDictGroupTopK = (
+    Option<Arc<dyn ExecutionPlan>>,
+    Arc<dyn ExecutionPlan>,
+    DictTopKSpec,
+);
+
+/// Matches `sort` over an eligible completed (`Single`/`Final`)
+/// dictionary-group `AggregateExec` with descending count ordering and an
+/// optional secondary group-key tie-break (when `allow_secondary_key` is true).
+fn match_dict_group_top_k_sort(
+    sort: &SortExec,
+    limit: usize,
+    allow_secondary_key: bool,
+) -> Option<MatchedDictGroupTopK> {
+    if limit == 0 {
+        return None;
+    }
+    let sort_exprs = sort.expr();
+    let max_keys = if allow_secondary_key { 2 } else { 1 };
+    if sort_exprs.is_empty() || sort_exprs.len() > max_keys {
+        return None;
+    }
+
+    let (between_proj, agg_candidate) = peel_pure_proj_under_sort(sort)?;
+
+    // Primary sort key must be a descending count aggregate column (`agg_col >= 1`).
+    let primary = sort_exprs.first();
+    if !primary.options.descending {
+        return None;
+    }
+    let primary_sort_col = (primary.expr.as_ref() as &dyn Any)
+        .downcast_ref::<Column>()?
+        .index();
+    let primary_agg_col = map_sort_col_through_proj(between_proj.as_ref(), primary_sort_col)?;
+    if primary_agg_col == 0 {
+        return None;
+    }
+    let count_agg_idx = primary_agg_col - 1;
+
+    // Optional secondary sort key must be the single group key (`agg_col == 0`).
+    let key_tie_break = if let Some(sec) = sort_exprs.get(1) {
+        let sec_sort_col = (sec.expr.as_ref() as &dyn Any)
+            .downcast_ref::<Column>()?
+            .index();
+        let sec_agg_col = map_sort_col_through_proj(between_proj.as_ref(), sec_sort_col)?;
+        if sec_agg_col != 0 {
+            return None;
+        }
+        Some((sec.options.descending, sec.options.nulls_first))
+    } else {
+        None
+    };
+
+    let agg = agg_candidate.downcast_ref::<AggregateExec>()?;
+    let fused = try_fuse_dict_group_aggregate(agg, false)?;
+    let dict_exec = fused.downcast_ref::<FusedDictGroupExec>()?;
+    if !matches!(
+        dict_exec.spec().output_mode,
+        AggregateOutputMode::Single | AggregateOutputMode::Final
+    ) {
+        return None;
+    }
+    let agg_kind = dict_exec.spec().aggs.get(count_agg_idx)?;
+    if !matches!(
+        agg_kind,
+        DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
+    ) {
+        return None;
+    }
+
+    Some((
+        between_proj,
+        fused,
+        DictTopKSpec {
+            limit,
+            count_agg_idx,
+            key_tie_break,
+        },
+    ))
+}
+
+/// Pushes a `GlobalLimitExec(skip > 0, fetch = Some(F))` offset into a local
+/// single-key `FrontLight` count-DESC [`FusedDictGroupExec`] when no `HAVING`
+/// filter or secondary sort key is present.
+///
+/// Retains `skip + fetch` candidates through full aggregation and cutoff tie
+/// resolution, consumes `skip` once during final winner rendering so only the
+/// surviving visible interval is decoded into Arrow, preserves pure projections,
+/// drops any redundant `SortPreservingMergeExec` once the fused child emits one
+/// partition, rewrites outer `SortExec`/`LocalLimitExec` fetch to `fetch`, and
+/// rewrites the outer `GlobalLimitExec` to `skip = 0` so offset is never
+/// applied twice.
+fn try_push_dict_group_top_k_with_offset(
+    node: &Arc<dyn ExecutionPlan>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let glim = node.downcast_ref::<GlobalLimitExec>()?;
+    let skip = glim.skip();
+    let fetch = glim.fetch()?;
+    if skip == 0 || fetch == 0 {
+        return None;
+    }
+    let retention_limit = skip.checked_add(fetch)?;
+    let (wrappers, _spm_info, sort) = peel_limit_to_sort(glim, retention_limit)?;
+    let (between_proj, fused, top_k) = match_dict_group_top_k_sort(sort, retention_limit, false)?;
+    let dict_exec = fused.downcast_ref::<FusedDictGroupExec>()?;
+    if !super::grouped_exec::is_front_light_engine_eligible(dict_exec.spec(), Some(top_k), None) {
+        return None;
+    }
+
+    let bounded: Arc<dyn ExecutionPlan> = Arc::new(
+        dict_exec
+            .with_top_k_cloned(Some(top_k))
+            .with_top_k_offset(skip),
+    );
+    let new_sort: Arc<dyn ExecutionPlan> = Arc::new(
+        SortExec::new(sort.expr().clone(), Arc::clone(&bounded))
+            .with_fetch(Some(fetch))
+            .with_preserve_partitioning(false),
+    );
+    let mut wrapped = rewrap_sort_and_optional_proj(&new_sort, between_proj, bounded)?;
+    for wrapper in wrappers.into_iter().rev() {
+        wrapped = match wrapper {
+            LimitSortWrapper::Projection(proj) => proj
+                .replace_children(
+                    vec![wrapped],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+                .ok()?,
+            LimitSortWrapper::LocalLimit => Arc::new(LocalLimitExec::new(wrapped, fetch)),
+        };
+    }
+    Some(Arc::new(GlobalLimitExec::new(wrapped, 0, Some(fetch))))
 }
 
 /// Maps a `SortExec` column index through an optional pure `ProjectionExec`
@@ -560,68 +807,9 @@ fn rewrap_sort_and_optional_proj(
 fn try_push_dict_group_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
     let sort = node.downcast_ref::<SortExec>()?;
     let limit = sort.fetch()?;
-    if limit == 0 {
-        return None;
-    }
-
-    let sort_exprs = sort.expr();
-    if sort_exprs.is_empty() || sort_exprs.len() > 2 {
-        return None;
-    }
-
-    let (between_proj, agg_candidate) = peel_pure_proj_under_sort(sort)?;
-
-    // Primary sort key must be a descending count aggregate column (`agg_col >= 1`).
-    let primary = sort_exprs.first();
-    if !primary.options.descending {
-        return None;
-    }
-    let primary_sort_col = (primary.expr.as_ref() as &dyn Any)
-        .downcast_ref::<Column>()?
-        .index();
-    let primary_agg_col = map_sort_col_through_proj(between_proj.as_ref(), primary_sort_col)?;
-    if primary_agg_col == 0 {
-        return None;
-    }
-    let count_agg_idx = primary_agg_col - 1;
-
-    // Optional secondary sort key must be the single group key (`agg_col == 0`).
-    let key_tie_break = if let Some(sec) = sort_exprs.get(1) {
-        let sec_sort_col = (sec.expr.as_ref() as &dyn Any)
-            .downcast_ref::<Column>()?
-            .index();
-        let sec_agg_col = map_sort_col_through_proj(between_proj.as_ref(), sec_sort_col)?;
-        if sec_agg_col != 0 {
-            return None;
-        }
-        Some((sec.options.descending, sec.options.nulls_first))
-    } else {
-        None
-    };
-
-    let agg = agg_candidate.downcast_ref::<AggregateExec>()?;
-    let fused = try_fuse_dict_group_aggregate(agg, false)?;
+    let (between_proj, fused, top_k) = match_dict_group_top_k_sort(sort, limit, true)?;
     let dict_exec = fused.downcast_ref::<FusedDictGroupExec>()?;
-    if !matches!(
-        dict_exec.spec().output_mode,
-        AggregateOutputMode::Single | AggregateOutputMode::Final
-    ) {
-        return None;
-    }
-    let agg_kind = dict_exec.spec().aggs.get(count_agg_idx)?;
-    if !matches!(
-        agg_kind,
-        DictGroupAggKind::CountStar | DictGroupAggKind::CountSameCol
-    ) {
-        return None;
-    }
-
-    let bounded: Arc<dyn ExecutionPlan> =
-        Arc::new(dict_exec.with_top_k_cloned(Some(DictTopKSpec {
-            limit,
-            count_agg_idx,
-            key_tie_break,
-        })));
+    let bounded: Arc<dyn ExecutionPlan> = Arc::new(dict_exec.with_top_k_cloned(Some(top_k)));
     rewrap_sort_and_optional_proj(node, between_proj, bounded)
 }
 

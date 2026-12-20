@@ -1405,6 +1405,10 @@ impl EngineWorkerState {
     /// Closes any open carry run at a source-window or finalization boundary,
     /// incrementing `bufs.hashes` only after `T1` accepts the record.
     ///
+    /// Admitted `CountSumAvg` carries (`6` or `7` words) route through a
+    /// cancellation-aware [`crate::engine::t1::T1Writer::push_lifted`] so
+    /// constant-key windows emit straight through `push_fixed`.
+    ///
     /// # Errors
     ///
     /// Propagates cancellation or `T1` push/flush errors without clearing `carry_open`.
@@ -1414,7 +1418,21 @@ impl EngineWorkerState {
         store: &mut crate::engine::block_store::BlockStore,
     ) -> DataFusionResult<()> {
         if self.bufs.carry_open {
-            t1.push_cancellable(&self.bufs.carry_rec, store, Some(&self.cancel))?;
+            let rec = self.bufs.carry_rec.as_slice();
+            match (
+                crate::engine::probe::HitLayout::of(&self.plan.record),
+                self.plan.record.key_words,
+            ) {
+                (Some(crate::engine::probe::HitLayout::CountSumAvg), 1) => {
+                    t1.writer(Some(&self.cancel)).push_lifted::<6>(rec, store)?;
+                }
+                (Some(crate::engine::probe::HitLayout::CountSumAvg), 2) => {
+                    t1.writer(Some(&self.cancel)).push_lifted::<7>(rec, store)?;
+                }
+                _ => {
+                    t1.push_cancellable(rec, store, Some(&self.cancel))?;
+                }
+            }
             self.bufs.hashes += 1;
             self.bufs.carry_open = false;
         }
@@ -2217,7 +2235,7 @@ mod source_window_close_tests {
     use crate::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
 
     /// Builds a minimal single-column `COUNT(*)` worker over `pool` and `cancel`.
-    fn test_worker(
+    pub(super) fn test_worker(
         pool: &Arc<dyn MemoryPool>,
         cancel: &CancellationToken,
     ) -> (EngineWorkerState, crate::engine::RecordDesc) {

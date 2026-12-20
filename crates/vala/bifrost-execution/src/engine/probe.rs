@@ -21,11 +21,14 @@ use super::{DistinctDesc, FoldDesc, MOVING_BIT, RecordDesc, SlotKind, copy_words
 use crate::storage::dictionary::key::{KeyHash, KeyHashStream};
 
 mod aggregate_fold;
+pub(crate) use aggregate_fold::HitLayout;
+#[cfg(test)]
+pub(crate) use aggregate_fold::fused_kernel_blocks;
 use aggregate_fold::hash_counted;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use aggregate_fold::q11_pair_kernel_blocks;
 #[cfg(test)]
-pub(super) use aggregate_fold::{FUSED_KERNELS, HitLayout, KernelId};
+pub(super) use aggregate_fold::{FUSED_KERNELS, KernelId};
 
 /// Cancellation check cadence inside table probing loops.
 const CANCEL_POLL_INTERVAL: usize = 1024;

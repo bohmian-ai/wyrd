@@ -1960,3 +1960,5 @@ async fn packed_and_exact_width_fixed_plus_str_match_datafusion_across_parts()
     }
     Ok(())
 }
+
+include!("csa_tests.rs");

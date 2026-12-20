@@ -6,8 +6,6 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array, Int8Array,
@@ -71,22 +69,10 @@ macro_rules! with_key_slice {
     };
 }
 
+#[path = "tile_ingest_csa.rs"]
+pub(super) mod csa;
 #[cfg(test)]
-static TYPED_AVG_TILE_ROWS: AtomicUsize = AtomicUsize::new(0);
-
-/// Resets the test-only counter tracking rows folded by typed `AvgF64` tile
-/// dispatch (excluding `PrimNumTile::Fallback`).
-#[cfg(test)]
-pub(crate) fn reset_typed_avg_tile_rows_for_test() {
-    TYPED_AVG_TILE_ROWS.store(0, AtomicOrdering::Relaxed);
-}
-
-/// Returns the number of rows folded by typed `AvgF64` tile dispatch since the last reset.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn typed_avg_tile_rows_for_test() -> usize {
-    TYPED_AVG_TILE_ROWS.load(AtomicOrdering::Relaxed)
-}
+pub(crate) use csa::{reset_typed_avg_tile_rows_for_test, typed_avg_tile_rows_for_test};
 
 /// Reusable per-column 1,024-row buffer holding only the 1 KiB validity mask
 /// for nullable Arrow integer tiles, and lazily allocating the 8 KiB `bits`
@@ -391,11 +377,11 @@ struct TileKeyAccess<'a> {
 
 /// Decoded per-row fixed-key registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FixedKeyRow {
+pub(super) struct FixedKeyRow {
     /// Low packed key word.
-    lo: u64,
+    pub(super) lo: u64,
     /// High packed key word, `0` for a narrow (at most 64-bit) schema.
-    hi: u64,
+    pub(super) hi: u64,
     /// Whether the row's fixed key is valid.
     valid: bool,
 }
@@ -404,7 +390,7 @@ impl FixedKeyRow {
     /// Splits a packed `scratch_fixed` key, keeping its high word only for a `wide` (over 64-bit)
     /// schema, so stale bits above a narrow key never split a run.
     #[inline]
-    fn unpack(packed: u128, wide: bool, valid: bool) -> Self {
+    pub(super) fn unpack(packed: u128, wide: bool, valid: bool) -> Self {
         Self {
             lo: u64::try_from(packed & u128::from(u64::MAX)).unwrap_or(0),
             hi: if wide {
@@ -505,6 +491,11 @@ pub(super) fn push_decoded_tile_fast(
             (true, 7) => push_w!(7),
             _ => unreachable!("dict_count_stack_layout validates (wide, words)"),
         };
+    }
+    if let Some(res) =
+        csa::try_push_count_sum_avg_tile(plan, aggs, tile_cols, tile_len, bufs, ctx, &mut sink)
+    {
+        return res;
     }
     let keys = TileKeyAccess {
         fixed: prepare_fixed_access(plan, tile_cols, tile_len, bufs, ctx)?,
@@ -1257,8 +1248,10 @@ fn tile_validity_of<'a>(tile: &PreparedPrimitiveTile<'a>) -> TileValidity<'a> {
     }
 }
 
+/// Binds a decoded [`TileCol`] once per tile into a typed [`PrimNumTile`]
+/// view, returning [`PrimNumTile::Fallback`] for Arrow or constant columns.
 #[inline]
-fn open_prim_num_tile<'a>(
+pub(super) fn open_prim_num_tile<'a>(
     col: TileCol<'a>,
     in_dt: &'a DataType,
     out_dt: &'a DataType,
@@ -1510,6 +1503,8 @@ fn fold_op_range(
     rows: Range<usize>,
     rec: &mut [u64],
 ) -> DataFusionResult<()> {
+    #[cfg(test)]
+    csa::record_fold_op_range_call();
     let desc = &inputs.plan.record;
     match *op {
         PreparedAggOp::CountStar { off, .. } => {
@@ -1602,7 +1597,7 @@ fn fold_avg_range(
     match src {
         PrimNumTile::RunEnd { bits, valid, ptype } => {
             #[cfg(test)]
-            TYPED_AVG_TILE_ROWS.fetch_add(rows.len(), AtomicOrdering::Relaxed);
+            csa::add_typed_avg_tile_rows(rows.len());
             for r in rows.filter(|&r| valid[r]) {
                 add(run_end_f64(bits[r], ptype));
             }
@@ -1616,12 +1611,12 @@ fn fold_avg_range(
         }
         typed if signed => {
             #[cfg(test)]
-            TYPED_AVG_TILE_ROWS.fetch_add(rows.len(), AtomicOrdering::Relaxed);
+            csa::add_typed_avg_tile_rows(rows.len());
             typed.visit_bits(rows, None, |v| add(v.cast_signed() as f64))?;
         }
         typed => {
             #[cfg(test)]
-            TYPED_AVG_TILE_ROWS.fetch_add(rows.len(), AtomicOrdering::Relaxed);
+            csa::add_typed_avg_tile_rows(rows.len());
             typed.visit_bits(rows, Some(u64::MAX), |v| add(v as f64))?;
         }
     }
@@ -1783,7 +1778,11 @@ fn f64_to_f32_checked(v: f64) -> f32 {
 ///
 /// # Errors
 /// Returns [`DataFusionError`] when an Arrow fallback key column fails to pack.
-fn prepare_fixed_tile_fast(
+///
+/// # Panics
+/// Panics if any schema column's `proj_col` falls outside `tile_cols` or if
+/// `tile_len` exceeds a column's decoded row count or `ancestor_valid`.
+pub(super) fn prepare_fixed_tile_fast(
     schema: &FixedKeySchema,
     tile_cols: &[TileCol<'_>],
     tile_len: usize,
@@ -2234,7 +2233,7 @@ pub(super) fn extract_f64_value(
 
 /// Converts one [`TileCol::RunEnd`] value's bits to `f64` according to `ptype`.
 #[inline]
-fn run_end_f64(bits: u64, ptype: PType) -> f64 {
+pub(super) fn run_end_f64(bits: u64, ptype: PType) -> f64 {
     match ptype {
         PType::F32 => f64::from(f32::from_bits(
             u32::try_from(bits & 0xffff_ffff).unwrap_or(0),

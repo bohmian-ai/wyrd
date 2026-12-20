@@ -68,12 +68,26 @@ pub(crate) fn q11_pair_kernel_blocks(nullable: bool) -> usize {
         .sum()
 }
 
+/// Returns how many blocks the fused kernel `(layout, kw, rw)` has folded so
+/// far in this process, reusing the recorded kernel identity without
+/// re-classifying `RecordDesc`.
+#[cfg(test)]
+pub(crate) fn fused_kernel_blocks(layout: HitLayout, kw: usize, rw: usize) -> usize {
+    let seen = FUSED_KERNELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    seen.iter()
+        .filter(|(id, _, _)| *id == (layout, kw, rw))
+        .map(|(_, _, blocks)| blocks)
+        .sum()
+}
+
 /// Record layout a fused hit kernel folds with compile-time offsets.
 ///
 /// Each validity-tracked layout is the physical order [`RecordDesc::try_new`]
 /// builds: `[key; KW][slots][implicit Count?][validity]`, one validity word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::engine) enum HitLayout {
+pub(crate) enum HitLayout {
     /// `[key; KW][Count sentinel][MinCode]` without validity
     /// ([`is_count_rep_layout`]): `COUNT(*)` with a representative.
     CountRep,
@@ -98,7 +112,7 @@ impl HitLayout {
     /// [`fold_record`](super::fold_record) word-for-word, or `None` for any
     /// other layout (group sentinels, other slot kinds, orders, or offsets).
     #[must_use]
-    pub(super) fn of(desc: &RecordDesc) -> Option<Self> {
+    pub(crate) fn of(desc: &RecordDesc) -> Option<Self> {
         use SlotKind::{AvgF64, Count, MinCode, SumI64};
         if is_count_rep_layout(desc) {
             Some(Self::CountRep)

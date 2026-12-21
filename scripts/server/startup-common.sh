@@ -233,8 +233,8 @@ else
 fi
 
 # Verify no Node, NGINX, retired UI directory, or native .node addon exists
-# anywhere in the delivered image root filesystem (unlimited depth, fail-closed
-# on scanner errors).
+# anywhere in the delivered image root filesystem or declared /var/lib/wyrd
+# data volume (unlimited depth, fail-closed on scanner errors).
 docker run --rm -u root --entrypoint /bin/sh "$image" -c '
   set -eu
   for cmd in node npm pnpm nginx; do
@@ -249,7 +249,7 @@ docker run --rm -u root --entrypoint /bin/sh "$image" -c '
       exit 1
     fi
   done
-  found_artifacts="$(find / -xdev \( \( -type f -o -type l \) \( -name "node" -o -name "npm" -o -name "pnpm" -o -name "nginx" -o -name "*.node" \) -o -name "wyrd-ai-ui" \))"
+  found_artifacts="$(find / /var/lib/wyrd -xdev \( \( -type f -o -type l \) \( -name "node" -o -name "npm" -o -name "pnpm" -o -name "nginx" -o -name "*.node" \) -o -name "wyrd-ai-ui" \))"
   if [ -n "$found_artifacts" ]; then
     echo "unexpected Node/NGINX/UI artifact in image: $found_artifacts" >&2
     exit 1

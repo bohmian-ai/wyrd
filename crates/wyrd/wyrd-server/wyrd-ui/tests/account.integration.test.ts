@@ -2277,7 +2277,7 @@ test('Account pages 51 active personal credentials across the 50-row boundary wi
     recorder.reset();
     await coldPage.getByRole('link', { name: 'Newest keys' }).click();
     await expect.poll(() => coldPage.locator('[data-testid="credential-name"]').count()).toBe(50);
-    await coldPage.waitForLoadState('networkidle');
+    await recorder.waitForSettled();
     expect(await coldPage.locator('[data-testid="credential-name"]').allInnerTexts()).toEqual(
       expectedPage1.map((k) => k.name),
     );
@@ -2417,23 +2417,66 @@ test('Rust deep link, ambiguous cookies, foreign origin mutation, workspace swit
     expect(revokedRes.status).toBe(204);
 
     // Click the revoked target workspace in Account's switcher: MUST land on tenantB login after EXACTLY 1 selection check,
-    // with zero transient protected tenantB content rendered at any point during replacement.
-    await pageA.evaluate(
+    // with zero transient protected tenantB content rendered at any point during document replacement.
+    // Arm a document-start MutationObserver via addInitScript backed by sessionStorage so observation
+    // survives window.location.assign into any target workspace document and through tenantB's login page.
+    await pageA.evaluate(() => {
+      window.sessionStorage.setItem('__wyrdRevokedSwitchArmed', '1');
+      window.sessionStorage.setItem(
+        '__wyrdRevokedSwitchObs',
+        JSON.stringify({ observedPaths: [], revealed: [] }),
+      );
+    });
+    await pageA.addInitScript(
       ({ targetKey, targetUser }: { targetKey: string; targetUser: string }) => {
-        const revealed: string[] = [];
-        const check = () => {
-          if (window.location.pathname.startsWith(`/t/${targetKey}`) && !window.location.pathname.endsWith('/login')) {
-            if (document.querySelector('[data-testid="profile"]')) revealed.push('profile');
-            if (document.querySelector('table[aria-label="API keys"] tbody tr')) revealed.push('credential-row');
-            if (document.body?.innerText?.includes(targetUser)) revealed.push('target-username');
+        if (window.sessionStorage.getItem('__wyrdRevokedSwitchArmed') !== '1') return;
+        const readState = (): {
+          observedPaths: string[];
+          revealed: string[];
+        } => {
+          try {
+            const raw = window.sessionStorage.getItem('__wyrdRevokedSwitchObs');
+            if (raw) return JSON.parse(raw) as {
+              observedPaths: string[];
+              revealed: string[];
+            };
+          } catch {
+            // Fall through to default state.
+          }
+          return { observedPaths: [], revealed: [] };
+        };
+        const writeState = (state: {
+          observedPaths: string[];
+          revealed: string[];
+        }) => {
+          window.sessionStorage.setItem('__wyrdRevokedSwitchObs', JSON.stringify(state));
+        };
+        const path = window.location.pathname;
+        if (!path.startsWith(`/t/${targetKey}`)) return;
+        const initial = readState();
+        initial.observedPaths.push(path);
+        writeState(initial);
+        const recordIfRevealed = () => {
+          if (window.sessionStorage.getItem('__wyrdRevokedSwitchArmed') !== '1') return;
+          const hits: string[] = [];
+          if (document.querySelector('[data-testid="profile"]')) hits.push('profile');
+          if (document.querySelector('table[aria-label="API keys"] tbody tr')) hits.push('credential-row');
+          if (document.querySelector('[data-testid="sidebar-recent"]')) hits.push('sidebar-recent');
+          if (document.body?.innerText?.includes(targetUser)) hits.push('target-username');
+          if (hits.length > 0) {
+            const state = readState();
+            state.revealed.push(...hits);
+            writeState(state);
           }
         };
-        const observer = new MutationObserver(check);
-        observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-        (window as unknown as { __wyrdRevokedSwitchObs?: { revealed: string[]; stop: () => void } }).__wyrdRevokedSwitchObs = {
-          revealed,
-          stop: () => observer.disconnect(),
-        };
+        const observer = new MutationObserver(() => recordIfRevealed());
+        observer.observe(document, { childList: true, subtree: true, characterData: true });
+        document.addEventListener('DOMContentLoaded', recordIfRevealed);
+        window.addEventListener('pagehide', () => {
+          recordIfRevealed();
+          observer.disconnect();
+        });
+        recordIfRevealed();
       },
       { targetKey: tenantB.key, targetUser: tenantB.username },
     );
@@ -2442,13 +2485,21 @@ test('Rust deep link, ambiguous cookies, foreign origin mutation, workspace swit
     await switchRegion.locator('button:not([aria-current="true"])').filter({ hasNotText: 'Sign out' }).first().click();
     await expect.poll(() => new URL(pageA.url()).pathname).toBe(`/t/${tenantB.key}/login`);
     await pageA.getByLabel('Username').waitFor();
-    const transientReveals = await pageA.evaluate(() => {
-      const obs = (window as unknown as { __wyrdRevokedSwitchObs?: { revealed: string[]; stop: () => void } })
-        .__wyrdRevokedSwitchObs;
-      obs?.stop();
-      return obs?.revealed ?? [];
+    const switchObs = await pageA.evaluate(() => {
+      const raw = window.sessionStorage.getItem('__wyrdRevokedSwitchObs');
+      window.sessionStorage.removeItem('__wyrdRevokedSwitchArmed');
+      window.sessionStorage.removeItem('__wyrdRevokedSwitchObs');
+      return raw
+        ? (JSON.parse(raw) as {
+            observedPaths: string[];
+            revealed: string[];
+          })
+        : null;
     });
-    expect(transientReveals).toEqual([]);
+    expect(switchObs).not.toBeNull();
+    expect(switchObs!.observedPaths.length).toBeGreaterThanOrEqual(1);
+    expect(switchObs!.observedPaths).toContain(`/t/${tenantB.key}/login`);
+    expect(switchObs!.revealed).toEqual([]);
     expect(await pageA.locator('[data-testid="profile"]').count()).toBe(0);
     const targetSessionChecks = switchRec
       .all()

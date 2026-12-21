@@ -127,26 +127,29 @@ rm -f "$probe_ts"
 
 echo "==> Rebuilding SPA version B with the mutated projection active and proving idempotent regeneration"
 build_variant "rebuild-v2"
-mtime_before="$(stat -c %Y.%N "$contracts_file")"
-bytes_before="$(sha256sum "$contracts_file" | awk '{print $1}')"
 python3 - "$worktree" "$contracts_file" "$mutated_bundle" <<'PY'
-import json, sys
+import hashlib, json, sys
 from pathlib import Path
 
 worktree, contracts_path, bundle_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 sys.path.insert(0, str(worktree))
 from scripts import gen_ts_types
 
+mtime_before = contracts_path.stat().st_mtime_ns
+bytes_before = hashlib.sha256(contracts_path.read_bytes()).hexdigest()
+
 bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
 spa_text, _ = gen_ts_types.render_spa(bundle)
 assert gen_ts_types.write_if_changed(contracts_path, spa_text) is False
+
+mtime_after = contracts_path.stat().st_mtime_ns
+bytes_after = hashlib.sha256(contracts_path.read_bytes()).hexdigest()
+if mtime_before != mtime_after or bytes_before != bytes_after:
+    raise SystemExit(
+        f"error: unchanged regeneration altered mutated contracts.ts "
+        f"(mtime_ns {mtime_before} -> {mtime_after}, sha256 {bytes_before} -> {bytes_after})"
+    )
 PY
-mtime_after="$(stat -c %Y.%N "$contracts_file")"
-bytes_after="$(sha256sum "$contracts_file" | awk '{print $1}')"
-if [[ "$mtime_before" != "$mtime_after" || "$bytes_before" != "$bytes_after" ]]; then
-  echo "error: unchanged regeneration altered mutated contracts.ts ($mtime_before/$bytes_before != $mtime_after/$bytes_after)" >&2
-  exit 1
-fi
 
 read -r prev_entry prev_etag < <(python3 -c '
 import json, sys

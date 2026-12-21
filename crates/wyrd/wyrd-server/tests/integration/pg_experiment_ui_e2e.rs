@@ -1161,6 +1161,10 @@ async fn experiment_ui_journey() {
             !body.contains("verified real storage bytes"),
             "{label} leaked readme content: {body}"
         );
+        assert!(
+            !body.contains("alpha-0000") && !body.contains("alpha-0001"),
+            "{label} leaked seeded alpha analytical values: {body}"
+        );
     };
     let assert_no_beta_disclosure = |label: &str, body: &str| {
         assert!(
@@ -1170,6 +1174,10 @@ async fn experiment_ui_journey() {
         assert!(
             !body.contains("TENANT_B_CONFIDENTIAL_BYTES"),
             "{label} leaked tenant B bytes: {body}"
+        );
+        assert!(
+            !body.contains("beta-secret-0000") && !body.contains("beta-secret-0001"),
+            "{label} leaked seeded beta analytical values: {body}"
         );
     };
 
@@ -1279,6 +1287,7 @@ async fn experiment_ui_journey() {
                 "WYRD_PERMISSION_403_DENIED_RBAC",
                 "denied viewer native table refusal must be RBAC: {transport:?}"
             );
+            assert_no_alpha_disclosure("denied native table", &transport.to_string());
         }
         other => panic!("expected Transport RBAC error for denied viewer, got {other:?}"),
     }
@@ -1376,9 +1385,15 @@ async fn experiment_ui_journey() {
         .expect("tenant A must not query tenant B's native table");
     match &a_to_b_sql_err {
         wyrd_client::bifrost::BifrostClientError::Transport(transport) => {
-            assert!(
-                matches!(transport.status(), 400 | 403 | 404),
-                "A->B native table refusal must be client/auth/not-found problem, got: {transport:?}"
+            assert_eq!(
+                transport.status(),
+                404,
+                "A->B native table refusal must conceal foreign table as 404, got: {transport:?}"
+            );
+            assert_eq!(
+                transport.code(),
+                "WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND",
+                "A->B native table refusal must return foreign-table concealment code: {transport:?}"
             );
             assert_no_beta_disclosure("A->B native table", &transport.to_string());
         }
@@ -1493,9 +1508,15 @@ async fn experiment_ui_journey() {
         .expect("tenant B must not query tenant A's native table");
     match &b_to_a_sql_err {
         wyrd_client::bifrost::BifrostClientError::Transport(transport) => {
-            assert!(
-                matches!(transport.status(), 400 | 403 | 404),
-                "B->A native table refusal must be client/auth/not-found problem, got: {transport:?}"
+            assert_eq!(
+                transport.status(),
+                404,
+                "B->A native table refusal must conceal foreign table as 404, got: {transport:?}"
+            );
+            assert_eq!(
+                transport.code(),
+                "WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND",
+                "B->A native table refusal must return foreign-table concealment code: {transport:?}"
             );
             assert_no_alpha_disclosure("B->A native table", &transport.to_string());
         }

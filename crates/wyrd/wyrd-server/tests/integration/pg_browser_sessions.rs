@@ -3658,6 +3658,8 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::{GrpcConfig, HttpConfig};
 
+    let capture = wyrd_testing::StatementCapture::installed(&["request"]);
+
     let http_port = std::net::TcpListener::bind("127.0.0.1:0")
         .expect("http port")
         .local_addr()
@@ -3794,28 +3796,19 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
                     "create human user in {tenant_slug} failed: {}",
                     created.status()
                 );
-                let login = http
-                    .post(format!("{base_url}/auth/browser/password/login"))
-                    .header("origin", &base_url)
-                    .json(&json!({
-                        "tenant": tenant_slug,
-                        "username": username,
-                        "password": human_pw,
-                    }))
-                    .send()
-                    .await
-                    .expect("human browser login");
+                let login = wyrd_testing::human_login::post_password_login(
+                    &http,
+                    &base_url,
+                    &base_url,
+                    &tenant_slug,
+                    &username,
+                    human_pw,
+                )
+                .await
+                .expect("human browser login");
                 assert_eq!(login.status(), StatusCode::OK);
-                let prefix = format!("wyrd_session_{tenant_slug}=");
-                login
-                    .headers()
-                    .get_all(reqwest::header::SET_COOKIE)
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .filter_map(|v| v.split(';').next())
-                    .find(|pair| pair.starts_with(&prefix))
-                    .expect("real browser session cookie")
-                    .to_owned()
+                wyrd_testing::human_login::tenant_session_cookie(login.headers(), &tenant_slug)
+                    .expect("non-empty browser session cookie")
             }
         };
     let cookie_a = create_and_login_human(
@@ -3832,6 +3825,19 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
         "viewer".to_owned(),
     )
     .await;
+    // Positive validity control: prove tenant B's browser cookie is a live, accepted
+    // credential in tenant B before using it for cross-workspace 401 refusal checks.
+    let cookie_b_session = http
+        .get(format!("{base_url}/auth/browser/session?tenant={tenant_b}"))
+        .header("cookie", &cookie_b)
+        .send()
+        .await
+        .expect("tenant B session validity probe");
+    assert_eq!(
+        cookie_b_session.status(),
+        StatusCode::OK,
+        "tenant B cookie must resolve as an active session in tenant B"
+    );
 
     // 1. Card text preview deserializes cleanly with exact text and zero limitations;
     // binary text-preview returns 200 with null content and explicit non-empty limitations.
@@ -4042,6 +4048,7 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
         .expect("execution_id")
         .to_owned();
 
+    let _ = capture.take();
     let foreign_cancel = http
         .post(format!(
             "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}/cancel"
@@ -4051,11 +4058,30 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
         .send()
         .await
         .expect("foreign cancel");
+    let foreign_stmts = capture.take();
     assert_eq!(foreign_cancel.status(), StatusCode::FORBIDDEN);
     let foreign_cancel_body: Value = foreign_cancel.json().await.expect("foreign cancel json");
     assert_eq!(
         foreign_cancel_body["code"],
         json!("WYRD_AUTH_403_ORIGIN_REFUSED")
+    );
+    let foreign_session_resolutions = foreign_stmts
+        .iter()
+        .filter(|(_, sql)| sql.contains("auth_browser_sessions"))
+        .count();
+    let foreign_cancel_dispatches = foreign_stmts
+        .iter()
+        .filter(|(_, sql)| {
+            sql.contains("UPDATE wyrd.verifier_executions") && sql.contains("cancelled")
+        })
+        .count();
+    assert_eq!(
+        foreign_session_resolutions, 0,
+        "foreign-origin cancel must not resolve browser session before Origin refusal: {foreign_stmts:?}"
+    );
+    assert_eq!(
+        foreign_cancel_dispatches, 0,
+        "foreign-origin cancel must not dispatch cancellation update: {foreign_stmts:?}"
     );
     let after_foreign: Value = http
         .get(format!(
@@ -4074,6 +4100,7 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
         "foreign-origin cancel must not dispatch: {after_foreign}"
     );
 
+    let _ = capture.take();
     let same_origin_cancel = http
         .post(format!(
             "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}/cancel"
@@ -4083,10 +4110,29 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
         .send()
         .await
         .expect("same-origin browser cookie cancel");
+    let same_origin_stmts = capture.take();
     assert!(
         same_origin_cancel.status().is_success(),
         "same-origin browser cookie cancel failed: {}",
         same_origin_cancel.status()
+    );
+    let same_origin_session_resolutions = same_origin_stmts
+        .iter()
+        .filter(|(_, sql)| sql.contains("auth_browser_sessions"))
+        .count();
+    let same_origin_cancel_dispatches = same_origin_stmts
+        .iter()
+        .filter(|(_, sql)| {
+            sql.contains("UPDATE wyrd.verifier_executions") && sql.contains("cancelled")
+        })
+        .count();
+    assert_eq!(
+        same_origin_session_resolutions, 1,
+        "same-origin cancel must resolve the browser session exactly once: {same_origin_stmts:?}"
+    );
+    assert_eq!(
+        same_origin_cancel_dispatches, 1,
+        "same-origin cancel must dispatch the cancellation update exactly once: {same_origin_stmts:?}"
     );
     let after_cancel: Value = http
         .get(format!(

@@ -370,6 +370,10 @@ impl CapacityDesk {
     /// # Panics
     /// Panics when the flush or the read fails.
     async fn call_subjects(&self) -> Vec<Option<String>> {
+        self.server
+            .settle_bifrost_outbox()
+            .await
+            .expect("gateway outbox settles");
         self.server.flush_bifrost().await.expect("rows publish");
         let rows: Vec<Value> = Bifrost::connect_with(&self.admin, BifrostOptions::default())
             .await
@@ -533,9 +537,9 @@ async fn direct_verification_runs_while_queued_capacity_is_held() {
         .to_string();
     assert_eq!(
         subjects.len(),
-        5,
-        "two model runs, the deferred writer's one turn, and its two-turn \
-         retry: {subjects:?}"
+        4,
+        "two model runs, the deferred writer's first turn, and its resumed \
+         retry turn: {subjects:?}"
     );
     assert!(
         subjects

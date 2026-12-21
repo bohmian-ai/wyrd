@@ -8,21 +8,21 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
-use datafusion::error::DataFusionError;
-use futures_util::{Stream, StreamExt};
-use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::oracle::dispatcher::{
+use bifrost_oracle::oracle::dispatcher::{
     AttemptEncoder, DispatchError, EligibleSourceLossCause, LiveFrame, NativeOutputTally,
     OraclePeerTransport, PEER_PROTOCOL_VERSION, WorkerAttemptStream,
 };
-use vala_bifrost_redux::oracle::follower::{
+use bifrost_oracle::oracle::follower::{
     AuthenticatedFollowerContext, FollowerResolutionError, PhysicalPlanFollowerError,
     authenticated_preflight,
 };
-use vala_bifrost_redux::oracle::peer::{
+use bifrost_oracle::oracle::peer::{
     PeerSecurityAudit, PeerTicketClaims, PeerTicketVerifier, ReservationBinding,
     ReservationOperationV1,
 };
+use datafusion::error::DataFusionError;
+use futures_util::{Stream, StreamExt};
+use tokio_util::sync::CancellationToken;
 use wyrd_runtime::resources::Workload;
 use wyrd_spec::vala::api::BifrostSecurityViolationKind;
 use wyrd_spec::vala::api::{ClusterRole, ExecuteFragmentRequest};
@@ -93,6 +93,122 @@ fn take_scribe_fragment_fault() -> Option<ScribeFragmentFault> {
         4 => Some(ScribeFragmentFault::RejectTicket),
         5 => Some(ScribeFragmentFault::CapacityRefused),
         _ => None,
+    }
+}
+
+/// Synchronization gate that holds one named Scribe participant immediately
+/// before injecting its armed [`ScribeFragmentFault`].
+///
+/// The gate lets a multi-sibling journey witness a sibling participant's
+/// retained capture during the same query attempt before releasing the target
+/// participant to fail.
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub struct ScribeFragmentFaultGate {
+    /// Target Scribe node expected to claim this gated fault.
+    target_node: wyrd_spec::vala::api::NodeId,
+    /// Fault injected once [`Self::release`] unblocks the participant.
+    fault: ScribeFragmentFault,
+    /// Whether the target participant has reached [`Self::hold`].
+    entered: std::sync::atomic::AtomicBool,
+    /// Whether the test harness has released the target participant to fail.
+    released: std::sync::atomic::AtomicBool,
+    /// Wakes the test harness once the target participant enters [`Self::hold`].
+    entered_notify: tokio::sync::Notify,
+    /// Wakes the parked participant once [`Self::release`] is called.
+    release_notify: tokio::sync::Notify,
+}
+
+#[cfg(feature = "test-support")]
+impl ScribeFragmentFaultGate {
+    /// Creates an armed, unentered gate targeting `target_node` with `fault`.
+    #[must_use]
+    fn new(target_node: wyrd_spec::vala::api::NodeId, fault: ScribeFragmentFault) -> Self {
+        Self {
+            target_node,
+            fault,
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            entered_notify: tokio::sync::Notify::new(),
+            release_notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Waits until the target Scribe participant has reached the pre-fault hold point.
+    pub async fn wait_entered(&self) {
+        loop {
+            let entered = self.entered_notify.notified();
+            if self.entered.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            entered.await;
+        }
+    }
+
+    /// Releases the parked participant so it injects its configured fault.
+    pub fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.release_notify.notify_waiters();
+    }
+
+    /// Marks the target participant as entered and waits until [`Self::release`].
+    async fn hold(&self) {
+        let released = self.release_notify.notified();
+        tokio::pin!(released);
+        self.entered
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.entered_notify.notify_waiters();
+        if self.released.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        released.await;
+    }
+}
+
+/// Process-wide node-targeted gated fault consumed once by the matching Scribe.
+#[cfg(feature = "test-support")]
+static GATED_SCRIBE_FRAGMENT_FAULT: std::sync::OnceLock<
+    std::sync::Mutex<Option<Arc<ScribeFragmentFaultGate>>>,
+> = std::sync::OnceLock::new();
+
+/// Arms `fault` for the next Scribe fragment executed on `target_node`,
+/// holding that participant on the returned [`ScribeFragmentFaultGate`]
+/// immediately before injecting the failure.
+///
+/// Fragments executed on any other Scribe node leave this gate intact and
+/// proceed normally, allowing a test to observe a sibling capture in the same
+/// query attempt before releasing the failure.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn arm_gated_scribe_fragment_fault_for_test(
+    target_node: wyrd_spec::vala::api::NodeId,
+    fault: ScribeFragmentFault,
+) -> Arc<ScribeFragmentFaultGate> {
+    let gate = Arc::new(ScribeFragmentFaultGate::new(target_node, fault));
+    let cell = GATED_SCRIBE_FRAGMENT_FAULT.get_or_init(|| std::sync::Mutex::new(None));
+    *cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&gate));
+    gate
+}
+
+/// Claims the armed gated fault when its target matches `local_node`.
+#[cfg(feature = "test-support")]
+fn take_gated_scribe_fragment_fault(
+    local_node: wyrd_spec::vala::api::NodeId,
+) -> Option<Arc<ScribeFragmentFaultGate>> {
+    let cell = GATED_SCRIBE_FRAGMENT_FAULT.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard
+        .as_ref()
+        .is_some_and(|gate| gate.target_node == local_node)
+    {
+        guard.take()
+    } else {
+        None
     }
 }
 
@@ -255,17 +371,33 @@ impl ScribeFragmentExecutor {
             return Err(DispatchError::Terminal);
         }
         #[cfg(feature = "test-support")]
-        let fault = take_scribe_fragment_fault();
+        let gated_fault = take_gated_scribe_fragment_fault(local_role.key.node_id);
+        #[cfg(feature = "test-support")]
+        let fault = gated_fault
+            .as_ref()
+            .map(|gate| gate.fault)
+            .or_else(take_scribe_fragment_fault);
         #[cfg(feature = "test-support")]
         match fault {
             Some(ScribeFragmentFault::UnavailableBeforeRows) => {
+                if let Some(gate) = &gated_fault {
+                    gate.hold().await;
+                }
                 return Err(DispatchError::Unavailable);
             }
             Some(ScribeFragmentFault::RejectTicket) => {
+                if let Some(gate) = &gated_fault {
+                    gate.hold().await;
+                }
                 tracing::error!("Scribe peer ticket verification failed (injected)");
                 return Err(DispatchError::Terminal);
             }
-            Some(ScribeFragmentFault::CapacityRefused) => return Err(DispatchError::Capacity),
+            Some(ScribeFragmentFault::CapacityRefused) => {
+                if let Some(gate) = &gated_fault {
+                    gate.hold().await;
+                }
+                return Err(DispatchError::Capacity);
+            }
             _ => {}
         }
         let verifier: Arc<dyn PeerTicketVerifier> = scribe.fragment_verifier();
@@ -314,9 +446,7 @@ impl ScribeFragmentExecutor {
         // Recomputed last, before any provider or tail I/O: the context names
         // the projection closure the leader intended, and
         // this proves it matches what this Scribe worker actually received.
-        match vala_bifrost_redux::oracle::peer::assignment_authority_digest_for(
-            &request.assignments,
-        ) {
+        match bifrost_oracle::oracle::peer::assignment_authority_digest_for(&request.assignments) {
             Ok(recomputed) if recomputed == claims.assignment_authority_digest => {}
             _ => {
                 tracing::error!("Scribe peer assignment-authority digest mismatch");
@@ -346,7 +476,7 @@ impl ScribeFragmentExecutor {
         // directory.
         let follower = scribe
             .resources()
-            .follower_execution(vala_bifrost_redux::resources::ORACLE_PARTITION_MEMORY_BYTES)
+            .follower_execution(bifrost_oracle::resources::ORACLE_PARTITION_MEMORY_BYTES)
             .map_err(|error| {
                 tracing::error!(%error, "Scribe follower execution could not be built");
                 DispatchError::Terminal
@@ -394,11 +524,17 @@ impl ScribeFragmentExecutor {
                 yield LiveFrame::Batch(batch);
                 #[cfg(feature = "test-support")]
                 if fault == Some(ScribeFragmentFault::UnavailableAfterFirstBatch) {
+                    if let Some(gate) = &gated_fault {
+                        gate.hold().await;
+                    }
                     Err(DispatchError::Unavailable)?;
                 }
             }
             #[cfg(feature = "test-support")]
             if fault == Some(ScribeFragmentFault::OmitFooter) {
+                if let Some(gate) = &gated_fault {
+                    gate.hold().await;
+                }
                 return;
             }
             scribe_owner.record_fragment_footer(tally.rows());
@@ -420,7 +556,7 @@ impl OraclePeerTransport for ScribeFragmentExecutor {
         _request: wyrd_spec::vala::api::ReserveNodeSlotsRequest,
     ) -> Result<
         Result<
-            vala_bifrost_redux::oracle::dispatcher::ParticipantGrant,
+            bifrost_oracle::oracle::dispatcher::ParticipantGrant,
             wyrd_spec::vala::api::ReservationRejected,
         >,
         DispatchError,
@@ -684,9 +820,9 @@ fn scribe_start_error(error: &PhysicalPlanFollowerError) -> DispatchError {
 /// a local fault rather than loss of a remote source: it is terminal at any
 /// row. Stale-object and tenant-invariant failures keep their own classes.
 fn scribe_stream_error(error: &DataFusionError) -> DispatchError {
-    if vala_bifrost_redux::oracle::is_stale_iceberg_object_error(error) {
+    if bifrost_oracle::oracle::is_stale_iceberg_object_error(error) {
         DispatchError::StaleObject
-    } else if vala_bifrost_redux::oracle::is_tenant_invariant_error(error) {
+    } else if bifrost_oracle::oracle::is_tenant_invariant_error(error) {
         DispatchError::TenantInvariant
     } else {
         DispatchError::Terminal

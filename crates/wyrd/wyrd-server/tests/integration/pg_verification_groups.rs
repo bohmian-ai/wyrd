@@ -15,14 +15,14 @@ use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::WyrdClient;
 use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::cards::Cards;

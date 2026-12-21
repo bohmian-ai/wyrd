@@ -4921,7 +4921,7 @@ async fn system_audit_decisions(
     srv.await_audit_retained()
         .await
         .expect("audit retention settles");
-    let replayed = vala_bifrost_redux::scribe::replay::replay_wal_directory(
+    let replayed = bifrost_oracle::scribe::replay::replay_wal_directory(
         srv.scribe_wal_root_for_test()
             .expect("the in-process server owns a WAL root"),
     )
@@ -5729,7 +5729,7 @@ async fn registered_builtins(
 
 /// The `namespace.name` of every table in the canonical built-in inventory.
 fn every_builtin() -> std::collections::BTreeSet<String> {
-    vala_bifrost_redux::tables::builtin_tables()
+    bifrost_oracle::tables::builtin_tables()
         .iter()
         .map(|definition| format!("{}.{}", definition.namespace, definition.name))
         .collect()

@@ -6,17 +6,17 @@
 //! acknowledgement before Scribe retires `StagedHotSourceRecordV1`. No
 //! PostgreSQL usage queue or projector loop exists.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use arrow::array::TimestampMicrosecondArray;
 use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::Schema;
+use bifrost_oracle::tables::{DomainTable as _, UsageHourlyTable};
+use bifrost_oracle::usage::{UsageEmitter, UsageSummary};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use uuid::Uuid;
-use vala_bifrost_redux::tables::{DomainTable as _, UsageHourlyTable};
-use vala_bifrost_redux::usage::{UsageEmitter, UsageSummary};
 use wyrd_spec::DataTenantId;
 
 use crate::scribe_outbox::{ScribeOutbox, ScribeWrite};
@@ -27,16 +27,22 @@ const SEND_BUDGET: Duration = Duration::from_secs(30);
 
 /// Emits published Scribe [`UsageSummary`] batches directly to
 /// `bifrost.system.usage_hourly` through the process [`ScribeOutbox`].
+///
+/// Holds a [`Weak`] reference to the outbox so the `Scribe -> ScribeUsageEmitter
+/// -> ScribeOutbox -> ScribeSink -> Scribe` chain cannot form a reference cycle
+/// that keeps [`BifrostStorage`] alive across shutdown.
 pub struct ScribeUsageEmitter {
     /// Process Scribe outbox used to submit fenced `UsageDelivery` batches.
-    outbox: Arc<ScribeOutbox>,
+    outbox: Weak<ScribeOutbox>,
 }
 
 impl ScribeUsageEmitter {
     /// Creates an emitter backed by `outbox`.
     #[must_use]
-    pub const fn new(outbox: Arc<ScribeOutbox>) -> Self {
-        Self { outbox }
+    pub fn new(outbox: Arc<ScribeOutbox>) -> Self {
+        Self {
+            outbox: Arc::downgrade(&outbox),
+        }
     }
 }
 
@@ -48,10 +54,12 @@ impl UsageEmitter for ScribeUsageEmitter {
         delivery_id: Uuid,
         summary: &UsageSummary,
     ) -> Result<(), String> {
+        let Some(outbox) = self.outbox.upgrade() else {
+            return Err("usage outbox closed".to_owned());
+        };
         let batch = rows(delivery_id, summary).map_err(|error| error.to_string())?;
         let deadline = Instant::now() + SEND_BUDGET;
-        let slot = self
-            .outbox
+        let slot = outbox
             .reserve_until(1, deadline.into_std())
             .await
             .map_err(|full| {
@@ -87,7 +95,7 @@ fn rows(
     summary: &UsageSummary,
 ) -> Result<RecordBatch, arrow::error::ArrowError> {
     let overflow = || arrow::error::ArrowError::ComputeError("usage sum exceeds i64".to_owned());
-    let count = |pick: fn(&vala_bifrost_redux::usage::UsageEntry) -> u64| {
+    let count = |pick: fn(&bifrost_oracle::usage::UsageEntry) -> u64| {
         summary
             .entries
             .iter()
@@ -128,7 +136,7 @@ fn rows(
 mod tests {
     use arrow::array::AsArray as _;
     use arrow::datatypes::Int64Type;
-    use vala_bifrost_redux::usage::{UsageEntry, UsageSummary};
+    use bifrost_oracle::usage::{UsageEntry, UsageSummary};
     use wyrd_spec::usage::{USAGE_METER_VERSION, UsageSource};
 
     use super::*;

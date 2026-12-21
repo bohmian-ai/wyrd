@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::scribe_outbox::ScribeOutbox;
-use vala_bifrost_redux::oracle::peer::{PeerSecurityAudit, PeerSecurityAuditError};
+use bifrost_oracle::oracle::peer::{PeerSecurityAudit, PeerSecurityAuditError};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{
@@ -106,7 +106,7 @@ mod tests {
     use super::*;
     use crate::components::gateway::recording::RecordingScribe;
     use crate::scribe_outbox::ScribeSink;
-    use vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
+    use bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
     use wyrd_spec::auth::PLATFORM_AUDIT_PRINCIPAL;
 
     /// Production peer audit stages exact system and verified-tenant identities.

@@ -1,11 +1,11 @@
 use arrow::datatypes::{DataType, Field};
-use futures_util::StreamExt as _;
-use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::oracle::analytical::AnalyticalLiveInspection;
-use vala_bifrost_redux::oracle::{
+use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::oracle::analytical::AnalyticalLiveInspection;
+use bifrost_oracle::oracle::{
     AuthorizedQueryContext, OracleQueryStream, QueryIpcDecoder, failed_terminal,
 };
+use futures_util::StreamExt as _;
 use wyrd_client::bifrost::BifrostOptions;
 use wyrd_client::bifrost::Correlation;
 use wyrd_runtime::permission::PermissionSet;
@@ -671,9 +671,8 @@ async fn prove_scheduled_analytical_peer_loss() -> Result<(), ServerJourneyError
     // racing the query's own completion.
     let victim_server = cluster.server(1).ok_or("missing follower node")?;
     let victim = victim_server.node_id();
-    let pause = std::sync::Arc::new(
-        vala_bifrost_redux::oracle::analytical::AnalyticalExecutePause::default(),
-    );
+    let pause =
+        std::sync::Arc::new(bifrost_oracle::oracle::analytical::AnalyticalExecutePause::default());
     victim_server
         .state()
         .bifrost_query()
@@ -908,9 +907,8 @@ async fn prove_scheduled_analytical_completion(
         .servers()
         .find(|server| server.node_id() != leader_id && server.state().bifrost.oracle().is_some())
         .ok_or("missing remote follower")?;
-    let pause = std::sync::Arc::new(
-        vala_bifrost_redux::oracle::analytical::AnalyticalExecutePause::default(),
-    );
+    let pause =
+        std::sync::Arc::new(bifrost_oracle::oracle::analytical::AnalyticalExecutePause::default());
     follower
         .state()
         .bifrost_query()
@@ -1053,7 +1051,7 @@ async fn prove_object_scoped_role_matrix() -> Result<(), ServerJourneyError> {
     let logs_uid = catalog
         .ensure_builtin(
             tenant,
-            vala_bifrost_redux::tables::builtin_table("logs", "records")
+            bifrost_oracle::tables::builtin_table("logs", "records")
                 .ok_or("no canonical bifrost.logs.records definition")?,
             wyrd_spec::auth::Attribution::unresolved(),
         )
@@ -1061,7 +1059,7 @@ async fn prove_object_scoped_role_matrix() -> Result<(), ServerJourneyError> {
     let spans_uid = catalog
         .ensure_builtin(
             tenant,
-            vala_bifrost_redux::tables::builtin_table("traces", "spans")
+            bifrost_oracle::tables::builtin_table("traces", "spans")
                 .ok_or("no canonical bifrost.traces.spans definition")?,
             wyrd_spec::auth::Attribution::unresolved(),
         )
@@ -1172,7 +1170,7 @@ async fn prove_canonical_catalog() -> Result<(), ServerJourneyError> {
     catalog
         .ensure_builtin(
             server.data_tenant_id(),
-            vala_bifrost_redux::tables::builtin_table("logs", "records")
+            bifrost_oracle::tables::builtin_table("logs", "records")
                 .ok_or("no canonical bifrost.logs.records definition")?,
             wyrd_spec::auth::Attribution::unresolved(),
         )
@@ -1310,7 +1308,7 @@ async fn prove_service_b_acts_for_service_a() -> Result<(), ServerJourneyError> 
     let spans_uid = catalog
         .ensure_builtin(
             tenant,
-            vala_bifrost_redux::tables::builtin_table("traces", "spans")
+            bifrost_oracle::tables::builtin_table("traces", "spans")
                 .ok_or("no canonical bifrost.traces.spans definition")?,
             wyrd_spec::auth::Attribution::unresolved(),
         )
@@ -1818,7 +1816,7 @@ async fn prove_stream_admission_expiry() -> Result<(), ServerJourneyError> {
         .ok_or("server composed no Bifrost catalog")?
         .ensure_builtin(
             tenant,
-            vala_bifrost_redux::tables::builtin_table("logs", "records")
+            bifrost_oracle::tables::builtin_table("logs", "records")
                 .ok_or("no canonical bifrost.logs.records definition")?,
             wyrd_spec::auth::Attribution::unresolved(),
         )
@@ -2127,18 +2125,18 @@ impl EdgeTimeoutClient {
     /// not reach the pause within the bounded window.
     async fn paused_query(
         &self,
-        oracle: &vala_bifrost_redux::oracle::Oracle,
+        oracle: &bifrost_oracle::oracle::Oracle,
         sql: &str,
         deadline_ms: i64,
     ) -> Result<
         (
-            std::sync::Arc<vala_bifrost_redux::oracle::OraclePreparationPause>,
+            std::sync::Arc<bifrost_oracle::oracle::OraclePreparationPause>,
             tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>,
         ),
         ServerJourneyError,
     > {
         let request_id = RequestId::now_v7();
-        let pause = std::sync::Arc::new(vala_bifrost_redux::oracle::OraclePreparationPause::new(
+        let pause = std::sync::Arc::new(bifrost_oracle::oracle::OraclePreparationPause::new(
             request_id.clone(),
         ));
         oracle.bind_preparation_pause_for_test(Some(std::sync::Arc::clone(&pause)))?;

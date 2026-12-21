@@ -26,6 +26,7 @@ use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::error::WyrdError;
 
 use crate::http::error::WyrdErrorResponse;
+use crate::http::middleware::edge_timeout::is_bifrost_bulk_load_path;
 use crate::http::tenant_resource;
 
 /// Tower layer that wraps a service with the Wyrd-owned body size limiter.
@@ -36,7 +37,7 @@ pub struct WyrdBodyLimitLayer {
     /// Optional route-local maximum for enabled Scribe OTLP HTTP endpoints.
     scribe_max_bytes: Option<usize>,
     /// Process-root transport reservation owner used only by Scribe routes.
-    admission: Option<vala_bifrost_redux::gate::limits::BifrostTransportAdmission>,
+    admission: Option<bifrost_oracle::limits::BifrostTransportAdmission>,
     /// Process memory ledger every other buffered body is charged to.
     memory: ByteLedger,
 }
@@ -47,7 +48,7 @@ impl WyrdBodyLimitLayer {
     pub fn new(
         max_bytes: usize,
         scribe_max_bytes: Option<usize>,
-        admission: Option<vala_bifrost_redux::gate::limits::BifrostTransportAdmission>,
+        admission: Option<bifrost_oracle::limits::BifrostTransportAdmission>,
         memory: ByteLedger,
     ) -> Self {
         Self {
@@ -83,7 +84,7 @@ pub struct WyrdBodyLimitService<S> {
     /// Optional route-local maximum for enabled Scribe OTLP HTTP endpoints.
     scribe_max_bytes: Option<usize>,
     /// Process-root transport reservation owner used only by Scribe routes.
-    admission: Option<vala_bifrost_redux::gate::limits::BifrostTransportAdmission>,
+    admission: Option<bifrost_oracle::limits::BifrostTransportAdmission>,
     /// Process memory ledger every other buffered body is charged to.
     memory: ByteLedger,
 }
@@ -108,10 +109,14 @@ where
     /// unbounded to a route that owns its own bound.
     ///
     /// Audio, verification request, evidence-planning, and evidence
-    /// publication routes, and the local upload route
-    /// (`/v1/tenants/{tenantKey}/cards/upload/local/{id}`) bound their bodies
+    /// publication routes, the local upload route
+    /// (`/v1/tenants/{tenantKey}/cards/upload/local/{id}`), and the Bifrost
+    /// streaming bulk-load route
+    /// (`/v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}/bulk-load`)
+    /// bound their bodies
     /// in their handlers — the local upload against its upload's declared
-    /// size — so this layer never caps them below the storage object limit.
+    /// size, and bulk load under `BulkIngest`'s incremental IPC frame and
+    /// memory-pool limits — so this layer never buffers them in RAM.
     /// Every other body is capped, with OTLP routes using their own limit
     /// and admission.
     fn call(&mut self, request: Request<Body>) -> Self::Future {
@@ -128,6 +133,7 @@ where
                 )
             )
             || resource.is_some_and(|resource| resource.starts_with("cards/upload/local/"))
+            || is_bifrost_bulk_load_path(path)
         {
             let mut inner = self.inner.clone();
             return Box::pin(async move { inner.call(request).await.map_err(Into::into) });
@@ -291,9 +297,9 @@ enum BodyCharge {
     /// Exact transport leases for a Scribe body.
     Transport {
         /// The shared transport admission owner.
-        admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
+        admission: bifrost_oracle::limits::BifrostTransportAdmission,
         /// One lease per charged span of the body.
-        leases: Vec<vala_bifrost_redux::gate::limits::BifrostTransportLease>,
+        leases: Vec<bifrost_oracle::limits::BifrostTransportLease>,
     },
     /// One growing process memory charge for any other body.
     Memory(ByteCharge),
@@ -347,7 +353,7 @@ fn occupied(reason: &str) -> Response {
 pub fn wyrd_body_limit(
     max_bytes: usize,
     scribe_max_bytes: Option<usize>,
-    admission: Option<vala_bifrost_redux::gate::limits::BifrostTransportAdmission>,
+    admission: Option<bifrost_oracle::limits::BifrostTransportAdmission>,
     memory: ByteLedger,
 ) -> WyrdBodyLimitLayer {
     WyrdBodyLimitLayer::new(max_bytes, scribe_max_bytes, admission, memory)
@@ -356,13 +362,11 @@ pub fn wyrd_body_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bifrost_oracle::limits::{BIFROST_INGEST_REQUEST_LIMIT_BYTES, BifrostTransportAdmission};
     use std::convert::Infallible;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tower::{ServiceBuilder, ServiceExt, service_fn};
-    use vala_bifrost_redux::gate::limits::{
-        BIFROST_INGEST_REQUEST_LIMIT_BYTES, BifrostTransportAdmission,
-    };
 
     /// A process memory ledger no test body can fill.
     fn unbounded() -> ByteLedger {
@@ -739,6 +743,61 @@ mod tests {
             ),
         ] {
             let request = Request::builder()
+                .uri(path)
+                .header(axum::http::header::CONTENT_LENGTH, "17")
+                .body(Body::from(vec![0_u8; 17]))
+                .expect("request");
+            let response = service.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), status, "{path}");
+        }
+    }
+
+    /// Bifrost streaming bulk-load requests pass the body limit unbuffered,
+    /// while non-matching Bifrost table paths retain the general 413 floor.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a matching bulk-load path is refused or a non-matching path
+    /// bypasses the body limit.
+    #[tokio::test]
+    async fn bifrost_bulk_load_passes_the_body_limit_unbuffered() {
+        let service = ServiceBuilder::new()
+            .layer(wyrd_body_limit(16, None, None, unbounded()))
+            .service(service_fn(|_request: Request<Body>| async {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            }));
+        for (path, status) in [
+            (
+                "/v1/tenants/acme/bifrost/tables/datasets/hits/bulk-load",
+                axum::http::StatusCode::OK,
+            ),
+            (
+                "/v1/tenants/acme/bifrost/tables/bifrost.datasets/hits/bulk-load",
+                axum::http::StatusCode::OK,
+            ),
+            (
+                "/v1/bifrost/tables/datasets/hits/bulk-load",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "/v1/tenants/acme/bifrost/tables/datasets/hits",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "/v1/tenants/acme/bifrost/tables//hits/bulk-load",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "/v1/tenants/acme/bifrost/tables/datasets//bulk-load",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "/v1/tenants/acme/bifrost/tables/datasets/hits/bulk-load/extra",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let request = Request::builder()
+                .method(axum::http::Method::POST)
                 .uri(path)
                 .header(axum::http::header::CONTENT_LENGTH, "17")
                 .body(Body::from(vec![0_u8; 17]))

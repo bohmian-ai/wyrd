@@ -20,13 +20,13 @@ use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use base64::Engine as _;
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_runtime::Permission;
 use wyrd_semver::VersionRange;
 use wyrd_spec::envelope::CardKind;

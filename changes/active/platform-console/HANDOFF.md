@@ -6,13 +6,49 @@
 
 ---
 
+## Bridge to TASK-004
+
+**Implementation assignment.** On `spike/platform-console`, integrate the pinned
+Vortex history, shorten the Rust edit/test loop and deliver the Rust-hosted SPA
+with its shared helpers ready for TASK-004. Start at step 1. Use the existing
+[build plan](design/rust-build-cycle-plan.md) for procedures and
+[console revision 5](spec.md) for product behavior. Work in this packet.
+No new spec, build task file or planning pass is needed.
+
+| Order | Action | Advance when |
+|---|---|---|
+| 1 | **Capture A and merge Vortex.** Follow [S00](design/rust-build-cycle-plan.md#s00--establish-comparable-measurements-across-the-merge) on `f9eac4dfec`, then [§2.4](design/rust-build-cycle-plan.md#24-merge-strategy) for exactly `4eb345e781d51cf0c6b5f3f1aa1940d62846309e`. | The six forks resolve at their pinned local Git revisions, snapshot publication passes fresh-install and upgrade checks, both branches’ journeys are accounted for and integrated baseline B is recorded. |
+| 2 | **Finish Phase 0 (S01–S06).** Reuse the integrated build lanes. Keep the 003B fixture paths, server sources and test selectors in place. | Cargo evidence shows one ordinary server variant and no duplicate host or Python-flag builds. Verify the [reviewed 003B assumptions](review/task-003B-readiness-02/verdict.md) against this tree. |
+| 3 | **Complete [TASK-003B](tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md).** Apply its owner map, generated browser contracts, shared request/session/query helpers, embedded SPA cutover and deletions together. | The active browser suites pass through Rust, the [transfer ledger](acceptance.md#browser-assertion-transfer) accounts for displaced assertions, and independent 003B review records PASS on the tested revision. |
+| 4 | **Finish the build plan (S07–S26).** Isolate fixtures and tests, extract server owners in order, reduce contract invalidation inside `wyrd-spec`, then address measured compiler costs. | [S26](design/rust-build-cycle-plan.md#14-final-acceptance--s26) passes on the final tree C. Every moved case still runs. Record final paths and selectors in the active acceptance map and proposed 004–011 tasks. |
+| 5 | **Hand off [TASK-004](tasks/TASK-004-investigation.md) for readiness review.** Trace password login and direct execution through 002 grants, the 003B helpers, existing Bifrost seeds and the 001 Oracle probe. | Return the tested revision, A/B/C results, 003B verdict, current selectors and open browser ledger rows. Stop before implementing 004. Only its independent readiness review can mark it READY. |
+
+**Cleared to proceed.** Capture A, then merge `4eb345e78` using the six
+[pinned local forks](design/rust-build-cycle-plan.md#24-merge-strategy).
+No publication or repinning is required. On 2026-12-20 the maintainer
+[approved the unchanged snapshot migration and both SQL functions](design/rust-build-cycle-plan.md#25-snapshot-publication).
+Record that scoped approval in the incoming Bifrost OC-3 section during the
+merge. Keep automatic bulk orphan cleanup disabled. Run the fresh-install,
+upgrade and publication checks before recording B.
+
+Preserve local work. Commit, push and initiate
+independent reviews only on maintainer instruction. At a review boundary,
+hand over the tested tree and resume from the recorded verdict.
+
+S08 moves the client startup journey and S09 removes the server integration
+target used by 003B. Keep both moves after 003B PASS. No parallel console
+tasks or intermediate release. The two historical Board failures below may
+persist only until cutover, with the same causes and visible aggregate exit.
+
+---
+
 ## 1. Completed & Passed Tasks
 
 All three tasks in the initial `001–003` batch have passed independent formal `$wyrd-task-review` (Codex `gpt-6.3-astra`, medium reasoning effort):
 
 | Task | Scope | Tested Candidate | Evidence / Verdict Commit | Verdict | Verdict Record |
 |---|---|---|---|---|---|
-| **TASK-001** | Transport & Host | `556ba5b37` | `556ba5b37` | **PASS** | `changes/active/platform-console/review/task-001-03/verdict.md` |
+| **TASK-001** | Transport & Host | `556ba5b37` | `7f8030472` | **PASS** | `changes/active/platform-console/review/task-001-03/verdict.md` |
 | **TASK-002** | Identity & Authorization | `5b9add3f9` | `843fad254` | **PASS** | `changes/active/platform-console/review/task-002-04/verdict.md` |
 | **TASK-003** | SPA Shell & Account | `f9458faf2` | `5dfcc5133` / `09a64a5f7` | **PASS (21/21 closed)** | `changes/active/platform-console/review/task-003-05/verdict.md` |
 
@@ -27,21 +63,7 @@ All three tasks in the initial `001–003` batch have passed independent formal 
 
 ---
 
-## 2. Remaining Packet Inventory & Settled Execution Order
-
-Execute the remaining work in this exact order:
-
-| Order | Work Item | Status | Owning Document | Notes |
-|---:|---|---|---|---|
-| **1** | **Sync `origin/wyrd-vortex` into `spike/platform-console` + Build Optimization Phase 0 & Phase 1** | **NEXT** | `changes/active/platform-console/design/rust-build-cycle-plan.md` | Pull upstream Bifrost crate splits and build optimizations; apply Phase 0 (Cargo/debuginfo/incremental quick wins) and Phase 1 (split monolithic `wyrd-server` integration test binary). **Do NOT move `wyrd-server` source paths yet** so `TASK-003B` paths match 1:1. |
-| **2** | **`TASK-003B` — Single-Owner Contracts & SPA Cutover** | **READY** (unblocked by TASK-003 PASS) | `changes/active/platform-console/tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md` | Delete React Router, runtime SSR, Node BFF, bundled NGINX, `wyrd-ai-ui`, and interactive MCP App together; consolidate single-owner generated `wyrd-spec` → TypeScript contracts and shared fetch/query helpers; keep embedded Rust SPA passing all active browser journeys. Requires independent `PASS` before `TASK-004`. |
-| **3** | **Build Optimization Phase 2 — `wyrd-server` Crate Split** | **PLANNED (after 003B)** | `changes/active/platform-console/design/rust-build-cycle-plan.md` | Split `wyrd-server` into smaller crates to cut debug/test relink time before implementing the remaining 8 tasks. |
-| **4** | **`TASK-004` — Investigation (`Verify`, `Observe`, `Home`)** | **PROPOSED** | `changes/active/platform-console/tasks/TASK-004-investigation.md` | Run readiness review, implement, pass. Resolves the remaining deferred baseline `Verify` board tests. |
-| **5** | **`TASK-005` through `TASK-011`** | **PROPOSED** | `changes/active/platform-console/tasks/TASK-005..011-*.md` | Declaration cutover → Registry/Experiments → Verification workflows → Administration/Gateway → Usage/Capacity → Hosted lifecycle → Onboarding/Release, followed by `$wyrd-change-review`. |
-
----
-
-## 3. Known Limitations Carried Forward from `TASK-003`
+## 2. Known Limitations Carried Forward from `TASK-003`
 
 1. **Default `mise run test:board:ui` aggregate exit:**
    - The default launcher now automatically provisions Postgres, Mailpit, Keycloak, and Dex and runs **both** complete suites with full teardown before propagating failures.
@@ -49,7 +71,7 @@ Execute the remaining work in this exact order:
    - `board.integration.test.ts`: **30/32 PASS**. The **2** failing tests are inherited forward-looking baseline TDD tests introduced in `8b9714377` before `TASK-001` (documented in `changes/active/platform-console/acceptance.md:65, 182`):
      - `board.integration.test.ts:3453` (`Rust deep link boots an interactive sign-in page without the Node host`) — interactive Rust login completes in `TASK-003B`; populated Verify lands in `TASK-004`.
      - `board.integration.test.ts:3470` (`Verify loads the seeded first page through three tenant searches`) — typed Verify search endpoints land in `TASK-004`.
-   - Keep both tests active and unmodified until their owning tasks resolve them.
+   - Before 003B keep both cases active and report the nonzero aggregate. At cutover follow the [assertion transfer ledger](acceptance.md#browser-assertion-transfer). Prove the real Rust deep link reaches interactive sign-in in 003B. Carry the populated Verify result and exact three tenant searches to 004 with the original expected values. Retire only checks specific to removed hosts. A server-only assertion cannot close a browser row.
 2. **Visual verification notes (`task-003-05/verdict.md`):**
    - Narrow `390px` captures keep the empty API keys panel below the fold (verified via rendered DOM assertions).
    - Direct CSS class toggling during light desktop capture leaves the React-owned footer label showing `dark` (real theme toggle is exercised separately).
@@ -57,7 +79,7 @@ Execute the remaining work in this exact order:
 
 ---
 
-## 4. Workflow & Delegation Rules (From `TASK-003` 5-Why Root Cause Analysis)
+## 3. Workflow & Delegation Rules (From `TASK-003` 5-Why Root Cause Analysis)
 
 To prevent multi-round remediation churn on `TASK-003B` and `TASK-004+`:
 
@@ -80,15 +102,15 @@ To prevent multi-round remediation churn on `TASK-003B` and `TASK-004+`:
 
 ---
 
-## 5. New Computer Setup Checklist
+## 4. New Computer Setup Checklist
 
 1. **Pull `wyrd`:**
    ```bash
-   git fetch origin
-   git checkout spike/platform-console
-   git pull origin spike/platform-console
+   mise exec -- git fetch origin
+   mise exec -- git checkout spike/platform-console
+   mise exec -- git pull --ff-only origin spike/platform-console
    ```
-   Confirm HEAD includes `09a64a5f77` and this handoff commit.
+   Confirm HEAD includes `f9eac4dfec` and this handoff. Verify the full Vortex object in §2.4 of the build plan is available before integration. A remote branch tip is insufficient.
 2. **Pull & install `wyrd-factory` hooks (already pushed to `wyrd-factory` `origin/main` at `571c054`):**
    - Pull latest `main` in the sibling `wyrd-factory` repo and run its hook installer (`install-hooks.ts`) to enable the fast deterministic journey check (`src/server/journey-check.ts`), commit parser (`src/server/commit-command.ts`), and `SubagentStop` / Antigravity hooks.
    - Note: `PreToolUse` inspects staged files cleanly when `git add` and `git commit` are run as separate commands (or `git add -A && git commit`).
@@ -97,6 +119,6 @@ To prevent multi-round remediation churn on `TASK-003B` and `TASK-004+`:
    - Add a `## Verification & Journey Integrity` section to `~/.gemini/GEMINI.md` requiring falsifiable assertion inspection, real triggers/boundaries, fail-closed prerequisites, and sensitive probes.
    - Copy `~/.gemini/config/skills/wyrd-swarm/SKILL.md` from the previous machine if using `/wyrd-swarm` so the model-assignment split, mandatory execution brief, and 5-question integration checkpoint apply automatically.
 4. **Operational reminders:**
-   - Always run `mise run ui:build:spa` after editing anything under `crates/wyrd/wyrd-server/wyrd-ui/{spa,app/lib}` before running Cargo tests (`build.rs` enforces SPA freshness).
+   - Run `mise run ui:build:spa` after edits to current SPA inputs (including `app/lib` until 003B removes it) before running Cargo tests (`build.rs` enforces SPA freshness).
    - Always pass `PAGER=cat` for `cargo nextest`, `CI=true` for `mise run ui:check`, and `bash -c` under `scripts/postgres/with-test-postgres.sh`.
    - Never run two Cargo commands concurrently against `target/`.

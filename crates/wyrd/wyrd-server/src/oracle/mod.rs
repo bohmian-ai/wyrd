@@ -1,7 +1,7 @@
 //! Private Oracle peer authority owned by the server boot boundary.
 
+use bifrost_oracle::oracle::dispatcher::OraclePeerWorker;
 use std::sync::Arc;
-use vala_bifrost_redux::oracle::dispatcher::OraclePeerWorker;
 
 mod forwarding;
 mod lifecycle_controls;
@@ -25,12 +25,15 @@ pub use peer_audit::PostgresPeerSecurityAudit;
 pub use peer_authority::OraclePeerAuthority;
 pub use peer_service::{OraclePeerGrpc, ScribeFragmentExecutor};
 #[cfg(feature = "test-support")]
-pub use peer_service::{ScribeFragmentFault, arm_scribe_fragment_fault_for_test};
+pub use peer_service::{
+    ScribeFragmentFault, ScribeFragmentFaultGate, arm_gated_scribe_fragment_fault_for_test,
+    arm_scribe_fragment_fault_for_test,
+};
 pub use tail_discovery::RegistryTailStreamDiscovery;
 #[cfg(feature = "test-support")]
 pub use tail_discovery::{
     arm_tail_listing_stale_for_test, arm_tail_listing_stall_for_test,
-    set_tail_listing_unavailable_for_table_for_test,
+    reset_local_tail_captures_for_test, set_tail_listing_unavailable_for_table_for_test,
 };
 
 /// Oracle-owned private peer service retained by the Oracle runtime.

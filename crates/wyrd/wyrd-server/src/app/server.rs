@@ -689,7 +689,7 @@ impl BoundServer {
                         }
                     })
                 },
-                vala_bifrost_redux::forge::ForgeTelemetry::record_scheduler_restart,
+                bifrost_oracle::forge::ForgeTelemetry::record_scheduler_restart,
             )
             .map_err(|e| BootExit::Other(Box::new(e)))?;
             set.spawn(scheduler);
@@ -702,7 +702,7 @@ impl BoundServer {
                 "forge_worker",
                 shutdown.clone(),
                 move |token| crate::boot::spawn_forge_worker(&state, token),
-                vala_bifrost_redux::forge::ForgeTelemetry::record_worker_restart,
+                bifrost_oracle::forge::ForgeTelemetry::record_worker_restart,
             )
             .map_err(|e| BootExit::Other(Box::new(e)))?;
             set.spawn(worker);

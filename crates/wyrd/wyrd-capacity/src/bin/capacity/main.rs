@@ -35,6 +35,7 @@
 
 mod cases;
 mod clickbench;
+mod clickbench_compare;
 mod client_queue;
 mod flags;
 mod gateway;
@@ -123,18 +124,7 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
                 }
             }
         }
-        (Some("compare"), _) if arguments.len() == 4 => {
-            match levels::compare(Path::new(&arguments[2]), Path::new(&arguments[3])) {
-                Ok(comparison) => {
-                    print!("{comparison}");
-                    0
-                }
-                Err(message) => {
-                    eprintln!("capacity compare: {message}");
-                    2
-                }
-            }
-        }
+        (Some("compare"), _) => clickbench_compare::run_compare_cli(&arguments[2..]),
         (Some("profile"), _) if (3..=4).contains(&arguments.len()) => {
             let threads = arguments.get(3).map_or("", String::as_str);
             match levels::cpu_report(Path::new(&arguments[2]), threads) {
@@ -182,7 +172,7 @@ async fn dispatch(arguments: &[String], root: &Path) -> u8 {
         }
         _ => {
             eprintln!(
-                "capacity: expected `l1 <verification|gateway|bifrost>`, `l2 <bifrost|verification|gateway>`, `report <record.json>`, `compare <before.json> <after.json>`, `profile <cpu-capture.json.gz> [thread-name]`, or `results`, got {:?}",
+                "capacity: expected `l1 <verification|gateway|bifrost>`, `l2 <bifrost|verification|gateway>`, `report <record.json>`, `compare <before.json> <after.json>`, `compare --candidate <result.json> --control <control.json> --reference <ref.json> --stage <1|2|3>`, `profile <cpu-capture.json.gz> [thread-name]`, or `results`, got {:?}",
                 &arguments[1.min(arguments.len())..]
             );
             2

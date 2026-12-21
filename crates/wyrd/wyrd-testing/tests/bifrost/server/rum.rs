@@ -13,12 +13,12 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use arrow::array::{Array as _, StringArray};
+use arrow::array::{Array as _, StringArray, TimestampMicrosecondArray};
+use bifrost_oracle::tables::{DomainTable as _, RumEventsTable};
+use bifrost_oracle::vortex::{SealedRun, VORTEX_EXTENSION, evidence::bloom_columns};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use parquet::file::reader::{FileReader as _, SerializedFileReader};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
-use vala_bifrost_redux::tables::{DomainTable as _, RumEventsTable};
 use wyrd_client::cards::Cards;
 use wyrd_client::rum::RumApplicationName;
 use wyrd_client::{Bifrost, Rum, WyrdClient};
@@ -276,17 +276,17 @@ fn full_session_events(
     (error_id, events)
 }
 
-/// Recursively walks `root` and appends every `.parquet` file path to `out`,
+/// Recursively walks `root` and appends every `.vortex` file path to `out`,
 /// silently skipping unreadable directories.
-fn collect_parquet_files(root: &Path, out: &mut Vec<PathBuf>) {
+fn collect_vortex_files(root: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_parquet_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("parquet") {
+            collect_vortex_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(VORTEX_EXTENSION) {
             out.push(path);
         }
     }
@@ -478,69 +478,58 @@ async fn published_rum_reads_prune_partitions_and_identities_with_bloom_filters(
         .await
         .expect("oracle snapshots refresh");
 
-    // 1. Verify published Parquet files exist on disk across >= 3 hourly
-    //    `wyrd_ingested_at` partitions and carry Bloom filters on every row group.
-    let mut all_parquet = Vec::new();
-    collect_parquet_files(cluster.storage_root(), &mut all_parquet);
+    // 1. Verify published Vortex files exist on disk across >= 3 hourly
+    //    `wyrd_ingested_at` partitions and carry Bloom filters on every declared column.
+    let mut all_vortex = Vec::new();
+    collect_vortex_files(cluster.storage_root(), &mut all_vortex);
     let bloom_cols = RumEventsTable::physical_layout().bloom_columns;
-    let mut rum_parquet_checked = 0usize;
+    let mut rum_vortex_checked = 0usize;
     let mut distinct_hours = BTreeSet::new();
-    for path in &all_parquet {
-        let file = std::fs::File::open(path).expect("parquet opens");
-        let reader = SerializedFileReader::new(file).expect("parquet reader");
-        let meta = reader.metadata();
-        let has_vital_support = meta
-            .file_metadata()
-            .schema_descr()
-            .columns()
-            .iter()
-            .any(|col| col.name() == "vital_support");
-        if !has_vital_support {
+    for path in &all_vortex {
+        let run = SealedRun::open_recovered(path).expect("vortex file opens");
+        let file_blooms = bloom_columns(run.footer());
+        let batches = run
+            .into_batches(None, 8_192)
+            .expect("vortex batches stream")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("vortex batches decode");
+        let Some(first) = batches.first() else {
+            continue;
+        };
+        if first.schema().field_with_name("vital_support").is_err() {
             continue;
         }
-        rum_parquet_checked += 1;
-        for rg in meta.row_groups() {
-            if let Some(ingested_col) = rg
-                .columns()
-                .iter()
-                .find(|c| c.column_descr().name() == "wyrd_ingested_at")
-                && let Some(stats) = ingested_col.statistics()
-                && let Some(bytes) = stats.min_bytes_opt()
-                && let Ok(raw) = <[u8; 8]>::try_from(bytes)
+        rum_vortex_checked += 1;
+        for batch in &batches {
+            if let Some(col) = batch.column_by_name("wyrd_ingested_at")
+                && let Some(ts) = col.as_any().downcast_ref::<TimestampMicrosecondArray>()
             {
-                let micros = i64::from_le_bytes(raw);
-                distinct_hours.insert(micros.div_euclid(3_600_000_000));
+                for idx in 0..ts.len() {
+                    if !ts.is_null(idx) {
+                        distinct_hours.insert(ts.value(idx).div_euclid(3_600_000_000));
+                    }
+                }
             }
-            for bloom_col in &bloom_cols {
-                let chunk = rg
-                    .columns()
-                    .iter()
-                    .find(|c| c.column_descr().name() == bloom_col.as_str())
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "RUM parquet {} missing Bloom column {bloom_col}",
-                            path.display()
-                        )
-                    });
-                assert!(
-                    chunk.bloom_filter_offset().is_some(),
-                    "RUM parquet {} missing Bloom filter on {bloom_col}",
-                    path.display()
-                );
-            }
+        }
+        for bloom_col in &bloom_cols {
+            assert!(
+                file_blooms.contains(bloom_col.as_str()),
+                "RUM vortex {} missing Bloom filter on {bloom_col} (present: {file_blooms:?})",
+                path.display()
+            );
         }
     }
     println!(
-        "rum_parquet_verified: files={rum_parquet_checked} distinct_hours={} bloom_cols={bloom_cols:?}",
+        "rum_vortex_verified: files={rum_vortex_checked} distinct_hours={} bloom_cols={bloom_cols:?}",
         distinct_hours.len()
     );
     assert!(
-        rum_parquet_checked >= 5,
-        "expected >= 5 physical RUM Parquet files verified with Bloom filters, got {rum_parquet_checked}"
+        rum_vortex_checked >= 5,
+        "expected >= 5 physical RUM Vortex files verified with Bloom filters, got {rum_vortex_checked}"
     );
     assert!(
         distinct_hours.len() >= 3,
-        "expected >= 3 distinct hourly wyrd_ingested_at partitions across published RUM Parquet files, got {}",
+        "expected >= 3 distinct hourly wyrd_ingested_at partitions across published RUM Vortex files, got {}",
         distinct_hours.len()
     );
 
@@ -549,7 +538,7 @@ async fn published_rum_reads_prune_partitions_and_identities_with_bloom_filters(
     let ((), baseline) = RumScanEvidence::of(&cluster, "baseline_unfiltered", async {
         let mut stream = bifrost
             .query(&BifrostQueryRequest {
-                sql: "SELECT count(*) FROM bifrost.rum.events".to_owned(),
+                sql: "SELECT event_id FROM bifrost.rum.events".to_owned(),
                 params: Vec::new(),
                 deadline_ms: Some(60_000),
                 profile: false,

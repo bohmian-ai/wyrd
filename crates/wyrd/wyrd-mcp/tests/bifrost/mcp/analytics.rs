@@ -49,12 +49,32 @@ mod pg_tests {
         ))
     }
 
-    /// Build one tool call carrying `arguments`.
+    /// Build one `wyrd.read` call invoking `operation` with `arguments`.
     ///
     /// # Errors
     ///
     /// Returns an error when `arguments` is not a JSON object.
     fn call(
+        operation: &'static str,
+        arguments: JsonValue,
+    ) -> Result<CallToolRequestParams, McpJourneyError> {
+        if !arguments.is_object() {
+            return Err("arguments are an object".into());
+        }
+        Ok(CallToolRequestParams::new("wyrd.read").with_arguments(
+            json!({ "operation": operation, "arguments": arguments })
+                .as_object()
+                .ok_or("payload is an object")?
+                .clone(),
+        ))
+    }
+
+    /// Build one direct tool call carrying `arguments`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `arguments` is not a JSON object.
+    fn direct_call(
         name: &'static str,
         arguments: JsonValue,
     ) -> Result<CallToolRequestParams, McpJourneyError> {
@@ -92,12 +112,26 @@ mod pg_tests {
             ().serve_with_lifecycle(transport(&server, api_key(&editor)?, None)?, discover())
                 .await?;
         let tools = agent.list_all_tools().await?;
+        let discovered = structured(
+            agent
+                .call_tool(direct_call(
+                    "wyrd.search_operations",
+                    json!({ "namespace": "analytics" }),
+                )?)
+                .await?,
+        )?;
+        let ops: Vec<&str> = discovered["operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|op| op["operation"].as_str())
+            .collect();
         for name in ["analytics.list", "analytics.get", "analytics.execute"] {
-            assert!(tools.iter().any(|tool| tool.name == name), "{name} offered");
+            assert!(ops.contains(&name), "{name} discovered: {ops:?}");
         }
         for name in WRITES {
             assert!(
-                !tools.iter().any(|tool| tool.name == name),
+                !tools.iter().any(|tool| tool.name == name) && !ops.contains(&name),
                 "{name} is not an MCP tool"
             );
         }
@@ -240,15 +274,29 @@ mod pg_tests {
             ().serve_with_lifecycle(transport(&server, api_key(&denied)?, None)?, discover())
                 .await?;
         let offered = outsider.list_all_tools().await?;
-        assert!(offered.iter().any(|tool| tool.name == "analytics.list"));
+        let outsider_ops: Vec<String> = structured(
+            outsider
+                .call_tool(direct_call(
+                    "wyrd.search_operations",
+                    json!({ "namespace": "analytics" }),
+                )?)
+                .await?,
+        )?["operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|op| op["operation"].as_str().map(str::to_owned))
+            .collect();
+        assert!(outsider_ops.iter().any(|name| name == "analytics.list"));
         for name in WRITES {
             assert!(
-                !offered.iter().any(|tool| tool.name == name),
+                !offered.iter().any(|tool| tool.name == name)
+                    && !outsider_ops.iter().any(|op| op == name),
                 "{name} is not an MCP tool"
             );
             let refused = refusal(
                 outsider
-                    .call_tool(call(name, json!({ "id": query_id }))?)
+                    .call_tool(direct_call(name, json!({ "id": query_id }))?)
                     .await,
             )?;
             assert!(

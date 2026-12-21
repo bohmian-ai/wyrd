@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use bifrost_oracle::oracle::{DEFAULT_QUERY_DEADLINE, OracleQueryStream, RunningQueryRegistry};
 use futures_util::StreamExt as _;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::oracle::{DEFAULT_QUERY_DEADLINE, OracleQueryStream, RunningQueryRegistry};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
@@ -19,7 +19,7 @@ use wyrd_spec::vala::api::{
 };
 
 use super::{OracleLifecycleOutcome, OracleLifecycleTransport};
-use vala_bifrost_redux::cluster::ClusterRegistry;
+use bifrost_oracle::cluster::ClusterRegistry;
 
 /// One logical lifecycle policy owner over local and current-ready peers.
 #[derive(Clone)]

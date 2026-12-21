@@ -10,6 +10,13 @@ use crate::public_support::{
 };
 use arrow::array::{BinaryBuilder, Int64Array, RecordBatch, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use bifrost_oracle::catalog::{CreateTableRequest, TableRef, TenantTableBinding};
+use bifrost_oracle::forge::{
+    ForgeCommitNotice, ForgeCompactionOutcome, ForgeConfig, ForgeError, ForgeHeldTerm,
+    ForgeLifecycleEvent, ForgeTableKey, ForgeTableSettings, ForgeWorkerCompletionObserver,
+};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::resources::{ResourceSource, SystemResourceSnapshot};
 use futures_util::TryStreamExt as _;
 use iceberg::spec::{DataFile, Operation, SnapshotRef};
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
@@ -17,13 +24,6 @@ use object_store::ObjectStoreExt as _;
 use object_store::path::Path as ObjectPath;
 use rand::{RngCore, SeedableRng, rngs::StdRng};
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef, TenantTableBinding};
-use vala_bifrost_redux::forge::{
-    ForgeCommitNotice, ForgeCompactionOutcome, ForgeConfig, ForgeError, ForgeHeldTerm,
-    ForgeLifecycleEvent, ForgeTableKey, ForgeTableSettings, ForgeWorkerCompletionObserver,
-};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::resources::{ResourceSource, SystemResourceSnapshot};
 use vala_sql::row_types::forge_tasks::{ForgeTaskStrategy, evidence_from_json};
 use wyrd_client::WyrdClient;
 use wyrd_server::config::BifrostRuntimeRole;
@@ -211,7 +211,7 @@ impl CloseoutJourney {
     async fn start_with_config(config: ForgeConfig) -> Self {
         let profile = GeometryProfile::selected();
         let mut spec = BifrostClusterSpec::dedicated_forge_workers().with_scribe_geometry_for_test(
-            vala_bifrost_redux::scribe::geometry::ScribeGeometry::default()
+            bifrost_oracle::scribe::geometry::ScribeGeometry::default()
                 .with_staging_target_file_size_bytes(profile.scribe_target_bytes)
                 .expect("the selected staging target is a valid geometry"),
         );
@@ -747,7 +747,7 @@ impl CloseoutJourney {
         let key = ForgeTableKey {
             tenant: binding.tenant,
             table: vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity::new(
-                vala_bifrost_redux::catalog::BIFROST_CATALOG_NAME,
+                bifrost_oracle::catalog::BIFROST_CATALOG_NAME,
                 binding.logical_namespace.as_str(),
                 binding.table_ref.name.as_str(),
             )
@@ -2464,7 +2464,7 @@ impl LeaderJourney {
         ForgeTableKey {
             tenant: self.tenant,
             table: vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity::new(
-                vala_bifrost_redux::catalog::BIFROST_CATALOG_NAME,
+                bifrost_oracle::catalog::BIFROST_CATALOG_NAME,
                 namespace.as_str(),
                 name,
             )

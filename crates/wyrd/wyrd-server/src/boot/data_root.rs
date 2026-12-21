@@ -17,7 +17,7 @@ use std::fs::{File, TryLockError};
 use std::io::Error as IoError;
 use std::path::{Path, PathBuf, absolute};
 
-use vala_bifrost_redux::resources::BifrostVolumeRoots;
+use bifrost_oracle::resources::BifrostVolumeRoots;
 
 /// Directory used when `WYRD_BIFROST_DATA_DIR` is unset.
 pub const DEFAULT_BIFROST_DATA_DIR: &str = ".wyrd/bifrost";

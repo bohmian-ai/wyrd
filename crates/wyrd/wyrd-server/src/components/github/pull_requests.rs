@@ -39,11 +39,11 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use bifrost_oracle::tables::github::{AdmissionDisposition, FrozenMember, PullRequestReview};
 use chrono::Utc;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_bifrost_redux::tables::github::{AdmissionDisposition, FrozenMember, PullRequestReview};
 use wyrd_runtime::Permission;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
@@ -1021,7 +1021,7 @@ impl GithubConnections<'_> {
 /// Returns an internal error when a row does not fit the table.
 fn review_rows(
     generation: &PullRequestGeneration,
-) -> Result<Vec<vala_bifrost_redux::tables::staged::StagedRow>, WyrdError> {
+) -> Result<Vec<bifrost_oracle::tables::staged::StagedRow>, WyrdError> {
     let source = &generation.pins.source;
     let members = generation
         .executions

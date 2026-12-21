@@ -329,16 +329,14 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
         );
     }
 
-    let other = server
-        .seed_tenant(&format!(
-            "expiration-other-{}",
-            uuid::Uuid::now_v7().simple()
-        ))
-        .await?;
+    let other_slug = format!("expiration-other-{}", uuid::Uuid::now_v7().simple());
+    let other = server.seed_tenant(&other_slug).await?;
     let outsider = server
         .bootstrap_user_in_tenant(other, "expiration-other-admin", &["admin"])
         .await?;
     let outsider = outsider.jwt().ok_or("a user carries a token")?.to_owned();
+    let other_uri =
+        format!("/v1/tenants/{other_slug}/bifrost/tables/bifrost.datasets/{name}/expiration");
     for (method, body) in [
         ("GET", None),
         (
@@ -348,12 +346,17 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
         ("DELETE", None),
     ] {
         assert_eq!(
-            refused(&outsider, method, &uri, body).await?,
+            refused(&outsider, method, &uri, body.clone()).await?,
+            (StatusCode::NOT_FOUND, "WYRD_SPEC_404_NOT_FOUND".to_owned()),
+            "{method} from another tenant against tenant A's mount"
+        );
+        assert_eq!(
+            refused(&outsider, method, &other_uri, body).await?,
             (
                 StatusCode::NOT_FOUND,
                 "WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND".to_owned()
             ),
-            "{method} from another tenant"
+            "{method} from another tenant on its own mount"
         );
     }
     // The outsider lists only its own tables: none of the first tenant's
@@ -362,7 +365,7 @@ async fn expiration_refusals_leave_the_policy_unchanged() -> Result<(), ServerJo
         &server,
         &outsider,
         "GET",
-        "/v1/tenants/test-tenant-1/bifrost/expiration",
+        &format!("/v1/tenants/{other_slug}/bifrost/expiration"),
         None,
     )
     .await?;

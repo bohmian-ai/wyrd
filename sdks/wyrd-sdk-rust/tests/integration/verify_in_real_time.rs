@@ -3191,10 +3191,16 @@ async fn grouped_executions_include_late_evidence() {
     assistant.deployment.shutdown().await;
 }
 
-/// Scribe outbox capacity of the staging-pressure story: the smallest even
-/// reserved-share capacity a server boots with. Its reserved three quarters,
-/// 22 writes, is what verifier calls may hold.
-const STAGING_CAPACITY: usize = 30;
+/// Scribe outbox capacity of the staging-pressure story: the smallest
+/// boot-valid capacity whose reserved three-quarters share is even, so
+/// two-write verifier calls fill every reserved slot without remainder.
+const STAGING_CAPACITY: usize = {
+    let mut capacity = wyrd_testing::WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY;
+    while !(capacity * 3 / 4).is_multiple_of(2) {
+        capacity += 1;
+    }
+    capacity
+};
 
 /// Direct judgments that hold the whole reserved share, an inputs and a
 /// result write each. The server's own background writes, such as object

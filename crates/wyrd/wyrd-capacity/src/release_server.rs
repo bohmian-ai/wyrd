@@ -40,6 +40,30 @@ pub const SERVER_URL: &str = "http://127.0.0.1:8080";
 /// The server's default metrics listener address, one port above HTTP.
 pub const METRICS_PORT: u16 = 8081;
 
+/// Resolves the benchmark server HTTP port, honoring an optional
+/// `WYRD_BENCH_PORT` override (default `8080`) so local benchmarks can run
+/// alongside another dev `wyrd-server` without port conflicts.
+#[must_use]
+pub fn bench_http_port() -> u16 {
+    std::env::var("WYRD_BENCH_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(8080)
+}
+
+/// Returns the active benchmark server HTTP base URL (`http://127.0.0.1:<port>`).
+#[must_use]
+pub fn server_url() -> String {
+    format!("http://127.0.0.1:{}", bench_http_port())
+}
+
+/// Returns the active benchmark server metrics port (`http_port + 1`).
+#[must_use]
+pub fn metrics_port() -> u16 {
+    bench_http_port().saturating_add(1)
+}
+
 /// The machine a benchmark ran on, which labels its report: results are
 /// comparable only between reports whose hosts match.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,10 +418,18 @@ impl LocalServer {
         self.launch(binary, &storage_url, env).await
     }
 
-    /// Spawns the serving process with the benchmark timing snapshot on and
-    /// the standard pod shape ([`SERVER_VCPUS`], [`SERVER_MEMORY_BYTES`], or
-    /// host memory when smaller), unless `env` overrides them, appending to
-    /// `server.log`, and waits until it is ready.
+    /// Spawns the serving process with resource limits resolved via
+    /// [`resolve_resource_limits`]: when `WYRD_USE_NATIVE_RESOURCES` is `"1"`
+    /// or `"true"`, CPU and memory caps are omitted so `wyrd-server`
+    /// auto-detects native host resources; otherwise
+    /// `WYRD_BIFROST_EFFECTIVE_CPU`/`WYRD_CPU_LIMIT` and
+    /// `WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES`/`WYRD_MEMORY_LIMIT_BYTES`
+    /// override the default pod shape ([`SERVER_VCPUS`], [`SERVER_MEMORY_BYTES`],
+    /// or host memory when smaller), unless `env` overrides them. Clears any
+    /// inherited `WYRD_METRICS_BENCHMARK_SNAPSHOT` and
+    /// `WYRD_BENCH_ALLOCATION_TRACKING` unless `env` sets them, keeping
+    /// non-allocation runs clean and vanilla binaries launchable.
+    /// Appends to `server.log` and waits until the server is ready.
     ///
     /// # Errors
     ///
@@ -413,12 +445,21 @@ impl LocalServer {
             .create(true)
             .append(true)
             .open(self.log_path())?;
-        let memory = SERVER_MEMORY_BYTES.min(self.host.memory_bytes).to_string();
-        let child = operator(binary, self.root.path(), storage_url, env)
-            .env("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")
-            .env("WYRD_BIFROST_EFFECTIVE_CPU", SERVER_VCPUS.to_string())
-            .env("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES", memory)
-            .envs(env.iter().copied())
+        let use_native = std::env::var("WYRD_USE_NATIVE_RESOURCES").ok();
+        let cpu_limit = std::env::var("WYRD_CPU_LIMIT").ok();
+        let effective_cpu = std::env::var("WYRD_BIFROST_EFFECTIVE_CPU").ok();
+        let mem_limit = std::env::var("WYRD_MEMORY_LIMIT_BYTES").ok();
+        let process_mem_limit = std::env::var("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES").ok();
+        let (resolved_cpu, resolved_mem) = resolve_resource_limits(
+            use_native.as_deref(),
+            cpu_limit.as_deref(),
+            effective_cpu.as_deref(),
+            mem_limit.as_deref(),
+            process_mem_limit.as_deref(),
+            self.host.memory_bytes,
+        );
+        let limits = (resolved_cpu.as_deref(), resolved_mem.as_deref());
+        let child = build_launch_command(binary, self.root.path(), storage_url, limits, env)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -474,7 +515,7 @@ impl LocalServer {
             ReleaseServerError::from("`wyrd-server setup` disclosed no platform credential")
         })?;
         let response = reqwest::Client::new()
-            .post(format!("{SERVER_URL}/auth/platform/token"))
+            .post(format!("{}/auth/platform/token", server_url()))
             .form(&[
                 (
                     "grant_type",
@@ -509,7 +550,7 @@ impl LocalServer {
     {
         let token = self.platform_session_token().await?;
         let mut request = reqwest::Client::new()
-            .post(format!("{SERVER_URL}{path}"))
+            .post(format!("{}{path}", server_url()))
             .header(
                 "X-Wyrd-Access-Token",
                 format!("Bearer {}", token.expose_secret()),
@@ -734,7 +775,7 @@ impl LocalServer {
     /// Returns an error when the endpoint does not answer 200 with a
     /// snapshot.
     pub async fn timings(&self) -> Result<wyrd_benchmark::BenchmarkSnapshot> {
-        let url = format!("http://127.0.0.1:{METRICS_PORT}/benchmark/snapshot");
+        let url = format!("http://127.0.0.1:{}/benchmark/snapshot", metrics_port());
         Ok(reqwest::get(url).await?.error_for_status()?.json().await?)
     }
 
@@ -742,7 +783,7 @@ impl LocalServer {
     /// [`crate::profile::HeapProfiler`] starts and reads.
     #[must_use]
     pub fn heap_profile_url(&self) -> String {
-        format!("http://127.0.0.1:{METRICS_PORT}/benchmark/heap")
+        format!("http://127.0.0.1:{}/benchmark/heap", metrics_port())
     }
 
     /// Microseconds of user plus system CPU the server process has used so
@@ -849,7 +890,7 @@ impl LocalServer {
                 )
                 .into());
             }
-            if let Ok(response) = reqwest::get(format!("{SERVER_URL}/readyz")).await {
+            if let Ok(response) = reqwest::get(format!("{}/readyz", server_url())).await {
                 if response.status().is_success() {
                     return Ok(());
                 }
@@ -1113,6 +1154,9 @@ async fn setup_tenant(
         BENCH_ADMIN_USERNAME,
         "--admin-password-stdin",
     ]);
+    if bench_http_port() != 8080 {
+        setup.args(["--server", &server_url()]);
+    }
     if let Some(credential) = &platform {
         setup.env("WYRD_PLATFORM_CREDENTIAL", credential.expose_secret());
     }
@@ -1146,7 +1190,7 @@ async fn setup_tenant(
 
 /// A command running `program` as the operator would: in `workdir`,
 /// publishing to `storage_url`, at the server's default pool size, with `env`
-/// added.
+/// added and benchmark-only serving flags stripped.
 fn operator(program: &Path, workdir: &Path, storage_url: &str, env: &[(&str, &str)]) -> Command {
     let mut command = Command::new(program);
     command
@@ -1154,8 +1198,40 @@ fn operator(program: &Path, workdir: &Path, storage_url: &str, env: &[(&str, &st
         .env("WYRD_STORAGE_URL", storage_url)
         .env_remove("WYRD_DB_MAX_CONNECTIONS")
         .env_remove("WYRD_DB_MAX_CONNECTIONS_VALA")
-        .envs(env.iter().copied());
+        .envs(env.iter().copied())
+        .env_remove("WYRD_METRICS_BENCHMARK_SNAPSHOT")
+        .env_remove(wyrd_benchmark::allocation::TRACKING_ENV);
     command
+}
+
+/// Builds the serving `wyrd-server` command from [`operator`] (`&[]` env) with
+/// derived bind and CPU/memory defaults applied before explicit `env` overrides.
+fn build_launch_command(
+    binary: &Path,
+    workdir: &Path,
+    storage_url: &str,
+    (cpu, mem): (Option<&str>, Option<&str>),
+    env: &[(&str, &str)],
+) -> Command {
+    let mut cmd = operator(binary, workdir, storage_url, &[]);
+    let port = bench_http_port();
+    if port != 8080 {
+        cmd.env("WYRD_SERVER_BIND", format!("127.0.0.1:{port}"))
+            .env(
+                "WYRD_GRPC_BIND",
+                format!("127.0.0.1:{}", port.saturating_add(2)),
+            );
+    }
+    cmd.env_remove("WYRD_BIFROST_EFFECTIVE_CPU")
+        .env_remove("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES");
+    if let Some(v) = cpu {
+        cmd.env("WYRD_BIFROST_EFFECTIVE_CPU", v);
+    }
+    if let Some(v) = mem {
+        cmd.env("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES", v);
+    }
+    cmd.envs(env.iter().copied());
+    cmd
 }
 
 /// One operator subcommand (`migrate`, `setup`) the harness owns until it
@@ -1265,6 +1341,42 @@ impl Drop for OperatorRun {
             );
         }
     }
+}
+
+/// Resolves the `(WYRD_BIFROST_EFFECTIVE_CPU, WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES)`
+/// pair to pass to `wyrd-server`.
+///
+/// When `use_native` is `"1"` or `"true"` (case-insensitive), returns
+/// `(None, None)` so `wyrd-server` auto-detects native host resources.
+/// Otherwise prefers non-empty `effective_cpu` / `cpu_limit` and
+/// `process_mem_limit` / `mem_limit`, falling back to [`SERVER_VCPUS`] and
+/// `SERVER_MEMORY_BYTES.min(host_memory_bytes)`.
+fn resolve_resource_limits(
+    use_native: Option<&str>,
+    cpu_limit: Option<&str>,
+    effective_cpu: Option<&str>,
+    mem_limit: Option<&str>,
+    process_mem_limit: Option<&str>,
+    host_memory_bytes: u64,
+) -> (Option<String>, Option<String>) {
+    let native = use_native
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if native {
+        return (None, None);
+    }
+    let non_empty = |val: Option<&str>| {
+        val.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    let cpu = non_empty(effective_cpu)
+        .or_else(|| non_empty(cpu_limit))
+        .unwrap_or_else(|| SERVER_VCPUS.to_string());
+    let mem = non_empty(process_mem_limit)
+        .or_else(|| non_empty(mem_limit))
+        .unwrap_or_else(|| SERVER_MEMORY_BYTES.min(host_memory_bytes).to_string());
+    (Some(cpu), Some(mem))
 }
 
 #[cfg(test)]
@@ -1423,5 +1535,95 @@ mod tests {
         );
         let ab: Vec<(f64, f64)> = metrics.buckets("w", &[]).into_iter().collect();
         assert_eq!(ab, vec![(0.5, 12.0), (f64::INFINITY, 6.0)]);
+    }
+
+    /// Resource limits honor native auto-detection when
+    /// `WYRD_USE_NATIVE_RESOURCES` is set, respect explicit environment caps,
+    /// and otherwise fall back to the default pod shape.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any resolution mode returns unexpected CPU or memory limits.
+    #[test]
+    fn resolve_resource_limits_handles_native_env_and_defaults() {
+        use super::{SERVER_MEMORY_BYTES, SERVER_VCPUS, resolve_resource_limits};
+
+        let host_mem = 64 * (1_u64 << 30);
+
+        assert_eq!(
+            resolve_resource_limits(
+                Some("1"),
+                Some("8"),
+                Some("4"),
+                Some("1024"),
+                None,
+                host_mem
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_resource_limits(Some("true"), None, None, None, None, host_mem),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_resource_limits(None, Some("8"), None, Some("17179869184"), None, host_mem),
+            (Some("8".to_owned()), Some("17179869184".to_owned()))
+        );
+        assert_eq!(
+            resolve_resource_limits(
+                None,
+                Some("8"),
+                Some("12"),
+                Some("17179869184"),
+                Some("21474836480"),
+                host_mem,
+            ),
+            (Some("12".to_owned()), Some("21474836480".to_owned()))
+        );
+        assert_eq!(
+            resolve_resource_limits(None, None, None, None, None, host_mem),
+            (
+                Some(SERVER_VCPUS.to_string()),
+                Some(SERVER_MEMORY_BYTES.to_string()),
+            )
+        );
+        let small_host_mem = 8 * (1_u64 << 30);
+        assert_eq!(
+            resolve_resource_limits(None, None, None, None, None, small_host_mem),
+            (
+                Some(SERVER_VCPUS.to_string()),
+                Some(small_host_mem.to_string()),
+            )
+        );
+    }
+
+    /// Operator commands strip benchmark-only serving flags; serving commands
+    /// strip inherited tracking unless passed and apply `env` after defaults.
+    #[test]
+    fn command_env_strips_tracking_and_preserves_explicit_overrides() {
+        let has = |c: &std::process::Command, k: &str, v: Option<&str>| {
+            c.get_envs()
+                .any(|(n, x)| n == k && x == v.map(std::ffi::OsStr::new))
+        };
+        let tr = wyrd_benchmark::allocation::TRACKING_ENV;
+        let sn = "WYRD_METRICS_BENCHMARK_SNAPSHOT";
+        let cpu = "WYRD_BIFROST_EFFECTIVE_CPU";
+        let mem = "WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES";
+        let alloc = [(tr, "1"), (sn, "1")];
+        let op = super::operator("s".as_ref(), ".".as_ref(), "file:///s", &alloc);
+        assert!(has(&op, tr, None) && has(&op, sn, None));
+        let srv = |e: &[(&str, &str)]| {
+            super::build_launch_command(
+                "s".as_ref(),
+                ".".as_ref(),
+                "file:///s",
+                (Some("16"), Some("32")),
+                e,
+            )
+        };
+        let (def, tun) = (srv(&[]), srv(&[(sn, "1"), (cpu, "4"), (mem, "8")]));
+        assert!(has(&def, tr, None) && has(&def, sn, None) && has(&srv(&alloc), tr, Some("1")));
+        assert!(has(&tun, tr, None) && has(&tun, sn, Some("1")));
+        assert!(has(&tun, cpu, Some("4")) && has(&tun, mem, Some("8")));
     }
 }

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use url::Url;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::config::ClientConfig;
 use wyrd_client::transport::{GrpcConfig, HttpConfig};
 use wyrd_spec::vala::api::BifrostQueryRequest;
@@ -467,10 +467,12 @@ async fn assert_empty_table_reads_cleanly(server: &wyrd_testing::WyrdTestServer)
 
 /// An undialable ready Scribe peer degrades a public read to known live loss.
 ///
-/// This drives the public SDK against an active, unflushed generation on a
-/// peer-enabled node, so Oracle must use the private Scribe RPC. The test then replaces only the durable
-/// membership address with a concrete closed loopback endpoint and refreshes
-/// the production registry snapshot. The known Scribe is unreachable before
+/// This drives the public SDK against an active, unflushed generation on pod
+/// 0's Scribe and reads it through pod 1, so pod 1's Oracle must reach that
+/// remote Scribe over the private peer RPC. The test then replaces only pod
+/// 0's durable Scribe membership address with a concrete closed loopback
+/// endpoint and refreshes the production registry snapshots. The known Scribe
+/// is unreachable before
 /// any row, so the query ends `Degraded` with `LiveTailUnavailable` and returns
 /// none of the unreachable live rows; it is never reported as complete. The
 /// production metric window records that terminal as one Degraded Gate
@@ -484,48 +486,44 @@ async fn assert_empty_table_reads_cleanly(server: &wyrd_testing::WyrdTestServer)
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn scribe_undialable_private_peer_degrades_live_coverage() {
-    // Peer mode, because only a peer-enabled node advertises a dialable
-    // private address and reaches even its own Scribe through that transport;
-    // a process-local node calls its Scribe in process and has nothing to break.
+    // Two pods, because a node always captures and reads its own Scribe in
+    // process, with or without peer TLS; only a remote Scribe is reached
+    // through its advertised private address, so only a remote one can be
+    // made undialable.
     let (_telemetry_guard, telemetry) =
         shared_process_telemetry_for_test().expect("process production telemetry");
-    let peer_root = tempfile::tempdir().expect("peer TLS root");
-    let peer_tls = wyrd_testing::bifrost::peer_ca::BifrostPeerCa::generate(
-        wyrd_server::config::PEER_SERVER_NAME,
-    )
-    .expect("peer CA")
-    .materialize(peer_root.path(), "undialable")
-    .expect("peer TLS material");
-    let server = wyrd_testing::WyrdTestServer::builder()
-        .with_peer_tls(peer_tls)
-        .start_bound()
+    let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::two_mixed())
         .await
-        .expect("the peer-enabled Scribe harness starts");
-    let tenant = server.data_tenant_id();
+        .expect("the two-pod peer cluster starts");
+    let owner = cluster.server(0).expect("pod 0");
+    let reader = cluster.server(1).expect("pod 1");
+    let tenant = owner.data_tenant_id();
     let table = register_table(
-        &server,
+        owner,
         tenant,
         BifrostNamespace::Datasets,
         &unique_table("undialable_peer"),
     )
     .await;
-    let writer = tenant_writer(&server, tenant).await;
+    let writer = tenant_writer(owner, tenant).await;
     append_active_row(&writer, &table).await;
+    let reader_client = tenant_writer(reader, tenant).await;
 
-    let cluster = server
+    cluster
+        .refresh_oracle_snapshots()
+        .await
+        .expect("membership snapshots refresh");
+    let owner_node = owner.node_id().as_uuid();
+    let snapshot = reader
         .state()
         .oracle_cluster()
-        .expect("mixed server owns the Oracle cluster registry");
-    cluster
-        .refresh_snapshot()
-        .await
-        .expect("membership snapshot refreshes");
-    let snapshot = cluster.snapshot();
+        .expect("mixed pod 1 owns the Oracle cluster registry")
+        .snapshot();
     let scribe = snapshot
         .live_scribes()
         .into_iter()
-        .next()
-        .expect("one ready Scribe membership");
+        .find(|scribe| scribe.key.node_id.as_uuid() == owner_node)
+        .expect("pod 1 sees pod 0's ready Scribe membership");
     assert!(!scribe.address.ends_with(":0"));
     let mut endpoint = Url::parse(&scribe.address).expect("private peer advertises a URL");
     assert_eq!(endpoint.scheme(), "https");
@@ -554,26 +552,27 @@ async fn scribe_undialable_private_peer_degrades_live_coverage() {
             .await
             .is_err()
     );
-    let pool = server
+    let pool = cluster
         .pg_fixture()
         .superuser_pool()
         .expect("system membership pool");
     sqlx::query(
         "UPDATE vala.cluster_nodes SET advertise_addr=$1, heartbeat_at=now(), ready=true \
-         WHERE data_tenant_id=$2 AND role='scribe'",
+         WHERE data_tenant_id=$2 AND node_id=$3 AND role='scribe'",
     )
     .bind(endpoint.as_str())
     .bind(uuid::Uuid::from(wyrd_spec::DataTenantId::SYSTEM_OWNER))
+    .bind(owner_node)
     .execute(&pool)
     .await
     .expect("inject undialable private membership");
     cluster
-        .refresh_snapshot()
+        .refresh_oracle_snapshots()
         .await
         .expect("Oracle observes the undialable membership");
 
     let window = telemetry.checkpoint().expect("query telemetry window");
-    let mut stream = wyrd_client::Bifrost::query_only(writer.client())
+    let mut stream = wyrd_client::Bifrost::query_only(reader_client.client())
         .query(&BifrostQueryRequest {
             params: Vec::new(),
             sql: format!("SELECT value FROM {table}"),
@@ -639,7 +638,10 @@ async fn scribe_undialable_private_peer_degrades_live_coverage() {
         "the Oracle execution is exactly one Degraded observation"
     );
 
-    server.shutdown().await.expect("the server drains cleanly");
+    cluster
+        .shutdown()
+        .await
+        .expect("the cluster drains cleanly");
 }
 
 /// Builds one public SDK client scoped to the supplied workload tenant.
@@ -1199,7 +1201,7 @@ async fn acknowledged_rows_survive_stage_pressure_and_restart() {
     let occupant = server
         .state()
         .bifrost_resources()
-        .and_then(vala_bifrost_redux::resources::BifrostRoleResources::forge)
+        .and_then(bifrost_oracle::resources::BifrostRoleResources::forge)
         .expect("the embedded pod hosts Forge")
         .occupy_root_for_test();
     tokio::time::timeout(std::time::Duration::from_mins(1), server.flush_bifrost())
@@ -1448,7 +1450,7 @@ async fn accepted_batch_revision_survives_alteration_and_restart() {
     let tenant = server.data_tenant_id();
     let name = unique_table("accepted_revision");
     let table = register_composite_table(&server, tenant, &name).await;
-    let table_ref = vala_bifrost_redux::catalog::TableRef::new(BifrostNamespace::Datasets, &name);
+    let table_ref = bifrost_oracle::catalog::TableRef::new(BifrostNamespace::Datasets, &name);
     let key = tenant_key(&server, tenant).await;
     let client = endpoint_client(&server, &key);
     let accepted = uuid::Uuid::now_v7();
@@ -1539,7 +1541,7 @@ async fn accepted_batch_revision_survives_alteration_and_restart() {
         rows_by_order,
         std::collections::BTreeMap::from([
             (
-                vala_bifrost_redux::catalog::layout::BIFROST_SORT_ORDER_ID,
+                bifrost_oracle::catalog::layout::BIFROST_SORT_ORDER_ID,
                 COMPOSITE_ROWS as u64
             ),
             (revised, COMPOSITE_ROWS as u64),
@@ -1616,7 +1618,7 @@ async fn mixed_runtime_specifications_preserve_rows_and_pins() {
     let tenant = server.data_tenant_id();
     let name = unique_table("mixed_specs");
     let table = register_composite_table(&server, tenant, &name).await;
-    let table_ref = vala_bifrost_redux::catalog::TableRef::new(BifrostNamespace::Datasets, &name);
+    let table_ref = bifrost_oracle::catalog::TableRef::new(BifrostNamespace::Datasets, &name);
     let key = tenant_key(&server, tenant).await;
     let client = endpoint_client(&server, &key);
     super::support::append_batch(&client, &table, uuid::Uuid::now_v7(), &composite_batch())
@@ -2022,8 +2024,8 @@ async fn learned_layout_evolution_preserves_published_evidence() {
     let server = builder().start_bound().await.expect("the pod starts");
     let tenant = server.data_tenant_id();
     let name = unique_table("learned_evolution");
-    let request = |tenant| vala_bifrost_redux::catalog::CreateTableRequest {
-        table: vala_bifrost_redux::catalog::TableRef::new(BifrostNamespace::Datasets, &name),
+    let request = |tenant| bifrost_oracle::catalog::CreateTableRequest {
+        table: bifrost_oracle::catalog::TableRef::new(BifrostNamespace::Datasets, &name),
         user_fields: vec![
             Field::new("value", DataType::Int64, false),
             wyrd_types::variant::variant_field("v", true),

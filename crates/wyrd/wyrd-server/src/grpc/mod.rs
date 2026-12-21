@@ -4,7 +4,7 @@
 //! `pub use` that forwards to the owning `wyrd_tonic` crate. The one body this
 //! module owns is [`build_app_grpc`]: the single code path that mounts the
 //! Gate-served ingest service, shared by `main.rs` and the `wyrd-testing`
-//! harness. The ingest service itself is `vala_bifrost_redux::gate::Gate`; this
+//! harness. The ingest service itself is `bifrost_oracle::gate::Gate`; this
 //! module binds the socket and wraps the ingest services in transport
 //! admission, nothing more. The public query service keeps tonic's default
 //! decoded-message ceiling and is not charged against ingest admission.
@@ -27,12 +27,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use bifrost_oracle::gate::IngestError;
+use bifrost_oracle::gate::auth::{ResolvedCaller, extract_bearer};
 use futures_util::StreamExt;
 use http_body_util::{BodyExt, BodyStream, StreamBody};
 use tower::Service;
 use tracing::Instrument as _;
-use vala_bifrost_redux::gate::IngestError;
-use vala_bifrost_redux::gate::auth::{ResolvedCaller, extract_bearer};
 use wyrd_auth_verify::VerifiedToken;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
@@ -225,17 +225,14 @@ struct GrpcTransportAdmissionService<S> {
     /// Generated tonic service invoked only after transport admission.
     inner: S,
     /// Process-wide byte-weighted body owner shared with HTTP.
-    admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
+    admission: bifrost_oracle::limits::BifrostTransportAdmission,
     /// Trust plane this wrapper serves.
     plane: TransportPlane,
 }
 
 impl<S> GrpcTransportAdmissionService<S> {
     /// Wraps one public-plane service with the process transport owner.
-    fn new(
-        inner: S,
-        admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
-    ) -> Self {
+    fn new(inner: S, admission: bifrost_oracle::limits::BifrostTransportAdmission) -> Self {
         Self {
             inner,
             admission,
@@ -244,10 +241,7 @@ impl<S> GrpcTransportAdmissionService<S> {
     }
 
     /// Wraps one private peer-plane service with the process transport owner.
-    fn new_peer(
-        inner: S,
-        admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
-    ) -> Self {
+    fn new_peer(inner: S, admission: bifrost_oracle::limits::BifrostTransportAdmission) -> Self {
         Self {
             inner,
             admission,
@@ -638,7 +632,7 @@ pub fn build_peer_grpc(
                 // request ceiling as public ingest, not tonic's default.
                 capture_peer::ScribeCapturePeerGrpc::new(
                     Arc::clone(scribe.scribe()) as _,
-                    Some(vala_bifrost_redux::gate::attribution::CardRegistry::new(
+                    Some(bifrost_oracle::gate::attribution::CardRegistry::new(
                         state.postgres.wyrd().clone(),
                     )),
                 )
@@ -657,13 +651,12 @@ pub fn build_peer_grpc(
             // graph owns its own upstream worker so that upstream's task cache,
             // and the exchange connections its cached plans hold, die with the
             // graph instead of outliving it on a process-wide worker.
-            let workers =
-                vala_bifrost_redux::oracle::analytical_transport::GraphWorkerServices::new(
-                    Arc::clone(&ingress),
-                    vala_bifrost_redux::oracle::analytical_transport::UpstreamWorker::into_worker_server,
-                );
+            let workers = bifrost_oracle::oracle::analytical_transport::GraphWorkerServices::new(
+                Arc::clone(&ingress),
+                bifrost_oracle::oracle::analytical_transport::UpstreamWorker::into_worker_server,
+            );
             router.add_service(GrpcTransportAdmissionService::new_peer(
-                vala_bifrost_redux::oracle::analytical_transport::AnalyticalStageAuthLayer::new(
+                bifrost_oracle::oracle::analytical_transport::AnalyticalStageAuthLayer::new(
                     ingress,
                 )
                 .layer_service(workers),
@@ -699,9 +692,7 @@ mod tests {
     use tower::ServiceExt;
     use wyrd_tonic::tonic::codegen::Bytes;
 
-    use vala_bifrost_redux::gate::limits::{
-        BIFROST_INGEST_REQUEST_LIMIT_BYTES, BifrostTransportAdmission,
-    };
+    use bifrost_oracle::limits::{BIFROST_INGEST_REQUEST_LIMIT_BYTES, BifrostTransportAdmission};
 
     /// Minimal tonic-shaped service recording admission state before body decode.
     #[derive(Clone)]

@@ -339,6 +339,9 @@ pub async fn execute(plan: Plan, root: &Path, profile: Option<ProfileMode>) -> u
 /// Returns a message when the record is unreadable, malformed, or of an
 /// unsupported protocol or schema version.
 pub fn report(path: &Path) -> Result<String, String> {
+    if crate::clickbench_compare::is_clickbench_result_json(path) {
+        return crate::clickbench_compare::report_file(path);
+    }
     if let Some(report) = crate::summary::report(path)? {
         return Ok(report);
     }

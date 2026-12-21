@@ -22,13 +22,13 @@ use std::time::Duration;
 
 use arrow::array::{Array as _, AsArray as _};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Map, Value};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::bifrost::rows::{attribute_column, bytes, instant, int32, text};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;

@@ -2,7 +2,7 @@
 //!
 //! These are names only. The physical declaration of every managed column —
 //! type, nullability, stable id, order, and which tables append it — lives in
-//! one place, `vala_bifrost_redux::tables::managed_columns::MANAGED_COLUMNS`.
+//! one place, `bifrost_oracle::tables::managed_columns::MANAGED_COLUMNS`.
 
 /// Arrow column name for when Wyrd accepted the row, in microseconds UTC.
 ///

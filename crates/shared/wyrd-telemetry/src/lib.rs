@@ -557,7 +557,12 @@ pub fn init_test_capture(
 /// instrumented future, and no tenant copy keeps them. Entering a span does
 /// not attach its OpenTelemetry context either: parents and readers resolve
 /// it from the current `tracing` span, so attaching would only add a context
-/// push and pop to every poll.
+/// push and pop to every poll. [`EnvDirectives`] makes every span and event
+/// a destination keeps run its own filter pass, so a filter query nothing
+/// consumed, such as `log::log_enabled!` through the `log` bridge, never
+/// silently drops the thread's next event. The tenant filter declares `INFO`
+/// as its most verbose level, so the process's maximum level, which also
+/// caps the `log` bridge, is the most verbose any destination keeps.
 fn subscriber<W>(
     logs: EnvFilter,
     traces: EnvFilter,
@@ -576,7 +581,8 @@ where
             && (metadata.is_event()
                 || export::in_catalog(metadata.name())
                 || metadata.name() == diagnostics::DIAGNOSTIC_SPAN)
-    });
+    })
+    .with_max_level_hint(tracing::Level::INFO);
     // Color only a terminal: styling every span's fields costs CPU on every
     // span, and piped or collected logs would carry the escape codes.
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stdout())
@@ -610,6 +616,18 @@ where
 /// contend across worker threads. This forwards every enable decision
 /// unchanged and drops the bookkeeping calls exactly when no directive could
 /// use them.
+///
+/// It also never caches a callsite as `always`. `tracing-subscriber` records
+/// each destination filter's verdict in a thread-local that the next span or
+/// event consumes, and skips the filters for a callsite every destination
+/// reports as `always`, reading whatever verdict the thread last recorded. A
+/// filter query that records nothing afterwards, as `log::log_enabled!`
+/// through the `log` bridge does, leaves a stale "disabled" verdict, which
+/// would silently drop the thread's next such span or event from the log and
+/// the trace export. Because the formatted log destination reports
+/// `sometimes` instead, every span or event some destination keeps records
+/// its own verdict first, while a callsite every destination rejects stays
+/// `never` and costs nothing.
 struct EnvDirectives {
     /// The wrapped filter.
     filter: EnvFilter,
@@ -635,11 +653,18 @@ impl<S> tracing_subscriber::layer::Filter<S> for EnvDirectives {
         tracing_subscriber::layer::Filter::<S>::enabled(&self.filter, metadata, context)
     }
 
+    /// The wrapped filter's interest, with `always` reported as `sometimes`.
     fn callsite_enabled(
         &self,
         metadata: &'static tracing::Metadata<'static>,
     ) -> tracing::subscriber::Interest {
-        tracing_subscriber::layer::Filter::<S>::callsite_enabled(&self.filter, metadata)
+        let interest =
+            tracing_subscriber::layer::Filter::<S>::callsite_enabled(&self.filter, metadata);
+        if interest.is_always() {
+            tracing::subscriber::Interest::sometimes()
+        } else {
+            interest
+        }
     }
 
     fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
@@ -947,6 +972,157 @@ mod tests {
             !operator.iter().any(|span| span == "verification.detail"),
             "unscoped debug span is filtered: {operator:?}"
         );
+    }
+
+    /// Every settled Oracle work-diagnostics record reaches the log exactly
+    /// once from any worker thread, inside or outside a request span, even
+    /// right after DataFusion's `log::log_enabled!` asks the `log` bridge
+    /// about a record every destination rejects and then emits nothing.
+    /// That unconsumed filter pass must not suppress the thread's next span
+    /// or event. `DEBUG` on another target lifts the process's maximum level
+    /// so the query reaches the filters, as it does in production.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the writer cannot start, a record is lost or duplicated,
+    /// or the writer drops a line.
+    #[test]
+    fn rejected_log_bridge_queries_never_drop_the_next_event() {
+        const WORKERS: usize = 4;
+        const PER_WORKER: usize = 40;
+        let output = Logs::default();
+        let (lines, writer) =
+            super::log_writer::LogWriter::start(output.clone(), super::log_writer::QUEUED_LINES)
+                .unwrap_or_else(|error| panic!("the log writer starts: {error}"));
+        let dispatch = tracing::Dispatch::new(super::subscriber(
+            EnvFilter::new("info,wyrd_server::detail=debug"),
+            EnvFilter::new("info"),
+            quiet_tracer(),
+            lines,
+        ));
+        let datafusion_query = || log::log_enabled!(target: "datafusion", log::Level::Debug);
+        let diagnostics = |id: usize| {
+            datafusion_query();
+            tracing::info!(
+                target: "bifrost_oracle::oracle::profile",
+                trace_id = id,
+                evidence_status = "complete",
+                "Oracle query work diagnostics"
+            );
+        };
+        std::thread::scope(|scope| {
+            for worker in 0..WORKERS {
+                let dispatch = dispatch.clone();
+                scope.spawn(move || {
+                    let _default =
+                        tracing_subscriber::util::SubscriberInitExt::set_default(dispatch);
+                    for query in 0..PER_WORKER {
+                        let id = worker * PER_WORKER + query;
+                        if id.is_multiple_of(2) {
+                            datafusion_query();
+                            tracing::info_span!("request", worker).in_scope(|| diagnostics(id));
+                        } else {
+                            diagnostics(id);
+                        }
+                    }
+                });
+            }
+        });
+        let dropped = writer.dropped_lines();
+        drop(writer);
+        let text = output.text();
+        assert_eq!(dropped, 0, "the writer queue never fills");
+        assert_eq!(
+            diagnostics_ids(&text),
+            (0..WORKERS * PER_WORKER).collect::<Vec<_>>(),
+            "every record is delivered exactly once: {text}"
+        );
+    }
+
+    /// Enabling `DEBUG` for one target leaves another target's `DEBUG`
+    /// callsites disabled outright, so Oracle's profiling path never runs:
+    /// `tracing::enabled!` is false and the callsite is cached as `never`.
+    /// A callsite a destination keeps is `sometimes`, so it re-runs its
+    /// filters on every use.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the unrelated `DEBUG` callsite is enabled or not `never`,
+    /// or the kept callsite is not `sometimes`.
+    #[test]
+    fn unrelated_debug_targets_stay_never() {
+        let dispatch = tracing::Dispatch::new(super::subscriber(
+            EnvFilter::new("info,datafusion=debug"),
+            EnvFilter::new("info"),
+            quiet_tracer(),
+            std::io::sink,
+        ));
+        let (profile, query) =
+            tracing::subscriber::with_default(tracing_subscriber::registry(), || {
+                (
+                    tracing::debug_span!(target: "bifrost_oracle::oracle::profile", "profile")
+                        .metadata(),
+                    tracing::info_span!(target: "bifrost_oracle::oracle::profile", "query")
+                        .metadata(),
+                )
+            });
+        tracing::dispatcher::with_default(&dispatch, || {
+            assert!(!tracing::enabled!(
+                target: "bifrost_oracle::oracle::profile",
+                tracing::Level::DEBUG
+            ));
+            assert!(tracing::enabled!(target: "datafusion", tracing::Level::DEBUG));
+        });
+        let interest = |metadata: Option<&'static tracing::Metadata<'static>>| {
+            dispatch.register_callsite(
+                metadata.unwrap_or_else(|| panic!("an enabled span carries its metadata")),
+            )
+        };
+        assert!(interest(profile).is_never(), "unrelated DEBUG stays never");
+        assert!(
+            interest(query).is_sometimes(),
+            "kept INFO re-runs its filters"
+        );
+    }
+
+    /// A tracer whose provider samples and exports nothing.
+    fn quiet_tracer() -> opentelemetry_sdk::trace::Tracer {
+        super::export::tracer_provider(
+            opentelemetry_sdk::trace::Sampler::AlwaysOff,
+            opentelemetry_sdk::Resource::builder_empty().build(),
+            None::<opentelemetry_sdk::trace::SimpleSpanProcessor<super::CaptureExporter>>,
+            false,
+        )
+        .tracer("wyrd")
+    }
+
+    /// The sorted `trace_id` of every work-diagnostics line in `text`, read
+    /// past any terminal styling.
+    fn diagnostics_ids(text: &str) -> Vec<usize> {
+        let mut plain = String::with_capacity(text.len());
+        let mut styling = false;
+        for character in text.chars() {
+            match character {
+                '\u{1b}' => styling = true,
+                'm' if styling => styling = false,
+                _ if !styling => plain.push(character),
+                _ => {}
+            }
+        }
+        let mut ids: Vec<usize> = plain
+            .lines()
+            .filter(|line| line.contains("Oracle query work diagnostics"))
+            .filter_map(|line| {
+                line.split("trace_id=")
+                    .nth(1)?
+                    .split(' ')
+                    .next()?
+                    .parse()
+                    .ok()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// Log output shared between a test and the subscriber writing it.

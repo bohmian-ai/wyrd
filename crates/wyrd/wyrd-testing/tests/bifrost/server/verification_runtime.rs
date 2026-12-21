@@ -20,15 +20,16 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::writer::StreamWriter;
 use arrow::json::writer::{JsonArray, WriterBuilder};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::catalog::{TableRef, TableUid};
+use bifrost_oracle::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
+use bifrost_oracle::oracle::AuthorizedQueryContext;
+use bifrost_oracle::scribe::ScribeImpl;
+use bifrost_oracle::tables::DomainTable as _;
+use bifrost_oracle::vortex::{SealedRun, VORTEX_EXTENSION};
 use chrono::{DateTime, Datelike as _, Utc};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::{TableRef, TableUid};
-use vala_bifrost_redux::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
-use vala_bifrost_redux::oracle::AuthorizedQueryContext;
-use vala_bifrost_redux::scribe::ScribeImpl;
-use vala_bifrost_redux::vortex::{SealedRun, VORTEX_EXTENSION};
 use wyrd_client::bifrost::TableConfig;
 use wyrd_client::{Bifrost, Principals};
 use wyrd_queue::variant::{EncodedVariant, WyrdJsonEncoderFactory};
@@ -432,8 +433,8 @@ fn observation_batch(
     event_time: DateTime<Utc>,
     score: f64,
 ) -> Result<RecordBatch, ServerJourneyError> {
-    use vala_bifrost_redux::tables::DomainTable;
-    use vala_bifrost_redux::tables::drift::ObservationsTable;
+    use bifrost_oracle::tables::DomainTable;
+    use bifrost_oracle::tables::drift::ObservationsTable;
 
     let mut fields = ObservationsTable::arrow_fields();
     fields.push(Field::new(SUBJECT_CARD_UID, DataType::Utf8, true));
@@ -868,8 +869,8 @@ impl<'a> ResultLayoutJourney<'a> {
     /// Returns a filesystem or Vortex error, or names the first table with
     /// no file or the first declared column without a Bloom filter.
     fn assert_blooms(&self) -> Result<(), ServerJourneyError> {
-        use vala_bifrost_redux::tables::DomainTable;
-        use vala_bifrost_redux::tables::verification::{ExecutionOutputsTable, ResultsTable};
+        use bifrost_oracle::tables::DomainTable;
+        use bifrost_oracle::tables::verification::{ExecutionOutputsTable, ResultsTable};
 
         let tables = [
             (
@@ -906,7 +907,7 @@ impl<'a> ResultLayoutJourney<'a> {
                 };
                 found[index] += 1;
                 let (table, _, declared) = &tables[index];
-                let blooms = vala_bifrost_redux::vortex::evidence::bloom_columns(run.footer());
+                let blooms = bifrost_oracle::vortex::evidence::bloom_columns(run.footer());
                 for name in declared {
                     schema
                         .field_with_name(name)
@@ -1189,8 +1190,8 @@ async fn typed_builtin_payloads_are_queryable() -> Result<(), ServerJourneyError
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the serialized Postgres-backed journey lane"]
 async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourneyError> {
-    use vala_bifrost_redux::tables::managed_columns::{MANAGED_COLUMNS, is_managed_column};
-    use vala_bifrost_redux::tables::{SHARED_DIMENSIONS, builtin_tables};
+    use bifrost_oracle::tables::managed_columns::{MANAGED_COLUMNS, is_managed_column};
+    use bifrost_oracle::tables::{SHARED_DIMENSIONS, builtin_tables};
 
     let journey = TypedPayloadJourney::start().await?;
     let server = &journey.gateway.server;
@@ -1246,7 +1247,16 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
             &description.physical_layout,
             &(table.physical_layout)(),
         )?;
-        let dimensions = if fqn == "bifrost.system.usage_hourly" {
+        let dimensions = if (table.namespace, table.name)
+            == (
+                bifrost_oracle::tables::UsageHourlyTable::NAMESPACE,
+                bifrost_oracle::tables::UsageHourlyTable::NAME,
+            )
+            || (table.namespace, table.name)
+                == (
+                    bifrost_oracle::tables::StorageHourlyTable::NAMESPACE,
+                    bifrost_oracle::tables::StorageHourlyTable::NAME,
+                ) {
             Vec::new()
         } else {
             vec![(wyrd_spec::vala::api::DataTypeSpec::Utf8, true)]
@@ -1260,8 +1270,15 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
                 .collect();
             expect_eq(&format!("{fqn} {dimension}"), &declared, &dimensions)?;
         }
+        let is_run_cards = (table.namespace, table.name)
+            == (
+                bifrost_oracle::tables::RunCardsTable::NAMESPACE,
+                bifrost_oracle::tables::RunCardsTable::NAME,
+            );
         if let Some(field) = description.user_fields.iter().find(|field| {
-            is_managed_column(&field.name) || ["card_uid", "owner_card_uid"].contains(&&*field.name)
+            is_managed_column(&field.name)
+                || (["card_uid", "owner_card_uid"].contains(&&*field.name)
+                    && !(is_run_cards && field.name == "card_uid"))
         }) {
             return Err(format!("{fqn} declares server-owned `{}`", field.name).into());
         }
@@ -4696,10 +4713,24 @@ impl RefreshJourney {
     /// # Errors
     /// Returns a request error or a description of a refused write.
     async fn deploy(&self, admin: &str, prefix: &str) -> Result<(), ServerJourneyError> {
+        self.deploy_in(self.server.pg_fixture().tenant_slug(), admin, prefix)
+            .await
+    }
+
+    /// Store `admin`'s tenant deployment `acme` under `tenant_slug`.
+    ///
+    /// # Errors
+    /// Returns a request error or a description of a refused write.
+    async fn deploy_in(
+        &self,
+        tenant_slug: &str,
+        admin: &str,
+        prefix: &str,
+    ) -> Result<(), ServerJourneyError> {
         let response = self
             .http
             .put(format!(
-                "{}/v1/tenants/test-tenant-1/admin/gateway/provider-deployments/acme",
+                "{}/v1/tenants/{tenant_slug}/admin/gateway/provider-deployments/acme",
                 self.base
             ))
             .header("x-wyrd-access-token", format!("Bearer {admin}"))
@@ -4889,7 +4920,7 @@ async fn engine_owned_refresh_preserves_tenant_changes() -> Result<(), ServerJou
         &four,
     )?;
 
-    journey.deploy(&b, "bee").await?;
+    journey.deploy_in("refresh-other", &b, "bee").await?;
     let bee = reaches("bee");
     expect_eq(
         "B's own route",
@@ -4970,7 +5001,7 @@ async fn silent_listener_stall_falls_back_and_recovers() -> Result<(), ServerJou
 
     subscribed(&proxy, SNAPSHOT_CHANNEL).await?;
     journey.deploy(&a, "one").await?;
-    journey.deploy(&b, "bee").await?;
+    journey.deploy_in("stall-other", &b, "bee").await?;
     let (one, bee) = (reaches("one"), reaches("bee"));
     expect_eq(
         "A's cached route",
@@ -6199,7 +6230,7 @@ async fn native_drift_dimensions_come_only_from_accepted_context() -> Result<(),
             .await
     };
 
-    for column in vala_bifrost_redux::tables::SHARED_DIMENSIONS {
+    for column in bifrost_oracle::tables::SHARED_DIMENSIONS {
         let forged = with_text(&row, column, Some("forged"))?;
         for (context, client) in [("rootless", &editor), ("rooted", &owned)] {
             let refused = insert(client, &forged)
@@ -6727,9 +6758,12 @@ async fn visible_trace_spans_preserve_binding_ownership() -> Result<(), ServerJo
             .as_array()
             .into_iter()
             .flatten()
-            .all(|requirement| requirement["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("query forbidden"))),
+            .all(
+                |requirement| requirement["reason"].as_str().is_some_and(|reason| {
+                    reason.contains("query forbidden")
+                        || reason.contains("WYRD_PERMISSION_403_DENIED_RBAC")
+                })
+            ),
         "the ordinary query refusal decides: {denied}"
     );
 
@@ -7081,10 +7115,9 @@ impl StoredBlooms {
                     &mut tables
                 };
                 stored.file_bytes += length;
-                let bytes = i64::try_from(vala_bifrost_redux::vortex::evidence::bloom_bytes(
-                    run.footer(),
-                ))
-                .unwrap_or(i64::MAX);
+                let bytes =
+                    i64::try_from(bifrost_oracle::vortex::evidence::bloom_bytes(run.footer()))
+                        .unwrap_or(i64::MAX);
                 stored.filter_bytes += bytes;
                 if bytes > 0 {
                     stored.filtered += 1;
@@ -7181,7 +7214,7 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
     .await?;
     let server = cluster.server(0).ok_or("missing mixed node")?;
     let tenant = cluster.data_tenant_id();
-    for table in vala_bifrost_redux::tables::builtin_tables() {
+    for table in bifrost_oracle::tables::builtin_tables() {
         server
             .ensure_builtin_table_for_test(tenant, table.namespace, table.name)
             .await?;

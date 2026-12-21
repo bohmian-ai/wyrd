@@ -3,13 +3,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::geometry::{
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::geometry::{
     DEFAULT_GENERATION_MAX_AGE, DEFAULT_MEMTABLE_BUDGET_BYTES,
     DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES, ScribeGeometry,
 };
-use vala_bifrost_redux::scribe::routing::shard_for;
+use bifrost_oracle::scribe::routing::shard_for;
 use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
 

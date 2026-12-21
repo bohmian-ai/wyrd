@@ -11,13 +11,13 @@ use std::time::Duration;
 
 use arrow::array::{AsArray as _, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
-use chrono::{DurationRound as _, Utc};
-use uuid::Uuid;
-use vala_bifrost_redux::catalog::{
+use bifrost_oracle::catalog::{
     CreateTableRequest, TableRef, reset_cut_reads_for_test, reset_metadata_reads_for_test,
 };
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+use chrono::{DurationRound as _, Utc};
+use uuid::Uuid;
 use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, UsageSource};
 use wyrd_server::components::usage::projector::ScribeUsageEmitter;
 use wyrd_server::components::usage::service::UsageReports;
@@ -34,7 +34,7 @@ use wyrd_testing::StatementCapture;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::{BifrostClusterSpec, WyrdTestCluster};
 
-use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
+use bifrost_oracle::scribe::persistence::PersistenceFaults;
 
 use super::recovery::{await_wal_retired, wal_segments};
 use super::support::{
@@ -720,6 +720,12 @@ async fn ambiguous_publication(restart: bool) {
             .await
             .expect("the rows are accepted");
         let acknowledged = wal_segments(&wal_root);
+        // The append's audit decision shares the WAL segment, so let the
+        // outbox land before the freeze and stage alongside the run.
+        server
+            .settle_bifrost_outbox()
+            .await
+            .expect("the outbox settles");
         scribe
             .flush_writable_for_test()
             .await
@@ -1671,7 +1677,7 @@ struct TenantFaultingUsageEmitter {
 }
 
 #[async_trait::async_trait]
-impl vala_bifrost_redux::usage::UsageEmitter for TenantFaultingUsageEmitter {
+impl bifrost_oracle::usage::UsageEmitter for TenantFaultingUsageEmitter {
     async fn emit(
         &self,
         tenant: DataTenantId,
@@ -2169,5 +2175,350 @@ async fn console_storage_lifetime() {
             "{actual} outside {minimum}..={maximum}"
         );
     }
+    server.shutdown().await.expect("shutdown");
+}
+
+/// Geometry with a 1 MiB hot target so batches >= 256 KiB publish directly
+/// while smaller batches take the staged-member path.
+fn direct_threshold_geometry() -> bifrost_oracle::scribe::geometry::ScribeGeometry {
+    use bifrost_oracle::scribe::geometry::{DEFAULT_GENERATION_MAX_AGE, ScribeGeometry};
+    ScribeGeometry::for_memtable_budget(
+        256 * 1024 * 1024,
+        4 * 1024 * 1024,
+        DEFAULT_GENERATION_MAX_AGE,
+        1024 * 1024,
+    )
+    .expect("valid direct-threshold geometry")
+}
+
+/// Builds a two-column `(value, label)` batch of `count` rows whose retained
+/// Arrow size exceeds the 256 KiB direct-claim threshold (`1 MiB / 4`).
+fn direct_usage_batch(count: usize) -> (RecordBatch, u64) {
+    let values: Vec<i64> = (0..i64::try_from(count).expect("count fits i64")).collect();
+    let label = "direct-claim-usage-payload-0123456789";
+    let labels: Vec<&str> = vec![label; count];
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(values)),
+            Arc::new(StringArray::from(labels)),
+        ],
+    )
+    .expect("direct usage batch");
+    let logical_bytes =
+        u64::try_from(count).expect("count") * (8 + u64::try_from(label.len()).expect("label len"));
+    (batch, logical_bytes)
+}
+
+/// Counts committed `vala.file_list` objects for `tenant` and Datasets table `name`.
+async fn count_file_list_rows(server: &WyrdTestServer, tenant: DataTenantId, name: &str) -> usize {
+    server
+        .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), name)
+        .await
+        .expect("published hot files are inspectable")
+        .len()
+}
+
+/// Counts fenced `bifrost.system.usage_hourly` deliveries for `tenant`.
+async fn count_usage_fences(pool: &wyrd_sql::OperatorPool, tenant: DataTenantId) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM vala.scribe_batch_commits \
+         WHERE data_tenant_id = $1 AND logical_table_fqn = 'bifrost.system.usage_hourly'",
+    )
+    .bind(tenant.as_uuid())
+    .fetch_one(pool.pool())
+    .await
+    .expect("count usage delivery fences")
+}
+
+/// A direct-claim generation whose usage delivery fails after `vala.file_list`
+/// commits preserves its durable pending usage custody across real pod restarts,
+/// delivers real `bifrost.system.usage_hourly` rows through `ScribeUsageEmitter`
+/// once on restart, and remains exact once across a second restart.
+///
+/// # Panics
+///
+/// Panics when direct publication, outage deferral, restart recovery, or real
+/// durable `Usage` readback disagrees with the exact once-only row/byte totals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn direct_claim_recovers_real_durable_usage_once_across_restart() {
+    let data_root = tempfile::tempdir().expect("durable Bifrost data root");
+    let builder = || {
+        WyrdTestServer::builder()
+            .with_durable_bifrost_data_root(data_root.path().to_path_buf())
+            .with_scribe_geometry_for_test(direct_threshold_geometry())
+    };
+    let server = builder().start_bound().await.expect("pod starts");
+    let tenant = server.data_tenant_id();
+    let name = unique_table("direct_usage_recovery");
+    let table = register_named(&server, tenant, &name).await;
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+
+    // Block `ScribeUsageEmitter` before ACK so the direct claim commits
+    // `vala.file_list` and defers accounting to durable `usage_pending` custody.
+    let scribe = server.bifrost_scribe().expect("pod owns Scribe");
+    let faulting = Arc::new(TenantFaultingUsageEmitter {
+        blocked: tenant,
+        blocked_attempts: std::sync::atomic::AtomicUsize::default(),
+        delivered_other: Arc::new(std::sync::atomic::AtomicUsize::default()),
+        inner: Arc::new(ScribeUsageEmitter::new(
+            server.state().bifrost.scribe_outbox().clone(),
+        )),
+    });
+    scribe.set_usage_emitter(faulting.clone());
+
+    let row_count = 8_000_usize;
+    let (batch, expected_bytes) = direct_usage_batch(row_count);
+    let expected_rows = u64::try_from(row_count).expect("row count");
+    append_batch(&client, &table, Uuid::now_v7(), &batch)
+        .await
+        .expect("direct batch accepted");
+    scribe
+        .flush_writable_for_test()
+        .await
+        .expect("direct generation freezes");
+    await_persistence_drained(&scribe).await;
+    assert_eq!(published_rows(&server, tenant, &name).await, expected_rows);
+    assert_eq!(count_file_list_rows(&server, tenant, &name).await, 1);
+    assert!(
+        faulting
+            .blocked_attempts
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= 1
+    );
+    assert!(scribe.oldest_unemitted_usage_at().is_some());
+    assert_eq!(custom(&read(&usage).await), (0, 0));
+    drop(faulting);
+    drop(scribe);
+
+    // Restart #1 with normal production `ScribeUsageEmitter` restored.
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("pod restarts #1");
+    let usage = Usage::connect_with(&endpoint_client(&server, &key))
+        .await
+        .expect("usage reconnects #1");
+    server.flush_bifrost().await.expect("flush pending usage");
+    server.flush_bifrost().await.expect("flush usage_hourly");
+    assert_eq!(
+        server
+            .bifrost_scribe()
+            .expect("scribe")
+            .oldest_unemitted_usage_at(),
+        None
+    );
+    assert_eq!(custom(&read(&usage).await), (expected_bytes, expected_rows));
+    assert_eq!(published_rows(&server, tenant, &name).await, expected_rows);
+    assert_eq!(count_file_list_rows(&server, tenant, &name).await, 1);
+    // Settle the audit row emitted by `read(&usage)` before snapshotting fences.
+    server.settle_bifrost_outbox().await.expect("audit settles");
+    server.flush_bifrost().await.expect("audit flushes");
+    let fences_after_restart1 = count_usage_fences(&server.operator_pool(), tenant).await;
+    assert!(fences_after_restart1 >= 1);
+
+    // Restart #2: flush BEFORE issuing any new HTTP request so zero audit rows
+    // are emitted, proving restart #2 produces zero duplicate usage_hourly fences.
+    let server = Box::pin(server.restart_bound(builder()))
+        .await
+        .expect("pod restarts #2");
+    server.flush_bifrost().await.expect("clean flush #2");
+    assert_eq!(
+        count_usage_fences(&server.operator_pool(), tenant).await,
+        fences_after_restart1
+    );
+    let usage = Usage::connect_with(&endpoint_client(&server, &key))
+        .await
+        .expect("usage reconnects #2");
+    assert_eq!(custom(&read(&usage).await), (expected_bytes, expected_rows));
+    assert_eq!(published_rows(&server, tenant, &name).await, expected_rows);
+    assert_eq!(count_file_list_rows(&server, tenant, &name).await, 1);
+    server.shutdown().await.expect("shutdown");
+}
+
+/// Builds a Variant `(value, v)` batch with `count` rows whose append-time
+/// O(columns) estimate strictly differs from canonical [`meter_rows`].
+fn variant_retry_batch(start: i64, count: usize, route: &str) -> RecordBatch {
+    let docs: Vec<String> = (0..count)
+        .map(|i| format!(r#"{{"status":{i},"route":"{route}"}}"#))
+        .collect();
+    let rows: Vec<(i64, &str)> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (start + i64::try_from(i).expect("i"), s.as_str()))
+        .collect();
+    super::recovery::variant_batch(&rows)
+}
+
+/// Reads the synced daily and monthly UTC ingress budget counters for `tenant`.
+async fn synced_ingress_budget_bytes(server: &WyrdTestServer, tenant: DataTenantId) -> (u64, u64) {
+    let now = Utc::now();
+    let day_start = AccountingPeriod::CalendarDayUtc
+        .bounds(now)
+        .expect("day bounds")
+        .0;
+    let month_start = AccountingPeriod::CalendarMonthUtc
+        .bounds(now)
+        .expect("month bounds")
+        .0;
+    server
+        .state()
+        .tenant_policies
+        .ingress_budget()
+        .sync_once(&server.operator_pool(), None, None)
+        .await
+        .expect("ingress budget sync succeeds");
+    let totals = tenant_policies::read_tenant_ingress_budget_totals(
+        &server.operator_pool(),
+        tenant,
+        day_start,
+        month_start,
+    )
+    .await
+    .expect("ingress budget totals read");
+    (totals.day_bytes, totals.month_bytes)
+}
+
+/// Appends `batch`, arms `arm_fault` so Attempt 1 fails AFTER live ingress
+/// reconciliation, confirms the injected fault fired in `faults`, retries via
+/// production `ShardOwner` recovery, and asserts exact UTC day/month counter
+/// convergence against canonical `bifrost.system.usage_hourly` totals.
+async fn assert_variant_retry_phase(
+    server: &WyrdTestServer,
+    client: &wyrd_client::WyrdClient,
+    usage: &Usage,
+    name: &str,
+    batch: &RecordBatch,
+    (prev_custom_bytes, expected_total_rows): (u64, u64),
+    (faults, expected_err_substr, arm_fault): (&PersistenceFaults, &str, fn(&PersistenceFaults)),
+) -> u64 {
+    let tenant = server.data_tenant_id();
+    let table_ref = TableRef::new(BifrostNamespace::Datasets, name);
+    let table = format!("{}.{name}", BifrostNamespace::Datasets.as_str());
+    let est = bifrost_oracle::usage::estimate_ingress_bytes(
+        tenant,
+        &table_ref,
+        std::slice::from_ref(batch),
+    );
+    append_batch(client, &table, Uuid::now_v7(), batch)
+        .await
+        .expect("Variant batch accepted");
+    arm_fault(faults);
+    let scribe = server.bifrost_scribe().expect("pod owns Scribe");
+    scribe
+        .flush_writable_for_test()
+        .await
+        .expect("generation freezes");
+    await_persistence_drained(&scribe).await;
+    let observed_err = faults
+        .last_error_for_test()
+        .expect("injected post-reconciliation persistence fault must fire on Attempt 1");
+    assert!(
+        observed_err.contains(expected_err_substr),
+        "expected injected fault containing `{expected_err_substr}`, saw `{observed_err}`"
+    );
+    server
+        .settle_bifrost_outbox()
+        .await
+        .expect("audit outbox settles");
+    server.flush_bifrost().await.expect("retry succeeds");
+    server.flush_bifrost().await.expect("usage_hourly flushes");
+    // Sample IngressBudgetTracker BEFORE `read(usage)` so the usage-read HTTP
+    // audit event does not add an extra row after flush.
+    let (day_bytes, month_bytes) = synced_ingress_budget_bytes(server, tenant).await;
+    let report = read(usage).await;
+    let (custom_bytes, custom_rows) = custom(&report);
+    let total_canonical: u64 = report.totals.iter().map(|t| t.bytes).sum();
+    assert_eq!(custom_rows, expected_total_rows);
+    assert_ne!(
+        est,
+        custom_bytes - prev_custom_bytes,
+        "Variant batch must exercise a nonzero estimate-to-canonical delta"
+    );
+    assert_eq!(day_bytes, total_canonical);
+    assert_eq!(month_bytes, total_canonical);
+    custom_bytes
+}
+
+/// Induces a real persistence failure AFTER live ingress reconciliation on both
+/// the staged path (`fail_next_stage_register`) and the direct path
+/// (`fail_next_object_write`), lets `ShardOwner` retain and retry each frozen
+/// generation through production recovery, and verifies both UTC day and UTC
+/// month `IngressBudgetTracker` counters equal the exact canonical bytes
+/// recorded in `bifrost.system.usage_hourly` (never `E + 2(C - E)`).
+///
+/// # Panics
+///
+/// Panics if either path fails to inject the fault, fails to recover on retry,
+/// or produces daily/monthly UTC ingress counters disagreeing with canonical
+/// metered bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Postgres and object storage"]
+async fn ingress_reconciliation_retries_staged_and_direct_generations_once() {
+    let faults = PersistenceFaults::default();
+    let server = WyrdTestServer::builder()
+        .with_scribe_geometry_for_test(direct_threshold_geometry())
+        .with_scribe_persistence_faults_for_test(faults.clone())
+        .start_bound()
+        .await
+        .expect("pod starts");
+    let tenant = server.data_tenant_id();
+    let name = unique_table("variant_retry_reconcile");
+    faults.target_table_for_test(&name);
+    server
+        .create_bifrost_table_for_test(CreateTableRequest {
+            table: TableRef::new(BifrostNamespace::Datasets, &name),
+            user_fields: vec![
+                Field::new("value", DataType::Int64, false),
+                wyrd_types::variant::variant_field("v", true),
+            ],
+            tenant,
+            attribution: wyrd_spec::auth::Attribution::unresolved(),
+            physical_layout: None,
+        })
+        .await
+        .expect("register Variant table");
+    let key = tenant_key(&server, tenant).await;
+    let client = endpoint_client(&server, &key);
+    let usage = Usage::connect_with(&client).await.expect("usage connects");
+
+    // 1. Staged path: small Variant batch (< 256 KiB), fault after encode_member.
+    let small_batch = variant_retry_batch(0, 32, "api/v1/staged");
+    let staged_custom = assert_variant_retry_phase(
+        &server,
+        &client,
+        &usage,
+        &name,
+        &small_batch,
+        (0, 32),
+        (
+            &faults,
+            "stage registration failure",
+            PersistenceFaults::fail_next_stage_register,
+        ),
+    )
+    .await;
+
+    // 2. Direct path: large Variant batch (> 256 KiB), fault after PrepareDirectClaim.
+    let large_batch = variant_retry_batch(1_000, 6_000, "api/v1/direct-claim-payload-0123456789");
+    let _ = assert_variant_retry_phase(
+        &server,
+        &client,
+        &usage,
+        &name,
+        &large_batch,
+        (staged_custom, 6_032),
+        (
+            &faults,
+            "direct object-store write failure",
+            PersistenceFaults::fail_next_object_write,
+        ),
+    )
+    .await;
     server.shutdown().await.expect("shutdown");
 }

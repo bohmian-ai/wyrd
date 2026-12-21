@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow::datatypes::{DataType, Field};
+use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use napi::{Env, Error, JsValue, Result};
 use napi_derive::napi;
 use serde_json::Value;
-use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_spec::error::WyrdError;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::github::GithubAppMock;

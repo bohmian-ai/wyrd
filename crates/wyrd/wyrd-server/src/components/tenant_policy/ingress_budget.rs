@@ -13,12 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use bifrost_oracle::scribe::ScribeImpl;
+use bifrost_oracle::usage::IngressBudgetObserver;
 use chrono::{DateTime, Utc};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_bifrost_redux::scribe::ScribeImpl;
-use vala_bifrost_redux::usage::IngressBudgetObserver;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_sql::OperatorPool;
@@ -42,6 +42,18 @@ type BucketTable = HashMap<IngressBucketKey, Arc<AtomicU64>>;
 fn saturating_add(counter: &AtomicU64, bytes: u64) {
     let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
         Some(total.saturating_add(bytes))
+    });
+}
+
+/// Applies signed `delta` (`canonical - estimated`) to `counter` using
+/// saturating arithmetic so the counter never underflows or wraps.
+fn saturating_adjust(counter: &AtomicU64, delta: i64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
+        Some(if delta >= 0 {
+            total.saturating_add(delta.unsigned_abs())
+        } else {
+            total.saturating_sub(delta.unsigned_abs())
+        })
     });
 }
 
@@ -86,6 +98,21 @@ impl TrackerShard {
         });
         if let Some(counter) = target {
             saturating_add(&counter, bytes);
+        }
+    }
+
+    /// Reconciles `key` by signed `delta` without acquiring any blocking lock.
+    fn adjust(&self, key: IngressBucketKey, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        if delta > 0 {
+            self.add(key, delta.unsigned_abs());
+            return;
+        }
+        let table = self.totals.load();
+        if let Some(counter) = table.get(&key) {
+            saturating_adjust(counter, delta);
         }
     }
 
@@ -254,6 +281,22 @@ impl IngressBudgetObserver for IngressBudgetTracker {
             shard.add((tenant, "calendar_month_utc", month_start), bytes);
         }
     }
+
+    fn reconcile(&self, tenant: DataTenantId, receipt_micros: i64, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        let Some(at) = DateTime::from_timestamp_micros(receipt_micros) else {
+            return;
+        };
+        let shard = &self.shards[shard_index(tenant)];
+        if let Some((day_start, _)) = AccountingPeriod::CalendarDayUtc.bounds(at) {
+            shard.adjust((tenant, "calendar_day_utc", day_start), delta);
+        }
+        if let Some((month_start, _)) = AccountingPeriod::CalendarMonthUtc.bounds(at) {
+            shard.adjust((tenant, "calendar_month_utc", month_start), delta);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +366,48 @@ mod tests {
         assert_eq!(
             table[&active_key].load(Ordering::Relaxed),
             (threads as u64) * increments_per_thread * bytes_per_increment
+        );
+    }
+
+    /// Reconciling signed persistence-lane deltas converges an append-time
+    /// estimate to exact canonical bytes and saturates at zero without
+    /// underflowing.
+    ///
+    /// # Panics
+    /// Panics if positive or negative reconciliation diverges from expected totals.
+    #[test]
+    fn reconcile_converges_estimated_ingress_to_canonical_and_saturates_at_zero() {
+        let tracker = IngressBudgetTracker::new();
+        let tenant = DataTenantId::new_v7();
+        let at = DateTime::from_timestamp(1_780_000_000, 0).expect("timestamp");
+        let micros = at.timestamp_micros();
+        let (day_start, _) = AccountingPeriod::CalendarDayUtc.bounds(at).expect("day");
+        let (month_start, _) = AccountingPeriod::CalendarMonthUtc
+            .bounds(at)
+            .expect("month");
+
+        tracker.record(tenant, micros, 868);
+        tracker.reconcile(tenant, micros, -173);
+        let shard = &tracker.shards[shard_index(tenant)];
+        let table = shard.totals.load();
+        assert_eq!(
+            table[&(tenant, "calendar_day_utc", day_start)].load(Ordering::Relaxed),
+            695
+        );
+        assert_eq!(
+            table[&(tenant, "calendar_month_utc", month_start)].load(Ordering::Relaxed),
+            695
+        );
+
+        tracker.reconcile(tenant, micros, 25);
+        assert_eq!(
+            table[&(tenant, "calendar_day_utc", day_start)].load(Ordering::Relaxed),
+            720
+        );
+        tracker.reconcile(tenant, micros, -10_000);
+        assert_eq!(
+            table[&(tenant, "calendar_day_utc", day_start)].load(Ordering::Relaxed),
+            0
         );
     }
 }

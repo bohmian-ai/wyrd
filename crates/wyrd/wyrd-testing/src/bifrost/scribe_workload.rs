@@ -13,13 +13,13 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use bifrost_oracle::scribe::geometry::{ScribeGeometry, ScribeGeometryError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
-use vala_bifrost_redux::scribe::geometry::{ScribeGeometry, ScribeGeometryError};
 use wyrd_spec::DataTenantId;
 
-pub use vala_bifrost_redux::scribe::promotion::ScribePublishedHotFileV1;
+pub use bifrost_oracle::vortex::promotion::ScribePublishedHotFileV1;
 
 /// Version of the canonical production-workload contract.
 pub const SCRIBE_PRODUCTION_WORKLOAD_VERSION: u16 = 1;
@@ -1118,33 +1118,31 @@ impl crate::WyrdTestServer {
             let slug = format!("{}-{}", declared.slug, Uuid::now_v7().simple());
             let tenant = self.seed_tenant(&slug).await?;
             for table in &declared.tables {
-                self.create_bifrost_table_for_test(
-                    vala_bifrost_redux::catalog::CreateTableRequest {
-                        table: vala_bifrost_redux::catalog::TableRef::new(
-                            namespace_of(table)?,
-                            &table.name,
+                self.create_bifrost_table_for_test(bifrost_oracle::catalog::CreateTableRequest {
+                    table: bifrost_oracle::catalog::TableRef::new(
+                        namespace_of(table)?,
+                        &table.name,
+                    ),
+                    user_fields: vec![
+                        arrow::datatypes::Field::new(
+                            "value",
+                            arrow::datatypes::DataType::Int64,
+                            false,
                         ),
-                        user_fields: vec![
-                            arrow::datatypes::Field::new(
-                                "value",
-                                arrow::datatypes::DataType::Int64,
-                                false,
-                            ),
-                            workload_time_field(),
-                        ],
-                        tenant,
-                        attribution: wyrd_spec::auth::Attribution::unresolved(),
-                        physical_layout: Some(wyrd_spec::vala::api::PhysicalLayoutWire {
-                            partition_by: vec![wyrd_spec::vala::api::PartitionFieldWire::new(
-                                WORKLOAD_TIME_COLUMN,
-                                wyrd_spec::vala::api::PartitionTransformWire::Hour,
-                            )],
-                            time_column: Some(WORKLOAD_TIME_COLUMN.to_owned()),
-                            sort_keys: Vec::new(),
-                            bloom_columns: Vec::new(),
-                        }),
-                    },
-                )
+                        workload_time_field(),
+                    ],
+                    tenant,
+                    attribution: wyrd_spec::auth::Attribution::unresolved(),
+                    physical_layout: Some(wyrd_spec::vala::api::PhysicalLayoutWire {
+                        partition_by: vec![wyrd_spec::vala::api::PartitionFieldWire::new(
+                            WORKLOAD_TIME_COLUMN,
+                            wyrd_spec::vala::api::PartitionTransformWire::Hour,
+                        )],
+                        time_column: Some(WORKLOAD_TIME_COLUMN.to_owned()),
+                        sort_keys: Vec::new(),
+                        bloom_columns: Vec::new(),
+                    }),
+                })
                 .await?;
             }
             let api_key = self
@@ -1373,8 +1371,8 @@ impl crate::WyrdTestServer {
 /// Returns an error when the record names a namespace this build does not own.
 fn namespace_of(
     table: &ScribeWorkloadTableV1,
-) -> Result<vala_bifrost_redux::namespaces::BifrostNamespace, crate::WyrdTestServerError> {
-    vala_bifrost_redux::namespaces::BifrostNamespace::from_domain_namespace(&table.namespace)
+) -> Result<bifrost_oracle::namespaces::BifrostNamespace, crate::WyrdTestServerError> {
+    bifrost_oracle::namespaces::BifrostNamespace::from_domain_namespace(&table.namespace)
         .ok_or_else(|| {
             crate::WyrdTestServerError::Start(format!(
                 "workload names unknown namespace `{}`",
@@ -1707,11 +1705,9 @@ fn running_pod(
 
 #[cfg(test)]
 mod tests {
-    use vala_bifrost_redux::catalog::PhysicalPartition;
-    use vala_bifrost_redux::catalog::layout::{
-        BIFROST_SORT_ORDER_ID, TimeGranularity, TimePartition,
-    };
-    use vala_bifrost_redux::scribe::promotion::{PublishedHotFileIdentity, ScribeDataFileV1};
+    use bifrost_oracle::catalog::PhysicalPartition;
+    use bifrost_oracle::catalog::layout::{BIFROST_SORT_ORDER_ID, TimeGranularity, TimePartition};
+    use bifrost_oracle::vortex::promotion::{PublishedHotFileIdentity, ScribeDataFileV1};
 
     use super::*;
 

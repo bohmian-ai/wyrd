@@ -11,10 +11,10 @@ use std::time::Duration;
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
+use bifrost_oracle::catalog::{TableRef, TenantTableBinding};
+use bifrost_oracle::forge::ForgeConfig;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
-use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
-use vala_bifrost_redux::forge::ForgeConfig;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::WyrdClient;
 use wyrd_runtime::Permission;
 use wyrd_server::config::ServerTarget;
@@ -312,14 +312,17 @@ async fn prove_cancelled_read_terminates() -> Result<(), JourneyError> {
 /// query timeout keeps cancellation the cause of the terminal.
 const CANCELLED_READ_DRAIN: Duration = Duration::from_secs(15);
 
-/// A read stalled at its first footer read ends at the query deadline, for a
-/// SELECT and for its analysis; a plain explanation reads no storage; a
-/// cancelled analysis fails and cleans up.
+/// A read stalled during physical planning's cold footer fetch ends at the
+/// query deadline, for a `SELECT` and both of its explanations; a cancelled
+/// analysis fails and cleans up.
 ///
-/// Planning reads no footer: the scan reads an Iceberg-published file's
-/// Parquet footer into the node's metadata cache when it opens the file. With
-/// that cache enabled and cold, the first query's first ranged read is that
-/// footer read; holding it must not hold the query past its deadline.
+/// Physical planning reads cold file metadata: for every Iceberg-published file
+/// it keeps, the Oracle provider (`OracleTableProvider::cache_footers`) loads
+/// the Vortex footer into the node's metadata cache before execution starts
+/// (so `EXPLAIN` plans physically too, without executing the underlying
+/// `SELECT`, and `EXPLAIN ANALYZE` plans before it executes). With that cache
+/// enabled and cold, the first query's first ranged read is that planning
+/// footer fetch; holding it must not hold the query past its deadline.
 ///
 /// # Panics
 ///
@@ -332,17 +335,18 @@ async fn footer_read_stall_ends_at_query_deadline() {
         .expect("a stalled footer read ends at the query deadline");
 }
 
-/// Stalls the first footer read and requires a `QueryTimeout`, for the SELECT
-/// and its analysis, requires a plain `EXPLAIN` to settle while every storage
-/// read is stalled, then cancels a running analysis.
+/// Stalls the first cold planning footer read and requires a `QueryTimeout`,
+/// for the `SELECT` and both of its explanations (`EXPLAIN` and
+/// `EXPLAIN ANALYZE`), then cancels a running analysis.
 ///
 /// Each statement reads its own table, written, promoted to Iceberg and
-/// pinned, so each opens one published file whose footer is not yet cached.
-/// The stall is held until the query has ended, so only the deadline can end
-/// it; an outer bound turns a hang into a failure instead of a stuck lane. A last analysis, its footer already cached, is held at its data read
+/// pinned, so each plans one published file whose Vortex footer is not yet
+/// cached. The stall is held until the query has ended, so only the deadline
+/// can end it; an outer bound turns a hang into a failure instead of a stuck
+/// lane. A last analysis, its footer already cached, is held at its data read
 /// after admission, found through the public running list and cancelled
-/// through the public operation: it must fail rather than return a plan, and release every query
-/// resource.
+/// through the public operation: it must fail rather than return a plan, and
+/// release every query resource.
 ///
 /// # Errors
 ///
@@ -389,16 +393,6 @@ async fn prove_footer_read_stall_times_out() -> Result<(), JourneyError> {
                 Ok::<_, wyrd_client::bifrost::BifrostClientError>(())
             }
         });
-        if explain == "EXPLAIN " {
-            // Planning reads no storage, so a plain explanation settles while
-            // every storage read is held.
-            let outcome = tokio::time::timeout(Duration::from_secs(60), query)
-                .await
-                .map_err(|_| format!("{sql} waited on a stalled storage read"))??;
-            outcome.map_err(|error| format!("{sql} with storage stalled failed: {error}"))?;
-            stall.release();
-            continue;
-        }
         tokio::time::timeout(Duration::from_secs(30), stall.wait_until_reached())
             .await
             .map_err(|_| format!("{sql} never reached the footer read"))?;
@@ -1559,7 +1553,7 @@ async fn prove_late_failures(
     suffix: &impl Display,
     invalid_json: &WyrdProblem,
 ) -> Result<(), JourneyError> {
-    let batch_size = vala_bifrost_redux::resources::ORACLE_BATCH_SIZE as u64;
+    let batch_size = bifrost_oracle::resources::ORACLE_BATCH_SIZE as u64;
     let interactive_rows = i64::try_from(batch_size + 2_000).expect("interactive row count");
     let analytical_cutoff = batch_size * 2;
     let analytical_delivered = analytical_cutoff * 2;
@@ -2602,7 +2596,7 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
         .map(|query| Arc::clone(query.engine()))
         .ok_or("node 1 composes no Oracle")?;
     let context = query_context(tenant)?;
-    let pause = Arc::new(vala_bifrost_redux::oracle::OraclePreparationPause::new(
+    let pause = Arc::new(bifrost_oracle::oracle::OraclePreparationPause::new(
         context.request_id.clone(),
     ));
     // Forge promotes case 1's file on the publication hint; its settlement
@@ -2619,9 +2613,9 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
     .map_err(|_| "published during acquisition: case 1's file was never promoted")??;
     tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
         loop {
-            vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+            bifrost_oracle::catalog::reset_cut_reads_for_test();
             query_ids(&reader, &fqn, None).await?;
-            if vala_bifrost_redux::catalog::reset_cut_reads_for_test() == 0 {
+            if bifrost_oracle::catalog::reset_cut_reads_for_test() == 0 {
                 return Ok::<_, JourneyError>(());
             }
         }
@@ -2646,7 +2640,7 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
     engine.bind_preparation_pause_for_test(None)?;
     published?;
     expect_exact("published during acquisition", ids?, &[1, 2, 3, 11, 12, 13])?;
-    let cut_reads = vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+    let cut_reads = bifrost_oracle::catalog::reset_cut_reads_for_test();
     if cut_reads != 1 {
         return Err(format!(
             "published during acquisition: expected the warm cut to cost no read and \
@@ -2665,13 +2659,253 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
             .await?;
     let drain = tokio::spawn(drained_ids(stream));
     writer_node.flush_bifrost().await?;
-    vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
+    bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
     expect_exact(
         "published after validation",
         drain.await??,
         &[1, 2, 3, 11, 12, 13, 21, 22, 23],
     )?;
     captures_released(&cluster, "published after validation").await?;
+
+    // 4. Cross-shard transition: two Scribes hold live rows, then one shard
+    //    publishes while the other remains live.
+    let second_writer_node = cluster.server(2).ok_or("missing node 2")?;
+    let second_writer = client(second_writer_node, "source-transitions-writer-2").await?;
+    crate::distributed::append_live_row(&writer, &fqn, 31, None).await?;
+    crate::distributed::append_live_row(&second_writer, &fqn, 32, None).await?;
+    expect_exact(
+        "cross-shard live rows",
+        query_ids(&reader, &fqn, None).await?,
+        &[1, 2, 3, 11, 12, 13, 21, 22, 23, 31, 32],
+    )?;
+    captures_released(&cluster, "cross-shard live rows").await?;
+    writer_node.flush_bifrost().await?;
+    expect_exact(
+        "cross-shard partial publication",
+        query_ids(&reader, &fqn, None).await?,
+        &[1, 2, 3, 11, 12, 13, 21, 22, 23, 31, 32],
+    )?;
+    captures_released(&cluster, "cross-shard partial publication").await?;
+
+    // 5. Unrelated-table publication never refuses or evicts this table's cut.
+    let unrelated = unique_table("source_transitions_unrelated");
+    let unrelated_fqn = format!("bifrost.bifrost.{unrelated}");
+    register_table(writer_node, tenant, &unrelated).await?;
+    tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
+        loop {
+            bifrost_oracle::catalog::reset_cut_reads_for_test();
+            query_ids(&reader, &fqn, None).await?;
+            if bifrost_oracle::catalog::reset_cut_reads_for_test() == 0 {
+                return Ok::<_, JourneyError>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "unrelated publication: cut never warmed")??;
+    crate::distributed::append_live_row(&writer, &unrelated_fqn, 999, None).await?;
+    writer_node.flush_bifrost().await?;
+    bifrost_oracle::catalog::reset_cut_reads_for_test();
+    expect_exact(
+        "unrelated-table publication",
+        query_ids(&reader, &fqn, None).await?,
+        &[1, 2, 3, 11, 12, 13, 21, 22, 23, 31, 32],
+    )?;
+    let unrelated_cut_reads = bifrost_oracle::catalog::reset_cut_reads_for_test();
+    if unrelated_cut_reads != 0 {
+        return Err(format!(
+            "unrelated-table publication evicted or reread the queried table's cut: {unrelated_cut_reads}"
+        )
+        .into());
+    }
+    captures_released(&cluster, "unrelated-table publication").await?;
+    cluster.shutdown().await?;
+    Ok(())
+}
+
+/// Every statement selects its own sources on a TLS node, warm template or not.
+///
+/// Two mixed nodes with peer TLS run together (`node 0` owns the queried
+/// Oracle and a co-located Scribe; `node 1` owns a remote Scribe). A bulk-only
+/// starting cut (with zero prior Scribe generations) warms the persisted
+/// physical template; then:
+///
+/// - the first Scribe appends ever land on both `node 0` (local) and `node 1`
+///   (remote), and the next query on `node 0` captures its local Scribe
+///   through the trusted in-process handle AND `node 1` over authenticated
+///   peer transport in the same TLS statement, returning every row and
+///   replanning instead of restoring the persisted-only template;
+/// - both nodes flush while a query holds its pinned cut, so its captures
+///   are empty yet report a newer publication revision: the Oracle evicts the
+///   cut, repins once, and returns every identity exactly once.
+///
+/// Every capture is released when its query ends.
+///
+/// # Panics
+///
+/// Panics when a statement omits or repeats an identity, a co-located
+/// participant is not captured in-process, a remote participant is not
+/// captured over authenticated transport, or a capture leaks.
+#[tokio::test]
+#[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
+async fn tls_node_selects_local_sources_per_statement() {
+    Box::pin(prove_tls_local_selection())
+        .await
+        .expect("every statement selects its own sources under TLS");
+}
+
+/// Drives [`tls_node_selects_local_sources_per_statement`].
+///
+/// # Errors
+///
+/// Returns a cluster, client, ingest, flush, or query error, or an error
+/// naming the observation that differs.
+async fn prove_tls_local_selection() -> Result<(), JourneyError> {
+    let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::for_targets(&[
+        ServerTarget::Combined,
+        ServerTarget::BifrostIngest,
+    ]))
+    .await?;
+    let tenant = cluster.data_tenant_id();
+    let table = unique_table("tls_local_selection");
+    let fqn = format!("bifrost.bifrost.{table}");
+    let node = cluster.server(0).ok_or("missing node 0")?;
+    let peer = cluster.server(1).ok_or("missing node 1")?;
+    register_table(node, tenant, &table).await?;
+    let caller = client(node, "tls-local-selection").await?;
+    let peer_writer = client(peer, "tls-local-selection-peer").await?;
+
+    // Seed a bulk-only starting cut before any Scribe generation exists.
+    let bulk_schema = journey_schema();
+    let bulk_batch = RecordBatch::try_new(
+        Arc::clone(&bulk_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(arrow::array::StringArray::from(vec!["one", "two", "three"])),
+            Arc::new(arrow::array::StringArray::from(vec![
+                unused_payload(1),
+                unused_payload(2),
+                unused_payload(3),
+            ])),
+        ],
+    )?;
+    let bifrost = wyrd_client::Bifrost::connect_with(
+        &caller,
+        wyrd_client::bifrost::BifrostOptions {
+            table: Some(wyrd_client::bifrost::TableConfig::from_arrow(
+                &fqn,
+                Arc::clone(&bulk_schema),
+            )?),
+            ..wyrd_client::bifrost::BifrostOptions::default()
+        },
+    )
+    .await?;
+    bifrost
+        .bulk_load(
+            &wyrd_spec::vala::api::BifrostTableName::new(fqn.clone()),
+            &bulk_schema,
+            futures_util::stream::iter([Ok::<_, std::io::Error>(bulk_batch)]),
+            wyrd_client::bifrost::BulkLoadOptions::default(),
+        )
+        .await?;
+    cluster.refresh_oracle_snapshots().await?;
+
+    tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
+        bifrost_oracle::oracle::reset_physical_template_restores_for_test();
+        loop {
+            expect_exact(
+                "warm persisted template",
+                query_ids(&caller, &fqn, None).await?,
+                &[1, 2, 3],
+            )?;
+            if bifrost_oracle::oracle::reset_physical_template_restores_for_test() > 0 {
+                return Ok::<_, JourneyError>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "the persisted physical template was never restored")??;
+
+    // 1. First Scribe appends ever (local on node 0 + remote on node 1) are
+    //    both read on the warm path in the same TLS statement.
+    let peer_footers_before = peer
+        .state()
+        .bifrost_ingest()
+        .ok_or("node 1 composes no Scribe")?
+        .fragment_inspection()
+        .1;
+    wyrd_server::oracle::reset_local_tail_captures_for_test();
+    crate::distributed::append_live_row(&caller, &fqn, 4, None).await?;
+    crate::distributed::append_live_row(&peer_writer, &fqn, 5, None).await?;
+    expect_exact(
+        "first small acknowledged row",
+        query_ids(&caller, &fqn, None).await?,
+        &[1, 2, 3, 4, 5],
+    )?;
+    if wyrd_server::oracle::reset_local_tail_captures_for_test() == 0 {
+        return Err("the co-located Scribe was not captured in-process under TLS".into());
+    }
+    let peer_footers_after = peer
+        .state()
+        .bifrost_ingest()
+        .ok_or("node 1 composes no Scribe")?
+        .fragment_inspection()
+        .1;
+    if peer_footers_after <= peer_footers_before {
+        return Err(
+            "the remote Scribe was not captured over authenticated peer transport under TLS".into(),
+        );
+    }
+    captures_released(&cluster, "first small acknowledged row").await?;
+
+    // 2. An empty capture at a newer publication revision repins once.
+    let engine = node
+        .state()
+        .bifrost_query()
+        .map(|query| Arc::clone(query.engine()))
+        .ok_or("node 0 composes no Oracle")?;
+    tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
+        loop {
+            bifrost_oracle::catalog::reset_cut_reads_for_test();
+            query_ids(&caller, &fqn, None).await?;
+            if bifrost_oracle::catalog::reset_cut_reads_for_test() == 0 {
+                return Ok::<_, JourneyError>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "empty newer capture: the cut never stayed cached")??;
+    let context = query_context(tenant)?;
+    let pause = Arc::new(bifrost_oracle::oracle::OraclePreparationPause::new(
+        context.request_id.clone(),
+    ));
+    engine.bind_preparation_pause_for_test(Some(Arc::clone(&pause)))?;
+    let held =
+        crate::distributed::held_query_ids(&engine, context, format!("SELECT id FROM {fqn}"));
+    let publish = async {
+        tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
+            while pause.observed_deadline_ms().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the query never reached its post-pin hold")?;
+        node.flush_bifrost().await?;
+        peer.flush_bifrost().await?;
+        pause.release();
+        Ok::<_, JourneyError>(())
+    };
+    let (ids, published) = tokio::join!(held, publish);
+    engine.bind_preparation_pause_for_test(None)?;
+    published?;
+    expect_exact("empty newer capture", ids?, &[1, 2, 3, 4, 5])?;
+    let cut_reads = bifrost_oracle::catalog::reset_cut_reads_for_test();
+    if cut_reads != 1 {
+        return Err(format!(
+            "empty newer capture: expected exactly the one repin read, saw {cut_reads}"
+        )
+        .into());
+    }
+    captures_released(&cluster, "empty newer capture").await?;
     cluster.shutdown().await?;
     Ok(())
 }
@@ -2741,7 +2975,7 @@ async fn prove_unvalidated_captures() -> Result<(), JourneyError> {
         .map(|query| Arc::clone(query.engine()))
         .ok_or("node 1 composes no Oracle")?;
     let context = query_context(tenant)?;
-    let pause = Arc::new(vala_bifrost_redux::oracle::OraclePreparationPause::new(
+    let pause = Arc::new(bifrost_oracle::oracle::OraclePreparationPause::new(
         context.request_id.clone(),
     ));
     engine.bind_preparation_pause_for_test(Some(Arc::clone(&pause)))?;
@@ -2793,7 +3027,7 @@ async fn prove_unvalidated_captures() -> Result<(), JourneyError> {
         return Err("cancelled read: the open query retains no capture".into());
     }
     drop(stream);
-    vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
+    bifrost_oracle::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
     captures_released(&cluster, "cancelled read").await?;
 
     // A listing failure fails over to the listing-time degrade and leaks

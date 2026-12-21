@@ -234,7 +234,7 @@ async fn prove_history_authority() -> Result<(), JourneyError> {
         .ok_or("server composed no Bifrost catalog")?
         .ensure_builtin(
             tenant,
-            vala_bifrost_redux::tables::builtin_table("traces", "spans")
+            bifrost_oracle::tables::builtin_table("traces", "spans")
                 .ok_or("no canonical bifrost.traces.spans definition")?,
             wyrd_spec::auth::Attribution::unresolved(),
         )

@@ -7,11 +7,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bifrost_oracle::catalog::{CreateTableRequest, TableRef, TenantTableBinding};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef, TenantTableBinding};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_testing::WyrdTestServer;

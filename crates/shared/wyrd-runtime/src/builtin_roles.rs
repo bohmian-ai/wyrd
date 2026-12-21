@@ -88,6 +88,7 @@ const EDITOR: &[Operation] = &[
 /// requires a separate Repository binding for.
 const APPROVER: &[Operation] = &[
     op(Resource::Cards, Action::Read),
+    op(Resource::Executions, Action::Read),
     op(Resource::Verifier, Action::Approve),
 ];
 
@@ -269,6 +270,7 @@ mod tests {
         assert!(!at("auditor", &all).contains(&Permission::card_read()));
         assert!(!at("approver", &all).contains(&Permission::verifier_run_any()));
         assert!(!at("approver", &all).contains(&Permission::card_write()));
+        assert!(at("approver", &all).contains(&Permission::executions_read_any()));
         assert!(!at("workload", &all).contains(&Permission::card_write()));
         assert!(at("editor", &all).contains(&Permission::card_write()));
         assert!(at("viewer", &all).contains(&Permission::executions_read_any()));

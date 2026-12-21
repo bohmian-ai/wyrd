@@ -18,9 +18,9 @@
 //! with SYSTEM as actor. [`BackgroundAuthority`] resolves that authority for
 //! the runs Wyrd starts itself.
 
-use vala_bifrost_redux::catalog::{BifrostCatalogError, TableRef};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::oracle::{AuthorizedQueryContext, ServedSubject};
+use bifrost_oracle::catalog::{BifrostCatalogError, TableRef};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::oracle::{AuthorizedQueryContext, ServedSubject};
 use vala_sql::queries::olap_catalog::get_by_fqn;
 use wyrd_auth::issuance::{IssuanceError, TenantTokenIssuer};
 use wyrd_runtime::permission::PermissionSet;

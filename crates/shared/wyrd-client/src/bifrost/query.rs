@@ -1227,7 +1227,7 @@ pub struct CollectedQueryResult {
 /// constructed once per query and consumes fragments in order.
 ///
 /// The server tier has its own copy of this state machine in
-/// `vala-bifrost-redux`. Client-tier crates may not depend on the Bifrost
+/// `bifrost-oracle`. Client-tier crates may not depend on the Bifrost
 /// server engine, so the wire contract — not shared code — is what keeps the
 /// two honest, and the journeys in `tests/integration/pg_bifrost_e2e.rs` are what prove it.
 ///

@@ -19,12 +19,12 @@ use arrow::array::{
     TimestampMicrosecondArray,
 };
 use arrow::datatypes::Schema;
+use bifrost_oracle::tables::{DomainTable as _, StorageHourlyTable};
 use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_bifrost_redux::tables::{DomainTable as _, StorageHourlyTable};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::storage::ObjectOrigin;
 use wyrd_sql::OperatorPool;

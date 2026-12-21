@@ -3,7 +3,7 @@
 //! Wire-to-Arrow field conversion is owned by `wyrd_types::spec_to_field`, and
 //! the schema fingerprint by the Redux catalog that stores it.
 
-use vala_bifrost_redux::namespaces::BifrostNamespace;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use wyrd_spec::error::WyrdError;
 
 /// Resolve a wire namespace string (e.g. `"bifrost.bifrost"`) to its engine enum.

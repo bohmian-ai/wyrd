@@ -1,6 +1,10 @@
 # Wyrd Rust build architecture and cycle-time plan
 
-**Recommendation — pause TASK-002 and implement this as a dedicated build-architecture change on top of `spike/platform-console`.** Preserve TASK-001-R2, eliminate unnecessary build variants first, then decompose the server along independently compilable ownership boundaries.
+Follow the [implementation assignment](../HANDOFF.md#bridge-to-task-004)
+in order. This plan supplies the procedures and acceptance checks for that
+assignment. [Console revision 5](../spec.md) governs the product and
+[TASK-003B](../tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md)
+owns the cutover between S06 and S07. Keep all evidence in platform-console.
 
 The investigation found three distinct problems.
 
@@ -18,7 +22,7 @@ The upstream Bifrost work provides a useful extraction methodology and measureme
 
 ## 1.1 Current baseline
 
-The current checkout is `spike/platform-console` at `556ba5b37`, containing TASK-001-R2.
+The following inventory is historical, from `556ba5b37` after TASK-001-R2. Recollect it at S00. All pre-merge file counts, graphs and fixture locations below are discovery aids.
 
 ### Verified local disk consumption
 
@@ -121,7 +125,7 @@ Measure on the maintainer's macOS arm64 machine and a dedicated Linux x86_64 ref
 | TypeScript-only edit → focused test | 5 s | 10 s |
 | Native Python binding edit → importable extension | 25 s | 45 s |
 | Native TS binding edit → importable addon | 20 s | 40 s |
-| Warm release-triage leaf edit → server | 30 s | 50 s |
+| Warm release-fast leaf edit → server | 30 s | 50 s |
 | Switching Rust → Python → TS → Rust with unchanged sources | 10 s total Cargo work | 20 s |
 
 Additional budgets:
@@ -129,27 +133,27 @@ Additional budgets:
 | Resource | Target |
 |---|---:|
 | Ordinary development target directory after the prescribed mixed-language sequence | ≤35 GiB |
-| Development plus active release-triage artifacts | ≤50 GiB |
+| Development plus active release-fast artifacts | ≤50 GiB |
 | Routine laptop high-water mark | ≤60 GiB |
 | Duplicate host target directories | Zero |
 | Global Python linker flags on ordinary dependencies | Zero |
 | Server variants in ordinary testing/SDK graph | One |
 | Server compilation during a pure domain unit test | Zero |
 | Server compilation during a public SDK-only build | Zero |
-| Cold dev server build | ≥30% reduction against S00 |
-| Cold published `dist` build | No regression greater than 5% |
+| Cold dev server build | ≥30% reduction against A |
+| Cold published `dist` build | No regression greater than 5% against A |
 
-The overall goal is **5–10× faster representative edit-test workflows**. Measure this through complete developer journeys, including repeated builds and fixture startup. A faster `cargo check` alone does not satisfy the goal.
+Require **at least 5×** on the representative loop in §10.1. The 10× figure is aspirational. Measure this through complete developer journeys, including repeated builds and fixture startup. A faster `cargo check` alone does not satisfy the goal.
 
 No architecture can guarantee that every possible six-hour task finishes within a fixed duration. This plan makes repeated compilation of unrelated work an explicit failure.
 
 ---
 
-# 2. Lessons imported from `origin/wyrd-vortex`
+# 2. The pinned `wyrd-vortex` integration
 
 ## 2.1 Exact upstream history
 
-The requested range contains six commits.
+These six historical extraction commits explain the architecture. Their step IDs belong to Bifrost. The integration includes all subsequent work through the §2.4 pin.
 
 | Commit | Step | Change | Files |
 |---|---|---|---:|
@@ -223,7 +227,7 @@ Those release numbers combine profile changes and decomposition. They should not
 
 ## 2.3 Build conventions to import
 
-Import these earlier upstream changes alongside the six extraction commits' methodology.
+Preserve these conventions already in the pinned history.
 
 | Upstream commit | Convention |
 |---|---|
@@ -231,7 +235,7 @@ Import these earlier upstream changes alongside the six extraction commits' meth
 | `34ba4f71c` | Refresh generated Hakari feature unification |
 | `e6b6ba93e` | Remove self-development dependency and align required test features |
 
-Import the measurement workflow from:
+Extend the integrated measurement owner:
 
 ```text
 scripts/measure-bifrost-build.py
@@ -248,84 +252,128 @@ It already supplies:
 - Repeated measurements.
 - Partial summaries after interruption.
 
-Generalize this implementation once for workspace measurements. Retain the Bifrost-specific measurement classes when the branches converge.
+Generalize this implementation once for workspace measurements. Retain the Bifrost-specific measurement classes and their existing invocation.
 
 ## 2.4 Merge strategy
 
-The branches have materially diverged.
+Use the full local Git object `4eb345e781d51cf0c6b5f3f1aa1940d62846309e`.
+Do not pull a moving branch, wait for publication, include dirty worktree files
+or replay individual extraction commits. Verify the object with
+`mise exec -- git rev-parse --verify '4eb345e78^{commit}'`. If absent, obtain
+that exact object from the Vortex repository before proceeding.
 
-| Property | Value |
+At console `f9eac4dfec` a trial merge reports 71 conflicted paths. The incoming
+lock contains 98 local Git package sources. Use those sources on this machine for now.
+Take the full revisions and Git URLs from the pinned root manifest.
+
+| Fork | Approved integration revision |
 |---|---|
-| Merge base | `923f904b8` |
-| Platform-console-only commits | 1,428 |
-| Vortex-only commits | 310 |
-| Current platform-console head | `556ba5b37` |
-| Current vortex head | `f16593b904` |
+| arrow-rs | `f45d930c50c2513d5a2245cea46b826230536240` (amended 2026-12-20 from incoming `9924758fdc4d94e7bf12d4de99f01d623a28fcba` to retain console A's `ConversionOptions` / `cast_with_conversion_options` safe-cast contract in `crates/shared/wyrd-client/src/experiments/table.rs`) |
+| datafusion | `95ef4d64504438dd8544b81df2b266b5d9ed9825` |
+| datafusion-distributed | `7f0aa22cb7904c08c263ec1e7a146f112609db73` |
+| iceberg-rust | `9850dfd7161fb7f654ad6ef02625142775ad5189` |
+| iceberg-compaction | `be6db90f44f0f9488c7f987815cf40ee560a4686` |
+| vortex | `1f7280e2c1b0e5fd02dfb0f78c94720917d66bfa` |
 
-The upstream manifests also contain machine-local `file:///home/...` dependency sources for parts of the analytical stack.
+**Maintainer amendment recorded 2026-12-20 (`FIND-VMERGE-01`).** Keep all six
+local `file:///home/thorrester/Documents/GitHub/<fork>` Git repositories with
+`arrow-rs` pinned to `f45d930c50c2513d5a2245cea46b826230536240` (direct child of
+`9924758fdc4d94e7bf12d4de99f01d623a28fcba`, required by console A's unchanged
+`wyrd-client` experiment safe-cast policy) and the other five forks pinned to
+their exact incoming revisions above.
 
-**Do not merge or cherry-pick the six Bifrost extraction commits into this preparation change.**
+1. Keep all six `file:///home/thorrester/Documents/GitHub/<fork>` Git sources
+   and revisions, including iceberg-compaction’s nested iceberg-rust dependency.
+   Verify each object with `mise exec -- git -C <fork-directory> cat-file -e <full-sha>^{commit}`.
+   Cargo must read committed objects, never uncommitted checkout contents.
+   Do not publish the forks, switch to a branch head, use path dependencies
+   or rewrite nested manifests. Remote availability is deferred. A different
+   host needs the same repositories at those paths or a later portable source
+   update before running the unchanged matrix. Report missing host evidence.
+2. Merge the pinned history into the console branch after capture A. Retain the
+   five engine owners and port console deltas into them. Resolve contracts
+   against their architecture owners. Check ingress budgets, tenant usage,
+   auth, transport, gRPC, WAL recovery, Oracle and outbox behavior even in
+   files Git merged cleanly. Scan live sources, manifests, tasks and CI for
+   retired paths and imports. Do not restore the removed crate.
+3. Preserve the pinned snapshot publication migration and all console
+   migrations. Apply the approval in §2.5 and verify the database behavior.
+4. Resolve the lock with Cargo, preserving unrelated pins. Regenerate Hakari
+   and run `mise run check:workspace-hack`, `mise run check:deps`,
+   `mise run check:tenant-isolation` and `mise run codegen:check`. In an isolated
+   checkout on this machine with a fresh target and access to the six local
+   repositories, run `mise exec -- cargo fetch --locked`
+   and the locked build from §10.2. Match each resolved Git URL and
+   full revision in Cargo metadata and the lock to the incoming pins. Verify both input commits are ancestors of the integrated revision.
+5. Keep the lanes introduced by `5f68b283c`. Exercise `mise run verify:bifrost:rust`
+   and `mise run verify:bifrost:cost-contracts:fast`, preserving their selected
+   cases and the full acceptance lanes. Reuse `test:bifrost:kernel`,
+   `test:bifrost:rust` and scoped Bifrost linting. Run the regression checks in §11 before capture B.
 
-Instead:
+## 2.5 Snapshot publication
 
-1. Branch from `556ba5b37`.
-2. Port the measurement harness and applicable build-task behavior.
-3. Keep the current branch's portable dependency sources.
-4. Use the current Bifrost package throughout this change.
-5. Concentrate server-side Bifrost composition in one new server-tier crate.
-6. When Vortex lands, replace that crate's Bifrost imports and feature forwarding in one atomic integration commit.
-7. Regenerate `Cargo.lock` and Hakari from the integrated manifests.
+**Maintainer approval recorded 2026-12-20.** Import the following migration
+unchanged from `4eb345e781d51cf0c6b5f3f1aa1940d62846309e` as part of this merge.
 
-This avoids making the platform-console build repair depend on a separate analytical-engine migration.
+- File — `crates/vala/vala-sql/migrations/20261029000000_bifrost_snapshot_publication.sql`
+- Git blob — `5a45bcca620575043a02c4ddbce99be3f69b94a3`
+- Functions — `vala.bifrost_lock_table_snapshot_publication` and
+  `vala.bifrost_publish_table_snapshot`
+
+The owning specification arrives with the pinned history. During integration,
+record the date, source revision, file and both functions above as an approved
+publication-only decision in OC-3 of
+`changes/active/bifrost-vortex-nextgen-olap/specs/phase1-2-bulk-orphan-cleanup.md`.
+Cite that section in the merge evidence. This records the approval already
+given. Leave the broader cleanup proposal in draft and automatic bulk orphan
+cleanup disabled. Preserve applied migrations. No other SQL changes are approved.
+
+A bulk upload writes data files before the catalog makes them visible.
+If publication waits behind maintenance, the upload can expire during that
+wait. The first function locks the affected rows. The second checks the
+deadline and table version after the wait, then updates the metadata pointer
+only if it still matches. Neither function deletes files.
+
+Compare the incoming file byte-for-byte with the pin. Run the repository
+migrator against both an empty database and one migrated at A, which already
+has later migration numbers. Exercise
+`crates/vala/vala-sql/src/queries/olap_catalog.rs::publish_snapshot` through
+the real catalog writer on repository PostgreSQL. Lock maintenance authority
+before the table in one transaction. The second statement must evaluate
+PostgreSQL time after the wait. Check the persisted pointer before and after
+each case. A valid publish advances it once, a stale version or pointer
+returns conflict, and a deadline crossed under a held lock returns expired.
+Neither rejection may advance the pointer. A second tenant with the same
+logical table name must retain its own pointer throughout.
 
 ---
 
 # 3. Phase 0 — Immediate build-graph and profile repairs
 
-Complete S00–S06 before moving server production modules.
+## S00 — Establish comparable measurements across the merge
 
-## S00 — Establish repeatable measurement and preserve TASK-001
+Use a clean, isolated snapshot of console A at
+`f9eac4dfec681a92c44c141a2ddaf6ea19a9e577` with its own lockfile and no
+local overrides. Capture A before merging. Capture B on the verified merge
+before S01. Capture C at S26. Use the same external driver on
+both clean trees. Take the pinned measurement script from Git for A without
+changing A. Extend that owner once for workspace classes and preserve its
+existing Bifrost interface. S01 starts only when both captures are reproducible.
 
-**Outcome:** Every subsequent change has an attributable before-and-after result.
+Record the source tree, toolchain, host, flags, Cargo environment, target
+directory, graph, fingerprints, per-package times, link and execution times,
+fixture setup, addon installation and disk bytes deduplicated by inode.
+Freeze real mutations, qualified tests, expected results and commands per class
+before recording A. Keep the same behavior through later path changes.
+Record A→B, B→C and A→C separately on the same host and toolchain. Report
+which changes came from integration and which came from subsequent work.
+An empty selection, failed fixture or missing workflow supplies no sample.
 
-Create:
-
-```text
-changes/active/rust-build-cycle/
-  spec.md
-  design/
-  tasks/
-  results/build-timings/
-
-scripts/measure-rust-build.py
-```
-
-Add:
-
-```text
-mise run measure:rust:build -- <label>
-mise run measure:rust:build -- <label> --classes <classes> --samples 5
-mise run inspect:rust:graph
-mise run inspect:rust:disk
-```
-
-Capture:
-
-- Git revision and working-tree status.
-- Rust, Cargo, nextest, linker and SDK tool versions.
-- Host architecture, CPU count and memory.
-- Effective Cargo environment and target directory.
-- Cargo feature graphs.
-- Per-package compilation duration.
-- Compilation, linking and test execution separately.
-- PostgreSQL preparation time.
-- Native addon build and installation time.
-- Disk size by file category, deduplicating hard links.
-- Rebuilt package names and fingerprints.
-
-Record `556ba5b37` as the immutable TASK-001-R2 reference. The committed review history shows remediation work, not a demonstrated final R2 PASS. Preserve that distinction during the handoff.
-
-**Exit:** A reproducible baseline exists for every workflow in §1.2.
+Inventory the [three passed reviews](../HANDOFF.md#1-completed--passed-tasks)
+and their actual selections, including account 10/10 and Board 30/32 with
+the two named failures. Preserve the full exit code separately from focused
+passing timings. Record proof under §10.4. No pre-merge optimization or test
+relocation belongs in S00.
 
 ---
 
@@ -400,7 +448,7 @@ Do not import the source checkout's extension when testing a published wheel.
 
 ### Current problem
 
-Both TS native builds enter the NAPI CLI. The installed CLI adds an explicit `--target` even when building for the current host.
+Before integration both TS native builds entered the NAPI CLI. The installed CLI adds an explicit `--target` even when building for the current host.
 
 That creates:
 
@@ -414,7 +462,7 @@ Those are distinct Cargo artifact graphs.
 
 ### Decision
 
-Port the upstream `09184f568` testing-addon implementation immediately.
+Keep the integrated `09184f568` testing-addon build and verify it uses the host graph.
 
 ```bash
 mise exec -- cargo build --locked -p wyrd-sdk-ts-testing
@@ -481,7 +529,7 @@ Rust journey tests ──────┤
                     ├── wyrd-benchmark/bench
                     ├── wyrd-capacity
                     │   └── wyrd-benchmark/bench
-                    └── vala-bifrost-redux
+                    └── bifrost-oracle
                         ├── bench-support
                         └── test-support
 ```
@@ -494,7 +542,7 @@ Rust journey tests ──────┤
 Ordinary integration and SDK testing
   wyrd-testing
   ├── wyrd-server/test-support
-  ├── Bifrost/test-support
+  ├── bifrost-oracle/test-support
   ├── wyrd-dev-fixtures
   └── workspace-hack
 
@@ -503,7 +551,7 @@ Benchmark-specific journeys
   ├── wyrd-server/bench
   ├── wyrd-benchmark/bench
   ├── wyrd-capacity
-  └── Bifrost/bench-support
+  └── bifrost-oracle/bench-support
 ```
 
 ### Exact changes
@@ -542,7 +590,7 @@ The current repository already has good profile decisions. Preserve them.
 
 ### Root `Cargo.toml`
 
-Use the following baseline.
+Reuse the integrated `release-fast` profile unchanged. Apply development settings without changing shipping profiles.
 
 ```toml
 [profile.dev]
@@ -559,13 +607,11 @@ inherits = "dev"
 [profile.release]
 codegen-units = 4
 
-[profile.release-triage]
+[profile.release-fast]
 inherits = "release"
-debug = "line-tables-only"
 incremental = true
 codegen-units = 64
 lto = "off"
-strip = "none"
 
 [profile.dist]
 inherits = "release"
@@ -589,7 +635,7 @@ If the repository's pinned Cargo rejects an explicit inheritance declaration on 
 - Keep overflow checks and debug assertions enabled.
 - Preserve the existing published distribution profile.
 
-`release-triage` gives release-oriented development its own stable cache. It should never accidentally replace production release evidence.
+`release-fast` gives release-oriented development its own stable cache. It should never accidentally replace production release evidence.
 
 This follows the same distinction between development and shipping profiles visible in [DataFusion](https://github.com/apache/datafusion/blob/main/Cargo.toml), [reth](https://github.com/paradigmxyz/reth/blob/main/Cargo.toml), and [rust-analyzer](https://github.com/rust-lang/rust/blob/master/Cargo.toml), adapted to Wyrd's prohibition on per-package profiles.
 
@@ -729,7 +775,7 @@ A package-level fingerprint report must identify every remaining duplicate heavy
 
 ### Test execution
 
-Port upstream's grouped invocation pattern.
+Extend the integrated grouped invocation pattern.
 
 The current `mise.toml` contains many individually provisioned Rust, Python, TS and journey lanes. Preserve the public task names and coverage while sharing expensive prerequisites.
 
@@ -751,7 +797,7 @@ Run grouped nextest selection
 Run required SDK journeys
 ```
 
-Reuse the repository's existing PostgreSQL lifecycle and fixture capabilities. Port upstream's template approach with the same tenant and test isolation.
+Reuse the repository's existing PostgreSQL lifecycle and fixture capabilities. Keep the integrated template approach with the same tenant and test isolation.
 
 Retain `.config/nextest.toml` resource groups:
 
@@ -771,7 +817,7 @@ Introduce:
 ```text
 mise run inspect:rust:disk
 mise run clean:rust:stale
-mise run clean:rust:triage
+mise run clean:rust:fast
 ```
 
 The inspection task reports profile directories, duplicate library hashes, incremental state, executable sizes and obsolete triples.
@@ -781,7 +827,7 @@ The cleanup tasks are explicit maintenance operations. They never run before an 
 Policy:
 
 - One ordinary host target directory per checkout.
-- One release-triage cache where needed.
+- One release-fast cache where needed.
 - Packaging targets separate from ordinary development.
 - No automatic per-task `cargo clean`.
 - No indiscriminate deletion of `.rcgu.o` files.
@@ -790,7 +836,16 @@ Policy:
 
 After S01–S05, perform a one-time controlled reconstruction of the development target for the disk acceptance measurement. Keep the original baseline report.
 
-**Phase 0 exit:** The mixed Rust/Python/TS workflow must stop generating the duplicate Python-flag and explicit-host-target graphs before server decomposition begins.
+**Phase 0 exit.** Inspect actual Cargo commands and fingerprints across
+Rust → Python → TypeScript → Rust. Require one ordinary test-support server,
+no benchmark machinery in ordinary SDK tests, no server compilation for
+public SDKs, no duplicate host tree and no Python-only global flags on
+ordinary dependencies. Keep explicit benchmark features and shipping lanes.
+Recheck 003B owners and selectors against the integrated tree, then execute
+003B before S07. All active cases must pass at cutover. Prove interactive
+sign-in against Rust. Transfer the populated Verify result and three tenant
+search assertions to 004 using the [ledger](../acceptance.md#browser-assertion-transfer).
+Keep their expected values and required browser boundary.
 
 ---
 
@@ -798,7 +853,7 @@ After S01–S05, perform a one-time controlled reconstruction of the development
 
 The architecture must allow a developer to test an ordinary Rust function without compiling the entire production server.
 
-This becomes the first structural change.
+**Entry condition.** TASK-003B has an independent PASS on the Phase 0 workspace. Preserve its assertion ledger and run the embedded SPA through its actual Rust host.
 
 ## S07 — Move standalone fixtures below `wyrd-testing`
 
@@ -912,20 +967,27 @@ Update in the same commit:
 - CI references.
 - Test family scripts.
 - `TESTING.md`.
-- TASK-001 ingress journey selectors.
+- TASK-001 ingress and TASK-003B browser selectors, including the active acceptance command map.
 - Any dependency or tenant-isolation checks containing the old paths.
 
 Remove the original integration target and integration-only server dev dependencies.
 
-Keep common helpers in the harness library. Avoid duplicating substantial fixture code between targets.
+Keep the two UI fixtures together in `server_platform` so both call the single
+003B launcher. Move the experiment UI fixture with identity even though the
+remaining experiment cases belong to registry. Resolve SPA assets from the
+actual UI owner after the manifest changes. For cases using Cargo's
+`CARGO_BIN_EXE_wyrd-server`, supply the matching server from the repository
+build lane and fail if missing. Reconcile test-support and storage-emulator
+selection explicitly. Compare discovered cases before and after by feature
+family, then execute the moved suites. Empty or reduced selections fail.
 
 ### Important constraint
 
-Four targets can increase total link time and disk usage. Retain the split only if the measured focused journey improvement justifies it and the combined cold test build remains within 10% of baseline.
-
-If that gate fails, retain the harness relocation and consolidate the four targets into two: transport/platform and verification/registry.
-
-This is a predetermined acceptance rule.
+Compare against the post-003B suite immediately before relocation. Require
+a ≥25% drop in median focused journey time and a combined cold test build
+within 10% of baseline. If four targets fail, measure two (transport/platform
+and verification/registry) with the same rules and UI grouping. If both fail,
+revert the unsuccessful relocation and report the blocker before continuing.
 
 ---
 
@@ -1062,7 +1124,7 @@ The following table is authoritative for direction. Dependencies listed are the 
 | `wyrd-server-mcp` | MCP transport, authenticated dispatch, tool registration | Foundation, auth, registry, verification, Bifrost |
 | `wyrd-server` | Boot, configuration assembly, lifecycle, AppState, router composition, gRPC/OTLP ingress assembly, executable | All required owners |
 
-These are the final ownership boundaries. Avoid creating a separate crate for every HTTP component.
+These are candidate package boundaries subject to §10.4. Keep responsibilities together when a split fails its gate. Avoid creating a separate crate for every HTTP component.
 
 ### Size objectives
 
@@ -1330,7 +1392,7 @@ Move the associated server-side Oracle adapters.
 
 The current analytical engine remains unchanged.
 
-**Proof:** Existing server startup, role lifecycle, query, ingest, shutdown and recovery tests pass. A later Vortex integration has one principal server composition owner.
+**Proof:** Existing server startup, role lifecycle, query, ingest, shutdown and recovery tests pass. The five integrated Bifrost packages retain a single server composition owner.
 
 ## S14 — Authentication and HTTP foundation
 
@@ -1527,61 +1589,14 @@ Retain the central error catalog at:
 crates/wyrd-spec/src/error.rs
 ```
 
-## S23 — Extract independently consumable leaf contracts
+## S23 — Reduce leaf invalidation within `wyrd-spec`
 
-This step requires the build-architecture specification to explicitly establish a pure contract-package family under the existing specification authority. Existing repository doctrine identifies `wyrd-spec` as the contract owner, so introducing external contract packages without that decision would require `SPEC_REVISION_REQUIRED`.
-
-The initial candidates supported by the dependency inspection are:
-
-```text
-crates/wyrd-spec-rum/
-crates/wyrd-spec-graph/
-crates/wyrd-spec-github/
-crates/wyrd-spec-experiment/
-```
-
-Each accepts only pure specification dependencies and small existing foundation crates.
-
-The dependency direction is:
-
-```text
-wyrd-spec-rum ─────────┐
-wyrd-spec-graph ───────┤
-wyrd-spec-github ──────┼──► wyrd-spec
-wyrd-spec-experiment ──┘
-```
-
-Consumers import those contracts directly.
-
-The central `wyrd-spec` package must not reexport or depend on these packages. Doing so would reintroduce workspace-wide invalidation.
-
-Update:
-
-- Server owners.
-- `wyrd-client`.
-- SQL consumers where applicable.
-- Vala consumers.
-- Schema generation.
-- SDK type generation.
-- Dependency guards.
-- Public documentation where the approved Rust import surface changes.
-
-Move the schema-generation executable to a tooling owner that depends on the relevant pure contract packages if the current `wyrd-spec` example would otherwise introduce a reverse dependency.
-
-Preserve identical generated wire contracts.
-
-### Acceptance
-
-Each proposed extraction requires:
-
-- No contract dependency cycle.
-- No compatibility facade.
-- No new runtime dependency.
-- At least 50% fewer recompiled downstream packages for its edit class.
-- At least 25% faster focused consumer test.
-- Unchanged wire format and code-generation output.
-
-Reject any extraction that fails those conditions. This follows the upstream decision to retain five Bifrost crates despite outstanding timing misses.
+Inspect the dependency paths for RUM, graph, GitHub and experiment edits.
+Remove avoidable coupling within the existing pure contract owner where the
+measurements show a benefit. Keep the same Rust imports, schema generation
+and SDK output. Record the rebuild set even when no change qualifies.
+Separate contract packages and a new public import surface are outside this
+bridge. A required ownership change returns `SPEC_REVISION_REQUIRED`.
 
 ## S24 — Protect the foundational contract core
 
@@ -1601,7 +1616,7 @@ A foundational public contract change must legitimately rebuild consuming code. 
 
 ### Platform-console rule
 
-For TASK-002 onward, keep approved typed console projections inside the specification authority while isolating their package-level invalidation from unrelated shared contracts where the approved ownership permits it.
+For the passed console and TASK-004 onward, keep approved typed console projections inside the specification authority while isolating their package-level invalidation from unrelated shared contracts where the approved ownership permits it.
 
 Do not make every console projection change a modification to the root specification library.
 
@@ -1624,7 +1639,7 @@ Do not make every console projection change a modification to the root specifica
 
 For SQL, respect the existing `WyrdPostgres`, `OperatorPool`, `TenantConn` and caller-owned transaction boundaries.
 
-This build change requires **no migration, new database object, permission behavior, or durable storage change**.
+The build refactoring adds no SQL, permission or storage changes. The incoming Vortex migration is handled separately in §2.5.
 
 ---
 
@@ -1744,19 +1759,46 @@ Use the following stable identifiers throughout the change.
 | `spec_leaf_edit` | Independent leaf contract |
 | `spec_foundation_edit` | Foundational specification implementation |
 | `client_private_edit` | SDK-facing client implementation |
+| `python_source_edit` | Editable Python source → focused pytest without native rebuild |
+| `typescript_source_edit` | TS source → focused test without native rebuild |
+| `server_http_edit` | Server handler → real focused HTTP journey |
 | `python_native_edit` | Python binding |
 | `typescript_native_edit` | TS binding |
 | `sdk_switch` | Rust → Python → TS → Rust |
-| `release_triage_edit` | Optimized private implementation rebuild |
+| `release_fast_edit` | Optimized private implementation rebuild |
 | `disk_mixed_workflow` | Prescribed mixed development sequence |
 
 Each mutation must compile and preserve behavior. Select real private code or existing test assertions, rather than adding comments that may only change parser-level work.
 
 When an extraction moves an anchor, update its location and validate the new package through Cargo output.
 
+**Acceptance loop.** On each reference host run, in order, one
+`cards_private_edit` to a focused unit test, one `platform_handler_edit` to
+its focused test and one `server_http_edit` to a real passing TASK-001 ingress
+journey. Use the same qualified cases and successful assertions across A, B
+and C. Sum the three wall times in each repetition, from writing each edit
+through successful command exit, including linking, server and fixture startup,
+execution and teardown. Exclude only the source/cache resets between edits.
+Divide the median A sum by the median C sum on that host. Never average ratios
+or replace a journey with a unit test. For the separate §1.2 HTTP budget also
+report the duration excluding only measured fixture provisioning.
+
+Time each private-domain edit separately for check and test, restoring the
+warm baseline between them. Apply the §1.2 limits to each applicable owner.
+Measure native edits through successful import in a fresh interpreter or Node
+process. For disk and switching, use one new target per configuration. Warm
+the server, Python testing extension and both TS addons, then repeat the
+unchanged Rust → Python → TS → Rust sequence. Sum Cargo time on the repeat.
+Measure deduplicated development bytes before adding the optimized server,
+combined bytes after it and peak bytes throughout. Keep cold builds separate.
+
 ## 10.2 Baseline commands
 
-These are implementation-phase commands. They were not executed during this read-only investigation.
+Use `wyrd-server` for the registry example at A and B. After extraction use
+the package that actually owns the case. Verify one exact match before timing.
+A has no `release-fast` profile. Use Cargo command-line config for A only,
+matching the integrated release inheritance, incremental setting, 64 codegen
+units and disabled LTO. Do not modify A's manifest.
 
 ### Server build
 
@@ -1774,7 +1816,7 @@ mise exec -- cargo build \
 ```bash
 mise exec -- cargo check \
   --locked \
-  -p wyrd-server-registry \
+  -p wyrd-server \
   --lib \
   --timings \
   --message-format=json
@@ -1785,7 +1827,7 @@ mise exec -- cargo check \
 ```bash
 mise exec -- cargo test \
   --locked \
-  -p wyrd-server-registry \
+  -p wyrd-server \
   --lib \
   --no-run \
   --timings \
@@ -1797,7 +1839,7 @@ mise exec -- cargo test \
 ```bash
 mise exec -- cargo nextest run \
   --locked \
-  -p wyrd-server-registry \
+  -p wyrd-server \
   --lib \
   -E 'test(=<existing-qualified-test-name>)'
 ```
@@ -1809,7 +1851,11 @@ Use the real qualified name selected and verified during S00.
 ```bash
 mise exec -- cargo build \
   --locked \
-  --profile release-triage \
+  --config 'profile.release-fast.inherits="release"' \
+  --config 'profile.release-fast.incremental=true' \
+  --config 'profile.release-fast.codegen-units=64' \
+  --config 'profile.release-fast.lto="off"' \
+  --profile release-fast \
   -p wyrd-server \
   --bin wyrd-server \
   --timings
@@ -1852,7 +1898,7 @@ For each applicable edit class:
 8. Return the cache to the baseline source state outside the measurement.
 9. Repeat for five measured samples.
 10. Report all samples and median.
-11. Use at least 20 samples for the final P95 acceptance run.
+11. Use 20 repetitions per warm class and acceptance loop at A, B and C. Report the median and nearest-rank P95 (19th sorted value). Five samples are for intermediate decisions only.
 
 Cold builds use genuinely fresh target directories and three repetitions per final configuration.
 
@@ -1863,7 +1909,7 @@ Alternate baseline and candidate measurement batches on the same host when testi
 ## 10.4 Required evidence per step
 
 ```text
-results/build-timings/<step>/
+changes/active/platform-console/results/build-timings/<step>/
   environment.json
   commands.json
   graph/
@@ -1902,9 +1948,24 @@ A dependency-enabling extraction may have neutral immediate timing. Its dependen
 
 # 11. Maintain runtime correctness throughout
 
-The build architecture change relocates code on several hot paths.
+At integration run the ingress, identity and browser selections recorded at
+A plus Bifrost ingest, query, role lifecycle and recovery journeys. Re-run
+affected selections after each move. Exercise permitted and denied tenant
+access, credential invalidation, streaming disconnect and usage accounting.
+Compare actual selected cases, assertions and feature combinations. Confirm
+each probe observes a positive control. Missing fixtures, new failures or
+a different cause for a known Board failure block progress. Preserve the
+aggregate exit and the [handoff exceptions](../HANDOFF.md#bridge-to-task-004).
 
-It must introduce **zero additional runtime waits**.
+Preserve [authorization](../../../../architecture/wyrd-security-posture.md#authorization-and-policy),
+[recording](../../../../architecture/wyrd-design.md#recording-and-eventual-consistency)
+and [durability](../../../../architecture/bifrost-design.md#durability-and-visibility).
+With listeners connected, warm direct verification issues zero PostgreSQL
+statements and a warm Oracle read issues zero catalog statements. Show that
+the same probes count a real lookup. Build refactoring does not authorize
+changes to reads, public contracts, deployment modes or durability boundaries.
+
+Build refactoring must introduce **zero additional runtime waits**.
 
 | Path | Allowed behavior |
 |---|---|
@@ -1931,7 +1992,14 @@ Preserve:
 - Generated contracts.
 - SDK and protocol behavior.
 
-The maintainer has requested build measurements for this change. Those measurements do not establish runtime hot-path performance. Where an extraction touches a runtime hot path, retain the repository's applicable clean L1 engine verification and compare with the matching host history before declaring PASS. Do not substitute release-triage binaries for that evidence.
+Build measurements prove compiler and developer-loop costs only. For every
+affected path, link each added or moved wait to its governing allowance and
+run focused functional checks with active probes. Follow the repository’s
+[testing rules](../../../../AGENTS.md#testing). When the maintainer explicitly
+requests hot-path benchmarks for this change, require a full clean
+`mise run bench:l1:<engine>` with verdict VALID and comparison to the newest
+same-experiment, same-host record under `benchmarks/history/` before PASS.
+Smoke, `--steps` and `--allow-dirty` runs cannot supply that evidence.
 
 ---
 
@@ -1948,7 +2016,7 @@ The maintainer has requested build measurements for this change. Those measureme
 | `dev:python <filter>` | Current editable extension and focused pytest |
 | `dev:typescript <filter>` | Current host addon and focused TS tests |
 | `build:server` | Ordinary test-support server |
-| `build:server:triage` | Optimized incremental server |
+| `build:server:fast` | Optimized incremental server |
 | `measure:rust:build` | Controlled compilation measurements |
 | `inspect:rust:disk` | Artifact and cache report |
 
@@ -1985,57 +2053,25 @@ Do not cache arbitrary source-specific incremental directories across unrelated 
 
 ---
 
-# 13. Rollout order and platform-console integration
+# 13. Platform-console integration
 
-## 13.1 Implementation dependencies
+Follow the [handoff](../HANDOFF.md#bridge-to-task-004) as the sole schedule.
+Run one Cargo graph at a time per target directory. Record measurements at
+the same source boundary as the corresponding functional evidence.
 
-| Sequence | Steps | Required outcome |
-|---|---|---|
-| Baseline | S00 | Trustworthy evidence |
-| Variant repair | S01–S05 | Stable host graph and intentional features |
-| Test orchestration | S06 | Shared prerequisites and bounded disk |
-| Harness isolation | S07–S09 | Fast library tests |
-| Server foundations | S10–S14 | Acyclic lower-level ownership |
-| Product domains | S15–S21 | Independently compilable server |
-| Specification fan-out | S22–S24 | Bounded contract invalidation |
-| Compiler optimization | S25 | Measured macro and generic improvements |
-| Final integration | S26 | Complete cross-platform acceptance |
+Before TASK-003B, check the existing client startup journey, both Rust UI
+fixtures and the server integration selectors against the merged tree. Keep
+the old hosts until 003B has recorded every transfer. After its independent
+PASS, preserve the generated contracts, shared fetch and Query lifecycle,
+embedded SPA and direct server assertions across S07–S25. Future feature
+work consumes these owners. No second set of helpers or proxy host is needed.
 
-S01 and S02 are independently implementable after S00. The production extraction sequence should remain serialized until its dependency boundaries are established.
-
-Avoid multiple agents simultaneously building different feature graphs against the same Cargo target directory. Cargo's build lock can turn parallel implementation into serialized compilation plus memory pressure.
-
-## 13.2 Preserve TASK-001
-
-Before beginning implementation:
-
-1. Retain `556ba5b37` as the reference revision.
-2. Record every TASK-001 acceptance journey and its current selector.
-3. Preserve the TASK-001-R2 credential-cache and ingress fixes.
-4. Keep platform-console specification revision 4 unchanged.
-5. Move test selectors atomically whenever their owner changes.
-6. Complete the independent TASK-001 remediation review against the resulting integrated behavior.
-
-The existing ingress lane exercises multiple SDKs and streaming disconnect behavior. It must continue to cover those exact surfaces.
-
-## 13.3 Resume TASK-002 through TASK-011
-
-| Existing task | Primary future build owner |
-|---|---|
-| TASK-002 — Identity and authorization | `wyrd-server-auth`, `wyrd-server-platform` |
-| TASK-003 — SPA | Existing UI package and focused API checks |
-| TASK-004 — Investigation | `wyrd-server-analytics` |
-| TASK-005 — Declaration | `wyrd-server-registry` |
-| TASK-006 — Registry and experiments | `wyrd-server-registry` |
-| TASK-007 — Verification | `wyrd-server-verification` |
-| TASK-008 — Administration and gateway | Platform and gateway packages |
-| TASK-009 — Usage and capacity | Analytics and isolated capacity tooling |
-| TASK-010 — Hosted lifecycle | Verification and composition owners |
-| TASK-011 — Onboarding and release | Root integration and distribution lanes |
-
-Update their implementation paths and verification selectors after S26. Retain the original behavioral requirements and dependencies.
-
-The build-architecture change supersedes their **execution order**, without silently changing their approved product behavior.
+At S26 correct active selectors in the acceptance map and proposed 004–011
+tasks against actual retained packages. Keep historical review evidence
+immutable. For 004, trace the real password login through 002 grants, 003B
+session and query helpers, Bifrost seeds and 001 Oracle submission observation.
+Check the transferred Verify assertions still have a named owner. Leave
+implementation of the three searches and populated Verify to 004.
 
 ---
 
@@ -2045,7 +2081,9 @@ Do not declare this change complete based on a successful workspace build.
 
 Require all of the following:
 
-- [ ] TASK-001-R2 behavior remains intact and independently reviewed.
+- [ ] Both pinned inputs are ancestors, the cold build resolves the six pinned local Git sources and A/B/C records are complete.
+- [ ] TASK-001–003 behavior survives the approved 003B transfers. Independent 003B PASS and current active-suite results are attached.
+- [ ] Full `mise run verify:bifrost` and release `mise run verify:bifrost:cost-contracts` pass alongside the affected SDK and CI checks.
 - [ ] No ordinary Python build contaminates shared Rust compiler flags.
 - [ ] No ordinary TypeScript build creates a duplicate host-target graph.
 - [ ] Ordinary SDK testing does not compile benchmark machinery.
@@ -2055,22 +2093,15 @@ Require all of the following:
 - [ ] The composition root is below 25,000 Rust lines.
 - [ ] Each extracted package has an enforceable dependency direction.
 - [ ] Production and default contract dependency exclusions pass.
-- [ ] Code generation produces the same public contracts.
+- [ ] Code generation matches the approved post-003B contracts.
 - [ ] Disk usage meets the defined mixed-development budget.
 - [ ] Release and distribution behavior remains intact.
 - [ ] Hot-path verification and wait audits pass.
 - [ ] macOS arm64, Linux x86_64 and Linux arm64 verification passes.
-- [ ] The representative implementation workflow achieves the measured 5–10× improvement.
+- [ ] Every §1.2 budget passes and the §10.1 loop improves at least 5× on each reference host.
+- [ ] Active selectors and remaining browser transfers resolve against the tested tree.
 
----
-
-## Final recommendation
-
-Start with **S00–S06**. The existing artifacts already establish that Wyrd is paying for redundant compiler work independently of the server's size. Eliminate that waste before attributing improvements to decomposition.
-
-Then complete **S07–S21**. Those steps deliver the lasting architectural improvement: an engineer implementing identity, registry, gateway or verification behavior can compile and test the owning domain without rebuilding every other server capability.
-
-The largest long-term benefit comes from changing what a developer has to compile after an edit. Profile tuning improves the cost of that compilation. Correct crate ownership removes most of it altogether.
-hook: Stop
-hook: Stop
-hook: Stop Completed
+Record failures against the affected step and keep 004 on hold until
+resolved. Submit the tested owner map, commands, selected counts, timing
+evidence and remaining browser transfers for TASK-004 readiness review.
+S26 does not itself mark TASK-004 READY.

@@ -14,12 +14,12 @@ use std::sync::Arc;
 
 use chrono::Utc;
 
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use serde_json::Value;
 use sqlx::Error as SqlxError;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_verify::blocks::Checkpoints as _;
 use wyrd_runtime::principal::{Principal, PrincipalId, PrincipalKind};
 use wyrd_runtime::{AcceptedAuthority, Permission, PermissionSet};
@@ -168,6 +168,16 @@ impl VerificationFixture {
     #[must_use]
     pub fn with_actor_permissions(mut self, permissions: PermissionSet) -> Self {
         self.actor.effective_permissions = permissions.into();
+        self
+    }
+
+    /// Rebinds this fixture to a restarted server's live state, Postgres pool,
+    /// and Scribe outbox while keeping its tenant and provisioned actors.
+    #[must_use]
+    pub fn with_state(mut self, state: &AppState) -> Self {
+        self.state = state.clone();
+        self.postgres = state.postgres.wyrd().clone();
+        self.outbox = Arc::clone(state.bifrost.scribe_outbox());
         self
     }
 
@@ -1111,4 +1121,52 @@ fn granted(principal: &Principal, permission: Permission) -> Principal {
     let mut principal = principal.clone();
     principal.effective_permissions = grants.into();
     principal
+}
+
+/// Returns the shared `recipient`, `purpose`, and `destination` JSON Schema
+/// input slots for the `card_authoring` finance-release story.
+#[must_use]
+pub fn card_authoring_release_input_schemas() -> [(&'static str, Value); 3] {
+    [
+        (
+            "recipient",
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["email", "authorized", "permitted_purposes"],
+                "properties": {
+                    "email": {"type": "string"},
+                    "authorized": {"type": "boolean"},
+                    "permitted_purposes": {"type": "array", "items": {"type": "string"}},
+                },
+            }),
+        ),
+        ("purpose", serde_json::json!({"type": "string"})),
+        (
+            "destination",
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["url", "encrypted", "restricted_access", "public_sharing"],
+                "properties": {
+                    "url": {"type": "string"},
+                    "encrypted": {"type": "boolean"},
+                    "restricted_access": {"type": "boolean"},
+                    "public_sharing": {"type": "boolean"},
+                },
+            }),
+        ),
+    ]
+}
+
+/// Returns the shared `report` JSON Schema for the `card_authoring`
+/// finance-release story.
+#[must_use]
+pub fn card_authoring_report_schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text"],
+        "properties": {"text": {"type": "string"}},
+    })
 }

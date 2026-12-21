@@ -5,7 +5,7 @@ driving a real server along a complete user or agent path, client → server →
 client, with no in-process engine fixtures.
 
 Tier-2 integration tests — one subsystem against its real dependency, no server
-— live in `crates/vala/vala-bifrost-redux/tests`. Read that directory's
+— live in `crates/vala/bifrost-oracle/tests`. Read that directory's
 `README.md` before deciding where a test belongs. The short version: **if it
 needs a booted server or the SDK, it goes here.**
 
@@ -30,7 +30,7 @@ It also means a source file **cannot** be auto-promoted to a test target of its
 own. Cargo only auto-discovers `tests/*.rs` at the top level, and nothing lives
 there. That matters: when sources sat flat in `tests/`, the only thing stopping
 each one from becoming a second binary was `autotests = false` plus discipline —
-and discipline failed. `vala-bifrost-redux` declared three files as `[[test]]`
+and discipline failed. `bifrost-oracle` declared three files as `[[test]]`
 targets *and* included them as modules, so 109 tests compiled and ran twice on
 every lane invocation until it was found. The directory layout makes that
 mistake unrepresentable.

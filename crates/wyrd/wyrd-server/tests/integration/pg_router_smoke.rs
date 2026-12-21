@@ -878,7 +878,7 @@ async fn await_boot_scheduler_pass(server: &WyrdTestServer, label: &str) {
 async fn await_forge_role(
     server: &WyrdTestServer,
     expected: bool,
-    select: fn(&wyrd_server::state::Forge) -> vala_bifrost_redux::forge::ForgeRoleReadiness,
+    select: fn(&wyrd_server::state::Forge) -> bifrost_oracle::forge::ForgeRoleReadiness,
     label: &str,
 ) {
     let readiness = select(server.state().forge().expect("Forge role"));
@@ -1263,9 +1263,9 @@ async fn coordinator_standby_pass_is_ready() {
 #[cfg(feature = "test-support")]
 async fn server_with_forge_observer() -> (
     WyrdTestServer,
-    vala_bifrost_redux::forge::ForgeWorkerCompletionObserver,
+    bifrost_oracle::forge::ForgeWorkerCompletionObserver,
 ) {
-    let observer = vala_bifrost_redux::forge::ForgeWorkerCompletionObserver::new();
+    let observer = bifrost_oracle::forge::ForgeWorkerCompletionObserver::new();
     let server = WyrdTestServer::builder()
         .with_forge_completion_observer_for_test(observer.clone())
         .start_in_process()
@@ -1282,7 +1282,7 @@ async fn server_with_forge_observer() -> (
 #[cfg(feature = "test-support")]
 async fn run_forge_worker_once(
     server: &WyrdTestServer,
-) -> Result<(), vala_bifrost_redux::forge::ForgeError> {
+) -> Result<(), bifrost_oracle::forge::ForgeError> {
     let stop = server.state().shutdown_token.child_token();
     let worker = wyrd_server::boot::spawn_forge_worker(server.state(), stop.clone())
         .expect("the worker composes");
@@ -1400,9 +1400,9 @@ async fn await_forge_role_while_running(server: &WyrdTestServer, label: &str) {
 #[cfg(feature = "test-support")]
 async fn register_forge_table(server: &WyrdTestServer, table: &str) {
     server
-        .create_bifrost_table_for_test(vala_bifrost_redux::catalog::CreateTableRequest {
-            table: vala_bifrost_redux::catalog::TableRef::new(
-                vala_bifrost_redux::namespaces::BifrostNamespace::Bifrost,
+        .create_bifrost_table_for_test(bifrost_oracle::catalog::CreateTableRequest {
+            table: bifrost_oracle::catalog::TableRef::new(
+                bifrost_oracle::namespaces::BifrostNamespace::Bifrost,
                 table,
             ),
             user_fields: vec![arrow::datatypes::Field::new(
@@ -1427,7 +1427,7 @@ async fn register_forge_table(server: &WyrdTestServer, table: &str) {
 fn spawn_coordinator(
     server: &WyrdTestServer,
     stop: &tokio_util::sync::CancellationToken,
-) -> tokio_util::task::AbortOnDropHandle<Result<(), vala_bifrost_redux::forge::ForgeError>> {
+) -> tokio_util::task::AbortOnDropHandle<Result<(), bifrost_oracle::forge::ForgeError>> {
     let scheduler = wyrd_server::boot::spawn_maintenance_scheduler(server.state(), stop.clone())
         .expect("the scheduler composes")
         .expect("the default target selects a coordinator");
@@ -1446,10 +1446,8 @@ fn spawn_coordinator(
 #[cfg(feature = "test-support")]
 async fn join_forge_loop(
     server: &WyrdTestServer,
-    mut handle: tokio_util::task::AbortOnDropHandle<
-        Result<(), vala_bifrost_redux::forge::ForgeError>,
-    >,
-) -> Result<(), vala_bifrost_redux::forge::ForgeError> {
+    mut handle: tokio_util::task::AbortOnDropHandle<Result<(), bifrost_oracle::forge::ForgeError>>,
+) -> Result<(), bifrost_oracle::forge::ForgeError> {
     let outcome = tokio::time::timeout(FORGE_READINESS_CEILING, &mut handle).await;
     if outcome.is_err() {
         server.state().shutdown_token.cancel();
@@ -1511,7 +1509,7 @@ async fn prepare_lapsed_attempt(pool: &sqlx::PgPool, task_id: uuid::Uuid, eviden
 #[cfg(feature = "test-support")]
 async fn run_worker_over_invalid_prepared_evidence(
     server: &WyrdTestServer,
-    observer: &vala_bifrost_redux::forge::ForgeWorkerCompletionObserver,
+    observer: &bifrost_oracle::forge::ForgeWorkerCompletionObserver,
     table: &str,
 ) -> (String, uuid::Uuid, sqlx::PgPool) {
     register_forge_table(server, table).await;
@@ -1847,10 +1845,10 @@ async fn durably_settled_claims_keep_readiness() {
 /// Panics when the tenant/table pair cannot be bound.
 #[cfg(feature = "test-support")]
 fn forge_table_ident(server: &WyrdTestServer, table: &str) -> iceberg::TableIdent {
-    vala_bifrost_redux::catalog::TenantTableBinding::resolve((
+    bifrost_oracle::catalog::TenantTableBinding::resolve((
         server.data_tenant_id(),
-        vala_bifrost_redux::catalog::TableRef::new(
-            vala_bifrost_redux::namespaces::BifrostNamespace::Bifrost,
+        bifrost_oracle::catalog::TableRef::new(
+            bifrost_oracle::namespaces::BifrostNamespace::Bifrost,
             table,
         ),
     ))
@@ -2132,7 +2130,7 @@ async fn settlement_failure_clears_readiness() {
     let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
         .install_recorder()
         .expect("process-local Prometheus recorder");
-    let observer = vala_bifrost_redux::forge::ForgeWorkerCompletionObserver::new();
+    let observer = bifrost_oracle::forge::ForgeWorkerCompletionObserver::new();
     let server = WyrdTestServer::builder()
         .with_forge_completion_observer_for_test(observer.clone())
         .start_in_process()
@@ -2284,7 +2282,7 @@ async fn settlement_failure_clears_readiness() {
         "the stopping worker must not execute or claim newly eligible work"
     );
     let successor_claims = observer.lifecycle_events().iter().filter(|event| matches!(event,
-        vala_bifrost_redux::forge::ForgeLifecycleEvent::Claimed { task_id, .. } if *task_id == successor_work
+        bifrost_oracle::forge::ForgeLifecycleEvent::Claimed { task_id, .. } if *task_id == successor_work
     )).count();
     assert_eq!(
         successor_claims, 0,

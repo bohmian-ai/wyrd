@@ -14,14 +14,14 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use bifrost_oracle::tables::DomainTable;
+use bifrost_oracle::tables::staged::{Cell, StagedRow};
+use bifrost_oracle::tables::verification::EvidenceTable;
 use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
 use std::time::Instant;
 use tokio::sync::oneshot;
 use uuid::Uuid;
-use vala_bifrost_redux::tables::DomainTable;
-use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
-use vala_bifrost_redux::tables::verification::EvidenceTable;
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;

@@ -2945,7 +2945,7 @@ async fn console_overview_owner_costs() {
         recipients.extend(next);
         for (path, expected) in operations {
             capture.take();
-            let uri = format!("http://localhost/v1/{path}");
+            let uri = format!("http://localhost/v1/tenants/test-tenant-1/{path}");
             let (status, body) = call(&server, &jwt, Method::GET, &uri).await;
             assert_eq!(status, StatusCode::OK, "{path}: {body}");
             assert!(
@@ -4311,5 +4311,123 @@ async fn console_changed_workspace() {
     }
     one.shutdown().await;
     two.shutdown().await;
+    server.shutdown().await.expect("shutdown");
+}
+
+/// Proves `AuthorityCache::verify_current` and `StreamAuthority::revalidate`
+/// against real PostgreSQL reject superseded snapshots after revision
+/// advancement, reload cleanly on unknown invalidation, and fail closed with
+/// `AuthorizationUnavailable` without fabricating a newer confirmation instant
+/// when PostgreSQL is unreachable.
+///
+/// # Panics
+///
+/// Panics if PostgreSQL supersession, reload, or outage fail-closed invariants
+/// are violated.
+#[tokio::test]
+async fn authority_cache_pg_supersession_and_outage_fail_closed() {
+    use wyrd_auth::authority::{AuthorityCache, StreamAuthority};
+
+    let server = WyrdTestServer::start_in_process().await.expect("server");
+    let tenant = server.data_tenant_id();
+    let (_, admin_jwt) = user(&server, "pg-auth-admin", &["admin"]).await;
+    let (user_id, _) = user(&server, "pg-auth-supersession", &["viewer"]).await;
+    let principal_id = wyrd_spec::auth::PrincipalId::new(user_id);
+    let pg = server.state().postgres.wyrd().clone();
+    let cache = std::sync::Arc::new(AuthorityCache::default());
+
+    let loaded = cache
+        .acquire(&pg, tenant)
+        .await
+        .expect("initial authority loads from Postgres");
+    let grants = loaded
+        .account(principal_id)
+        .expect("seeded viewer account is live")
+        .grants
+        .clone();
+    let mut principal = wyrd_runtime::Principal::new(
+        principal_id,
+        wyrd_runtime::PrincipalKind::User,
+        tenant,
+        wyrd_runtime::permission::PermissionSet::default(),
+    );
+    principal.effective_permissions = wyrd_runtime::permission::EffectivePermissions::new(grants);
+
+    let (admitted, _epoch, confirmed_at) = cache
+        .verify_current(&pg, &principal, &[])
+        .await
+        .expect("initial verify_current succeeds");
+    let rev_before = admitted.revision();
+
+    // Unknown invalidation (malformed notify advances generation) reloads
+    // cleanly from Postgres when the account is unchanged.
+    cache.notify("unknown-invalidation");
+    let (reloaded, _, _) = cache
+        .verify_current(&pg, &principal, &[])
+        .await
+        .expect("unchanged account succeeds across unknown invalidation");
+    assert_eq!(reloaded.revision(), rev_before);
+
+    // Mutate the user's authority through the real access-binding route (which
+    // commits the new role and bumps PostgreSQL's authority revision), notify
+    // cache of the newer revision, and verify verify_current and
+    // StreamAuthority::revalidate reject the superseded snapshot.
+    let mut stream_auth = StreamAuthority::admit(
+        std::sync::Arc::clone(&cache),
+        pg.clone(),
+        principal.clone(),
+        Vec::new(),
+    )
+    .await
+    .expect("stream authority admits");
+    let (status, body) = send(
+        &server,
+        &admin_jwt,
+        Method::POST,
+        "/v1/tenants/test-tenant-1/access/bindings",
+        Some(binding(user_id, "user", "editor")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "binding mutation: {body}");
+    cache.observe(tenant, rev_before + 1);
+
+    let err = cache
+        .verify_current(&pg, &principal, &[])
+        .await
+        .expect_err("superseded snapshot must not authorize modified user");
+    assert_eq!(err.status(), 401);
+    assert!(!stream_auth.revalidate_fast());
+    let reval_err = stream_auth
+        .revalidate()
+        .await
+        .expect_err("StreamAuthority::revalidate must reject modified user");
+    assert_eq!(reval_err.status(), 401);
+
+    // Outage fail-closed: an unreachable Postgres pool after invalidation fails
+    // with 503 AuthorizationUnavailable and does not advance the cache entry's
+    // stored confirmation timestamp.
+    let before_outage_confirmed = cache.confirmed_at(tenant);
+    assert!(
+        before_outage_confirmed.is_some(),
+        "tenant must have a recorded confirmation timestamp before outage"
+    );
+    let broken_pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(50))
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/wyrd_unreachable")
+        .expect("lazy unreachable pool");
+    let broken_pg = wyrd_sql::WyrdPostgres::from_pools(broken_pool, None);
+    cache.notify("outage-invalidation");
+    let outage = cache
+        .verify_current(&broken_pg, &principal, &[])
+        .await
+        .expect_err("unreachable Postgres must fail closed");
+    assert_eq!(outage.status(), 503);
+    assert_eq!(
+        cache.confirmed_at(tenant),
+        before_outage_confirmed,
+        "failed refresh must not manufacture a newer confirmation timestamp"
+    );
+    assert!(confirmed_at.elapsed() < std::time::Duration::from_secs(30));
+
     server.shutdown().await.expect("shutdown");
 }

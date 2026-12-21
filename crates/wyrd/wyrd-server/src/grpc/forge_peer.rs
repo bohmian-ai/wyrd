@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use vala_bifrost_redux::forge::{
+use bifrost_oracle::forge::{
     Forge, ForgeCommitNotice, ForgeError, ForgeTableKey, ForgeTableSettings,
 };
 use vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity;
@@ -67,7 +67,7 @@ impl ForgeLeaderPeerGrpc {
             .parse::<DataTenantId>()
             .map_err(|_| Status::invalid_argument("tenant_id is not a tenant id"))?;
         let table = ForgeTaskTableIdentity::new(
-            vala_bifrost_redux::catalog::BIFROST_CATALOG_NAME,
+            bifrost_oracle::catalog::BIFROST_CATALOG_NAME,
             request.namespace,
             request.table,
         )
@@ -129,7 +129,7 @@ impl ForgeLeaderPeerService for ForgeLeaderPeerGrpc {
             Ok(dispatches) => Ok(Response::new(PullForgeCompactionResponse {
                 tasks: dispatches
                     .iter()
-                    .map(vala_bifrost_redux::forge::dispatch_to_wire)
+                    .map(bifrost_oracle::forge::dispatch_to_wire)
                     .collect(),
             })),
             Err(error) => Err(Self::refusal(error)),
@@ -150,7 +150,7 @@ impl ForgeLeaderPeerService for ForgeLeaderPeerGrpc {
         request: Request<ReportForgeCompactionRequest>,
     ) -> Result<Response<ReportForgeCompactionResponse>, Status> {
         let request = request.into_inner();
-        let key = vala_bifrost_redux::forge::table_key_from_wire(
+        let key = bifrost_oracle::forge::table_key_from_wire(
             &request.tenant_id,
             request.namespace,
             request.table,
@@ -160,7 +160,7 @@ impl ForgeLeaderPeerService for ForgeLeaderPeerGrpc {
             .task_id
             .parse()
             .map_err(|_| Status::invalid_argument("task_id is not a UUID"))?;
-        let outcome = vala_bifrost_redux::forge::outcome_from_wire(request.outcome)
+        let outcome = bifrost_oracle::forge::outcome_from_wire(request.outcome)
             .map_err(Status::invalid_argument)?;
         match self
             .forge

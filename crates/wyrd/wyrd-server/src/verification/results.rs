@@ -21,15 +21,15 @@ use std::sync::{Arc, LazyLock};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::error::ArrowError;
 
-use chrono::{DateTime, Utc};
-use serde::Serialize;
-use serde_json::Error as JsonError;
-use vala_bifrost_redux::tables::DomainTable;
-use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
-use vala_bifrost_redux::tables::verification::{
+use bifrost_oracle::tables::DomainTable;
+use bifrost_oracle::tables::staged::{Cell, StagedRow};
+use bifrost_oracle::tables::verification::{
     ACTIVATION, ExecutionEventsTable, ExecutionInputsTable, ExecutionOutputsTable, INPUTS, OUTPUT,
     ResultsTable, VALUE,
 };
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Error as JsonError;
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::request_context::AcceptedAuthority;
 use wyrd_spec::auth::CardPermissionScope;

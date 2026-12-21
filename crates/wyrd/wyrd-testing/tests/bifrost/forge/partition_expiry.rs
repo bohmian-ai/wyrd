@@ -16,11 +16,11 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use bifrost_oracle::catalog::{TableRef, TenantTableBinding};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use iceberg::spec::{Literal, PrimitiveLiteral};
 use serde_json::{Value, json};
-use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
     DataTypeSpec, FieldSpec, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,
@@ -90,6 +90,7 @@ async fn register(
     server: &WyrdTestServer,
     jwt: &str,
     tenant: DataTenantId,
+    tenant_slug: &str,
     name: &str,
 ) -> JourneyTable {
     let request = RegisterTableRequest {
@@ -128,7 +129,7 @@ async fn register(
         server,
         jwt,
         "POST",
-        "/v1/tenants/test-tenant-1/bifrost/tables",
+        &format!("/v1/tenants/{tenant_slug}/bifrost/tables"),
         Some(serde_json::to_value(request).expect("request encodes")),
     )
     .await;
@@ -276,15 +277,17 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
         .expect("the journey pod carries a Forge completion observer");
     let server = cluster.server(0).expect("the embedded pod is running");
     let tenant_a = cluster.data_tenant_id();
+    let tenant_a_slug = server.pg_fixture().tenant_slug().to_owned();
+    let tenant_b_slug = unique_table("expiry_tenant_b");
     let tenant_b = server
-        .seed_tenant(&unique_table("expiry_tenant_b"))
+        .seed_tenant(&tenant_b_slug)
         .await
         .expect("the second tenant seeds");
     let admin_a = user(server, tenant_a, "expiry-admin-a", &["admin"]).await;
     let admin_b = user(server, tenant_b, "expiry-admin-b", &["admin"]).await;
     let name = unique_table("expiring_events");
-    let table_a = register(server, &admin_a, tenant_a, &name).await;
-    let table_b = register(server, &admin_b, tenant_b, &name).await;
+    let table_a = register(server, &admin_a, tenant_a, &tenant_a_slug, &name).await;
+    let table_b = register(server, &admin_b, tenant_b, &tenant_b_slug, &name).await;
     let client_a = tenant_client(server, tenant_a).await;
     let client_b = tenant_client(server, tenant_b).await;
 
@@ -447,8 +450,8 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
 #[tokio::test]
 #[ignore = "requires Postgres and object storage"]
 async fn query_history_expires_after_the_configured_window() {
-    use vala_bifrost_redux::tables::audit::stage_query_profile;
-    use vala_bifrost_redux::tables::{DomainTable, QueryProfilesTable};
+    use bifrost_oracle::tables::audit::stage_query_profile;
+    use bifrost_oracle::tables::{DomainTable, QueryProfilesTable};
     use wyrd_server::scribe_outbox::ScribeWrite;
     use wyrd_spec::auth::Attribution;
     use wyrd_spec::request_id::RequestId;
@@ -775,7 +778,7 @@ async fn record_usage(
     at: DateTime<Utc>,
     bytes: u64,
 ) {
-    use vala_bifrost_redux::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
+    use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
     use wyrd_server::components::usage::projector::ScribeUsageEmitter;
     use wyrd_spec::usage::{USAGE_METER_VERSION, UsageSource};
     let emitter = ScribeUsageEmitter::new(Arc::clone(server.state().bifrost.scribe_outbox()));

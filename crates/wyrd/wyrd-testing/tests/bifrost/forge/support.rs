@@ -4,16 +4,16 @@
 //! to make one production scheduler pass and one production worker attempt
 //! observable without polling or sleeping.
 
+use bifrost_oracle::catalog::TenantTableBinding;
+use bifrost_oracle::forge::{
+    ForgeError, ForgeRoleReadiness, ForgeSchedulerTrigger, ForgeWorker,
+    ForgeWorkerCompletionObserver, ForgeWorkerConfig,
+};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::TenantTableBinding;
-use vala_bifrost_redux::forge::{
-    ForgeError, ForgeRoleReadiness, ForgeSchedulerTrigger, ForgeWorker,
-    ForgeWorkerCompletionObserver, ForgeWorkerConfig,
-};
 use wyrd_server::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_testing::WyrdTestServer;
@@ -79,7 +79,7 @@ impl SupervisedForge {
     /// Panics when the fixture cannot construct its validated worker graph.
     pub(crate) fn start_default(
         fixture: &ForgeFixture,
-        config: vala_bifrost_redux::forge::ForgeConfig,
+        config: bifrost_oracle::forge::ForgeConfig,
     ) -> Self {
         Self::start_with_seams(
             fixture,
@@ -100,9 +100,9 @@ impl SupervisedForge {
     /// Panics when the fixture cannot construct its validated worker graph.
     pub(crate) fn start_with_seams(
         fixture: &ForgeFixture,
-        config: vala_bifrost_redux::forge::ForgeConfig,
+        config: bifrost_oracle::forge::ForgeConfig,
         catalog: Arc<dyn iceberg::Catalog>,
-        object_store: Arc<dyn vala_bifrost_redux::forge::ForgeObjectStore>,
+        object_store: Arc<dyn bifrost_oracle::forge::ForgeObjectStore>,
     ) -> Self {
         let scheduler_trigger = ForgeSchedulerTrigger::with_owner_for_test(uuid::Uuid::now_v7());
         let worker_observer = ForgeWorkerCompletionObserver::new();

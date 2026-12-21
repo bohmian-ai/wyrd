@@ -196,11 +196,13 @@ impl VerifiedBearer {
 /// Verifies an already extracted Wyrd access `token`; its caller is
 /// authorized separately by [`VerifiedBearer::authorize`].
 ///
-/// The token's unverified tenant claim selects the verification tenant; the
-/// verifier then checks signature, expiry, and claims against it. Only a
-/// refusal decodes every unverified claim, so a token whose claims are not
-/// tenant access-token claims is refused as unauthenticated however
-/// verification would have failed.
+/// Checks the verifier's warm `(surface, sha256(token))` cache first so repeat
+/// requests skip redundant base64 decoding and JSON parsing of the JWT while
+/// still enforcing `exp` and surface isolation. On a cache miss, the token's
+/// unverified tenant claim selects the verification tenant and the verifier
+/// checks signature, expiry, and claims against it. Only a refusal decodes
+/// every unverified claim, so a token whose claims are not tenant access-token
+/// claims is refused as unauthenticated however verification would have failed.
 ///
 /// # Errors
 /// Returns `BadTokenFormat` for a token that is not a compact Wyrd JWT,
@@ -212,6 +214,9 @@ pub(crate) fn verify_access_token(
     token: SecretString,
     surface: wyrd_auth_verify::TokenAudience,
 ) -> Result<VerifiedBearer, WyrdErrorResponse> {
+    if let Some(verified) = verifier.and_then(|v| v.verify_cached_on(&token, surface)) {
+        return Ok(VerifiedBearer(verified));
+    }
     let expected_tenant = tenant_from_unverified_access_token(token.expose_secret())?;
     let refused =
         |error: WyrdErrorResponse| match AccessTokenClaims::unverified(token.expose_secret()) {
@@ -520,5 +525,61 @@ mod tests {
             Some("WYRD_AUTH_503_VERIFY_UNAVAILABLE"),
             "valid claims without a verifier stay unavailable"
         );
+    }
+
+    /// Warm-cache hits skip unverified JWT decoding on the verified surface
+    /// while preserving surface isolation and token expiry enforcement.
+    ///
+    /// # Panics
+    /// Panics when the test key fails to load or an invariant check fails.
+    #[test]
+    fn warm_token_cache_preserves_surface_isolation_and_expiry() {
+        let keys = std::collections::HashMap::from([(
+            wyrd_auth_verify::Kid::new("k1").expect("kid is valid"),
+            std::sync::Arc::new(
+                wyrd_auth_verify::public_key_from_pem(PUBLIC_KEY_PEM).expect("public key loads"),
+            ),
+        )]);
+        let verifier = wyrd_auth_verify::TokenVerifier::new(
+            keys,
+            "wyrd",
+            wyrd_auth_verify::WyrdAuthVerifySettings::default(),
+        );
+
+        let mut bifrost = claims();
+        bifrost["aud"] = serde_json::json!("bifrost");
+        let bifrost_token = sign(&bifrost);
+
+        let first = verify_access_token(
+            Some(&verifier),
+            bifrost_token.clone(),
+            wyrd_auth_verify::TokenAudience::Bifrost,
+        )
+        .expect("bifrost token verifies on bifrost surface");
+        let second = verify_access_token(
+            Some(&verifier),
+            bifrost_token.clone(),
+            wyrd_auth_verify::TokenAudience::Bifrost,
+        )
+        .expect("warm cache serves repeat bifrost verification");
+        assert_eq!(first.0.principal.id, second.0.principal.id);
+
+        let wrong_surface = verify_access_token(
+            Some(&verifier),
+            bifrost_token,
+            wyrd_auth_verify::TokenAudience::Wyrd,
+        )
+        .expect_err("cached bifrost token must not verify on wyrd surface");
+        assert_eq!(wrong_surface.0.code(), "WYRD_AUTH_401_INVALID_TOKEN");
+
+        let mut expired = claims();
+        expired["exp"] = serde_json::json!(1);
+        let expired_err = verify_access_token(
+            Some(&verifier),
+            sign(&expired),
+            wyrd_auth_verify::TokenAudience::Wyrd,
+        )
+        .expect_err("expired token must be rejected");
+        assert_eq!(expired_err.0.code(), "WYRD_AUTH_401_TOKEN_EXPIRED");
     }
 }

@@ -8,10 +8,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bifrost_oracle::forge::ForgeConfig;
+use bifrost_oracle::tables::github::{AdmissionDisposition, FrozenMember, PullRequestReview};
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use vala_bifrost_redux::forge::ForgeConfig;
-use vala_bifrost_redux::tables::github::{AdmissionDisposition, FrozenMember, PullRequestReview};
 use wyrd_client::WyrdClient;
 use wyrd_server::scribe_outbox::{ScribeSink, ScribeTable, ScribeWrite};
 use wyrd_server::verification::results::{ResultPayloadBuilder, ResultRun};

@@ -163,6 +163,113 @@ pub async fn publish_definition(
     .map_err(SqlError::from)
 }
 
+/// Closed outcome of [`publish_snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishSnapshotOutcome {
+    /// The Iceberg metadata pointer was atomically swapped.
+    Published,
+    /// The table identity/version changed or the metadata pointer moved
+    /// concurrently; nothing was written.
+    Conflict,
+    /// Fresh post-lock PostgreSQL `statement_timestamp()` exceeded the
+    /// caller's admitted publication deadline; nothing was written.
+    Expired,
+}
+
+/// Derives one bulk-load admission timestamp and publication deadline in
+/// PostgreSQL from a caller-bound duration using `statement_timestamp()`.
+///
+/// PostgreSQL owns coordination timestamps: callers bind `lifetime` as a
+/// duration rather than passing local wall-clock instants.
+///
+/// # Errors
+/// Returns [`SqlError`] when PostgreSQL cannot execute the query.
+pub async fn bulk_admission_window(
+    conn: &mut TenantConn<'_>,
+    lifetime: std::time::Duration,
+) -> Result<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>), SqlError> {
+    sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>(
+        "SELECT statement_timestamp(), statement_timestamp() + ($1::double precision * interval '1 second')",
+    )
+    .bind(lifetime.as_secs_f64())
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .map_err(SqlError::from)
+}
+
+/// Typed arguments for [`publish_snapshot`].
+#[derive(Debug, Clone, Copy)]
+pub struct PublishSnapshotParams<'a> {
+    /// Logical Bifrost namespace (e.g. `bifrost.default`).
+    pub namespace_name: &'a str,
+    /// Logical Bifrost table name.
+    pub table_name: &'a str,
+    /// Immutable Iceberg table UUID pinned at admission.
+    pub table_uuid: &'a str,
+    /// Table definition version pinned at admission.
+    pub table_version: i64,
+    /// Expected current Iceberg `metadata_location` for CAS.
+    pub expected_location: &'a str,
+    /// Newly written Iceberg `metadata_location` to publish.
+    pub published_location: &'a str,
+    /// Optional PostgreSQL-derived publication deadline (required for bulk loads).
+    pub publication_deadline: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Atomically publish a data snapshot's Iceberg metadata pointer in the
+/// caller's tenant transaction, serialized against table maintenance and
+/// fenced on optional `publication_deadline`, `table_version` (for
+/// `table_uuid`), and `expected_location`.
+///
+/// Runs two SQL statements in `conn`'s transaction:
+/// 1. `vala.bifrost_lock_table_snapshot_publication` acquires `FOR SHARE` on
+///    `vala.bifrost_table_maintenance_authority` (conflicting with
+///    maintenance's exclusive `FOR NO KEY UPDATE`) and then `FOR UPDATE` on
+///    `iceberg_catalog.iceberg_tables`.
+/// 2. `vala.bifrost_publish_table_snapshot` evaluates `publication_deadline`
+///    against fresh post-wait `statement_timestamp()`, verifies `table_version`,
+///    and atomically swaps `metadata_location` from `expected_location` to
+///    `published_location`.
+///
+/// # Errors
+/// Returns [`SqlError`] when either statement fails, including when the table
+/// is not registered for the tenant, the arguments are outside the publication
+/// contract, or the SQL function returns an unknown status token.
+pub async fn publish_snapshot(
+    conn: &mut TenantConn<'_>,
+    params: PublishSnapshotParams<'_>,
+) -> Result<PublishSnapshotOutcome, SqlError> {
+    sqlx::query("SELECT vala.bifrost_lock_table_snapshot_publication($1, $2)")
+        .bind(params.namespace_name)
+        .bind(params.table_name)
+        .execute(&mut **conn.transaction())
+        .await
+        .map_err(SqlError::from)?;
+
+    let status: String = sqlx::query_scalar(
+        "SELECT vala.bifrost_publish_table_snapshot($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(params.namespace_name)
+    .bind(params.table_name)
+    .bind(params.table_uuid)
+    .bind(params.table_version)
+    .bind(params.expected_location)
+    .bind(params.published_location)
+    .bind(params.publication_deadline)
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .map_err(SqlError::from)?;
+
+    match status.as_str() {
+        "published" => Ok(PublishSnapshotOutcome::Published),
+        "conflict" => Ok(PublishSnapshotOutcome::Conflict),
+        "expired" => Ok(PublishSnapshotOutcome::Expired),
+        other => Err(SqlError::InvariantViolation {
+            detail: format!("unexpected bifrost_publish_table_snapshot status: {other}"),
+        }),
+    }
+}
+
 /// Reads the canonical physical layout registered for one tenant's table.
 ///
 /// Scribe resolves its write recipe from this control row once per write task

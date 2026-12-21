@@ -391,15 +391,26 @@ pub enum MetricValue {
     },
 }
 
+/// Returns whether `held_name` with `held_labels` matches `name` and carries
+/// every `(label, value)` pair in `labels`.
+fn metric_identity_matches(
+    held_name: &str,
+    held_labels: &BTreeMap<String, String>,
+    name: &str,
+    labels: &[(&str, &str)],
+) -> bool {
+    held_name == name
+        && labels
+            .iter()
+            .all(|(label, value)| held_labels.get(*label).is_some_and(|held| held == value))
+}
+
 impl MetricSnapshot {
     /// Whether this series is `name` and carries every `(label, value)` of
     /// `labels`.
     #[must_use]
     pub fn matches(&self, name: &str, labels: &[(&str, &str)]) -> bool {
-        self.name == name
-            && labels
-                .iter()
-                .all(|(label, value)| self.labels.get(*label).is_some_and(|held| held == value))
+        metric_identity_matches(&self.name, &self.labels, name, labels)
     }
 }
 
@@ -524,10 +535,7 @@ impl IntervalMetric {
     /// `labels`.
     #[must_use]
     pub fn matches(&self, name: &str, labels: &[(&str, &str)]) -> bool {
-        self.name == name
-            && labels
-                .iter()
-                .all(|(label, value)| self.labels.get(*label).is_some_and(|held| held == value))
+        metric_identity_matches(&self.name, &self.labels, name, labels)
     }
 }
 

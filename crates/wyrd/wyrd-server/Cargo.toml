@@ -13,11 +13,11 @@ authors = { workspace = true }
 # heap profile. Only `bench:build` enables it; a build without it records only
 # operational metrics and refuses `metrics.benchmark_snapshot`.
 bench = ["wyrd-benchmark/bench", "dep:nix", "dep:iceberg"]
-cloud = ["wyrd-storage/cloud", "vala-bifrost-redux/cloud"]
+cloud = ["wyrd-storage/cloud", "bifrost-oracle/cloud"]
 storage-emulator = ["cloud", "wyrd-storage/emulator"]
 test-support = [
     "dep:iceberg",
-    "vala-bifrost-redux/test-support",
+    "bifrost-oracle/test-support",
     "wyrd-client/test-support",
     "wyrd-telemetry/test-support",
 ]
@@ -114,7 +114,7 @@ zeroize = { workspace = true }
 tracing = { workspace = true }
 reqwest = { workspace = true }
 vala-sql = { path = "../../vala/vala-sql", version = "0.4.2" }
-vala-bifrost-redux = { workspace = true }
+bifrost-oracle = { workspace = true }
 wyrd-queue = { workspace = true }
 wyrd-types = { workspace = true }
 wyrd-runtime = { workspace = true }

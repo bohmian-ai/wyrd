@@ -40,7 +40,7 @@ deny 'wyrd-testing|wyrd-capacity|wyrd-bench|mockall|wiremock|mockito' --workspac
 # The out-of-process capacity benchmark driver never depends on the server or
 # Bifrost engine crates, so `bench:build` compiles `wyrd-server` and `capacity`
 # in one uniform build without unifying test-support features.
-deny 'wyrd-server|vala-bifrost-redux|wyrd-gateway|wyrd-auth' -p wyrd-capacity
+deny 'wyrd-server|bifrost-.*|wyrd-gateway|wyrd-auth' -p wyrd-capacity
 
 # Client tier: contracts, clients, CLI, and SDKs stay free of server,
 # database, engine, and cloud crates.
@@ -48,7 +48,7 @@ deny 'utoipa|sqlx|axum|opentelemetry|reqwest|tokio' -p wyrd-spec --no-default-fe
 deny 'sqlx' -p wyrd-auth-verify --all-features
 deny 'sqlx|tokio-postgres|postgres|deltalake|datafusion|axum|kube|aws-sdk-.*|azure_.*|google-cloud-.*|opendal|rdkafka|lapin|redis|deadpool-.*|vala-.*|wyrd-server|wyrd-sql' \
   -p wyrd-client --all-features
-deny 'sqlx|datafusion|vala-bifrost-redux|vala-sql|axum' -p wyrd-mcp --all-features
+deny 'sqlx|datafusion|bifrost-.*|vala-sql|axum' -p wyrd-mcp --all-features
 deny 'sqlx|wyrd-sql|vala-sql|wyrd-auth-issue|wyrd-server|wyrd-dev-fixtures' -p wyrd-cli -p wyrd-sdk-python
 deny 'wyrd-sdk-python|wyrd-sdk-ts' -p wyrd-ai
 deny 'wyrd-server' -p wyrd-dev-fixtures --all-features

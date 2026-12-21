@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use bifrost_oracle::limits::IngestLimits;
 use secrecy::SecretString;
-use vala_bifrost_redux::gate::limits::IngestLimits;
 use wyrd_client::WyrdClient;
 use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::cards::{CardRef, Cards};
@@ -361,15 +361,15 @@ async fn a_later_degraded_read_answers_nothing_complete() {
     let degraded = |table: &'static str, listed: usize| {
         set_tail_listing_unavailable_for_table_for_test(Some((table, listed)));
     };
-    degraded("metrics", 1);
+    degraded("metrics", 0);
     let read = experiments.get_run(&run_id).await;
-    degraded("metrics", 1);
+    degraded("metrics", 0);
     let refused = experiments.search_runs(&complete_only()).await;
-    degraded("metrics", 1);
+    degraded("metrics", 0);
     let history = experiments
         .get_metric_history(&run_id, "auc", &MetricHistoryQuery::default())
         .await;
-    degraded("artifacts", 1);
+    degraded("artifacts", 0);
     let outputs = experiments
         .list_artifacts(&run_id, &RunArtifactsQuery::default())
         .await;

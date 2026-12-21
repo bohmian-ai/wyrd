@@ -2,11 +2,8 @@
 
 use std::mem::size_of;
 
-use vala_bifrost_redux::gate::{IngestError, OtlpWireLimits};
-use vala_bifrost_redux::tables::metrics::MetricOutputWidths;
-use wyrd_tonic::otlp::common::v1::{
-    AnyValue, ArrayValue, EntityRef, InstrumentationScope, KeyValue, KeyValueList, any_value,
-};
+use bifrost_oracle::gate::{IngestError, OtlpWireLimits};
+use bifrost_oracle::tables::metrics::MetricOutputWidths;
 use wyrd_tonic::otlp::metrics::v1::{
     Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
     HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary,
@@ -14,12 +11,13 @@ use wyrd_tonic::otlp::metrics::v1::{
     summary_data_point,
 };
 use wyrd_tonic::otlp::metrics_service::ExportMetricsServiceRequest;
-use wyrd_tonic::otlp::resource::v1::Resource;
 
 use crate::otlp_decode::{
-    GROUP_FAN_OUT, OtlpDecodePlan, ProjectedOutput, RESOURCE_FAN_OUT, WireFields, WireValue,
-    enforce_expanded_ceiling, fixed_bytes, fixed_string, malformed, protobuf_i32, protobuf_i64,
-    protobuf_u32, validate_any_value_wire, wrong_wire,
+    AnyValueSelection, GROUP_FAN_OUT, MAX_WIRE_GROUP_DEPTH, OtlpDecodePlan, ProjectedOutput,
+    RESOURCE_FAN_OUT, WireAccounting, WireFields, WireValue, decode_key_value,
+    decode_merged_resource, decode_merged_scope, enforce_expanded_ceiling, fixed_bytes,
+    fixed_string, last_bytes_field, malformed, protobuf_i32, protobuf_i64, protobuf_u32,
+    repeated_message_count, visit_attribute, visit_merged_resource, visit_merged_scope, wrong_wire,
 };
 
 /// Bounded allocation facts for one metrics export.
@@ -53,28 +51,6 @@ impl MetricsWireFacts {
     /// Returns a malformed-request error on arithmetic overflow.
     fn add_value_bytes(&mut self, amount: usize) -> Result<(), IngestError> {
         self.add_decode_bytes(amount)
-    }
-
-    /// Charges generated public layouts or fixed-capacity collection storage.
-    ///
-    /// # Errors
-    ///
-    /// Returns a malformed-request error on arithmetic overflow.
-    fn add_decode_bytes(&mut self, amount: usize) -> Result<(), IngestError> {
-        self.decode_bytes = self
-            .decode_bytes
-            .checked_add(amount)
-            .ok_or_else(|| malformed("OTLP metrics capacity overflow"))?;
-        Ok(())
-    }
-
-    /// Charges one retained attribute and its `KeyValue` layout.
-    ///
-    /// # Errors
-    ///
-    /// Returns a malformed-request error on arithmetic overflow.
-    fn add_attribute(&mut self) -> Result<(), IngestError> {
-        self.add_decode_bytes(size_of::<KeyValue>())
     }
 
     /// Charges one data point of generated type `T`, visits its body, and
@@ -116,6 +92,16 @@ impl MetricsWireFacts {
             .checked_mul(size_of::<T>())
             .ok_or_else(|| malformed("OTLP metrics primitive capacity overflow"))?;
         self.add_decode_bytes(bytes)
+    }
+}
+
+impl WireAccounting for MetricsWireFacts {
+    fn value_depth(&self) -> usize {
+        self.limits.value_depth
+    }
+
+    fn decode_bytes_mut(&mut self) -> &mut usize {
+        &mut self.decode_bytes
     }
 }
 
@@ -233,22 +219,17 @@ fn visit_metric(bytes: &[u8], facts: &mut MetricsWireFacts) -> Result<(), Ingest
             facts.add_value_bytes(value.len())?;
         }
     }
-    let selection = select_message_oneof(bytes, &[5, 7, 9, 10, 11])?;
-    let mut ordinal = 0_usize;
+    let selection = select_metric_data_oneof(bytes)?;
+    try_for_each_retained_metric_data(bytes, selection, facts.limits.value_depth, |tag, body| {
+        visit_metric_data(tag, body, facts)
+    })?;
     let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
     while let Some((tag, value)) = fields.next()? {
         match (tag, value) {
             (1..=3, WireValue::Bytes(_)) => {}
             (12, WireValue::Bytes(attribute)) => visit_attribute(attribute, 0, facts)?,
-            (5 | 7 | 9 | 10 | 11, WireValue::Bytes(body)) => {
-                ordinal = ordinal
-                    .checked_add(1)
-                    .ok_or_else(|| malformed("metric data occurrence overflow"))?;
-                if ordinal >= selection.run_start && tag == selection.tag {
-                    visit_metric_data(tag, body, facts)?;
-                }
-            }
-            (1 | 2 | 3 | 5 | 7 | 9 | 10 | 11 | 12, _) => {
+            (tag, WireValue::Bytes(_)) if is_metric_data_tag(tag) => {}
+            (tag, _) if matches!(tag, 1..=3 | 12) || is_metric_data_tag(tag) => {
                 return Err(wrong_wire("metric"));
             }
             _ => {}
@@ -348,8 +329,8 @@ fn visit_histogram_point(bytes: &[u8], facts: &mut MetricsWireFacts) -> Result<(
 ///
 /// Returns an ingest refusal for invalid framing, wire types, or bounded facts.
 fn visit_exponential_point(bytes: &[u8], facts: &mut MetricsWireFacts) -> Result<(), IngestError> {
-    let positive = message_occurrence_count(bytes, 8)?;
-    let negative = message_occurrence_count(bytes, 9)?;
+    let positive = repeated_message_count(bytes, 8)?;
+    let negative = repeated_message_count(bytes, 9)?;
     if positive != 0 {
         visit_merged_buckets(bytes, 8, facts)?;
     }
@@ -470,300 +451,6 @@ fn visit_exemplar(bytes: &[u8], facts: &mut MetricsWireFacts) -> Result<(), Inge
     Ok(())
 }
 
-/// Accounts for every occurrence merged into one optional resource.
-///
-/// # Errors
-///
-/// Returns an ingest refusal for invalid framing, wire types, or bounded facts.
-fn visit_merged_resource(
-    bytes: &[u8],
-    wanted_tag: u32,
-    facts: &mut MetricsWireFacts,
-) -> Result<(), IngestError> {
-    let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
-    while let Some((tag, value)) = fields.next()? {
-        if tag != wanted_tag {
-            continue;
-        }
-        let WireValue::Bytes(resource) = value else {
-            return Err(wrong_wire("metrics resource"));
-        };
-        let mut resource_fields = WireFields::with_group_depth(resource, facts.limits.value_depth);
-        while let Some((resource_tag, resource_value)) = resource_fields.next()? {
-            match (resource_tag, resource_value) {
-                (1, WireValue::Bytes(attribute)) => visit_attribute(attribute, 0, facts)?,
-                (2, WireValue::Varint(_)) => {}
-                (3, WireValue::Bytes(entity)) => {
-                    facts.add_decode_bytes(size_of::<EntityRef>())?;
-                    visit_entity_ref(entity, facts)?;
-                }
-                (1..=3, _) => return Err(wrong_wire("metrics resource")),
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Accounts for one entity reference's retained singular and repeated strings.
-///
-/// # Errors
-///
-/// Returns an ingest refusal for invalid framing, UTF-8 shape, or bounded facts.
-fn visit_entity_ref(bytes: &[u8], facts: &mut MetricsWireFacts) -> Result<(), IngestError> {
-    for tag in [1, 2] {
-        if let Some(value) = last_bytes_field(bytes, tag)? {
-            facts.add_value_bytes(value.len())?;
-        }
-    }
-    let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
-    while let Some((tag, value)) = fields.next()? {
-        match (tag, value) {
-            (1 | 2, WireValue::Bytes(_)) => {}
-            (3 | 4, WireValue::Bytes(value)) => {
-                facts.add_decode_bytes(size_of::<String>())?;
-                facts.add_value_bytes(value.len())?;
-            }
-            (1..=4, _) => return Err(wrong_wire("entity reference")),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Accounts for every occurrence merged into one instrumentation scope.
-///
-/// # Errors
-///
-/// Returns an ingest refusal for invalid framing, wire types, or bounded facts.
-fn visit_merged_scope(
-    bytes: &[u8],
-    wanted_tag: u32,
-    facts: &mut MetricsWireFacts,
-) -> Result<(), IngestError> {
-    for child_tag in [1, 2] {
-        if let Some(value) = last_bytes_across_messages(bytes, wanted_tag, child_tag)? {
-            facts.add_value_bytes(value.len())?;
-        }
-    }
-    let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
-    while let Some((tag, value)) = fields.next()? {
-        if tag != wanted_tag {
-            continue;
-        }
-        let WireValue::Bytes(scope) = value else {
-            return Err(wrong_wire("instrumentation scope"));
-        };
-        let mut scope_fields = WireFields::with_group_depth(scope, facts.limits.value_depth);
-        while let Some((scope_tag, scope_value)) = scope_fields.next()? {
-            match (scope_tag, scope_value) {
-                (1 | 2, WireValue::Bytes(_)) | (4, WireValue::Varint(_)) => {}
-                (3, WireValue::Bytes(attribute)) => visit_attribute(attribute, 0, facts)?,
-                (1..=4, _) => return Err(wrong_wire("instrumentation scope")),
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Accounts for one attribute and its recursively retained `AnyValue`.
-///
-/// # Errors
-///
-/// Returns an ingest refusal for invalid framing, nesting, or bounded facts.
-fn visit_attribute(
-    bytes: &[u8],
-    value_depth: usize,
-    facts: &mut MetricsWireFacts,
-) -> Result<(), IngestError> {
-    facts.add_attribute()?;
-    if let Some(key) = last_bytes_field(bytes, 1)? {
-        facts.add_value_bytes(key.len())?;
-    }
-    visit_merged_any_value(
-        MessageBodies::Repeated {
-            parent: bytes,
-            tag: 2,
-        },
-        value_depth + 1,
-        facts,
-    )?;
-    let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
-    while let Some((tag, value)) = fields.next()? {
-        match (tag, value) {
-            (1 | 2, WireValue::Bytes(_)) => {}
-            (1 | 2, _) => return Err(wrong_wire("key/value")),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Borrowed message bodies merged by protobuf singular-message semantics.
-#[derive(Clone, Copy)]
-enum MessageBodies<'a> {
-    /// One ordinary nested message.
-    Single(&'a [u8]),
-    /// Repeated occurrences of one singular field within a parent.
-    Repeated {
-        /// Encoded parent body.
-        parent: &'a [u8],
-        /// Singular child tag.
-        tag: u32,
-    },
-}
-
-impl MessageBodies<'_> {
-    /// Visits encoded bodies in merge order without collecting descriptors.
-    ///
-    /// # Errors
-    ///
-    /// Returns a malformed-request error for invalid outer framing or a visitor error.
-    fn try_for_each(
-        self,
-        mut visitor: impl FnMut(&[u8]) -> Result<(), IngestError>,
-    ) -> Result<usize, IngestError> {
-        match self {
-            Self::Single(body) => {
-                visitor(body)?;
-                Ok(1)
-            }
-            Self::Repeated { parent, tag } => {
-                let mut count = 0_usize;
-                let mut fields = WireFields::new(parent);
-                while let Some((field_tag, value)) = fields.next()? {
-                    if field_tag == tag {
-                        let WireValue::Bytes(body) = value else {
-                            return Err(wrong_wire("optional OTLP message"));
-                        };
-                        count = count
-                            .checked_add(1)
-                            .ok_or_else(|| malformed("OTLP message occurrence overflow"))?;
-                        visitor(body)?;
-                    }
-                }
-                Ok(count)
-            }
-        }
-    }
-}
-
-/// Final oneof merge run selected across one or more message bodies.
-#[derive(Clone, Copy, Default)]
-struct OneofSelection {
-    /// Selected tag, or zero when no known variant occurs.
-    tag: u32,
-    /// One-based ordinal where the final same-variant merge run starts.
-    run_start: usize,
-    /// Repeated nested elements retained by that run.
-    nested_count: usize,
-}
-
-/// Accounts for only the retained final oneof run of an `AnyValue`.
-///
-/// # Errors
-///
-/// Returns an ingest refusal for invalid wire types, excess depth, or capacity limits.
-fn visit_merged_any_value(
-    bodies: MessageBodies<'_>,
-    depth: usize,
-    facts: &mut MetricsWireFacts,
-) -> Result<(), IngestError> {
-    if depth > facts.limits.value_depth {
-        return Err(malformed("OTLP value nesting depth exceeded"));
-    }
-    let selection = select_any_value_bodies(bodies)?;
-    let mut ordinal = 0_usize;
-    bodies.try_for_each(|body| {
-        let mut fields = WireFields::with_group_depth(body, facts.limits.value_depth);
-        while let Some((tag, value)) = fields.next()? {
-            if !(1..=7).contains(&tag) {
-                continue;
-            }
-            ordinal = ordinal
-                .checked_add(1)
-                .ok_or_else(|| malformed("OTLP oneof occurrence overflow"))?;
-            if ordinal < selection.run_start || tag != selection.tag {
-                continue;
-            }
-            match (tag, value) {
-                (1 | 7, WireValue::Bytes(value)) => facts.add_value_bytes(value.len())?,
-                (2 | 3, WireValue::Varint(_)) | (4, WireValue::Fixed64(_)) => {}
-                (5, WireValue::Bytes(array)) => {
-                    let mut values = WireFields::with_group_depth(array, facts.limits.value_depth);
-                    while let Some((value_tag, value)) = values.next()? {
-                        match (value_tag, value) {
-                            (1, WireValue::Bytes(value)) => {
-                                facts.add_decode_bytes(size_of::<AnyValue>())?;
-                                visit_merged_any_value(
-                                    MessageBodies::Single(value),
-                                    depth + 1,
-                                    facts,
-                                )?;
-                            }
-                            (1, _) => return Err(wrong_wire("OTLP value array")),
-                            _ => {}
-                        }
-                    }
-                }
-                (6, WireValue::Bytes(list)) => {
-                    let mut values = WireFields::with_group_depth(list, facts.limits.value_depth);
-                    while let Some((value_tag, value)) = values.next()? {
-                        match (value_tag, value) {
-                            (1, WireValue::Bytes(value)) => visit_attribute(value, depth, facts)?,
-                            (1, _) => return Err(wrong_wire("OTLP key/value list")),
-                            _ => {}
-                        }
-                    }
-                }
-                _ => return Err(wrong_wire("OTLP any value")),
-            }
-        }
-        Ok(())
-    })?;
-    Ok(())
-}
-
-/// Selects the final retained oneof run across merged `AnyValue` bodies.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, wire types, or overflow.
-fn select_any_value_bodies(bodies: MessageBodies<'_>) -> Result<OneofSelection, IngestError> {
-    let mut selection = OneofSelection::default();
-    let mut ordinal = 0_usize;
-    bodies.try_for_each(|body| {
-        let mut fields = WireFields::new(body);
-        while let Some((tag, value)) = fields.next()? {
-            if !(1..=7).contains(&tag) {
-                continue;
-            }
-            validate_any_value_wire(tag, value)?;
-            ordinal = ordinal
-                .checked_add(1)
-                .ok_or_else(|| malformed("OTLP oneof occurrence overflow"))?;
-            if selection.tag != tag || !matches!(tag, 5 | 6) {
-                selection = OneofSelection {
-                    tag,
-                    run_start: ordinal,
-                    nested_count: 0,
-                };
-            }
-            if let WireValue::Bytes(nested) = value
-                && matches!(tag, 5 | 6)
-            {
-                selection.nested_count = selection
-                    .nested_count
-                    .checked_add(repeated_message_count(nested, 1)?)
-                    .ok_or_else(|| malformed("OTLP nested value count overflow"))?;
-            }
-        }
-        Ok(())
-    })?;
-    Ok(selection)
-}
-
 /// Constructs a metrics request using only capacities proven by `plan`.
 ///
 /// # Errors
@@ -849,8 +536,14 @@ fn decode_scope_metrics(bytes: &[u8]) -> Result<ScopeMetrics, IngestError> {
 /// Returns a malformed-request error for invalid framing, UTF-8, or wire types.
 fn decode_metric(bytes: &[u8]) -> Result<Metric, IngestError> {
     let metadata_count = repeated_message_count(bytes, 12)?;
-    let selection = select_message_oneof(bytes, &[5, 7, 9, 10, 11])?;
-    let point_count = selected_nested_count(bytes, selection, 1)?;
+    let selection = select_metric_data_oneof(bytes)?;
+    let mut point_count = 0_usize;
+    try_for_each_retained_metric_data(bytes, selection, MAX_WIRE_GROUP_DEPTH, |_, body| {
+        point_count = point_count
+            .checked_add(repeated_message_count(body, 1)?)
+            .ok_or_else(|| malformed("metric data-point count overflow"))?;
+        Ok(())
+    })?;
     let mut metric = Metric {
         name: decode_last_string(bytes, 1)?,
         description: decode_last_string(bytes, 2)?,
@@ -858,24 +551,22 @@ fn decode_metric(bytes: &[u8]) -> Result<Metric, IngestError> {
         metadata: Vec::with_capacity(metadata_count),
         data: initial_metric_data(selection.tag, point_count),
     };
-    let mut ordinal = 0_usize;
+    try_for_each_retained_metric_data(bytes, selection, MAX_WIRE_GROUP_DEPTH, |_, body| {
+        merge_metric_data(
+            body,
+            metric
+                .data
+                .as_mut()
+                .ok_or_else(|| malformed("selected metric data variant was not initialized"))?,
+        )
+    })?;
     let mut fields = WireFields::new(bytes);
     while let Some((tag, value)) = fields.next()? {
         match (tag, value) {
             (1..=3, WireValue::Bytes(_)) => {}
             (12, WireValue::Bytes(body)) => metric.metadata.push(decode_key_value(body)?),
-            (5 | 7 | 9 | 10 | 11, WireValue::Bytes(body)) => {
-                ordinal += 1;
-                if ordinal >= selection.run_start && tag == selection.tag {
-                    merge_metric_data(
-                        body,
-                        metric.data.as_mut().ok_or_else(|| {
-                            malformed("selected metric data variant was not initialized")
-                        })?,
-                    )?;
-                }
-            }
-            (1 | 2 | 3 | 5 | 7 | 9 | 10 | 11 | 12, _) => {
+            (tag, WireValue::Bytes(_)) if is_metric_data_tag(tag) => {}
+            (tag, _) if matches!(tag, 1..=3 | 12) || is_metric_data_tag(tag) => {
                 return Err(wrong_wire("metric"));
             }
             _ => {}
@@ -1069,7 +760,7 @@ fn decode_merged_buckets(
     bytes: &[u8],
     wanted_tag: u32,
 ) -> Result<Option<exponential_histogram_data_point::Buckets>, IngestError> {
-    let occurrences = message_occurrence_count(bytes, wanted_tag)?;
+    let occurrences = repeated_message_count(bytes, wanted_tag)?;
     if occurrences == 0 {
         return Ok(None);
     }
@@ -1182,268 +873,24 @@ fn decode_exemplar(bytes: &[u8]) -> Result<Exemplar, IngestError> {
     Ok(exemplar)
 }
 
-/// Merges every occurrence of one optional resource message.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, UTF-8, or wire types.
-fn decode_merged_resource(bytes: &[u8], wanted_tag: u32) -> Result<Option<Resource>, IngestError> {
-    let occurrences = message_occurrence_count(bytes, wanted_tag)?;
-    if occurrences == 0 {
-        return Ok(None);
-    }
-    let attribute_count = repeated_count_across_messages(bytes, wanted_tag, 1)?;
-    let entity_count = repeated_count_across_messages(bytes, wanted_tag, 3)?;
-    let mut resource = Resource {
-        attributes: Vec::with_capacity(attribute_count),
-        entity_refs: Vec::with_capacity(entity_count),
-        ..Resource::default()
-    };
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, value)) = fields.next()? {
-        if tag != wanted_tag {
-            continue;
-        }
-        let WireValue::Bytes(body) = value else {
-            return Err(wrong_wire("metrics resource"));
-        };
-        let mut resource_fields = WireFields::new(body);
-        while let Some((resource_tag, resource_value)) = resource_fields.next()? {
-            match (resource_tag, resource_value) {
-                (1, WireValue::Bytes(attribute)) => {
-                    resource.attributes.push(decode_key_value(attribute)?);
-                }
-                (2, WireValue::Varint(value)) => {
-                    resource.dropped_attributes_count = protobuf_u32(value);
-                }
-                (3, WireValue::Bytes(entity)) => {
-                    resource.entity_refs.push(decode_entity_ref(entity)?);
-                }
-                (1..=3, _) => return Err(wrong_wire("metrics resource")),
-                _ => {}
-            }
-        }
-    }
-    Ok(Some(resource))
+/// Returns whether `tag` is one of the five OTLP metric aggregation oneof tags
+/// (`gauge`, `sum`, `histogram`, `exponential_histogram`, `summary`).
+const fn is_metric_data_tag(tag: u32) -> bool {
+    matches!(tag, 5 | 7 | 9 | 10 | 11)
 }
 
-/// Constructs one entity reference with exact string capacities.
+/// Selects the final same-tag run of a metric aggregation oneof.
 ///
 /// # Errors
 ///
-/// Returns a malformed-request error for invalid framing, UTF-8, or wire types.
-fn decode_entity_ref(bytes: &[u8]) -> Result<EntityRef, IngestError> {
-    let mut entity = EntityRef {
-        schema_url: decode_last_string(bytes, 1)?,
-        r#type: decode_last_string(bytes, 2)?,
-        id_keys: Vec::with_capacity(repeated_message_count(bytes, 3)?),
-        description_keys: Vec::with_capacity(repeated_message_count(bytes, 4)?),
-    };
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, value)) = fields.next()? {
-        match (tag, value) {
-            (1 | 2, WireValue::Bytes(_)) => {}
-            (3, WireValue::Bytes(value)) => entity.id_keys.push(fixed_string(value)?),
-            (4, WireValue::Bytes(value)) => entity.description_keys.push(fixed_string(value)?),
-            (1..=4, _) => return Err(wrong_wire("entity reference")),
-            _ => {}
-        }
-    }
-    Ok(entity)
-}
-
-/// Merges every occurrence of one optional instrumentation scope.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, UTF-8, or wire types.
-fn decode_merged_scope(
-    bytes: &[u8],
-    wanted_tag: u32,
-) -> Result<Option<InstrumentationScope>, IngestError> {
-    let occurrences = message_occurrence_count(bytes, wanted_tag)?;
-    if occurrences == 0 {
-        return Ok(None);
-    }
-    let attribute_count = repeated_count_across_messages(bytes, wanted_tag, 3)?;
-    let mut scope = InstrumentationScope {
-        name: decode_last_string_across_messages(bytes, wanted_tag, 1)?,
-        version: decode_last_string_across_messages(bytes, wanted_tag, 2)?,
-        attributes: Vec::with_capacity(attribute_count),
-        ..InstrumentationScope::default()
-    };
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, value)) = fields.next()? {
-        if tag != wanted_tag {
-            continue;
-        }
-        let WireValue::Bytes(body) = value else {
-            return Err(wrong_wire("instrumentation scope"));
-        };
-        let mut scope_fields = WireFields::new(body);
-        while let Some((scope_tag, scope_value)) = scope_fields.next()? {
-            match (scope_tag, scope_value) {
-                (1 | 2, WireValue::Bytes(_)) => {}
-                (3, WireValue::Bytes(attribute)) => {
-                    scope.attributes.push(decode_key_value(attribute)?);
-                }
-                (4, WireValue::Varint(value)) => {
-                    scope.dropped_attributes_count = protobuf_u32(value);
-                }
-                (1..=4, _) => return Err(wrong_wire("instrumentation scope")),
-                _ => {}
-            }
-        }
-    }
-    Ok(Some(scope))
-}
-
-/// Constructs one key/value entry and its merged recursive value.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, UTF-8, or wire types.
-fn decode_key_value(bytes: &[u8]) -> Result<KeyValue, IngestError> {
-    let key = decode_last_string(bytes, 1)?;
-    let value = decode_merged_any_value(bytes, 2)?;
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, wire_value)) = fields.next()? {
-        match (tag, wire_value) {
-            (1 | 2, WireValue::Bytes(_)) => {}
-            (1 | 2, _) => return Err(wrong_wire("key/value")),
-            _ => {}
-        }
-    }
-    Ok(KeyValue { key, value })
-}
-
-/// Constructs one ordinary recursive `AnyValue`.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, UTF-8, or wire types.
-fn decode_any_value(bytes: &[u8]) -> Result<AnyValue, IngestError> {
-    decode_any_value_bodies(MessageBodies::Single(bytes))
-}
-
-/// Merges every occurrence of one singular `AnyValue` field.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, UTF-8, or wire types.
-fn decode_merged_any_value(bytes: &[u8], wanted_tag: u32) -> Result<Option<AnyValue>, IngestError> {
-    let bodies = MessageBodies::Repeated {
-        parent: bytes,
-        tag: wanted_tag,
-    };
-    if bodies.try_for_each(|_| Ok(()))? == 0 {
-        return Ok(None);
-    }
-    decode_any_value_bodies(bodies).map(Some)
-}
-
-/// Constructs the final retained oneof run across merged `AnyValue` bodies.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, UTF-8, or wire types.
-fn decode_any_value_bodies(bodies: MessageBodies<'_>) -> Result<AnyValue, IngestError> {
-    let selection = select_any_value_bodies(bodies)?;
-    let mut value = match selection.tag {
-        5 => Some(any_value::Value::ArrayValue(ArrayValue {
-            values: Vec::with_capacity(selection.nested_count),
-        })),
-        6 => Some(any_value::Value::KvlistValue(KeyValueList {
-            values: Vec::with_capacity(selection.nested_count),
-        })),
-        _ => None,
-    };
-    let mut ordinal = 0_usize;
-    bodies.try_for_each(|body| {
-        let mut fields = WireFields::new(body);
-        while let Some((tag, wire_value)) = fields.next()? {
-            if !(1..=7).contains(&tag) {
-                continue;
-            }
-            ordinal += 1;
-            if ordinal < selection.run_start || tag != selection.tag {
-                continue;
-            }
-            value = match (tag, wire_value, value.take()) {
-                (1, WireValue::Bytes(bytes), _) => {
-                    Some(any_value::Value::StringValue(fixed_string(bytes)?))
-                }
-                (2, WireValue::Varint(value), _) => Some(any_value::Value::BoolValue(value != 0)),
-                (3, WireValue::Varint(value), _) => {
-                    Some(any_value::Value::IntValue(protobuf_i64(value)))
-                }
-                (4, WireValue::Fixed64(value), _) => {
-                    Some(any_value::Value::DoubleValue(f64::from_bits(value)))
-                }
-                (5, WireValue::Bytes(bytes), Some(any_value::Value::ArrayValue(mut array))) => {
-                    merge_array_value(bytes, &mut array)?;
-                    Some(any_value::Value::ArrayValue(array))
-                }
-                (6, WireValue::Bytes(bytes), Some(any_value::Value::KvlistValue(mut list))) => {
-                    merge_key_value_list(bytes, &mut list)?;
-                    Some(any_value::Value::KvlistValue(list))
-                }
-                (7, WireValue::Bytes(bytes), _) => {
-                    Some(any_value::Value::BytesValue(fixed_bytes(bytes)))
-                }
-                _ => return Err(wrong_wire("OTLP any value")),
-            };
-        }
-        Ok(())
-    })?;
-    Ok(AnyValue { value })
-}
-
-/// Appends one encoded array body into its fixed-capacity destination.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing or wire types.
-fn merge_array_value(bytes: &[u8], array: &mut ArrayValue) -> Result<(), IngestError> {
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, value)) = fields.next()? {
-        match (tag, value) {
-            (1, WireValue::Bytes(body)) => array.values.push(decode_any_value(body)?),
-            (1, _) => return Err(wrong_wire("OTLP value array")),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Appends one encoded key/value-list body into its fixed-capacity destination.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing or wire types.
-fn merge_key_value_list(bytes: &[u8], list: &mut KeyValueList) -> Result<(), IngestError> {
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, value)) = fields.next()? {
-        match (tag, value) {
-            (1, WireValue::Bytes(body)) => list.values.push(decode_key_value(body)?),
-            (1, _) => return Err(wrong_wire("OTLP key/value list")),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Selects the final same-tag run of a message-valued oneof.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for a known tag with the wrong wire type.
-fn select_message_oneof(bytes: &[u8], tags: &[u32]) -> Result<OneofSelection, IngestError> {
-    let mut selection = OneofSelection::default();
+/// Returns a malformed-request error for a known tag with the wrong wire type
+/// or ordinal overflow.
+fn select_metric_data_oneof(bytes: &[u8]) -> Result<AnyValueSelection, IngestError> {
+    let mut selection = AnyValueSelection::default();
     let mut ordinal = 0_usize;
     let mut fields = WireFields::new(bytes);
     while let Some((tag, value)) = fields.next()? {
-        if !tags.contains(&tag) {
+        if !is_metric_data_tag(tag) {
             continue;
         }
         if !matches!(value, WireValue::Bytes(_)) {
@@ -1453,7 +900,7 @@ fn select_message_oneof(bytes: &[u8], tags: &[u32]) -> Result<OneofSelection, In
             .checked_add(1)
             .ok_or_else(|| malformed("message oneof occurrence overflow"))?;
         if selection.tag != tag {
-            selection = OneofSelection {
+            selection = AnyValueSelection {
                 tag,
                 run_start: ordinal,
                 nested_count: 0,
@@ -1463,133 +910,35 @@ fn select_message_oneof(bytes: &[u8], tags: &[u32]) -> Result<OneofSelection, In
     Ok(selection)
 }
 
-/// Counts one nested repeated message across the selected oneof run.
+/// Visits every retained occurrence in the selected metric aggregation oneof run.
 ///
 /// # Errors
 ///
-/// Returns a malformed-request error for invalid framing or count overflow.
-fn selected_nested_count(
+/// Returns a malformed-request error for invalid framing, wrong wire types,
+/// ordinal overflow, or propagates any error returned by `visitor`.
+fn try_for_each_retained_metric_data(
     bytes: &[u8],
-    selection: OneofSelection,
-    nested_tag: u32,
-) -> Result<usize, IngestError> {
-    let mut count = 0_usize;
+    selection: AnyValueSelection,
+    group_depth_limit: usize,
+    mut visitor: impl FnMut(u32, &[u8]) -> Result<(), IngestError>,
+) -> Result<(), IngestError> {
     let mut ordinal = 0_usize;
-    let mut fields = WireFields::new(bytes);
+    let mut fields = WireFields::with_group_depth(bytes, group_depth_limit);
     while let Some((tag, value)) = fields.next()? {
-        if !matches!(tag, 5 | 7 | 9 | 10 | 11) {
+        if !is_metric_data_tag(tag) {
             continue;
         }
-        ordinal += 1;
+        ordinal = ordinal
+            .checked_add(1)
+            .ok_or_else(|| malformed("metric data occurrence overflow"))?;
         let WireValue::Bytes(body) = value else {
             return Err(wrong_wire("metric data"));
         };
         if ordinal >= selection.run_start && tag == selection.tag {
-            count = count
-                .checked_add(repeated_message_count(body, nested_tag)?)
-                .ok_or_else(|| malformed("metric data-point count overflow"))?;
+            visitor(tag, body)?;
         }
     }
-    Ok(count)
-}
-
-/// Counts occurrences of one length-delimited field.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, wire type, or overflow.
-fn repeated_message_count(bytes: &[u8], wanted_tag: u32) -> Result<usize, IngestError> {
-    let mut count = 0_usize;
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, value)) = fields.next()? {
-        if tag == wanted_tag {
-            if !matches!(value, WireValue::Bytes(_)) {
-                return Err(wrong_wire("repeated length-delimited field"));
-            }
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| malformed("repeated-field count overflow"))?;
-        }
-    }
-    Ok(count)
-}
-
-/// Counts occurrences of one singular message field.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing or wire type.
-fn message_occurrence_count(bytes: &[u8], wanted_tag: u32) -> Result<usize, IngestError> {
-    repeated_message_count(bytes, wanted_tag)
-}
-
-/// Counts a repeated child across all occurrences of a singular parent message.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, wire types, or overflow.
-fn repeated_count_across_messages(
-    bytes: &[u8],
-    parent_tag: u32,
-    child_tag: u32,
-) -> Result<usize, IngestError> {
-    let mut count = 0_usize;
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, value)) = fields.next()? {
-        if tag == parent_tag {
-            let WireValue::Bytes(body) = value else {
-                return Err(wrong_wire("optional message"));
-            };
-            count = count
-                .checked_add(repeated_message_count(body, child_tag)?)
-                .ok_or_else(|| malformed("nested repeated-field count overflow"))?;
-        }
-    }
-    Ok(count)
-}
-
-/// Returns the last retained length-delimited occurrence of one field.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing or wire type.
-fn last_bytes_field(bytes: &[u8], wanted_tag: u32) -> Result<Option<&[u8]>, IngestError> {
-    let mut retained = None;
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, value)) = fields.next()? {
-        if tag == wanted_tag {
-            let WireValue::Bytes(value) = value else {
-                return Err(wrong_wire("singular length-delimited field"));
-            };
-            retained = Some(value);
-        }
-    }
-    Ok(retained)
-}
-
-/// Returns the last child bytes across merged parent message occurrences.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid parent/child framing or wire types.
-fn last_bytes_across_messages(
-    bytes: &[u8],
-    parent_tag: u32,
-    child_tag: u32,
-) -> Result<Option<&[u8]>, IngestError> {
-    let mut retained = None;
-    let mut fields = WireFields::new(bytes);
-    while let Some((tag, value)) = fields.next()? {
-        if tag == parent_tag {
-            let WireValue::Bytes(body) = value else {
-                return Err(wrong_wire("optional message"));
-            };
-            if let Some(value) = last_bytes_field(body, child_tag)? {
-                retained = Some(value);
-            }
-        }
-    }
-    Ok(retained)
+    Ok(())
 }
 
 /// Decodes the final singular string into exact-capacity backing.
@@ -1599,22 +948,6 @@ fn last_bytes_across_messages(
 /// Returns a malformed-request error for invalid framing, wire type, or UTF-8.
 fn decode_last_string(bytes: &[u8], tag: u32) -> Result<String, IngestError> {
     last_bytes_field(bytes, tag)?
-        .map(fixed_string)
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
-/// Decodes the final child string across merged parent message occurrences.
-///
-/// # Errors
-///
-/// Returns a malformed-request error for invalid framing, wire type, or UTF-8.
-fn decode_last_string_across_messages(
-    bytes: &[u8],
-    parent_tag: u32,
-    child_tag: u32,
-) -> Result<String, IngestError> {
-    last_bytes_across_messages(bytes, parent_tag, child_tag)?
         .map(fixed_string)
         .transpose()
         .map(Option::unwrap_or_default)
@@ -1770,7 +1103,16 @@ fn decode_zigzag_i32(value: u64) -> i32 {
 mod tests {
     use super::*;
     use crate::otlp_decode::MAX_WIRE_GROUP_DEPTH;
-    use vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS;
+    use crate::otlp_decode::tests::{
+        assert_fixed_attributes as assert_attributes_exact, assert_fixed_resource,
+        assert_fixed_scope, push_raw_message_field as push_bytes_field, push_varint,
+    };
+    use crate::otlp_metrics_json::metrics_capacity as decoded_capacity;
+    use bifrost_oracle::limits::OTLP_WIRE_LIMITS;
+    use wyrd_tonic::otlp::common::v1::{
+        AnyValue, ArrayValue, EntityRef, InstrumentationScope, KeyValue, KeyValueList, any_value,
+    };
+    use wyrd_tonic::otlp::resource::v1::Resource;
     use wyrd_tonic::prost::Message;
 
     /// Creates one recursive attribute used across all metric shapes.
@@ -1952,21 +1294,7 @@ mod tests {
                 resource_group.scope_metrics.capacity()
             );
             if let Some(resource) = &resource_group.resource {
-                assert_attributes_exact(&resource.attributes);
-                assert_eq!(resource.attributes.len(), resource.attributes.capacity());
-                assert_eq!(resource.entity_refs.len(), resource.entity_refs.capacity());
-                for entity in &resource.entity_refs {
-                    assert_eq!(entity.schema_url.len(), entity.schema_url.capacity());
-                    assert_eq!(entity.r#type.len(), entity.r#type.capacity());
-                    assert_eq!(entity.id_keys.len(), entity.id_keys.capacity());
-                    assert_eq!(
-                        entity.description_keys.len(),
-                        entity.description_keys.capacity()
-                    );
-                    for value in entity.id_keys.iter().chain(&entity.description_keys) {
-                        assert_eq!(value.len(), value.capacity());
-                    }
-                }
+                assert_fixed_resource(resource);
             }
             for scope_group in &resource_group.scope_metrics {
                 assert_eq!(
@@ -1975,10 +1303,7 @@ mod tests {
                 );
                 assert_eq!(scope_group.metrics.len(), scope_group.metrics.capacity());
                 if let Some(scope) = &scope_group.scope {
-                    assert_eq!(scope.name.len(), scope.name.capacity());
-                    assert_eq!(scope.version.len(), scope.version.capacity());
-                    assert_eq!(scope.attributes.len(), scope.attributes.capacity());
-                    assert_attributes_exact(&scope.attributes);
+                    assert_fixed_scope(scope);
                 }
                 for metric in &scope_group.metrics {
                     assert_eq!(metric.name.len(), metric.name.capacity());
@@ -1989,43 +1314,6 @@ mod tests {
                     assert_metric_data_exact(metric.data.as_ref());
                 }
             }
-        }
-    }
-
-    /// Asserts exact storage recursively for attributes and `AnyValue` trees.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a key or nested collection retains spare capacity.
-    fn assert_attributes_exact(attributes: &[KeyValue]) {
-        for attribute in attributes {
-            assert_eq!(attribute.key.len(), attribute.key.capacity());
-            if let Some(value) = &attribute.value {
-                assert_any_value_exact(value);
-            }
-        }
-    }
-
-    /// Asserts exact storage recursively for one `AnyValue`.
-    ///
-    /// # Panics
-    ///
-    /// Panics when any nested value retains spare capacity.
-    fn assert_any_value_exact(value: &AnyValue) {
-        match value.value.as_ref() {
-            Some(any_value::Value::StringValue(value)) => assert_eq!(value.len(), value.capacity()),
-            Some(any_value::Value::BytesValue(value)) => assert_eq!(value.len(), value.capacity()),
-            Some(any_value::Value::ArrayValue(array)) => {
-                assert_eq!(array.values.len(), array.values.capacity());
-                for value in &array.values {
-                    assert_any_value_exact(value);
-                }
-            }
-            Some(any_value::Value::KvlistValue(list)) => {
-                assert_eq!(list.values.len(), list.values.capacity());
-                assert_attributes_exact(&list.values);
-            }
-            _ => {}
         }
     }
 
@@ -2132,208 +1420,6 @@ mod tests {
             assert_eq!(exemplar.span_id.len(), exemplar.span_id.capacity());
             assert_eq!(exemplar.trace_id.len(), exemplar.trace_id.capacity());
         }
-    }
-
-    /// Computes exact live allocation beneath one decoded metrics request.
-    fn decoded_capacity(request: &ExportMetricsServiceRequest) -> usize {
-        size_of::<ExportMetricsServiceRequest>()
-            + request.resource_metrics.capacity() * size_of::<ResourceMetrics>()
-            + request
-                .resource_metrics
-                .iter()
-                .map(resource_group_capacity)
-                .sum::<usize>()
-    }
-
-    /// Computes owned allocation beneath one resource group.
-    fn resource_group_capacity(group: &ResourceMetrics) -> usize {
-        group.schema_url.capacity()
-            + group.scope_metrics.capacity() * size_of::<ScopeMetrics>()
-            + group.resource.as_ref().map_or(0, resource_capacity)
-            + group
-                .scope_metrics
-                .iter()
-                .map(scope_group_capacity)
-                .sum::<usize>()
-    }
-
-    /// Computes owned allocation beneath one resource.
-    fn resource_capacity(resource: &Resource) -> usize {
-        attributes_capacity(&resource.attributes, resource.attributes.capacity())
-            + resource.entity_refs.capacity() * size_of::<EntityRef>()
-            + resource
-                .entity_refs
-                .iter()
-                .map(|entity| {
-                    entity.schema_url.capacity()
-                        + entity.r#type.capacity()
-                        + entity.id_keys.capacity() * size_of::<String>()
-                        + entity.id_keys.iter().map(String::capacity).sum::<usize>()
-                        + entity.description_keys.capacity() * size_of::<String>()
-                        + entity
-                            .description_keys
-                            .iter()
-                            .map(String::capacity)
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
-    }
-
-    /// Computes owned allocation beneath one scope group.
-    fn scope_group_capacity(group: &ScopeMetrics) -> usize {
-        group.schema_url.capacity()
-            + group.metrics.capacity() * size_of::<Metric>()
-            + group.scope.as_ref().map_or(0, |scope| {
-                scope.name.capacity()
-                    + scope.version.capacity()
-                    + attributes_capacity(&scope.attributes, scope.attributes.capacity())
-            })
-            + group.metrics.iter().map(metric_capacity).sum::<usize>()
-    }
-
-    /// Computes owned allocation beneath one metric.
-    fn metric_capacity(metric: &Metric) -> usize {
-        metric.name.capacity()
-            + metric.description.capacity()
-            + metric.unit.capacity()
-            + attributes_capacity(&metric.metadata, metric.metadata.capacity())
-            + match metric.data.as_ref() {
-                Some(metric::Data::Gauge(value)) => {
-                    number_points_capacity(&value.data_points, value.data_points.capacity())
-                }
-                Some(metric::Data::Sum(value)) => {
-                    number_points_capacity(&value.data_points, value.data_points.capacity())
-                }
-                Some(metric::Data::Histogram(value)) => {
-                    value.data_points.capacity() * size_of::<HistogramDataPoint>()
-                        + value
-                            .data_points
-                            .iter()
-                            .map(|point| {
-                                attributes_capacity(&point.attributes, point.attributes.capacity())
-                                    + exemplars_capacity(
-                                        &point.exemplars,
-                                        point.exemplars.capacity(),
-                                    )
-                                    + point.bucket_counts.capacity() * size_of::<u64>()
-                                    + point.explicit_bounds.capacity() * size_of::<f64>()
-                            })
-                            .sum::<usize>()
-                }
-                Some(metric::Data::ExponentialHistogram(value)) => {
-                    value.data_points.capacity() * size_of::<ExponentialHistogramDataPoint>()
-                        + value
-                            .data_points
-                            .iter()
-                            .map(|point| {
-                                attributes_capacity(&point.attributes, point.attributes.capacity())
-                                    + exemplars_capacity(
-                                        &point.exemplars,
-                                        point.exemplars.capacity(),
-                                    )
-                                    + point.positive.as_ref().map_or(0, |b| {
-                                        b.bucket_counts.capacity() * size_of::<u64>()
-                                    })
-                                    + point.negative.as_ref().map_or(0, |b| {
-                                        b.bucket_counts.capacity() * size_of::<u64>()
-                                    })
-                            })
-                            .sum::<usize>()
-                }
-                Some(metric::Data::Summary(value)) => {
-                    value.data_points.capacity() * size_of::<SummaryDataPoint>()
-                        + value
-                            .data_points
-                            .iter()
-                            .map(|point| {
-                                attributes_capacity(&point.attributes, point.attributes.capacity())
-                                    + point.quantile_values.capacity()
-                                        * size_of::<summary_data_point::ValueAtQuantile>()
-                            })
-                            .sum::<usize>()
-                }
-                None => 0,
-            }
-    }
-
-    /// Computes allocation beneath a vector of number points.
-    fn number_points_capacity(points: &[NumberDataPoint], capacity: usize) -> usize {
-        capacity * size_of::<NumberDataPoint>()
-            + points
-                .iter()
-                .map(|point| {
-                    attributes_capacity(&point.attributes, point.attributes.capacity())
-                        + exemplars_capacity(&point.exemplars, point.exemplars.capacity())
-                })
-                .sum::<usize>()
-    }
-
-    /// Computes allocation beneath a vector of exemplars.
-    fn exemplars_capacity(exemplars: &[Exemplar], capacity: usize) -> usize {
-        capacity * size_of::<Exemplar>()
-            + exemplars
-                .iter()
-                .map(|value| {
-                    attributes_capacity(
-                        &value.filtered_attributes,
-                        value.filtered_attributes.capacity(),
-                    ) + value.span_id.capacity()
-                        + value.trace_id.capacity()
-                })
-                .sum::<usize>()
-    }
-
-    /// Computes allocation beneath a vector of key/value entries.
-    fn attributes_capacity(attributes: &[KeyValue], capacity: usize) -> usize {
-        capacity * size_of::<KeyValue>()
-            + attributes
-                .iter()
-                .map(|attribute| {
-                    attribute.key.capacity()
-                        + attribute.value.as_ref().map_or(0, any_value_capacity)
-                })
-                .sum::<usize>()
-    }
-
-    /// Computes recursive backing allocation beneath one `AnyValue`.
-    fn any_value_capacity(value: &AnyValue) -> usize {
-        match value.value.as_ref() {
-            Some(any_value::Value::StringValue(value)) => value.capacity(),
-            Some(any_value::Value::BytesValue(value)) => value.capacity(),
-            Some(any_value::Value::ArrayValue(array)) => {
-                array.values.capacity() * size_of::<AnyValue>()
-                    + array.values.iter().map(any_value_capacity).sum::<usize>()
-            }
-            Some(any_value::Value::KvlistValue(list)) => {
-                attributes_capacity(&list.values, list.values.capacity())
-            }
-            _ => 0,
-        }
-    }
-
-    /// Appends one protobuf varint to a raw test buffer.
-    fn push_varint(bytes: &mut Vec<u8>, mut value: u64) {
-        loop {
-            let mut byte = value.to_le_bytes()[0] & 0x7f;
-            value >>= 7;
-            if value != 0 {
-                byte |= 0x80;
-            }
-            bytes.push(byte);
-            if value == 0 {
-                break;
-            }
-        }
-    }
-
-    /// Appends one length-delimited field to a raw test buffer.
-    fn push_bytes_field(bytes: &mut Vec<u8>, tag: u32, value: &[u8]) {
-        push_varint(bytes, u64::from(tag) << 3 | 2);
-        push_varint(
-            bytes,
-            u64::try_from(value.len()).expect("test payload length fits u64"),
-        );
-        bytes.extend_from_slice(value);
     }
 
     /// Verifies round-trip parity, exact capacities, and exact admitted bytes.

@@ -41,12 +41,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use arrow::array::{Array, AsArray, Float64Array, Int64Array, RecordBatch};
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, SecondsFormat, Utc};
 use datafusion::sql::sqlparser::ast::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_drift::psi::BinType;
 use vala_drift::{
     DriftReport, DriftScoreError, FITTED_FORMAT, FittedBaseline, PsiBaseline, SpcBaseline,
@@ -1073,13 +1073,13 @@ mod tests {
         Float64Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
     };
     use arrow::datatypes::{DataType, Field, Schema};
+    use bifrost_oracle::tables::builtin_table;
     use chrono::{TimeZone as _, Utc};
     use datafusion::catalog::{
         CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider,
     };
     use datafusion::datasource::MemTable;
     use datafusion::prelude::SessionContext;
-    use vala_bifrost_redux::tables::builtin_table;
 
     use super::*;
 

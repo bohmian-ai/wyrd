@@ -10,13 +10,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use bifrost_oracle::resources::ScribeWorkerOverrides;
+use bifrost_oracle::scribe::geometry::{ScribeGeometry, ScribeGeometryError};
 use chrono::{TimeDelta, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use url::Url;
-use vala_bifrost_redux::resources::ScribeWorkerOverrides;
-use vala_bifrost_redux::scribe::geometry::{ScribeGeometry, ScribeGeometryError};
 use wyrd_auth_oidc::{AddressPolicy, ScreenedHttp};
 use wyrd_gateway::{CredentialAssignment, CredentialResolver, VaultBackend};
 use wyrd_kms::{KmsConfig, KmsError};
@@ -325,7 +325,7 @@ impl ServerTarget {
 /// Forge worker capacity and operational tuning for the current process role.
 ///
 /// Every field is optional and defaults to the
-/// value compiled into `vala_bifrost_redux::forge::ForgeConfig::default()` (or,
+/// value compiled into `bifrost_oracle::forge::ForgeConfig::default()` (or,
 /// for `maintenance_interval_secs`, the boot maintenance-interval default). A
 /// `[forge]` section that sets nothing therefore reproduces today's compiled
 /// behavior byte-for-byte; the resolved values are assembled and validated once
@@ -384,7 +384,7 @@ impl ForgeRuntimeConfig {
     #[must_use]
     pub fn snapshot_retention(&self) -> Duration {
         self.snapshot_retention_secs.map_or_else(
-            || vala_bifrost_redux::forge::ForgeConfig::default().snapshot_retention,
+            || bifrost_oracle::forge::ForgeConfig::default().snapshot_retention,
             Duration::from_secs,
         )
     }
@@ -420,7 +420,7 @@ pub struct ServeConfig {
 pub struct ScribeRuntimeConfig {
     /// Tokio coordination worker count; unset derives it from effective CPU
     /// through
-    /// [`vala_bifrost_redux::resources::ScribeWorkers::resolve`].
+    /// [`bifrost_oracle::resources::ScribeWorkers::resolve`].
     #[serde(default)]
     pub coordination_threads: Option<usize>,
     /// Ingress CPU worker count; unset derives it from effective CPU.
@@ -1284,12 +1284,12 @@ impl BifrostRuntimeConfig {
     #[must_use]
     pub fn resource_policy(
         &self,
-        roles: std::collections::BTreeSet<vala_bifrost_redux::resources::BifrostRole>,
+        roles: std::collections::BTreeSet<bifrost_oracle::resources::BifrostRole>,
         scratch_root: Option<PathBuf>,
-        volume_roots: Option<vala_bifrost_redux::resources::BifrostVolumeRoots>,
-    ) -> vala_bifrost_redux::resources::BifrostResourcePolicy {
+        volume_roots: Option<bifrost_oracle::resources::BifrostVolumeRoots>,
+    ) -> bifrost_oracle::resources::BifrostResourcePolicy {
         let resources = &self.resources;
-        vala_bifrost_redux::resources::BifrostResourcePolicy {
+        bifrost_oracle::resources::BifrostResourcePolicy {
             roles,
             process_memory_limit_bytes: resources.process_memory_limit_bytes,
             server_memory_min_bytes: resources.server_memory_min_bytes,
@@ -1507,8 +1507,8 @@ impl BifrostStorageIoConfig {
     /// lives with the owner that enforces it, and this is the single conversion
     /// between them.
     #[must_use]
-    pub const fn to_storage_config(self) -> vala_bifrost_redux::storage::BifrostStorageConfig {
-        vala_bifrost_redux::storage::BifrostStorageConfig {
+    pub const fn to_storage_config(self) -> bifrost_oracle::storage::BifrostStorageConfig {
+        bifrost_oracle::storage::BifrostStorageConfig {
             request_timeout_ms: self.request_timeout_ms,
             max_retries: self.max_retries,
             max_retry_elapsed_ms: self.max_retry_elapsed_ms,
@@ -1576,7 +1576,7 @@ fn default_scribe_wal_io_threads() -> usize {
 
 /// Returns the default for [`ScribeRuntimeConfig::ingest_request_bytes`].
 fn default_ingest_request_bytes() -> usize {
-    vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
+    bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
 }
 
 /// Returns the default for [`ScribeRuntimeConfig::outbox_capacity`].
@@ -1594,22 +1594,22 @@ const SCRIBE_MEGABYTE: u64 = 1024 * 1024;
 
 /// Returns the default for [`ScribeRuntimeConfig::shard_count`].
 fn default_scribe_shard_count() -> usize {
-    vala_bifrost_redux::scribe::geometry::DEFAULT_SHARD_COUNT
+    bifrost_oracle::scribe::geometry::DEFAULT_SHARD_COUNT
 }
 
 /// Returns the default for [`ScribeRuntimeConfig::max_file_retention_time`].
 fn default_scribe_max_file_retention_time() -> u64 {
-    vala_bifrost_redux::scribe::geometry::DEFAULT_GENERATION_MAX_AGE.as_secs()
+    bifrost_oracle::scribe::geometry::DEFAULT_GENERATION_MAX_AGE.as_secs()
 }
 
 /// Returns the immutable V1 event-day hard maximum.
 fn default_ingest_time_partitions() -> usize {
-    vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS.time_partitions
+    bifrost_oracle::limits::OTLP_WIRE_LIMITS.time_partitions
 }
 
 /// Returns the immutable V1 WAL-workspace hard maximum.
 fn default_ingest_wal_workspace_bytes() -> usize {
-    vala_bifrost_redux::gate::limits::BIFROST_WAL_WORKSPACE_LIMIT_BYTES
+    bifrost_oracle::limits::BIFROST_WAL_WORKSPACE_LIMIT_BYTES
 }
 
 impl Default for ScribeRuntimeConfig {
@@ -1739,7 +1739,7 @@ impl ScribeRuntimeConfig {
         }
         if self
             .ingest_request_bytes
-            .checked_mul(vala_bifrost_redux::gate::limits::BIFROST_INGEST_EXPANSION_FACTOR)
+            .checked_mul(bifrost_oracle::limits::BIFROST_INGEST_EXPANSION_FACTOR)
             .is_none()
         {
             return Err(
@@ -1803,7 +1803,7 @@ impl ScribeRuntimeConfig {
         forge_target_file_size_bytes: u64,
         bifrost_cap_bytes: u64,
     ) -> Result<ScribeGeometry, ScribeGeometryError> {
-        use vala_bifrost_redux::scribe::geometry::{
+        use bifrost_oracle::scribe::geometry::{
             DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES, WAL_RETAINED_SEGMENTS,
         };
         let memtable_bytes = self.max_file_size_in_memory.map_or_else(
@@ -1832,12 +1832,12 @@ impl ScribeRuntimeConfig {
     /// expanded-data ceiling is derived from it, and the OTLP value depth is a
     /// fixed structural rule rather than an operator setting.
     #[must_use]
-    pub fn ingest_limits(&self) -> vala_bifrost_redux::gate::limits::IngestLimits {
-        vala_bifrost_redux::gate::limits::IngestLimits {
+    pub fn ingest_limits(&self) -> bifrost_oracle::limits::IngestLimits {
+        bifrost_oracle::limits::IngestLimits {
             max_frame_bytes: self.ingest_request_bytes,
-            otlp: vala_bifrost_redux::gate::limits::OtlpWireLimits {
+            otlp: bifrost_oracle::limits::OtlpWireLimits {
                 request_bytes: self.ingest_request_bytes,
-                value_depth: vala_bifrost_redux::gate::limits::BIFROST_OTLP_VALUE_DEPTH_LIMIT,
+                value_depth: bifrost_oracle::limits::BIFROST_OTLP_VALUE_DEPTH_LIMIT,
                 time_partitions: self.ingest_time_partitions,
             },
             wal_workspace_bytes: self.ingest_wal_workspace_bytes,
@@ -4189,7 +4189,7 @@ impl WyrdServerConfig {
                 });
             }
             let forge_target = self.forge.target_file_size_bytes.unwrap_or(
-                vala_bifrost_redux::forge::ForgeConfig::default().default_target_file_size_bytes,
+                bifrost_oracle::forge::ForgeConfig::default().default_target_file_size_bytes,
             );
             self.bifrost
                 .scribe
@@ -4669,7 +4669,7 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     use super::*;
-    use vala_bifrost_redux::resources::{
+    use bifrost_oracle::resources::{
         ORACLE_PARTITION_WORKING_MEMORY_BYTES, ResourcePlan, ScribeWorkers, oracle_worker_slots,
     };
 
@@ -4942,7 +4942,7 @@ maintenance_interval_secs = 45
     /// accepted, or a removed setting is still honoured.
     #[test]
     fn server_memory_minimum_rejects_impossible_plan() {
-        use vala_bifrost_redux::resources::{
+        use bifrost_oracle::resources::{
             BifrostResourceError, BifrostRole, BifrostRuntimeResources, ResourceSource,
             SystemResourceSnapshot,
         };
@@ -5907,7 +5907,7 @@ minimum_slots = 2
         );
         assert_eq!(
             cfg.ingest_request_bytes,
-            vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
+            bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
         );
         assert_eq!(cfg.shard_count, 1);
         assert_eq!(cfg.max_file_size_on_disk, None);
@@ -5917,7 +5917,7 @@ minimum_slots = 2
         assert_eq!(cfg.seal_key_max_age_secs, None);
         assert_eq!(
             cfg.ingest_limits(),
-            vala_bifrost_redux::gate::limits::IngestLimits::default()
+            bifrost_oracle::limits::IngestLimits::default()
         );
         cfg.validate().expect("resolved defaults must validate");
     }
@@ -6029,7 +6029,7 @@ minimum_slots = 2
     /// replaced, or an invalid count is accepted.
     #[test]
     fn scribe_worker_resolution_preserves_explicit_settings() {
-        use vala_bifrost_redux::resources::{
+        use bifrost_oracle::resources::{
             BifrostRole, BifrostRuntimeResources, ResourceSource, SystemResourceSnapshot,
         };
         const GIB: usize = 1024 * 1024 * 1024;
@@ -6218,7 +6218,7 @@ minimum_slots = 2
         assert_eq!(frozen.expanded_bytes(), 4096);
         assert_eq!(
             frozen.otlp.value_depth,
-            vala_bifrost_redux::gate::limits::BIFROST_OTLP_VALUE_DEPTH_LIMIT
+            bifrost_oracle::limits::BIFROST_OTLP_VALUE_DEPTH_LIMIT
         );
         assert_eq!(frozen.otlp.time_partitions, 2);
         assert_eq!(frozen.wal_workspace_bytes, 256);
@@ -7180,7 +7180,7 @@ minimum_slots = 2
             effective_cpu,
             oracle_query_slot_limit: limit,
             oracle_partition_scan_bytes:
-                vala_bifrost_redux::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                bifrost_oracle::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
             server_memory_min_bytes: oracle_bytes,
             managed_memory_bytes: oracle_bytes,
             scribe_enabled: false,

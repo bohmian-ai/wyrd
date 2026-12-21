@@ -2,21 +2,21 @@
 
 use std::sync::Arc;
 
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::oracle::assignment_schema_fingerprint;
+use bifrost_oracle::oracle::codec::{
+    OraclePhysicalExtensionCodec, RemoteSourcePlaceholderExec, physical_plan_fingerprint,
+};
+use bifrost_oracle::oracle::dispatcher::PEER_PROTOCOL_VERSION;
+use bifrost_oracle::oracle::peer::{
+    PeerTicketClaims, ReservationBinding, assignment_authority_digest_for, reservation_body_digest,
+};
 use datafusion::common::DFSchema;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::prelude::SessionContext;
 use datafusion_proto::bytes::physical_plan_to_bytes_with_extension_codec;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::oracle::assignment_schema_fingerprint;
-use vala_bifrost_redux::oracle::codec::{
-    OraclePhysicalExtensionCodec, RemoteSourcePlaceholderExec, physical_plan_fingerprint,
-};
-use vala_bifrost_redux::oracle::dispatcher::PEER_PROTOCOL_VERSION;
-use vala_bifrost_redux::oracle::peer::{
-    PeerTicketClaims, ReservationBinding, assignment_authority_digest_for, reservation_body_digest,
-};
 use wyrd_server::config::ServerTarget;
 use wyrd_spec::vala::api::{
     ClusterRole, ExecuteFragmentRequest, FollowerScanAssignment, NodeId, OracleRoleFence,
@@ -754,7 +754,7 @@ impl ScribeFragment {
             .tail_service()
             .capture_active_streams(
                 &binding,
-                &vala_bifrost_redux::scan_sizing::ScanScope::default(),
+                &bifrost_oracle::scan_sizing::ScanScope::default(),
                 query_id,
                 std::time::SystemTime::now() + std::time::Duration::from_secs(60),
             )
@@ -890,7 +890,7 @@ impl ScribeFragment {
 }
 
 /// One claims-level change applied after an otherwise correct context is built.
-type ClaimsDeviation = fn(&mut vala_bifrost_redux::oracle::peer::ReservationTicketClaims);
+type ClaimsDeviation = fn(&mut bifrost_oracle::oracle::peer::ReservationTicketClaims);
 
 /// Worker discovery is refused on the private plane and has no internal caller.
 ///

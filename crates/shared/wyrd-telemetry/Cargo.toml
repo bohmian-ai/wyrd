@@ -29,6 +29,7 @@ ulid = { workspace = true }
 wyrd-tls = { workspace = true }
 
 [dev-dependencies]
+log = { workspace = true }
 workspace-hack.workspace = true
 
 [lints]

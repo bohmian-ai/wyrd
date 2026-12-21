@@ -40,7 +40,7 @@ pub mod usage;
 pub mod verify;
 
 pub use analytics::Analytics;
-pub use bifrost::{Bifrost, QueueConfig};
+pub use bifrost::{Bifrost, BulkLoadOptions, BulkLoadReceipt, QueueConfig};
 pub use client::WyrdClient;
 pub use experiments::Experiments;
 pub use gateway_admin::Gateway;

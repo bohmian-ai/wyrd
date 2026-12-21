@@ -16,16 +16,16 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use bifrost_oracle::catalog::{CompactionRegistration, TableRef};
+use bifrost_oracle::contracts::{IngressPayload, Scribe, ScribeIngressFrame};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scan_sizing::ScanScope;
+use bifrost_oracle::schema::fingerprint::SchemaFingerprint as ReduxSchemaFingerprint;
+use bifrost_oracle::scribe::{replay::replay_wal_directory, tail_rpc::TonicTailReadTransport};
+use bifrost_oracle::tables::{DomainTable, verification::ResultsTable};
 use bytes::Bytes;
 use chrono::Utc;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::{CompactionRegistration, TableRef};
-use vala_bifrost_redux::contracts::{IngressPayload, Scribe, ScribeIngressFrame};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scan_sizing::ScanScope;
-use vala_bifrost_redux::schema::fingerprint::SchemaFingerprint as ReduxSchemaFingerprint;
-use vala_bifrost_redux::scribe::{replay::replay_wal_directory, tail_rpc::TonicTailReadTransport};
-use vala_bifrost_redux::tables::{DomainTable, verification::ResultsTable};
 use vala_sql::TenantConn;
 use wyrd_runtime::{
     BifrostPermissionScope, BifrostTableScope, PermissionScope, PermissionSet, Principal,
@@ -196,7 +196,7 @@ async fn seed_tail_rows(state: &AppState, tenant: DataTenantId) {
             batch_id: uuid::Uuid::now_v7(),
             measured_wire_bytes,
             payload: IngressPayload::Canonical(
-                vala_bifrost_redux::contracts::CanonicalIngress::unreserved(vec![rows]),
+                bifrost_oracle::contracts::CanonicalIngress::unreserved(vec![rows]),
             ),
         },
     )

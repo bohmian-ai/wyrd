@@ -2,7 +2,7 @@
 //! Card-scoped views, Verifier execution, and the Drift projection.
 //!
 //! The fixed-table describe bodies are built from the canonical
-//! `vala-bifrost-redux` table definitions rather than a hand-copied column list,
+//! `bifrost-oracle` table definitions rather than a hand-copied column list,
 //! so a server-side schema change fails these tests instead of passing them.
 
 use std::collections::HashMap;
@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow_schema::{DataType, Field, Schema};
+use bifrost_oracle::tables::{DomainTable, DriftObservationsTable};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use vala_bifrost_redux::tables::{DomainTable, DriftObservationsTable};
 use wyrd_queue::{ClientByteGuard, MockSink, QueueConfig};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::vala::api::{

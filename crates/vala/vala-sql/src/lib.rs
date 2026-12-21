@@ -107,85 +107,44 @@ mod tests {
         assert_eq!(crate::SqlError::NoRows.code(), "WYRD_SQL_404_NO_ROWS");
     }
 
+    /// Verifies that embedded migrations match the sorted `.sql` files on disk.
+    ///
+    /// # Panics
+    /// Panics when the embedded count differs from disk or is empty.
     #[test]
     fn migrations_embed_count_matches_files() {
         let migrator = sqlx::migrate!("./migrations");
         let files = migration_files();
-
-        assert_eq!(migrator.migrations.len(), files.len());
-        assert!(
-            !migrator.migrations.is_empty(),
-            "vala-sql must embed at least one migration"
+        wyrd_dev_fixtures::pg::assert_migrations_embed_count_matches_files(
+            &migrator, &files, "vala-sql",
         );
     }
 
+    /// Verifies that every `CREATE TABLE` targets an owned Vala schema.
+    ///
+    /// # Panics
+    /// Panics when a migration creates a table outside [`OWNED_SCHEMAS`].
     #[test]
     fn create_table_statements_stay_in_owned_schema() {
-        let unexpected = migration_files()
-            .into_iter()
-            .flat_map(|file_name| {
-                let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("migrations")
-                    .join(file_name);
-                fs::read_to_string(path)
-                    .expect("migration sql is readable")
-                    .lines()
-                    .map(str::trim_start)
-                    .filter(|line| line.starts_with("CREATE TABLE "))
-                    .filter(|line| {
-                        !OWNED_SCHEMAS
-                            .iter()
-                            .any(|schema| line.starts_with(&format!("CREATE TABLE {schema}.")))
-                    })
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-
-        assert!(
-            unexpected.is_empty(),
-            "CREATE TABLE statements must target an owned schema: {unexpected:?}"
+        let files = migration_files();
+        wyrd_dev_fixtures::pg::assert_create_tables_stay_in_owned_schemas(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+            &files,
+            OWNED_SCHEMAS,
         );
     }
 
+    /// Verifies strictly increasing timestamp versions and forward-only filenames.
+    ///
+    /// # Panics
+    /// Panics when any migration version or filename violates the naming contract.
     #[test]
     fn migration_filenames_match_timestamp_versions() {
         let migrator = sqlx::migrate!("./migrations");
         let files = migration_files();
-
-        let mut prev_version = 0i64;
-        for (migration, file_name) in migrator.migrations.iter().zip(&files) {
-            let version = migration.version;
-            let prefix = format!("{version}_");
-
-            assert!(
-                version > prev_version,
-                "migration version {version} must be greater than previous {prev_version}"
-            );
-            prev_version = version;
-
-            assert!(
-                file_name.starts_with(&prefix),
-                "migration file {file_name} must start with its version {prefix}"
-            );
-            assert!(
-                std::path::Path::new(file_name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sql")),
-                "migration file {file_name} must be forward-only .sql"
-            );
-            assert!(
-                !file_name.ends_with(".up.sql") && !file_name.ends_with(".down.sql"),
-                "migration file {file_name} must not use reversible suffixes"
-            );
-            assert!(
-                file_name
-                    .trim_end_matches(".sql")
-                    .chars()
-                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'),
-                "migration file {file_name} must use snake_case"
-            );
-        }
+        wyrd_dev_fixtures::pg::assert_migration_filenames_match_timestamp_versions(
+            &migrator, &files,
+        );
     }
 
     /// Verifies the Forge and Oracle migrations each have their one forward owner.
@@ -334,25 +293,11 @@ mod tests {
         );
     }
 
+    /// Lists sorted `.sql` migration filenames for `vala-sql`.
     fn migration_files() -> Vec<String> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
-        let mut files = fs::read_dir(&dir)
-            .expect("migrations directory is readable")
-            .map(|entry| {
-                entry
-                    .expect("migration directory entry is readable")
-                    .file_name()
-                    .into_string()
-                    .expect("migration filename is utf-8")
-            })
-            .filter(|file_name| {
-                std::path::Path::new(file_name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sql"))
-            })
-            .collect::<Vec<_>>();
-        files.sort();
-        files
+        wyrd_dev_fixtures::pg::migration_sql_files(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations"),
+        )
     }
 
     fn rust_files_under(dir: &Path) -> Vec<PathBuf> {

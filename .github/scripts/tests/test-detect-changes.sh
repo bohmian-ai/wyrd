@@ -137,12 +137,12 @@ check_selection "Rust-only leaf skips SDK platforms and unrelated journeys" \
   "crates/wyrd/wyrd/src/lib.rs"
 check_selection "Bifrost-only runs the capability gate" \
   "bifrost_only=true full_gate=false ci_lanes=" \
-  "crates/vala/vala-bifrost-redux/src/forge/worker.rs"
+  "crates/vala/bifrost-forge/src/forge/worker.rs"
 check_selection "Bifrost cross-crate change stays Bifrost-only" "bifrost_only=true full_gate=false" \
-  "crates/vala/vala-bifrost-redux/src/forge/worker.rs" \
+  "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/wyrd/wyrd-server/src/oracle/peer_service.rs"
 check_selection "mixed Bifrost and Rust takes the full gate" "bifrost_only=false full_gate=true rust_packages= ci_lanes=" \
-  "crates/vala/vala-bifrost-redux/src/forge/worker.rs" \
+  "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/skald/skald-agent/src/lib.rs"
 check_selection "global configuration takes the full gate" "full_gate=true" "Cargo.lock"
 check_selection "workflow change takes the full gate" "full_gate=true" ".github/workflows/lints-test.yml"
@@ -224,7 +224,7 @@ expect_jobs "planning-only change runs no ci job" "" "$(jobs_for changes/active/
 
 expect_jobs "Bifrost-only change runs the Bifrost gate, which saves the test cache" \
   "bifrost: verify:bifrost (cache test, saves cache)" \
-  "$(jobs_for crates/vala/vala-bifrost-redux/src/forge/worker.rs)"
+  "$(jobs_for crates/vala/bifrost-forge/src/forge/worker.rs)"
 
 expect_jobs "Rust-only leaf runs no RunsOn job" \
   "checks: check check:deps (cache clippy, saves cache)
@@ -279,7 +279,6 @@ print(json.dumps(select_ci.plan_jobs([("gate:typescript", "typescript", ["ts:tes
 expect_jobs "TypeScript-only selection runs as the RunsOn job" \
   "typescript: ts:test:unit (cache journeys-typescript, saves cache, on RunsOn)" \
   "$typescript_only"
-
 
 zero_outputs="$(mktemp)"
 GITHUB_OUTPUT="$zero_outputs" bash "$DETECT" "$(printf '%040d' 0)" "$(git rev-parse HEAD)" > /dev/null

@@ -309,7 +309,7 @@ impl MetricsBackend {
         #[cfg(feature = "bench")]
         {
             wyrd_benchmark::install().map_err(MetricsError::Benchmark)?;
-            vala_bifrost_redux::gate::initialize_gate_metrics();
+            bifrost_oracle::gate::initialize_gate_metrics();
             Ok(Self::Benchmark)
         }
     }
@@ -457,7 +457,7 @@ pub fn install_recorder() -> Result<PrometheusHandle, MetricsError> {
             .map_err(MetricsError::Buckets)?;
     }
     let handle = builder.install_recorder().map_err(MetricsError::Install)?;
-    vala_bifrost_redux::gate::initialize_gate_metrics();
+    bifrost_oracle::gate::initialize_gate_metrics();
     Ok(handle)
 }
 
@@ -491,6 +491,11 @@ pub const BENCHMARK_SNAPSHOT_PATH: &str = "/benchmark/snapshot";
 /// `POST` starts heap sampling and `GET` returns the sampled allocations,
 /// allocated and still live, as a gzipped pprof profile of sizes and code
 /// locations only.
+///
+/// It also serves [`wyrd_benchmark::allocation::PATH`] (`GET` returns
+/// read-only process-wide status including the last published window; `POST`
+/// opens a window) and [`wyrd_benchmark::allocation::CLOSE_PATH`] (`POST`
+/// closes the active window and returns its snapshot).
 pub fn metrics_router(backend: MetricsBackend) -> Router {
     match backend {
         MetricsBackend::Prometheus(handle) => {
@@ -501,7 +506,7 @@ pub fn metrics_router(backend: MetricsBackend) -> Router {
     }
 }
 
-/// The benchmark backend's snapshot and heap router.
+/// The benchmark backend's snapshot, heap, and exact-allocation router.
 #[cfg(feature = "bench")]
 fn benchmark_router() -> Router {
     Router::new()
@@ -517,6 +522,25 @@ fn benchmark_router() -> Router {
             get(heap_profile).post(|| {
                 wyrd_benchmark::heap::start();
                 ready(axum::http::StatusCode::NO_CONTENT)
+            }),
+        )
+        .route(
+            wyrd_benchmark::allocation::PATH,
+            get(|| ready(axum::Json(wyrd_benchmark::allocation::status()))).post(|| {
+                ready(match wyrd_benchmark::allocation::open_window() {
+                    Ok(_epoch) => axum::http::StatusCode::NO_CONTENT,
+                    Err(_) => axum::http::StatusCode::CONFLICT,
+                })
+            }),
+        )
+        .route(
+            wyrd_benchmark::allocation::CLOSE_PATH,
+            axum::routing::post(|| {
+                ready(
+                    wyrd_benchmark::allocation::close_window()
+                        .map(axum::Json)
+                        .map_err(|_| axum::http::StatusCode::CONFLICT),
+                )
             }),
         )
 }
@@ -1084,5 +1108,71 @@ mod tests {
                 StatusCode::METHOD_NOT_ALLOWED
             );
         }
+    }
+
+    /// A `bench` build's allocation window routes enforce single-owner
+    /// open/close lifecycle and serve read-only status including the last
+    /// published snapshot.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a status code or published snapshot is wrong.
+    #[cfg(feature = "bench")]
+    #[tokio::test]
+    async fn bench_allocation_window_routes_manage_lifecycle() {
+        let router = benchmark();
+        let send = |method: &str, uri: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::empty())
+                .expect("request builds");
+            router.clone().oneshot(request)
+        };
+        assert_eq!(
+            send("POST", wyrd_benchmark::allocation::CLOSE_PATH)
+                .await
+                .expect("close while idle")
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            send("POST", wyrd_benchmark::allocation::PATH)
+                .await
+                .expect("open")
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send("POST", wyrd_benchmark::allocation::PATH)
+                .await
+                .expect("duplicate open")
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let closed = send("POST", wyrd_benchmark::allocation::CLOSE_PATH)
+            .await
+            .expect("close");
+        assert_eq!(closed.status(), StatusCode::OK);
+        let closed_body = to_bytes(closed.into_body(), usize::MAX)
+            .await
+            .expect("closed body");
+        let snapshot: wyrd_benchmark::allocation::AllocationWindowSnapshot =
+            serde_json::from_slice(&closed_body).expect("snapshot json");
+        assert_eq!(
+            snapshot.attribution,
+            wyrd_benchmark::allocation::AllocationAttribution::ProcessWide
+        );
+        let status = send("GET", wyrd_benchmark::allocation::PATH)
+            .await
+            .expect("status");
+        assert_eq!(status.status(), StatusCode::OK);
+        let status_body = to_bytes(status.into_body(), usize::MAX)
+            .await
+            .expect("status body");
+        let status: wyrd_benchmark::allocation::AllocationStatus =
+            serde_json::from_slice(&status_body).expect("status json");
+        assert!(!status.window_open);
+        assert_eq!(status.last_window, Some(snapshot));
     }
 }

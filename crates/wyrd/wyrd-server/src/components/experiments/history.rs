@@ -19,18 +19,18 @@ use arrow::array::{
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, TimestampMicrosecondType};
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::DomainTable;
+use bifrost_oracle::tables::experiments::{
+    ArtifactsTable, EXPERIMENT_CARD_UID, HardwareTable, MetricsTable, ParametersTable,
+    RECORD_ORDINAL, RUN_SEQUENCE, RUN_STARTED_AT, RunCardsTable, RunsTable,
+};
+use bifrost_oracle::tables::storage::{ObjectOrigin, ObjectState, ObjectsTable};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::tables::DomainTable;
-use vala_bifrost_redux::tables::experiments::{
-    ArtifactsTable, EXPERIMENT_CARD_UID, HardwareTable, MetricsTable, ParametersTable,
-    RECORD_ORDINAL, RUN_SEQUENCE, RUN_STARTED_AT, RunCardsTable, RunsTable,
-};
-use vala_bifrost_redux::tables::storage::{ObjectOrigin, ObjectState, ObjectsTable};
 use wyrd_queue::variant::{EncodedVariant, VariantColumnBuilder, variant_cell_to_json};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::card::ParameterValue;

@@ -19,11 +19,11 @@ use std::num::NonZeroU128;
 
 use arrow::array::{Array as _, AsArray as _, RecordBatch};
 use arrow::datatypes::{Decimal128Type, Int64Type, TimestampMicrosecondType};
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::{DomainTable as _, StorageHourlyTable, UsageHourlyTable};
 use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::tables::{DomainTable as _, StorageHourlyTable, UsageHourlyTable};
 use vala_sql::queries::usage::UsageAccounting;
 use wyrd_gateway::GatewayCost;
 use wyrd_runtime::Permission;

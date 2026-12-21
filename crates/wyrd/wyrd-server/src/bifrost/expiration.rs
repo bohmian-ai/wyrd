@@ -16,12 +16,12 @@
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::{QueryProfilesTable, builtin_tables, table_expiration};
 use chrono::Utc;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::tables::{QueryProfilesTable, builtin_tables, table_expiration};
 use vala_sql::queries::table_expiration as policies;
 use wyrd_runtime::Permission;
 use wyrd_spec::error::{WyrdError, WyrdProblem};

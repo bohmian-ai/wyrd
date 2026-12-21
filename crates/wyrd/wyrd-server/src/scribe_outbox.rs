@@ -70,6 +70,27 @@ use arrow::array::{Array as _, ArrayRef, AsArray as _, RecordBatch, StringArray}
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::writer::StreamWriter;
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::cluster::BifrostPeerTls;
+use bifrost_oracle::cluster::ClusterRegistry;
+use bifrost_oracle::contracts::{
+    CanonicalIngress, IngressPayload, Scribe, ScribeError, ScribeIngressFrame, StampedAttribution,
+};
+use bifrost_oracle::gate::attribution::{CardRegistry, batch_card_uids, native_card_uids};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::audit::projection::stage_audit_event;
+use bifrost_oracle::tables::experiments::{
+    ArtifactsTable, HardwareTable, MetricsTable, ParametersTable, RunCardsTable, RunsTable,
+};
+use bifrost_oracle::tables::gateway::CallsTable;
+use bifrost_oracle::tables::staged::{Cell, StagedRow};
+use bifrost_oracle::tables::storage::ObjectsTable;
+use bifrost_oracle::tables::traces::project_resource_spans;
+use bifrost_oracle::tables::{
+    ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
+    ExecutionInputsTable, ExecutionOutputsTable, PullRequestReviewsTable, QueryProfilesTable,
+    ResultsTable, RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
+};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt as _;
@@ -77,27 +98,6 @@ use futures_util::stream::FuturesUnordered;
 use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::cluster::ClusterRegistry;
-use vala_bifrost_redux::contracts::{
-    CanonicalIngress, IngressPayload, Scribe, ScribeError, ScribeIngressFrame, StampedAttribution,
-};
-use vala_bifrost_redux::gate::attribution::{CardRegistry, batch_card_uids, native_card_uids};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
-use vala_bifrost_redux::tables::audit::projection::stage_audit_event;
-use vala_bifrost_redux::tables::experiments::{
-    ArtifactsTable, HardwareTable, MetricsTable, ParametersTable, RunCardsTable, RunsTable,
-};
-use vala_bifrost_redux::tables::gateway::CallsTable;
-use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
-use vala_bifrost_redux::tables::storage::ObjectsTable;
-use vala_bifrost_redux::tables::traces::project_resource_spans;
-use vala_bifrost_redux::tables::{
-    ApprovalsTable, AuditLogTable, DomainTable, EvidenceTable, ExecutionEventsTable,
-    ExecutionInputsTable, ExecutionOutputsTable, PullRequestReviewsTable, QueryProfilesTable,
-    ResultsTable, RumEventsTable, SpansTable, StorageHourlyTable, UsageHourlyTable,
-};
 use wyrd_queue::variant::EncodedVariant;
 use wyrd_runtime::outbox::{LossReason, Outbox, OutboxLimits, OutboxSink, Reservation, count_lost};
 use wyrd_runtime::{PermissionSet, Principal, PrincipalKind};
@@ -143,8 +143,9 @@ pub type ScribeOutbox = Outbox<ScribeSink>;
 pub(crate) const SCRIBE_WRITERS: usize = 4;
 
 /// Lanes each tenant's Scribe writes spread over: [`HASHED_LANES`] shared
-/// by key, then [`PULL_REQUEST_HISTORY_LANE`]; see [`ScribeSink::lane`].
-pub(crate) const SCRIBE_LANES: usize = HASHED_LANES + 1;
+/// by key, [`PULL_REQUEST_HISTORY_LANE`], and [`USAGE_DELIVERY_LANE`]; see
+/// [`ScribeSink::lane`].
+pub(crate) const SCRIBE_LANES: usize = HASHED_LANES + 2;
 
 /// Lanes a tenant's keyed writes are hashed over.
 const HASHED_LANES: usize = 4;
@@ -153,6 +154,12 @@ const HASHED_LANES: usize = 4;
 /// hashed lanes, so a slow, refused or retried history write never holds
 /// back a Verifier execution's inputs, state or result behind it.
 const PULL_REQUEST_HISTORY_LANE: u64 = HASHED_LANES as u64;
+
+/// The dedicated lane of `bifrost.system.usage_hourly` deliveries, apart from
+/// the hashed lanes, so refused or retrying writes during Scribe memtable
+/// pressure never head-of-line block the usage delivery that unblocks
+/// retirement of pressure-sealed generations.
+const USAGE_DELIVERY_LANE: u64 = HASHED_LANES as u64 + 1;
 
 pub(crate) const SCRIBE_CAPACITY: usize = 1 << 20;
 
@@ -1292,7 +1299,7 @@ impl ScribeRoute {
     /// submits to the ready Scribes in `cluster` membership, whatever other
     /// roles it runs. A process with neither reaches no Scribe.
     pub(crate) fn select(
-        local: Option<&Arc<vala_bifrost_redux::scribe::ScribeImpl>>,
+        local: Option<&Arc<bifrost_oracle::scribe::ScribeImpl>>,
         cluster: &Arc<ClusterRegistry>,
         tls: Option<&BifrostPeerTls>,
         cards: Option<CardRegistry>,
@@ -1503,7 +1510,7 @@ impl EncodingHold {
     pub(crate) fn stalled_outbox(self: &Arc<Self>, scribe: Arc<dyn Scribe>) -> Arc<ScribeOutbox> {
         let mut sink = ScribeSink::new(
             Some(ScribeRoute::Local(scribe, None)),
-            vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+            bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
             None,
         );
         sink.encoding_hold = Some(Arc::clone(self));
@@ -1649,7 +1656,7 @@ impl ScribeSink {
                 scribe,
                 groups.clone().map(CardRegistry::new),
             )),
-            vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+            bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
             Self::DEFAULT_LIMITS,
             groups,
             None,
@@ -1852,7 +1859,7 @@ impl ScribeSink {
                 // An object intake travels under its own stable fence, so a
                 // retried completion is absorbed rather than recorded again.
                 ScribeWrite::Object { row, .. } => row
-                    .text(vala_bifrost_redux::tables::storage::INTAKE_ID)
+                    .text(bifrost_oracle::tables::storage::INTAKE_ID)
                     .map(crate::components::storage::inventory::intake_batch_key),
                 ScribeWrite::ExecutionInputs { row, .. }
                     if row.row.text("origin") == Some("pull_request") =>
@@ -2502,11 +2509,11 @@ impl OutboxSink for ScribeSink {
             ScribeWrite::Rum { rows, .. } => {
                 rows.first().and_then(|row| row.text("application_id"))
             }
+            ScribeWrite::UsageDelivery { .. } => return USAGE_DELIVERY_LANE,
             ScribeWrite::Audit(None)
             | ScribeWrite::QueryProfile(None)
             | ScribeWrite::Status { row: None, .. }
             | ScribeWrite::ServerSpans { .. }
-            | ScribeWrite::UsageDelivery { .. }
             | ScribeWrite::StorageHourly { .. } => None,
         };
         key.map_or(0, |key| {
@@ -2656,12 +2663,12 @@ mod tests {
 
     use arrow::array::{Array as _, AsArray as _};
     use arrow::ipc::reader::StreamReader;
+    use bifrost_oracle::catalog::{TableRef, TableUid};
+    use bifrost_oracle::cluster::BifrostPeerTls;
+    use bifrost_oracle::cluster::{ClusterRegistry, ClusterSnapshot};
+    use bifrost_oracle::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
+    use bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
     use chrono::Utc;
-    use vala_bifrost_redux::catalog::{TableRef, TableUid};
-    use vala_bifrost_redux::cluster::{ClusterRegistry, ClusterSnapshot};
-    use vala_bifrost_redux::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
-    use vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
-    use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
     use wyrd_runtime::audit::AuditStage;
     use wyrd_runtime::outbox::OutboxSink as _;
     use wyrd_spec::DataTenantId;
@@ -5826,7 +5833,7 @@ mod tests {
         ];
         for (error, refusal) in cases {
             assert_eq!(ScribeRefusal::from_scribe(&error), refusal, "{error}");
-            let status = vala_bifrost_redux::gate::IngestError::from_scribe(error).into_status();
+            let status = bifrost_oracle::gate::IngestError::from_scribe(error).into_status();
             assert_eq!(ScribeRefusal::from_code(status.code()), refusal, "{status}");
         }
         for code in [Code::DeadlineExceeded, Code::Cancelled] {

@@ -9,8 +9,8 @@
 
 use std::sync::Arc;
 
-use vala_bifrost_redux::catalog::{BifrostCatalog, BifrostCatalogError};
-use vala_bifrost_redux::tables::{
+use bifrost_oracle::catalog::{BifrostCatalog, BifrostCatalogError};
+use bifrost_oracle::tables::{
     AuditLogTable, BuiltinTableDefinition, DomainTable, ObjectsTable, SpansTable, builtin_tables,
 };
 use wyrd_spec::DataTenantId;

@@ -55,7 +55,7 @@ fn stored_system_rows(
     let root = server
         .scribe_wal_root_for_test()
         .ok_or("the server composes no Scribe WAL")?;
-    let replayed = vala_bifrost_redux::scribe::replay::replay_wal_directory(root)?;
+    let replayed = bifrost_oracle::scribe::replay::replay_wal_directory(root)?;
     let mut rows = Vec::new();
     for stream in replayed.values().filter(|stream| {
         stream.seal_key.tenant == DataTenantId::SYSTEM_OWNER && stream.seal_key.table.name == table

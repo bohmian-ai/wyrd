@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use vala_bifrost_redux::catalog::{TableRef, TableUid};
-use vala_bifrost_redux::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
+use bifrost_oracle::catalog::{TableRef, TableUid};
+use bifrost_oracle::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
 use wyrd_spec::DataTenantId;
 use wyrd_sql::WyrdPostgres;
 

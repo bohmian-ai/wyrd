@@ -1045,6 +1045,82 @@ pub enum BifrostError {
         /// Canonical `<namespace>.<name>` of the conflicting table.
         table: String,
     },
+
+    /// A bulk-load request carried a malformed or truncated Arrow IPC stream,
+    /// an unsupported content type, a missing or invalid UUID
+    /// `Idempotency-Key`, or a schema mismatch against the target table.
+    #[error("invalid bulk load stream: {detail}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM",
+        status = 400,
+        title = "Invalid bulk load stream",
+        remediation = "Send a valid Arrow IPC stream with Content-Type application/vnd.apache.arrow.stream, a valid UUID Idempotency-Key header, and columns matching the target table schema."
+    )]
+    BulkLoadInvalidStream {
+        /// Human-readable validation or stream decode detail.
+        detail: String,
+    },
+
+    /// The target table declares a physical policy that bulk load does not
+    /// support (for example, non-empty `sort_keys`).
+    #[error("bulk load unsupported policy for table {table}: {detail}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY",
+        status = 422,
+        title = "Bulk load unsupported table policy",
+        remediation = "Use the streaming ingest API for tables with unsupported bulk-load policies, or alter the table definition to remove the unsupported policy."
+    )]
+    BulkLoadUnsupportedPolicy {
+        /// Canonical `<namespace>.<name>` of the target table.
+        table: String,
+        /// Human-readable explanation of the unsupported table policy.
+        detail: String,
+    },
+
+    /// The server timed out waiting for the next Arrow IPC frame from the
+    /// bulk-load client stream.
+    #[error("bulk load stream timed out: {detail}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_408_BIFROST_BULK_LOAD_TIMEOUT",
+        status = 408,
+        title = "Bulk load stream timed out",
+        remediation = "Send Arrow IPC frames continuously within the server idle-read timeout, or split the transfer and retry with a new Idempotency-Key."
+    )]
+    BulkLoadTimeout {
+        /// Human-readable idle-read timeout detail.
+        detail: String,
+    },
+
+    /// The server reached its process-wide bulk-load concurrency limit,
+    /// per-load open partition writer cap, or shared memory pool ceiling.
+    #[error("bulk load capacity exceeded: {detail}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_429_BIFROST_BULK_LOAD_CAPACITY",
+        status = 429,
+        title = "Bulk load capacity exceeded",
+        remediation = "Retry after a bounded delay, reduce concurrent bulk loads, or narrow the number of partitions per stream."
+    )]
+    BulkLoadCapacityExceeded {
+        /// Human-readable description of the exceeded capacity bound.
+        detail: String,
+    },
+
+    /// The Iceberg snapshot commit for a bulk load ended with an ambiguous or
+    /// indeterminate outcome; uncommitted objects are retained until
+    /// reconciliation resolves whether the snapshot committed.
+    #[error("bulk load commit outcome indeterminate for operation {bulk_op_id}: {detail}")]
+    #[wyrd_error(
+        code = "WYRD_VALA_503_BIFROST_BULK_LOAD_COMMIT_INDETERMINATE",
+        status = 503,
+        title = "Bulk load commit outcome indeterminate",
+        remediation = "Retry the bulk load with the same Idempotency-Key so the server can reconcile whether the snapshot committed."
+    )]
+    BulkLoadCommitIndeterminate {
+        /// Caller-supplied `bulk_op_id` UUID string.
+        bulk_op_id: String,
+        /// Human-readable detail of the ambiguous commit failure.
+        detail: String,
+    },
 }
 
 /// Why [`BifrostError::InvalidTableEdit`] refused an edit.
@@ -1239,5 +1315,59 @@ mod tests {
             serde_json::to_string(&PhysicalLayoutField::SortDirection).expect("field serializes"),
             "\"sort_direction\""
         );
+    }
+
+    /// Pins the stable codes, HTTP statuses, and serde round-trips of the
+    /// bulk-load error variants.
+    #[test]
+    fn bulk_load_error_variants_contract() {
+        let cases = [
+            (
+                BifrostError::BulkLoadInvalidStream {
+                    detail: "truncated IPC stream".to_owned(),
+                },
+                "WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM",
+                400u16,
+            ),
+            (
+                BifrostError::BulkLoadUnsupportedPolicy {
+                    table: "obs.events".to_owned(),
+                    detail: "non-empty sort_keys".to_owned(),
+                },
+                "WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY",
+                422u16,
+            ),
+            (
+                BifrostError::BulkLoadTimeout {
+                    detail: "idle read timeout".to_owned(),
+                },
+                "WYRD_VALA_408_BIFROST_BULK_LOAD_TIMEOUT",
+                408u16,
+            ),
+            (
+                BifrostError::BulkLoadCapacityExceeded {
+                    detail: "open partition writer cap reached".to_owned(),
+                },
+                "WYRD_VALA_429_BIFROST_BULK_LOAD_CAPACITY",
+                429u16,
+            ),
+            (
+                BifrostError::BulkLoadCommitIndeterminate {
+                    bulk_op_id: "01950000-0000-7000-8000-000000000001".to_owned(),
+                    detail: "catalog response lost".to_owned(),
+                },
+                "WYRD_VALA_503_BIFROST_BULK_LOAD_COMMIT_INDETERMINATE",
+                503u16,
+            ),
+        ];
+
+        for (error, code, status) in cases {
+            assert_eq!(error.code(), code);
+            assert_eq!(error.status(), status);
+            let json = serde_json::to_string(&error).expect("bulk-load error serializes");
+            let restored: BifrostError =
+                serde_json::from_str(&json).expect("bulk-load error deserializes");
+            assert_eq!(restored, error);
+        }
     }
 }

@@ -516,11 +516,14 @@ mod pg_tests {
             );
         }
         let reopen = |request_id: &serde_json::Value| {
-            CallToolRequestParams::new("bifrost.query_profile").with_arguments(
-                serde_json::json!({"request_id": request_id})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
+            CallToolRequestParams::new("wyrd.read").with_arguments(
+                serde_json::json!({
+                    "operation": "bifrost.query_profile",
+                    "arguments": { "request_id": request_id }
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
             )
         };
 

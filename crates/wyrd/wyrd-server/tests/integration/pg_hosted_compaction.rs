@@ -15,6 +15,8 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine as _;
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, InitializeResult,
@@ -47,8 +49,6 @@ use skald_spec::wire::openai_responses::{
 use skald_spec::{MessageNum, NativeCompactionResult, ProviderRequest, ProviderResponse};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_verify::blocks::{
     ActionExecutor, AgentCardResolver, AgentExecutor, AgentToolset, BlockCall, BlockClock,
     BlockError, CallInput, CallValue, DriftChecks, Position, PromptCardResolver, ToolCallsOwner,
@@ -2249,8 +2249,7 @@ async fn hosted_authority_grant_and_external_source_revocation() {
     // Ensure two built-in tables so the real role grants ONLY `logs.records`.
     let mut uids = Vec::new();
     for (namespace, name) in [("logs", "records"), ("traces", "spans")] {
-        let definition =
-            vala_bifrost_redux::tables::builtin_table(namespace, name).expect("built-in");
+        let definition = bifrost_oracle::tables::builtin_table(namespace, name).expect("built-in");
         uids.push(
             catalog
                 .ensure_builtin(tenant, definition, Attribution::unresolved())

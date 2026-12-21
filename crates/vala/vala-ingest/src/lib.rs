@@ -7,7 +7,7 @@
 //! Parquet, and later Forge publication remain downstream of the admission ACK.
 //!
 //! Gate, authentication, limits, catalog resolution, and whole-stream
-//! orchestration live in `vala-bifrost-redux`. This crate keeps only reusable
+//! orchestration live in `bifrost-oracle`. This crate keeps only reusable
 //! Arrow frame decoding and OTLP projection exports for clients that still
 //! depend on the package name.
 

@@ -23,6 +23,11 @@ use arrow::datatypes::{
     DataType, Field, Float64Type, Int64Type, Schema, SchemaRef, TimestampMicrosecondType,
 };
 use base64::Engine as _;
+use bifrost_oracle::catalog::{BifrostCatalogError, TableRef, TableUid};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::DomainTable as _;
+use bifrost_oracle::tables::RumEventsTable;
+use bifrost_oracle::tables::staged::{Cell, StagedRow};
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use serde_json::json;
@@ -30,11 +35,6 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use vala_bifrost_redux::catalog::{BifrostCatalogError, TableRef, TableUid};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::tables::DomainTable as _;
-use vala_bifrost_redux::tables::RumEventsTable;
-use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
 use wyrd_queue::variant::{EncodedVariant, variant_cell_to_json};
 use wyrd_runtime::principal::{CardAttribution, PrincipalId};
 use wyrd_runtime::{Action, Permission, Resource};

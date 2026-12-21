@@ -3,13 +3,13 @@
 
 use std::time::Duration;
 
-use uuid::Uuid;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::geometry::{
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::geometry::{
     DEFAULT_MEMTABLE_BUDGET_BYTES, DEFAULT_SHARD_COUNT, DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
     DEFAULT_WAL_SEGMENT_BYTES, ScribeGeometry,
 };
-use vala_bifrost_redux::scribe::persistence::PersistenceFaults;
+use bifrost_oracle::scribe::persistence::PersistenceFaults;
+use uuid::Uuid;
 use vala_verify::blocks::Checkpoints as _;
 use wyrd_server::verification::state::{RunState, StateError, revision_fence};
 use wyrd_spec::DataTenantId;
@@ -1568,6 +1568,7 @@ async fn take_over(
     server: &WyrdTestServer,
     execution: wyrd_spec::ids::ExecutionId,
 ) -> Result<RunState, StateError> {
+    let fixture = fixture.clone().with_state(server.state());
     fixture
         .expire_lease(execution)
         .await

@@ -2,7 +2,7 @@
 
 use std::mem::size_of;
 
-use vala_bifrost_redux::gate::IngestError;
+use bifrost_oracle::gate::IngestError;
 use wyrd_tonic::otlp::common::v1::{AnyValue, EntityRef, KeyValue, any_value};
 use wyrd_tonic::otlp::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use wyrd_tonic::otlp::logs_service::ExportLogsServiceRequest;
@@ -397,192 +397,9 @@ fn decode_log_record(cursor: &mut JsonCursor<'_>) -> Result<LogRecord, JsonDecod
 
 #[cfg(test)]
 mod tests {
-    use std::mem::size_of;
-
-    use wyrd_tonic::otlp::common::v1::{AnyValue, EntityRef, KeyValue, any_value};
-    use wyrd_tonic::otlp::resource::v1::Resource;
-
     use super::*;
     use crate::otlp_json::{decode_json_exact, preflight_logs_json};
-
-    /// Computes exact live capacity retained below one generated logs request.
-    fn decoded_logs_capacity(request: &ExportLogsServiceRequest) -> usize {
-        size_of::<ExportLogsServiceRequest>()
-            + request.resource_logs.capacity() * size_of::<ResourceLogs>()
-            + request
-                .resource_logs
-                .iter()
-                .map(decoded_resource_logs_capacity)
-                .sum::<usize>()
-    }
-
-    /// Computes retained backing beneath one resource group.
-    fn decoded_resource_logs_capacity(resource: &ResourceLogs) -> usize {
-        resource.schema_url.capacity()
-            + resource
-                .resource
-                .as_ref()
-                .map_or(0, decoded_resource_capacity)
-            + resource.scope_logs.capacity() * size_of::<ScopeLogs>()
-            + resource
-                .scope_logs
-                .iter()
-                .map(decoded_scope_logs_capacity)
-                .sum::<usize>()
-    }
-
-    /// Computes retained backing beneath one shared resource.
-    fn decoded_resource_capacity(resource: &Resource) -> usize {
-        decoded_attributes_capacity(&resource.attributes)
-            + resource.entity_refs.capacity() * size_of::<EntityRef>()
-            + resource
-                .entity_refs
-                .iter()
-                .map(|entity| {
-                    entity.schema_url.capacity()
-                        + entity.r#type.capacity()
-                        + entity.id_keys.capacity() * size_of::<String>()
-                        + entity.id_keys.iter().map(String::capacity).sum::<usize>()
-                        + entity.description_keys.capacity() * size_of::<String>()
-                        + entity
-                            .description_keys
-                            .iter()
-                            .map(String::capacity)
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
-    }
-
-    /// Computes retained backing beneath one scope group.
-    fn decoded_scope_logs_capacity(scope: &ScopeLogs) -> usize {
-        scope.schema_url.capacity()
-            + scope.scope.as_ref().map_or(0, |scope| {
-                scope.name.capacity()
-                    + scope.version.capacity()
-                    + decoded_attributes_capacity(&scope.attributes)
-            })
-            + scope.log_records.capacity() * size_of::<LogRecord>()
-            + scope
-                .log_records
-                .iter()
-                .map(decoded_log_record_capacity)
-                .sum::<usize>()
-    }
-
-    /// Computes retained backing beneath one log record.
-    fn decoded_log_record_capacity(record: &LogRecord) -> usize {
-        record.severity_text.capacity()
-            + record.trace_id.capacity()
-            + record.span_id.capacity()
-            + record.event_name.capacity()
-            + record.body.as_ref().map_or(0, decoded_any_value_capacity)
-            + decoded_attributes_capacity(&record.attributes)
-    }
-
-    /// Computes exact vector layouts and recursive backing for attributes.
-    fn decoded_attributes_capacity(attributes: &[KeyValue]) -> usize {
-        size_of_val(attributes)
-            + attributes
-                .iter()
-                .map(|attribute| {
-                    attribute.key.capacity()
-                        + attribute
-                            .value
-                            .as_ref()
-                            .map_or(0, decoded_any_value_capacity)
-                })
-                .sum::<usize>()
-    }
-
-    /// Computes recursive retained backing below one inlined value.
-    fn decoded_any_value_capacity(value: &AnyValue) -> usize {
-        match value.value.as_ref() {
-            Some(any_value::Value::StringValue(value)) => value.capacity(),
-            Some(any_value::Value::BytesValue(value)) => value.capacity(),
-            Some(any_value::Value::ArrayValue(array)) => {
-                array.values.capacity() * size_of::<AnyValue>()
-                    + array
-                        .values
-                        .iter()
-                        .map(decoded_any_value_capacity)
-                        .sum::<usize>()
-            }
-            Some(any_value::Value::KvlistValue(list)) => decoded_attributes_capacity(&list.values),
-            _ => 0,
-        }
-    }
-
-    /// Asserts exact capacities across every repeated and variable-width field.
-    fn assert_fixed_logs_capacity(request: &ExportLogsServiceRequest) {
-        assert_eq!(
-            request.resource_logs.len(),
-            request.resource_logs.capacity()
-        );
-        for resource in &request.resource_logs {
-            assert_eq!(resource.schema_url.len(), resource.schema_url.capacity());
-            if let Some(value) = &resource.resource {
-                assert_eq!(value.attributes.len(), value.attributes.capacity());
-                assert_eq!(value.entity_refs.len(), value.entity_refs.capacity());
-                for entity in &value.entity_refs {
-                    assert_eq!(entity.schema_url.len(), entity.schema_url.capacity());
-                    assert_eq!(entity.r#type.len(), entity.r#type.capacity());
-                    assert_eq!(entity.id_keys.len(), entity.id_keys.capacity());
-                    assert_eq!(
-                        entity.description_keys.len(),
-                        entity.description_keys.capacity()
-                    );
-                }
-            }
-            assert_eq!(resource.scope_logs.len(), resource.scope_logs.capacity());
-            for scope in &resource.scope_logs {
-                assert_eq!(scope.schema_url.len(), scope.schema_url.capacity());
-                if let Some(value) = &scope.scope {
-                    assert_eq!(value.name.len(), value.name.capacity());
-                    assert_eq!(value.version.len(), value.version.capacity());
-                    assert_eq!(value.attributes.len(), value.attributes.capacity());
-                }
-                assert_eq!(scope.log_records.len(), scope.log_records.capacity());
-                for record in &scope.log_records {
-                    assert_eq!(record.severity_text.len(), record.severity_text.capacity());
-                    assert_eq!(record.trace_id.len(), record.trace_id.capacity());
-                    assert_eq!(record.span_id.len(), record.span_id.capacity());
-                    assert_eq!(record.event_name.len(), record.event_name.capacity());
-                    assert_eq!(record.attributes.len(), record.attributes.capacity());
-                    if let Some(body) = &record.body {
-                        assert_fixed_any_value(body);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Asserts exact capacity through recursive generated values.
-    fn assert_fixed_any_value(value: &AnyValue) {
-        match value.value.as_ref() {
-            Some(any_value::Value::StringValue(value)) => {
-                assert_eq!(value.len(), value.capacity());
-            }
-            Some(any_value::Value::BytesValue(value)) => {
-                assert_eq!(value.len(), value.capacity());
-            }
-            Some(any_value::Value::ArrayValue(array)) => {
-                assert_eq!(array.values.len(), array.values.capacity());
-                for value in &array.values {
-                    assert_fixed_any_value(value);
-                }
-            }
-            Some(any_value::Value::KvlistValue(list)) => {
-                assert_eq!(list.values.len(), list.values.capacity());
-                for attribute in &list.values {
-                    assert_eq!(attribute.key.len(), attribute.key.capacity());
-                    if let Some(value) = &attribute.value {
-                        assert_fixed_any_value(value);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    use crate::otlp_logs_decode::tests::{assert_fixed_logs_capacity, decoded_logs_capacity};
 
     /// Builds one logs request containing exactly `depth` nested value messages.
     fn nested_body_request(depth: usize) -> String {
@@ -639,7 +456,7 @@ mod tests {
         }"#;
         let expected: ExportLogsServiceRequest =
             decode_json_exact(input).expect("serde-compatible logs fixture");
-        let plan = preflight_logs_json(input, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+        let plan = preflight_logs_json(input, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
             .expect("logs JSON preflight");
         let decoded = decode_logs_json(input, plan.decode_bytes).expect("direct logs JSON fixture");
         assert_eq!(decoded, expected);
@@ -663,11 +480,8 @@ mod tests {
             "body":{"stringValue":"discarded","intValue":"7"}
           }]}]}]
         }"#;
-        let plan = preflight_logs_json(
-            last_wins,
-            vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
-        )
-        .expect("last-known value preflights");
+        let plan = preflight_logs_json(last_wins, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
+            .expect("last-known value preflights");
         let decoded =
             decode_logs_json(last_wins, plan.decode_bytes).expect("last-known value decodes");
         let body = decoded.resource_logs[0].scope_logs[0].log_records[0]
@@ -682,10 +496,8 @@ mod tests {
     fn direct_logs_json_enforces_value_depth_eight() {
         for (depth, accepted) in [(8, true), (9, false)] {
             let input = nested_body_request(depth);
-            let plan = preflight_logs_json(
-                input.as_bytes(),
-                vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
-            );
+            let plan =
+                preflight_logs_json(input.as_bytes(), bifrost_oracle::limits::OTLP_WIRE_LIMITS);
             let decoded = match plan {
                 Ok(plan) => decode_logs_json(input.as_bytes(), plan.decode_bytes),
                 Err(error) => Err(error),
@@ -698,7 +510,7 @@ mod tests {
     #[test]
     fn direct_logs_json_rejects_decode_owner_divergence() {
         let input = br#"{"resourceLogs":[]}"#;
-        let plan = preflight_logs_json(input, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+        let plan = preflight_logs_json(input, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
             .expect("empty logs request preflights");
         assert!(decode_logs_json(input, plan.decode_bytes + 1).is_err());
     }
@@ -730,8 +542,8 @@ mod tests {
     }
 
     /// Builds permissive immutable limits for focused decoder tests.
-    fn test_limits() -> vala_bifrost_redux::gate::OtlpWireLimits {
-        vala_bifrost_redux::gate::OtlpWireLimits {
+    fn test_limits() -> bifrost_oracle::gate::OtlpWireLimits {
+        bifrost_oracle::gate::OtlpWireLimits {
             request_bytes: 1 << 20,
             value_depth: 8,
             time_partitions: 32,

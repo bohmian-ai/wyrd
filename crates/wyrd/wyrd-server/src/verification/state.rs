@@ -30,11 +30,11 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use bifrost_oracle::tables::staged::StagedRow;
 use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::tables::staged::StagedRow;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, Sha256Hex};
 use wyrd_spec::error::WyrdError;
@@ -1299,7 +1299,7 @@ mod tests {
                 Arc::clone(&scribe) as _,
                 None,
             )),
-            vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+            bifrost_oracle::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
             ScribeSink::DEFAULT_LIMITS,
             None,
             Some(memory),
@@ -1772,7 +1772,7 @@ mod tests {
         let (state, scribe) = held_at(ExecutionState::fresh(), 0, CancellationToken::new());
         scribe
             .inner
-            .refuse_next(vala_bifrost_redux::contracts::ScribeError::BatchConflict);
+            .refuse_next(bifrost_oracle::contracts::ScribeError::BatchConflict);
         scribe
             .release
             .add_permits(tokio::sync::Semaphore::MAX_PERMITS);

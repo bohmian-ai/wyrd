@@ -31,11 +31,11 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{Array, BooleanArray, RecordBatch, TimestampMicrosecondArray};
 use arrow::util::display::array_value_to_string;
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::TableRef;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_runtime::outbox::{OutboxFull, Reservation};
 use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::card::verifier::{OrderBy, PathSegment, SourceText};

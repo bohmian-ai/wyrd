@@ -9,14 +9,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::Arc;
 
+use bifrost_oracle::catalog::{TableRef, TableUid};
+use bifrost_oracle::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
+use bifrost_oracle::namespaces::BifrostNamespace;
 use serde_json::{Value, json};
 use skald_runtime::{MockProvider, Provider, ProviderRegistry};
 use skald_spec::MediaFormat;
 use skald_spec::ProviderName;
 use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::{TableRef, TableUid};
-use vala_bifrost_redux::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
-use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_verify::InMemoryTraceSource;
 use vala_verify::blocks::{
     ActionExecutor, AgentExecutor, BlockClock, BlockError, CallInput, CallValue, CheckExecutor,

@@ -42,6 +42,8 @@
 //! interval's series report a problem.
 
 #[cfg(feature = "bench")]
+pub mod allocation;
+#[cfg(feature = "bench")]
 pub mod heap;
 #[cfg(feature = "bench")]
 mod recorder;

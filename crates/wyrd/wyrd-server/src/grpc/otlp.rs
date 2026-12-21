@@ -8,11 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
+use bifrost_oracle::contracts::{DecodedOtlp, OtlpDecodeOwner};
+use bifrost_oracle::gate::auth::read_or_mint_request_id;
+use bifrost_oracle::gate::{AuthContext, IngestError};
 use secrecy::SecretString;
 use tower::Service;
-use vala_bifrost_redux::contracts::{DecodedOtlp, OtlpDecodeOwner};
-use vala_bifrost_redux::gate::auth::read_or_mint_request_id;
-use vala_bifrost_redux::gate::{AuthContext, IngestError};
 use wyrd_tonic::error::wyrd_error_to_status;
 use wyrd_tonic::otlp::logs_service::ExportLogsServiceResponse;
 use wyrd_tonic::otlp::metrics_service::{
@@ -274,7 +274,7 @@ struct TraceExportUnary {
     /// Gate selected during server boot.
     gate: Arc<Bifrost>,
     /// Call-scoped authentication consumed exactly once before routing.
-    auth: Option<vala_bifrost_redux::gate::AuthContext>,
+    auth: Option<bifrost_oracle::gate::AuthContext>,
 }
 
 impl UnaryService<OtlpWire<TracePoolCounts>> for TraceExportUnary {
@@ -593,7 +593,7 @@ struct MetricsExportUnary {
     /// Gate selected during server boot.
     gate: Arc<Bifrost>,
     /// Call-scoped authentication consumed exactly once before routing.
-    auth: Option<vala_bifrost_redux::gate::AuthContext>,
+    auth: Option<bifrost_oracle::gate::AuthContext>,
 }
 
 impl UnaryService<DecodedOtlp<ExportMetricsServiceRequest>> for MetricsExportUnary {
@@ -771,7 +771,7 @@ struct LogsExportUnary {
     /// Gate selected during server boot.
     gate: Arc<Bifrost>,
     /// Call-scoped authentication consumed exactly once before routing.
-    auth: Option<vala_bifrost_redux::gate::AuthContext>,
+    auth: Option<bifrost_oracle::gate::AuthContext>,
 }
 
 impl UnaryService<OtlpWire<LogPoolCounts>> for LogsExportUnary {

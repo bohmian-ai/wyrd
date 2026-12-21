@@ -8,6 +8,9 @@ mod identity_e2e;
 mod identity_ui_e2e;
 /// Human approval steps decided over HTTP under one execution.
 mod pg_approvals;
+/// End-to-end user journeys for atomic synchronous Bifrost bulk load.
+#[cfg(feature = "test-support")]
+mod pg_bifrost_bulk_load_journeys;
 /// Rust-owned opaque browser sessions through `/auth/browser`.
 mod pg_browser_sessions;
 mod pg_card_declaration_route;
@@ -28,7 +31,7 @@ mod pg_experiment_tracking;
 /// Experiment workspace end-to-end UI journey over real Postgres, Bifrost, and storage.
 mod pg_experiment_ui_e2e;
 // Inspects recovered WAL state through `replay_wal_directory`, which exists only
-// under `vala-bifrost-redux/test-support`; this crate's `test-support` feature
+// under `bifrost-oracle/test-support`; this crate's `test-support` feature
 // forwards it.
 /// Saved queries, charts and dashboards over the authenticated HTTP routes.
 mod pg_analytics;

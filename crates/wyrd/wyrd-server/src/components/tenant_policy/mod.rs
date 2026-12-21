@@ -469,7 +469,7 @@ impl TenantPolicies {
     pub(crate) fn ingress_admission(
         self: &Arc<Self>,
         operator: OperatorPool,
-    ) -> vala_bifrost_redux::gate::IngressAdmission {
+    ) -> bifrost_oracle::gate::IngressAdmission {
         let policies = Arc::clone(self);
         Arc::new(move |tenant| {
             let policies = Arc::clone(&policies);

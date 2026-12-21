@@ -7,39 +7,39 @@ pub mod issuer;
 pub mod node_identity;
 
 use crate::config::ForgeRuntimeConfig;
+use bifrost_oracle::resources::ResourcePlan;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use vala_bifrost_redux::resources::ResourcePlan;
 
 use crate::components::platform::stored_secrets::StoredSecretMaintenance;
-use secrecy::{ExposeSecret, SecretString};
-use tokio_util::sync::CancellationToken;
-use vala_bifrost_redux::catalog::BifrostCatalog;
-use vala_bifrost_redux::cluster::{ClusterRegistry, RegisteredRole};
-use vala_bifrost_redux::forge::{
+use bifrost_oracle::catalog::BifrostCatalog;
+use bifrost_oracle::cluster::BifrostPeerTls;
+use bifrost_oracle::cluster::{ClusterRegistry, RegisteredRole};
+use bifrost_oracle::forge::{
     Forge as ForgeCoordinator, ForgeBuildConfig, ForgeClock, ForgeConfig, ForgeError,
     ForgeLeaderPeer, ForgeObjectStore, ForgeObjects, ForgeTelemetry, ForgeWorker,
     ForgeWorkerConfig,
 };
-use vala_bifrost_redux::maintenance::staging_file_channel;
-use vala_bifrost_redux::oracle::dispatcher::{
-    BifrostPeerTls, OraclePeerTransportDirectory, OraclePeerWorker, ReservationRegistry,
-    TonicOraclePeerTransport,
+use bifrost_oracle::maintenance::staging_file_channel;
+use bifrost_oracle::oracle::dispatcher::{
+    OraclePeerTransportDirectory, OraclePeerWorker, ReservationRegistry, TonicOraclePeerTransport,
 };
-use vala_bifrost_redux::oracle::{
+use bifrost_oracle::oracle::{
     Oracle as OracleEngine, OracleBuildConfig, OracleConfig, OracleMemoryResources,
 };
-use vala_bifrost_redux::resources::{
+use bifrost_oracle::resources::{
     BifrostRole, BifrostRoleResources, BifrostRuntimeResources, OracleClassSplit,
 };
-use vala_bifrost_redux::scribe::admission::AdmissionConfig;
-use vala_bifrost_redux::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
-use vala_bifrost_redux::scribe::wal::{WalConfig, WalWriter};
-use vala_bifrost_redux::scribe::{
+use bifrost_oracle::scribe::admission::AdmissionConfig;
+use bifrost_oracle::scribe::wal::{WalConfig, WalWriter};
+use bifrost_oracle::scribe::{
     ScribeBuildConfig, ScribeExecutionPools, ScribeImpl, ScribeIngressCpuPool,
     ScribePersistenceConfig, ScribePersistenceCpuPool, ScribeWalIoPool,
 };
+use bifrost_oracle::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
+use secrecy::{ExposeSecret, SecretString};
+use tokio_util::sync::CancellationToken;
 use wyrd_auth::connections::HumanConnections;
 use wyrd_auth::issuance::TokenExchangeSettings;
 use wyrd_auth::mail::ApplicationMail;
@@ -98,7 +98,7 @@ pub struct BifrostExternalDependencies {
     /// Retained so every co-located role shares one pointer-identical owner,
     /// one request ceiling, and one shutdown, rather than each role composing
     /// its own view of the same backend.
-    pub bifrost_storage: Arc<vala_bifrost_redux::storage::BifrostStorage>,
+    pub bifrost_storage: Arc<bifrost_oracle::storage::BifrostStorage>,
     /// Shared Bifrost catalog.
     pub catalog: Arc<BifrostCatalog>,
     /// One root-derived role resource graph.
@@ -446,9 +446,9 @@ async fn build_bifrost_external_dependencies(
     // an Oracle-serving target, so it cannot be resolved before the resource
     // plan exists, and the catalog cannot be built before the owner it must run
     // its Iceberg I/O through.
-    let mut bifrost_storage = vala_bifrost_redux::storage::BifrostStorage::new(
+    let mut bifrost_storage = bifrost_oracle::storage::BifrostStorage::new(
         storage.backend_config(),
-        vala_bifrost_redux::storage::BifrostStoragePolicy::resolve(
+        bifrost_oracle::storage::BifrostStoragePolicy::resolve(
             config.storage.to_storage_config(),
             u64::try_from(resources.plan().managed_memory_bytes).unwrap_or(u64::MAX),
             resources.oracle().is_some(),
@@ -596,8 +596,7 @@ pub async fn compose_bifrost(
             .reserve_scribe(
                 &advertise_addr,
                 ScribeCapabilitiesV1 {
-                    tail_protocol_version:
-                        vala_bifrost_redux::scribe::tail_rpc::TAIL_PROTOCOL_VERSION,
+                    tail_protocol_version: bifrost_oracle::scribe::tail_rpc::TAIL_PROTOCOL_VERSION,
                 },
             )
             .await
@@ -855,7 +854,7 @@ pub async fn compose_bifrost(
                     bifrost.iceberg_catalog()
                 }
             },
-            warehouse: vala_bifrost_redux::catalog::warehouse_uri(bifrost_storage.backend()),
+            warehouse: bifrost_oracle::catalog::warehouse_uri(bifrost_storage.backend()),
             object_store,
             hints: staging_file_inbox,
             config: forge_config,
@@ -948,7 +947,7 @@ pub async fn compose_bifrost(
     let membership_poller = Arc::clone(&cluster_registry).start_snapshot_poller();
     // The one process Card registry reader: Gate describes public frames and
     // the outbox its trusted frames through the same descriptor cache.
-    let cards = vala_bifrost_redux::gate::attribution::CardRegistry::new(postgres.wyrd().clone());
+    let cards = bifrost_oracle::gate::attribution::CardRegistry::new(postgres.wyrd().clone());
     // The one process Scribe outbox: Gate, Oracle, peer security, every
     // request-path decision, gateway capture, and Verifier results stage on
     // it. It submits to the local Scribe, else to a peer Scribe, in frames
@@ -983,7 +982,7 @@ pub async fn compose_bifrost(
                     &scribe_outbox,
                 )),
             ));
-            let ingress_observer: Arc<dyn vala_bifrost_redux::usage::IngressBudgetObserver> =
+            let ingress_observer: Arc<dyn bifrost_oracle::usage::IngressBudgetObserver> =
                 Arc::clone(tenant_policies.ingress_budget()) as _;
             parts.scribe.set_ingress_observer(ingress_observer);
             let fragment_security_audit = Arc::new(
@@ -1071,27 +1070,35 @@ pub async fn compose_bifrost(
             },
         ));
         let interceptor =
-            vala_bifrost_redux::gate::auth::ingest_auth_interceptor(Arc::clone(&token_verifier));
+            bifrost_oracle::gate::auth::ingest_auth_interceptor(Arc::clone(&token_verifier));
         let ingest_limits = scribe_config.ingest_limits();
         let gate = match scribe.as_ref() {
-            Some(runtime) => vala_bifrost_redux::gate::Gate::with_scribe(
+            Some(runtime) => bifrost_oracle::gate::Gate::with_scribe(
                 Arc::clone(runtime.ingest()),
                 interceptor,
                 ingest_limits,
             ),
-            None => vala_bifrost_redux::gate::Gate::without_scribe(interceptor, ingest_limits),
+            None => bifrost_oracle::gate::Gate::without_scribe(interceptor, ingest_limits),
         }
-        .with_query_dispatch(Arc::clone(&query_forwarder)
-            as Arc<dyn vala_bifrost_redux::contracts::OracleQueryDispatch>)
+        .with_query_dispatch(
+            Arc::clone(&query_forwarder) as Arc<dyn bifrost_oracle::oracle::OracleQueryDispatch>
+        )
         .with_audit(Arc::clone(&scribe_outbox))
         .with_card_registry(cards)
         .with_ingress_admission(tenant_policies.ingress_admission(operator_pool.clone()));
+        let bulk_ingest = Arc::new(bifrost_oracle::bulk::BulkIngest::new(
+            Arc::clone(&bifrost),
+            bifrost_resources.bulk_memory_pool(),
+            Arc::clone(&scribe_outbox) as Arc<dyn bifrost_oracle::gate::GateAudit>,
+            bifrost_oracle::bulk::BulkIngestConfig::default(),
+        ));
         Ok::<_, ServerBootError>(crate::state::ComposedBifrost {
             bifrost: crate::state::Bifrost::assembled(crate::state::BifrostComposition {
                 gate,
                 scribe,
                 forge,
                 oracle,
+                bulk_ingest: Some(bulk_ingest),
                 bifrost_storage,
                 transport: bifrost_resources.transport_admission(),
                 token_verifier,
@@ -1880,14 +1887,14 @@ impl OracleRoleBuilder<'_> {
         })?;
         let configured_cpu = resource_plan.effective_cpu as f64;
         let memory_bytes_per_slot = u64::try_from(
-            vala_bifrost_redux::resources::ORACLE_PARTITION_MEMORY_BYTES,
+            bifrost_oracle::resources::ORACLE_PARTITION_MEMORY_BYTES,
         )
         .map_err(|_| ServerBootError::OraclePeer("worker quantum exceeds u64".to_owned()))?;
         // Derive Oracle capability sizing from the portable resource plan.
         let memory_budget_bytes = u64::try_from(resource_plan.managed_memory_bytes)
             .map_err(|_| ServerBootError::OraclePeer("memory budget exceeds u64".to_owned()))?;
         let raw_slots = u32::try_from(
-            vala_bifrost_redux::resources::oracle_worker_slots(resource_plan)
+            bifrost_oracle::resources::oracle_worker_slots(resource_plan)
                 .map_err(|error| ServerBootError::OraclePeer(error.to_string()))?,
         )
         .map_err(|_| ServerBootError::OraclePeer("Oracle slot count exceeds u32".to_owned()))?;
@@ -1999,7 +2006,7 @@ impl OracleRoleBuilder<'_> {
             tail_tls,
             local_scribe.as_ref().map(|scribe| scribe.tail_service()),
         ));
-        let stage_authority: Arc<dyn vala_bifrost_redux::oracle::peer::OracleStageAuthority> =
+        let stage_authority: Arc<dyn bifrost_oracle::oracle::peer::OracleStageAuthority> =
             authority.clone();
         let role = cluster
             .reserve_oracle(advertise_addr, capabilities)
@@ -2025,7 +2032,7 @@ impl OracleRoleBuilder<'_> {
             remote_transport,
             local_scribe.map(|scribe| {
                 Arc::new(crate::oracle::ScribeFragmentExecutor::new(scribe))
-                    as Arc<dyn vala_bifrost_redux::oracle::dispatcher::OraclePeerTransport>
+                    as Arc<dyn bifrost_oracle::oracle::dispatcher::OraclePeerTransport>
             }),
         ));
         let oracle = match OracleEngine::new(OracleBuildConfig {
@@ -2096,7 +2103,7 @@ struct BuiltOracleRole {
     /// Cluster owner used for activation and snapshot publication.
     cluster: Arc<ClusterRegistry>,
     /// Root-derived Oracle resource capability.
-    resources: vala_bifrost_redux::resources::OracleResources,
+    resources: bifrost_oracle::resources::OracleResources,
     /// One process-wide shutdown token retained through lifecycle publication.
     shutdown: CancellationToken,
 }
@@ -2543,16 +2550,16 @@ mod tests {
             effective_cpu: 6,
             oracle_query_slot_limit: None,
             oracle_partition_scan_bytes:
-                vala_bifrost_redux::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                bifrost_oracle::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
             server_memory_min_bytes: 1024 * 1024 * 1024,
             managed_memory_bytes: 3 * 1024 * 1024 * 1024,
             scribe_enabled: false,
             oracle_enabled: false,
             forge_enabled: true,
             scratch_limit_bytes: 1024 * 1024 * 1024,
-            scribe_workers: vala_bifrost_redux::resources::ScribeWorkers::resolve(
+            scribe_workers: bifrost_oracle::resources::ScribeWorkers::resolve(
                 6,
-                vala_bifrost_redux::resources::ScribeWorkerOverrides::default(),
+                bifrost_oracle::resources::ScribeWorkerOverrides::default(),
             ),
         };
         let forge_runtime = ForgeRuntimeConfig::default();
@@ -2571,14 +2578,14 @@ mod tests {
             .expect("composition-derived bounds are usable");
         assert_eq!(
             ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
-            3,
-            "per-plan parallelism allocates half of effective CPU clamped to 1..=8"
+            plan.effective_cpu.clamp(1, 16),
+            "per-plan parallelism allocates effective CPU clamped to 1..=16"
         );
         assert_eq!(ForgeConfig::default_max_plan_parallelism(1), 1);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 1);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 2);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 8);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(64), 8);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 2);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 4);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 16);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(64), 16);
         plan.effective_cpu = 16;
         let worker_16 = super::forge_compaction_worker_config(&plan, &forge_runtime);
         assert_eq!(worker_16.max_task_parallelism, 16);

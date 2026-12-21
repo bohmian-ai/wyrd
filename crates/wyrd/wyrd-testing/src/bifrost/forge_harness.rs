@@ -8,27 +8,27 @@ use std::sync::{Arc, Mutex};
 use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use async_trait::async_trait;
+use bifrost_oracle::catalog::{
+    BifrostCatalog, CreateTableRequest, TableRef, TenantTableBinding, warehouse_uri,
+};
+use bifrost_oracle::forge::{
+    Forge, ForgeBuildConfig, ForgeConfig, ForgeObjectPages, ForgeObjectStore, ForgeObjects,
+    ForgeSchedulerTrigger, ForgeWorkerCompletionObserver,
+};
+use bifrost_oracle::maintenance::StagingFilePublisher;
+use bifrost_oracle::maintenance::staging_file_channel;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::resources::{
+    BifrostResourcePolicy, BifrostRole, BifrostRuntimeResources, ResourceSource,
+    SystemResourceSnapshot,
+};
+use bifrost_oracle::scribe::{NativeIngressTestFrame, ScribeImpl};
+use bifrost_oracle::storage::BifrostStorage;
 use bytes::Bytes;
 use iceberg::table::Table;
 use iceberg::{Catalog, Namespace, NamespaceIdent, TableCommit, TableCreation, TableIdent};
 use iceberg::{Error as IcebergError, ErrorKind as IcebergErrorKind};
 use object_store::ObjectMeta;
-use vala_bifrost_redux::catalog::{
-    BifrostCatalog, CreateTableRequest, TableRef, TenantTableBinding, warehouse_uri,
-};
-use vala_bifrost_redux::forge::{
-    Forge, ForgeBuildConfig, ForgeConfig, ForgeObjectPages, ForgeObjectStore, ForgeObjects,
-    ForgeSchedulerTrigger, ForgeWorkerCompletionObserver,
-};
-use vala_bifrost_redux::maintenance::StagingFilePublisher;
-use vala_bifrost_redux::maintenance::staging_file_channel;
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::resources::{
-    BifrostResourcePolicy, BifrostRole, BifrostRuntimeResources, ResourceSource,
-    SystemResourceSnapshot,
-};
-use vala_bifrost_redux::scribe::{NativeIngressTestFrame, ScribeImpl};
-use vala_bifrost_redux::storage::BifrostStorage;
 use wyrd_spec::DataTenantId;
 
 use super::super::WyrdTestServer;
@@ -61,7 +61,7 @@ fn forge_runtime_resources(
             bifrost_memory_limit_bytes: None,
             scratch_limit_bytes: None,
             effective_cpu: None,
-            scribe_workers: vala_bifrost_redux::resources::ScribeWorkerOverrides::default(),
+            scribe_workers: bifrost_oracle::resources::ScribeWorkerOverrides::default(),
             oracle_query_slot_limit: None,
             oracle_partition_scan_bytes: None,
             scratch_root: Some(scratch_root.to_owned()),
@@ -91,7 +91,7 @@ pub struct ForgeFixture {
     /// Validated configuration used to construct the production-shaped handle.
     pub config: ForgeConfig,
     /// Shared parent budget used to construct the DataFusion memory pool.
-    memory: vala_bifrost_redux::resources::BifrostRoleResources,
+    memory: bifrost_oracle::resources::BifrostRoleResources,
     /// The logical and physical identity of the seeded table.
     pub binding: TenantTableBinding,
     /// The tenant that owns the table and file-list rows.
@@ -128,7 +128,7 @@ struct ForgeFixtureResources {
     /// Keep the Forge spill root alive for the complete fixture lifetime.
     spill_root: Arc<tempfile::TempDir>,
     /// Shared production memory governor.
-    memory: vala_bifrost_redux::resources::BifrostRoleResources,
+    memory: bifrost_oracle::resources::BifrostRoleResources,
     /// Validated configuration held by rebuilt fixtures.
     config: ForgeConfig,
 }
@@ -1250,7 +1250,7 @@ impl ForgeFixture {
     ///
     /// Panics if the in-memory fixture root cannot be snapshotted.
     #[must_use]
-    pub fn memory_snapshot(&self) -> vala_bifrost_redux::resources::ResourceSnapshot {
+    pub fn memory_snapshot(&self) -> bifrost_oracle::resources::ResourceSnapshot {
         self.memory.snapshot().expect("Forge fixture root snapshot")
     }
 
@@ -1424,7 +1424,7 @@ impl ForgeFixture {
                 clock: self.forge.clock_for_test(),
                 completion_observer: supervision.completion_observer,
                 scheduler_trigger: supervision.scheduler_trigger,
-                telemetry: std::sync::Arc::new(vala_bifrost_redux::forge::ForgeTelemetry::new()),
+                telemetry: std::sync::Arc::new(bifrost_oracle::forge::ForgeTelemetry::new()),
             })
             .map_err(|_| "invalid Forge fixture config")?,
         );

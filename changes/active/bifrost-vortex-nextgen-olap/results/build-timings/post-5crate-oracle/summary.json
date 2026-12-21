@@ -1,0 +1,91 @@
+{
+  "label": "post-5crate-oracle",
+  "layout": "split",
+  "packages": [
+    "bifrost-storage",
+    "bifrost-ingest",
+    "bifrost-forge",
+    "bifrost-execution",
+    "bifrost-oracle"
+  ],
+  "git_head": "3a182d8e57f7487d84a599a3bc52372539f95bc7",
+  "git_dirty_paths": 329,
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.0\nLLVM version: 23.1.1",
+  "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+  "nextest": "cargo-nextest 0.9.143 (60fa45f63 2026-08-04)",
+  "linker": "rust-lld: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145) (compatible with GNU linkers)",
+  "host": {
+    "os": "Linux-7.1.5-76070105-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+    "logical_cpus": 32,
+    "ram_bytes": 98742128640
+  },
+  "target_dir": "/home/thorrester/Documents/GitHub/wyrd-worktrees/wyrd-vortex/target",
+  "feature_graph_sha256": "0d49cb0dc954d5e706fe02a8108a0c64dd3f7c3c7a074fde146438228b597d7a",
+  "release_feature_graph_sha256": null,
+  "release_env": null,
+  "samples_per_class": 5,
+  "warmups_per_class": 1,
+  "classes": [
+    {
+      "class": "oracle_test_only_edit",
+      "command": "cargo nextest run --locked -p bifrost-oracle --lib --features bifrost-oracle/test-support --no-tests=fail --timings -E test(=oracle::peer::tests::oracle_peer_projection_digest_is_order_sensitive)",
+      "edit_file": "crates/vala/bifrost-oracle/src/oracle/peer.rs",
+      "edit_package": "bifrost-oracle",
+      "edit_anchor": "fn oracle_peer_projection_digest_is_order_sensitive() {",
+      "pre_edit_sha256": "a46fbeeb5701dad5e0b5e843848dfb3fec00e48473ec7c90a1334b20e48a3c57",
+      "focused_test": "oracle::peer::tests::oracle_peer_projection_digest_is_order_sensitive",
+      "warmup_s": 7.267,
+      "samples": [
+        {
+          "sample": 1,
+          "seconds": 8.391,
+          "recompiled": [
+            "bifrost-oracle"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 2,
+          "seconds": 8.665,
+          "recompiled": [
+            "bifrost-oracle"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 3,
+          "seconds": 8.652,
+          "recompiled": [
+            "bifrost-oracle"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 4,
+          "seconds": 7.224,
+          "recompiled": [
+            "bifrost-oracle"
+          ],
+          "source_sha256_restored": true
+        },
+        {
+          "sample": 5,
+          "seconds": 6.978,
+          "recompiled": [
+            "bifrost-oracle"
+          ],
+          "source_sha256_restored": true
+        }
+      ],
+      "timing_html": "timings/oracle_test_only_edit.html",
+      "median_s": 8.391,
+      "min_s": 6.978,
+      "max_s": 8.665,
+      "recompiled_union": [
+        "bifrost-oracle"
+      ]
+    }
+  ]
+}

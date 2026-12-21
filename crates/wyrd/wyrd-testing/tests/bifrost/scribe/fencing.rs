@@ -1,6 +1,6 @@
 //! Tenant, partition, and schema fences around one Scribe table name.
 
-use vala_bifrost_redux::namespaces::BifrostNamespace;
+use bifrost_oracle::namespaces::BifrostNamespace;
 
 use super::support::{
     EVENT_TIME, append_batch, append_values_at, await_persistence_drained, hour_start,
@@ -166,10 +166,10 @@ async fn scribe_tenant_partition_schema_fencing() {
         .await
         .expect("both partitions freeze");
     await_persistence_drained(&scribe).await;
-    let early_partition = vala_bifrost_redux::catalog::TimeGranularity::Hour
+    let early_partition = bifrost_oracle::catalog::TimeGranularity::Hour
         .bucket(early)
         .expect("the earlier event time has an hour partition");
-    let late_partition = vala_bifrost_redux::catalog::TimeGranularity::Hour
+    let late_partition = bifrost_oracle::catalog::TimeGranularity::Hour
         .bucket(late)
         .expect("the later event time has an hour partition");
     assert!(
@@ -188,7 +188,7 @@ async fn scribe_tenant_partition_schema_fencing() {
         .iter()
         .filter(|live| live.key.partition.time() == late_partition)
         .filter_map(|live| match &live.authority {
-            vala_bifrost_redux::scribe::hot_source::HotAuthority::StagedRun { wal, .. } => {
+            bifrost_oracle::scribe::hot_source::HotAuthority::StagedRun { wal, .. } => {
                 Some((wal.0.as_u64(), wal.1.as_u64()))
             }
             _ => None,

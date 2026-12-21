@@ -16,14 +16,14 @@ mod pg_tests {
         DIRECT, McpJourneyError, WRITES, discover, problem, refusal, structured, transport,
     };
 
+    use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
+    use bifrost_oracle::namespaces::BifrostNamespace;
     use rmcp::ClientServiceExt as _;
     use rmcp::ServiceError;
     use rmcp::model::ErrorCode;
     use rmcp::model::{CacheScope, CallToolRequestParams, Tool};
     use rmcp::service::{RoleClient, RunningService};
     use serde_json::{Value as JsonValue, json};
-    use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
-    use vala_bifrost_redux::namespaces::BifrostNamespace;
     use wyrd_client::transport::credential::ResolvedCredential;
     use wyrd_runtime::Permission;
     use wyrd_server::mcp::probe;

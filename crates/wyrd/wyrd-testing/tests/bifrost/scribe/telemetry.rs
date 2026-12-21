@@ -9,8 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::tables::{DomainTable, ObjectsTable};
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::tables::{DomainTable, ObjectsTable};
 use wyrd_telemetry::CapturedSpan;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::telemetry::{
@@ -919,7 +919,7 @@ fn variant_cohort(first: i64) -> Vec<(i64, String)> {
 async fn variant_layouts_survive_memory_stage_publication_and_restart() {
     use super::recovery::read_documents;
     use arrow::datatypes::{DataType, Field};
-    use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
+    use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
 
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
     let builder =
@@ -947,7 +947,7 @@ async fn variant_layouts_survive_memory_stage_publication_and_restart() {
     let table = format!("{}.{name}", BifrostNamespace::Datasets.as_str());
     let client = tenant_client(&server, tenant).await;
     let scribe = server.bifrost_scribe().expect("the pod owns a Scribe");
-    let layouts = |scribe: &vala_bifrost_redux::scribe::ScribeImpl| {
+    let layouts = |scribe: &bifrost_oracle::scribe::ScribeImpl| {
         scribe
             .writable_variant_layouts_for_test(tenant, &table_ref)
             .expect("writable layouts are inspectable")
@@ -1066,7 +1066,7 @@ async fn variant_layouts_survive_memory_stage_publication_and_restart() {
 async fn benchmark_control_stages_and_publishes_on_request() {
     use super::recovery::read_documents;
     use arrow::datatypes::{DataType, Field};
-    use vala_bifrost_redux::catalog::{CreateTableRequest, TableRef};
+    use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
 
     let data_root = tempfile::tempdir().expect("durable Bifrost data root");
     let server = WyrdTestServer::builder()
@@ -1210,7 +1210,7 @@ async fn control_decisions(server: &WyrdTestServer) -> usize {
         .await_audit_retained()
         .await
         .expect("audit retention settles");
-    let replayed = vala_bifrost_redux::scribe::replay::replay_wal_directory(
+    let replayed = bifrost_oracle::scribe::replay::replay_wal_directory(
         server
             .scribe_wal_root_for_test()
             .expect("the in-process server owns a WAL root"),

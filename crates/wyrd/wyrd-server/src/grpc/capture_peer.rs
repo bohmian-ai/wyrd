@@ -16,9 +16,9 @@
 
 use std::sync::Arc;
 
-use vala_bifrost_redux::contracts::Scribe;
-use vala_bifrost_redux::gate::IngestError;
-use vala_bifrost_redux::gate::attribution::CardRegistry;
+use bifrost_oracle::contracts::Scribe;
+use bifrost_oracle::gate::IngestError;
+use bifrost_oracle::gate::attribution::CardRegistry;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::request_id::RequestId;
 use wyrd_tonic::tonic::{Request, Response, Status};
@@ -149,8 +149,8 @@ impl ScribeCapturePeerService for ScribeCapturePeerGrpc {
 mod tests {
     use std::sync::Arc;
 
+    use bifrost_oracle::contracts::ScribeError;
     use bytes::Bytes;
-    use vala_bifrost_redux::contracts::ScribeError;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::request_id::RequestId;
     use wyrd_tonic::tonic::{Code, Request};

@@ -27,11 +27,14 @@ mod pg_tests {
     fn read(hours: i64) -> Result<CallToolRequestParams, McpJourneyError> {
         let now = Utc::now();
         let arguments = json!({
-            "from": (now - TimeDelta::hours(hours)).to_rfc3339(),
-            "to": now.to_rfc3339(),
-            "granularity": "hour",
+            "operation": "usage.read",
+            "arguments": {
+                "from": (now - TimeDelta::hours(hours)).to_rfc3339(),
+                "to": now.to_rfc3339(),
+                "granularity": "hour",
+            },
         });
-        Ok(CallToolRequestParams::new("usage.read")
+        Ok(CallToolRequestParams::new("wyrd.read")
             .with_arguments(arguments.as_object().ok_or("an object")?.clone()))
     }
 
@@ -44,10 +47,13 @@ mod pg_tests {
     fn read_days() -> Result<CallToolRequestParams, McpJourneyError> {
         let now = Utc::now();
         let arguments = json!({
-            "from": (now - TimeDelta::days(1)).to_rfc3339(),
-            "to": now.to_rfc3339(),
+            "operation": "usage.read",
+            "arguments": {
+                "from": (now - TimeDelta::days(1)).to_rfc3339(),
+                "to": now.to_rfc3339(),
+            },
         });
-        Ok(CallToolRequestParams::new("usage.read")
+        Ok(CallToolRequestParams::new("wyrd.read")
             .with_arguments(arguments.as_object().ok_or("an object")?.clone()))
     }
 

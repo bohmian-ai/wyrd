@@ -5,9 +5,9 @@
 //! Tenant-then-table rotation is a shard scheduler decision proven by the
 //! scheduler's own tests.
 
-use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::scribe::admission::GLOBAL_INFLIGHT_ITEMS;
-use vala_bifrost_redux::scribe::geometry::DEFAULT_SHARD_COUNT;
+use bifrost_oracle::namespaces::BifrostNamespace;
+use bifrost_oracle::scribe::admission::GLOBAL_INFLIGHT_ITEMS;
+use bifrost_oracle::scribe::geometry::DEFAULT_SHARD_COUNT;
 use wyrd_spec::DataTenantId;
 
 use super::support::{append_values, register_table, sorted_values, tenant_client, unique_table};

@@ -61,6 +61,14 @@ run = [
   "cargo clippy --locked -p wyrd-server --bin wyrd-server -- -D warnings",
 ]
 
+[tasks."lints:bifrost"]
+description = "Scoped Clippy over all five Bifrost crates (all targets, support features) with -D warnings; keeps full `lints` for final acceptance."
+run = "cargo clippy --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --all-targets --features bifrost-storage/test-support,bifrost-ingest/test-support,bifrost-ingest/bench-support,bifrost-forge/test-support,bifrost-execution/test-support,bifrost-oracle/test-support,bifrost-oracle/bench-support -- -D warnings"
+
+[tasks."lints:bifrost:exec"]
+description = "Scoped Clippy for bifrost-execution (all targets, test-support) with -D warnings."
+run = "cargo clippy --locked -p bifrost-execution --all-targets --features test-support -- -D warnings"
+
 [tasks."lint:wyrd-sdk-python"]
 hide = true
 description = "Run the wyrd-sdk-python library clippy check without and with its python boundary feature"
@@ -451,6 +459,29 @@ run = "cargo nextest run --locked -p wyrd-ai --lib"
 description = "Run every Bifrost unit, integration, and Rust/Python/TypeScript journey test under one Postgres lifecycle."
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bifrost:inner'"
 
+[tasks."test:bifrost:rust"]
+description = "Run Rust-only Bifrost unit, integration, and journey lanes under one Postgres lifecycle, skipping Python and TypeScript setup, builds, and journeys."
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bifrost:rust:inner'"
+
+[tasks."test:bifrost:rust:inner"]
+hide = true
+description = "Run the Rust-only Bifrost test scope against an already-provisioned Postgres lifecycle."
+run = "bash scripts/run-bifrost-tests.sh --rust-only"
+
+[tasks."test:bifrost:kernel"]
+description = "Run one exact unit test in its owning Bifrost library (`mise run test:bifrost:kernel -- <package> <exact_test> [--features <csv>] [--cargo-profile <profile>]`), failing closed on empty selection and reporting compile vs execution time separately."
+run = "bash scripts/run-bifrost-kernel-test.sh"
+
+[tasks."test:bifrost:kernel:runner"]
+hide = true
+description = "Regression test for scripts/run-bifrost-kernel-test.sh against a controlled `cargo` on PATH: missing args, empty selection, build failure, and separate compile vs execution timing."
+run = "bash scripts/test-bifrost-kernel-runner.sh"
+
+[tasks."test:bifrost:cost-contracts:runner"]
+hide = true
+description = "Regression test for scripts/run-bifrost-cost-contracts.sh against a controlled `cargo` on PATH: separate package builds, all 23 mandatory fail-on-empty selectors, failed discovery, failing tests, and profile forwarding."
+run = "bash scripts/test-bifrost-cost-contracts-runner.sh"
+
 [tasks."test:bifrost:gate"]
 hide = true
 description = """The gate's share of Bifrost: only the ignored Rust tests. Every non-ignored Rust test belongs to a family lane, and py:test:integration,
@@ -466,7 +497,7 @@ cargo nextest run --locked \
   -p wyrd-client --test integration \
   -p wyrd-testing --test forge --test scribe --test oracle --test otlp --test server \
   -p wyrd-mcp --test mcp \
-  -p vala-bifrost-redux --test integration \
+  -p bifrost-oracle --test integration \
   -P journey --run-ignored=only \
   -E "not test(=qualification::scribe_512_mib_physical_object_qualifies) and (not package(wyrd-client) or test(/^pg_bifrost_e2e::/))"'
 """
@@ -475,6 +506,16 @@ cargo nextest run --locked \
 hide = true
 description = "Run the complete Bifrost test scope against an already-provisioned Postgres lifecycle."
 run = "bash scripts/run-bifrost-tests.sh"
+
+[tasks."test:bifrost:prerequisites"]
+hide = true
+description = "Regression test for the test:bifrost:inner runner against a controlled `mise` on PATH: a failed build:server, py:setup, ts:install, ts:build or ts:build:testing stops the runner with that prerequisite's exit status before anything later launches; with every prerequisite passing, every lane runs in order, and a failed lane fails the aggregate without stopping later lanes. Runs no build, test or Postgres."
+run = "bash scripts/test-bifrost-prerequisites.sh"
+
+[tasks."measure:bifrost:build"]
+hide = true
+description = "Measures Bifrost build-loop latency for `-- <label> [--classes a,b] [--samples N]`: one warm-up and N (default five) timed samples per selected class (default all: warm no-op check; engine, scan, fused, Scribe and Forge private-body edits to a focused unit test; an Oracle test-only edit; a server-only rebuild; complete warm test compilation; engine, scan, fused and private non-inline edits to `bench:build:release`, each with per-unit Cargo timings parsed from its `--timings` report and the effective release profile env). Runs each command in its own process group and kills it on interruption; persists the summary after every sample. Detects the five bifrost-* packages, never cleans the warm target dir, restores and SHA-256-verifies every edited source after each sample, and writes summary.json and summary.md with samples, medians, recompiled crates, toolchain, host and Cargo timing evidence under changes/active/bifrost-vortex-nextgen-olap/results/build-timings/<label>/. Opt-in measurement; part of no gate, CI or verify lane."
+run = "python3 scripts/measure-bifrost-build.py"
 
 [tasks."test:bifrost:unit:rust:inner"]
 hide = true
@@ -490,19 +531,19 @@ dir = "sdks/wyrd-sdk-ts/wyrd"
 depends = ["ts:build"]
 run = "pnpm exec vitest run tests/unit/bifrost-query.test.ts"
 
-[tasks."test:bifrost:integration:redux:inner"]
+[tasks."test:bifrost:integration:oracle:inner"]
 hide = true
-description = "Run the complete vala-bifrost-redux tier-2 suite; its manifest owns the test-only features."
-run = "cargo nextest run --locked -p vala-bifrost-redux -P journey --run-ignored=all"
+description = "Run the unit tests of the five Bifrost production packages (bifrost-storage, bifrost-ingest, bifrost-forge, bifrost-execution, bifrost-oracle) and the single bifrost-oracle tier-2 integration binary, with explicit test/bench support features."
+run = "cargo nextest run --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --features bifrost-oracle/test-support,bifrost-oracle/bench-support --no-tests=fail --run-ignored=all"
 
-[tasks."test:bifrost:integration:redux"]
-description = "Run the complete vala-bifrost-redux tier-2 suite."
-run = "scripts/postgres/with-test-postgres.sh -- mise run test:bifrost:integration:redux:inner"
+[tasks."test:bifrost:integration:oracle"]
+description = "Run the five Bifrost production packages' unit tests and the bifrost-oracle tier-2 integration suite."
+run = "scripts/postgres/with-test-postgres.sh -- mise run test:bifrost:integration:oracle:inner"
 
 [tasks."test:bifrost:integration:sql:inner"]
 hide = true
 description = "Run Vala's Bifrost control-plane SQL tests, excluding the separately bounded Forge scale case."
-run = "cargo nextest run --locked -p vala-sql --test-threads=1"
+run = "cargo nextest run --locked -p vala-sql"
 
 [tasks."test:bifrost:integration:sql"]
 description = "Run Vala's Bifrost control-plane SQL tests."
@@ -513,7 +554,10 @@ hide = true
 description = "Run explicit wyrd-server integration targets that exercise Bifrost serving seams."
 depends = ["ui:build:spa"]
 env = { WYRD_REQUIRE_SPA = "1" }
-run = "cargo nextest run --locked -p wyrd-server --features test-support --test integration --test-threads=1 -E 'test(/^(pg_experiment_tracking|pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke|pg_verification_runtime)::/)'"
+run = """
+cargo nextest run --locked -p wyrd-server --features test-support --test integration --test-threads=1 -E 'test(/^(pg_bifrost_bulk_load_journeys|pg_experiment_tracking|pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke|pg_verification_runtime)::/) and not test(=pg_router_smoke::console_configured_origin)'
+WYRD_PUBLIC_URL=https://console.example.test:8443 cargo nextest run --locked -p wyrd-server --features test-support --test integration --test-threads=1 -E 'test(=pg_router_smoke::console_configured_origin)'
+"""
 
 [tasks."test:operators:integration"]
 description = "Run the Operator connection and delivery Postgres suites: redacted encrypted connections, fanout, retries, deadlines, and pool fairness against local provider fixtures."
@@ -556,15 +600,12 @@ so they stay out of default family lanes) against live Postgres."""
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && mise run test:bifrost:journey:inner'"
 [tasks."test:bifrost:journey:inner"]
 hide = true
-description = """Run every Bifrost tier-1 capability binary, one after another, against
-the live Postgres this lane's parent already stood up. Each capability has a
-`test:bifrost:journey:<capability>` lane of its own; the script calls their
-`:inner` halves so every binary is defined in exactly one place and runs under
-one database lifecycle rather than standing up seven.
-
-The script exists because this cannot be a multiline `run`: mise aborts such a
-run at its first failing line, which would hide every capability behind the
-first broken one. The script runs all seven and reports them together."""
+description = """Run every Bifrost tier-1 capability binary in one cargo-nextest invocation
+against the live Postgres this lane's parent already stood up, so binaries share
+journey slots and steal work across tails while `fail-fast = false` reports
+every failing capability together. Each capability also keeps its own
+`test:bifrost:journey:<capability>` lane for targeted iteration."""
+depends = ["build:server"]
 run = "bash scripts/run-bifrost-journeys.sh"
 
 # --- Per-capability tier-1 lanes -------------------------------------------
@@ -624,8 +665,8 @@ description = "Tier-1 journeys: Verifiers judge in real time, and a failed sched
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bifrost:journey:drift:inner'"
 [tasks."test:bifrost:journey:drift:inner"]
 hide = true
-description = "wyrd-ai verify_in_real_time, verifier_building_blocks, and scheduled_drift_alerts_operator stories; grouped support launches the public Python and Node SDKs"
-depends = ["build:server", "py:setup", "ts:build", "ts:build:testing"]
+description = "wyrd-ai verify_in_real_time, verifier_building_blocks, and scheduled_drift_alerts_operator stories"
+depends = ["build:server"]
 run = "cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^(verify_in_real_time|verifier_building_blocks|scheduled_drift_alerts_operator)::/)'"
 
 [tasks."test:bifrost:journey:forge"]
@@ -672,7 +713,7 @@ run = "cargo nextest run --locked -p wyrd-testing --test oracle -P journey --run
 
 [tasks."bench:build"]
 hide = true
-description = "Builds the dist-profile wyrd-server and the capacity benchmark driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/dist in one uniform cargo build for the benchmark:l1 sweeps, ClickBench, and bench:l2 experiments. wyrd-capacity has zero dependency on wyrd-server, vala-bifrost-redux, or any test-support feature, so building both binaries together never unifies test-support features into the measured server binary and compiles wyrd-server / vala-bifrost-redux strictly once."
+description = "Builds the dist-profile wyrd-server and the capacity benchmark driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/dist in one uniform cargo build for the benchmark:l1 sweeps, ClickBench, and bench:l2 experiments. wyrd-capacity has zero dependency on wyrd-server, any bifrost-* crate, or any test-support feature, so building both binaries together never unifies test-support features into the measured server binary and compiles wyrd-server and the bifrost-* crates strictly once."
 run = """
 flags="-C force-frame-pointers=yes"
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
@@ -682,6 +723,36 @@ export RUSTFLAGS="$flags"
 export CARGO_PROFILE_DIST_DEBUG="line-tables-only"
 export CARGO_PROFILE_DIST_STRIP="none"
 cargo build --locked --profile dist -p wyrd-server --bin wyrd-server --features bench -p wyrd-capacity --bin capacity --target-dir target/profiling
+"""
+
+[tasks."bench:build:release"]
+hide = true
+description = "Builds release-profile (incremental, codegen-units=64, lto=off by default for a <=45s edit-to-binary rebuild; CARGO_PROFILE_RELEASE_INCREMENTAL, CARGO_PROFILE_RELEASE_CODEGEN_UNITS and CARGO_PROFILE_RELEASE_LTO override) wyrd-server and capacity driver with frame pointers (and x86-64-v3 on Linux x86_64) into target/profiling/release for fast paired benchmark triage before dist LTO. WYRD_BENCH_BUILD_TIMINGS=1 adds Cargo --timings and echoes the effective profile env to stderr."
+run = """
+flags="-C force-frame-pointers=yes"
+if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
+  flags="$flags -C target-cpu=x86-64-v3"
+fi
+export RUSTFLAGS="$flags"
+export CARGO_PROFILE_RELEASE_DEBUG="line-tables-only"
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:=64}"
+export CARGO_PROFILE_RELEASE_INCREMENTAL="${CARGO_PROFILE_RELEASE_INCREMENTAL:=true}"
+export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:=off}"
+if [ -n "${WYRD_BENCH_BUILD_TIMINGS:-}" ]; then
+  printf 'effective-env: %s\n' "RUSTFLAGS=$RUSTFLAGS" "CARGO_PROFILE_RELEASE_DEBUG=$CARGO_PROFILE_RELEASE_DEBUG" \
+    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$CARGO_PROFILE_RELEASE_CODEGEN_UNITS" \
+    "CARGO_PROFILE_RELEASE_INCREMENTAL=$CARGO_PROFILE_RELEASE_INCREMENTAL" \
+    "CARGO_PROFILE_RELEASE_LTO=$CARGO_PROFILE_RELEASE_LTO" >&2
+fi
+cargo build --locked --profile release -p wyrd-server --bin wyrd-server --features bench -p wyrd-capacity --bin capacity --target-dir target/profiling ${WYRD_BENCH_BUILD_TIMINGS:+--timings}
+"""
+
+[tasks."bench:build:debug"]
+hide = true
+description = "Builds debug-profile wyrd-server (with bench feature) and capacity driver with frame pointers into target/debug for fast mini-run functional verification and profiling without LTO."
+run = """
+export RUSTFLAGS="-C force-frame-pointers=yes"
+cargo build --locked -p wyrd-server --bin wyrd-server --features bench -p wyrd-capacity --bin capacity
 """
 
 [tasks."bench:build:sdks"]
@@ -725,9 +796,22 @@ description = "L1 Bifrost reads sweep: by default the 7 routine production cases
 run = "scripts/benchmarks/l1.sh bifrost-reads"
 
 [tasks."benchmark:bifrost:clickbench"]
-description = "Standardized ClickHouse ClickBench benchmark against Bifrost on the standard 16 vCPU / 32 GiB dist-profile wyrd-server pod under a fresh repository PostgreSQL. Downloads ClickBench's official 100-file partitioned Parquet dataset (hits_{0..99}.parquet, ~14.8 GB, 99,997,497 rows, 105 columns) into ~/.cache/wyrd/clickbench/hits_partitioned (or WYRD_CLICKBENCH_DATA_DIR), normalizes its schema for Apache Iceberg, ingests all rows through Bifrost::write_batch into bifrost.datasets.hits, publishes via Scribe, restarts wyrd-server to clear all in-process caches, and runs all 43 official ClickBench SQL queries (Q0..Q42) for 3 runs each (1 cold + 2 hot). Flags: `-- --files <1..=100>` (default 100; use 1 for a ~1M-row smoke), `-- --queries 0,20,42`, `-- --runs <N>`, `-- --data-dir <path>`, `-- --verify` (cross-checks outputs against local DataFusion), `-- --tuned`, `-- --keep-state <dir>`, `-- --reuse-state <dir>`, `-- --profile [cpu|heap|both]`, `-- --allow-dirty`. Writes ClickBench-compatible result.json and summary.md under target/benchmarks/clickbench/<timestamp>/. Opt-in benchmark; part of no gate, CI or verify lane."
-depends = ["bench:build"]
-run = "scripts/postgres/with-test-postgres.sh -- target/profiling/dist/capacity clickbench"
+description = "Standardized ClickHouse ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh on the standard 16 vCPU / 32 GiB wyrd-server pod under a fresh repository PostgreSQL. Pass `-- --debug` to build and run fast debug binaries (`bench:build:debug`) instead of dist/LTO (`bench:build`). Flags: `-- --debug`, `-- --files <1..=100>` (default 100; use 1 for a ~1M-row smoke), `-- --queries 0,20,42`, `-- --runs <N>`, `-- --data-dir <path>`, `-- --verify` (cross-checks outputs against local DataFusion), `-- --tuned`, `-- --keep-state <dir>`, `-- --reuse-state <dir>`, `-- --profile [cpu|heap|both]`, `-- --allow-dirty`. Opt-in benchmark; part of no gate, CI or verify lane."
+env = { WYRD_CLICKBENCH_AUTO_BUILD = "1", WYRD_CPU_LIMIT = "16", WYRD_MEMORY_LIMIT_BYTES = "34359738368" }
+run = "benchmarks/clickbench/benchmark.sh"
+
+[tasks."benchmark:bifrost:clickbench:32c64g"]
+description = "Tier-2 scaling ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh on a 32 vCPU / 64 GiB wyrd-server pod (emulating c6a.8xlarge). Accepts `-- --debug` and the exact same flags as benchmark:bifrost:clickbench. Opt-in benchmark; part of no gate, CI or verify lane."
+env = { WYRD_CLICKBENCH_AUTO_BUILD = "1", WYRD_CPU_LIMIT = "32", WYRD_MEMORY_LIMIT_BYTES = "68719476736" }
+run = "benchmarks/clickbench/benchmark.sh"
+
+[tasks."report:bifrost:clickbench"]
+description = "Render a native ClickBench report (with SHA-256 provenance and 3-repetition qualification status) from a result.json artifact."
+run = "cargo run --locked -p wyrd-capacity --bin capacity -- report"
+
+[tasks."compare:bifrost:clickbench"]
+description = "Compare a candidate ClickBench result.json against a frozen control and stage-specific reference with strict provenance, reuse-regime, and exact repetition-pairing checks."
+run = "cargo run --locked -p wyrd-capacity --bin capacity -- compare"
 
 [tasks."test:benchmark:l1"]
 description = "Harness lane for the L1 sweep path: one smoke-scale case per category (Bifrost reads, Bifrost writes, Verification, Gateway) runs through the real supervisor, PostgreSQL wrapper and records, and each must be VALID, keep its case record and summary row, and leave no Compose resource or storage behind; the four run one at a time, each case with its own fresh PostgreSQL project. Checks the workflow, never performance; needs Docker and is part of no gate or CI lane."
@@ -784,7 +868,7 @@ hide = true
 description = "Run Python Bifrost journeys against an already-provisioned Postgres lifecycle."
 dir = "sdks/wyrd-sdk-python"
 depends = ["py:setup"]
-run = "uv run python -m pytest -q -m 'integration and not local_dev' tests/integration/bifrost tests/integration/test_query_bifrost.py tests/integration/test_otel_export.py tests/integration/otel/test_otel_signals.py tests/integration/test_observe_a_run.py tests/integration/observe/test_observation_surface.py tests/integration/test_verify_in_real_time.py tests/integration/test_verifier_building_blocks.py tests/integration/test_local_development.py tests/integration/test_support_desk.py tests/integration/test_scheduled_drift_alerts_operator.py tests/integration/test_operator_connections.py tests/integration/test_github_connection.py tests/integration/otel/frameworks tests/integration/test_asgi_integration.py"
+run = "uv run python -m pytest -q -m 'integration and not local_dev' tests/integration/bifrost tests/integration/test_query_bifrost.py tests/integration/test_otel_export.py tests/integration/otel/test_otel_signals.py tests/integration/test_observe_a_run.py tests/integration/observe/test_observation_surface.py tests/integration/test_verify_in_real_time.py tests/integration/test_verifier_building_blocks.py tests/integration/test_local_development.py tests/integration/test_support_desk.py tests/integration/test_scheduled_drift_alerts_operator.py tests/integration/otel/frameworks tests/integration/test_asgi_integration.py"
 
 [tasks."test:bifrost:journey:typescript"]
 description = "Tier-1 journeys: TypeScript Bifrost client, query and write surfaces"
@@ -795,11 +879,210 @@ hide = true
 description = "Run the TypeScript Bifrost journey against an already-provisioned Postgres lifecycle."
 dir = "sdks/wyrd-sdk-ts/wyrd"
 depends = ["ts:build", "ts:build:testing"]
-run = "pnpm exec vitest run tests/integration/query-bifrost.test.ts tests/integration/query-results.test.ts tests/integration/variant-tables.test.ts tests/integration/every-iceberg-column-type.test.ts tests/integration/register-a-table-from-a-model.test.ts tests/integration/three-timestamp-types.test.ts tests/integration/table-time-column.test.ts tests/integration/bifrost-write.test.ts tests/integration/otel-export.test.ts tests/integration/otel-signals.test.ts tests/integration/agents-trace-processor.test.ts tests/integration/observe-a-run.test.ts tests/integration/observation-surface.test.ts tests/integration/verify-in-real-time.test.ts tests/integration/verifier-building-blocks.test.ts tests/integration/action-timeline.test.ts tests/integration/local-development.test.ts tests/integration/support-desk.test.ts tests/integration/scheduled-drift-alerts-operator.test.ts tests/integration/operator-connections.test.ts tests/integration/operator-connection-refusals.test.ts tests/integration/github-connection.test.ts tests/integration/github-connection-not-configured.test.ts"
+run = "pnpm exec vitest run tests/integration/query-bifrost.test.ts tests/integration/query-results.test.ts tests/integration/variant-tables.test.ts tests/integration/every-iceberg-column-type.test.ts tests/integration/register-a-table-from-a-model.test.ts tests/integration/three-timestamp-types.test.ts tests/integration/table-time-column.test.ts tests/integration/bifrost-write.test.ts tests/integration/otel-export.test.ts tests/integration/otel-signals.test.ts tests/integration/agents-trace-processor.test.ts tests/integration/observe-a-run.test.ts tests/integration/observation-surface.test.ts tests/integration/verify-in-real-time.test.ts tests/integration/verifier-building-blocks.test.ts tests/integration/action-timeline.test.ts tests/integration/local-development.test.ts tests/integration/support-desk.test.ts tests/integration/scheduled-drift-alerts-operator.test.ts"
+
+[tasks."lint:bifrost:file-lines"]
+description = "Enforce the 2,500-line ceiling on every Rust file under every crates/vala/bifrost-*/src root and on added/modified Rust files in the pinned Vortex fork. Already oversized, previously ungoverned files are frozen at their exact path, line count, and SHA-256 content digest; any change to one, or any new oversized file, fails."
+shell = "bash -c"
+run = '''
+set -euo pipefail
+
+max_lines=2500
+vortex_base="f2a768d3d0e4123b25bbf7708e16956a8dbca5c1"
+bifrost_packages="bifrost-storage bifrost-ingest bifrost-forge bifrost-execution bifrost-oracle"
+cargo_toml="Cargo.toml"
+
+# Frozen baseline of oversized files that predate governance of their tree.
+# Each entry is "<exact line count> <sha256> <path>". Only a byte-identical
+# file at the exact path passes; bring a file within the ceiling and delete its
+# entry.
+# Forge orphan GC, previously ungoverned before the bifrost-forge extraction:
+grandfathered="3315 6967c4742c1d6a1314744ec9c177ba8521c9751a416061e4a1557427d30e0ee9 crates/vala/bifrost-forge/src/forge/orphan_gc.rs"
+
+fail() {
+  printf 'lint:bifrost:file-lines: %s\n' "$1" >&2
+  exit 1
+}
+
+[[ -f "$cargo_toml" && -r "$cargo_toml" ]] || fail "missing or unreadable $cargo_toml"
+for package in $bifrost_packages; do
+  [[ -d "crates/vala/$package/src" ]] || fail "missing Bifrost root: crates/vala/$package/src"
+done
+
+vortex_pins=$(
+  awk '
+    /^(vortex|vortex-datafusion|vortex-onpair)[[:space:]]*=/ {
+      line = $0
+      git_url = ""
+      rev = ""
+      if (match(line, /git[[:space:]]*=[[:space:]]*"[^"]+"/)) {
+        git_url = substr(line, RSTART, RLENGTH)
+        sub(/^git[[:space:]]*=[[:space:]]*"/, "", git_url)
+        sub(/"$/, "", git_url)
+      }
+      if (match(line, /rev[[:space:]]*=[[:space:]]*"[0-9a-fA-F]+"/)) {
+        rev = substr(line, RSTART, RLENGTH)
+        sub(/^rev[[:space:]]*=[[:space:]]*"/, "", rev)
+        sub(/"$/, "", rev)
+      }
+      print $1 "\t" git_url "\t" rev
+    }
+  ' "$cargo_toml"
+)
+
+[[ -n "$vortex_pins" ]] || fail "could not find vortex dependency pins in $cargo_toml"
+
+vortex_url=""
+vortex_rev=""
+pin_count=0
+while IFS=$'\t' read -r crate_name url rev; do
+  [[ -n "$url" ]] || fail "missing git url for $crate_name in $cargo_toml"
+  if [[ ! "$rev" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    fail "missing or invalid 40-hex rev for $crate_name in $cargo_toml"
+  fi
+  if [[ -z "$vortex_url" ]]; then
+    vortex_url="$url"
+    vortex_rev="$rev"
+  else
+    [[ "$url" == "$vortex_url" ]] || fail "mismatched vortex git urls in $cargo_toml: $vortex_url vs $url"
+    [[ "$rev" == "$vortex_rev" ]] || fail "mismatched vortex revs in $cargo_toml: $vortex_rev vs $rev"
+  fi
+  pin_count=$((pin_count + 1))
+done <<< "$vortex_pins"
+
+(( pin_count == 3 )) || fail "expected 3 vortex dependency pins (vortex, vortex-datafusion, vortex-onpair), found $pin_count"
+
+if [[ -n "${WYRD_VORTEX_FORK_DIR:-}" ]]; then
+  vortex_root="$WYRD_VORTEX_FORK_DIR"
+elif [[ "$vortex_url" == file://* ]]; then
+  vortex_root="${vortex_url#file://}"
+else
+  fail "vortex git pin is not a local file:// checkout ($vortex_url) and WYRD_VORTEX_FORK_DIR is unset"
+fi
+
+[[ -d "$vortex_root" ]] || fail "missing Vortex fork root: $vortex_root"
+git -C "$vortex_root" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+  || fail "Vortex root is not a git work tree: $vortex_root"
+
+base_resolved=$(git -C "$vortex_root" rev-parse --verify "${vortex_base}^{commit}" 2>/dev/null) \
+  || fail "cannot resolve Vortex base revision $vortex_base in $vortex_root"
+pin_resolved=$(git -C "$vortex_root" rev-parse --verify "${vortex_rev}^{commit}" 2>/dev/null) \
+  || fail "cannot resolve pinned Vortex revision $vortex_rev in $vortex_root"
+head_resolved=$(git -C "$vortex_root" rev-parse --verify "HEAD^{commit}" 2>/dev/null) \
+  || fail "cannot resolve Vortex HEAD in $vortex_root"
+
+[[ "$head_resolved" == "$pin_resolved" ]] \
+  || fail "Vortex checkout HEAD ($head_resolved) does not match pinned revision in $cargo_toml ($pin_resolved)"
+git -C "$vortex_root" diff --quiet "$pin_resolved" -- '*.rs' \
+  || fail "Vortex checkout has uncommitted Rust changes diverging from pinned revision $pin_resolved"
+
+inventory_tmp=$(mktemp)
+trap 'rm -f "$inventory_tmp"' EXIT
+
+violations=0
+overall_max=0
+grandfathered_seen=0
+grandfathered_total=$(grep -c '^[0-9]' <<< "$grandfathered")
+
+frozen_entry() {
+  local wanted="$1" frozen digest entry
+  while read -r frozen digest entry; do
+    if [[ "$entry" == "$wanted" ]]; then
+      printf '%s %s' "$frozen" "$digest"
+      return 0
+    fi
+  done <<< "$grandfathered"
+  return 1
+}
+
+check_file() {
+  local path="$1"
+  [[ -f "$path" && -r "$path" ]] || fail "missing or unreadable file: $path"
+  local raw count
+  raw=$(wc -l < "$path")
+  count="${raw//[[:space:]]/}"
+  [[ "$count" =~ ^[0-9]+$ ]] || fail "unexpected wc -l output for $path: $raw"
+  local entry frozen frozen_digest digest
+  if entry=$(frozen_entry "$path"); then
+    read -r frozen frozen_digest <<< "$entry"
+    grandfathered_seen=$((grandfathered_seen + 1))
+    digest=$(shasum -a 256 "$path") || fail "shasum failed for $path"
+    digest="${digest%% *}"
+    if (( count != frozen )) || [[ "$digest" != "$frozen_digest" ]]; then
+      printf 'lint:bifrost:file-lines: FAIL %6d/%s != frozen %d/%s  %s (grandfathered file changed; bring it within %d lines and delete its entry)\n' \
+        "$count" "$digest" "$frozen" "$frozen_digest" "$path" "$max_lines" >&2
+      violations=$((violations + 1))
+    fi
+    return
+  fi
+  if (( count > overall_max )); then
+    overall_max=$count
+  fi
+  if (( count > max_lines )); then
+    printf 'lint:bifrost:file-lines: FAIL %6d > %d  %s\n' "$count" "$max_lines" "$path" >&2
+    violations=$((violations + 1))
+  fi
+}
+
+last_tree_count=0
+
+check_tree() {
+  local root="$1"
+  local label="$2"
+  local count=0
+  find "$root" -name '*.rs' -print0 > "$inventory_tmp" \
+    || fail "find enumeration failed for $label root: $root"
+  while IFS= read -r -d '' file; do
+    check_file "$file"
+    count=$((count + 1))
+  done < "$inventory_tmp"
+  (( count > 0 )) || fail "empty Rust inventory for $label root: $root"
+  last_tree_count=$count
+}
+
+bifrost_count=0
+bifrost_roots=0
+for root in crates/vala/bifrost-*/src; do
+  check_tree "$root" "${root#crates/vala/}"
+  bifrost_count=$((bifrost_count + last_tree_count))
+  bifrost_roots=$((bifrost_roots + 1))
+done
+(( grandfathered_seen == grandfathered_total )) \
+  || fail "only $grandfathered_seen of $grandfathered_total grandfathered files found at their frozen paths; delete or update stale entries"
+
+vortex_count=0
+git -C "$vortex_root" diff --no-renames --name-only --diff-filter=AM -z "${base_resolved}..${pin_resolved}" -- '*.rs' > "$inventory_tmp" \
+  || fail "git diff enumeration failed for Vortex fork: $vortex_root"
+while IFS= read -r -d '' rel; do
+  check_file "$vortex_root/$rel"
+  vortex_count=$((vortex_count + 1))
+done < "$inventory_tmp"
+(( vortex_count > 0 )) || fail "empty added/modified Rust inventory in Vortex fork ($base_resolved..$pin_resolved)"
+
+if (( violations > 0 )); then
+  fail "$violations file(s) exceed the $max_lines-line limit or changed a frozen baseline"
+fi
+
+printf 'lint:bifrost:file-lines: OK (bifrost=%d files in %d roots, %d frozen; vortex=%d files; max=%d/%d lines)\n' \
+  "$bifrost_count" "$bifrost_roots" "$grandfathered_total" "$vortex_count" "$overall_max" "$max_lines"
+'''
 
 [tasks."verify:bifrost"]
-description = "Complete Bifrost change gate: fmt, Clippy, dependency and tenant-isolation checks, plus every Bifrost test tier and language surface."
-depends = ["check", "check:deps", "check:tenant-isolation", "test:bifrost"]
+description = "Complete Bifrost change gate: fmt, Clippy, file-line ceiling, dependency and tenant-isolation checks, plus every Bifrost test tier and language surface."
+depends = ["check", "check:deps", "check:tenant-isolation", "lint:bifrost:file-lines", "test:bifrost"]
+
+[tasks."verify:bifrost:rust"]
+description = "Rust-only Bifrost development gate: fmt check, scoped Bifrost Clippy, file-line ceiling, dependency and tenant-isolation checks, plus Rust-only Bifrost test lanes (skips Python/TypeScript setup, builds, and journeys). Keeps `verify:bifrost` unconditional for final acceptance."
+depends = ["fmt:check", "lints:bifrost", "check:deps", "check:tenant-isolation", "lint:bifrost:file-lines", "test:bifrost:rust"]
+
+[tasks."verify:bifrost:cost-contracts"]
+description = "Deterministic Bifrost executable cost contracts in release profile, run in their owning packages (bifrost-execution, bifrost-storage): layout ceilings, allocator/byte/reservation budgets, decode/scan reuse, composite carried-hash, bounded dict tables, and grouped distinct. Separate fail-on-empty gates per mandatory family."
+depends = ["lint:bifrost:file-lines"]
+run = "bash scripts/run-bifrost-cost-contracts.sh --profile release"
+
+[tasks."verify:bifrost:cost-contracts:fast"]
+description = "Development-loop Bifrost executable cost contracts using [profile.release-fast] (incremental, codegen-units=64, lto=off). Runs the exact same 23 mandatory fail-on-empty selectors in their owning packages; keeps `verify:bifrost:cost-contracts` on release for final acceptance."
+run = "bash scripts/run-bifrost-cost-contracts.sh --profile release-fast"
 
 [tasks."verify:python-sdk"]
 description = """Complete Python SDK gate: fmt, Clippy, codegen, Python format/lint/types, the wheel boundary, and
@@ -1659,11 +1942,16 @@ hide = true
 description = "Exercise dev:full's wyrd-example-py checkout handling against a throwaway Wyrd checkout and local upstream"
 run = "bash scripts/dev/test-example-app.sh"
 
+[tasks."lint:workspace:governance"]
+description = "Enforce workspace-wide [lints] workspace = true inheritance and the 2,500-line merge-base ratchet for Rust files"
+run = "python3 scripts/checks/workspace-governance.py"
+
 [tasks.check]
-description = "Whole-plan closeout gate: fmt check + all-feature Clippy"
+description = "Whole-plan closeout gate: fmt check, workspace governance, workspace-hack, and all-feature Clippy"
 run = """
 set -eu
 mise run fmt:check
+mise run lint:workspace:governance
 mise run check:workspace-hack
 mise run lints
 """
@@ -1741,10 +2029,32 @@ dir = "sdks/wyrd-sdk-ts/wyrd"
 run = "pnpm exec napi build --platform $([ \"${WYRD_PROFILE:-dev}\" = dev ] || echo --profile \"$WYRD_PROFILE\") --manifest-path ../native/Cargo.toml --output-dir . --package-json-path package.json && test ! -f index.js || mv index.js index.generated.cjs && cp index.d.ts index.d.cts && node -e 'require(\"node:fs\").rmSync(\"dist\", { recursive: true, force: true })' && pnpm exec tsc -p tsconfig.build.json && node -e 'require(\"node:fs\").rmSync(\"index.generated.cjs\", { force: true })'"
 
 [tasks."ts:build:testing"]
-description = "Build the private @wyrd/testing napi harness addon (sdks/wyrd-sdk-ts/native-testing) into sdks/wyrd-sdk-ts/testing; feeds the integration lane only (slice 13a)"
+description = "Build the private @wyrd/testing napi harness addon (sdks/wyrd-sdk-ts/native-testing) into sdks/wyrd-sdk-ts/testing using the host Cargo target directory; feeds the integration lane only (slice 13a)"
 depends = ["ts:install"]
-dir = "sdks/wyrd-sdk-ts/testing"
-run = "pnpm exec napi build --platform --manifest-path ../native-testing/Cargo.toml --output-dir . --package-json-path package.json --js native.cjs --dts native.d.cts"
+run = """
+set -eu
+cargo build --locked -p wyrd-sdk-ts-testing
+target_dir="${CARGO_TARGET_DIR:-target}"
+case "$(uname -s):$(uname -m)" in
+  Linux:x86_64)
+    src="${target_dir}/debug/libwyrd_sdk_ts_testing.so"
+    dst="sdks/wyrd-sdk-ts/testing/wyrd_testing.linux-x64-gnu.node"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    src="${target_dir}/debug/libwyrd_sdk_ts_testing.so"
+    dst="sdks/wyrd-sdk-ts/testing/wyrd_testing.linux-arm64-gnu.node"
+    ;;
+  Darwin:arm64)
+    src="${target_dir}/debug/libwyrd_sdk_ts_testing.dylib"
+    dst="sdks/wyrd-sdk-ts/testing/wyrd_testing.darwin-arm64.node"
+    ;;
+  *)
+    echo "unsupported host platform for @wyrd/testing: $(uname -s):$(uname -m)" >&2
+    exit 1
+    ;;
+esac
+cp -f "$src" "$dst"
+"""
 
 [tasks."ts:napi:check"]
 description = "Fail if the public wyrd-ai napi-generated index.d.ts is not committed/current (slice 13a; Node analogue of .pyi drift). Scoped to the SDK declaration, not the harness."

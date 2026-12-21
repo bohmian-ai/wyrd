@@ -2,8 +2,8 @@
 
 use std::pin::Pin;
 
+use bifrost_oracle::oracle::OracleQueryStream;
 use futures_util::Stream;
-use vala_bifrost_redux::oracle::OracleQueryStream;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::BifrostError;
@@ -23,7 +23,7 @@ pub(crate) type QueryGrpcStream =
 /// Owns one Oracle stream through terminal completion or synchronous transport drop.
 struct QueryGrpcStreamOwner {
     /// Oracle stream whose admission and renewal guards must be cancelled.
-    query: Option<vala_bifrost_redux::oracle::OracleQueryStream>,
+    query: Option<bifrost_oracle::oracle::OracleQueryStream>,
 }
 
 impl Stream for QueryGrpcStreamOwner {
@@ -99,7 +99,7 @@ async fn caller(
     Ok(Caller {
         data_tenant_id: verified.principal.tenant_id,
         principal: verified.principal,
-        request_id: vala_bifrost_redux::gate::auth::read_or_mint_request_id(metadata),
+        request_id: bifrost_oracle::gate::auth::read_or_mint_request_id(metadata),
         delegation_chain: verified.delegation_chain,
         executed_by: None,
     })
@@ -285,9 +285,9 @@ mod tests {
         BifrostQueryGrpc, BifrostQueryService, insert_request_id, proto, query_status,
         query_stream_response,
     };
+    use bifrost_oracle::oracle::OracleQueryStream;
     use futures_util::StreamExt;
     use http_body_util::BodyExt;
-    use vala_bifrost_redux::oracle::OracleQueryStream;
     use wyrd_spec::vala::BifrostError;
     use wyrd_spec::vala::api::{
         QueryBatchFrame, QuerySchemaFrame, QuerySource, QueryStreamFrame, QueryTerminalFrame,
@@ -306,7 +306,7 @@ mod tests {
         let owner = wyrd_spec::DataTenantId::new_v7();
         let other = wyrd_spec::DataTenantId::new_v7();
         let request_id = wyrd_spec::request_id::RequestId::now_v7();
-        let registry = vala_bifrost_redux::oracle::RunningQueryRegistry::new();
+        let registry = bifrost_oracle::oracle::RunningQueryRegistry::new();
         assert!(
             registry.insert(crate::oracle::lifecycle_service::pg_tests::running_entry(
                 owner,
@@ -685,5 +685,178 @@ mod tests {
 
         assert!(!owner.contains("impl Drop for QueryGrpcStreamOwner"));
         assert!(!owner.contains("tokio::spawn"));
+    }
+
+    /// Proves the native gRPC query consumer stops delivering protected frames
+    /// from an already-ready single-batch stream when authority is revoked
+    /// between separately consumed frames.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the first frame does not arrive or the second frame is not
+    /// refused with `Code::PermissionDenied` after revocation.
+    #[test]
+    fn grpc_query_revokes_ready_stream_between_separately_consumed_frames() {
+        use std::sync::Arc;
+
+        use bifrost_oracle::oracle::{AuthorizedQueryContext, OracleQueryDispatch};
+        use wyrd_auth_verify::{TokenVerifier, WyrdAuthVerifySettings};
+        use wyrd_runtime::permission::PermissionSet;
+        use wyrd_runtime::{Principal, PrincipalKind};
+        use wyrd_spec::auth::PrincipalId;
+        use wyrd_spec::request_id::RequestId;
+
+        use crate::AppState;
+        use crate::components::auth::Caller;
+
+        struct ReadyDispatch;
+
+        #[async_trait::async_trait]
+        impl OracleQueryDispatch for ReadyDispatch {
+            async fn dispatch_sql(
+                &self,
+                _context: AuthorizedQueryContext,
+                _request: wyrd_spec::vala::api::BifrostQueryRequest,
+            ) -> Result<OracleQueryStream, BifrostError> {
+                Ok(oracle_stream(vec![
+                    schema_frame(),
+                    QueryStreamFrame::Batch(wyrd_spec::vala::api::QueryBatchFrame {
+                        arrow_ipc_batch: vec![1, 2, 3],
+                    }),
+                    QueryStreamFrame::Terminal(QueryTerminalFrame {
+                        outcome: QueryTerminalOutcome::Success,
+                        query_class: wyrd_spec::vala::api::QueryClass::Interactive,
+                        row_count: 1,
+                        warnings: Vec::new(),
+                        source_completion: complete_sources(),
+                        error: None,
+                        arrow_ipc_eos: EOS.to_vec(),
+                        profile: None,
+                    }),
+                ]))
+            }
+        }
+
+        wyrd_runtime::runtime().block_on(async {
+            let verifier = Arc::new(TokenVerifier::new(
+                crate::test_support::shell_decoding_keys(),
+                "wyrd",
+                WyrdAuthVerifySettings::default(),
+            ));
+            let bifrost = crate::state::Bifrost::test_shell_with_query_dispatch(
+                verifier,
+                crate::test_support::test_catalog().await,
+                Arc::new(ReadyDispatch),
+            );
+            let owners = crate::test_support::shell_owners(
+                crate::test_support::test_server_postgres(),
+                crate::test_support::test_storage(),
+                bifrost,
+            );
+            let state = AppState::from_owners_for_test(owners);
+            let tenant = crate::test_support::test_tenant();
+            let user_uuid = uuid::Uuid::now_v7();
+            let user_id = PrincipalId::new(user_uuid);
+            let snapshot = state
+                .auth
+                .authority
+                .install(
+                    tenant,
+                    state.auth.authority.generation(),
+                    wyrd_auth::authority::TenantAuthority::compile(
+                        wyrd_sql::queries::auth::AuthorityState {
+                            revision: 1,
+                            bindings: sqlx::types::Json(vec![
+                                wyrd_sql::queries::auth::AuthorityBinding {
+                                    role: "reader".to_owned(),
+                                    operations: serde_json::json!([
+                                        {"resource": "bifrost_query", "action": "read"}
+                                    ]),
+                                    scope: serde_json::to_value(wyrd_runtime::PermissionScope::All)
+                                        .expect("scope serializes"),
+                                    user_id: Some(user_uuid),
+                                    service_account_id: None,
+                                    group_id: None,
+                                },
+                            ]),
+                            memberships: sqlx::types::Json(Vec::new()),
+                            users: sqlx::types::Json(vec![user_uuid]),
+                            service_accounts: sqlx::types::Json(Vec::new()),
+                            api_keys: sqlx::types::Json(Vec::new()),
+                        },
+                    )
+                    .expect("authority compiles"),
+                )
+                .expect("authority installs");
+            let verified = wyrd_auth_verify::VerifiedToken {
+                principal: Principal::new(
+                    user_id,
+                    PrincipalKind::User,
+                    tenant,
+                    PermissionSet::default(),
+                ),
+                permission_ceiling: None,
+                delegation_chain: Vec::new(),
+                exp: chrono::Utc::now() + chrono::Duration::minutes(5),
+                iat: chrono::Utc::now(),
+            };
+            let caller = Caller {
+                data_tenant_id: tenant,
+                principal: snapshot
+                    .authorize(&verified)
+                    .expect("caller authorizes from snapshot"),
+                request_id: RequestId::now_v7(),
+                delegation_chain: Vec::new(),
+                executed_by: None,
+            };
+            let oracle = crate::query::service::stream_query(
+                state.clone(),
+                caller,
+                wyrd_spec::vala::api::BifrostQueryRequest {
+                    params: Vec::new(),
+                    sql: "SELECT 1".to_owned(),
+                    deadline_ms: Some(1_000),
+                    profile: false,
+                    row_limit: None,
+                },
+                None,
+            )
+            .await
+            .expect("ready stream opens");
+            let mut grpc_stream = query_stream_response(oracle).into_inner();
+            let first = grpc_stream
+                .next()
+                .await
+                .expect("first gRPC frame arrives")
+                .expect("schema frame succeeds while authority is live");
+            assert!(first.frame.is_some());
+
+            // Revoke the caller's account (revision 2) before consuming the second frame.
+            state
+                .auth
+                .authority
+                .install(
+                    tenant,
+                    state.auth.authority.generation(),
+                    wyrd_auth::authority::TenantAuthority::compile(
+                        wyrd_sql::queries::auth::AuthorityState {
+                            revision: 2,
+                            bindings: sqlx::types::Json(Vec::new()),
+                            memberships: sqlx::types::Json(Vec::new()),
+                            users: sqlx::types::Json(Vec::new()),
+                            service_accounts: sqlx::types::Json(Vec::new()),
+                            api_keys: sqlx::types::Json(Vec::new()),
+                        },
+                    )
+                    .expect("revocation snapshot compiles"),
+                )
+                .expect("revocation snapshot installs");
+            let second = grpc_stream
+                .next()
+                .await
+                .expect("revocation produces terminal gRPC status");
+            let status = second.expect_err("protected batch must be refused after revocation");
+            assert_eq!(status.code(), Code::PermissionDenied);
+        });
     }
 }

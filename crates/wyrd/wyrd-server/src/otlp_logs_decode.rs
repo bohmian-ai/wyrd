@@ -3,24 +3,22 @@
 use std::borrow::Cow;
 use std::mem::size_of;
 
-use vala_bifrost_redux::gate::{
-    AuthContext, IngestError, LogsOutcome, OtlpWireLimits, PreparedExport,
-};
-use vala_bifrost_redux::tables::logs::input::{BodyInput, RecordInput};
-use vala_bifrost_redux::tables::logs::{LogInput, log_row_output_bytes};
-use vala_bifrost_redux::tables::signal::{
+use bifrost_oracle::gate::{AuthContext, IngestError, LogsOutcome, OtlpWireLimits, PreparedExport};
+use bifrost_oracle::tables::logs::input::{BodyInput, RecordInput};
+use bifrost_oracle::tables::logs::{LogInput, log_row_output_bytes};
+use bifrost_oracle::tables::signal::{
     AttributeList, AttributePool, PoolRange, ResourceInput, ScopeInput,
 };
-use wyrd_tonic::otlp::common::v1::{AnyValue, EntityRef, KeyValue};
 use wyrd_tonic::otlp::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use wyrd_tonic::otlp::logs_service::ExportLogsServiceRequest;
 
 use crate::otlp_decode::{
-    AnyValueBodies, GROUP_FAN_OUT, OtlpDecodePlan, PoolDecoder, ProjectedOutput, RESOURCE_FAN_OUT,
-    Scanned, WireFields, WireValue, decode_any_value, decode_key_value, decode_merged_any_value,
-    decode_merged_resource, decode_merged_scope, decode_resource, decode_scope,
-    enforce_expanded_ceiling, last_bytes_across_messages, last_bytes_field, malformed,
-    protobuf_i32, protobuf_u32, repeated_message_count, select_any_value_bodies, text, wrong_wire,
+    AnyValueBodies, GROUP_FAN_OUT, LastLengths, OtlpDecodePlan, PoolDecoder, ProjectedOutput,
+    RESOURCE_FAN_OUT, Scanned, WireAccounting, WireFields, WireValue, decode_any_value,
+    decode_key_value, decode_merged_any_value, decode_merged_resource, decode_merged_scope,
+    decode_resource, decode_scope, enforce_expanded_ceiling, last_bytes_field, protobuf_i32,
+    protobuf_u32, repeated_message_count, text, visit_attribute, visit_merged_any_value,
+    visit_merged_resource, visit_scope, wrong_wire,
 };
 use crate::state::ServerGate;
 
@@ -78,28 +76,19 @@ impl LogsWireFacts {
     fn add_value_bytes(&mut self, amount: usize) -> Result<(), IngestError> {
         self.add_decode_bytes(amount)
     }
+}
 
-    /// Charges public layouts or backing capacity to the decode owner.
-    ///
-    /// # Errors
-    ///
-    /// Returns a malformed refusal on arithmetic overflow.
-    fn add_decode_bytes(&mut self, amount: usize) -> Result<(), IngestError> {
-        self.decode_bytes = self
-            .decode_bytes
-            .checked_add(amount)
-            .ok_or_else(|| malformed("OTLP protobuf capacity overflow"))?;
-        Ok(())
+impl WireAccounting for LogsWireFacts {
+    fn value_depth(&self) -> usize {
+        self.limits.value_depth
     }
 
-    /// Charges one retained key/value element before its nested payload.
-    ///
-    /// # Errors
-    ///
-    /// Returns a malformed refusal on arithmetic overflow.
-    fn add_attribute(&mut self) -> Result<(), IngestError> {
-        self.pool.entries += 1;
-        self.add_decode_bytes(size_of::<KeyValue>())
+    fn decode_bytes_mut(&mut self) -> &mut usize {
+        &mut self.decode_bytes
+    }
+
+    fn pool_counts_mut(&mut self) -> Option<(&mut usize, &mut usize)> {
+        Some((&mut self.pool.entries, &mut self.pool.values))
     }
 }
 
@@ -181,97 +170,20 @@ fn visit_resource_logs(bytes: &[u8], facts: &mut LogsWireFacts) -> Result<(), In
     Ok(())
 }
 
-/// Visits all occurrences merged into one optional resource.
-///
-/// # Errors
-///
-/// Returns a stable refusal for malformed resource fields or configured limits.
-fn visit_merged_resource(
-    bytes: &[u8],
-    wanted_tag: u32,
-    facts: &mut LogsWireFacts,
-) -> Result<(), IngestError> {
-    let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
-    while let Some((tag, value)) = fields.next()? {
-        if tag != wanted_tag {
-            continue;
-        }
-        let WireValue::Bytes(resource) = value else {
-            return Err(wrong_wire("optional resource"));
-        };
-        visit_resource(resource, facts)?;
-    }
-    Ok(())
-}
-
-/// Visits one resource message whose repeated fields append under protobuf merge.
-///
-/// # Errors
-///
-/// Returns a stable refusal for malformed fields or configured limits.
-fn visit_resource(bytes: &[u8], facts: &mut LogsWireFacts) -> Result<(), IngestError> {
-    let pool = facts.pool;
-    let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
-    while let Some((tag, value)) = fields.next()? {
-        match (tag, value) {
-            (1, WireValue::Bytes(attribute)) => visit_attribute(attribute, 0, facts)?,
-            (2, WireValue::Varint(_)) => {}
-            (3, WireValue::Bytes(entity)) => {
-                facts.add_decode_bytes(size_of::<EntityRef>())?;
-                visit_entity_ref(entity, facts)?;
-            }
-            (1..=3, _) => return Err(wrong_wire("resource")),
-            _ => {}
-        }
-    }
-    facts.pool = pool;
-    Ok(())
-}
-
-/// Visits one entity reference, retaining final singular strings and all list strings.
-///
-/// # Errors
-///
-/// Returns a stable refusal for malformed fields or configured limits.
-fn visit_entity_ref(bytes: &[u8], facts: &mut LogsWireFacts) -> Result<(), IngestError> {
-    for tag in [1, 2] {
-        if let Some(value) = last_bytes_field(bytes, tag)? {
-            facts.add_value_bytes(value.len())?;
-        }
-    }
-    let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
-    while let Some((tag, value)) = fields.next()? {
-        match (tag, value) {
-            (1 | 2, WireValue::Bytes(_)) => {}
-            (3 | 4, WireValue::Bytes(value)) => {
-                facts.add_decode_bytes(size_of::<String>())?;
-                facts.add_value_bytes(value.len())?;
-            }
-            (1..=4, _) => return Err(wrong_wire("entity reference")),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 /// Visits one scope group and its merged scope plus repeated records.
 ///
 /// # Errors
 ///
 /// Returns a stable refusal for malformed fields or configured limits.
 fn visit_scope_logs(bytes: &[u8], facts: &mut LogsWireFacts) -> Result<(), IngestError> {
-    for tag in [1, 2] {
-        if let Some(value) = last_bytes_across_messages(bytes, 1, tag)? {
-            facts.add_value_bytes(value.len())?;
-        }
-    }
+    let mut scope_text = LastLengths::<2>::default();
     if let Some(schema) = last_bytes_field(bytes, 3)? {
         facts.add_value_bytes(schema.len())?;
     }
     let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
     while let Some((tag, value)) = fields.next()? {
         match (tag, value) {
-            (1, WireValue::Bytes(scope)) => visit_scope(scope, facts)?,
+            (1, WireValue::Bytes(scope)) => scope_text.merge(visit_scope(scope, facts)?),
             (2, WireValue::Bytes(record)) => {
                 facts
                     .output
@@ -288,27 +200,7 @@ fn visit_scope_logs(bytes: &[u8], facts: &mut LogsWireFacts) -> Result<(), Inges
             _ => {}
         }
     }
-    Ok(())
-}
-
-/// Visits one scope occurrence; repeated attributes append across scope merges.
-///
-/// # Errors
-///
-/// Returns a stable refusal for malformed fields or configured limits.
-fn visit_scope(bytes: &[u8], facts: &mut LogsWireFacts) -> Result<(), IngestError> {
-    let pool = facts.pool;
-    let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
-    while let Some((tag, value)) = fields.next()? {
-        match (tag, value) {
-            (3, WireValue::Bytes(attribute)) => visit_attribute(attribute, 0, facts)?,
-            (1 | 2, WireValue::Bytes(_)) | (4, WireValue::Varint(_)) => {}
-            (1..=4, _) => return Err(wrong_wire("instrumentation scope")),
-            _ => {}
-        }
-    }
-    facts.pool = pool;
-    Ok(())
+    scope_text.charge(facts)
 }
 
 /// Visits every retained variable field and attribute in one log record.
@@ -345,114 +237,6 @@ fn visit_log_record(bytes: &[u8], facts: &mut LogsWireFacts) -> Result<(), Inges
             _ => {}
         }
     }
-    Ok(())
-}
-
-/// Visits one key/value and its final merged value.
-///
-/// # Errors
-///
-/// Returns a stable refusal for malformed fields, excessive depth, or limits.
-fn visit_attribute(
-    bytes: &[u8],
-    value_depth: usize,
-    facts: &mut LogsWireFacts,
-) -> Result<(), IngestError> {
-    facts.add_attribute()?;
-    if let Some(key) = last_bytes_field(bytes, 1)? {
-        facts.add_value_bytes(key.len())?;
-    }
-    visit_merged_any_value(
-        AnyValueBodies::Repeated {
-            parent: bytes,
-            tag: 2,
-        },
-        value_depth + 1,
-        facts,
-    )?;
-    let mut fields = WireFields::with_group_depth(bytes, facts.limits.value_depth);
-    while let Some((tag, value)) = fields.next()? {
-        match (tag, value) {
-            (1 | 2, WireValue::Bytes(_)) => {}
-            (1 | 2, _) => return Err(wrong_wire("key/value")),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Visits one recursive value message.
-///
-/// # Errors
-///
-/// Returns a stable refusal for malformed fields, excessive depth, or limits.
-fn visit_any_value(
-    bytes: &[u8],
-    depth: usize,
-    facts: &mut LogsWireFacts,
-) -> Result<(), IngestError> {
-    visit_merged_any_value(AnyValueBodies::Single(bytes), depth, facts)
-}
-
-/// Charges only the final retained oneof run across merged value bodies.
-///
-/// # Errors
-///
-/// Returns a stable refusal for malformed fields, excessive depth, or limits.
-fn visit_merged_any_value(
-    bodies: AnyValueBodies<'_>,
-    depth: usize,
-    facts: &mut LogsWireFacts,
-) -> Result<(), IngestError> {
-    if depth > facts.limits.value_depth {
-        return Err(malformed("OTLP value nesting depth exceeded"));
-    }
-    let selection = select_any_value_bodies(bodies)?;
-    let mut ordinal = 0_usize;
-    bodies.try_for_each(|body| {
-        let mut fields = WireFields::with_group_depth(body, facts.limits.value_depth);
-        while let Some((tag, value)) = fields.next()? {
-            if !(1..=7).contains(&tag) {
-                continue;
-            }
-            ordinal = ordinal
-                .checked_add(1)
-                .ok_or_else(|| malformed("OTLP oneof occurrence overflow"))?;
-            if ordinal < selection.run_start || tag != selection.tag {
-                continue;
-            }
-            match (tag, value) {
-                (1 | 7, WireValue::Bytes(value)) => facts.add_value_bytes(value.len())?,
-                (2 | 3, WireValue::Varint(_)) | (4, WireValue::Fixed64(_)) => {}
-                (5, WireValue::Bytes(array)) => {
-                    let mut values = WireFields::with_group_depth(array, facts.limits.value_depth);
-                    while let Some((value_tag, value)) = values.next()? {
-                        match (value_tag, value) {
-                            (1, WireValue::Bytes(value)) => {
-                                facts.add_decode_bytes(size_of::<AnyValue>())?;
-                                facts.pool.values += 1;
-                                visit_any_value(value, depth + 1, facts)?;
-                            }
-                            (1, _) => return Err(wrong_wire("OTLP value array")),
-                            _ => {}
-                        }
-                    }
-                }
-                (6, WireValue::Bytes(list)) => {
-                    let mut values = WireFields::with_group_depth(list, facts.limits.value_depth);
-                    while let Some((value_tag, value)) = values.next()? {
-                        match (value_tag, value) {
-                            (1, WireValue::Bytes(value)) => visit_attribute(value, depth, facts)?,
-                            (1, _) => return Err(wrong_wire("OTLP key/value list")),
-                            _ => {}
-                        }
-                    }
-                }
-                _ => return Err(wrong_wire("OTLP any value")),
-            }
-        }
-        Ok(())
-    })?;
     Ok(())
 }
 
@@ -772,24 +556,28 @@ impl<'a> LogInputDecoder<'a> {
     }
 }
 
+/// OTLP logs protobuf decoder tests and shared exact-capacity helpers.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use vala_bifrost_redux::tables::signal::{PooledEntry, PooledValue};
-    use wyrd_tonic::otlp::common::v1::{ArrayValue, InstrumentationScope, KeyValueList, any_value};
+    use crate::otlp_decode::tests::{
+        alternating_value_with_leaf, assert_fixed_any_value, assert_fixed_attributes,
+        assert_fixed_resource, assert_fixed_scope, attribute, field, push_message_field,
+        push_raw_message_field, push_varint,
+    };
+    use crate::otlp_json::{
+        any_value_capacity as decoded_any_value_capacity, attributes_capacity,
+        resource_capacity as decoded_resource_capacity, scope_capacity as decoded_scope_capacity,
+    };
+    use bifrost_oracle::tables::signal::{PooledEntry, PooledValue};
+    use wyrd_tonic::otlp::common::v1::{
+        AnyValue, ArrayValue, EntityRef, InstrumentationScope, KeyValue, KeyValueList, any_value,
+    };
     use wyrd_tonic::otlp::resource::v1::Resource;
     use wyrd_tonic::prost::Message;
 
-    /// Builds one test attribute without hiding production allocation behavior.
-    fn attribute(key: &str, value: any_value::Value) -> KeyValue {
-        KeyValue {
-            key: key.to_owned(),
-            value: Some(AnyValue { value: Some(value) }),
-        }
-    }
-
     /// Computes exact live capacity retained below a generated logs request.
-    fn decoded_logs_capacity(request: &ExportLogsServiceRequest) -> usize {
+    pub(crate) fn decoded_logs_capacity(request: &ExportLogsServiceRequest) -> usize {
         size_of::<ExportLogsServiceRequest>()
             + request.resource_logs.capacity() * size_of::<ResourceLogs>()
             + request
@@ -814,36 +602,10 @@ mod tests {
                 .sum::<usize>()
     }
 
-    /// Computes retained backing beneath one resource.
-    fn decoded_resource_capacity(resource: &Resource) -> usize {
-        decoded_attributes_capacity(&resource.attributes)
-            + resource.entity_refs.capacity() * size_of::<EntityRef>()
-            + resource
-                .entity_refs
-                .iter()
-                .map(|entity| {
-                    entity.schema_url.capacity()
-                        + entity.r#type.capacity()
-                        + entity.id_keys.capacity() * size_of::<String>()
-                        + entity.id_keys.iter().map(String::capacity).sum::<usize>()
-                        + entity.description_keys.capacity() * size_of::<String>()
-                        + entity
-                            .description_keys
-                            .iter()
-                            .map(String::capacity)
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
-    }
-
     /// Computes retained backing beneath one scope group.
     fn decoded_scope_logs_capacity(scope: &ScopeLogs) -> usize {
         scope.schema_url.capacity()
-            + scope.scope.as_ref().map_or(0, |scope| {
-                scope.name.capacity()
-                    + scope.version.capacity()
-                    + decoded_attributes_capacity(&scope.attributes)
-            })
+            + scope.scope.as_ref().map_or(0, decoded_scope_capacity)
             + scope.log_records.capacity() * size_of::<LogRecord>()
             + scope
                 .log_records
@@ -859,65 +621,15 @@ mod tests {
             + record.span_id.capacity()
             + record.event_name.capacity()
             + record.body.as_ref().map_or(0, decoded_any_value_capacity)
-            + decoded_attributes_capacity(&record.attributes)
-    }
-
-    /// Computes vector layouts, keys, and recursive values for attributes.
-    fn decoded_attributes_capacity(attributes: &[KeyValue]) -> usize {
-        size_of_val(attributes)
-            + attributes
-                .iter()
-                .map(|attribute| {
-                    attribute.key.capacity()
-                        + attribute
-                            .value
-                            .as_ref()
-                            .map_or(0, decoded_any_value_capacity)
-                })
-                .sum::<usize>()
-    }
-
-    /// Computes recursive backing storage below one inlined value.
-    fn decoded_any_value_capacity(value: &AnyValue) -> usize {
-        match value.value.as_ref() {
-            Some(any_value::Value::StringValue(value)) => value.capacity(),
-            Some(any_value::Value::BytesValue(value)) => value.capacity(),
-            Some(any_value::Value::ArrayValue(array)) => {
-                array.values.capacity() * size_of::<AnyValue>()
-                    + array
-                        .values
-                        .iter()
-                        .map(decoded_any_value_capacity)
-                        .sum::<usize>()
-            }
-            Some(any_value::Value::KvlistValue(list)) => decoded_attributes_capacity(&list.values),
-            _ => 0,
-        }
-    }
-
-    /// Asserts every recursive repeated collection has no spare capacity.
-    fn assert_fixed_any_value(value: &AnyValue) {
-        match value.value.as_ref() {
-            Some(any_value::Value::ArrayValue(array)) => {
-                assert_eq!(array.values.len(), array.values.capacity());
-                for value in &array.values {
-                    assert_fixed_any_value(value);
-                }
-            }
-            Some(any_value::Value::KvlistValue(list)) => {
-                assert_eq!(list.values.len(), list.values.capacity());
-                for attribute in &list.values {
-                    if let Some(value) = &attribute.value {
-                        assert_fixed_any_value(value);
-                    }
-                }
-            }
-            _ => {}
-        }
+            + attributes_capacity(&record.attributes)
     }
 
     /// Asserts all logs collections and variable fields retain exact capacity.
-    fn assert_fixed_logs_capacity(request: &ExportLogsServiceRequest) {
+    ///
+    /// # Panics
+    ///
+    /// Panics when any vector or variable-width field retains spare capacity.
+    pub(crate) fn assert_fixed_logs_capacity(request: &ExportLogsServiceRequest) {
         assert_eq!(
             request.resource_logs.len(),
             request.resource_logs.capacity()
@@ -925,16 +637,13 @@ mod tests {
         for resource in &request.resource_logs {
             assert_eq!(resource.schema_url.len(), resource.schema_url.capacity());
             if let Some(value) = &resource.resource {
-                assert_eq!(value.attributes.len(), value.attributes.capacity());
-                assert_eq!(value.entity_refs.len(), value.entity_refs.capacity());
+                assert_fixed_resource(value);
             }
             assert_eq!(resource.scope_logs.len(), resource.scope_logs.capacity());
             for scope in &resource.scope_logs {
                 assert_eq!(scope.schema_url.len(), scope.schema_url.capacity());
                 if let Some(value) = &scope.scope {
-                    assert_eq!(value.name.len(), value.name.capacity());
-                    assert_eq!(value.version.len(), value.version.capacity());
-                    assert_eq!(value.attributes.len(), value.attributes.capacity());
+                    assert_fixed_scope(value);
                 }
                 assert_eq!(scope.log_records.len(), scope.log_records.capacity());
                 for record in &scope.log_records {
@@ -943,6 +652,7 @@ mod tests {
                     assert_eq!(record.span_id.len(), record.span_id.capacity());
                     assert_eq!(record.event_name.len(), record.event_name.capacity());
                     assert_eq!(record.attributes.len(), record.attributes.capacity());
+                    assert_fixed_attributes(&record.attributes);
                     if let Some(body) = &record.body {
                         assert_fixed_any_value(body);
                     }
@@ -953,25 +663,7 @@ mod tests {
 
     /// Builds alternating recursive values for exact depth-boundary tests.
     fn alternating_value(depth: usize) -> AnyValue {
-        if depth == 1 {
-            return AnyValue {
-                value: Some(any_value::Value::StringValue("leaf".to_owned())),
-            };
-        }
-        let nested = alternating_value(depth - 1);
-        let value = if depth.is_multiple_of(2) {
-            any_value::Value::ArrayValue(ArrayValue {
-                values: vec![nested],
-            })
-        } else {
-            any_value::Value::KvlistValue(KeyValueList {
-                values: vec![KeyValue {
-                    key: "nested".to_owned(),
-                    value: Some(nested),
-                }],
-            })
-        };
-        AnyValue { value: Some(value) }
+        alternating_value_with_leaf(depth, &any_value::Value::StringValue("leaf".to_owned()))
     }
 
     /// Builds one log export carrying every field, a nested body, and a
@@ -1043,9 +735,8 @@ mod tests {
         let mut bytes = request.encode_to_vec();
         bytes.extend_from_slice(&[0xa0, 0x06, 0x01]);
         let expected = ExportLogsServiceRequest::decode(bytes.as_slice()).expect("prost fixture");
-        let (plan, _) =
-            preflight_logs_protobuf(&bytes, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
-                .expect("logs preflight");
+        let (plan, _) = preflight_logs_protobuf(&bytes, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
+            .expect("logs preflight");
         let decoded = decode_logs_protobuf(&bytes).expect("fixed logs decode");
         assert_eq!(decoded, expected);
         assert_eq!(decoded, request);
@@ -1108,9 +799,8 @@ mod tests {
         push_raw_message_field(&mut request, 1, &resource);
 
         let expected = ExportLogsServiceRequest::decode(request.as_slice()).expect("prost fixture");
-        let (plan, _) =
-            preflight_logs_protobuf(&request, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
-                .expect("logs preflight");
+        let (plan, _) = preflight_logs_protobuf(&request, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
+            .expect("logs preflight");
         let decoded = decode_logs_protobuf(&request).expect("fixed logs decode");
         assert_eq!(decoded, expected);
         assert_eq!(plan.decode_bytes, decoded_logs_capacity(&decoded));
@@ -1139,7 +829,7 @@ mod tests {
             };
             let result = preflight_logs_protobuf(
                 &request.encode_to_vec(),
-                vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
+                bifrost_oracle::limits::OTLP_WIRE_LIMITS,
             );
             assert_eq!(result.is_ok(), accepted, "depth {depth}");
         }
@@ -1156,16 +846,8 @@ mod tests {
             push_varint(&mut bytes, u64::from(tag) << 3 | 4);
         }
         assert!(
-            preflight_logs_protobuf(&bytes, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,)
-                .is_err()
+            preflight_logs_protobuf(&bytes, bifrost_oracle::limits::OTLP_WIRE_LIMITS,).is_err()
         );
-    }
-
-    /// Encodes one length-delimited protobuf field.
-    fn field(tag: u32, body: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        push_raw_message_field(&mut bytes, tag, body);
-        bytes
     }
 
     /// Computes the heap one borrowed log input holds, owned resources and
@@ -1183,11 +865,7 @@ mod tests {
                 .scopes
                 .iter()
                 .filter_map(|group| group.scope.as_deref())
-                .map(|scope| {
-                    scope.name.capacity()
-                        + scope.version.capacity()
-                        + decoded_attributes_capacity(&scope.attributes)
-                })
+                .map(decoded_scope_capacity)
                 .sum::<usize>()
             + input.records.capacity() * size_of::<RecordInput<'_>>()
             + input.pool.entries.capacity() * size_of::<PooledEntry<'_>>()
@@ -1267,8 +945,8 @@ mod tests {
     /// Panics when a fixture falls back or either projection differs.
     #[test]
     fn borrowed_log_decode_projects_like_generated_decode() {
-        use vala_bifrost_redux::gate::attribution::log_card_uids;
-        use vala_bifrost_redux::tables::logs::project_log_input;
+        use bifrost_oracle::gate::attribution::log_card_uids;
+        use bifrost_oracle::tables::logs::project_log_input;
         let mut rich = rich_logs_request().encode_to_vec();
         rich.extend_from_slice(&[0xa0, 0x06, 0x01]);
         let many = ExportLogsServiceRequest {
@@ -1313,7 +991,7 @@ mod tests {
             let generated = decode_logs_protobuf(&bytes).expect("fixture decodes");
             let generated_input = LogInput::from_generated(&generated.resource_logs);
             let (plan, counts) =
-                preflight_logs_protobuf(&bytes, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+                preflight_logs_protobuf(&bytes, bifrost_oracle::limits::OTLP_WIRE_LIMITS)
                     .expect("fixture preflights");
             let borrowed = decode_log_input(&bytes, counts).expect("fixture borrows");
             assert!(
@@ -1387,37 +1065,5 @@ mod tests {
         let invalid_text = export(&field(3, &[0xff]));
         assert!(decode_logs_protobuf(&invalid_text).is_err());
         assert!(decode_log_input(&invalid_text, LogPoolCounts::default()).is_none());
-    }
-
-    /// Appends one canonical protobuf varint.
-    fn push_varint(bytes: &mut Vec<u8>, mut value: u64) {
-        while value >= 0x80 {
-            bytes.push(value.to_le_bytes()[0] | 0x80);
-            value >>= 7;
-        }
-        bytes.push(value.to_le_bytes()[0]);
-    }
-
-    /// Appends a generated message as one length-delimited field.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an encoded length cannot fit `u64`.
-    fn push_message_field(bytes: &mut Vec<u8>, tag: u32, message: &impl Message) {
-        push_raw_message_field(bytes, tag, &message.encode_to_vec());
-    }
-
-    /// Appends an encoded body as one length-delimited field.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an encoded length cannot fit `u64`.
-    fn push_raw_message_field(bytes: &mut Vec<u8>, tag: u32, message: &[u8]) {
-        push_varint(bytes, u64::from(tag) << 3 | 2);
-        push_varint(
-            bytes,
-            u64::try_from(message.len()).expect("invariant: encoded length fits u64"),
-        );
-        bytes.extend_from_slice(message);
     }
 }

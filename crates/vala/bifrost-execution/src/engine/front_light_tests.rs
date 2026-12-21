@@ -2046,10 +2046,15 @@ fn compact_count_writer_holds_then_bypasses_like_push() -> Result<(), DataFusion
         t_r.push_cancellable(rec, &mut store_r, None)?;
     }
     for &rec in &recs {
-        writer.push(rec, &mut store_w)?;
+        writer.push([rec[0], rec[1]], rec[2], rec[3], &mut store_w)?;
     }
     assert!(writer.is_bypass());
     drop(writer);
+    assert!(
+        t_w.direct_slot_bypass_calls() > 0,
+        "post-transition records must use direct-slot bypass"
+    );
+    assert_eq!(t_w.fixed_push_calls(), 0);
     t_w.finish(&mut store_w)?;
     t_r.finish(&mut store_r)?;
     let stored = stored_parts(&store_w)?;

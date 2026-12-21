@@ -447,6 +447,75 @@ fn assert_csa_records(plan: &EngineAggPlan, recs: &[Vec<u64>]) {
 
 /// Runs one `CountSumAvg` edge-case check (both admitted fast path and Arrow
 /// fallback rejection) for `cols_spec` at `bits` (`64` or `128`).
+/// Verifies word-for-word partition-by-partition and carry parity between the
+/// admitted CSA producer and the all-generic fallback under declared bypass.
+///
+/// # Panics
+/// Panics if counters, direct-slot usage, partition records, or carries diverge.
+fn assert_csa_bypass_differential(
+    plan: &EngineAggPlan,
+    aggs: &[AggKind],
+    admitted_tiles: &[(Vec<TileCol<'_>>, usize)],
+    generic_tiles: &[(Vec<TileCol<'_>>, usize)],
+    pool: &Arc<dyn MemoryPool>,
+) {
+    use super::super::tile_ingest::csa::{csa_counters_for_test, reset_csa_counters_for_test};
+    reset_csa_counters_for_test();
+    let csa_bypass = super::t1_phase_tests::ingest_tiles_partitioned(
+        (plan, aggs),
+        admitted_tiles,
+        (None, true),
+        pool,
+    );
+    let csa_cnt = csa_counters_for_test();
+    assert_eq!(
+        (
+            csa_cnt.admitted_tiles,
+            csa_cnt.rejected_tiles,
+            csa_cnt.fold_op_range_calls,
+            csa_cnt.closed_runs,
+        ),
+        (2, 0, 0, 2),
+        "{csa_cnt:?}"
+    );
+    assert_eq!(
+        csa_bypass.direct_slot_bypass_calls, 2,
+        "admitted CSA closed runs must emit via direct-slot bypass"
+    );
+    assert_eq!(csa_bypass.fixed_push_calls, 0);
+
+    reset_csa_counters_for_test();
+    let gen_bypass = super::t1_phase_tests::ingest_tiles_partitioned(
+        (plan, aggs),
+        generic_tiles,
+        (None, true),
+        pool,
+    );
+    let gen_cnt = csa_counters_for_test();
+    assert_eq!(
+        (
+            gen_cnt.admitted_tiles,
+            gen_cnt.rejected_tiles,
+            gen_cnt.closed_runs,
+        ),
+        (0, 2, 0),
+        "{gen_cnt:?}"
+    );
+    assert!(gen_cnt.fold_op_range_calls > 0, "{gen_cnt:?}");
+    assert_eq!(gen_bypass.direct_slot_bypass_calls, 0);
+    assert_eq!(
+        csa_bypass.parts, gen_bypass.parts,
+        "CSA bypass partition parity"
+    );
+    assert_eq!(
+        csa_bypass.carries, gen_bypass.carries,
+        "CSA bypass carry parity"
+    );
+    assert_eq!(csa_bypass.hashes, gen_bypass.hashes);
+}
+
+/// Runs one `CountSumAvg` edge-case check (admitted fast path, mixed rejection,
+/// and full all-tile generic bypass differential) for `cols_spec` at `bits`.
 ///
 /// # Panics
 /// Panics if any counter, validity bit, sum, average, or group boundary diverges.
@@ -471,16 +540,7 @@ fn assert_csa_edge_case(
         None,
         Some(5),
     ]);
-    let a0 = Int32Array::from(vec![
-        None,
-        None,
-        Some(100),
-        None,
-        Some(200),
-        None,
-        None,
-        Some(10),
-    ]);
+    let a0 = Int32Array::from(vec![None, None, Some(100), None, Some(200), None, None, Some(10)]);
     let (k0_1, k1_1) = (Int32Array::from(vec![3, 3]), Int64Array::from(vec![30, 30]));
     let (s1, a1) = (
         Int64Array::from(vec![Some(7), None]),
@@ -522,13 +582,21 @@ fn assert_csa_edge_case(
         "{cnt:?}"
     );
     assert_csa_records(&plan, &recs);
-    t0[if two_keys { 2 } else { 1 }] = TileCol::Arrow {
+    let sum_idx = if two_keys { 2 } else { 1 };
+    let mut t0_fb = t0.clone();
+    let mut t1_fb = t1.clone();
+    t0_fb[sum_idx] = TileCol::Arrow {
         arr: &s0,
         offset: 0,
         ancestor_valid: &anc8,
     };
     reset_csa_counters_for_test();
-    let (fb, ..) = ingest_tiles_sorted((&plan, &aggs), &[(t0, 8), (t1, 2)], (None, false), pool);
+    let (fb, ..) = ingest_tiles_sorted(
+        (&plan, &aggs),
+        &[(t0_fb.clone(), 8), (t1.clone(), 2)],
+        (None, false),
+        pool,
+    );
     let fcnt = csa_counters_for_test();
     assert_eq!(
         (fcnt.rejected_tiles, fcnt.admitted_tiles),
@@ -536,6 +604,19 @@ fn assert_csa_edge_case(
         "{fcnt:?}"
     );
     assert!(fcnt.fold_op_range_calls > 0 && fb == recs, "{fcnt:?}");
+
+    t1_fb[sum_idx] = TileCol::Arrow {
+        arr: &s1,
+        offset: 0,
+        ancestor_valid: &anc2,
+    };
+    assert_csa_bypass_differential(
+        &plan,
+        &aggs,
+        &[(t0, 8), (t1, 2)],
+        &[(t0_fb, 8), (t1_fb, 2)],
+        pool,
+    );
 }
 
 /// Focused direct-tile test verifying `CountSumAvgCarry` admission/rejection

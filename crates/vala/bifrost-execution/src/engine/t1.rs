@@ -1192,6 +1192,8 @@ pub(super) struct T1PoolRef<'w> {
     #[cfg(test)]
     pub(super) fixed_push_calls: &'w std::cell::Cell<usize>,
     #[cfg(test)]
+    pub(super) direct_slot_bypass_calls: &'w std::cell::Cell<usize>,
+    #[cfg(test)]
     pub(super) appender_records: &'w std::cell::Cell<u64>,
 }
 
@@ -1339,6 +1341,9 @@ pub(crate) struct T1<'a> {
     /// Test-only count of successful `T1Writer::push_fixed` calls on this table.
     #[cfg(test)]
     pub(super) fixed_push_calls: std::cell::Cell<usize>,
+    /// Test-only count of successful bypass `T1Writer::emit_fixed` calls on this table.
+    #[cfg(test)]
+    pub(super) direct_slot_bypass_calls: std::cell::Cell<usize>,
     /// Test-only count of `T1::appender` openings on this table.
     #[cfg(test)]
     pub(super) appender_opens: std::cell::Cell<usize>,
@@ -1460,6 +1465,8 @@ impl<'a> T1<'a> {
             prefetch_home_calls: std::cell::Cell::new(0),
             #[cfg(test)]
             fixed_push_calls: std::cell::Cell::new(0),
+            #[cfg(test)]
+            direct_slot_bypass_calls: std::cell::Cell::new(0),
             #[cfg(test)]
             appender_opens: std::cell::Cell::new(0),
             #[cfg(test)]
@@ -2245,6 +2252,8 @@ impl<'a> T1<'a> {
             #[cfg(test)]
             fixed_push_calls: &self.fixed_push_calls,
             #[cfg(test)]
+            direct_slot_bypass_calls: &self.direct_slot_bypass_calls,
+            #[cfg(test)]
             appender_records: &self.appender_records,
         }
     }
@@ -2275,6 +2284,8 @@ impl<'a> T1<'a> {
             geo: &self.geo,
             #[cfg(test)]
             fixed_push_calls: &self.fixed_push_calls,
+            #[cfg(test)]
+            direct_slot_bypass_calls: &self.direct_slot_bypass_calls,
             #[cfg(test)]
             appender_records: &self.appender_records,
         }

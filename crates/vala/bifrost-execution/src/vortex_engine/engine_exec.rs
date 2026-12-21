@@ -323,6 +323,40 @@ impl EngineAggPlan {
         }
     }
 
+    /// Returns the bit position inside `record[fixed_words - 1]` carrying
+    /// string nullability when packed, or `None` when the layout keeps an
+    /// explicit string-null word.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn packed_str_null_bit(&self) -> Option<u8> {
+        self.packed_str_null_bit
+    }
+
+    /// Computes canonical string fingerprint words (`[0, 0]` for `NULL`,
+    /// `fp` verbatim otherwise) and applies a packed null tag bit to
+    /// `tag_word` when `packed_bit` is `Some(bit)`.
+    ///
+    /// Clears the target tag bit before setting it for `is_null`, preserving
+    /// every other bit of `tag_word`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn canonical_string_image(
+        tag_word: u64,
+        packed_bit: Option<u8>,
+        fp: [u64; 2],
+        is_null: bool,
+    ) -> (u64, u64, u64) {
+        let (fp_lo, fp_hi) = if is_null { (0, 0) } else { (fp[0], fp[1]) };
+        let tagged = match packed_bit {
+            Some(bit) => {
+                let tag = 1_u64 << bit;
+                (tag_word & !tag) | if is_null { tag } else { 0 }
+            }
+            None => tag_word,
+        };
+        (tagged, fp_lo, fp_hi)
+    }
+
     /// Writes the 128-bit string fingerprint and nullability image into
     /// `record` using this plan's compiled layout.
     ///
@@ -338,14 +372,14 @@ impl EngineAggPlan {
     #[inline]
     pub(crate) fn write_string_image(&self, record: &mut [u64], fp: [u64; 2], is_null: bool) {
         debug_assert!(self.str_proj_col.is_some());
-        let (fp_lo, fp_hi) = if is_null { (0, 0) } else { (fp[0], fp[1]) };
         if let Some(bit) = self.packed_str_null_bit {
-            let tag = 1_u64 << bit;
-            let tag_word = &mut record[self.fixed_words - 1];
-            *tag_word = (*tag_word & !tag) | if is_null { tag } else { 0 };
+            let (tagged, fp_lo, fp_hi) =
+                Self::canonical_string_image(record[self.fixed_words - 1], Some(bit), fp, is_null);
+            record[self.fixed_words - 1] = tagged;
             record[self.fixed_words] = fp_lo;
             record[self.fixed_words + 1] = fp_hi;
         } else {
+            let (_, fp_lo, fp_hi) = Self::canonical_string_image(0, None, fp, is_null);
             record[self.fixed_words] = fp_lo;
             record[self.fixed_words + 1] = fp_hi;
             record[self.fixed_words + 2] = u64::from(is_null);

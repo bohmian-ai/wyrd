@@ -380,32 +380,81 @@ fn open_register_tile_sources(
     (p_id, p_val, dict_lane, text_part)
 }
 
-/// Pushes `tiles` (`(columns, rows)`) through one dirty-started carry and `T1`, forcing
-/// `short_runs` before each tile when `force_rows` is set, and returns the drained records
-/// (sorted, or with `bypass` every unmerged pushed record in push order per partition),
-/// closed-run `T1` pushes, and the open carry record after each tile.
+/// Per-partition drained records `(part_id, records)` in delivery order.
+pub(in super::super) type PartitionedRecords = Vec<(u32, Vec<Vec<u64>>)>;
+
+/// Output of [`ingest_tiles_partitioned`]: per-partition pushed records in
+/// delivery order, closed-run count, per-tile open carry snapshots,
+/// `T1::direct_slot_bypass_calls()`, and `T1::fixed_push_calls()`.
+pub(in super::super) struct PartitionedIngestResult {
+    /// `(part_id, records)` for every partition `0..parts`.
+    pub(in super::super) parts: PartitionedRecords,
+    /// Closed-run `T1` emissions recorded in `bufs.hashes`.
+    pub(in super::super) hashes: usize,
+    /// Open carry snapshot recorded after each tile.
+    pub(in super::super) carries: Vec<Vec<u64>>,
+    /// Successful bypass `T1Writer::emit_fixed` calls observed on `T1`.
+    pub(in super::super) direct_slot_bypass_calls: usize,
+    /// Successful `T1Writer::push_fixed` calls observed on `T1`.
+    pub(in super::super) fixed_push_calls: usize,
+}
+
+/// Drains every partition `0..parts` of `store` into `(part, records)` pairs
+/// preserving delivery order and returning `(parts_vec, total_records)`.
+///
+/// # Panics
+/// Panics if visiting any partition fails.
+fn drain_store_by_partition(
+    store: &crate::engine::block_store::BlockStore,
+    parts_count: usize,
+    record_words: usize,
+) -> (PartitionedRecords, usize) {
+    use crate::engine::owner::PartitionInput as _;
+    let mut parts = Vec::with_capacity(parts_count);
+    let mut total_recs = 0_usize;
+    for part in 0..u32::try_from(parts_count).expect("p") {
+        let mut part_recs = Vec::new();
+        store
+            .visit_partition(part, &mut |span| {
+                part_recs.extend(span.chunks_exact(record_words).map(<[u64]>::to_vec));
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .expect("visit");
+        total_recs += part_recs.len();
+        parts.push((part, part_recs));
+    }
+    (parts, total_recs)
+}
+
+/// Pushes `tiles` (`(columns, rows)`) through one dirty-started carry and
+/// poison-initialized `T1` slab, forcing `short_runs` before each tile when
+/// `force_rows` is set, and returns the exact partition-by-partition drained
+/// records (preserving partition IDs and order), closed-run counts, carry
+/// snapshots, and direct-slot / fixed-push counters. Asserts `pool.reserved() == 0`
+/// after dropping the local store and ingest buffers.
 ///
 /// # Panics
 /// Panics if phase planning, `T1` or store setup, any tile push, the
-/// carry flush, or the drain fails.
-pub(in super::super) fn ingest_tiles_sorted(
+/// carry flush, the drain, or memory settlement fails.
+pub(in super::super) fn ingest_tiles_partitioned(
     (plan, aggs): (&EngineAggPlan, &[AggKind]),
     tiles: &[(Vec<TileCol<'_>>, usize)],
     (force_rows, bypass): (Option<bool>, bool),
     pool: &Arc<dyn MemoryPool>,
-) -> (Vec<Vec<u64>>, usize, Vec<Vec<u64>>) {
-    use crate::engine::owner::PartitionInput as _;
+) -> PartitionedIngestResult {
     use vortex::array::VortexSessionExecute as _;
+    let reserved_before = pool.reserved();
     let mut ctx = crate::vortex_scan::oracle_vortex_session().create_execution_ctx();
     let rows = tiles.iter().map(|t| t.1 as u64).sum::<u64>().max(1);
     let facts = MachineFacts::reference();
     let mut phase = T1Plan::plan_phase(&plan.record, rows, rows, 1, 1 << 26, facts).expect("phase");
     phase.t1_plan.policy.declared_bypass = bypass;
-    let mut t1_storage = vec![0_u64; phase.worker_storage_bytes / 8];
+    let mut t1_storage = vec![0xA5A5_5A5A_DEAD_BEEF_u64; phase.worker_storage_bytes / 8];
     let mut t1 = T1::try_open(&mut t1_storage, &plan.record, phase.t1_plan).expect("t1");
     assert_eq!(t1.is_bypass(), bypass, "declared bypass opens T1 in bypass");
+    let parts_count = 1_usize << phase.common_pbits;
     let mut store = crate::engine::block_store::BlockStore::new(
-        1_usize << phase.common_pbits,
+        parts_count,
         plan.record.words(),
         TrackedReservation::new("test_store", pool),
     )
@@ -435,54 +484,59 @@ pub(in super::super) fn ingest_tiles_sorted(
         carries.extend(bufs.carry_open.then(|| bufs.carry_rec.clone()));
     }
     let hashes = bufs.hashes;
-    let (tile_opens, tile_appends) = (t1.appender_opens(), t1.appender_records());
+    let (direct_slot_bypass_calls, fixed_push_calls) =
+        (t1.direct_slot_bypass_calls(), t1.fixed_push_calls());
     if bypass {
-        assert_eq!(
-            tile_opens,
-            tiles.len(),
-            "one bypass appender segment per tile"
-        );
-        assert_eq!(
-            tile_appends, hashes as u64,
-            "tile carries appended via T1Appender"
-        );
+        assert_eq!(t1.appender_opens(), tiles.len());
+        assert_eq!(t1.appender_records(), hashes as u64);
     }
     if bufs.carry_open {
         t1.push(&bufs.carry_rec, &mut store).expect("flush carry");
     }
+    let flushed = hashes + usize::from(bufs.carry_open);
     if bypass {
         assert_eq!(
             t1.appender_opens(),
-            tiles.len() + usize::from(bufs.carry_open),
-            "exact bypass segment count across tiles and final carry"
+            tiles.len() + usize::from(bufs.carry_open)
         );
-        assert_eq!(
-            t1.appender_records(),
-            (hashes + usize::from(bufs.carry_open)) as u64,
-            "every bypassed record appended via T1Appender"
-        );
+        assert_eq!(t1.appender_records(), flushed as u64);
     }
     let cancel_reg = crate::engine::t1::T1CancelRegistration::new(CancellationToken::new());
     t1.flush_and_drain_with_cancel(&mut store, Some(cancel_reg.flag()))
         .expect("drain");
-    let mut recs = Vec::new();
-    for part in 0..u32::try_from(1_usize << phase.common_pbits).expect("p") {
-        store
-            .visit_partition(part, &mut |span| {
-                recs.extend(span.chunks_exact(plan.record.words()).map(<[u64]>::to_vec));
-                Ok(std::ops::ControlFlow::Continue(()))
-            })
-            .expect("visit");
-    }
-    let flushed = hashes + usize::from(bufs.carry_open);
+    let (parts, total_recs) = drain_store_by_partition(&store, parts_count, plan.record.words());
     assert!(
-        !bypass || recs.len() == flushed,
+        !bypass || total_recs == flushed,
         "bypass keeps every pushed record"
     );
+    drop((store, bufs));
+    assert_eq!(pool.reserved(), reserved_before, "tracked memory leaked");
+    PartitionedIngestResult {
+        parts,
+        hashes,
+        carries,
+        direct_slot_bypass_calls,
+        fixed_push_calls,
+    }
+}
+
+/// Pushes `tiles` (`(columns, rows)`) through [`ingest_tiles_partitioned`] and
+/// flattens the drained records (sorted when `!bypass`).
+///
+/// # Panics
+/// Panics as [`ingest_tiles_partitioned`] does.
+pub(in super::super) fn ingest_tiles_sorted(
+    (plan, aggs): (&EngineAggPlan, &[AggKind]),
+    tiles: &[(Vec<TileCol<'_>>, usize)],
+    (force_rows, bypass): (Option<bool>, bool),
+    pool: &Arc<dyn MemoryPool>,
+) -> (Vec<Vec<u64>>, usize, Vec<Vec<u64>>) {
+    let out = ingest_tiles_partitioned((plan, aggs), tiles, (force_rows, bypass), pool);
+    let mut recs: Vec<Vec<u64>> = out.parts.into_iter().flat_map(|(_, r)| r).collect();
     if !bypass {
         recs.sort_unstable();
     }
-    (recs, hashes, carries)
+    (recs, out.hashes, out.carries)
 }
 
 /// One dictionary count tile of the kernel parity tests.
@@ -560,20 +614,41 @@ pub(in super::super) fn dict_count_differential(
         proj_col,
         input_type: DataType::Int64,
     }];
-    let general_run = ingest_tiles_sorted((plan, &general), &cols, (None, true), &pool);
+    let general_run = ingest_tiles_partitioned((plan, &general), &cols, (None, true), &pool);
+    assert_eq!(
+        general_run.direct_slot_bypass_calls, 0,
+        "general path must not use direct-slot emit_fixed"
+    );
     // The kernel always collapses runs, whatever the string-free `short_runs` flag says.
     for f in [Some(false), Some(true), None] {
-        let kernel = ingest_tiles_sorted((plan, &[AggKind::CountStar]), &cols, (f, true), &pool);
-        assert_eq!(kernel, general_run, "force_rows = {f:?}");
+        let kernel =
+            ingest_tiles_partitioned((plan, &[AggKind::CountStar]), &cols, (f, true), &pool);
+        assert_eq!(
+            kernel.parts, general_run.parts,
+            "partition parity force_rows={f:?}"
+        );
+        assert_eq!(kernel.hashes, general_run.hashes, "hashes force_rows={f:?}");
+        assert_eq!(
+            kernel.carries, general_run.carries,
+            "carries force_rows={f:?}"
+        );
+        assert_eq!(
+            kernel.direct_slot_bypass_calls, kernel.hashes,
+            "every closed kernel bypass run must use direct-slot emission (force_rows={f:?})"
+        );
+        assert_eq!(
+            kernel.fixed_push_calls, 0,
+            "migrated kernel must not route closed runs through push_fixed (force_rows={f:?})"
+        );
     }
     let (d, mut groups) = (&plan.record, std::collections::BTreeMap::new());
     let (count, rep) = (d.slots[0].offset, d.slots[1].offset);
-    for rec in general_run.0 {
+    for rec in general_run.parts.into_iter().flat_map(|(_, r)| r) {
         let key = rec[..d.key_words].to_vec();
         let e = groups.entry(key).or_insert((0, MINCODE_NONE));
         *e = (e.0 + rec[count], e.1.min(rec[rep]));
     }
-    (groups, general_run.1)
+    (groups, general_run.hashes)
 }
 
 /// Register tile ingest must collapse equal dictionary codes, NULL and empty

@@ -470,27 +470,20 @@ pub(super) fn push_decoded_tile_fast(
             .cols
             .iter()
             .all(|c| is_plain_int_key_type(&c.data_type))
-        && let Some(stack) =
-            dict_count_stack_layout(plan, schema, plan.agg_slot_indices[0], rep_slot)
+        && let Some(layout) =
+            dict_count_fixed_layout(plan, schema, plan.agg_slot_indices[0], rep_slot)
     {
         prepare_fixed_tile_fast(schema, tile_cols, tile_len, bufs, ctx)?;
         let t = DictCountTile {
             codes: tile,
             fps: lane.binding().fingerprints_slice(),
             part_id,
-            wide: stack.0,
+            wide: matches!(
+                layout,
+                DictCountLayout::WidePacked(_) | DictCountLayout::WideSeparate
+            ),
         };
-        macro_rules! push_w {
-            ($w:literal) => {
-                push_fixed_dict_count_tile::<$w>(&t, tile_len, bufs, &mut sink, |r| r.encode(plan))
-            };
-        }
-        return match stack {
-            (false, 5) => push_w!(5),
-            (_, 6) => push_w!(6),
-            (true, 7) => push_w!(7),
-            _ => unreachable!("dict_count_stack_layout validates (wide, words)"),
-        };
+        return dispatch_dict_count_tile(layout, &t, tile_len, bufs, &mut sink);
     }
     if let Some(res) =
         csa::try_push_count_sum_avg_tile(plan, aggs, tile_cols, tile_len, bufs, ctx, &mut sink)
@@ -560,7 +553,7 @@ fn push_tile_runs(
     Ok(())
 }
 
-/// Hoisted per-tile inputs of [`push_fixed_dict_count_tile`].
+/// Hoisted per-tile inputs of [`push_dict_count_tile`].
 struct DictCountTile<'a> {
     /// Prepared dictionary codes of the tile's string column.
     codes: PreparedDictCodeTile<'a>,
@@ -572,32 +565,54 @@ struct DictCountTile<'a> {
     wide: bool,
 }
 
-/// Validates `plan` for a stack-built `[COUNT(*)]` dictionary record over a
-/// one- or two-word fixed key, returning `Some((wide, record_words))` or `None`.
-fn dict_count_stack_layout(
+/// Admitted fixed-plus-dictionary `COUNT(*)` layout selected once per tile for
+/// direct-to-slot [`T1Writer::emit_fixed`] emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DictCountLayout {
+    /// Narrow fixed key (1 word) with packed string-null tag bit: `KW = 3, RW = 5`.
+    NarrowPacked(u8),
+    /// Narrow fixed key (1 word) with separate string-null word: `KW = 4, RW = 6`.
+    NarrowSeparate,
+    /// Wide fixed key (2 words) with packed string-null tag bit: `KW = 4, RW = 6`.
+    WidePacked(u8),
+    /// Wide fixed key (2 words) with separate string-null word: `KW = 5, RW = 7`.
+    WideSeparate,
+}
+
+/// Validates `plan` for direct-to-slot `[COUNT(*)]` dictionary emission over a
+/// one- or two-word fixed key, returning its concrete [`DictCountLayout`] or `None`.
+fn dict_count_fixed_layout(
     plan: &EngineAggPlan,
     schema: &FixedKeySchema,
     count: usize,
     rep: usize,
-) -> Option<(bool, usize)> {
+) -> Option<DictCountLayout> {
     let wide = schema.total_bits > 64;
     let fixed_words = 1 + usize::from(wide);
     let str_words = plan.string_key_words();
-    let valid_str =
-        matches!(str_words, 2 | 3) && (plan.packed_str_null_bit.is_some() == (str_words == 2));
+    let packed_bit = plan.packed_str_null_bit();
+    let valid_str = matches!(str_words, 2 | 3) && (packed_bit.is_some() == (str_words == 2));
     let kw = fixed_words + str_words;
     let desc = &plan.record;
     let slots = desc.slots.iter().map(|s| (s.kind, s.offset, s.words));
-    let stack = !schema.single_col_null_side
+    let admitted = !schema.single_col_null_side
         && valid_str
         && plan.fixed_words == fixed_words
         && (count, rep, desc.key_words, desc.sentinel) == (0, 1, kw, kw)
         && slots.eq([(SlotKind::Count, kw, 1), (SlotKind::MinCode, kw + 1, 1)])
         && (desc.implicit_count, desc.validity, desc.words()) == (false, None, kw + 2);
-    stack.then_some((wide, kw + 2))
+    if !admitted {
+        return None;
+    }
+    Some(match (wide, packed_bit) {
+        (false, Some(bit)) => DictCountLayout::NarrowPacked(bit),
+        (false, None) => DictCountLayout::NarrowSeparate,
+        (true, Some(bit)) => DictCountLayout::WidePacked(bit),
+        (true, None) => DictCountLayout::WideSeparate,
+    })
 }
 
-/// Register-resident open run of [`push_fixed_dict_count_tile`].
+/// Register-resident open run of [`push_dict_count_tile`].
 #[derive(Clone, Copy, Debug)]
 struct DictCountRun {
     /// Fixed key of the open run.
@@ -614,9 +629,9 @@ struct DictCountRun {
     count: u64,
 }
 
-/// Register load, opening, and stack record construction of the open dictionary count run.
+/// Register load and opening of the open dictionary count run.
 impl DictCountRun {
-    /// Loads the open carry record any tile path left in a stack layout ending `[count, rep]`.
+    /// Loads the open carry record any tile path left in a fixed layout ending `[count, rep]`.
     ///
     /// # Panics
     /// Panics if `bufs.carry_rec` is shorter than two words.
@@ -648,24 +663,6 @@ impl DictCountRun {
             rep: src.map_or(MINCODE_NONE, |(p, c)| CodeRepresentative::new(p, c).word()),
             count: 1,
         }
-    }
-
-    /// Encodes the run into a `RW`-word stack record using `plan`'s compiled
-    /// string-image writer.
-    ///
-    /// # Panics
-    /// Panics if `RW` does not match `plan.record.words()`.
-    #[inline]
-    fn encode<const RW: usize>(&self, plan: &EngineAggPlan) -> [u64; RW] {
-        let mut rec = [0_u64; RW];
-        rec[0] = self.fixed.lo;
-        if plan.fixed_words > 1 {
-            rec[1] = self.fixed.hi;
-        }
-        plan.write_string_image(&mut rec, self.fp, self.null);
-        rec[RW - 2] = self.count;
-        rec[RW - 1] = self.rep;
-        rec
     }
 }
 
@@ -722,33 +719,92 @@ fn fold_dict_count_rows(
     Ok(run)
 }
 
-/// Folds one `[COUNT(*)]` tile keyed by one or two fixed integer columns plus one prepared
-/// dictionary string, emitting each closed run's stack `record` straight to `T1` via
-/// [`T1Writer::push_fixed`] without staging, and publishing only the run still open at the tile
-/// end as the carry. The closed-run counter increments only after `T1` accepts the run.
+/// Dispatches one admitted [`DictCountLayout`] tile to its monomorphized
+/// [`push_dict_count_tile`] specialization using [`EngineAggPlan::canonical_string_image`].
 ///
 /// # Errors
-/// Returns [`DataFusionError`] when a code has no fingerprint or `T1` push fails.
+///
+/// Propagates fingerprint-lookup and `T1` emission errors from [`push_dict_count_tile`].
 ///
 /// # Panics
-/// Panics if `tile_len` exceeds `bufs.scratch_fixed` or `t.codes`, or `RW` is not the carry width.
-fn push_fixed_dict_count_tile<const RW: usize>(
+///
+/// Panics as [`push_dict_count_tile`] does.
+fn dispatch_dict_count_tile(
+    layout: DictCountLayout,
     t: &DictCountTile<'_>,
     tile_len: usize,
     bufs: &mut TileIngestBuffers,
     sink: &mut TileSink<'_, '_>,
-    record: impl Fn(&DictCountRun) -> [u64; RW],
 ) -> DataFusionResult<()> {
+    match layout {
+        DictCountLayout::NarrowPacked(bit) => {
+            push_dict_count_tile::<5, 3>(t, tile_len, bufs, sink, |r| {
+                let (lo, fp_lo, fp_hi) =
+                    EngineAggPlan::canonical_string_image(r.fixed.lo, Some(bit), r.fp, r.null);
+                [lo, fp_lo, fp_hi]
+            })
+        }
+        DictCountLayout::NarrowSeparate => {
+            push_dict_count_tile::<6, 4>(t, tile_len, bufs, sink, |r| {
+                let (_, fp_lo, fp_hi) =
+                    EngineAggPlan::canonical_string_image(0, None, r.fp, r.null);
+                [r.fixed.lo, fp_lo, fp_hi, u64::from(r.null)]
+            })
+        }
+        DictCountLayout::WidePacked(bit) => {
+            push_dict_count_tile::<6, 4>(t, tile_len, bufs, sink, |r| {
+                let (hi, fp_lo, fp_hi) =
+                    EngineAggPlan::canonical_string_image(r.fixed.hi, Some(bit), r.fp, r.null);
+                [r.fixed.lo, hi, fp_lo, fp_hi]
+            })
+        }
+        DictCountLayout::WideSeparate => {
+            push_dict_count_tile::<7, 5>(t, tile_len, bufs, sink, |r| {
+                let (_, fp_lo, fp_hi) =
+                    EngineAggPlan::canonical_string_image(0, None, r.fp, r.null);
+                [r.fixed.lo, r.fixed.hi, fp_lo, fp_hi, u64::from(r.null)]
+            })
+        }
+    }
+}
+
+/// Folds one `[COUNT(*)]` tile keyed by one or two fixed integer columns plus
+/// one prepared dictionary string, writing each closed run directly into its
+/// reserved `T1` destination slot via [`T1Writer::emit_fixed`] without
+/// materializing a full `[u64; RW]` record, and publishing the run still open
+/// at tile end directly into `bufs.carry_rec`. The closed-run counter
+/// increments only after `T1` accepts the run.
+///
+/// # Errors
+/// Returns [`DataFusionError`] when a code has no fingerprint or `T1` emission fails.
+///
+/// # Panics
+/// Panics if `tile_len` exceeds `bufs.scratch_fixed` or `t.codes`, or `bufs.carry_rec` is not `RW` words wide (`RW == KW + 2`).
+fn push_dict_count_tile<const RW: usize, const KW: usize>(
+    t: &DictCountTile<'_>,
+    tile_len: usize,
+    bufs: &mut TileIngestBuffers,
+    sink: &mut TileSink<'_, '_>,
+    make_key: impl Fn(&DictCountRun) -> [u64; KW],
+) -> DataFusionResult<()> {
+    debug_assert_eq!(RW, KW + 2);
     let run = bufs.carry_open.then(|| DictCountRun::load(bufs));
     let keys = &bufs.scratch_fixed[..tile_len];
     let hashes = &mut bufs.hashes;
     let open = fold_dict_count_rows(t, keys, run, |run| {
-        sink.t1.push_fixed(record(run), sink.store)?;
+        let key = make_key(run);
+        sink.t1.emit_fixed::<RW, KW>(&key, sink.store, |tail| {
+            tail[0] = run.count;
+            tail[1] = run.rep;
+        })?;
         *hashes += 1;
         Ok(())
     })?;
     if let Some(open) = open {
-        bufs.carry_rec.copy_from_slice(&record(&open));
+        let key = make_key(&open);
+        bufs.carry_rec[..KW].copy_from_slice(&key);
+        bufs.carry_rec[KW] = open.count;
+        bufs.carry_rec[KW + 1] = open.rep;
         bufs.carry_key = CarryKey {
             fixed_lo: open.fixed.lo,
             fixed_hi: open.fixed.hi,
@@ -2340,154 +2396,6 @@ fn type_err(expected: &str) -> DataFusionError {
     DataFusionError::Execution(format!("unexpected Arrow array for {expected}"))
 }
 
-/// Differential tests of the fixed-plus-dictionary `COUNT(*)` kernel.
 #[cfg(test)]
-mod tests {
-    use super::super::ingest::t1_phase_tests::{
-        DictTile, dict_count_differential, dict_count_plan,
-    };
-    use super::*;
-    use arrow::array::{Int16Array, Int64Array};
-    use std::collections::BTreeMap;
-
-    /// Builds one tile keyed by one `dt` column from `(key, code)` rows.
-    ///
-    /// # Panics
-    /// Panics if the keys do not cast to `dt`.
-    fn single_key_tile(
-        rows: &[(Option<i64>, Option<u32>)],
-        dict: Vec<&'static str>,
-        dt: &DataType,
-    ) -> DictTile {
-        let keys = Int64Array::from_iter(rows.iter().map(|r| r.0));
-        let fixed = vec![arrow::compute::cast(&keys, dt).expect("cast")];
-        let codes = rows.iter().map(|r| r.1).collect();
-        DictTile { fixed, dict, codes }
-    }
-    /// Differential plans select packed `5`/`6` or unpacked `6`/`7` stack
-    /// kernels; invalid descriptors take the general path, and unknown codes fail.
-    #[test]
-    fn dict_count_kernel_takes_only_stack_layouts_and_rejects_unknown_codes() {
-        let layout = |fixed: &[(usize, DataType, bool)], count| {
-            let plan = dict_count_plan(fixed);
-            let schema = plan.fixed_schema().expect("fixed");
-            dict_count_stack_layout(&plan, schema, count, 1)
-        };
-        let (i64_k, i16_k) = ((0, DataType::Int64, false), (1, DataType::Int16, false));
-        assert_eq!(layout(&[(0, DataType::Int32, true)], 0), Some((false, 5)));
-        assert_eq!(layout(&[(0, DataType::Int64, true)], 0), Some((true, 6)));
-        assert_eq!(layout(&[i64_k.clone(), i16_k], 0), Some((true, 6)));
-        assert_eq!(layout(std::slice::from_ref(&i64_k), 0), Some((false, 6)));
-        assert_eq!(
-            layout(&[i64_k.clone(), (1, DataType::Int64, false)], 0),
-            Some((true, 7))
-        );
-        assert_eq!(layout(&[(0, DataType::Int32, true)], 1), None);
-        let mut plan = dict_count_plan(&[i64_k]);
-        let schema = plan.fixed_schema().expect("fixed").clone();
-        let slots = [SlotKind::Count, SlotKind::MinCode];
-        for (sentinel, validity) in [(None, false), (Some(0), true)] {
-            plan.record = RecordDesc::try_new(4, 4, &slots, sentinel, validity).expect("desc");
-            assert_eq!(dict_count_stack_layout(&plan, &schema, 0, 1), None);
-        }
-        let codes = PreparedDictCodeTile {
-            codes: &[0, 1],
-            validity: TileValidity::AllValid,
-        };
-        let t = DictCountTile {
-            codes,
-            fps: Some(&[[1, 2]]),
-            part_id: 0,
-            wide: false,
-        };
-        let err = fold_dict_count_rows(&t, &[7, 7], None, |_| Ok(())).expect_err("unknown code");
-        assert!(err.to_string().contains("code 1 fingerprint missing"));
-    }
-
-    /// Packed (`5`/`6`) and unpacked (`6`/`7`) kernel folds match general rows
-    /// over singletons, NULL keys, NULL and "" strings, and cross-part runs.
-    #[test]
-    fn dict_count_kernel_matches_general_rows_across_nulls_runs_and_dictionaries() {
-        let part0: Vec<_> = (0..1024_i64)
-            .map(|r| match r {
-                600..700 => (Some(7), Some(1)),
-                700..900 => (Some(r), Some(u32::try_from(r % 3).expect("code"))),
-                900..1000 => (None, (r % 2 == 1).then_some(0)),
-                _ => (Some(7), Some(3)),
-            })
-            .collect();
-        let part1: Vec<_> = (0..300_i64)
-            .map(|r| match r {
-                0..100 => (Some(7), Some(0)),
-                100..200 => (Some(9), None),
-                _ => (Some(r / 10), Some(u32::try_from(r % 2).expect("code"))),
-            })
-            .collect();
-        for (dt, nullable, words) in [
-            (DataType::Int32, true, 5),
-            (DataType::Int64, true, 6),
-            (DataType::Int64, false, 6),
-        ] {
-            let plan = dict_count_plan(&[(0, dt.clone(), nullable)]);
-            assert_eq!(plan.record.words(), words);
-            let p0: Vec<_> = part0
-                .iter()
-                .map(|&(k, s)| (k.or_else(|| (!nullable).then_some(i64::MIN)), s))
-                .collect();
-            let tiles = [
-                single_key_tile(&p0, vec!["", "a", "b", "a"], &dt),
-                single_key_tile(&part1, vec!["a", ""], &dt),
-            ];
-            let (groups, _) = dict_count_differential(&plan, &tiles);
-            let has = |g: (u64, u64)| groups.values().any(|&v| v == g);
-            let a = CodeRepresentative::new(0, 1).word();
-            assert!(has((824, a)), "one \"a\" run spans codes, tiles, and parts");
-            assert!(has((100, MINCODE_NONE)) && has((50, MINCODE_NONE)));
-            assert!(has((50, CodeRepresentative::new(0, 0).word())));
-            assert_eq!(groups.values().filter(|g| g.0 == 1).count(), 200);
-            assert_eq!(groups.values().map(|g| g.0).sum::<u64>(), 1324);
-            let full = single_key_tile(&vec![(Some(7), Some(0)); 1024], vec!["a"], &dt);
-            let tail = single_key_tile(&vec![(Some(7), Some(0)); 300], vec!["a"], &dt);
-            let (groups, pushes) = dict_count_differential(&plan, &[full.clone(), full, tail]);
-            let want = (vec![(2348, CodeRepresentative::new(0, 0).word())], 0);
-            assert_eq!((groups.into_values().collect::<Vec<_>>(), pushes), want);
-        }
-    }
-
-    /// Kernel folds on packed `4x6` composite keys match a row-at-a-time count model.
-    #[test]
-    fn dict_count_kernel_matches_general_rows_on_composite_minute_keys() {
-        let plan = dict_count_plan(&[(0, DataType::Int64, false), (1, DataType::Int16, false)]);
-        assert_eq!((plan.record.key_words, plan.record.words()), (4, 6));
-        let narrow = |v: i64| i16::try_from(v).expect("minute");
-        let code = |v: i64| u32::try_from(v).expect("code");
-        // 16-row runs, a singleton tile, long runs, and a run crossing into the other part.
-        let shapes: [&dyn Fn(i64) -> (i64, i16, u32); 4] = [
-            &|r| (r / 256, narrow((r / 64) % 60), code((r / 16) % 3)),
-            &|r| (r, narrow(r % 60), code(r % 2)),
-            &|r| (5, narrow(r / 128), 0),
-            &|r| (5, 7, code(r / 200)),
-        ];
-        let (values, mut model) = (["x", "y", "x"], BTreeMap::new());
-        let tiles: Vec<DictTile> = (shapes.iter().zip([1024, 1024, 1024, 400]))
-            .map(|(shape, n)| {
-                let rows: Vec<_> = (0..n).map(shape).collect();
-                for &(u, m, c) in &rows {
-                    let value = values[usize::try_from(c).expect("c")];
-                    *model.entry((u, m, value)).or_insert(0_u64) += 1;
-                }
-                let users = Int64Array::from_iter_values(rows.iter().map(|r| r.0));
-                let minutes = Int16Array::from_iter_values(rows.iter().map(|r| r.1));
-                let fixed = vec![Arc::new(users) as ArrayRef, Arc::new(minutes)];
-                let (dict, codes) = (values.to_vec(), rows.iter().map(|r| Some(r.2)).collect());
-                DictTile { fixed, dict, codes }
-            })
-            .collect();
-        let (groups, _) = dict_count_differential(&plan, &tiles);
-        let mut got: Vec<_> = groups.values().map(|g| g.0).collect();
-        let mut want: Vec<_> = model.into_values().collect();
-        got.sort_unstable();
-        want.sort_unstable();
-        assert_eq!(got, want, "group counts match a row-at-a-time model");
-    }
-}
+#[path = "tile_ingest_tests.rs"]
+mod tests;

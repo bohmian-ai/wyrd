@@ -914,8 +914,11 @@ impl FrontLightWorkerState<'_> {
         };
         let part_id = self.register_part(source, arrow_part_bytes(cols))?;
         let nkeys = cols.len();
-        let mut writer = self.t1.writer(self.front.cancel_flag());
         if nkeys == 1 && self.shared.layout.desc.key_words == 2 {
+            let mut writer = crate::engine::front_light::CompactCountWriter::open(
+                &mut self.t1,
+                self.front.cancel_flag(),
+            );
             for row in 0..len {
                 let row_u32 = u32::try_from(row).map_err(|_| {
                     DataFusionError::Execution("Arrow row index exceeds u32".to_owned())
@@ -924,15 +927,15 @@ impl FrontLightWorkerState<'_> {
                 if anc_valid && let Some(b) = arrow_bytes_at(&cols[0], row)? {
                     let fp = fp128_bytes(b);
                     let rep_word =
-                        crate::engine::key::CodeRepresentative::new(part_id, row_u32)
-                            .word();
-                    writer.push_fixed([fp[0], fp[1], 1, rep_word], &mut self.store)?;
+                        crate::engine::key::CodeRepresentative::new(part_id, row_u32).word();
+                    writer.push(fp, 1, rep_word, &mut self.store)?;
                 } else {
                     self.null_rows = self.null_rows.saturating_add(1);
                 }
             }
             return Ok(());
         }
+        let mut writer = self.t1.writer(self.front.cancel_flag());
         let mut keys = [0_u64; MAX_LIGHT_KEYS * 2 + 1];
         let mut row_codes = [0_u32; MAX_LIGHT_KEYS];
         for row in 0..len {

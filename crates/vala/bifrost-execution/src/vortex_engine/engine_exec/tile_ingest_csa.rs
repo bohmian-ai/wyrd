@@ -4,7 +4,8 @@
 //! Reuses [`HitLayout::of`] as the single layout owner and
 //! [`PrimNumTile`] / [`prepare_fixed_tile_fast`] as the span-level lane
 //! binders so admitted mixed-aggregate tiles bypass generic `fold_op_range`
-//! dispatch and emit closed runs directly through [`T1Writer::push_fixed`].
+//! dispatch and write closed runs directly into reserved `T1` destination
+//! slots through [`crate::engine::t1::T1Writer::emit_fixed`].
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -76,7 +77,7 @@ pub(crate) struct CsaCounters {
     pub(crate) admitted_rows: usize,
     /// Tiles rejected by `CountSumAvg` admission (falling back to general ingest).
     pub(crate) rejected_tiles: usize,
-    /// Runs closed directly via `T1Writer::push_fixed`.
+    /// Runs closed directly via `T1Writer::emit_fixed`.
     pub(crate) closed_runs: usize,
 }
 
@@ -195,31 +196,33 @@ impl<const KW: usize> CountSumAvgCarry<KW> {
         }
     }
 
-    /// Encodes this carry run into a stack-resident `[u64; RW]` record matching
-    /// [`HitLayout::CountSumAvg`].
+    /// Writes the five aggregate tail words (`count`, `sum`, `avg_sum_bits`,
+    /// `avg_count`, `validity`) as raw `u64` stores directly into `tail`.
     ///
     /// # Panics
-    /// Panics if `RW != KW + 5`.
+    ///
+    /// Panics if `tail` is shorter than five words.
     #[inline]
-    fn encode<const RW: usize>(&self) -> [u64; RW] {
-        debug_assert_eq!(RW, KW + 5);
-        let mut rec = [0_u64; RW];
-        rec[..KW].copy_from_slice(&self.key);
-        rec[KW] = self.count;
-        rec[KW + 1] = self.sum;
-        rec[KW + 2] = self.avg_sum.to_bits();
-        rec[KW + 3] = self.avg_count;
-        rec[KW + 4] = self.validity;
-        rec
+    fn write_tail(&self, avg_sum_bits: u64, tail: &mut [u64]) {
+        tail[0] = self.count;
+        tail[1] = self.sum;
+        tail[2] = avg_sum_bits;
+        tail[3] = self.avg_count;
+        tail[4] = self.validity;
     }
 
-    /// Publishes this open carry back into `bufs` at the end of a tile.
+    /// Publishes this open carry directly into `bufs.carry_rec` at the end of a
+    /// tile without constructing an intermediate `[u64; RW]` record.
     ///
     /// # Panics
-    /// Panics if `bufs.carry_rec` is not `RW` words wide.
+    ///
+    /// Panics if `bufs.carry_rec` is not `RW` words wide (`RW == KW + 5`).
     #[inline]
     fn store_into<const RW: usize>(&self, bufs: &mut TileIngestBuffers) {
-        bufs.carry_rec.copy_from_slice(&self.encode::<RW>());
+        debug_assert_eq!(RW, KW + 5);
+        let avg_sum_bits = self.avg_sum.to_bits();
+        bufs.carry_rec[..KW].copy_from_slice(&self.key);
+        self.write_tail(avg_sum_bits, &mut bufs.carry_rec[KW..RW]);
         bufs.carry_key = CarryKey {
             fixed_lo: self.key[0],
             fixed_hi: if KW > 1 { self.key[1] } else { 0 },
@@ -326,7 +329,7 @@ fn admit_count_sum_avg<'a>(
 /// path (preserving exact overflow, `NaN`, and validity semantics).
 ///
 /// # Errors
-/// Returns [`DataFusionError`] when fixed-key packing or `T1Writer::push_fixed`
+/// Returns [`DataFusionError`] when fixed-key packing or `T1Writer::emit_fixed`
 /// fails.
 ///
 /// # Panics
@@ -366,10 +369,10 @@ pub(super) fn try_push_count_sum_avg_tile(
 }
 
 /// Executes one admitted `KW`-key-word, `RW`-record-word tile using bound
-/// span-level lanes and emits closed runs straight to `sink.t1.push_fixed`.
+/// span-level lanes and emits closed runs straight to `sink.t1.emit_fixed`.
 ///
 /// # Errors
-/// Returns [`DataFusionError`] when `sink.t1.push_fixed` fails.
+/// Returns [`DataFusionError`] when `sink.t1.emit_fixed` fails.
 ///
 /// # Panics
 /// Panics if `tile_len` exceeds `bufs.scratch_fixed` or either bound numeric
@@ -385,7 +388,10 @@ fn push_csa_tile<const KW: usize, const RW: usize>(
     let keys = &bufs.scratch_fixed[..tile_len];
     let hashes = &mut bufs.hashes;
     let mut close = |run: &CountSumAvgCarry<KW>| -> DataFusionResult<()> {
-        sink.t1.push_fixed(run.encode::<RW>(), sink.store)?;
+        let avg_sum_bits = run.avg_sum.to_bits();
+        sink.t1.emit_fixed::<RW, KW>(&run.key, sink.store, |tail| {
+            run.write_tail(avg_sum_bits, tail);
+        })?;
         *hashes += 1;
         #[cfg(test)]
         CSA_CLOSED_RUNS.fetch_add(1, AtomicOrdering::Relaxed);

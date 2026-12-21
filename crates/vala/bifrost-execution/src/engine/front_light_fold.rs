@@ -153,7 +153,7 @@ impl<S: BlockSink> SingleCountTarget for CompactCountTarget<'_, '_, '_, S> {
             return Ok(());
         };
         let rep = CodeRepresentative::new(self.part_id, code).word();
-        self.writer.push([fp[0], fp[1], count, rep], self.sink)
+        self.writer.push(fp, count, rep, self.sink)
     }
 }
 
@@ -173,6 +173,7 @@ mod tests {
     };
     use crate::engine::owner::PartitionInput as _;
     use crate::engine::t1::{MachineFacts, T1, T1Plan};
+    use crate::engine::t1_batch::tests::FlakyStore;
     use crate::engine::{RecordDesc, SlotKind};
     use crate::resources::memory::TrackedReservation;
 
@@ -286,13 +287,25 @@ mod tests {
             let prefetches = t1.prefetch_home_calls();
             if already_bypass {
                 assert_eq!(prefetches, 0, "bypass must skip home prefetch");
+                assert_eq!(
+                    t1.direct_slot_bypass_calls(),
+                    n as usize,
+                    "bypass compact walk must emit every record through direct slot"
+                );
+                assert_eq!(t1.fixed_push_calls(), 0);
             } else if want_bypass {
                 assert!(
                     prefetches > 0 && prefetches < (n as usize) - 16,
                     "expected mid-walk bypass to stop prefetches, got {prefetches} for n={n}"
                 );
+                assert!(
+                    t1.direct_slot_bypass_calls() > 0,
+                    "post-transition records must use direct-slot bypass"
+                );
+                assert_eq!(t1.fixed_push_calls(), 0);
             } else {
                 assert_eq!(prefetches, (n as usize) - 16, "held prefetch count n={n}");
+                assert_eq!(t1.direct_slot_bypass_calls(), 0);
             }
             t1.finish(&mut store)?;
             let mut total = 0;
@@ -305,41 +318,6 @@ mod tests {
             assert_eq!(total, u64::from(n), "n={n}");
         }
         Ok(())
-    }
-
-    /// Sink forwarding blocks to `store`, refusing the `fail_at`-th block
-    /// while `armed`.
-    struct FlakyStore {
-        /// Store receiving every accepted block.
-        store: BlockStore,
-        /// Blocks accepted so far.
-        blocks: usize,
-        /// `0`-based index of the block refused while `armed`.
-        fail_at: usize,
-        /// Whether the refusal at `fail_at` is active.
-        armed: bool,
-    }
-
-    impl BlockSink for FlakyStore {
-        /// Forwards the block to [`Self::store`] unless the armed refusal
-        /// matches the next block index.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`DataFusionError::ResourcesExhausted`] for the
-        /// `fail_at`-th block while `armed`, or as the store does.
-        fn flush_block(
-            &mut self,
-            part: u32,
-            records: &[u64],
-            count: usize,
-        ) -> DataFusionResult<()> {
-            if self.armed && self.blocks == self.fail_at {
-                return Err(DataFusionError::ResourcesExhausted("refused".to_owned()));
-            }
-            self.blocks += 1;
-            self.store.flush_block(part, records, count)
-        }
     }
 
     /// A sink refusal partway through a direct conversion keeps `self.bound`

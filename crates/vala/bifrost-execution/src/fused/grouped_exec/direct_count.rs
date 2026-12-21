@@ -266,10 +266,15 @@ impl FrontLightWorkerState<'_> {
                 runs.stream_entries(tiles, entries, |code, fp, rows| {
                     #[cfg(test)]
                     let held = !writer.is_bypass();
-                    writer.push([fp[0], fp[1], rows, CodeRepresentative::new(part_id, code).word()], store)?;
+                    let rep = CodeRepresentative::new(part_id, code).word();
+                    writer.push(fp, rows, rep, store)?;
                     #[cfg(test)]
                     {
-                        obs = (obs.0 + usize::from(held), obs.1 + usize::from(!held), obs.2 + usize::from(held && writer.is_bypass()));
+                        obs = (
+                            obs.0 + usize::from(held),
+                            obs.1 + usize::from(!held),
+                            obs.2 + usize::from(held && writer.is_bypass()),
+                        );
                     }
                     Ok(true)
                 })
@@ -278,22 +283,47 @@ impl FrontLightWorkerState<'_> {
                 let mut writer = t1.writer(cancel_flag);
                 runs.stream_entries(tiles, entries, |code, fp, rows| {
                     #[cfg(test)]
-                    {
-                        obs.0 += 1;
-                    }
+                    let held = !writer.is_bypass();
+                    let key = [fp[0], fp[1], 0];
                     let rep = CodeRepresentative::new(part_id, code).word();
-                    writer.push_fixed([fp[0], fp[1], 0, rows, rep, 0b11], store).map(|()| true)
+                    writer.emit_fixed::<6, 3>(&key, store, |tail| {
+                        tail[0] = rows;
+                        tail[1] = rep;
+                        tail[2] = 0b11;
+                    })?;
+                    #[cfg(test)]
+                    {
+                        obs = (
+                            obs.0 + usize::from(held),
+                            obs.1 + usize::from(!held),
+                            obs.2 + usize::from(held && writer.is_bypass()),
+                        );
+                    }
+                    Ok(true)
                 })
             }
             DirectDrain::CompactSingle7w => {
                 let mut writer = t1.writer(cancel_flag);
                 runs.stream_entries(tiles, entries, |code, fp, rows| {
                     #[cfg(test)]
-                    {
-                        obs.0 += 1;
-                    }
+                    let held = !writer.is_bypass();
+                    let key = [fp[0], fp[1], 0];
                     let rep = CodeRepresentative::new(part_id, code).word();
-                    writer.push_fixed([fp[0], fp[1], 0, rows, rep, rows, 0b111], store).map(|()| true)
+                    writer.emit_fixed::<7, 3>(&key, store, |tail| {
+                        tail[0] = rows;
+                        tail[1] = rep;
+                        tail[2] = rows;
+                        tail[3] = 0b111;
+                    })?;
+                    #[cfg(test)]
+                    {
+                        obs = (
+                            obs.0 + usize::from(held),
+                            obs.1 + usize::from(!held),
+                            obs.2 + usize::from(held && writer.is_bypass()),
+                        );
+                    }
+                    Ok(true)
                 })
             }
             DirectDrain::Engine => {

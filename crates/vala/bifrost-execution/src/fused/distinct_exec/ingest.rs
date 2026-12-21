@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering as AtomicOrdering;
 
 use arrow::array::{ArrayRef, RecordBatch};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -22,7 +23,9 @@ use crate::engine::distinct::{
     emit_distinct_pairs_prechecked, validate_distinct_emit_layout,
 };
 use crate::engine::resident::{T1StorageGuard, WorkerPartitions};
-use crate::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1PhasePlan, T1Plan, T1State, T1Writer};
+use crate::engine::t1::{
+    T1, T1_PHASE_MIN_BYTES, T1CancelRegistration, T1PhasePlan, T1Plan, T1State, T1Writer,
+};
 use crate::fused::memory::FusedReservation;
 use crate::resources::memory::{RegionDepot, TrackedReservation};
 use crate::storage::dictionary::key::FingerprintKeys;
@@ -308,7 +311,8 @@ macro_rules! close_worker_carry {
             &mut $w.carried_key,
             &mut $w.carried_state,
             |rec| {
-                $t1.push_cancellable(rec, &mut $w.block_store, Some(&$w.cancel))?;
+                $t1.writer(Some($w.cancel_reg.flag()))
+                    .push(rec, &mut $w.block_store)?;
                 #[cfg(test)]
                 {
                     $w.pair_emit.physical_t1_pushes += 1;
@@ -326,6 +330,8 @@ macro_rules! suspend_worker_t1 {
         #[cfg(test)]
         {
             $w.pair_emit.physical_t1_pushes += $t1.fixed_push_calls();
+            $w.pair_emit.appender_opens += $t1.appender_opens();
+            $w.pair_emit.appender_records += $t1.appender_records();
         }
         $t1.suspend()
     }};
@@ -449,6 +455,7 @@ pub(crate) struct EngineIngestWorker {
     worker_idx: usize,
     pool: Arc<dyn MemoryPool>,
     cancel: CancellationToken,
+    cancel_reg: T1CancelRegistration,
     needed_cols: Vec<usize>,
     group_v_pos: Vec<usize>,
     rider_v_pos: Vec<Option<usize>>,
@@ -645,14 +652,10 @@ impl EngineIngestWorker {
             pool,
         )?;
 
+        let res = |n| FusedReservation::new(format!("{n}[{worker_idx}]"), pool);
         let needed_cols = grouped_int::collect_needed_cols(&layout);
         let col_storages = (0..needed_cols.len())
-            .map(|_| {
-                PreparedLaneStorage::new(Some(FusedReservation::new(
-                    format!("DistinctPreparedLane[{worker_idx}]"),
-                    pool,
-                )))
-            })
+            .map(|_| PreparedLaneStorage::new(Some(res("DistinctPreparedLane"))))
             .collect::<Vec<_>>();
 
         let worker_u32 = u32::try_from(worker_idx)
@@ -664,7 +667,6 @@ impl EngineIngestWorker {
             && global_text_pair_template(&layout.fold, &mut scratch.pair)
                 == Some(([0, 0, 1, 0], 3));
 
-        let res = |n| FusedReservation::new(format!("{n}[{worker_idx}]"), pool);
         Ok(Self {
             scratch_pair: scratch.pair,
             scratch_group: scratch.group,
@@ -682,6 +684,7 @@ impl EngineIngestWorker {
             layout,
             worker_idx,
             pool: Arc::clone(pool),
+            cancel_reg: T1CancelRegistration::new(cancel.clone()),
             cancel,
             needed_cols,
             group_v_pos: col_pos.groups,
@@ -889,9 +892,10 @@ impl EngineIngestWorker {
         close_worker_carry!(self, t1)?;
         let template = global_text_pair_template(&self.layout.fold, &mut self.scratch_pair);
         let res = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
-            let mut t1 = t1.writer(Some(&self.cancel));
+            let cancel_flag = self.cancel_reg.flag();
             let bs = &mut self.block_store;
             if self.identity_domains {
+                let mut t1 = t1.identity_writer(Some(cancel_flag))?;
                 let pushed = domain
                     .for_each_valid(&self.cancel, is_valid, |fp| t1.append_identity(fp, bs))?;
                 self.qualifying_rows += pushed;
@@ -902,6 +906,7 @@ impl EngineIngestWorker {
                 }
                 return Ok(());
             }
+            let mut t1 = t1.writer(Some(cancel_flag));
             if let Some(([_, _, w2, w3], words)) = template {
                 let pushed = if words == 3 {
                     domain.for_each_valid(&self.cancel, is_valid, |[lo, hi]| {
@@ -999,10 +1004,11 @@ impl EngineIngestWorker {
         sink.carry_admission =
             CarryAdmission::evaluate(sink.layout, sink.identity_domains, need_partial_rep);
         let res = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
-            let mut t1 = t1.writer(Some(&self.cancel));
+            let cancel_flag = self.cancel_reg.flag();
+            let mut t1 = t1.writer(Some(cancel_flag));
             let mut row_off = 0_usize;
             while row_off < num_rows {
-                if self.cancel.is_cancelled() {
+                if cancel_flag.load(AtomicOrdering::Acquire) {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
                 let tile_len = (num_rows - row_off).min(TILE_ROWS);
@@ -1403,10 +1409,11 @@ impl EngineIngestWorker {
         sink.carry_admission =
             CarryAdmission::evaluate(sink.layout, sink.identity_domains, need_partial_rep);
         let res = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| {
-            let mut t1 = t1.writer(Some(&self.cancel));
+            let cancel_flag = self.cancel_reg.flag();
+            let mut t1 = t1.writer(Some(cancel_flag));
             let mut tile_off = 0_usize;
             while tile_off < sub_len {
-                if self.cancel.is_cancelled() {
+                if cancel_flag.load(AtomicOrdering::Acquire) {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
                 }
                 let tile_end = (tile_off + TILE_ROWS).min(sub_len);

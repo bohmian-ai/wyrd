@@ -115,7 +115,14 @@ fn ingest_int_distinct_with_pushes(
     let res = worker.finish()?;
     assert_eq!(res.input_rows, rows);
     let pushes = res.pair_emit.direct_pair_pushes;
+    let appender_opens = res.pair_emit.appender_opens;
     let stored = collect_partition_records(&res, &d)?;
+    if stored.values().map(Vec::len).sum::<usize>() >= 40_000 {
+        assert!(
+            appender_opens > 0,
+            "bypass distinct ingest must execute T1Appender"
+        );
+    }
     drop(res);
     assert_eq!(pool.reserved(), 0, "dropped result releases the pool");
     Ok((stored, pushes))
@@ -1382,96 +1389,104 @@ fn assert_int_riders_carry_and_direct(pool: &Arc<dyn MemoryPool>) -> DataFusionR
 }
 
 /// Verifies dictionary/integer and composite dictionary layouts preserve
-/// distinct canonical keys under forced route-hash collisions.
+/// distinct canonical keys under forced route-hash collisions and that
+/// bypass-mode dictionary `DISTINCT` exercises `T1Appender` with exact record
+/// parity.
 ///
 /// # Errors
 ///
-/// Propagates layout, ingest, finish, or partition-visit failures.
+/// Propagates layout, budget, ingest, finish, or partition-visit failures.
 ///
 /// # Panics
 ///
-/// Panics if forced collisions merge distinct keys.
+/// Panics if forced collisions merge distinct keys or bypass dictionary output
+/// diverges from held mode.
 fn assert_dict_and_composite_collisions(pool: &Arc<dyn MemoryPool>) -> DataFusionResult<()> {
     use vortex::array::VortexSessionExecute as _;
 
     let session = VortexSession::empty();
     let mut ctx = session.create_execution_ctx();
-    let count_keys =
-        |res: &WorkerIngestResult, layout: &DistinctEngineLayout| -> DataFusionResult<usize> {
-            let kw = layout.fold.record.key_words;
-            Ok(collect_partition_records(res, &layout.fold.record)?
-                .into_values()
-                .flatten()
-                .map(|r| r[..kw].to_vec())
-                .collect::<BTreeSet<_>>()
-                .len())
-        };
-    let di_spec = FusedDistinctSpec {
-        group_cols: vec![(0, DataType::Utf8)],
-        distincts: vec![DistinctColSpec {
-            col_idx: 1,
-            val_kind: DistinctValKind::I64,
-            data_type: DataType::Int64,
-        }],
-        riders: Vec::new(),
-        output_mode: AggregateOutputMode::Single,
+    let collect_sorted = |res: &WorkerIngestResult,
+                          layout: &DistinctEngineLayout|
+     -> DataFusionResult<Vec<Vec<u64>>> {
+        let mut recs: Vec<_> = collect_partition_records(res, &layout.fold.record)?
+            .into_values()
+            .flatten()
+            .collect();
+        recs.sort();
+        Ok(recs)
     };
-    let di_layout = Arc::new(DistinctEngineLayout::try_new(&di_spec, None, false)?);
-    let mut w_di = EngineIngestWorker::try_new(
-        Arc::clone(&di_layout),
-        0,
-        64,
-        0,
-        1,
-        pool,
-        CancellationToken::new(),
-    )?;
-    w_di.set_forced_composite_hash(Some(0xDEAD_BEEF));
+    let unique_keys = |recs: &[Vec<u64>], layout: &DistinctEngineLayout| -> usize {
+        let kw = layout.fold.record.key_words;
+        recs.iter().map(|r| &r[..kw]).collect::<BTreeSet<_>>().len()
+    };
+    let make_layout = |group_cols: Vec<(usize, DataType)>| {
+        let spec = FusedDistinctSpec {
+            distincts: vec![DistinctColSpec {
+                col_idx: group_cols.len(),
+                val_kind: DistinctValKind::I64,
+                data_type: DataType::Int64,
+            }],
+            group_cols,
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        DistinctEngineLayout::try_new(&spec, None, false).map(Arc::new)
+    };
+    let run_forced = |layout: &Arc<DistinctEngineLayout>,
+                      hash: u64,
+                      chunk: VortexArrayRef,
+                      ctx: &mut vortex::array::ExecutionCtx|
+     -> DataFusionResult<Vec<Vec<u64>>> {
+        let mut w = EngineIngestWorker::try_new(
+            Arc::clone(layout),
+            0,
+            64,
+            0,
+            1,
+            pool,
+            CancellationToken::new(),
+        )?;
+        w.set_forced_composite_hash(Some(hash));
+        w.consume_vortex_chunk(chunk, &session, ctx)?;
+        let res = w.finish()?;
+        collect_sorted(&res, layout)
+    };
+
+    let di_layout = make_layout(vec![(0, DataType::Utf8)])?;
     let di_chunk = make_dict_int_chunk(
         &[0, 1, 0, 2],
         &["a", "b", "c"],
         &[true, true, false, true],
         &[Some(1), Some(1), Some(2), None],
     );
-    w_di.consume_vortex_chunk(di_chunk, &session, &mut ctx)?;
-    let res_di = w_di.finish()?;
-    assert_eq!(
-        count_keys(&res_di, &di_layout)?,
-        4,
-        "forced collision preserves distinct keys"
-    );
-    drop(res_di);
+    let held_di = run_forced(&di_layout, 0xDEAD_BEEF, di_chunk.clone(), &mut ctx)?;
+    assert_eq!(unique_keys(&held_di, &di_layout), 4);
 
-    let comp_spec = FusedDistinctSpec {
-        group_cols: vec![(0, DataType::Int32), (1, DataType::Utf8)],
-        distincts: vec![DistinctColSpec {
-            col_idx: 2,
-            val_kind: DistinctValKind::I64,
-            data_type: DataType::Int64,
-        }],
-        riders: Vec::new(),
-        output_mode: AggregateOutputMode::Single,
-    };
-    let comp_layout = Arc::new(DistinctEngineLayout::try_new(&comp_spec, None, false)?);
-    let mut w_c = EngineIngestWorker::try_new(
-        Arc::clone(&comp_layout),
+    let mut bypass_phase = super::plan_t1_budget(&di_layout, 64, 64, 1, pool)?;
+    bypass_phase.t1_plan.policy.declared_bypass = true;
+    let mut w_di_bypass = EngineIngestWorker::try_new_with_budget(
+        Arc::clone(&di_layout),
         0,
         64,
-        0,
         1,
+        bypass_phase,
         pool,
         CancellationToken::new(),
     )?;
-    w_c.set_forced_composite_hash(Some(0xCAFE_BABE));
+    w_di_bypass.set_forced_composite_hash(Some(0xDEAD_BEEF));
+    w_di_bypass.consume_vortex_chunk(di_chunk, &session, &mut ctx)?;
+    let res_di_bypass = w_di_bypass.finish()?;
+    assert!(res_di_bypass.pair_emit.appender_opens > 0);
+    assert_eq!(res_di_bypass.pair_emit.appender_records, 4);
+    assert_eq!(collect_sorted(&res_di_bypass, &di_layout)?, held_di);
+    drop(res_di_bypass);
+
+    let comp_layout = make_layout(vec![(0, DataType::Int32), (1, DataType::Utf8)])?;
     let comp_chunk =
         make_int_dict_int_chunk(&[10, 10, 10, 11], &[0, 1, 0, 0], &["x", "y"], &[5, 5, 6, 5]);
-    w_c.consume_vortex_chunk(comp_chunk, &session, &mut ctx)?;
-    let res_c = w_c.finish()?;
-    assert_eq!(
-        count_keys(&res_c, &comp_layout)?,
-        4,
-        "composite forced collision keeps all pairs"
-    );
+    let comp_recs = run_forced(&comp_layout, 0xCAFE_BABE, comp_chunk, &mut ctx)?;
+    assert_eq!(unique_keys(&comp_recs, &comp_layout), 4);
     Ok(())
 }
 
@@ -1722,7 +1737,75 @@ fn assert_const_window_100m_zero_alloc(pool: &Arc<dyn MemoryPool>) -> DataFusion
         .flatten()
         .collect();
     assert_eq!(recs100.len(), 1);
-    assert_eq!(recs100[0][..5], [42, 777, 0, expect_sum, total_rows as u64]);
+    assert_eq!(
+        recs100[0],
+        [42, 777, 0, expect_sum, total_rows as u64, 1, 0b11]
+    );
+    assert_bypass_const_window_zero_alloc(
+        &int_layout,
+        &prepared,
+        (tile_len, tile_sum, const_mask),
+        pool,
+    )
+}
+
+/// Verifies zero-allocation bypass sub-span ingestion, exact bypass appender
+/// segment and record counts, and exact emitted bypass carry records.
+///
+/// # Errors
+///
+/// Propagates budget, worker setup, ingest, finish, or partition-visit failures.
+///
+/// # Panics
+///
+/// Panics if allocations, appender counts, or emitted bypass records diverge.
+fn assert_bypass_const_window_zero_alloc(
+    int_layout: &Arc<DistinctEngineLayout>,
+    prepared: &[super::SpanCol],
+    (tile_len, tile_sum, const_mask): (usize, u64, u64),
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<()> {
+    let mut bypass_phase = super::plan_t1_budget(int_layout, 100_000, 100_000, 1, pool)?;
+    bypass_phase.t1_plan.policy.declared_bypass = true;
+    let mut w_bypass = EngineIngestWorker::try_new_with_budget(
+        Arc::clone(int_layout),
+        0,
+        100_000,
+        1,
+        bypass_phase,
+        pool,
+        CancellationToken::new(),
+    )?;
+    w_bypass.ingest_prepared_sub_span(prepared, tile_len, None, const_mask)?;
+    let (bypass_res, bypass_allocs) = crate::fused::test_support::count_thread_allocations(|| {
+        for _ in 0..3 {
+            w_bypass.ingest_prepared_sub_span(prepared, tile_len, None, const_mask)?;
+        }
+        Ok::<(), DataFusionError>(())
+    });
+    bypass_res?;
+    assert_eq!(bypass_allocs, 0, "bypass DISTINCT spans must not allocate");
+    let res_bypass = w_bypass.finish()?;
+    assert_eq!(
+        res_bypass.pair_emit.appender_opens, 4,
+        "exact one bypass appender segment per sub-span"
+    );
+    assert_eq!(
+        res_bypass.pair_emit.appender_records, 4,
+        "exact 4 bypass window carries appended via T1Appender"
+    );
+    let recs_bypass: Vec<_> = collect_partition_records(&res_bypass, &int_layout.fold.record)?
+        .into_values()
+        .flatten()
+        .collect();
+    assert_eq!(recs_bypass.len(), 4);
+    for r in &recs_bypass {
+        assert_eq!(
+            r.as_slice(),
+            &[42, 777, 0, tile_sum, tile_len as u64, 1, 0b11],
+            "bypass DISTINCT output records must match expected constant-window carries"
+        );
+    }
     Ok(())
 }
 

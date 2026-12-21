@@ -32,7 +32,9 @@ use vortex_datafusion::{VortexAccessPlan, VortexScanBatch};
 
 use crate::diagnostics::work_diagnostics_enabled;
 use crate::engine::front_light::detect_host_machine_facts;
-use crate::engine::t1::{PARTITION_MIN_BITS, T1, T1PhasePlan, T1Plan, T1State};
+use crate::engine::t1::{
+    PARTITION_MIN_BITS, T1, T1CancelRegistration, T1PhasePlan, T1Plan, T1State,
+};
 use crate::fused::distinct_exec::ingest::peel_single_field_span;
 use crate::fused::distinct_exec::plan::{TextPart, WorkerTextRegistry};
 use crate::fused::memory::{FusedReservation, abort_and_drain_join_set};
@@ -638,6 +640,7 @@ impl WorkerLaunchCtx {
             plan: Arc::clone(&self.plan),
             pool: Arc::clone(&self.pool),
             cancel: self.cancel.clone(),
+            cancel_reg: T1CancelRegistration::new(self.cancel.clone()),
             vx_session: worker_session,
             shared_eval: Arc::clone(&self.shared_eval),
             eval_cache: DictEvalCache::default(),
@@ -910,6 +913,7 @@ struct EngineWorkerState {
     plan: Arc<EngineAggPlan>,
     pool: Arc<dyn MemoryPool>,
     cancel: CancellationToken,
+    cancel_reg: T1CancelRegistration,
     vx_session: VortexSession,
     shared_eval: Arc<SharedDictEvalRegistry>,
     eval_cache: DictEvalCache,
@@ -1416,18 +1420,19 @@ impl EngineWorkerState {
     ) -> DataFusionResult<()> {
         if self.bufs.carry_open {
             let rec = self.bufs.carry_rec.as_slice();
+            let mut w = t1.writer(Some(self.cancel_reg.flag()));
             match (
                 crate::engine::probe::HitLayout::of(&self.plan.record),
                 self.plan.record.key_words,
             ) {
                 (Some(crate::engine::probe::HitLayout::CountSumAvg), 1) => {
-                    t1.writer(Some(&self.cancel)).push_lifted::<6>(rec, store)?;
+                    w.push_lifted::<6>(rec, store)?;
                 }
                 (Some(crate::engine::probe::HitLayout::CountSumAvg), 2) => {
-                    t1.writer(Some(&self.cancel)).push_lifted::<7>(rec, store)?;
+                    w.push_lifted::<7>(rec, store)?;
                 }
                 _ => {
-                    t1.push_cancellable(rec, store, Some(&self.cancel))?;
+                    w.push(rec, store)?;
                 }
             }
             self.bufs.hashes += 1;
@@ -1519,7 +1524,9 @@ impl EngineWorkerState {
         self.unread_span_cols += count(|c| matches!(c, SpanCol::Unread));
         let mut tile_off = 0_usize;
         while tile_off < len {
-            if tile_off > 0 && tile_off.is_multiple_of(8 * TILE_ROWS) && self.cancel.is_cancelled()
+            if tile_off > 0
+                && tile_off.is_multiple_of(8 * TILE_ROWS)
+                && self.cancel_reg.flag().load(AtomicOrdering::Acquire)
             {
                 return Err(DataFusionError::Execution(
                     "VortexAggregateExec cancelled".to_owned(),
@@ -1611,7 +1618,7 @@ impl EngineWorkerState {
                 &mut self.bufs,
                 ctx,
                 TileSink {
-                    t1: t1.writer(None),
+                    t1: t1.writer(Some(self.cancel_reg.flag())),
                     store,
                 },
             ),
@@ -2297,6 +2304,7 @@ mod source_window_close_tests {
             plan,
             pool: Arc::clone(pool),
             cancel: cancel.clone(),
+            cancel_reg: T1CancelRegistration::new(cancel.clone()),
             vx_session,
             shared_eval: Arc::new(SharedDictEvalRegistry::new(pool)),
             eval_cache: DictEvalCache::default(),

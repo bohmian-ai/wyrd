@@ -2040,13 +2040,13 @@ fn compact_count_writer_holds_then_bypasses_like_push() -> Result<(), DataFusion
     let mut t_w = T1::try_open(&mut s_w, &desc, plan)?;
     let mut store_r = BlockStore::new(8, 4, TrackedReservation::new("cc_ref", &pool))?;
     let mut store_w = BlockStore::new(8, 4, TrackedReservation::new("cc_writer", &pool))?;
-    let mut writer = CompactCountWriter::open(&mut t_w);
+    let mut writer = CompactCountWriter::open(&mut t_w, None);
     assert!(!writer.is_bypass());
     for rec in &recs {
         t_r.push_cancellable(rec, &mut store_r, None)?;
     }
     for &rec in &recs {
-        writer.push(rec, &mut store_w, None)?;
+        writer.push(rec, &mut store_w)?;
     }
     assert!(writer.is_bypass());
     drop(writer);

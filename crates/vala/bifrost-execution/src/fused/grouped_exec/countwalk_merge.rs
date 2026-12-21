@@ -2415,7 +2415,7 @@ mod fl_cw_tests {
             scan_counts: WorkerScanCounts::default(), segments_scanned: 0, input_rows: 0, null_rows: 0, claim_seq: 0, claim_rows: 0,
             multi_u32_scratch: vec![[0_u32; 1_024]], multi_mask_scratch: vec![[false; 1_024]], direct_writes: (0, 0, 0),
         };
-        assert!(w.t1.is_bypass_4w_eligible());
+        assert!(w.t1.is_bypass());
         let codes: Vec<u32> = (0..8_192_u32).collect();
         let ca = PrimitiveArray::from_iter(codes).into_array();
         assert!(w.try_consume_single_dict_leaf(&vals, ca, &[Validity::AllValid]).expect("consume"));

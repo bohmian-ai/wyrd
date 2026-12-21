@@ -2,11 +2,14 @@
 //! cancellation polling.
 
 use std::cmp::Ordering;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::task::{Context, Wake, Waker};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use super::region::OWNER_HDR_BYTES;
 use super::{MOVING_BIT, RecordDesc};
@@ -134,6 +137,73 @@ pub(crate) fn check_cancel(cancel: &CancellationToken) -> DataFusionResult<()> {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
     }
     Ok(())
+}
+
+/// Shared wake target backing [`T1CancelRegistration`], publishing confirmed
+/// source cancellation with release ordering and ignoring spurious wakes.
+struct T1CancelSignal {
+    /// Worker-local atomic cancellation bit written with `Release` and polled
+    /// with `Acquire`.
+    cancelled: AtomicBool,
+    /// Shared query cancellation source verified before setting `cancelled`.
+    source: CancellationToken,
+}
+
+impl Wake for T1CancelSignal {
+    /// Publishes cancellation if `self.source` is cancelled.
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    /// Publishes cancellation with release ordering only after confirming
+    /// `self.source.is_cancelled()`, ignoring spurious wakes.
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.source.is_cancelled() {
+            self.cancelled.store(true, AtomicOrdering::Release);
+        }
+    }
+}
+
+/// Worker-lifetime synchronous cancellation publication adapter exposing only
+/// `&AtomicBool` to `T1` rollover and pool flush paths without spawning tasks
+/// or locking the shared [`CancellationToken`] during execution.
+pub(crate) struct T1CancelRegistration {
+    /// Shared wake target holding the worker-local atomic cancellation bit.
+    signal: Arc<T1CancelSignal>,
+    /// Registered cancellation future kept alive until worker teardown so
+    /// dropping it unregisters the waiter from `source`.
+    _registration: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl T1CancelRegistration {
+    /// Registers once against `source` and polls the cancellation future once
+    /// synchronously so an already-cancelled token publishes immediately and
+    /// any later `source.cancel()` publishes synchronously via `Wake`.
+    #[must_use]
+    pub(crate) fn new(source: CancellationToken) -> Self {
+        let signal = Arc::new(T1CancelSignal {
+            cancelled: AtomicBool::new(false),
+            source: source.clone(),
+        });
+        let mut registration = Box::pin(source.cancelled_owned());
+        let waker = Waker::from(Arc::clone(&signal));
+        let mut cx = Context::from_waker(&waker);
+        if registration.as_mut().poll(&mut cx).is_ready() {
+            signal.cancelled.store(true, AtomicOrdering::Release);
+        }
+        Self {
+            signal,
+            _registration: registration,
+        }
+    }
+
+    /// Borrows the worker-local atomic flag observed with acquire ordering by
+    /// `T1` cold rollover and flush checkpoints.
+    #[inline]
+    #[must_use]
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.signal.cancelled
+    }
 }
 
 /// Persistent bounded-interval cancellation poller spanning repeated short

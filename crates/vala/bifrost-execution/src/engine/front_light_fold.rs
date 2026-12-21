@@ -96,14 +96,12 @@ pub(super) fn count_single_rows<C: Copy + Into<u32>>(
 /// with zero intermediate staging. Null dictionary entries fold into
 /// `null_count`.
 pub(super) struct CompactCountTarget<'w, 'a, 'i, S> {
-    /// Held-to-bypass record writer.
+    /// Held-to-bypass record writer (owns its atomic cancellation reference).
     writer: CompactCountWriter<'w, 'a>,
     /// Code identity resolver of the flushed part.
     identity: &'i SingleCodeIdentity<'i>,
     /// Sink receiving flushed `T1` blocks.
     sink: &'i mut S,
-    /// Token polled by held pushes and bypass pool flushes.
-    cancel: Option<&'i CancellationToken>,
     /// Part whose codes form each record's representative.
     part_id: u32,
     /// Rows of null codes, emitted as one `NULL` group after the walk.
@@ -116,14 +114,12 @@ impl<'w, 'a, 'i, S: BlockSink> CompactCountTarget<'w, 'a, 'i, S> {
         writer: CompactCountWriter<'w, 'a>,
         identity: &'i SingleCodeIdentity<'i>,
         sink: &'i mut S,
-        cancel: Option<&'i CancellationToken>,
         (part_id, null_count): (u32, u64),
     ) -> Self {
         Self {
             writer,
             identity,
             sink,
-            cancel,
             part_id,
             null_count,
         }
@@ -157,8 +153,7 @@ impl<S: BlockSink> SingleCountTarget for CompactCountTarget<'_, '_, '_, S> {
             return Ok(());
         };
         let rep = CodeRepresentative::new(self.part_id, code).word();
-        self.writer
-            .push([fp[0], fp[1], count, rep], self.sink, self.cancel)
+        self.writer.push([fp[0], fp[1], count, rep], self.sink)
     }
 }
 
@@ -279,9 +274,9 @@ mod tests {
                 .as_ref()
                 .ok_or_else(|| DataFusionError::Internal("expected bound key".to_owned()))?;
             let identity = SingleCodeIdentity::new(key);
-            let writer = CompactCountWriter::open(&mut t1);
+            let writer = CompactCountWriter::open(&mut t1, None);
             let mut target = ObservingCompactTarget {
-                inner: CompactCountTarget::new(writer, &identity, &mut store, None, (0, 0)),
+                inner: CompactCountTarget::new(writer, &identity, &mut store, (0, 0)),
                 emitted: 0,
             };
             walk_single_counts(fl.storage.words(), bound, &plan, &identity, &mut target)?;
@@ -645,6 +640,7 @@ mod tests {
             };
             walk_single_counts(probe_fl.storage.words(), bound, &plan, &id, &mut target)?;
             bound.null_count = target.null_count;
+            drop(target);
             (probe_fl, probe_t1, probe_sink)
         };
         let bound = probe_fl

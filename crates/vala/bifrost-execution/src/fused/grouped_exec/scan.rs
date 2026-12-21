@@ -2412,7 +2412,7 @@ mod front_light_admission_tests {
         let claim = (0..8_192).chain(0..1_024).collect();
         fl_claims_fold(64 << 20, &[fl_url_dict(32_768, 32_768)], &[(0, claim)], transition_plan(), |w| {
             assert!(w.front.bound_counted_rows_mut().is_none(), "low-reuse claim never binds FrontLight");
-            assert!(w.t1.is_bypass_4w_eligible() && w.t1.flushes() > 0);
+            assert!(w.t1.is_bypass() && w.t1.flushes() > 0);
             let (general, bypass, transitions) = w.direct_writes;
             assert!(general > 0, "held table takes the first direct records");
             assert_eq!(transitions, 1, "exactly one switch to the bypass writer");

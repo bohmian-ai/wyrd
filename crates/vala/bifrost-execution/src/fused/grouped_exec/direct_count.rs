@@ -255,17 +255,18 @@ impl FrontLightWorkerState<'_> {
         use crate::engine::key::CodeRepresentative;
 
         let (shared, lay) = (self.shared, &*self.shared.layout);
+        let cancel_flag = self.front.cancel_flag();
         let tiles = DirectTiles { prep, start: start_off, lane: &mut self.lane, scratch: &mut self.multi_u32_scratch[0], cancel: shared.cancel.as_ref() };
         let (t1, store) = (&mut self.t1, &mut self.store);
         #[cfg(test)]
         let mut obs = (0_usize, 0_usize, 0_usize);
         let streamed = match DirectDrain::of(lay) {
             DirectDrain::Compact4w => {
-                let mut writer = CompactCountWriter::open(t1);
+                let mut writer = CompactCountWriter::open(t1, cancel_flag);
                 runs.stream_entries(tiles, entries, |code, fp, rows| {
                     #[cfg(test)]
                     let held = !writer.is_bypass();
-                    writer.push([fp[0], fp[1], rows, CodeRepresentative::new(part_id, code).word()], store, None)?;
+                    writer.push([fp[0], fp[1], rows, CodeRepresentative::new(part_id, code).word()], store)?;
                     #[cfg(test)]
                     {
                         obs = (obs.0 + usize::from(held), obs.1 + usize::from(!held), obs.2 + usize::from(held && writer.is_bypass()));
@@ -273,31 +274,40 @@ impl FrontLightWorkerState<'_> {
                     Ok(true)
                 })
             }
-            DirectDrain::CompactSingle6w => runs.stream_entries(tiles, entries, |code, fp, rows| {
-                #[cfg(test)]
-                {
-                    obs.0 += 1;
-                }
-                let rep = CodeRepresentative::new(part_id, code).word();
-                t1.push(&[fp[0], fp[1], 0, rows, rep, 0b11], store).map(|()| true)
-            }),
-            DirectDrain::CompactSingle7w => runs.stream_entries(tiles, entries, |code, fp, rows| {
-                #[cfg(test)]
-                {
-                    obs.0 += 1;
-                }
-                let rep = CodeRepresentative::new(part_id, code).word();
-                t1.push(&[fp[0], fp[1], 0, rows, rep, rows, 0b111], store).map(|()| true)
-            }),
-            DirectDrain::Engine => runs.stream_entries(tiles, entries, |code, fp, rows| {
-                #[cfg(test)]
-                {
-                    obs.0 += 1;
-                }
-                let (keys, row_codes) = ([fp[0], fp[1], 0], [code]);
-                let rec = EngineRowWrite { part_id, keys: &keys[..lay.desc.key_words], null_bits: 0, codes: &row_codes, count: rows };
-                push_engine_row_rec(lay, &rec, t1, store).map(|()| true)
-            }),
+            DirectDrain::CompactSingle6w => {
+                let mut writer = t1.writer(cancel_flag);
+                runs.stream_entries(tiles, entries, |code, fp, rows| {
+                    #[cfg(test)]
+                    {
+                        obs.0 += 1;
+                    }
+                    let rep = CodeRepresentative::new(part_id, code).word();
+                    writer.push_fixed([fp[0], fp[1], 0, rows, rep, 0b11], store).map(|()| true)
+                })
+            }
+            DirectDrain::CompactSingle7w => {
+                let mut writer = t1.writer(cancel_flag);
+                runs.stream_entries(tiles, entries, |code, fp, rows| {
+                    #[cfg(test)]
+                    {
+                        obs.0 += 1;
+                    }
+                    let rep = CodeRepresentative::new(part_id, code).word();
+                    writer.push_fixed([fp[0], fp[1], 0, rows, rep, rows, 0b111], store).map(|()| true)
+                })
+            }
+            DirectDrain::Engine => {
+                let mut writer = t1.writer(cancel_flag);
+                runs.stream_entries(tiles, entries, |code, fp, rows| {
+                    #[cfg(test)]
+                    {
+                        obs.0 += 1;
+                    }
+                    let (keys, row_codes) = ([fp[0], fp[1], 0], [code]);
+                    let rec = EngineRowWrite { part_id, keys: &keys[..lay.desc.key_words], null_bits: 0, codes: &row_codes, count: rows };
+                    push_engine_row_rec(lay, &rec, &mut writer, store).map(|()| true)
+                })
+            }
         }?;
         if !streamed {
             return Ok(false);

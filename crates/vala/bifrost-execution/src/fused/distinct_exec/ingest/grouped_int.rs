@@ -113,6 +113,10 @@ pub(crate) struct PairEmitCounters {
     /// Total successful physical `T1` push calls (fixed pushes observed via
     /// `T1::fixed_push_calls()`, plus runtime-width pushes).
     pub(crate) physical_t1_pushes: usize,
+    /// Total `T1::appender` openings observed across worker spans.
+    pub(crate) appender_opens: usize,
+    /// Total records settled through [`T1Appender`] across worker spans.
+    pub(crate) appender_records: u64,
 }
 
 /// Records one successful direct fixed-width push in test builds.

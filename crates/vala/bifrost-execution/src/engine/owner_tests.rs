@@ -21,9 +21,10 @@ use crate::fused::test_support::count_thread_allocations;
 use crate::resources::memory::TrackedReservation;
 use crate::storage::dictionary::key::KeyHash;
 
-/// Heap allocations one [`OwnerRegion::try_open`] makes: its `result` and
-/// body storage.
+/// Heap allocations for one [`OwnerRegion::try_open`] (`2`) and one
+/// spill-backed [`OwnerFold`] `T1CancelRegistration` (`2`).
 const REGION_ALLOCS: usize = 2;
+const CANCEL_REG_ALLOCS: usize = 2;
 
 /// Builds a default one-round signed-int `COUNT` owner plan for tests.
 pub(super) fn make_ordinary_plan(pbits: u8, groups: usize) -> OwnerPlan {
@@ -1135,7 +1136,7 @@ fn round2_shared_t1_handles_min_grant_and_spill() {
         let flushes = fold.round2_flushes();
         (fold.finish().expect("finish"), flushed, flushes)
     });
-    assert_eq!(allocs, REGION_ALLOCS);
+    assert_eq!(allocs, REGION_ALLOCS + CANCEL_REG_ALLOCS);
     assert!(flushed && flushes >= 2);
     assert!(counted.1.get().iter().all(|&c| (1..=9).contains(&c)));
     assert!(r2_store.flush_calls >= 2 && r2_store.visit_calls.get() >= 1);
@@ -1178,7 +1179,7 @@ fn verify_min_spill_all_80_groups(input: &InMemoryPartitionInput, pool: &Arc<dyn
         fold.fold_scheduled().expect("r1");
         fold.finish().expect("fin")
     });
-    assert_eq!(allocs, REGION_ALLOCS);
+    assert_eq!(allocs, REGION_ALLOCS + CANCEL_REG_ALLOCS);
     assert!(spill.min_flush_reserved >= min_bytes + spill_bytes);
     assert!(spill.min_visit_reserved.get() >= min_bytes + spill_bytes);
     let decoded = decode_runs_u64(out.words(), 4);
@@ -1788,7 +1789,7 @@ fn run_dense_14k_overflow(
         fold.fold_scheduled().expect("r1");
         fold.finish().expect("r2 finish")
     });
-    assert_eq!(allocs, REGION_ALLOCS);
+    assert_eq!(allocs, REGION_ALLOCS + CANCEL_REG_ALLOCS);
     assert_eq!(r2_spill.total_records, 14_000);
     assert!(r2_spill.flush_calls >= 1);
     assert!(r2_spill.min_flush_reserved >= region_bytes + spill_bytes);

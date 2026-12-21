@@ -3,6 +3,7 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
@@ -1180,146 +1181,68 @@ impl<'a> T1View<'a> {
 /// Mutable disjoint view of [`T1`]'s pool chains and block pool used to
 /// flush or append records from `table_words` or `carry_words` without
 /// intermediate heap allocations.
-pub(super) struct T1PoolRef<'a, 'b> {
-    pub(super) geo: &'a T1Geometry,
-    pub(super) meta_words: &'a mut [u64],
-    pub(super) pool_words: &'a mut [u64],
-    pub(super) next_block: &'a mut u32,
-    pub(super) buffered: &'a mut u64,
-    pub(super) flushes: &'a mut u64,
-    _marker: std::marker::PhantomData<&'b ()>,
+pub(super) struct T1PoolRef<'w> {
+    pub(super) heads: &'w mut [u64],
+    pub(super) links: &'w mut [u64],
+    pub(super) pool_words: &'w mut [u64],
+    pub(super) next_block: &'w mut u32,
+    pub(super) buffered: &'w mut u64,
+    pub(super) flushes: &'w mut u64,
+    pub(super) geo: &'w T1Geometry,
+    #[cfg(test)]
+    pub(super) fixed_push_calls: &'w std::cell::Cell<usize>,
+    #[cfg(test)]
+    pub(super) appender_records: &'w std::cell::Cell<u64>,
 }
 
-impl T1PoolRef<'_, '_> {
-    /// Returns the next unlinked pool block without claiming it, or `None`
-    /// when the pool is exhausted.
-    #[inline]
-    fn free_block(&self) -> Option<u32> {
-        let nb = *self.next_block;
-        ((nb as usize) < self.geo.nblocks).then_some(nb)
-    }
-
-    /// Claims free block `nb` (which must equal `next_block`) as `part`'s new
-    /// chain tail: terminates its link and attaches it to the chain root when
-    /// `part`'s head is `HEAD_EMPTY`, otherwise to the current head block.
-    #[inline]
-    fn link_block(&mut self, part: u32, nb: u32) {
-        let part_idx = part as usize;
-        let hdr_words = T1_HDR_BYTES / 8;
-        let chain_base = hdr_words + self.geo.parts;
-        let head = self.meta_words[hdr_words + part_idx];
-        debug_assert_eq!(nb, *self.next_block, "link_block claims next_block");
-        *self.next_block = nb + 1;
-        T1::write_u32(
-            self.meta_words,
-            chain_base,
-            self.geo.parts + (nb as usize),
-            NO_BLOCK,
-        );
-        let link = if head == HEAD_EMPTY {
-            part_idx
-        } else {
-            self.geo.parts + T1::last_block(head, self.geo.block_words) as usize
-        };
-        T1::write_u32(self.meta_words, chain_base, link, nb);
-    }
-
-    /// Reserves the next `rw`-word slot of `part` through its packed write
-    /// head `(remaining_words << 32) | word_offset`, returning `(advanced, off)`.
-    /// Never mutates pool links; caller initializes then calls [`Self::publish_slot`].
-    #[inline]
-    pub(super) fn reserve_packed(&self, part: u32, rw: usize) -> Option<(u64, usize)> {
-        let head = self.meta_words[T1_HDR_BYTES / 8 + part as usize];
-        if let Some(slot) = T1::advance_head(head, rw) {
-            return Some(slot);
-        }
-        let block = self.free_block()?;
-        let off = (block as usize) * self.geo.block_words;
-        let fresh = ((self.geo.block_words as u64) << HEAD_SHIFT) | (off as u64);
-        T1::advance_head(fresh, rw)
-    }
-
-    /// Publishes an initialized `rw`-word slot from [`Self::reserve_packed`],
-    /// linking a fresh block when `remaining + rw == block_words`.
-    /// # Panics
-    /// Panics if `head` is [`HEAD_EMPTY`] when linking a fresh block.
-    #[inline]
-    pub(super) fn publish_slot(&mut self, part: u32, head: u64, rw: usize) {
-        if T1::head_remaining(head) + rw == self.geo.block_words {
-            self.link_block(part, T1::last_block(head, self.geo.block_words));
-        }
-        self.meta_words[T1_HDR_BYTES / 8 + part as usize] = head;
-    }
-
-    /// Appends `src` (`N` compile-time-constant words) to `part`'s block chain
-    /// as a constant-length copy, so it never dispatches on a runtime width.
+impl T1PoolRef<'_> {
+    /// Claims and links one fresh pool block for `part` using local block
+    /// cursor `next_block` without updating `self.next_block`, polling atomic
+    /// `cancel` before mutating any chain link.
     ///
-    /// # Panics
-    ///
-    /// Panics if `src` holds fewer than `N` words.
-    #[inline]
-    fn try_append_fixed<const N: usize>(&mut self, part: u32, src: &[u64]) -> bool {
-        let Some((head, off)) = self.reserve_packed(part, N) else {
-            return false;
-        };
-        self.pool_words[off..off + N].copy_from_slice(&src[..N]);
-        self.publish_slot(part, head, N);
-        *self.buffered += 1;
-        true
-    }
-
-    /// Appends `src` (`rw` runtime words) to `part`'s block chain.
-    #[inline]
-    fn try_append_dyn(&mut self, rw: usize, part: u32, src: &[u64]) -> bool {
-        let Some((head, off)) = self.reserve_packed(part, rw) else {
-            return false;
-        };
-        super::t1_batch::copy_t1_words(&mut self.pool_words[off..off + rw], &src[..rw]);
-        self.publish_slot(part, head, rw);
-        *self.buffered += 1;
-        true
-    }
-
-    /// Appends `src` (`rw` words) to `part`'s block chain; returns `false` if full.
-    #[inline]
-    pub(super) fn try_append(&mut self, rw: usize, part: u32, src: &[u64]) -> bool {
-        match rw {
-            2 => self.try_append_fixed::<2>(part, src),
-            3 => self.try_append_fixed::<3>(part, src),
-            4 => self.try_append_fixed::<4>(part, src),
-            5 => self.try_append_fixed::<5>(part, src),
-            6 => self.try_append_fixed::<6>(part, src),
-            7 => self.try_append_fixed::<7>(part, src),
-            8 => self.try_append_fixed::<8>(part, src),
-            _ => self.try_append_dyn(rw, part, src),
-        }
-    }
-
-    /// Initializes and appends one distinct accumulator directly into `part`'s
-    /// pool slot; returns `Ok(false)` if the pool is full.
+    /// Returns `Ok(Some((fresh_head, next_block + 1)))`, or `Ok(None)` when
+    /// `next_block >= nblocks`.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if initializing the distinct accumulator
-    /// fails.
-    pub(super) fn try_append_with(
+    /// Returns [`DataFusionError::Execution`] if `cancel` is set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `part >= self.geo.parts` or if `head` is non-empty and
+    /// `block_words == 0`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn take_block(
         &mut self,
-        rw: usize,
         part: u32,
-        init: impl FnOnce(&mut [u64]) -> DataFusionResult<()>,
-    ) -> DataFusionResult<bool> {
-        let Some((head, off)) = self.reserve_packed(part, rw) else {
-            return Ok(false);
+        head: u64,
+        next_block: u32,
+        nblocks: usize,
+        block_words: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> DataFusionResult<Option<(u64, u32)>> {
+        check_opt_cancel(cancel)?;
+        let nb = next_block as usize;
+        if nb >= nblocks {
+            return Ok(None);
+        }
+        let parts = self.geo.parts;
+        T1::write_u32(self.links, 0, parts + nb, NO_BLOCK);
+        let link = if head == HEAD_EMPTY {
+            part as usize
+        } else {
+            parts + T1::last_block(head, block_words) as usize
         };
-        init(&mut self.pool_words[off..off + rw])?;
-        self.publish_slot(part, head, rw);
-        *self.buffered += 1;
-        Ok(true)
+        T1::write_u32(self.links, 0, link, next_block);
+        let off = nb * block_words;
+        let fresh = ((block_words as u64) << HEAD_SHIFT) | (off as u64);
+        Ok(Some((fresh, next_block + 1)))
     }
 
     /// Flushes every buffered partition chain to `sink`, unlinking each block
     /// as it succeeds so retry after failure preserves exact-once delivery and
-    /// polling `cancel` at partition and block transitions.
+    /// polling atomic `cancel` at partition and block transitions.
     ///
     /// # Errors
     ///
@@ -1329,26 +1252,24 @@ impl T1PoolRef<'_, '_> {
         &mut self,
         rw: usize,
         sink: &mut (impl BlockSink + ?Sized),
-        cancel: Option<&CancellationToken>,
+        cancel: Option<&AtomicBool>,
     ) -> DataFusionResult<()> {
         check_opt_cancel(cancel)?;
-        let hdr_words = T1_HDR_BYTES / 8;
-        let chain_base = hdr_words + self.geo.parts;
-        for part in 0..self.geo.parts {
+        let parts = self.geo.parts;
+        for part in 0..parts {
             if part.is_multiple_of(CANCEL_POLL_INTERVAL) {
                 check_opt_cancel(cancel)?;
             }
-            let mut b = T1::read_u32(self.meta_words, chain_base, part);
+            let mut b = T1::read_u32(self.links, 0, part);
             if b == NO_BLOCK {
                 continue;
             }
             let (last_block, last_recs) =
-                T1::decode_head(self.meta_words[hdr_words + part], self.geo.block_words, rw);
+                T1::decode_head(self.heads[part], self.geo.block_words, rw);
             let part_u32 = u32::try_from(part).expect("part fits in u32");
             while b != NO_BLOCK {
                 check_opt_cancel(cancel)?;
-                let next_b =
-                    T1::read_u32(self.meta_words, chain_base, self.geo.parts + (b as usize));
+                let next_b = T1::read_u32(self.links, 0, parts + (b as usize));
                 let recs = if next_b == NO_BLOCK && b == last_block {
                     last_recs
                 } else {
@@ -1359,15 +1280,10 @@ impl T1PoolRef<'_, '_> {
                     let slice = &self.pool_words[start..start + recs * rw];
                     sink.flush_block(part_u32, slice, recs)?;
                 }
-                T1::write_u32(
-                    self.meta_words,
-                    chain_base,
-                    self.geo.parts + (b as usize),
-                    NO_BLOCK,
-                );
-                T1::write_u32(self.meta_words, chain_base, part, next_b);
+                T1::write_u32(self.links, 0, parts + (b as usize), NO_BLOCK);
+                T1::write_u32(self.links, 0, part, next_b);
                 if next_b == NO_BLOCK {
-                    self.meta_words[hdr_words + part] = HEAD_EMPTY;
+                    self.heads[part] = HEAD_EMPTY;
                 }
                 *self.buffered = self.buffered.saturating_sub(recs as u64);
                 b = next_b;
@@ -1399,7 +1315,7 @@ pub(crate) struct T1<'a> {
     pub(super) pool_words: &'a mut [u64],
     hosted: bool,
     pub(super) len: usize,
-    next_block: u32,
+    pub(super) next_block: u32,
     opened: u32,
     pub(super) buffered: u64,
     pub(super) inserts: u64,
@@ -1423,6 +1339,12 @@ pub(crate) struct T1<'a> {
     /// Test-only count of successful `T1Writer::push_fixed` calls on this table.
     #[cfg(test)]
     pub(super) fixed_push_calls: std::cell::Cell<usize>,
+    /// Test-only count of `T1::appender` openings on this table.
+    #[cfg(test)]
+    pub(super) appender_opens: std::cell::Cell<usize>,
+    /// Test-only count of records settled through [`T1Appender`].
+    #[cfg(test)]
+    pub(super) appender_records: std::cell::Cell<u64>,
 }
 
 impl<'a> T1<'a> {
@@ -1538,6 +1460,10 @@ impl<'a> T1<'a> {
             prefetch_home_calls: std::cell::Cell::new(0),
             #[cfg(test)]
             fixed_push_calls: std::cell::Cell::new(0),
+            #[cfg(test)]
+            appender_opens: std::cell::Cell::new(0),
+            #[cfg(test)]
+            appender_records: std::cell::Cell::new(0),
         })
     }
 
@@ -1737,12 +1663,12 @@ impl<'a> T1<'a> {
     /// returns `false` when the block pool is exhausted.
     pub(super) fn try_append_record(&mut self, part: u32, src: &[u64]) -> bool {
         let rw = self.desc.words();
-        self.pool_ref().try_append(rw, part, src)
+        matches!(self.pool_ref().try_append(rw, part, src, None), Ok(true))
     }
 
     /// Flushes every buffered partition chain to `sink`, unlinking each block
     /// as it succeeds so retry after failure preserves exact-once delivery and
-    /// polling `cancel` at partition and block transitions.
+    /// polling atomic `cancel` at partition and block transitions.
     ///
     /// # Errors
     ///
@@ -1752,14 +1678,14 @@ impl<'a> T1<'a> {
     pub(super) fn flush_pool(
         &mut self,
         sink: &mut (impl BlockSink + ?Sized),
-        cancel: Option<&CancellationToken>,
+        cancel: Option<&AtomicBool>,
     ) -> DataFusionResult<()> {
         let rw = self.desc.words();
         self.pool_ref().flush_pool(rw, sink, cancel)
     }
 
     /// Flushes currently buffered pool chains to `sink` without draining live
-    /// table slots, polling `cancel` across partition and block transitions.
+    /// table slots, polling atomic `cancel` across partition and block transitions.
     ///
     /// # Errors
     ///
@@ -1768,9 +1694,9 @@ impl<'a> T1<'a> {
     pub(crate) fn flush_pool_only_with_cancel(
         &mut self,
         sink: &mut (impl BlockSink + ?Sized),
-        cancel: &CancellationToken,
+        cancel: Option<&AtomicBool>,
     ) -> DataFusionResult<()> {
-        self.flush_pool(sink, Some(cancel))
+        self.flush_pool(sink, cancel)
     }
 
     /// Flushes currently buffered pool chains to `sink` without draining live
@@ -1795,7 +1721,7 @@ impl<'a> T1<'a> {
     fn drain_all(
         &mut self,
         sink: &mut (impl BlockSink + ?Sized),
-        cancel: Option<&CancellationToken>,
+        cancel: Option<&AtomicBool>,
     ) -> DataFusionResult<()> {
         check_opt_cancel(cancel)?;
         if self.len == 0 {
@@ -1828,7 +1754,7 @@ impl<'a> T1<'a> {
                 continue;
             }
             let part = self.part_of_slot(slot);
-            if !self.append_table_slot(part, off, rw) {
+            if !self.append_table_slot(part, off, rw, cancel)? {
                 self.flush_pool(sink, cancel)?;
                 continue;
             }
@@ -1903,7 +1829,7 @@ impl<'a> T1<'a> {
                 continue;
             }
             let part = self.part_of_slot(slot);
-            if !self.append_table_slot(part, off, rw) {
+            if !self.append_table_slot(part, off, rw, None)? {
                 return Ok(false);
             }
             self.table_words[off + sentinel] = 0;
@@ -1927,15 +1853,22 @@ impl<'a> T1<'a> {
         hot
     }
 
+    /// Constructs the canonical `Plan` error for a record whose word length
+    /// does not match `want`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wrong_record_len_err(got: usize, want: usize) -> DataFusionError {
+        DataFusionError::Plan(format!(
+            "record length {got} does not match descriptor words {want}"
+        ))
+    }
+
     /// Validates `record.len() == self.desc.words()` and returns `self.desc.words()`.
     #[inline]
     fn check_record_len(&self, record: &[u64]) -> DataFusionResult<usize> {
         let rw = self.desc.words();
         if record.len() != rw {
-            return Err(DataFusionError::Plan(format!(
-                "record length {} does not match descriptor words {rw}",
-                record.len()
-            )));
+            return Err(Self::wrong_record_len_err(record.len(), rw));
         }
         Ok(rw)
     }
@@ -1963,8 +1896,9 @@ impl<'a> T1<'a> {
         self.push_cancellable(record, sink, None)
     }
 
-    /// [`Self::push`] that polls `cancel` at every pool flush, table drain,
-    /// and eviction the insert triggers, so replaying callers stop promptly.
+    /// [`Self::push`] that polls atomic `cancel` at every pool flush, table
+    /// drain, and eviction the insert triggers, so replaying callers stop
+    /// promptly.
     ///
     /// # Errors
     ///
@@ -1974,7 +1908,7 @@ impl<'a> T1<'a> {
         &mut self,
         record: &[u64],
         sink: &mut impl BlockSink,
-        cancel: Option<&CancellationToken>,
+        cancel: Option<&AtomicBool>,
     ) -> DataFusionResult<()> {
         self.check_record_len(record)?;
         let kw = self.desc.key_words;
@@ -1986,28 +1920,29 @@ impl<'a> T1<'a> {
         self.push_with_hashes(record, route_hash, full_hash, sink, cancel)
     }
 
-    /// Internal push accepting precomputed `(route_hash, full_hash)` so run
-    /// carry can reuse multiword image hashes without re-hashing; `cancel` is
-    /// polled at every flush, drain, and eviction.
+    /// Held-table push accepting precomputed `(route_hash, full_hash)`: returns
+    /// `Ok(None)` when `record` was inserted or folded into the table, or
+    /// `Ok(Some(part))` when `self` is in (or just transitioned to) bypass and
+    /// `record` must be appended to `part`.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] on cancellation, float overflow, `sink`
     /// failure, or unrecoverable pool exhaustion.
-    pub(super) fn push_with_hashes(
+    pub(super) fn push_held_with_hashes(
         &mut self,
         record: &[u64],
         route_hash: KeyHash,
         full_hash: KeyHash,
         sink: &mut impl BlockSink,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<()> {
+        cancel: Option<&AtomicBool>,
+    ) -> DataFusionResult<Option<u32>> {
         let rw = self.desc.words();
         let kw = self.desc.key_words;
         let part = route_hash.partition(u32::from(self.geo.pbits));
 
         if self.is_bypass() {
-            return self.append_with_flush(part, record, sink, cancel);
+            return Ok(Some(part));
         }
 
         let cap = self.geo.cap;
@@ -2025,17 +1960,18 @@ impl<'a> T1<'a> {
                 self.note_open(slot);
                 self.len += 1;
                 self.inserts += 1;
-                return Ok(());
+                return Ok(None);
             }
             if super::t1_batch::eq_t1_words(&self.table_words[off..off + kw], &record[..kw]) {
-                return fold_record(self.desc, &mut self.table_words[off..off + rw], record);
+                fold_record(self.desc, &mut self.table_words[off..off + rw], record)?;
+                return Ok(None);
             }
         }
 
         if self.is_est() && self.evictions >= EST_CONFIRM_EVICTIONS && 2 * self.len >= cap {
             self.drain_all(sink, cancel)?;
             self.geo.flags = (self.geo.flags & !T1_FLAG_EST) | T1_FLAG_BYPASS;
-            return self.append_with_flush(part, record, sink, cancel);
+            return Ok(Some(part));
         }
 
         // Both home and neighbor hold other keys: evict the home occupant.
@@ -2049,12 +1985,36 @@ impl<'a> T1<'a> {
         if can_observe && self.observe_window() {
             self.drain_all(sink, cancel)?;
             self.geo.flags |= T1_FLAG_BYPASS;
-            return self.append_with_flush(part, record, sink, cancel);
+            return Ok(Some(part));
         }
 
         super::t1_batch::copy_t1_words(&mut self.table_words[home_off..home_off + rw], record);
         self.set_part_of_slot(home, part);
         self.len += 1;
+        Ok(None)
+    }
+
+    /// Internal push accepting precomputed `(route_hash, full_hash)` so run
+    /// carry can reuse multiword image hashes without re-hashing; `cancel` is
+    /// polled at every flush, drain, and eviction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, float overflow, `sink`
+    /// failure, or unrecoverable pool exhaustion.
+    pub(super) fn push_with_hashes(
+        &mut self,
+        record: &[u64],
+        route_hash: KeyHash,
+        full_hash: KeyHash,
+        sink: &mut impl BlockSink,
+        cancel: Option<&AtomicBool>,
+    ) -> DataFusionResult<()> {
+        if let Some(part) =
+            self.push_held_with_hashes(record, route_hash, full_hash, sink, cancel)?
+        {
+            self.append_with_flush(part, record, sink, cancel)?;
+        }
         Ok(())
     }
 
@@ -2264,40 +2224,68 @@ impl<'a> T1<'a> {
         Ok(T1PushOutcome::Ok)
     }
 
+    /// Splits `meta_words` after the fixed header into `(heads, links)`.
+    #[inline]
+    fn split_pool_meta(meta_words: &mut [u64], parts: usize) -> (&mut [u64], &mut [u64]) {
+        meta_words[T1_HDR_BYTES / 8..].split_at_mut(parts)
+    }
+
     /// Borrows a disjoint [`T1PoolRef`] over `self`'s block pool.
     #[inline]
-    pub(super) fn pool_ref(&mut self) -> T1PoolRef<'_, 'a> {
+    pub(super) fn pool_ref(&mut self) -> T1PoolRef<'_> {
+        let (heads, links) = Self::split_pool_meta(self.meta_words, self.geo.parts);
         T1PoolRef {
-            geo: &self.geo,
-            meta_words: self.meta_words,
+            heads,
+            links,
             pool_words: self.pool_words,
             next_block: &mut self.next_block,
             buffered: &mut self.buffered,
             flushes: &mut self.flushes,
-            _marker: std::marker::PhantomData,
+            geo: &self.geo,
+            #[cfg(test)]
+            fixed_push_calls: &self.fixed_push_calls,
+            #[cfg(test)]
+            appender_records: &self.appender_records,
         }
     }
 
-    /// Appends table slot `off..off + rw` into `part`'s block chain without flushing.
+    /// Appends table slot `off..off + rw` into `part`'s block chain without
+    /// flushing, polling atomic `cancel` before linking any spare block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is set at a block
+    /// rollover.
     #[inline]
-    fn append_table_slot(&mut self, part: u32, off: usize, rw: usize) -> bool {
+    fn append_table_slot(
+        &mut self,
+        part: u32,
+        off: usize,
+        rw: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> DataFusionResult<bool> {
+        let (heads, links) = Self::split_pool_meta(self.meta_words, self.geo.parts);
         T1PoolRef {
-            geo: &self.geo,
-            meta_words: self.meta_words,
+            heads,
+            links,
             pool_words: self.pool_words,
             next_block: &mut self.next_block,
             buffered: &mut self.buffered,
             flushes: &mut self.flushes,
-            _marker: std::marker::PhantomData,
+            geo: &self.geo,
+            #[cfg(test)]
+            fixed_push_calls: &self.fixed_push_calls,
+            #[cfg(test)]
+            appender_records: &self.appender_records,
         }
-        .try_append(rw, part, &self.table_words[off..off + rw])
+        .try_append(rw, part, &self.table_words[off..off + rw], cancel)
     }
 
     /// Evicts slot at `off..off + rw` into `pool_words` without flushing;
     /// returns `false` if `pool_words` is full.
     fn try_evict_slot_no_flush(&mut self, off: usize, home_part: u32) -> bool {
         let rw = self.desc.words();
-        if !self.append_table_slot(home_part, off, rw) {
+        if !matches!(self.append_table_slot(home_part, off, rw, None), Ok(true)) {
             return false;
         }
         self.table_words[off + self.desc.sentinel()] = 0;
@@ -2307,23 +2295,24 @@ impl<'a> T1<'a> {
     }
 
     /// Evicts slot at `off..off + rw` directly to `home_part`'s chain, flushing
-    /// and retrying once on pool exhaustion.
+    /// and retrying once on pool exhaustion while polling atomic `cancel`
+    /// before any spare or post-flush block acquisition.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if flushing fails or the pool remains
-    /// exhausted after flushing.
+    /// Returns [`DataFusionError`] on cancellation, if flushing fails, or if
+    /// the pool remains exhausted after flushing.
     fn evict_slot(
         &mut self,
         off: usize,
         home_part: u32,
         sink: &mut impl BlockSink,
-        cancel: Option<&CancellationToken>,
+        cancel: Option<&AtomicBool>,
     ) -> DataFusionResult<()> {
         let rw = self.desc.words();
-        if !self.append_table_slot(home_part, off, rw) {
+        if !self.append_table_slot(home_part, off, rw, cancel)? {
             self.flush_pool(sink, cancel)?;
-            if !self.append_table_slot(home_part, off, rw) {
+            if !self.append_table_slot(home_part, off, rw, cancel)? {
                 return Err(DataFusionError::ResourcesExhausted(
                     "T1 block pool exhausted during eviction".to_owned(),
                 ));
@@ -2345,8 +2334,8 @@ impl<'a> T1<'a> {
     }
 
     /// Drains all live table slots and flushes every buffered partition chain
-    /// to `sink` while polling `cancel` and keeping `self` alive so failed
-    /// flushes can be retried with exact-once guarantees.
+    /// to `sink` while polling atomic `cancel` and keeping `self` alive so
+    /// failed flushes can be retried with exact-once guarantees.
     ///
     /// # Errors
     ///
@@ -2355,11 +2344,11 @@ impl<'a> T1<'a> {
     pub(crate) fn flush_and_drain_with_cancel(
         &mut self,
         sink: &mut (impl BlockSink + ?Sized),
-        cancel: &CancellationToken,
+        cancel: Option<&AtomicBool>,
     ) -> DataFusionResult<()> {
         sink.expect_words(self.pending_words());
-        self.drain_all(sink, Some(cancel))?;
-        self.flush_pool(sink, Some(cancel))
+        self.drain_all(sink, cancel)?;
+        self.flush_pool(sink, cancel)
     }
 
     /// Drains all live table slots and flushes every buffered partition chain
@@ -2456,17 +2445,22 @@ impl<'a> T1<'a> {
     }
 }
 
-/// Polls an optional cancellation token without allocating when absent.
+/// Polls an optional worker-local atomic cancellation flag with acquire
+/// ordering without touching any shared token lock.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::Execution`] if `cancel` is `Some` and triggered.
+/// Returns [`DataFusionError::Execution`] if `cancel` is `Some` and set.
 #[inline]
-pub(super) fn check_opt_cancel(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
-    cancel.map_or(Ok(()), check_cancel)
+pub(super) fn check_opt_cancel(cancel: Option<&AtomicBool>) -> DataFusionResult<()> {
+    if cancel.is_some_and(|flag| flag.load(AtomicOrdering::Acquire)) {
+        return Err(DataFusionError::Execution("query cancelled".to_owned()));
+    }
+    Ok(())
 }
 
 pub(crate) use super::t1_batch::T1Writer;
+pub(crate) use super::topk::T1CancelRegistration;
 
 /// Validates `nblocks * block_words` fits in `u32`.
 /// # Errors

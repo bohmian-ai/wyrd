@@ -673,7 +673,8 @@ impl FrontLightWorkerState<'_> {
             let win = CodeWindow { part_id, claim_rows: span_len as u64, window_rows: tile_len as u64, bounds: 0..tile_len, selection: None, keys: &key_wins };
             let decision = crate::fused::worker_span::run_in_worker_hot_loop_scope(|| self.front.consume(win, &mut self.t1, &mut self.store))?;
             if matches!(decision, FrontDecision::Declined) {
-                push_declined_window_rows(&self.shared.layout, part_id, &key_wins, tile_len, &mut self.t1, &mut self.store)?;
+                let cancel_flag = self.front.cancel_flag();
+                push_declined_window_rows(&self.shared.layout, part_id, &key_wins, tile_len, &mut self.t1, &mut self.store, cancel_flag)?;
             } else if let Some(diag) = self.shared.work_diag.as_ref() {
                 diag.code_domain_rows.add(tile_len);
             }
@@ -880,7 +881,8 @@ impl FrontLightWorkerState<'_> {
             codes: &[0_u32; MAX_LIGHT_KEYS][..nkeys],
             count: len as u64,
         };
-        push_engine_row_rec(&self.shared.layout, &row, &mut self.t1, &mut self.store)
+        let mut writer = self.t1.writer(self.front.cancel_flag());
+        push_engine_row_rec(&self.shared.layout, &row, &mut writer, &mut self.store)
     }
 
     /// Pushes fallback string/binary Arrow columns once into `T1` (`K = 1..=16`).
@@ -912,6 +914,7 @@ impl FrontLightWorkerState<'_> {
         };
         let part_id = self.register_part(source, arrow_part_bytes(cols))?;
         let nkeys = cols.len();
+        let mut writer = self.t1.writer(self.front.cancel_flag());
         if nkeys == 1 && self.shared.layout.desc.key_words == 2 {
             for row in 0..len {
                 let row_u32 = u32::try_from(row).map_err(|_| {
@@ -923,7 +926,7 @@ impl FrontLightWorkerState<'_> {
                     let rep_word =
                         crate::engine::key::CodeRepresentative::new(part_id, row_u32)
                             .word();
-                    self.t1.push(&[fp[0], fp[1], 1, rep_word], &mut self.store)?;
+                    writer.push_fixed([fp[0], fp[1], 1, rep_word], &mut self.store)?;
                 } else {
                     self.null_rows = self.null_rows.saturating_add(1);
                 }
@@ -956,7 +959,7 @@ impl FrontLightWorkerState<'_> {
                 codes: &row_codes[..nkeys],
                 count: 1,
             };
-            push_engine_row_rec(&self.shared.layout, &row_rec, &mut self.t1, &mut self.store)?;
+            push_engine_row_rec(&self.shared.layout, &row_rec, &mut writer, &mut self.store)?;
         }
         Ok(())
         })();
@@ -980,11 +983,17 @@ struct EngineRowWrite<'a> {
     count: u64,
 }
 
-/// Encodes one single- or multi-key group record and pushes it into `t1`.
+/// Encodes one single- or multi-key group record and pushes it through the
+/// retained `T1Writer`.
+///
+/// # Errors
+///
+/// Propagates cancellation, overflow, sink refusal, or pool exhaustion errors
+/// from [`crate::engine::t1::T1Writer::push`].
 fn push_engine_row_rec(
     layout: &EngineCountLayout,
     row: &EngineRowWrite<'_>,
-    t1: &mut crate::engine::t1::T1<'_>,
+    writer: &mut crate::engine::t1::T1Writer<'_, '_>,
     sink: &mut impl crate::engine::t1::BlockSink,
 ) -> DataFusionResult<()> {
     use crate::engine::key::CodeRepresentative;
@@ -1014,10 +1023,16 @@ fn push_engine_row_rec(
     if row.null_bits != 0 {
         set_record_null_seen(&layout.desc, rec_slice);
     }
-    t1.push(rec_slice, sink)
+    writer.push(rec_slice, sink)
 }
 
-/// Emits one declined single- or multi-key code window directly through `T1::push`.
+/// Emits one declined single- or multi-key code window through one retained,
+/// cancellation-aware `T1Writer`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on an out-of-range dictionary code
+/// or missing fingerprint, and propagates errors from [`push_engine_row_rec`].
 fn push_declined_window_rows(
     layout: &EngineCountLayout,
     part_id: u32,
@@ -1025,10 +1040,12 @@ fn push_declined_window_rows(
     rows: usize,
     t1: &mut crate::engine::t1::T1<'_>,
     sink: &mut impl crate::engine::t1::BlockSink,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> DataFusionResult<()> {
     use crate::engine::front_light::{CodeFingerprints, MAX_LIGHT_KEYS};
 
     let nkeys = key_wins.len();
+    let mut writer = t1.writer(cancel_flag);
     let mut keys = [0_u64; MAX_LIGHT_KEYS * 2 + 1];
     let mut row_codes = [0_u32; MAX_LIGHT_KEYS];
     for row in 0..rows {
@@ -1075,7 +1092,7 @@ fn push_declined_window_rows(
             codes: &row_codes[..nkeys],
             count: 1,
         };
-        push_engine_row_rec(layout, &row_rec, t1, sink)?;
+        push_engine_row_rec(layout, &row_rec, &mut writer, sink)?;
     }
     Ok(())
 }
@@ -1197,7 +1214,10 @@ async fn run_front_light_scan_worker(
 
     let (t1_storage, front_storage) = scratch.buf[..shared.t1_words + shared.front_words].split_at_mut(shared.t1_words);
     let t1 = T1::try_open(t1_storage, &shared.layout.desc, shared.t1_plan)?;
-    let front = FrontLight::try_open(front_storage, shared.layout.front_plan.clone())?;
+    let front = FrontLight::try_open(
+        front_storage,
+        shared.layout.front_plan.clone().with_cancel(shared.cancel.clone()),
+    )?;
     let ctx = shared.vortex_source.vortex_session().create_execution_ctx();
     let mut part_charge = RetainedPartCharge::new(&shared.pool);
     let (multi_u32_scratch, multi_mask_scratch) = alloc_key_tile_scratch(shared.key_scan_cols.len(), &mut part_charge)?;

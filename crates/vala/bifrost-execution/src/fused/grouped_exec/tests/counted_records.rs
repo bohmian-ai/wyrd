@@ -22,7 +22,7 @@ fn counted_flush_enters_bypass_with_exact_duplicate_and_cross_segment_groups() {
         let bound = w.front.bound_counted_rows_mut().copied();
         assert_eq!(bound, Some(2_048), "the second claim counts in FrontLight");
         assert_eq!(w.direct_writes, (0, 0, 0), "no claim streams direct");
-        assert!(w.t1.is_bypass_4w_eligible() && w.t1.flushes() > 0, "the first flush entered bypass");
+        assert!(w.t1.is_bypass() && w.t1.flushes() > 0, "the first flush entered bypass");
     });
     assert_eq!(groups, 19_000 + 960, "duplicates and shared fingerprints merge");
 }

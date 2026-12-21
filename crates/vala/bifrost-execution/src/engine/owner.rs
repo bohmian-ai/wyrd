@@ -37,7 +37,7 @@ use super::t1::{
 };
 use super::topk::{
     CANCEL_POLL_INTERVAL, CancelFlag, CancelPoll, CountTopConfig, KeyTieCmp, OwnerHeader,
-    sort_count_topk, unpack_u32_pair,
+    T1CancelRegistration, sort_count_topk, unpack_u32_pair,
 };
 #[cfg(test)]
 use super::topk::{KeyTopConfig, sort_key_topk};
@@ -216,6 +216,9 @@ impl ColocationMode {
 struct OwnerExec<'a> {
     region: OwnerRegion,
     cancel: CancelFlag,
+    /// Synchronous atomic cancellation registration retained once per
+    /// spill-backed two-round owner for `T1` pool flushes and drains.
+    t1_cancel: Option<T1CancelRegistration>,
     header: OwnerHeader,
     dense: Option<DenseAreaMeta>,
     colocation: ColocationMode,
@@ -369,11 +372,15 @@ impl<'a> OwnerFold<'a> {
         };
         let key_tie_cmp = plan.resolved_key_cmp();
 
+        let t1_cancel = round2_spill
+            .is_some()
+            .then(|| T1CancelRegistration::new(cancel.token().clone()));
         Ok(Self {
             plan,
             exec: OwnerExec {
                 region,
                 cancel,
+                t1_cancel,
                 header,
                 dense,
                 colocation: if group_colocated {
@@ -1153,6 +1160,10 @@ impl OwnerExec<'_> {
                 "round2 T1 pool exhausted without caller-owned spill store".to_owned(),
             ));
         };
+        if let Err(e) = self.cancel.check_boundary() {
+            self.round2_t1 = Some(r2_state);
+            return Err(e);
+        }
         let slices = self.region.split();
         self.header.write_to(slices.result);
         let mut r2_t1 = match T1::resume(slices.round2, acc_desc, r2_state) {
@@ -1162,7 +1173,8 @@ impl OwnerExec<'_> {
                 return Err(e);
             }
         };
-        let flush_res = r2_t1.flush_pool_only_with_cancel(spill, self.cancel.token());
+        let cancel_flag = self.t1_cancel.as_ref().map(T1CancelRegistration::flag);
+        let flush_res = r2_t1.flush_pool_only_with_cancel(spill, cancel_flag);
         let next_state = r2_t1.suspend();
         if let Err(e) = flush_res {
             self.round2_t1 = Some(next_state);
@@ -1582,6 +1594,7 @@ impl OwnerExec<'_> {
     /// Returns [`DataFusionError`] on missing spill store, cancellation, or
     /// flush failure.
     fn drain_round2_to_spill(&mut self, acc_desc: &RecordDesc) -> DataFusionResult<()> {
+        self.cancel.check_boundary()?;
         let r2_state = self
             .round2_t1
             .take()
@@ -1600,7 +1613,8 @@ impl OwnerExec<'_> {
                 return Err(e);
             }
         };
-        let drain_res = r2_t1.flush_and_drain_with_cancel(spill, self.cancel.token());
+        let cancel_flag = self.t1_cancel.as_ref().map(T1CancelRegistration::flag);
+        let drain_res = r2_t1.flush_and_drain_with_cancel(spill, cancel_flag);
         let next_state = r2_t1.suspend();
         self.round2_flushes = next_state.flushes;
         self.round2_t1 = Some(next_state);

@@ -14,6 +14,7 @@
 //!   into `T1` on part change or finish.
 
 use std::ops::Range;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -24,7 +25,7 @@ use vortex::encodings::fastlanes::TileValidity;
 use super::key::{CodeRepresentative, write_str_image};
 use super::t1::{BlockSink, MachineFacts, T1, T1Writer};
 pub(crate) use super::t1_batch::CompactCountWriter;
-use super::topk::{CANCEL_POLL_INTERVAL, check_cancel};
+use super::topk::{CANCEL_POLL_INTERVAL, T1CancelRegistration, check_cancel};
 use super::{
     MINCODE_NONE, RecordDesc, SlotKind, open_record_keys, set_record_null_seen, set_record_valid,
 };
@@ -1032,6 +1033,8 @@ pub(crate) struct FrontLight<'a> {
     declined: bool,
     /// Bound dictionary part, flushed on rebind, `u32` overflow, growth, or `finish`.
     bound: Option<BoundPart>,
+    /// Worker-lifetime synchronous atomic cancellation registration for `T1`.
+    cancel_reg: Option<T1CancelRegistration>,
 }
 
 impl<'a> FrontLight<'a> {
@@ -1051,13 +1054,23 @@ impl<'a> FrontLight<'a> {
                 storage.len()
             )));
         }
+        let cancel_reg = plan.cancel.clone().map(T1CancelRegistration::new);
         Ok(Self {
             storage: FrontStorage::Borrowed(storage),
             plan,
             clean_cnt_words: 0,
             declined,
             bound: None,
+            cancel_reg,
         })
+    }
+
+    /// Borrows this front counter's worker-lifetime atomic cancellation flag,
+    /// when a cancellation token was attached to its [`FrontPlan`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn cancel_flag(&self) -> Option<&AtomicBool> {
+        self.cancel_reg.as_ref().map(T1CancelRegistration::flag)
     }
 
     /// Returns whether multi-key decline has been latched for this operator.
@@ -1342,9 +1355,11 @@ impl<'a> FrontLight<'a> {
             }
             return Ok(FrontDecision::Consumed);
         }
+        let cancel_flag = self.cancel_reg.as_ref().map(T1CancelRegistration::flag);
         accumulate_multi_key(
             self.storage.words(),
             &self.plan,
+            cancel_flag,
             bound,
             window,
             producer,
@@ -1371,11 +1386,25 @@ impl<'a> FrontLight<'a> {
         let Some(bound) = self.bound.as_mut() else {
             return Ok(());
         };
+        let cancel_flag = self.cancel_reg.as_ref().map(T1CancelRegistration::flag);
         if bound.nkeys == 1 {
-            flush_single_key(&self.plan, self.storage.words(), bound, producer, sink)?;
+            flush_single_key(
+                &self.plan,
+                cancel_flag,
+                self.storage.words(),
+                bound,
+                producer,
+                sink,
+            )?;
         } else {
-            let retain_ok =
-                flush_multi_key(self.storage.words(), &self.plan, bound, producer, sink)?;
+            let retain_ok = flush_multi_key(
+                self.storage.words(),
+                &self.plan,
+                cancel_flag,
+                bound,
+                producer,
+                sink,
+            )?;
             if !retain_ok {
                 self.declined = true;
             }
@@ -1596,6 +1625,7 @@ struct EmitTarget<'a, 't, S: BlockSink> {
 fn accumulate_multi_key<C: Copy + Into<u32>>(
     storage: &mut [u64],
     plan: &FrontPlan,
+    cancel_flag: Option<&AtomicBool>,
     bound: &mut BoundPart,
     window: &CodeWindow<'_, C>,
     producer: &mut T1<'_>,
@@ -1605,7 +1635,7 @@ fn accumulate_multi_key<C: Copy + Into<u32>>(
     let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
     let mut target = EmitTarget {
         plan,
-        producer: producer.writer(plan.cancel.as_ref()),
+        producer: producer.writer(cancel_flag),
         sink,
         rec: &mut rec,
     };
@@ -1741,6 +1771,7 @@ fn emit_multi_null_row<S: BlockSink>(
 /// fingerprint, or `T1` push failure.
 fn flush_single_key(
     plan: &FrontPlan,
+    cancel_flag: Option<&AtomicBool>,
     storage: &mut [u64],
     bound: &mut BoundPart,
     producer: &mut T1<'_>,
@@ -1749,12 +1780,11 @@ fn flush_single_key(
     let Some(key) = bound.keys[0].as_ref() else {
         return Ok(());
     };
-    let cancel = plan.cancel.as_ref();
     let identity = SingleCodeIdentity::new(key);
     let walk_res = if plan.is_compact_counted() {
-        let writer = CompactCountWriter::open(producer);
+        let writer = CompactCountWriter::open(producer, cancel_flag);
         let part = (bound.part_id, bound.null_count);
-        let mut target = CompactCountTarget::new(writer, &identity, &mut *sink, cancel, part);
+        let mut target = CompactCountTarget::new(writer, &identity, &mut *sink, part);
         let res = walk_single_counts(storage, bound, plan, &identity, &mut target);
         bound.null_count = target.null_count;
         res
@@ -1763,7 +1793,7 @@ fn flush_single_key(
         let mut target = SingleEmitTarget {
             emit: EmitTarget {
                 plan,
-                producer: producer.writer(cancel),
+                producer: producer.writer(cancel_flag),
                 sink: &mut *sink,
                 rec: &mut rec,
             },
@@ -1787,7 +1817,7 @@ fn flush_single_key(
     let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
     let mut target = EmitTarget {
         plan,
-        producer: producer.writer(cancel),
+        producer: producer.writer(cancel_flag),
         sink,
         rec: &mut rec,
     };
@@ -2091,6 +2121,7 @@ fn prefetch_multi_key_fps(bound: &BoundPart, flat_idx: usize) {
 fn flush_multi_key(
     storage: &mut [u64],
     plan: &FrontPlan,
+    cancel_flag: Option<&AtomicBool>,
     bound: &BoundPart,
     producer: &mut T1<'_>,
     sink: &mut impl BlockSink,
@@ -2099,7 +2130,7 @@ fn flush_multi_key(
     let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
     let mut target = EmitTarget {
         plan,
-        producer: producer.writer(plan.cancel.as_ref()),
+        producer: producer.writer(cancel_flag),
         sink,
         rec: &mut rec,
     };

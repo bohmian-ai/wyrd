@@ -26,7 +26,7 @@ use crate::engine::t1::{
     BLOCK_HALVED_MIN, T1, T1_HDR_BYTES, T1PhasePlan, T1Plan, T1PushOutcome, T1State, t1_open_bytes,
     t1_request_bytes,
 };
-use crate::engine::topk::{CANCEL_POLL_INTERVAL, CancelFlag};
+use crate::engine::topk::{CANCEL_POLL_INTERVAL, CancelFlag, T1CancelRegistration};
 use crate::engine::{RecordDesc, SlotKind, copy_words, fold_record};
 use crate::fused::memory::FusedReservation;
 use crate::resources::memory::TrackedReservation;
@@ -542,11 +542,11 @@ fn fold_r1_pair_sub_ordinary<P: PartitionInput>(
                 let opened = R2StageSink::try_open(
                     Arc::clone(ctx.layout),
                     ctx.r2_target,
-                    ctx.stats.groups_folded.max(16),
-                    ctx.owner_rows,
+                    (ctx.stats.groups_folded.max(16), ctx.owner_rows),
                     ctx.owners,
                     !ctx.dense_ident_disabled,
                     ctx.pool,
+                    ctx.cancel.token(),
                 )?;
                 #[cfg(any(test, feature = "test-support"))]
                 if matches!(opened, R2StageSink::Dense(_)) {
@@ -789,11 +789,11 @@ impl R2StageSink {
     fn try_open(
         layout: Arc<DistinctEngineLayout>,
         r2_target: (u8, usize),
-        est_groups: u64,
-        owner_rows: u64,
+        (est_groups, owner_rows): (u64, u64),
         owners: usize,
         allow_dense: bool,
         pool: &Arc<dyn MemoryPool>,
+        cancel: &CancellationToken,
     ) -> DataFusionResult<Self> {
         if allow_dense
             && let Some(dense) =
@@ -802,7 +802,7 @@ impl R2StageSink {
             return Ok(Self::Dense(dense));
         }
         Ok(Self::Ordinary(Box::new(R2AccumulatorSink::try_open(
-            layout, r2_target, est_groups, owners, pool,
+            layout, r2_target, est_groups, owners, pool, cancel,
         )?)))
     }
 
@@ -941,6 +941,7 @@ impl R2DenseSink {
             est,
             self.owners,
             &self.pool,
+            cancel.token(),
         )?;
         ord.push_raw_accs(&self.buf[start..end], cancel)?;
         self.buf.clear();
@@ -1136,8 +1137,9 @@ fn r2_accumulator_phase_at(
 /// Owner-local Round-2 accumulator [`T1`] + partitioned [`BlockStore`] sink
 /// consuming deduplicated Round-1 owner-table slots directly in place.
 ///
-/// The sink holds no cancellation state: every push, flush, and drain polls the
-/// caller's query [`CancelFlag`] and hands its [`CancellationToken`] to `T1`.
+/// Retains one owner-lifetime [`T1CancelRegistration`] so every `T1` push,
+/// pool flush, and drain polls the worker-local atomic flag without
+/// per-operation allocations or shared token locks.
 struct R2AccumulatorSink {
     /// Shared layout supplying the Round-1 pair and Round-2 accumulator descriptors.
     layout: Arc<DistinctEngineLayout>,
@@ -1149,11 +1151,14 @@ struct R2AccumulatorSink {
     t1_state: T1State,
     /// Partitioned Round-2 accumulator spill receiving `T1` pool flushes.
     r2_store: BlockStore,
+    /// Owner-lifetime synchronous atomic cancellation registration for `T1`.
+    cancel_reg: T1CancelRegistration,
 }
 
 impl R2AccumulatorSink {
     /// Opens an owner-local Round-2 accumulator [`T1`] and [`BlockStore`]
-    /// under the common Round-2 routing `r2_target`.
+    /// under the common Round-2 routing `r2_target`, registering `cancel`
+    /// once for the sink's lifetime.
     ///
     /// The phase comes from [`r2_accumulator_phase`]; a refused charge halves
     /// the opening, and every candidate, initial or reduced, passes through
@@ -1172,6 +1177,7 @@ impl R2AccumulatorSink {
         est_groups: u64,
         owners: usize,
         pool: &Arc<dyn MemoryPool>,
+        cancel: &CancellationToken,
     ) -> DataFusionResult<Self> {
         let (r2_pbits, r2_num_parts) = r2_target;
         let acc_desc = &layout.fold.accumulator;
@@ -1222,16 +1228,17 @@ impl R2AccumulatorSink {
             t1_res,
             t1_state,
             r2_store,
+            cancel_reg: T1CancelRegistration::new(cancel.clone()),
         })
     }
 
     /// Converts live deduplicated pairs in `table[skip_slot * pair_rw .. cap * pair_rw]`
     /// directly in place into `r2_t1` without building an intermediate `scratch_acc`.
     ///
-    /// Checks the query token on entry, polls `cancel` through
-    /// [`CancelFlag::check_hot`] every [`CANCEL_POLL_INTERVAL`] slots (with its
-    /// periodic token fallback), and passes the query token to every `T1` push
-    /// and pool flush.
+    /// Checks `cancel` on entry, polls `cancel` through
+    /// [`CancelFlag::check_hot`] every [`CANCEL_POLL_INTERVAL`] slots, passes
+    /// the no-flush token to [`T1::try_push_distinct_pair`], and passes the
+    /// retained atomic flag to every `T1` pool flush.
     ///
     /// # Errors
     ///
@@ -1255,6 +1262,7 @@ impl R2AccumulatorSink {
         let pair_rw = pair_desc.words();
         let sentinel = pair_desc.sentinel();
         cancel.check_boundary()?;
+        let cancel_flag = Some(self.cancel_reg.flag());
         let mut r2_t1 = T1::resume(&mut self.t1_storage, acc_desc, self.t1_state)?;
         let mut res = Ok(());
 
@@ -1275,7 +1283,7 @@ impl R2AccumulatorSink {
             let push_step = match r2_t1.try_push_distinct_pair(pair, pair_desc, distinct, token) {
                 Ok(T1PushOutcome::Ok) => Ok(()),
                 Ok(T1PushOutcome::PoolFull) => r2_t1
-                    .flush_pool_only_with_cancel(&mut self.r2_store, token)
+                    .flush_pool_only_with_cancel(&mut self.r2_store, cancel_flag)
                     .and_then(|()| r2_t1.try_push_distinct_pair(pair, pair_desc, distinct, token))
                     .and_then(|outcome| match outcome {
                         T1PushOutcome::Ok => Ok(()),
@@ -1295,8 +1303,8 @@ impl R2AccumulatorSink {
     }
 
     /// Pushes pre-accumulated records (used when `R2DenseSink` falls back on
-    /// an out-of-domain key), polling `cancel` per record interval and at
-    /// every flush, drain, and eviction.
+    /// an out-of-domain key), polling `cancel` per record interval and
+    /// passing the retained atomic flag to every `T1` flush, drain, and eviction.
     ///
     /// # Errors
     ///
@@ -1305,8 +1313,8 @@ impl R2AccumulatorSink {
     fn push_raw_accs(&mut self, accs: &[u64], cancel: &CancelFlag) -> DataFusionResult<()> {
         let acc_desc = &self.layout.fold.accumulator;
         let acc_rw = acc_desc.words();
+        let cancel_flag = Some(self.cancel_reg.flag());
         let mut r2_t1 = T1::resume(&mut self.t1_storage, acc_desc, self.t1_state)?;
-        let token = Some(cancel.token());
         for (idx, acc) in accs.chunks_exact(acc_rw).enumerate() {
             let step = if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
                 cancel.check_hot(idx)
@@ -1314,7 +1322,7 @@ impl R2AccumulatorSink {
                 Ok(())
             };
             if let Err(err) =
-                step.and_then(|()| r2_t1.push_cancellable(acc, &mut self.r2_store, token))
+                step.and_then(|()| r2_t1.push_cancellable(acc, &mut self.r2_store, cancel_flag))
             {
                 self.t1_state = r2_t1.suspend();
                 return Err(err);
@@ -1325,16 +1333,17 @@ impl R2AccumulatorSink {
     }
 
     /// Drains live accumulator slots and flushes every buffered block into
-    /// `r2_store`, then releases `t1_res`; `T1` polls the query token of
-    /// `cancel` at drain-slot, partition, and block transitions.
+    /// `r2_store`, then releases `t1_res`; `T1` polls the retained atomic
+    /// cancellation signal at drain-slot, partition, and block transitions.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] on cancellation or spill failure.
     fn finish(mut self, cancel: &CancelFlag) -> DataFusionResult<BlockStore> {
+        cancel.check_boundary()?;
         let acc_desc = &self.layout.fold.accumulator;
         let mut r2_t1 = T1::resume(&mut self.t1_storage, acc_desc, self.t1_state)?;
-        r2_t1.flush_and_drain_with_cancel(&mut self.r2_store, cancel.token())?;
+        r2_t1.flush_and_drain_with_cancel(&mut self.r2_store, Some(self.cancel_reg.flag()))?;
         drop(self.t1_storage);
         drop(self.t1_res);
         Ok(self.r2_store)

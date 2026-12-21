@@ -435,10 +435,35 @@ pub(in super::super) fn ingest_tiles_sorted(
         carries.extend(bufs.carry_open.then(|| bufs.carry_rec.clone()));
     }
     let hashes = bufs.hashes;
+    let (tile_opens, tile_appends) = (t1.appender_opens(), t1.appender_records());
+    if bypass {
+        assert_eq!(
+            tile_opens,
+            tiles.len(),
+            "one bypass appender segment per tile"
+        );
+        assert_eq!(
+            tile_appends, hashes as u64,
+            "tile carries appended via T1Appender"
+        );
+    }
     if bufs.carry_open {
         t1.push(&bufs.carry_rec, &mut store).expect("flush carry");
     }
-    t1.flush_and_drain_with_cancel(&mut store, &CancellationToken::new())
+    if bypass {
+        assert_eq!(
+            t1.appender_opens(),
+            tiles.len() + usize::from(bufs.carry_open),
+            "exact bypass segment count across tiles and final carry"
+        );
+        assert_eq!(
+            t1.appender_records(),
+            (hashes + usize::from(bufs.carry_open)) as u64,
+            "every bypassed record appended via T1Appender"
+        );
+    }
+    let cancel_reg = crate::engine::t1::T1CancelRegistration::new(CancellationToken::new());
+    t1.flush_and_drain_with_cancel(&mut store, Some(cancel_reg.flag()))
         .expect("drain");
     let mut recs = Vec::new();
     for part in 0..u32::try_from(1_usize << phase.common_pbits).expect("p") {

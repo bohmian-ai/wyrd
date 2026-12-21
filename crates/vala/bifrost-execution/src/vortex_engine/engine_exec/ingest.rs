@@ -1418,27 +1418,13 @@ impl EngineWorkerState {
         t1: &mut T1<'_>,
         store: &mut crate::engine::block_store::BlockStore,
     ) -> DataFusionResult<()> {
-        if self.bufs.carry_open {
-            let rec = self.bufs.carry_rec.as_slice();
-            let mut w = t1.writer(Some(self.cancel_reg.flag()));
-            match (
-                crate::engine::probe::HitLayout::of(&self.plan.record),
-                self.plan.record.key_words,
-            ) {
-                (Some(crate::engine::probe::HitLayout::CountSumAvg), 1) => {
-                    w.push_lifted::<6>(rec, store)?;
-                }
-                (Some(crate::engine::probe::HitLayout::CountSumAvg), 2) => {
-                    w.push_lifted::<7>(rec, store)?;
-                }
-                _ => {
-                    w.push(rec, store)?;
-                }
-            }
-            self.bufs.hashes += 1;
-            self.bufs.carry_open = false;
-        }
-        Ok(())
+        super::tile_ingest::close_open_carry(
+            &self.plan,
+            &mut self.bufs,
+            Some(self.cancel_reg.flag()),
+            t1,
+            store,
+        )
     }
 
     /// Adapts decoded segment column `col` (projected column `proj_col`) to a

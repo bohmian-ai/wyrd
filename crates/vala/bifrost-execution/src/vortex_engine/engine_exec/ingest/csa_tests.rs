@@ -253,8 +253,7 @@ async fn run_fused_and_ref(
     Vec<arrow::record_batch::RecordBatch>,
 )> {
     use datafusion::physical_plan::{collect, displayable};
-    let fused =
-        crate::fused::fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
+    let fused = crate::fused::fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
     assert!(
         displayable(fused.as_ref())
             .indent(true)
@@ -526,11 +525,7 @@ fn assert_csa_edge_case(
 ) {
     use super::super::tile_ingest::csa::{csa_counters_for_test, reset_csa_counters_for_test};
     use arrow::array::{Int32Array, Int64Array};
-    let (plan, aggs) = build_csa_plan(cols_spec, bits);
-    let two_keys = cols_spec.len() == 2;
-    let k0 = Int32Array::from(vec![1, 1, 2, 2, 2, 2, 2, 3]);
-    let k1 = Int64Array::from(vec![10, 10, 20, 20, 20, 20, 20, 30]);
-    let s0 = Int64Array::from(vec![
+    const S0: [Option<i64>; 8] = [
         None,
         None,
         Some(i64::MAX),
@@ -539,8 +534,13 @@ fn assert_csa_edge_case(
         Some(0),
         None,
         Some(5),
-    ]);
-    let a0 = Int32Array::from(vec![None, None, Some(100), None, Some(200), None, None, Some(10)]);
+    ];
+    const A0: [Option<i32>; 8] = [None, None, Some(100), None, Some(200), None, None, Some(10)];
+    let (plan, aggs) = build_csa_plan(cols_spec, bits);
+    let two_keys = cols_spec.len() == 2;
+    let k0 = Int32Array::from(vec![1, 1, 2, 2, 2, 2, 2, 3]);
+    let k1 = Int64Array::from(vec![10, 10, 20, 20, 20, 20, 20, 30]);
+    let (s0, a0) = (Int64Array::from_iter(S0), Int32Array::from_iter(A0));
     let (k0_1, k1_1) = (Int32Array::from(vec![3, 3]), Int64Array::from(vec![30, 30]));
     let (s1, a1) = (
         Int64Array::from(vec![Some(7), None]),
@@ -598,12 +598,13 @@ fn assert_csa_edge_case(
         pool,
     );
     let fcnt = csa_counters_for_test();
-    assert_eq!(
-        (fcnt.rejected_tiles, fcnt.admitted_tiles),
-        (1, 1),
+    assert!(
+        fcnt.rejected_tiles == 1
+            && fcnt.admitted_tiles == 1
+            && fcnt.fold_op_range_calls > 0
+            && fb == recs,
         "{fcnt:?}"
     );
-    assert!(fcnt.fold_op_range_calls > 0 && fb == recs, "{fcnt:?}");
 
     t1_fb[sum_idx] = TileCol::Arrow {
         arr: &s1,
@@ -719,8 +720,311 @@ fn constant_key_count_sum_avg_window_closes_via_push_fixed() {
             (2, rows, 0)
         );
         assert_eq!(
-            (cnt.closed_runs, cnt.fold_op_range_calls, t1.fixed_push_calls()),
+            (
+                cnt.closed_runs,
+                cnt.fold_op_range_calls,
+                t1.fixed_push_calls()
+            ),
             (0, 0, 1)
         );
     }
+}
+
+/// Builds one `rows_per_file`-row Vortex struct array covering Q14/Q16/Q18 and
+/// `WideSeparate`, returning `(struct_array, non_empty_search_phrase_rows)`.
+///
+/// # Errors
+///
+/// Returns Vortex array construction errors.
+fn mixed_count_part_struct(
+    part: usize,
+    rows_per_file: usize,
+) -> DataFusionResult<(vortex::array::ArrayRef, usize)> {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray as P, StructArray, VarBinViewArray};
+    let ext = |e: Box<dyn std::error::Error + Send + Sync>| DataFusionError::External(e);
+    let mut non_empty = 0_usize;
+    let (mut se, mut uid_nn, mut uid_null, mut wid_nn, mut et, mut sp) =
+        (vec![], vec![], vec![], vec![], vec![], vec![]);
+    // Emit 12 heavy-hitter groups split across both files with strictly distinct
+    // total counts (66, 63, ..., 33) and disjoint key ranges from background rows
+    // so exact ClickBench `ORDER BY c DESC LIMIT 10` queries have zero boundary ties.
+    for k in 0..12_usize {
+        let reps = if part == 0 {
+            20 + 2 * (12 - k)
+        } else {
+            10 + (12 - k)
+        };
+        let se_val = i16::try_from(500 + k).expect("se");
+        let uid_val = 9_000_000_i64 + i64::try_from(k).expect("k");
+        let wid_val = 8_000_000_i64 + i64::try_from(k).expect("k");
+        let et_val = 1_372_636_800_i64 + i64::try_from(k).expect("k") * 60;
+        let code = u32::try_from(1 + (k % 3)).expect("c");
+        for _ in 0..reps {
+            se.push(Some(se_val));
+            uid_nn.push(uid_val);
+            uid_null.push(Some(uid_val));
+            wid_nn.push(wid_val);
+            et.push(et_val);
+            sp.push(Some(code));
+            non_empty += 1;
+        }
+    }
+    let bg_rows = rows_per_file - se.len();
+    for r in 0..bg_rows {
+        let g = if (1_018..1_030).contains(&r) {
+            77_i64
+        } else {
+            i64::try_from((r / 3) + part * 2_000).expect("g")
+        };
+        let code = if r % 7 == 0 {
+            Some(0_u32)
+        } else if r % 17 == 0 {
+            None
+        } else {
+            Some(u32::try_from(1 + (g.unsigned_abs() % 4)).expect("c"))
+        };
+        non_empty += usize::from(matches!(code, Some(c) if c != 0));
+        let bg_se = i16::try_from((g % 400) - 200).expect("se");
+        se.push((r % 23 != 0).then_some(bg_se));
+        let u = if r % 29 == 0 {
+            i64::MIN + (g % 5)
+        } else {
+            1_000_000 - g * 13
+        };
+        uid_nn.push(u);
+        uid_null.push((r % 31 != 0).then_some(u));
+        wid_nn.push(g * 101 - 777);
+        et.push(1_372_636_800_i64 + g * 60 + i64::try_from(r % 60).expect("sec"));
+        sp.push(code);
+    }
+    let dict = DictArray::try_new(
+        P::from_option_iter(sp).into_array(),
+        VarBinViewArray::from_iter_str(["", "alpha", "beta", "gamma", "alpha"]).into_array(),
+    )
+    .map_err(|e| ext(e.into()))?
+    .into_array();
+    let st = StructArray::try_new(
+        [
+            "SearchEngineID",
+            "UserID",
+            "UserIDNullable",
+            "WatchID",
+            "EventTime",
+            "SearchPhrase",
+        ]
+        .into(),
+        vec![
+            P::from_option_iter(se).into_array(),
+            P::from_iter(uid_nn).into_array(),
+            P::from_option_iter(uid_null).into_array(),
+            P::from_iter(wid_nn).into_array(),
+            P::from_iter(et).into_array(),
+            dict,
+        ],
+        rows_per_file,
+        vortex::array::validity::Validity::NonNullable,
+    )
+    .map_err(|e| ext(e.into()))?
+    .into_array();
+    Ok((st, non_empty))
+}
+
+/// Builds a two-file encoded Vortex table context covering all four
+/// mixed-key `COUNT(*)` layouts (`NarrowPacked`, `NarrowSeparate`,
+/// `WidePacked`, `WideSeparate`), returning `(ctx, total_rows, non_empty_rows)`.
+///
+/// # Errors
+///
+/// Returns Vortex encoding, object-store, or DataFusion registration errors.
+async fn build_mixed_count_vortex_ctx()
+-> DataFusionResult<(datafusion::prelude::SessionContext, usize, usize)> {
+    use arrow::datatypes::{Field, Schema};
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use object_store::ObjectStoreExt as _;
+    use vortex::file::WriteOptionsSessionExt as _;
+
+    let (store, session) = (
+        Arc::new(object_store::memory::InMemory::new()),
+        crate::vortex_scan::oracle_vortex_session(),
+    );
+    let ext = |e: Box<dyn std::error::Error + Send + Sync>| DataFusionError::External(e);
+    let rows_per_file = 4_096_usize;
+    let mut non_empty_total = 0_usize;
+    for part in 0..2_usize {
+        let (st, n) = mixed_count_part_struct(part, rows_per_file)?;
+        non_empty_total += n;
+        let mut buf = Vec::new();
+        session
+            .write_options()
+            .write(&mut buf, st.to_array_stream())
+            .await
+            .map_err(|e| ext(e.into()))?;
+        let path = object_store::path::Path::from(format!("mk/p{part}.vortex"));
+        store.put(&path, bytes::Bytes::from(buf).into()).await?;
+    }
+    let rt = datafusion::execution::runtime_env::RuntimeEnvBuilder::new().build_arc()?;
+    let url = url::Url::parse("memory://mk/").map_err(|e| ext(e.into()))?;
+    rt.register_object_store(&url, store);
+    let ctx =
+        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), rt);
+    let f = |name: &str, dt, n| Field::new(name, dt, n);
+    let schema = Arc::new(Schema::new(vec![
+        f("SearchEngineID", DataType::Int16, true),
+        f("UserID", DataType::Int64, false),
+        f("UserIDNullable", DataType::Int64, true),
+        f("WatchID", DataType::Int64, false),
+        f("EventTime", DataType::Int64, false),
+        f("SearchPhrase", DataType::Utf8, true),
+    ]));
+    let opts = ListingOptions::new(Arc::new(vortex_datafusion::VortexFormat::new(session)))
+        .with_file_extension(".vortex");
+    ctx.register_table(
+        "hits",
+        Arc::new(ListingTable::try_new(
+            ListingTableConfig::new(ListingTableUrl::parse("memory://mk/mk/")?)
+                .with_listing_options(opts)
+                .with_schema(schema),
+        )?),
+    )?;
+    Ok((ctx, rows_per_file * 2, non_empty_total))
+}
+
+/// Real encoded-Vortex end-to-end verification of the exact ClickBench Q14,
+/// Q16 (non-null `NarrowSeparate` and nullable `WidePacked`), Q18
+/// (`WidePacked`), and `WideSeparate` (`Int64 + Int64 + SearchPhrase`) SQL
+/// shapes: checks complete pre-top-K grouped differential parity against
+/// DataFusion, original top-K statements, and positive per-layout dispatch
+/// activation across all four specialized layouts.
+/// Executes one mixed-key SQL statement through fused and reference paths,
+/// asserting exact key/count parity and positive layout dispatch.
+///
+/// # Errors
+///
+/// Returns planning or execution errors.
+async fn assert_mixed_count_sql(
+    ctx: &datafusion::prelude::SessionContext,
+    sql: &str,
+    label: &str,
+    expected_layout: &str,
+    min_rows: usize,
+) -> DataFusionResult<()> {
+    use super::super::tile_ingest::dict_count::mixed_count_counters_for_test;
+
+    let before = mixed_count_counters_for_test();
+    let (got, want) = run_fused_and_ref(ctx, sql).await?;
+    assert_eq!(
+        collect_exact_key_counts(&got),
+        collect_exact_key_counts(&want),
+        "{label}"
+    );
+    let delta = mixed_count_counters_for_test().delta_since(before);
+    let layout_tiles = match expected_layout {
+        "narrow_packed" => delta.narrow_packed_tiles,
+        "narrow_separate" => delta.narrow_separate_tiles,
+        "wide_packed" => delta.wide_packed_tiles,
+        "wide_separate" => delta.wide_separate_tiles,
+        other => panic!("unknown layout {other}"),
+    };
+    assert!(
+        layout_tiles > 0 && delta.admitted_rows >= min_rows,
+        "{label}: {delta:?}"
+    );
+    Ok(())
+}
+
+/// Executes real encoded-Vortex `Q14` (`NarrowPacked`), `Q16` non-null
+/// (`NarrowSeparate`), `Q16` nullable (`WidePacked`), `Q18` (`WidePacked`),
+/// and `WideSeparate` queries end to end against DataFusion, proving positive
+/// dispatch into each specialized layout.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup or query execution fails.
+///
+/// # Panics
+///
+/// Panics if any specialized layout fails to activate or any query result
+/// diverges from DataFusion.
+#[tokio::test]
+async fn mixed_count_q14_q16_q18_end_to_end_dispatch_and_parity() -> DataFusionResult<()> {
+    let (ctx, total_rows, non_empty_total) = build_mixed_count_vortex_ctx().await?;
+
+    // 1. Q14 (NarrowPacked, filtered): pre-top-K + exact ClickBench top-K SQL.
+    assert_mixed_count_sql(
+        &ctx,
+        r#"SELECT "SearchEngineID", "SearchPhrase", COUNT(*) AS c FROM hits WHERE "SearchPhrase" <> '' GROUP BY "SearchEngineID", "SearchPhrase""#,
+        "Q14",
+        "narrow_packed",
+        non_empty_total,
+    )
+    .await?;
+    assert_mixed_count_sql(
+        &ctx,
+        r#"SELECT "SearchEngineID", "SearchPhrase", COUNT(*) AS c FROM hits WHERE "SearchPhrase" <> '' GROUP BY "SearchEngineID", "SearchPhrase" ORDER BY c DESC LIMIT 10"#,
+        "Q14 topk",
+        "narrow_packed",
+        non_empty_total,
+    )
+    .await?;
+
+    // 2. Q16 non-null (NarrowSeparate): pre-top-K + exact ClickBench top-K SQL.
+    assert_mixed_count_sql(
+        &ctx,
+        r#"SELECT "UserID", "SearchPhrase", COUNT(*) FROM hits GROUP BY "UserID", "SearchPhrase""#,
+        "Q16",
+        "narrow_separate",
+        total_rows,
+    )
+    .await?;
+    assert_mixed_count_sql(
+        &ctx,
+        r#"SELECT "UserID", "SearchPhrase", COUNT(*) FROM hits GROUP BY "UserID", "SearchPhrase" ORDER BY COUNT(*) DESC LIMIT 10"#,
+        "Q16 topk",
+        "narrow_separate",
+        total_rows,
+    )
+    .await?;
+
+    // 3. Q16 nullable (WidePacked 1-col straddling bit 64).
+    assert_mixed_count_sql(
+        &ctx,
+        r#"SELECT "UserIDNullable", "SearchPhrase", COUNT(*) FROM hits GROUP BY "UserIDNullable", "SearchPhrase""#,
+        "Q16 nullable",
+        "wide_packed",
+        total_rows,
+    )
+    .await?;
+
+    // 4. Q18 (WidePacked 2-col: UserID + extract(minute) + SearchPhrase).
+    assert_mixed_count_sql(
+        &ctx,
+        r#"SELECT "UserID", extract(minute FROM to_timestamp_seconds("EventTime")) AS m, "SearchPhrase", COUNT(*) FROM hits GROUP BY "UserID", m, "SearchPhrase""#,
+        "Q18",
+        "wide_packed",
+        total_rows,
+    )
+    .await?;
+    assert_mixed_count_sql(
+        &ctx,
+        r#"SELECT "UserID", extract(minute FROM to_timestamp_seconds("EventTime")) AS m, "SearchPhrase", COUNT(*) FROM hits GROUP BY "UserID", m, "SearchPhrase" ORDER BY COUNT(*) DESC LIMIT 10"#,
+        "Q18 topk",
+        "wide_packed",
+        total_rows,
+    )
+    .await?;
+
+    // 5. WideSeparate (Int64 + Int64 + SearchPhrase).
+    assert_mixed_count_sql(
+        &ctx,
+        r#"SELECT "UserID", "WatchID", "SearchPhrase", COUNT(*) FROM hits GROUP BY "UserID", "WatchID", "SearchPhrase""#,
+        "WideSeparate",
+        "wide_separate",
+        total_rows,
+    )
+    .await?;
+    Ok(())
 }

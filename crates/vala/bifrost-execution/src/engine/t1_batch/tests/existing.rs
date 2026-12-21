@@ -829,3 +829,352 @@ fn appender_reuses_pool_borrow_across_bypass_suffix() {
     assert_eq!(t1.direct_slot_bypass_calls(), trailing);
     assert_eq!(t1.fixed_push_calls(), 0);
 }
+
+/// Verifies [`FixedLayoutEmitter`] pre-loop validation and partial-flush
+/// refusal + single retry at the writer boundary.
+fn verify_fixed_emitter_partial_flush_retry(desc: &RecordDesc) {
+    let mut storage = vec![0xA5A5_u64; (64 << 10) / 8];
+    let mut t1 = T1::try_open(&mut storage, desc, bypass_plan_8_parts()).expect("open");
+    {
+        let mut w = t1.writer(None);
+        assert!(w.open_fixed_emitter::<5, 4, 2>().is_err(), "wrong RW");
+        assert!(w.open_fixed_emitter::<6, 3, 2>().is_err(), "wrong KW");
+        assert!(w.open_fixed_emitter::<6, 4, 4>().is_err(), "wrong ROUTE");
+    }
+    assert_eq!(
+        (t1.next_block, t1.buffered, t1.direct_slot_bypass_calls()),
+        (0, 0, 0)
+    );
+    let geo = t1.geometry();
+    let full = geo.nblocks * geo.block_recs;
+    let total = full + 20;
+    let mut flaky = FlakySink {
+        inner: VecSink::new(6),
+        fail_at: 1,
+        armed: true,
+    };
+    let part = KeyHash::of(&[7, 11]).partition(u32::from(geo.pbits));
+    let err_idx = {
+        let mut w = t1.writer(None);
+        let mut e = w.open_fixed_emitter::<6, 4, 2>().expect("emitter");
+        (0..total as u64)
+            .position(|i| {
+                e.emit_counted([7, 11, i, 0], i + 1, i * 2, &mut flaky)
+                    .is_err()
+            })
+            .expect("refusal at pool full")
+    };
+    assert_eq!(err_idx, full);
+    assert_eq!(flaky.inner.total_records as u64 + t1.buffered, full as u64);
+    flaky.armed = false;
+    {
+        let mut w = t1.writer(None);
+        let mut e = w.open_fixed_emitter::<6, 4, 2>().expect("emitter");
+        for i in err_idx as u64..total as u64 {
+            e.emit_counted([7, 11, i, 0], i + 1, i * 2, &mut flaky)
+                .expect("retry");
+        }
+    }
+    assert_eq!(t1.direct_slot_bypass_calls(), total);
+    t1.flush_and_drain(&mut flaky).expect("drain");
+    let want: Vec<u64> = (0..total as u64)
+        .flat_map(|i| [7, 11, i, 0, i + 1, i * 2])
+        .collect();
+    assert_eq!(flaky.inner.parts[&part].concat(), want);
+}
+
+/// Verifies observation-driven and EST-confirmation held-to-bypass transitions
+/// through [`FixedLayoutEmitter::emit_counted`] match `T1Writer::push`.
+fn verify_fixed_emitter_held_transitions(desc: &RecordDesc, recs: &[[u64; 6]]) {
+    for (label, groups, expect_est) in [("observation", 256_u64, false), ("est", 100_000_u64, true)]
+    {
+        let plan = T1Plan {
+            pinned_partition_bits: Some(3),
+            groups,
+            ..T1Plan::default()
+        };
+        let (mut st_e, mut st_p) = (
+            vec![0xDEAD_u64; (128 << 10) / 8],
+            vec![0_u64; (128 << 10) / 8],
+        );
+        let mut t_e = T1::try_open(&mut st_e, desc, plan).expect("open e");
+        let mut t_p = T1::try_open(&mut st_p, desc, plan).expect("open p");
+        assert_eq!(t_e.is_est(), expect_est, "{label}");
+        assert!(!t_e.is_bypass(), "{label} starts held");
+        let (mut s_e, mut s_p) = (VecSink::new(6), VecSink::new(6));
+        let mut trailing = 0_usize;
+        {
+            let (mut we, mut wp) = (t_e.writer(None), t_p.writer(None));
+            let mut ee = we.open_fixed_emitter::<6, 4, 2>().expect("emitter");
+            for r in recs {
+                let was_bypass = ee.is_bypass();
+                ee.emit_counted([r[0], r[1], r[2], r[3]], r[4], r[5], &mut s_e)
+                    .expect("emit");
+                wp.push(r, &mut s_p).expect("push");
+                if was_bypass {
+                    trailing += 1;
+                }
+            }
+        }
+        assert!(
+            t_e.is_bypass() && trailing >= 16,
+            "{label} trailing={trailing}"
+        );
+        assert_eq!(t_e.appender_opens(), 1, "{label}");
+        assert_eq!(t_e.direct_slot_bypass_calls(), trailing, "{label}");
+        assert_eq!(t_e.fixed_push_calls(), 0, "{label}");
+        t_e.flush_and_drain(&mut s_e).expect("drain e");
+        t_p.flush_and_drain(&mut s_p).expect("drain p");
+        assert_eq!(s_e.parts, s_p.parts, "{label} parity");
+    }
+}
+
+/// Verifies sink refusal on the exact triggering append during held->bypass
+/// transition: emitter is held immediately before `trigger`, returns
+/// `ResourcesExhausted` on `trigger`, is already in bypass immediately after,
+/// and retrying from `trigger` matches `T1Writer::push` partition-by-partition.
+fn verify_fixed_emitter_transition_refusal_retry() {
+    use crate::engine::SlotKind;
+
+    let desc = RecordDesc::try_new(4, 1, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("desc");
+    let plan = T1Plan {
+        pinned_partition_bits: Some(3),
+        groups: 256,
+        ..T1Plan::default()
+    };
+    let super::FlushingTransitionFixture {
+        storage_words,
+        prefix,
+        trigger,
+        trailing,
+        flushes_at_transition,
+    } = super::build_flushing_transition_fixture(&desc, plan);
+    let mut st_ref = vec![0_u64; storage_words];
+    let mut t_ref = T1::try_open(&mut st_ref, &desc, plan).expect("open ref");
+    let mut s_ref = VecSink::new(6);
+    {
+        let mut wp = t_ref.writer(None);
+        for r in prefix
+            .iter()
+            .chain(std::iter::once(&trigger))
+            .chain(&trailing)
+        {
+            wp.push(r, &mut s_ref).expect("ref");
+        }
+    }
+    t_ref.flush_and_drain(&mut s_ref).expect("drain ref");
+
+    let mut st_f = vec![0xBEEF_u64; storage_words];
+    let mut t_f = T1::try_open(&mut st_f, &desc, plan).expect("open f");
+    let mut s_flaky = FlakySink {
+        inner: VecSink::new(6),
+        fail_at: flushes_at_transition - 1,
+        armed: true,
+    };
+    {
+        let mut w = t_f.writer(None);
+        let mut e = w.open_fixed_emitter::<6, 4, 1>().expect("emitter");
+        for r in &prefix {
+            e.emit_counted([r[0], r[1], r[2], r[3]], r[4], r[5], &mut s_flaky)
+                .expect("prefix before trigger");
+        }
+        assert!(!e.is_bypass(), "must be held right before trigger");
+        let err = e.emit_counted(
+            [trigger[0], trigger[1], trigger[2], trigger[3]],
+            trigger[4],
+            trigger[5],
+            &mut s_flaky,
+        );
+        assert!(
+            matches!(err, Err(DataFusionError::ResourcesExhausted(_))),
+            "expected refusal on exact triggering record: {err:?}"
+        );
+        assert!(e.is_bypass(), "must be bypass right after trigger");
+    }
+    assert!(t_f.is_bypass());
+    s_flaky.armed = false;
+    {
+        let mut w = t_f.writer(None);
+        let mut e = w.open_fixed_emitter::<6, 4, 1>().expect("retry emitter");
+        assert!(e.is_bypass(), "retry opens in bypass");
+        for r in std::iter::once(&trigger).chain(&trailing) {
+            e.emit_counted([r[0], r[1], r[2], r[3]], r[4], r[5], &mut s_flaky)
+                .expect("healed retry");
+        }
+    }
+    t_f.flush_and_drain(&mut s_flaky).expect("drain f");
+    assert_eq!(s_flaky.inner.parts, s_ref.parts, "transition retry parity");
+}
+
+/// Validates [`FixedLayoutEmitter`] pre-loop width/route checks, partial-flush
+/// refusal and single retry, EST confirmation and observation-driven
+/// held-to-bypass transitions, and refusal on the transition append.
+///
+/// # Panics
+///
+/// Panics if width validation, transition parity, retry conservation, or
+/// appender open counts diverge.
+#[test]
+fn mixed_count_fixed_emitter_retry_and_transitions() {
+    use crate::engine::SlotKind;
+
+    let desc = RecordDesc::try_new(4, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("desc");
+    verify_fixed_emitter_partial_flush_retry(&desc);
+    let recs: Vec<[u64; 6]> = (0..12_000_u64)
+        .map(|i| {
+            let k = if i < 1_000 {
+                i % 32
+            } else {
+                i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            };
+            [k, k ^ 0x55, k.rotate_left(7), 0, (i % 5) + 1, 50_000 - i]
+        })
+        .collect();
+    verify_fixed_emitter_held_transitions(&desc, &recs);
+    verify_fixed_emitter_transition_refusal_retry();
+}
+
+/// Checks one matching illegal `(RW, KW)` descriptor is rejected before any
+/// reservation or state mutation in both held and bypass mode.
+fn assert_rejects_matching_illegal_width<const RW: usize, const KW: usize>(
+    slots: &[crate::engine::SlotKind],
+    validity: bool,
+) {
+    let desc = RecordDesc::try_new(KW, 1, slots, Some(0), validity).expect("matching desc");
+    assert_eq!(
+        (desc.words(), desc.key_words, desc.route_words),
+        (RW, KW, 1)
+    );
+    let plans = [
+        (
+            "held",
+            T1Plan {
+                pinned_partition_bits: Some(3),
+                groups: 256,
+                ..T1Plan::default()
+            },
+        ),
+        ("bypass", bypass_plan_8_parts()),
+    ];
+    let poison = 0xCAFE_BABE_DEAD_BEEF_u64;
+    for (mode, plan) in plans {
+        let mut storage = vec![poison; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("open");
+        let geo = t1.geometry();
+        let heads_before = t1.meta_words[T1_HDR_BYTES / 8..T1_HDR_BYTES / 8 + geo.parts].to_vec();
+        let table_before = t1.table_words.to_vec();
+        let pool_before = t1.pool_words.to_vec();
+        let state_before = (
+            t1.is_bypass(),
+            t1.next_block,
+            t1.buffered,
+            t1.direct_slot_bypass_calls(),
+            t1.fixed_push_calls(),
+            t1.appender_records(),
+        );
+        {
+            let mut w = t1.writer(None);
+            let res = w.open_fixed_emitter::<RW, KW, 1>();
+            assert!(
+                matches!(res, Err(DataFusionError::Internal(_))),
+                "{mode} ({RW},{KW}) must reject matching illegal width"
+            );
+        }
+        assert_eq!(
+            &t1.meta_words[T1_HDR_BYTES / 8..T1_HDR_BYTES / 8 + geo.parts],
+            heads_before.as_slice(),
+            "{mode} ({RW},{KW}) heads mutated"
+        );
+        assert_eq!(
+            t1.table_words,
+            table_before.as_slice(),
+            "{mode} ({RW},{KW}) table mutated"
+        );
+        assert_eq!(
+            t1.pool_words,
+            pool_before.as_slice(),
+            "{mode} ({RW},{KW}) pool mutated"
+        );
+        assert!(t1.pool_words.iter().all(|&w| w == poison));
+        assert_eq!(
+            (
+                t1.is_bypass(),
+                t1.next_block,
+                t1.buffered,
+                t1.direct_slot_bypass_calls(),
+                t1.fixed_push_calls(),
+                t1.appender_records(),
+            ),
+            state_before,
+            "{mode} ({RW},{KW}) counters mutated"
+        );
+    }
+}
+
+/// Checks one legal `(RW, KW)` counted emitter opens and emits identically to
+/// `T1Writer::push` in both held and bypass mode.
+fn assert_legal_counted_emitter_works<const RW: usize, const KW: usize>() {
+    use crate::engine::SlotKind;
+    let desc = RecordDesc::try_new(KW, 1, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("legal desc");
+    assert_eq!((desc.words(), desc.key_words), (RW, KW));
+    for plan in [
+        T1Plan {
+            pinned_partition_bits: Some(3),
+            groups: 256,
+            ..T1Plan::default()
+        },
+        bypass_plan_8_parts(),
+    ] {
+        let (mut st_e, mut st_p) = (
+            vec![0xA5A5_u64; (64 << 10) / 8],
+            vec![0_u64; (64 << 10) / 8],
+        );
+        let mut t_e = T1::try_open(&mut st_e, &desc, plan).expect("open e");
+        let mut t_p = T1::try_open(&mut st_p, &desc, plan).expect("open p");
+        let (mut s_e, mut s_p) = (VecSink::new(RW), VecSink::new(RW));
+        {
+            let (mut we, mut wp) = (t_e.writer(None), t_p.writer(None));
+            let mut ee = we.open_fixed_emitter::<RW, KW, 1>().expect("legal emitter");
+            for i in 0..16_u64 {
+                let mut key = [0_u64; KW];
+                key[0] = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                key[1] = i ^ 0x55;
+                let (cnt, rep) = ((i % 3) + 1, 100 - i);
+                ee.emit_counted(key, cnt, rep, &mut s_e).expect("emit");
+                let mut rec = [0_u64; RW];
+                rec[..KW].copy_from_slice(&key);
+                rec[KW] = cnt;
+                rec[KW + 1] = rep;
+                wp.push(&rec, &mut s_p).expect("push");
+            }
+        }
+        t_e.flush_and_drain(&mut s_e).expect("drain e");
+        t_p.flush_and_drain(&mut s_p).expect("drain p");
+        assert_eq!(s_e.parts, s_p.parts, "legal ({RW},{KW}) parity");
+    }
+}
+
+/// Verifies [`T1Writer::open_fixed_emitter`] rejects matching descriptors with
+/// illegal `(RW, KW)` widths `(4, 2)`, `(5, 4)`, `(6, 3)`, `(8, 6)` before any
+/// state mutation in both held and bypass mode, while all three legal pairs
+/// `(5, 3)`, `(6, 4)`, `(7, 5)` open and emit cleanly.
+///
+/// # Panics
+///
+/// Panics if an illegal width opens, mutates `T1` state, or a legal width fails.
+#[test]
+fn mixed_count_fixed_emitter_rejects_matching_illegal_widths() {
+    use crate::engine::SlotKind;
+
+    assert_rejects_matching_illegal_width::<4, 2>(&[SlotKind::Count, SlotKind::MinCode], false);
+    assert_rejects_matching_illegal_width::<5, 4>(&[SlotKind::Count], false);
+    assert_rejects_matching_illegal_width::<6, 3>(&[SlotKind::Count, SlotKind::MinCode], true);
+    assert_rejects_matching_illegal_width::<8, 6>(&[SlotKind::Count, SlotKind::MinCode], false);
+
+    assert_legal_counted_emitter_works::<5, 3>();
+    assert_legal_counted_emitter_works::<6, 4>();
+    assert_legal_counted_emitter_works::<7, 5>();
+}

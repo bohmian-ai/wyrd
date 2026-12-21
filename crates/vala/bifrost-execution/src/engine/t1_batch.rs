@@ -547,7 +547,7 @@ pub(crate) struct T1Writer<'w, 'a> {
 /// runtime-width [`T1Writer::push`].
 pub(crate) const UNLIFTED: usize = 0;
 
-impl T1Writer<'_, '_> {
+impl<'w, 'a> T1Writer<'w, 'a> {
     /// Moves a held `&mut T1` route into a retained [`T1Appender`] once `T1`
     /// has transitioned to bypass mode.
     #[cold]
@@ -708,6 +708,69 @@ impl T1Writer<'_, '_> {
         Ok(())
     }
 
+    /// Returns the leading key-word count hashed for partition routing.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn route_words(&self) -> usize {
+        self.route_words
+    }
+
+    /// Validates compile-time `(RW, KW)` against this writer's descriptor
+    /// before any slot reservation or mutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if `RW != self.rw`, `KW != self.key_words`,
+    /// `KW < self.route_words`, or `KW > RW`.
+    #[inline]
+    fn validate_fixed_widths<const RW: usize, const KW: usize>(&self) -> DataFusionResult<()> {
+        if RW != self.rw {
+            return Err(T1::wrong_record_len_err(RW, self.rw));
+        }
+        if KW != self.key_words || KW < self.route_words || KW > RW {
+            return Err(DataFusionError::Internal(format!(
+                "T1 emit_fixed key width {KW} incompatible with descriptor \
+                 key_words={} route_words={} record_words={}",
+                self.key_words, self.route_words, self.rw
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates the closed counted-emitter width contract `(5, 3) | (6, 4) | (7, 5)`,
+    /// descriptor `(RW, KW, ROUTE_WORDS)` equality, and active route once before a
+    /// tile loop, returning a loop-scoped [`FixedLayoutEmitter`] borrowing `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] before any reservation or mutation if
+    /// `(RW, KW)` is not one of `(5, 3)`, `(6, 4)`, or `(7, 5)`, or if
+    /// `RW != self.rw`, `KW != self.key_words`, `ROUTE_WORDS != self.route_words`,
+    /// `ROUTE_WORDS > KW`, `KW > RW`, or the writer has no active route.
+    #[inline]
+    pub(crate) fn open_fixed_emitter<const RW: usize, const KW: usize, const ROUTE_WORDS: usize>(
+        &mut self,
+    ) -> DataFusionResult<FixedLayoutEmitter<'_, 'w, 'a, RW, KW, ROUTE_WORDS>> {
+        if !matches!((RW, KW), (5, 3) | (6, 4) | (7, 5)) {
+            return Err(DataFusionError::Internal(format!(
+                "unsupported T1 counted emitter widths RW={RW} KW={KW}"
+            )));
+        }
+        self.validate_fixed_widths::<RW, KW>()?;
+        if ROUTE_WORDS != self.route_words {
+            return Err(DataFusionError::Internal(format!(
+                "T1 fixed emitter route_words {ROUTE_WORDS} does not match descriptor route_words={}",
+                self.route_words
+            )));
+        }
+        if self.route.is_none() {
+            return Err(DataFusionError::Internal(
+                "T1 writer has no active route".to_owned(),
+            ));
+        }
+        Ok(FixedLayoutEmitter { writer: self })
+    }
+
     /// Emits one `RW`-word record whose `KW`-word canonical key is `key`,
     /// writing key and tail words directly into the reserved destination slot
     /// in bypass mode without materializing a complete `[u64; RW]` source
@@ -737,16 +800,7 @@ impl T1Writer<'_, '_> {
         sink: &mut impl BlockSink,
         write_tail: impl FnOnce(&mut [u64]),
     ) -> DataFusionResult<()> {
-        if RW != self.rw {
-            return Err(T1::wrong_record_len_err(RW, self.rw));
-        }
-        if KW != self.key_words || KW < self.route_words || KW > RW {
-            return Err(DataFusionError::Internal(format!(
-                "T1 emit_fixed key width {KW} incompatible with descriptor \
-                 key_words={} route_words={} record_words={}",
-                self.key_words, self.route_words, self.rw
-            )));
-        }
+        self.validate_fixed_widths::<RW, KW>()?;
         match self.route.as_mut() {
             Some(T1Route::Bypass(app)) => {
                 let part = route_part_with(self.route_words, self.pbits, key);
@@ -901,6 +955,165 @@ impl T1Writer<'_, '_> {
         {
             t1.prefetch_home(full);
         }
+    }
+}
+
+/// Pre-validated, loop-scoped fixed-layout emitter borrowing one [`T1Writer`]
+/// for a constant record width `RW`, canonical key width `KW`, and compile-time
+/// partition route prefix `ROUTE_WORDS`.
+///
+/// Descriptor width and route invariants are checked once in
+/// [`T1Writer::open_fixed_emitter`]. Each [`Self::emit_counted`] call checks
+/// the writer's active route at emission: in bypass mode it hashes the exact
+/// `ROUTE_WORDS` prefix inline, reserves a slot through the retained
+/// [`T1Appender`]'s packed-head fast path, and writes every word directly at
+/// constant offsets; held-mode probing and the single irreversible
+/// held-to-bypass transition stay out of line.
+pub(crate) struct FixedLayoutEmitter<
+    't,
+    'w,
+    'a,
+    const RW: usize,
+    const KW: usize,
+    const ROUTE_WORDS: usize,
+> {
+    /// Borrowed parent writer owning the active route and retained appender.
+    writer: &'t mut T1Writer<'w, 'a>,
+}
+
+/// Stores `key` (`KW` words) followed by `[count, rep]` into `dst` (`RW == KW + 2`
+/// words) using direct constant-offset register writes for the closed mixed-key
+/// counted-emitter width set (`(5, 3)`, `(6, 4)`, `(7, 5)`).
+///
+/// # Panics
+///
+/// Panics if `(RW, KW)` is not one of `(5, 3)`, `(6, 4)`, or `(7, 5)` (enforced
+/// at [`T1Writer::open_fixed_emitter`]).
+#[inline]
+fn store_counted_slot<const RW: usize, const KW: usize>(
+    dst: &mut [u64; RW],
+    key: [u64; KW],
+    count: u64,
+    rep: u64,
+) {
+    debug_assert_eq!(RW, KW + 2);
+    match (dst.as_mut_slice(), key.as_slice()) {
+        ([d0, d1, d2, d3, d4], [k0, k1, k2]) => {
+            *d0 = *k0;
+            *d1 = *k1;
+            *d2 = *k2;
+            *d3 = count;
+            *d4 = rep;
+        }
+        ([d0, d1, d2, d3, d4, d5], [k0, k1, k2, k3]) => {
+            *d0 = *k0;
+            *d1 = *k1;
+            *d2 = *k2;
+            *d3 = *k3;
+            *d4 = count;
+            *d5 = rep;
+        }
+        ([d0, d1, d2, d3, d4, d5, d6], [k0, k1, k2, k3, k4]) => {
+            *d0 = *k0;
+            *d1 = *k1;
+            *d2 = *k2;
+            *d3 = *k3;
+            *d4 = *k4;
+            *d5 = count;
+            *d6 = rep;
+        }
+        _ => unreachable!("counted emitter widths validated at open"),
+    }
+}
+
+impl<const RW: usize, const KW: usize, const ROUTE_WORDS: usize>
+    FixedLayoutEmitter<'_, '_, '_, RW, KW, ROUTE_WORDS>
+{
+    /// Returns whether the borrowed writer is currently appending through its
+    /// retained bypass [`T1Appender`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn is_bypass(&self) -> bool {
+        self.writer.is_bypass()
+    }
+
+    /// Emits one `RW`-word counted record (`RW == KW + 2`) with canonical
+    /// `key`, explicit `count`, and minimum representative `rep`.
+    ///
+    /// In bypass mode: hashes `&key[..ROUTE_WORDS]` inline at compile-time
+    /// width `ROUTE_WORDS`, reserves a slot via the retained [`T1Appender`]'s
+    /// packed-head fast path (keeping block acquisition, cancellation polling,
+    /// and pool flushes out of line in [`T1Appender::reserve_cold`]), and
+    /// initializes every word of the reserved destination slot directly.
+    ///
+    /// In held mode: delegates out of line to [`Self::emit_held`], preserving
+    /// probing, folding, and the single irreversible held-to-bypass transition
+    /// (`None` = consumed, `Some(part)` = one triggering append through the
+    /// newly retained appender).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, fold overflow, `sink`
+    /// failure, unrecoverable pool exhaustion, or missing active route; a
+    /// refused record is never written into destination storage.
+    #[inline]
+    pub(crate) fn emit_counted(
+        &mut self,
+        key: [u64; KW],
+        count: u64,
+        rep: u64,
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        debug_assert_eq!(RW, KW + 2);
+        match self.writer.route.as_mut() {
+            Some(T1Route::Bypass(app)) => {
+                let part = KeyHash::of(&key[..ROUTE_WORDS]).partition(self.writer.pbits);
+                let off = match app.reserve_fast(part) {
+                    Some(off) => off,
+                    None => app.reserve_cold(part, sink)?,
+                };
+                let dst: &mut [u64; RW] = (&mut app.pool.pool_words[off..off + RW])
+                    .try_into()
+                    .expect("reserved pool slice has exact length RW");
+                store_counted_slot(dst, key, count, rep);
+                #[cfg(test)]
+                app.pool
+                    .direct_slot_bypass_calls
+                    .set(app.pool.direct_slot_bypass_calls.get() + 1);
+                Ok(())
+            }
+            Some(T1Route::Held(_)) => self.emit_held(key, count, rep, sink),
+            None => Err(DataFusionError::Internal(
+                "T1 writer has no active route".to_owned(),
+            )),
+        }
+    }
+
+    /// Out-of-line held-route emission for [`Self::emit_counted`]: materializes
+    /// the `[u64; RW]` record locally on the cold path, probes/folds or
+    /// transitions to the retained [`T1Appender`], and appends the triggering
+    /// record once when [`T1::push_held_with_hashes`] returns `Some(part)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] as [`Self::emit_counted`] does.
+    #[cold]
+    #[inline(never)]
+    fn emit_held(
+        &mut self,
+        key: [u64; KW],
+        count: u64,
+        rep: u64,
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        let mut rec = [0_u64; RW];
+        store_counted_slot(&mut rec, key, count, rep);
+        if let Some(part) = self.writer.push_held_or_transition(&rec, sink)?
+            && let Some(T1Route::Bypass(app)) = self.writer.route.as_mut()
+        {
+            return app.append_fixed(part, &rec, sink);
+        }
+        Ok(())
     }
 }
 
@@ -1497,17 +1710,17 @@ pub(in crate::engine) mod tests {
 
     /// Test fixture for a held->bypass transition whose triggering append
     /// flushes the pool.
-    struct FlushingTransitionFixture {
+    pub(super) struct FlushingTransitionFixture {
         /// Storage length in `u64` words sized so `drain_all` fills the pool.
-        storage_words: usize,
+        pub(super) storage_words: usize,
         /// Held-mode records preceding the transition trigger.
-        prefix: Vec<[u64; 6]>,
+        pub(super) prefix: Vec<[u64; 6]>,
         /// Triggering record routed to an untouched partition.
-        trigger: [u64; 6],
+        pub(super) trigger: [u64; 6],
         /// Post-transition bypass records.
-        trailing: Vec<[u64; 6]>,
+        pub(super) trailing: Vec<[u64; 6]>,
         /// Total flushed blocks immediately after the triggering emission succeeds.
-        flushes_at_transition: usize,
+        pub(super) flushes_at_transition: usize,
     }
 
     /// Finds one `key[0]` value hashing to each partition `0..parts`.
@@ -1536,7 +1749,7 @@ pub(in crate::engine) mod tests {
     /// # Panics
     ///
     /// Panics if no flushing transition trigger is found.
-    fn build_flushing_transition_fixture(
+    pub(super) fn build_flushing_transition_fixture(
         desc: &RecordDesc,
         plan: T1Plan,
     ) -> FlushingTransitionFixture {

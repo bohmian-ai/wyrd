@@ -71,6 +71,8 @@ macro_rules! with_key_slice {
 
 #[path = "tile_ingest_csa.rs"]
 pub(super) mod csa;
+#[path = "tile_ingest_dict_count.rs"]
+pub(super) mod dict_count;
 #[cfg(test)]
 pub(crate) use csa::{reset_typed_avg_tile_rows_for_test, typed_avg_tile_rows_for_test};
 
@@ -424,6 +426,46 @@ enum StrKeyRow<'a> {
     },
 }
 
+/// Closes any open carry run at a source-window or finalization boundary,
+/// incrementing `bufs.hashes` only after `T1` accepts the record.
+///
+/// Admitted `CountSumAvg` carries (`6` or `7` words) route through a
+/// cancellation-aware [`crate::engine::t1::T1Writer::push_lifted`] so
+/// constant-key windows emit straight through `push_fixed`.
+///
+/// # Errors
+///
+/// Propagates cancellation or `T1` push/flush errors without clearing `carry_open`.
+pub(super) fn close_open_carry(
+    plan: &EngineAggPlan,
+    bufs: &mut TileIngestBuffers,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    t1: &mut crate::engine::t1::T1<'_>,
+    store: &mut BlockStore,
+) -> DataFusionResult<()> {
+    if bufs.carry_open {
+        let rec = bufs.carry_rec.as_slice();
+        let mut w = t1.writer(cancel);
+        match (
+            crate::engine::probe::HitLayout::of(&plan.record),
+            plan.record.key_words,
+        ) {
+            (Some(crate::engine::probe::HitLayout::CountSumAvg), 1) => {
+                w.push_lifted::<6>(rec, store)?;
+            }
+            (Some(crate::engine::probe::HitLayout::CountSumAvg), 2) => {
+                w.push_lifted::<7>(rec, store)?;
+            }
+            _ => {
+                w.push(rec, store)?;
+            }
+        }
+        bufs.hashes += 1;
+        bufs.carry_open = false;
+    }
+    Ok(())
+}
+
 /// Pushes one decoded 1,024-row tile directly into the carry buffer and `T1`
 /// using register-resident key comparisons and in-place carry folding.
 ///
@@ -456,34 +498,10 @@ pub(super) fn push_decoded_tile_fast(
     {
         return push_single_int_count_star_tile(plan, schema, *tile, tile_len, bufs, &mut sink);
     }
-    if let [AggKind::CountStar] = aggs
-        && let Some(str_col) = plan.str_proj_col
-        && let TileCol::Dict {
-            tile,
-            lane,
-            part_id,
-        } = tile_cols[str_col]
-        && let Some(rep_slot) = plan.str_rep_slot_idx
-        && let Some(schema) = plan.fixed_schema()
-        && (1..=2).contains(&schema.cols.len())
-        && schema
-            .cols
-            .iter()
-            .all(|c| is_plain_int_key_type(&c.data_type))
-        && let Some(layout) =
-            dict_count_fixed_layout(plan, schema, plan.agg_slot_indices[0], rep_slot)
+    if let Some(res) =
+        dict_count::try_push_dict_count_tile(plan, aggs, tile_cols, tile_len, bufs, &mut sink)
     {
-        prepare_fixed_tile_fast(schema, tile_cols, tile_len, bufs, ctx)?;
-        let t = DictCountTile {
-            codes: tile,
-            fps: lane.binding().fingerprints_slice(),
-            part_id,
-            wide: matches!(
-                layout,
-                DictCountLayout::WidePacked(_) | DictCountLayout::WideSeparate
-            ),
-        };
-        return dispatch_dict_count_tile(layout, &t, tile_len, bufs, &mut sink);
+        return res;
     }
     if let Some(res) =
         csa::try_push_count_sum_avg_tile(plan, aggs, tile_cols, tile_len, bufs, ctx, &mut sink)
@@ -550,271 +568,6 @@ fn push_tile_runs(
         start = end;
     }
     bufs.short_runs = runs * 2 > inputs.tile_len;
-    Ok(())
-}
-
-/// Hoisted per-tile inputs of [`push_dict_count_tile`].
-struct DictCountTile<'a> {
-    /// Prepared dictionary codes of the tile's string column.
-    codes: PreparedDictCodeTile<'a>,
-    /// Per-dictionary-entry string fingerprints, when precomputed.
-    fps: Option<&'a [[u64; 2]]>,
-    /// Dictionary part the codes index into.
-    part_id: u32,
-    /// Whether packed fixed keys span two words (`6`-word packed or `7`-word unpacked record).
-    wide: bool,
-}
-
-/// Admitted fixed-plus-dictionary `COUNT(*)` layout selected once per tile for
-/// direct-to-slot [`T1Writer::emit_fixed`] emission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DictCountLayout {
-    /// Narrow fixed key (1 word) with packed string-null tag bit: `KW = 3, RW = 5`.
-    NarrowPacked(u8),
-    /// Narrow fixed key (1 word) with separate string-null word: `KW = 4, RW = 6`.
-    NarrowSeparate,
-    /// Wide fixed key (2 words) with packed string-null tag bit: `KW = 4, RW = 6`.
-    WidePacked(u8),
-    /// Wide fixed key (2 words) with separate string-null word: `KW = 5, RW = 7`.
-    WideSeparate,
-}
-
-/// Validates `plan` for direct-to-slot `[COUNT(*)]` dictionary emission over a
-/// one- or two-word fixed key, returning its concrete [`DictCountLayout`] or `None`.
-fn dict_count_fixed_layout(
-    plan: &EngineAggPlan,
-    schema: &FixedKeySchema,
-    count: usize,
-    rep: usize,
-) -> Option<DictCountLayout> {
-    let wide = schema.total_bits > 64;
-    let fixed_words = 1 + usize::from(wide);
-    let str_words = plan.string_key_words();
-    let packed_bit = plan.packed_str_null_bit();
-    let valid_str = matches!(str_words, 2 | 3) && (packed_bit.is_some() == (str_words == 2));
-    let kw = fixed_words + str_words;
-    let desc = &plan.record;
-    let slots = desc.slots.iter().map(|s| (s.kind, s.offset, s.words));
-    let admitted = !schema.single_col_null_side
-        && valid_str
-        && plan.fixed_words == fixed_words
-        && (count, rep, desc.key_words, desc.sentinel) == (0, 1, kw, kw)
-        && slots.eq([(SlotKind::Count, kw, 1), (SlotKind::MinCode, kw + 1, 1)])
-        && (desc.implicit_count, desc.validity, desc.words()) == (false, None, kw + 2);
-    if !admitted {
-        return None;
-    }
-    Some(match (wide, packed_bit) {
-        (false, Some(bit)) => DictCountLayout::NarrowPacked(bit),
-        (false, None) => DictCountLayout::NarrowSeparate,
-        (true, Some(bit)) => DictCountLayout::WidePacked(bit),
-        (true, None) => DictCountLayout::WideSeparate,
-    })
-}
-
-/// Register-resident open run of [`push_dict_count_tile`].
-#[derive(Clone, Copy, Debug)]
-struct DictCountRun {
-    /// Fixed key of the open run.
-    fixed: FixedKeyRow,
-    /// Whether the run's string key is `NULL`.
-    null: bool,
-    /// String fingerprint, `[0, 0]` when `null`.
-    fp: [u64; 2],
-    /// Last raw `(part, code)` dictionary source folded into the run.
-    src: Option<(u32, u32)>,
-    /// Minimum representative word seen in the run.
-    rep: u64,
-    /// Rows folded into the run.
-    count: u64,
-}
-
-/// Register load and opening of the open dictionary count run.
-impl DictCountRun {
-    /// Loads the open carry record any tile path left in a fixed layout ending `[count, rep]`.
-    ///
-    /// # Panics
-    /// Panics if `bufs.carry_rec` is shorter than two words.
-    #[inline]
-    fn load(bufs: &TileIngestBuffers) -> Self {
-        let (k, n) = (&bufs.carry_key, bufs.carry_rec.len());
-        Self {
-            fixed: FixedKeyRow {
-                lo: k.fixed_lo,
-                hi: k.fixed_hi,
-                valid: k.fixed_valid,
-            },
-            null: k.str_null,
-            fp: k.str_fp,
-            src: k.str_dict_src,
-            rep: bufs.carry_rec[n - 1],
-            count: bufs.carry_rec[n - 2],
-        }
-    }
-
-    /// Opens a one-row run on `fixed` and raw source `src` (`None` is `NULL`) with fingerprint `fp`.
-    #[inline]
-    fn open(fixed: FixedKeyRow, src: Option<(u32, u32)>, fp: [u64; 2]) -> Self {
-        Self {
-            fixed,
-            null: src.is_none(),
-            fp,
-            src,
-            rep: src.map_or(MINCODE_NONE, |(p, c)| CodeRepresentative::new(p, c).word()),
-            count: 1,
-        }
-    }
-}
-
-/// Folds the rows of `t` keyed by packed `keys` into the open `run`, passing every run a row
-/// closes to `close`, and returns the run still open at the tile end.
-///
-/// A row continues the run when its fixed key matches and its raw `(part, code)` equals the run's
-/// last source; otherwise its fingerprint is resolved and compared, so equal strings under other
-/// codes or dictionaries still join the run and lower its representative.
-///
-/// # Errors
-/// Returns [`DataFusionError`] when a code has no fingerprint or `close` fails.
-///
-/// # Panics
-/// Panics if `keys` holds more rows than `t.codes`.
-#[inline]
-fn fold_dict_count_rows(
-    t: &DictCountTile<'_>,
-    keys: &[u128],
-    mut run: Option<DictCountRun>,
-    mut close: impl FnMut(&DictCountRun) -> DataFusionResult<()>,
-) -> DataFusionResult<Option<DictCountRun>> {
-    for (r, &packed) in keys.iter().enumerate() {
-        let fixed = FixedKeyRow::unpack(packed, t.wide, true);
-        let valid = tile_row_valid(t.codes.validity, r);
-        let src = valid.then(|| (t.part_id, t.codes.codes[r]));
-        if let Some(open) = run.as_mut()
-            && open.fixed == fixed
-            && ((valid && open.src == src) || (!valid && open.null))
-        {
-            open.count += 1;
-            continue;
-        }
-        let fp = match src {
-            Some((_, code)) => dict_fingerprint_at(t.fps, code)?,
-            None => [0, 0],
-        };
-        if let Some(open) = run.as_mut()
-            && let Some((part, code)) = src
-            && open.fixed == fixed
-            && !open.null
-            && open.fp == fp
-        {
-            open.rep = open.rep.min(CodeRepresentative::new(part, code).word());
-            open.src = src;
-            open.count += 1;
-            continue;
-        }
-        if let Some(open) = &run {
-            close(open)?;
-        }
-        run = Some(DictCountRun::open(fixed, src, fp));
-    }
-    Ok(run)
-}
-
-/// Dispatches one admitted [`DictCountLayout`] tile to its monomorphized
-/// [`push_dict_count_tile`] specialization using [`EngineAggPlan::canonical_string_image`].
-///
-/// # Errors
-///
-/// Propagates fingerprint-lookup and `T1` emission errors from [`push_dict_count_tile`].
-///
-/// # Panics
-///
-/// Panics as [`push_dict_count_tile`] does.
-fn dispatch_dict_count_tile(
-    layout: DictCountLayout,
-    t: &DictCountTile<'_>,
-    tile_len: usize,
-    bufs: &mut TileIngestBuffers,
-    sink: &mut TileSink<'_, '_>,
-) -> DataFusionResult<()> {
-    match layout {
-        DictCountLayout::NarrowPacked(bit) => {
-            push_dict_count_tile::<5, 3>(t, tile_len, bufs, sink, |r| {
-                let (lo, fp_lo, fp_hi) =
-                    EngineAggPlan::canonical_string_image(r.fixed.lo, Some(bit), r.fp, r.null);
-                [lo, fp_lo, fp_hi]
-            })
-        }
-        DictCountLayout::NarrowSeparate => {
-            push_dict_count_tile::<6, 4>(t, tile_len, bufs, sink, |r| {
-                let (_, fp_lo, fp_hi) =
-                    EngineAggPlan::canonical_string_image(0, None, r.fp, r.null);
-                [r.fixed.lo, fp_lo, fp_hi, u64::from(r.null)]
-            })
-        }
-        DictCountLayout::WidePacked(bit) => {
-            push_dict_count_tile::<6, 4>(t, tile_len, bufs, sink, |r| {
-                let (hi, fp_lo, fp_hi) =
-                    EngineAggPlan::canonical_string_image(r.fixed.hi, Some(bit), r.fp, r.null);
-                [r.fixed.lo, hi, fp_lo, fp_hi]
-            })
-        }
-        DictCountLayout::WideSeparate => {
-            push_dict_count_tile::<7, 5>(t, tile_len, bufs, sink, |r| {
-                let (_, fp_lo, fp_hi) =
-                    EngineAggPlan::canonical_string_image(0, None, r.fp, r.null);
-                [r.fixed.lo, r.fixed.hi, fp_lo, fp_hi, u64::from(r.null)]
-            })
-        }
-    }
-}
-
-/// Folds one `[COUNT(*)]` tile keyed by one or two fixed integer columns plus
-/// one prepared dictionary string, writing each closed run directly into its
-/// reserved `T1` destination slot via [`T1Writer::emit_fixed`] without
-/// materializing a full `[u64; RW]` record, and publishing the run still open
-/// at tile end directly into `bufs.carry_rec`. The closed-run counter
-/// increments only after `T1` accepts the run.
-///
-/// # Errors
-/// Returns [`DataFusionError`] when a code has no fingerprint or `T1` emission fails.
-///
-/// # Panics
-/// Panics if `tile_len` exceeds `bufs.scratch_fixed` or `t.codes`, or `bufs.carry_rec` is not `RW` words wide (`RW == KW + 2`).
-fn push_dict_count_tile<const RW: usize, const KW: usize>(
-    t: &DictCountTile<'_>,
-    tile_len: usize,
-    bufs: &mut TileIngestBuffers,
-    sink: &mut TileSink<'_, '_>,
-    make_key: impl Fn(&DictCountRun) -> [u64; KW],
-) -> DataFusionResult<()> {
-    debug_assert_eq!(RW, KW + 2);
-    let run = bufs.carry_open.then(|| DictCountRun::load(bufs));
-    let keys = &bufs.scratch_fixed[..tile_len];
-    let hashes = &mut bufs.hashes;
-    let open = fold_dict_count_rows(t, keys, run, |run| {
-        let key = make_key(run);
-        sink.t1.emit_fixed::<RW, KW>(&key, sink.store, |tail| {
-            tail[0] = run.count;
-            tail[1] = run.rep;
-        })?;
-        *hashes += 1;
-        Ok(())
-    })?;
-    if let Some(open) = open {
-        let key = make_key(&open);
-        bufs.carry_rec[..KW].copy_from_slice(&key);
-        bufs.carry_rec[KW] = open.count;
-        bufs.carry_rec[KW + 1] = open.rep;
-        bufs.carry_key = CarryKey {
-            fixed_lo: open.fixed.lo,
-            fixed_hi: open.fixed.hi,
-            fixed_valid: open.fixed.valid,
-            str_fp: open.fp,
-            str_null: open.null,
-            str_dict_src: open.src,
-        };
-        bufs.carry_open = true;
-    }
     Ok(())
 }
 

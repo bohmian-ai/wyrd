@@ -151,8 +151,10 @@ enum PairStep {
     End,
 }
 
-/// Safe two-byte rare-pair substring matcher supporting adaptive payload
-/// histogram re-ranking.
+/// Two-byte rare-pair substring matcher using 16-lane SIMD candidate mask
+/// extraction on `x86_64` (SSE2) and `aarch64` (NEON), with a safe scalar
+/// fallback on other targets and for `< 16`-byte tails, supporting adaptive
+/// payload histogram re-ranking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RarePair {
     /// Offset of the rarest byte inside the needle.
@@ -202,9 +204,93 @@ impl RarePair {
         Some(Self { o1, o2, b1: needle[o1], b2: needle[o2] })
     }
 
-    /// Searches `hay[from..]` in 16-byte safe blocks, counting rejected
-    /// candidates into `rejected` and returning [`PairStep::Recheck`] when
-    /// `pays(pos, *rejected)` fires after a block containing a rejection.
+    /// Computes the 16-lane candidate bitmask for `hay[pos..]` using baseline
+    /// `x86_64` SSE2 vector loads and comparisons, setting bit `j` (`0..16`)
+    /// when `hay[pos + self.o1 + j] == self.b1` and
+    /// `hay[pos + self.o2 + j] == self.b2`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pos + self.o1.max(self.o2) + 16 > hay.len()`.
+    #[cfg(target_arch = "x86_64")]
+    #[expect(
+        unsafe_code,
+        reason = "SSE2 baseline _mm_loadu_si128 performs an unaligned 16-byte load with slice-proven bounds"
+    )]
+    fn candidate_mask_16(&self, hay: &[u8], pos: usize) -> u16 {
+        use std::arch::x86_64::{
+            _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        };
+
+        let omax = self.o1.max(self.o2);
+        assert!(
+            pos.saturating_add(omax).saturating_add(16) <= hay.len(),
+            "16-lane rare-pair candidate mask out of bounds"
+        );
+        // SAFETY: `hay.len() <= isize::MAX < usize::MAX`, so the assertion
+        // above proves `pos + self.o1 + 16 <= hay.len()` and
+        // `pos + self.o2 + 16 <= hay.len()` without arithmetic overflow. Both
+        // `_mm_loadu_si128` loads accept arbitrary byte alignment, stay
+        // strictly inside `hay`, and SSE2 is baseline on every `x86_64` target.
+        let mask = unsafe {
+            let v1 = _mm_set1_epi8(self.b1.cast_signed());
+            let v2 = _mm_set1_epi8(self.b2.cast_signed());
+            let h1 = _mm_loadu_si128(hay.as_ptr().add(pos + self.o1).cast());
+            let h2 = _mm_loadu_si128(hay.as_ptr().add(pos + self.o2).cast());
+            let eq = _mm_and_si128(_mm_cmpeq_epi8(h1, v1), _mm_cmpeq_epi8(h2, v2));
+            _mm_movemask_epi8(eq)
+        };
+        u16::try_from(mask & i32::from(u16::MAX)).unwrap_or(0)
+    }
+
+    /// Computes the 16-lane candidate bitmask for `hay[pos..]` using baseline
+    /// `aarch64` NEON vector loads and comparisons, setting bit `j` (`0..16`)
+    /// when `hay[pos + self.o1 + j] == self.b1` and
+    /// `hay[pos + self.o2 + j] == self.b2`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `pos + self.o1.max(self.o2) + 16 > hay.len()`.
+    #[cfg(target_arch = "aarch64")]
+    #[expect(
+        unsafe_code,
+        reason = "NEON baseline 16-lane rare-pair byte comparison intrinsics with slice-proven bounds"
+    )]
+    fn candidate_mask_16(&self, hay: &[u8], pos: usize) -> u16 {
+        use std::arch::aarch64::{
+            vaddv_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vget_high_u8, vget_low_u8, vld1q_u8,
+        };
+        /// Bit-position weights mapping each lane within a 64-bit NEON half to
+        /// its bit (`1 << (lane % 8)`) for `vaddv_u8` mask extraction.
+        const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+        let omax = self.o1.max(self.o2);
+        assert!(
+            pos.saturating_add(omax).saturating_add(16) <= hay.len(),
+            "16-lane rare-pair candidate mask out of bounds"
+        );
+        // SAFETY: `hay.len() <= isize::MAX < usize::MAX`, so the assertion
+        // above proves `pos + self.o1 + 16 <= hay.len()` and
+        // `pos + self.o2 + 16 <= hay.len()` without arithmetic overflow. Both
+        // 16-byte loads stay strictly inside `hay`, `WEIGHTS` has 16 bytes,
+        // and NEON is baseline on every `aarch64` target.
+        let (lo, hi) = unsafe {
+            let v1 = vdupq_n_u8(self.b1);
+            let v2 = vdupq_n_u8(self.b2);
+            let h1 = vld1q_u8(hay.as_ptr().add(pos + self.o1));
+            let h2 = vld1q_u8(hay.as_ptr().add(pos + self.o2));
+            let eq = vandq_u8(vceqq_u8(h1, v1), vceqq_u8(h2, v2));
+            let bits = vandq_u8(eq, vld1q_u8(WEIGHTS.as_ptr()));
+            (vaddv_u8(vget_low_u8(bits)), vaddv_u8(vget_high_u8(bits)))
+        };
+        u16::from(lo) | (u16::from(hi) << 8)
+    }
+
+    /// Searches `hay[from..]` in 16-lane SIMD blocks on `x86_64` and `aarch64`
+    /// via [`Self::candidate_mask_16`], counting rejected candidates into
+    /// `rejected` and returning [`PairStep::Recheck`] when
+    /// `pays(pos, *rejected)` fires after a block containing a rejection. On
+    /// other targets, delegates directly to [`Self::find_tail`].
     fn find_rechecking(
         &self,
         needle: &[u8],
@@ -217,31 +303,34 @@ impl RarePair {
             return PairStep::End;
         }
         let last = hay.len() - needle.len();
-        let omax = self.o1.max(self.o2);
-        let mut i = from;
-        while i.saturating_add(omax).saturating_add(16) <= hay.len() {
-            let s1 = &hay[i + self.o1..i + self.o1 + 16];
-            let s2 = &hay[i + self.o2..i + self.o2 + 16];
-            let mut mask = 0_u16;
-            for k in 0..16 {
-                mask |= u16::from(s1[k] == self.b1 && s2[k] == self.b2) << k;
-            }
-            let mut miss = false;
-            while mask != 0 {
-                let j = i + mask.trailing_zeros() as usize;
-                if j <= last && hay[j..j + needle.len()] == *needle {
-                    return PairStep::Hit(j);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let omax = self.o1.max(self.o2);
+            let mut i = from;
+            while i.saturating_add(omax).saturating_add(16) <= hay.len() {
+                let mut mask = self.candidate_mask_16(hay, i);
+                let mut miss = false;
+                while mask != 0 {
+                    let j = i + mask.trailing_zeros() as usize;
+                    if j <= last && hay[j..j + needle.len()] == *needle {
+                        return PairStep::Hit(j);
+                    }
+                    *rejected = rejected.saturating_add(1);
+                    miss = true;
+                    mask &= mask - 1;
                 }
-                *rejected = rejected.saturating_add(1);
-                miss = true;
-                mask &= mask - 1;
+                i += 16;
+                if miss && pays(i, *rejected) {
+                    return PairStep::Recheck(i);
+                }
             }
-            i += 16;
-            if miss && pays(i, *rejected) {
-                return PairStep::Recheck(i);
-            }
+            self.find_tail(needle, hay, i, last)
         }
-        self.find_tail(needle, hay, i, last)
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = (rejected, pays);
+            self.find_tail(needle, hay, from, last)
+        }
     }
 
     /// Finishes the remaining scalar tail of `hay[from..]` past the 16-byte
@@ -1436,5 +1525,289 @@ impl DeferredChunk {
             nulls,
         )
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    }
+}
+
+/// Unit and regression tests for [`RarePair`] SIMD candidate mask extraction
+/// and [`LiteralMatch::next_contiguous_hit`].
+#[cfg(test)]
+mod row_filter_tests {
+    use super::{
+        LiteralMatch, LiteralShape, ROW_FILTER_RARE_PAIR_PAIR_SWITCHES,
+        ROW_FILTER_RARE_PAIR_RECOUNTS, ROW_FILTER_RARE_PAIR_REJECTED, RarePair,
+    };
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    use vortex::mask::Mask;
+
+    /// Reference scalar 16-lane candidate mask for verifying SIMD bit-for-bit
+    /// parity in unit tests.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn scalar_candidate_mask_16(pair: RarePair, hay: &[u8], pos: usize) -> u16 {
+        let mut mask = 0_u16;
+        for lane in 0..16 {
+            if hay[pos + pair.o1 + lane] == pair.b1 && hay[pos + pair.o2 + lane] == pair.b2 {
+                mask |= 1_u16 << lane;
+            }
+        }
+        mask
+    }
+
+    /// Verifies exact bit-for-bit equality between [`RarePair::candidate_mask_16`]
+    /// and the scalar reference across all 16 lanes, adjacent and half-boundary
+    /// lane pairs, alternating masks, all-ones, all-zeros, and high-bit bytes.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn rare_pair_candidate_mask_16_lanes_and_bit_patterns() {
+        let byte_pairs: [(u8, u8); 4] = [(b'g', b'l'), (0x00, 0x7F), (0x80, 0xFF), (0xC3, 0xA9)];
+        for (b1, b2) in byte_pairs {
+            let filler = b1.wrapping_add(1);
+            let filler = if filler == b2 { filler.wrapping_add(1) } else { filler };
+            let pair = RarePair { o1: 0, o2: 16, b1, b2 };
+
+            let zero_buf = [filler; 32];
+            assert_eq!(pair.candidate_mask_16(&zero_buf, 0), 0x0000);
+            assert_eq!(
+                pair.candidate_mask_16(&zero_buf, 0),
+                scalar_candidate_mask_16(pair, &zero_buf, 0)
+            );
+
+            let mut only_b1 = [filler; 32];
+            only_b1[0..16].fill(b1);
+            assert_eq!(pair.candidate_mask_16(&only_b1, 0), 0x0000);
+
+            let mut only_b2 = [filler; 32];
+            only_b2[16..32].fill(b2);
+            assert_eq!(pair.candidate_mask_16(&only_b2, 0), 0x0000);
+
+            let mut all_ones = [filler; 32];
+            all_ones[0..16].fill(b1);
+            all_ones[16..32].fill(b2);
+            assert_eq!(pair.candidate_mask_16(&all_ones, 0), 0xFFFF);
+            assert_eq!(
+                pair.candidate_mask_16(&all_ones, 0),
+                scalar_candidate_mask_16(pair, &all_ones, 0)
+            );
+
+            for lane in 0..16 {
+                let mut buf = [filler; 48];
+                buf[lane] = b1;
+                buf[16 + lane] = b2;
+                buf[(lane + 1) % 16] = b1;
+                let got = pair.candidate_mask_16(&buf, 0);
+                assert_eq!(got, 1_u16 << lane, "lane={lane} b1={b1:#x} b2={b2:#x}");
+                assert_eq!(got, scalar_candidate_mask_16(pair, &buf, 0));
+            }
+
+            let patterns: Vec<u16> = (0..15)
+                .map(|lane| (1_u16 << lane) | (1_u16 << (lane + 1)))
+                .chain([0x5555_u16, 0xAAAA_u16, 0x00FF_u16, 0xFF00_u16, 0x8001_u16])
+                .collect();
+            for expected in patterns {
+                let mut buf = [filler; 48];
+                for lane in 0..16 {
+                    if ((expected >> lane) & 1) != 0 {
+                        buf[lane] = b1;
+                        buf[16 + lane] = b2;
+                    }
+                }
+                let got = pair.candidate_mask_16(&buf, 0);
+                assert_eq!(got, expected);
+                assert_eq!(got, scalar_candidate_mask_16(pair, &buf, 0));
+            }
+        }
+    }
+
+    /// Verifies exact bit-for-bit equality between [`RarePair::candidate_mask_16`]
+    /// and the scalar reference across offset distances `0..=64` in both
+    /// orderings (`o1 <= o2` and `o1 > o2`) and all 16 unaligned slice offsets.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn rare_pair_candidate_mask_16_offsets_and_unaligned_slices() {
+        let mut backing = vec![0_u8; 256];
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for byte in &mut backing {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            *byte = match (state >> 56) % 6 {
+                0 => b'a',
+                1 => b'b',
+                2 => 0x80,
+                3 => 0xFF,
+                _ => b'.',
+            };
+        }
+        for dist in 0..=64 {
+            let pairs = [
+                RarePair { o1: 0, o2: dist, b1: b'a', b2: if dist == 0 { b'a' } else { b'b' } },
+                RarePair { o1: dist, o2: 0, b1: 0xFF, b2: if dist == 0 { 0xFF } else { 0x80 } },
+                RarePair { o1: 3, o2: 3 + dist, b1: b'a', b2: b'b' },
+            ];
+            for pair in pairs {
+                let omax = pair.o1.max(pair.o2);
+                for align in 0..16 {
+                    let hay = &backing[align..align + omax + 32];
+                    for pos in [0, 1, 7, 15, 16] {
+                        assert_eq!(
+                            pair.candidate_mask_16(hay, pos),
+                            scalar_candidate_mask_16(pair, hay, pos),
+                            "dist={dist} pair={pair:?} align={align} pos={pos}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Verifies [`RarePair::candidate_mask_16`] rejects out-of-bounds reads.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    #[should_panic(expected = "16-lane rare-pair candidate mask out of bounds")]
+    fn rare_pair_candidate_mask_16_panics_out_of_bounds() {
+        let pair = RarePair { o1: 0, o2: 4, b1: b'a', b2: b'b' };
+        let hay = [b'a'; 19];
+        let _ = pair.candidate_mask_16(&hay, 0);
+    }
+
+    /// Regression test covering short tails (`< 16` bytes), 16-byte SIMD block
+    /// boundary-crossing matches, and dictionary entry boundary-crossing
+    /// rejection in [`LiteralMatch::next_contiguous_hit`] and
+    /// [`LiteralMatch::judge_varbin_contains_contiguous`].
+    #[test]
+    fn next_contiguous_hit_handles_short_tails_and_boundary_matches() {
+        for needle in [b"g".as_slice(), b"aa".as_slice(), b"google".as_slice()] {
+            for len in 0..=36 {
+                let absent = vec![b'.'; len];
+                let (mut from, mut pair, mut counts, mut counted, mut rejected) =
+                    (0_usize, RarePair::new(needle), [0_u64; 256], 0_usize, 0_u64);
+                assert_eq!(
+                    LiteralMatch::next_contiguous_hit(
+                        needle,
+                        &absent,
+                        &mut from,
+                        &mut pair,
+                        (&mut counts, &mut counted, &mut rejected),
+                    ),
+                    None,
+                    "absent needle={needle:?} len={len}"
+                );
+                if len >= needle.len() {
+                    for hit_pos in 0..=len - needle.len() {
+                        let mut hay = vec![b'.'; len];
+                        hay[hit_pos..hit_pos + needle.len()].copy_from_slice(needle);
+                        let (mut from, mut pair, mut counts, mut counted, mut rejected) =
+                            (0_usize, RarePair::new(needle), [0_u64; 256], 0_usize, 0_u64);
+                        assert_eq!(
+                            LiteralMatch::next_contiguous_hit(
+                                needle,
+                                &hay,
+                                &mut from,
+                                &mut pair,
+                                (&mut counts, &mut counted, &mut rejected),
+                            ),
+                            Some(hit_pos),
+                            "needle={needle:?} len={len} hit_pos={hit_pos}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Dictionary entry boundary-crossing decoy followed by a real hit
+        // inside the same 16-byte SIMD window.
+        let entries: [&[u8]; 5] = [b"xxgoo", b"gle_google", b"goo", b"gle", b"end"];
+        let mut bytes = Vec::new();
+        let mut offsets = vec![0_u32];
+        for e in entries {
+            bytes.extend_from_slice(e);
+            offsets.push(u32::try_from(bytes.len()).expect("test offsets fit u32"));
+        }
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let res = MemoryConsumer::new("row_filter_boundary_test").register(&pool);
+        let matcher = LiteralMatch::new(LiteralShape::Contains, "google", false);
+        let words = matcher
+            .judge_varbin_contains_contiguous(
+                b"google",
+                &offsets,
+                &bytes,
+                &Mask::new_true(entries.len()),
+                &res,
+            )
+            .expect("contiguous scan succeeds");
+        assert_eq!(words, vec![0b00010_u64], "only entry 1 matches; cross-entry decoys rejected");
+        drop(res);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Regression test on [`LiteralMatch::next_contiguous_hit`] covering false
+    /// rare-pair candidate rejections across SIMD blocks (including a false
+    /// candidate and a true hit in the same 16-lane block) and adaptive
+    /// rare-pair histogram recounting on a skewed payload.
+    #[test]
+    fn next_contiguous_hit_handles_rejected_candidates_and_recount() {
+        let needle = b"zxaeb";
+        // Block 0 (0..16): 2 false candidates ("zx___" at 0 and 5).
+        // Block 1 (16..32): 1 false candidate at 16, true hit at 21.
+        // Total length 36 keeps remaining small enough that recount does not fire.
+        let hay = b"zx___zx_________zx___zxaeb__________";
+        let true_pos = 21;
+        let rej_before = ROW_FILTER_RARE_PAIR_REJECTED.load(AtomicOrdering::Relaxed);
+        let rc_before = ROW_FILTER_RARE_PAIR_RECOUNTS.load(AtomicOrdering::Relaxed);
+        let (mut from, mut pair, mut counts, mut counted, mut rejected) =
+            (0_usize, RarePair::new(needle), [0_u64; 256], 0_usize, 0_u64);
+        assert_eq!(
+            LiteralMatch::next_contiguous_hit(
+                needle,
+                hay,
+                &mut from,
+                &mut pair,
+                (&mut counts, &mut counted, &mut rejected),
+            ),
+            Some(true_pos)
+        );
+        assert_eq!(rejected, 3, "all 3 false rare-pair candidates must be counted");
+        assert_eq!(
+            ROW_FILTER_RARE_PAIR_REJECTED.load(AtomicOrdering::Relaxed) - rej_before,
+            3
+        );
+        assert_eq!(ROW_FILTER_RARE_PAIR_RECOUNTS.load(AtomicOrdering::Relaxed), rc_before);
+
+        let mut skewed = Vec::with_capacity(64 * 1024);
+        for _ in 0..8_000 {
+            skewed.extend_from_slice(b"zx___");
+        }
+        let skewed_hit = skewed.len();
+        skewed.extend_from_slice(b"zxaeb---tail");
+        let initial_pair = RarePair::new(needle).expect("len >= 2");
+        assert_eq!((initial_pair.b1, initial_pair.b2), (b'z', b'x'));
+        let rc0 = ROW_FILTER_RARE_PAIR_RECOUNTS.load(AtomicOrdering::Relaxed);
+        let sw0 = ROW_FILTER_RARE_PAIR_PAIR_SWITCHES.load(AtomicOrdering::Relaxed);
+        let (mut from, mut pair, mut counts, mut counted, mut rejected) =
+            (0_usize, Some(initial_pair), [0_u64; 256], 0_usize, 0_u64);
+        assert_eq!(
+            LiteralMatch::next_contiguous_hit(
+                needle,
+                &skewed,
+                &mut from,
+                &mut pair,
+                (&mut counts, &mut counted, &mut rejected),
+            ),
+            Some(skewed_hit)
+        );
+        assert!(ROW_FILTER_RARE_PAIR_RECOUNTS.load(AtomicOrdering::Relaxed) > rc0);
+        assert!(ROW_FILTER_RARE_PAIR_PAIR_SWITCHES.load(AtomicOrdering::Relaxed) > sw0);
+        assert_ne!(pair, Some(initial_pair), "recount must switch away from ('z', 'x')");
+        assert!(counted > 0);
+        from = skewed_hit + 1;
+        assert_eq!(
+            LiteralMatch::next_contiguous_hit(
+                needle,
+                &skewed,
+                &mut from,
+                &mut pair,
+                (&mut counts, &mut counted, &mut rejected),
+            ),
+            None
+        );
     }
 }

@@ -18,7 +18,13 @@ import {
   keyState,
   MAX_KEY_LIFETIME_DAYS,
 } from '@spa/lib/account';
-import { getBrowserSessions, getCurrentUserProfile } from '@spa/lib/http';
+import {
+  getBrowserSessions,
+  getCurrentUserProfile,
+  getLoginMethods,
+  listPrincipalCredentials,
+  postPasswordLogin,
+} from '@spa/lib/http';
 import { fetchSignupProof, PROBLEMS, refusal } from '@spa/lib/onboarding';
 import {
   fallbackProblem,
@@ -33,7 +39,7 @@ import {
   revokeViewerCredential,
   sessionListQueryOptions,
 } from '@spa/lib/queries';
-import { createSessionQueryClient } from '@spa/lib/query';
+import { createSessionQueryClient, shouldRetryRead } from '@spa/lib/query';
 import { isValidTenantKey, tenantKeyOf } from '@spa/lib/tenant';
 import { safeNextPath } from '@spa/lib/tenant-navigation';
 
@@ -233,6 +239,37 @@ test('http boundary surfaces network failure, cancellation, malformed 2xx, and s
     kind: 'malformed',
     serverProblem: null,
   });
+
+  // Malformed consumed collections (`signup_providers: "google"`, `permission_ceiling: "cards:read"`)
+  // and missing session `credential` fail at the HTTP decode boundary as non-retryable malformed errors.
+  fetchMock.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({ password: true, providers: [], signup_providers: 'google' }),
+      { status: 200 },
+    ),
+  );
+  const badMethodsErr = await getLoginMethods({}).catch((e: unknown) => e);
+  expect(badMethodsErr).toBeInstanceOf(SpaHttpError);
+  expect(badMethodsErr).toMatchObject({ kind: 'malformed', serverProblem: null });
+  expect(shouldRetryRead(0, badMethodsErr)).toBe(false);
+
+  fetchMock.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({ credentials: [{ id: 'c1', permission_ceiling: 'cards:read' }] }),
+      { status: 200 },
+    ),
+  );
+  const badCredsErr = await listPrincipalCredentials('acme', 'p1', { limit: 50 }).catch((e: unknown) => e);
+  expect(badCredsErr).toBeInstanceOf(SpaHttpError);
+  expect(badCredsErr).toMatchObject({ kind: 'malformed', serverProblem: null });
+  expect(shouldRetryRead(0, badCredsErr)).toBe(false);
+
+  fetchMock.mockResolvedValueOnce(
+    new Response(JSON.stringify({ tenant: 'acme', principal_id: 'p1' }), { status: 200 }),
+  );
+  await expect(
+    postPasswordLogin({ tenant: 'acme', username: 'alice', password: 'pw' }),
+  ).rejects.toMatchObject({ kind: 'malformed', serverProblem: null });
 
   // Onboarding refusal preserves actual server HTTP status and code instead of fabricating replacements.
   const methodRefusal = new SpaHttpError(

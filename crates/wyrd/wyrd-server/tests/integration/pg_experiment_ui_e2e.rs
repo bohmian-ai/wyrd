@@ -962,7 +962,7 @@ async fn experiment_ui_journey() {
         })
         .expect("weights/model.bin file row");
 
-    // Text preview returns exact uploaded content.
+    // Text preview deserializes cleanly with exact uploaded text and zero limitations.
     let preview_resp = http
         .post(format!("{server}/v1/tenants/exp-alpha/cards/preview"))
         .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
@@ -975,11 +975,28 @@ async fn experiment_ui_journey() {
         .await
         .expect("readme preview");
     assert_eq!(preview_resp.status(), reqwest::StatusCode::OK);
-    let preview_json: Value = preview_resp.json().await.expect("preview json");
+    let preview: wyrd_spec::registry::CardFilePreview =
+        preview_resp.json().await.expect("CardFilePreview json");
     assert!(
-        preview_json.to_string().contains("trial-alpha"),
-        "preview must return actual readme content: {preview_json}"
+        preview.limitations.is_empty(),
+        "readme text preview must have zero limitations: {preview:?}"
     );
+    match preview.content {
+        Some(wyrd_spec::registry::OpenedContent::Text(opened)) => {
+            let rendered = opened
+                .units
+                .iter()
+                .map(|u| u.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                rendered.trim_end_matches('\n'),
+                README_TEXT.trim_end_matches('\n'),
+                "readme text preview must match exact seeded bytes"
+            );
+        }
+        other => panic!("expected OpenedContent::Text for readme, got {other:?}"),
+    }
 
     // Binary download returns exact uploaded bytes with nosniff.
     let dl_init = http
@@ -1019,7 +1036,8 @@ async fn experiment_ui_journey() {
     let downloaded_bytes = dl_bytes_resp.bytes().await.expect("download bytes");
     assert_eq!(downloaded_bytes.as_ref(), UNSUPPORTED_BINARY);
 
-    // Native Bifrost output tables distinguish populated vs empty tables via real SQL reads.
+    // Native Bifrost output tables compare exact seeded `(label, score)` rows for
+    // the populated table and confirm zero rows for the empty table.
     let admin_a_client = sdk_client(
         &srv,
         &secrecy::SecretString::from(
@@ -1037,7 +1055,7 @@ async fn experiment_ui_journey() {
     .expect("bifrost A connects");
     let mut pop_stream = bifrost_a
         .query(&wyrd_spec::vala::api::BifrostQueryRequest {
-            sql: format!("SELECT COUNT(*) AS n FROM {populated_table}"),
+            sql: format!("SELECT label, score FROM {populated_table} ORDER BY label ASC"),
             params: Vec::new(),
             deadline_ms: Some(30_000),
             profile: false,
@@ -1045,22 +1063,48 @@ async fn experiment_ui_journey() {
         })
         .await
         .expect("populated native table query succeeds");
-    let pop_batch = pop_stream
-        .next_batch()
-        .await
-        .expect("pop batch")
-        .expect("pop row");
-    let pop_count = pop_batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow::array::Int64Array>()
-        .expect("int64 count")
-        .value(0);
-    assert!(pop_count > 0, "populated native output table has rows");
+    let mut pop_rows = Vec::new();
+    while let Some(batch) = pop_stream.next_batch().await.expect("pop batch") {
+        let labels = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("label col");
+        let scores = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("score col");
+        for idx in 0..batch.num_rows() {
+            pop_rows.push((labels.value(idx).to_owned(), scores.value(idx)));
+        }
+    }
+    let expected_pop_rows: Vec<(String, f64)> = (0..6)
+        .map(|i| {
+            (
+                format!("alpha-{i:04}"),
+                0.5 + 0.05 * f64::from(u32::try_from(i).unwrap_or(0)),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pop_rows.len(),
+        expected_pop_rows.len(),
+        "populated native table row count: {pop_rows:?}"
+    );
+    for ((got_label, got_score), (want_label, want_score)) in
+        pop_rows.iter().zip(expected_pop_rows.iter())
+    {
+        assert_eq!(got_label, want_label);
+        assert!(
+            (got_score - want_score).abs() < 1e-9,
+            "score mismatch for {got_label}: got {got_score}, want {want_score}"
+        );
+    }
 
     let mut empty_stream = bifrost_a
         .query(&wyrd_spec::vala::api::BifrostQueryRequest {
-            sql: format!("SELECT COUNT(*) AS n FROM {empty_table}"),
+            sql: format!("SELECT label, score FROM {empty_table}"),
             params: Vec::new(),
             deadline_ms: Some(30_000),
             profile: false,
@@ -1068,21 +1112,87 @@ async fn experiment_ui_journey() {
         })
         .await
         .expect("empty native table query succeeds");
-    let empty_batch = empty_stream
-        .next_batch()
-        .await
-        .expect("empty batch")
-        .expect("empty row");
-    let empty_count = empty_batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<arrow::array::Int64Array>()
-        .expect("int64 count")
-        .value(0);
-    assert_eq!(empty_count, 0, "empty native output table has 0 rows");
+    let mut empty_rows = 0_usize;
+    while let Some(batch) = empty_stream.next_batch().await.expect("empty batch") {
+        empty_rows += batch.num_rows();
+    }
+    assert_eq!(empty_rows, 0, "empty native output table has 0 rows");
 
-    // 4. Full refusal matrix: same-tenant denied viewer AND cross-tenant reads through BOTH
-    // the foreign workspace path AND the caller's own workspace path.
+    // Fetch Tenant B's own artifact UID so cross-tenant A->B byte/preview refusals
+    // target a genuine stored object in Tenant B.
+    let beta_files_resp = http
+        .get(format!(
+            "{server}/v1/tenants/exp-beta/experiments/runs/{beta_run_id}/files?limit=50"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {admin_b_token}"))
+        .send()
+        .await
+        .expect("tenant B files list");
+    assert_eq!(beta_files_resp.status(), reqwest::StatusCode::OK);
+    let beta_files_json: Value = beta_files_resp.json().await.expect("beta files json");
+    let (beta_artifact_uid, beta_rel_path) = beta_files_json["items"]
+        .as_array()
+        .expect("beta files items")
+        .iter()
+        .find(|row| row["path"] == "secrets/beta-note.txt")
+        .map(|row| {
+            (
+                row["artifact"]["uid"]
+                    .as_str()
+                    .expect("beta artifact.uid")
+                    .to_owned(),
+                row["relative_path"]
+                    .as_str()
+                    .expect("beta relative_path")
+                    .to_owned(),
+            )
+        })
+        .expect("beta secrets/beta-note.txt file row");
+
+    // 4. Full refusal matrix with exact failure classifications and zero content disclosure:
+    // same-tenant denied viewer AND bidirectional cross-tenant A<->B across Runs, files,
+    // artifact previews, downloads, and native Bifrost tables.
+    let assert_no_alpha_disclosure = |label: &str, body: &str| {
+        assert!(
+            !body.contains("trial-alpha"),
+            "{label} leaked trial-alpha: {body}"
+        );
+        assert!(
+            !body.contains("verified real storage bytes"),
+            "{label} leaked readme content: {body}"
+        );
+    };
+    let assert_no_beta_disclosure = |label: &str, body: &str| {
+        assert!(
+            !body.contains("beta-secret-run"),
+            "{label} leaked beta-secret-run: {body}"
+        );
+        assert!(
+            !body.contains("TENANT_B_CONFIDENTIAL_BYTES"),
+            "{label} leaked tenant B bytes: {body}"
+        );
+    };
+
+    // Denied same-tenant viewer: Run search, Run get, Run files, preview, download init, and Bifrost query.
+    let denied_search = http
+        .post(format!(
+            "{server}/v1/tenants/exp-alpha/experiments/runs/search"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {denied_a_token}"))
+        .json(&wyrd_spec::experiment::RunQuery::default())
+        .send()
+        .await
+        .expect("denied same-tenant run search");
+    assert_eq!(denied_search.status(), reqwest::StatusCode::FORBIDDEN);
+    let denied_search_text = denied_search.text().await.expect("denied search text");
+    assert_no_alpha_disclosure("denied run search", &denied_search_text);
+    let denied_search_json: Value =
+        serde_json::from_str(&denied_search_text).expect("problem json");
+    assert_eq!(
+        denied_search_json["code"],
+        json!("WYRD_PERMISSION_403_DENIED_RBAC")
+    );
+
     for denied_path in [
         format!("/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"),
         format!("/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}/files?limit=50"),
@@ -1098,19 +1208,44 @@ async fn experiment_ui_journey() {
             reqwest::StatusCode::FORBIDDEN,
             "{denied_path}"
         );
+        let text = resp.text().await.expect("denied text");
+        assert_no_alpha_disclosure(&denied_path, &text);
+        let problem: Value = serde_json::from_str(&text).expect("problem json");
+        assert_eq!(problem["code"], json!("WYRD_PERMISSION_403_DENIED_RBAC"));
     }
-    let denied_preview = http
-        .post(format!("{server}/v1/tenants/exp-alpha/cards/preview"))
-        .header("x-wyrd-access-token", format!("Bearer {denied_a_token}"))
-        .json(&json!({
-            "card_uid": alpha_artifact_uid,
-            "relative_path": alpha_rel_path,
-            "selection": { "text": {} },
-        }))
-        .send()
-        .await
-        .expect("denied preview");
-    assert_eq!(denied_preview.status(), reqwest::StatusCode::FORBIDDEN);
+    for (label, endpoint, body) in [
+        (
+            "denied preview",
+            "cards/preview",
+            json!({
+                "card_uid": alpha_artifact_uid,
+                "relative_path": alpha_rel_path,
+                "selection": { "text": {} },
+            }),
+        ),
+        (
+            "denied download init",
+            "cards/download/init",
+            json!({
+                "card_uid": binary_artifact_uid,
+                "relative_path": binary_rel_path,
+            }),
+        ),
+    ] {
+        let resp = http
+            .post(format!("{server}/v1/tenants/exp-alpha/{endpoint}"))
+            .header("x-wyrd-access-token", format!("Bearer {denied_a_token}"))
+            .json(&body)
+            .send()
+            .await
+            .expect(label);
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN, "{label}");
+        let text = resp.text().await.expect("denied text");
+        assert_no_alpha_disclosure(label, &text);
+        let problem: Value = serde_json::from_str(&text).expect("problem json");
+        assert_eq!(problem["code"], json!("WYRD_PERMISSION_403_DENIED_RBAC"));
+    }
+
     let denied_a_client = sdk_client(
         &srv,
         &secrecy::SecretString::from(
@@ -1126,37 +1261,49 @@ async fn experiment_ui_journey() {
     )
     .await
     .expect("denied bifrost connects");
-    assert!(
-        bifrost_denied
-            .query(&wyrd_spec::vala::api::BifrostQueryRequest {
-                sql: format!("SELECT COUNT(*) FROM {populated_table}"),
-                params: Vec::new(),
-                deadline_ms: Some(30_000),
-                profile: false,
-                row_limit: None,
-            })
-            .await
-            .is_err(),
-        "denied same-tenant viewer must not query native output table"
-    );
+    let denied_sql_err = bifrost_denied
+        .query(&wyrd_spec::vala::api::BifrostQueryRequest {
+            sql: format!("SELECT label, score FROM {populated_table}"),
+            params: Vec::new(),
+            deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
+        })
+        .await
+        .err()
+        .expect("denied same-tenant viewer must not query native output table");
+    match &denied_sql_err {
+        wyrd_client::bifrost::BifrostClientError::Transport(transport) => {
+            assert_eq!(
+                transport.code(),
+                "WYRD_PERMISSION_403_DENIED_RBAC",
+                "denied viewer native table refusal must be RBAC: {transport:?}"
+            );
+        }
+        other => panic!("expected Transport RBAC error for denied viewer, got {other:?}"),
+    }
 
-    // Cross-tenant A -> B on BOTH foreign path (`/v1/tenants/exp-beta/...`) and caller's own path (`/v1/tenants/exp-alpha/...`).
-    for (label, path) in [
+    // Cross-tenant A -> B across Runs, files, preview, download init, and native table.
+    for (label, path, expected_status) in [
         (
             "A->B foreign path run",
             format!("/v1/tenants/exp-beta/experiments/runs/{beta_run_id}"),
+            reqwest::StatusCode::NOT_FOUND,
         ),
         (
             "A->B foreign path files",
             format!("/v1/tenants/exp-beta/experiments/runs/{beta_run_id}/files"),
+            reqwest::StatusCode::NOT_FOUND,
         ),
         (
             "A->B own path foreign run",
             format!("/v1/tenants/exp-alpha/experiments/runs/{beta_run_id}"),
+            reqwest::StatusCode::NOT_FOUND,
         ),
         (
             "A->B own path foreign files",
             format!("/v1/tenants/exp-alpha/experiments/runs/{beta_run_id}/files"),
+            reqwest::StatusCode::NOT_FOUND,
         ),
     ] {
         let resp = http
@@ -1165,48 +1312,100 @@ async fn experiment_ui_journey() {
             .send()
             .await
             .expect(label);
-        assert!(
-            matches!(
-                resp.status(),
-                reqwest::StatusCode::UNAUTHORIZED
-                    | reqwest::StatusCode::FORBIDDEN
-                    | reqwest::StatusCode::NOT_FOUND
-            ),
-            "{label}: {}",
-            resp.status()
-        );
+        assert_eq!(resp.status(), expected_status, "{label}");
+        assert_no_beta_disclosure(label, &resp.text().await.expect("resp text"));
     }
-    assert!(
-        bifrost_a
-            .query(&wyrd_spec::vala::api::BifrostQueryRequest {
-                sql: format!("SELECT COUNT(*) FROM {beta_table}"),
-                params: Vec::new(),
-                deadline_ms: Some(30_000),
-                profile: false,
-                row_limit: None,
+    for (label, tenant_path, endpoint, expected_status) in [
+        (
+            "A->B own path foreign preview",
+            "exp-alpha",
+            "cards/preview",
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+        (
+            "A->B own path foreign download",
+            "exp-alpha",
+            "cards/download/init",
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+        (
+            "A->B foreign path preview",
+            "exp-beta",
+            "cards/preview",
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+        (
+            "A->B foreign path download",
+            "exp-beta",
+            "cards/download/init",
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let body = if endpoint == "cards/preview" {
+            json!({
+                "card_uid": beta_artifact_uid,
+                "relative_path": beta_rel_path,
+                "selection": { "text": {} },
             })
+        } else {
+            json!({
+                "card_uid": beta_artifact_uid,
+                "relative_path": beta_rel_path,
+            })
+        };
+        let resp = http
+            .post(format!("{server}/v1/tenants/{tenant_path}/{endpoint}"))
+            .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+            .json(&body)
+            .send()
             .await
-            .is_err(),
-        "tenant A must not query tenant B's native table"
-    );
+            .expect(label);
+        assert_eq!(resp.status(), expected_status, "{label}");
+        assert_no_beta_disclosure(label, &resp.text().await.expect("resp text"));
+    }
+    let a_to_b_sql_err = bifrost_a
+        .query(&wyrd_spec::vala::api::BifrostQueryRequest {
+            sql: format!("SELECT label, score FROM {beta_table}"),
+            params: Vec::new(),
+            deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
+        })
+        .await
+        .err()
+        .expect("tenant A must not query tenant B's native table");
+    match &a_to_b_sql_err {
+        wyrd_client::bifrost::BifrostClientError::Transport(transport) => {
+            assert!(
+                matches!(transport.status(), 400 | 403 | 404),
+                "A->B native table refusal must be client/auth/not-found problem, got: {transport:?}"
+            );
+            assert_no_beta_disclosure("A->B native table", &transport.to_string());
+        }
+        other => panic!("expected Transport refusal for A->B native table, got {other:?}"),
+    }
 
-    // Cross-tenant B -> A on BOTH foreign path and caller's own path.
-    for (label, path) in [
+    // Cross-tenant B -> A across Runs, files, preview, download init, and native table.
+    for (label, path, expected_status) in [
         (
             "B->A foreign path run",
             format!("/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"),
+            reqwest::StatusCode::NOT_FOUND,
         ),
         (
             "B->A foreign path files",
             format!("/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}/files"),
+            reqwest::StatusCode::NOT_FOUND,
         ),
         (
             "B->A own path foreign run",
             format!("/v1/tenants/exp-beta/experiments/runs/{alpha_run_id}"),
+            reqwest::StatusCode::NOT_FOUND,
         ),
         (
             "B->A own path foreign files",
             format!("/v1/tenants/exp-beta/experiments/runs/{alpha_run_id}/files"),
+            reqwest::StatusCode::NOT_FOUND,
         ),
     ] {
         let resp = http
@@ -1215,29 +1414,93 @@ async fn experiment_ui_journey() {
             .send()
             .await
             .expect(label);
-        assert!(
-            matches!(
-                resp.status(),
-                reqwest::StatusCode::UNAUTHORIZED
-                    | reqwest::StatusCode::FORBIDDEN
-                    | reqwest::StatusCode::NOT_FOUND
-            ),
-            "{label}: {}",
-            resp.status()
-        );
+        assert_eq!(resp.status(), expected_status, "{label}");
+        assert_no_alpha_disclosure(label, &resp.text().await.expect("resp text"));
     }
-    let cross_b_preview_own = http
-        .post(format!("{server}/v1/tenants/exp-beta/cards/preview"))
-        .header("x-wyrd-access-token", format!("Bearer {admin_b_token}"))
-        .json(&json!({
-            "card_uid": alpha_artifact_uid,
-            "relative_path": alpha_rel_path,
-            "selection": { "text": {} },
-        }))
-        .send()
+    for (label, tenant_path, endpoint, expected_status) in [
+        (
+            "B->A own path foreign preview",
+            "exp-beta",
+            "cards/preview",
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+        (
+            "B->A own path foreign download",
+            "exp-beta",
+            "cards/download/init",
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+        (
+            "B->A foreign path preview",
+            "exp-alpha",
+            "cards/preview",
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+        (
+            "B->A foreign path download",
+            "exp-alpha",
+            "cards/download/init",
+            reqwest::StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let body = if endpoint == "cards/preview" {
+            json!({
+                "card_uid": alpha_artifact_uid,
+                "relative_path": alpha_rel_path,
+                "selection": { "text": {} },
+            })
+        } else {
+            json!({
+                "card_uid": binary_artifact_uid,
+                "relative_path": binary_rel_path,
+            })
+        };
+        let resp = http
+            .post(format!("{server}/v1/tenants/{tenant_path}/{endpoint}"))
+            .header("x-wyrd-access-token", format!("Bearer {admin_b_token}"))
+            .json(&body)
+            .send()
+            .await
+            .expect(label);
+        assert_eq!(resp.status(), expected_status, "{label}");
+        assert_no_alpha_disclosure(label, &resp.text().await.expect("resp text"));
+    }
+    let admin_b_client = sdk_client(
+        &srv,
+        &secrecy::SecretString::from(
+            fixture_b["adminKey"]
+                .as_str()
+                .expect("tenant B adminKey")
+                .to_owned(),
+        ),
+    );
+    let bifrost_b = wyrd_client::bifrost::Bifrost::connect_with(
+        &admin_b_client,
+        wyrd_client::bifrost::BifrostOptions::default(),
+    )
+    .await
+    .expect("bifrost B connects");
+    let b_to_a_sql_err = bifrost_b
+        .query(&wyrd_spec::vala::api::BifrostQueryRequest {
+            sql: format!("SELECT label, score FROM {populated_table}"),
+            params: Vec::new(),
+            deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
+        })
         .await
-        .expect("B->A own path foreign card preview");
-    assert_eq!(cross_b_preview_own.status(), reqwest::StatusCode::NOT_FOUND);
+        .err()
+        .expect("tenant B must not query tenant A's native table");
+    match &b_to_a_sql_err {
+        wyrd_client::bifrost::BifrostClientError::Transport(transport) => {
+            assert!(
+                matches!(transport.status(), 400 | 403 | 404),
+                "B->A native table refusal must be client/auth/not-found problem, got: {transport:?}"
+            );
+            assert_no_alpha_disclosure("B->A native table", &transport.to_string());
+        }
+        other => panic!("expected Transport refusal for B->A native table, got {other:?}"),
+    }
 
     srv.shutdown().await.expect("server shuts down");
 }

@@ -228,7 +228,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   if (!validTenant) {
     return (
       <Entry heading="Workspace not found">
-        <Notice tone="warn" title="Invalid workspace key" detail="Check the workspace URL and try again." code="WYRD_SPEC_404_NOT_FOUND" />
+        <Notice tone="warn" title="Invalid workspace key" detail="Check the workspace URL and try again." />
       </Entry>
     );
   }

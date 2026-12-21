@@ -460,10 +460,17 @@ test('production SSO crosses replicas', async () => {
     await realPage.waitForURL(`${journey.origin}/t/${sso}`);
 
     // Read Account on replica 0 using the session minted on replica 1.
+    // Capture Chromium's actual session cookie value (distinct from DirectBrowser's `session`)
+    // and assert the rendered DOM never discloses Chromium's own session secret.
     activeReplica = 0;
     await realPage.goto(`${journey.origin}/t/${sso}/settings/account`);
     await expect.poll(() => realPage.getByTestId('profile').textContent()).toContain('Single sign-on');
-    expect(await realPage.content()).not.toContain(session);
+    const chromiumCookie = (await realCtx.cookies(journey.origin)).find((c) => c.name === sessionCookie(sso))?.value;
+    expect(chromiumCookie, 'Chromium must hold its own SSO session cookie').toBeTruthy();
+    expect(chromiumCookie).not.toBe(session);
+    const renderedHtml = await realPage.content();
+    expect(renderedHtml).not.toContain(chromiumCookie!);
+    expect(renderedHtml).not.toContain(session);
 
     // Sign out via the UI on replica 1 and verify session ended across replicas.
     activeReplica = 1;
@@ -637,27 +644,37 @@ test('production multi-provider tenant switch', async () => {
     await submitProviderFormInBrowser(switchPage, journey.users.dex);
     await switchPage.waitForURL(`${journey.origin}/t/${second}`);
 
-    // Open Keycloak Account on replica 1 and switch to Dex workspace on replica 0.
+    expect(routedReplicaLog.some((e) => e.replica === 0 && e.path.startsWith('/auth/callback?'))).toBe(true);
+    expect(routedReplicaLog.some((e) => e.replica === 1 && e.path.startsWith('/auth/callback?'))).toBe(true);
+
+    // Open Keycloak Account on replica 1, then delimit the log right before switching to Dex on replica 0.
     activeReplica = 1;
     await switchPage.goto(`${journey.origin}/t/${keycloak}/settings/account`);
     const kcSessionSection = switchPage.getByRole('region', { name: 'Session' });
     await expect.poll(() => kcSessionSection.textContent()).toContain('You are signed in to 2 workspaces.');
+    routedReplicaLog.length = 0;
     activeReplica = 0;
     await kcSessionSection.locator('button:not([aria-current="true"])').filter({ hasNotText: 'Sign out' }).first().click();
     await expect.poll(() => new URL(switchPage.url()).pathname).toBe(`/t/${second}`);
+    expect(
+      routedReplicaLog.some((e) => e.replica === 0 && e.path === `/auth/browser/session?tenant=${second}`),
+      'Keycloak -> Dex switch must resolve Dex session on replica 0',
+    ).toBe(true);
+    await expect.poll(() => switchPage.getByRole('button', { name: /^Signed in as / }).textContent()).toBeTruthy();
 
-    // Open Dex Account on replica 0 and switch back to Keycloak workspace on replica 1.
+    // Open Dex Account on replica 0, then delimit the log right before switching back to Keycloak on replica 1.
     await switchPage.goto(`${journey.origin}/t/${second}/settings/account`);
     const dexSessionSection = switchPage.getByRole('region', { name: 'Session' });
     await expect.poll(() => dexSessionSection.textContent()).toContain('You are signed in to 2 workspaces.');
+    routedReplicaLog.length = 0;
     activeReplica = 1;
     await dexSessionSection.locator('button:not([aria-current="true"])').filter({ hasNotText: 'Sign out' }).first().click();
     await expect.poll(() => new URL(switchPage.url()).pathname).toBe(`/t/${keycloak}`);
-
-    expect(routedReplicaLog.some((e) => e.replica === 0 && e.path.startsWith('/auth/callback?'))).toBe(true);
-    expect(routedReplicaLog.some((e) => e.replica === 1 && e.path.startsWith('/auth/callback?'))).toBe(true);
-    expect(routedReplicaLog.some((e) => e.replica === 0 && e.path === `/auth/browser/session?tenant=${second}`)).toBe(true);
-    expect(routedReplicaLog.some((e) => e.replica === 1 && e.path === `/auth/browser/session?tenant=${keycloak}`)).toBe(true);
+    expect(
+      routedReplicaLog.some((e) => e.replica === 1 && e.path === `/auth/browser/session?tenant=${keycloak}`),
+      'Dex -> Keycloak switch must resolve Keycloak session on replica 1',
+    ).toBe(true);
+    await expect.poll(() => switchPage.getByRole('button', { name: /^Signed in as / }).textContent()).toBeTruthy();
   } finally {
     await switchCtx.close();
   }

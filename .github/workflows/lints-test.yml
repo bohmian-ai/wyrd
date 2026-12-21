@@ -379,6 +379,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          docker-images: "false"
+          cache-key: image-rocky-amd64
+          save-cache: "true"
+
+      - name: Install system deps
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev pkg-config lld
+
       - uses: actions/download-artifact@v8
         with:
           name: ci-wyrd-server-rocky
@@ -397,7 +406,7 @@ jobs:
 
   ci-complete:
     name: ci complete
-    needs: [changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image, image-rocky]
+    needs: [changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image, build-rocky-bundle, image-rocky]
     # Not always(): a superseded run must stop here, or the next push's run
     # waits for this job before the concurrency group lets it start.
     if: ${{ !cancelled() }}
@@ -419,4 +428,5 @@ jobs:
           "${{ needs.docs.result }}"
           "${{ needs.ui.result }}"
           "${{ needs.image.result }}"
+          "${{ needs.build-rocky-bundle.result }}"
           "${{ needs.image-rocky.result }}"

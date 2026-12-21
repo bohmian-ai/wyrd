@@ -78,13 +78,44 @@ start_app() {
   fail "app never became ready: $(tls_curl -sS "$http/readyz" 2>&1)"
 }
 
-# Verify the running single-process container runs only wyrd-server and does
-# not open retired BFF/internal-gRPC ports (3000, 50053).
+# Verify the running container runs exactly one `wyrd-server` server process
+# (never deduplicated across PIDs; only Monty pool child workers invoked with
+# the exact `subprocess` argument and parented by that server PID are allowed)
+# and does not open retired BFF/internal-gRPC ports (3000, 50053).
 # Note: 127.0.0.1:8081 is wyrd-server's own default loopback metrics listener (http port + 1).
 verify_container_runtime() {
-  local procs
-  procs="$(docker top "$app" -o pid,comm | awk 'NR>1 {print $2}' | sort -u)"
-  [[ "$procs" == "wyrd-server" ]] || fail "unexpected running processes in $app: $procs"
+  local top_out
+  top_out="$(docker top "$app" -o pid,ppid,comm,args)"
+  python3 - "$app" "$top_out" <<'PY' || fail "unexpected process topology in $app"
+import sys
+
+app = sys.argv[1]
+lines = [line.strip() for line in sys.argv[2].splitlines() if line.strip()]
+if len(lines) < 2:
+    raise SystemExit(f"{app}: no processes reported by docker top")
+
+servers = []
+workers = []
+for line in lines[1:]:
+    parts = line.split(None, 3)
+    if len(parts) < 4:
+        raise SystemExit(f"{app}: malformed docker top row: {line!r}")
+    pid, ppid, comm, args = parts
+    if comm != "wyrd-server":
+        raise SystemExit(f"{app}: unexpected non-wyrd-server process: {line}")
+    argv = args.split()
+    if len(argv) == 2 and argv[1] == "subprocess":
+        workers.append((pid, ppid, line))
+    else:
+        servers.append((pid, ppid, line))
+
+if len(servers) != 1:
+    raise SystemExit(f"{app}: expected exactly 1 wyrd-server server process, found {len(servers)}: {servers}")
+server_pid = servers[0][0]
+for pid, ppid, line in workers:
+    if ppid != server_pid:
+        raise SystemExit(f"{app}: Monty worker {pid} not parented by server {server_pid}: {line}")
+PY
   docker run --rm --network "container:$app" --entrypoint /bin/bash "$image" -c '
     set -euo pipefail
     for port in 3000 50053; do
@@ -201,8 +232,10 @@ else
   lane_owned_image=1
 fi
 
-# Verify no Node, NGINX, retired UI directory, or native .node addon is present in the official product image.
-docker run --rm --entrypoint /bin/sh "$image" -c '
+# Verify no Node, NGINX, retired UI directory, or native .node addon exists
+# anywhere in the delivered image root filesystem (unlimited depth, fail-closed
+# on scanner errors).
+docker run --rm -u root --entrypoint /bin/sh "$image" -c '
   set -eu
   for cmd in node npm pnpm nginx; do
     if command -v "$cmd" >/dev/null 2>&1; then
@@ -216,9 +249,9 @@ docker run --rm --entrypoint /bin/sh "$image" -c '
       exit 1
     fi
   done
-  found_addons="$(find /app /usr/local /opt /srv -maxdepth 4 \( -name "*.node" -o -name "wyrd-ai-ui" \) 2>/dev/null || true)"
-  if [ -n "$found_addons" ]; then
-    echo "unexpected Node/UI artifact in image: $found_addons" >&2
+  found_artifacts="$(find / -xdev \( \( -type f -o -type l \) \( -name "node" -o -name "npm" -o -name "pnpm" -o -name "nginx" -o -name "*.node" \) -o -name "wyrd-ai-ui" \))"
+  if [ -n "$found_artifacts" ]; then
+    echo "unexpected Node/NGINX/UI artifact in image: $found_artifacts" >&2
     exit 1
   fi
 ' || fail "product image failed retired-runtime filesystem inventory check"

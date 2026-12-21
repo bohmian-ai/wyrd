@@ -3658,7 +3658,23 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::{GrpcConfig, HttpConfig};
 
+    let http_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("http port")
+        .local_addr()
+        .expect("http addr")
+        .port();
+    let grpc_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("grpc port")
+        .local_addr()
+        .expect("grpc addr")
+        .port();
+    let public_origin = format!("http://127.0.0.1:{http_port}");
     let server = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(
+            std::net::SocketAddr::from(([127, 0, 0, 1], http_port)),
+            std::net::SocketAddr::from(([127, 0, 0, 1], grpc_port)),
+        )
+        .with_public_url_for_test(&public_origin)
         .start_bound()
         .await
         .expect("server starts");
@@ -3750,7 +3766,75 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
     let token_b = exchange(admin_b_key).await;
     let token_ungranted = exchange(ungranted_a_key).await;
 
-    // 1. Card text preview succeeds with exact bytes; binary text-preview reports unsupported/refusal.
+    // Mint real authenticated human browser sessions in both tenants so
+    // cross-workspace cookie refusal and Origin-enforced cancellation exercise
+    // authentic browser session cookies rather than synthetic strings or bearer tokens.
+    let human_pw = "transfer-human-passphrase-2026";
+    let create_and_login_human =
+        |tenant_slug: String, admin_token: String, username: String, role: String| {
+            let http = http.clone();
+            let base_url = base_url.clone();
+            async move {
+                let created = http
+                    .post(format!(
+                        "{base_url}/v1/tenants/{tenant_slug}/principals/users"
+                    ))
+                    .header("x-wyrd-access-token", format!("Bearer {admin_token}"))
+                    .header("idempotency-key", uuid::Uuid::now_v7().to_string())
+                    .json(&json!({
+                        "username": username,
+                        "password": human_pw,
+                        "assignments": [{ "role": role, "scope": "all" }],
+                    }))
+                    .send()
+                    .await
+                    .expect("create human user");
+                assert!(
+                    created.status().is_success(),
+                    "create human user in {tenant_slug} failed: {}",
+                    created.status()
+                );
+                let login = http
+                    .post(format!("{base_url}/auth/browser/password/login"))
+                    .header("origin", &base_url)
+                    .json(&json!({
+                        "tenant": tenant_slug,
+                        "username": username,
+                        "password": human_pw,
+                    }))
+                    .send()
+                    .await
+                    .expect("human browser login");
+                assert_eq!(login.status(), StatusCode::OK);
+                let prefix = format!("wyrd_session_{tenant_slug}=");
+                login
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .filter_map(|v| v.split(';').next())
+                    .find(|pair| pair.starts_with(&prefix))
+                    .expect("real browser session cookie")
+                    .to_owned()
+            }
+        };
+    let cookie_a = create_and_login_human(
+        tenant_a.clone(),
+        token_a.clone(),
+        "transfer-admin-a".to_owned(),
+        "admin".to_owned(),
+    )
+    .await;
+    let cookie_b = create_and_login_human(
+        tenant_b.to_owned(),
+        token_b.clone(),
+        "transfer-viewer-b".to_owned(),
+        "viewer".to_owned(),
+    )
+    .await;
+
+    // 1. Card text preview deserializes cleanly with exact text and zero limitations;
+    // binary text-preview returns 200 with null content and explicit non-empty limitations.
     let text_preview = http
         .post(format!("{base_url}/v1/tenants/{tenant_a}/cards/preview"))
         .header("x-wyrd-access-token", format!("Bearer {token_a}"))
@@ -3763,11 +3847,24 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
         .await
         .expect("text preview");
     assert_eq!(text_preview.status(), StatusCode::OK);
-    let preview_body: Value = text_preview.json().await.expect("preview json");
+    let preview: wyrd_spec::registry::CardFilePreview =
+        text_preview.json().await.expect("CardFilePreview json");
     assert!(
-        preview_body.to_string().contains("hello-card-preview"),
-        "{preview_body}"
+        preview.limitations.is_empty(),
+        "UTF-8 text preview should have no limitations: {preview:?}"
     );
+    match preview.content {
+        Some(wyrd_spec::registry::OpenedContent::Text(opened)) => {
+            let rendered = opened
+                .units
+                .iter()
+                .map(|u| u.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(rendered.trim_end_matches('\n'), "hello-card-preview");
+        }
+        other => panic!("expected OpenedContent::Text, got {other:?}"),
+    }
 
     let binary_preview = http
         .post(format!("{base_url}/v1/tenants/{tenant_a}/cards/preview"))
@@ -3780,14 +3877,21 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
         .send()
         .await
         .expect("binary preview");
-    let bp_status = binary_preview.status();
-    let bp_body: Value = binary_preview.json().await.expect("binary preview json");
+    assert_eq!(binary_preview.status(), StatusCode::OK);
+    let bp: wyrd_spec::registry::CardFilePreview = binary_preview
+        .json()
+        .await
+        .expect("binary CardFilePreview json");
     assert!(
-        bp_status == StatusCode::BAD_REQUEST || bp_body["content"].is_null(),
-        "binary preview must refuse or return null content with limitation: {bp_status} {bp_body}"
+        bp.content.is_none(),
+        "binary text preview must return content: null: {bp:?}"
+    );
+    assert!(
+        bp.limitations.iter().any(|l| !l.trim().is_empty()),
+        "binary text preview must explain its limitation: {bp:?}"
     );
 
-    // 2. Card attachment download returns exact bytes with nosniff.
+    // 2. Card attachment download returns exact bytes with nosniff and attachment disposition.
     let dl_init = http
         .post(format!(
             "{base_url}/v1/tenants/{tenant_a}/cards/download/init"
@@ -3833,50 +3937,78 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
     );
     assert_eq!(dl.bytes().await.expect("dl bytes").as_ref(), binary_bytes);
 
-    // 3. Foreign UID is concealed as 404, ungranted principal is refused 403, and wrong-workspace cookie is refused 401.
-    let foreign_uid = http
-        .post(format!("{base_url}/v1/tenants/{tenant_b}/cards/preview"))
-        .header("x-wyrd-access-token", format!("Bearer {token_b}"))
-        .json(&json!({
-            "card_uid": model_uid,
-            "relative_path": "notes.txt",
-            "selection": { "text": {} },
-        }))
-        .send()
-        .await
-        .expect("foreign UID preview");
-    assert_eq!(foreign_uid.status(), StatusCode::NOT_FOUND);
+    // 3. Preview AND attachment download both conceal foreign UID as 404, refuse ungranted
+    // principal with 403 RBAC, and refuse a real other-workspace browser cookie with 401.
+    for (label, endpoint, body) in [
+        (
+            "preview",
+            "cards/preview",
+            json!({
+                "card_uid": model_uid,
+                "relative_path": "notes.txt",
+                "selection": { "text": {} },
+            }),
+        ),
+        (
+            "download/init",
+            "cards/download/init",
+            json!({
+                "card_uid": model_uid,
+                "relative_path": "weights.bin",
+            }),
+        ),
+    ] {
+        let foreign_uid = http
+            .post(format!("{base_url}/v1/tenants/{tenant_b}/{endpoint}"))
+            .header("x-wyrd-access-token", format!("Bearer {token_b}"))
+            .json(&body)
+            .send()
+            .await
+            .expect("foreign UID request");
+        assert_eq!(
+            foreign_uid.status(),
+            StatusCode::NOT_FOUND,
+            "foreign UID {label}"
+        );
 
-    let ungranted_preview = http
-        .post(format!("{base_url}/v1/tenants/{tenant_a}/cards/preview"))
-        .header("x-wyrd-access-token", format!("Bearer {token_ungranted}"))
-        .json(&json!({
-            "card_uid": model_uid,
-            "relative_path": "notes.txt",
-            "selection": { "text": {} },
-        }))
-        .send()
-        .await
-        .expect("ungranted preview");
-    assert_eq!(ungranted_preview.status(), StatusCode::FORBIDDEN);
+        let ungranted = http
+            .post(format!("{base_url}/v1/tenants/{tenant_a}/{endpoint}"))
+            .header("x-wyrd-access-token", format!("Bearer {token_ungranted}"))
+            .json(&body)
+            .send()
+            .await
+            .expect("ungranted request");
+        assert_eq!(
+            ungranted.status(),
+            StatusCode::FORBIDDEN,
+            "ungranted {label}"
+        );
+        let ungranted_body: Value = ungranted.json().await.expect("ungranted json");
+        assert_eq!(
+            ungranted_body["code"],
+            json!("WYRD_PERMISSION_403_DENIED_RBAC"),
+            "ungranted {label}: {ungranted_body}"
+        );
 
-    let wrong_ws_cookie = http
-        .post(format!("{base_url}/v1/tenants/{tenant_a}/cards/preview"))
-        .header("origin", &base_url)
-        .header("cookie", format!("wyrd_session_{tenant_b}=forged-other-ws"))
-        .json(&json!({
-            "card_uid": model_uid,
-            "relative_path": "notes.txt",
-            "selection": { "text": {} },
-        }))
-        .send()
-        .await
-        .expect("wrong workspace cookie preview");
-    assert_eq!(wrong_ws_cookie.status(), StatusCode::UNAUTHORIZED);
+        let wrong_ws = http
+            .post(format!("{base_url}/v1/tenants/{tenant_a}/{endpoint}"))
+            .header("origin", &base_url)
+            .header("cookie", &cookie_b)
+            .json(&body)
+            .send()
+            .await
+            .expect("real wrong-workspace cookie request");
+        assert_eq!(
+            wrong_ws.status(),
+            StatusCode::UNAUTHORIZED,
+            "real wrong-workspace cookie {label}"
+        );
+    }
 
     // 4. Real queued execution cancel enforces Origin BEFORE session resolution
-    // (403 WYRD_AUTH_403_ORIGIN_REFUSED with zero dispatch; execution stays queued)
-    // and dispatches same-origin authorized cancel once to durable `cancelled` state.
+    // using the SAME real authenticated browser session cookie for both Origins:
+    // foreign origin -> 403 WYRD_AUTH_403_ORIGIN_REFUSED (zero dispatch; stays `pending`),
+    // same origin -> authorized once to durable `cancelled` state.
     let verifier_yaml = tmp.path().join("cancel-verifier.yaml");
     std::fs::write(
         &verifier_yaml,
@@ -3915,7 +4047,7 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
             "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}/cancel"
         ))
         .header("origin", "http://evil.test")
-        .header("cookie", format!("wyrd_session_{tenant_a}=never-resolved"))
+        .header("cookie", &cookie_a)
         .send()
         .await
         .expect("foreign cancel");
@@ -3929,7 +4061,7 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
         .get(format!(
             "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}"
         ))
-        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .header("cookie", &cookie_a)
         .send()
         .await
         .expect("execution read after foreign cancel")
@@ -3947,20 +4079,20 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
             "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}/cancel"
         ))
         .header("origin", &base_url)
-        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .header("cookie", &cookie_a)
         .send()
         .await
-        .expect("same-origin cancel");
+        .expect("same-origin browser cookie cancel");
     assert!(
         same_origin_cancel.status().is_success(),
-        "same-origin cancel failed: {}",
+        "same-origin browser cookie cancel failed: {}",
         same_origin_cancel.status()
     );
     let after_cancel: Value = http
         .get(format!(
             "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}"
         ))
-        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .header("cookie", &cookie_a)
         .send()
         .await
         .expect("execution read after cancel")
@@ -3970,7 +4102,7 @@ async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals
     assert_eq!(
         after_cancel["status"],
         json!("cancelled"),
-        "same-origin cancel must durably cancel execution: {after_cancel}"
+        "same-origin browser cookie cancel must durably cancel execution: {after_cancel}"
     );
 
     // 5. Seeded Logs, Metrics, multi-span Traces (span membership), Gateway model

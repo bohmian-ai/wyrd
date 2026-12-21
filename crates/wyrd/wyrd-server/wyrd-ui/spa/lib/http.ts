@@ -140,6 +140,59 @@ function expectObject(value: unknown, status: number): Record<string, unknown> {
   return value;
 }
 
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function isOptionalStringArray(value: unknown): boolean {
+  return value === undefined || value === null || isStringArray(value);
+}
+
+function isBrowserSessionViewRecord(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.tenant === 'string' &&
+    typeof value.principal_id === 'string' &&
+    typeof value.credential === 'string'
+  );
+}
+
+function decodeBrowserSessionView(value: unknown, status: number): BrowserSessionView {
+  if (!isBrowserSessionViewRecord(value)) malformed(status);
+  return value as unknown as BrowserSessionView;
+}
+
+function decodeBrowserLogin(value: unknown, status: number): BrowserLoginResponse {
+  const raw = expectObject(value, status);
+  if (typeof raw.authorization_url !== 'string') malformed(status);
+  return raw as unknown as BrowserLoginResponse;
+}
+
+function decodeProofStatus(value: unknown, status: number): ProofStatusResponse {
+  const raw = expectObject(value, status);
+  if (typeof raw.status !== 'string') malformed(status);
+  return raw as unknown as ProofStatusResponse;
+}
+
+function decodeDiscoveryPage(value: unknown, status: number): DiscoveryPage {
+  const raw = expectObject(value, status);
+  if (
+    !Array.isArray(raw.workspaces) ||
+    !raw.workspaces.every((item) => isRecord(item) && typeof item.tenant === 'string')
+  ) {
+    malformed(status);
+  }
+  return raw as unknown as DiscoveryPage;
+}
+
+function isCredentialSummaryRecord(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    isOptionalStringArray(value.permission_ceiling)
+  );
+}
+
 /** `GET /auth/browser/methods[?tenant=<key>]` (200). */
 export async function getLoginMethods(
   query: LoginMethodsQuery,
@@ -147,7 +200,13 @@ export async function getLoginMethods(
 ): Promise<LoginMethodsResponse> {
   const qs = query.tenant ? `?tenant=${encodeURIComponent(query.tenant)}` : '';
   const raw = expectObject(await sendSameOrigin('GET', `/auth/browser/methods${qs}`, 200, { signal }), 200);
-  if (typeof raw.password !== 'boolean' || !Array.isArray(raw.providers)) malformed(200);
+  if (
+    typeof raw.password !== 'boolean' ||
+    !isStringArray(raw.providers) ||
+    !isOptionalStringArray(raw.signup_providers)
+  ) {
+    malformed(200);
+  }
   return raw as unknown as LoginMethodsResponse;
 }
 
@@ -158,16 +217,7 @@ export async function getBrowserSessions(
 ): Promise<BrowserSessionsResponse> {
   const qs = query.tenant ? `?tenant=${encodeURIComponent(query.tenant)}` : '';
   const raw = expectObject(await sendSameOrigin('GET', `/auth/browser/session${qs}`, 200, { signal }), 200);
-  if (
-    !Array.isArray(raw.sessions) ||
-    !raw.sessions.every(
-      (item) =>
-        isRecord(item) &&
-        typeof item.tenant === 'string' &&
-        typeof item.principal_id === 'string' &&
-        typeof item.credential === 'string',
-    )
-  ) {
+  if (!Array.isArray(raw.sessions) || !raw.sessions.every(isBrowserSessionViewRecord)) {
     malformed(200);
   }
   return raw as unknown as BrowserSessionsResponse;
@@ -175,9 +225,7 @@ export async function getBrowserSessions(
 
 /** `POST /auth/browser/login` (200). */
 export async function postBrowserLogin(body: BrowserLoginRequest): Promise<BrowserLoginResponse> {
-  const raw = expectObject(await sendSameOrigin('POST', '/auth/browser/login', 200, { body }), 200);
-  if (typeof raw.authorization_url !== 'string') malformed(200);
-  return raw as unknown as BrowserLoginResponse;
+  return decodeBrowserLogin(await sendSameOrigin('POST', '/auth/browser/login', 200, { body }), 200);
 }
 
 /** `POST /auth/browser/logout` (204). */
@@ -187,16 +235,18 @@ export async function postBrowserLogout(body: BrowserLogoutRequest): Promise<voi
 
 /** `POST /auth/browser/password/login` (200). */
 export async function postPasswordLogin(body: PasswordLoginRequest): Promise<BrowserSessionView> {
-  const raw = expectObject(await sendSameOrigin('POST', '/auth/browser/password/login', 200, { body }), 200);
-  if (typeof raw.tenant !== 'string' || typeof raw.principal_id !== 'string') malformed(200);
-  return raw as unknown as BrowserSessionView;
+  return decodeBrowserSessionView(
+    await sendSameOrigin('POST', '/auth/browser/password/login', 200, { body }),
+    200,
+  );
 }
 
 /** `POST /auth/browser/password/signup` (201). */
 export async function postPasswordSignup(body: PasswordSignupRequest): Promise<BrowserSessionView> {
-  const raw = expectObject(await sendSameOrigin('POST', '/auth/browser/password/signup', 201, { body }), 201);
-  if (typeof raw.tenant !== 'string' || typeof raw.principal_id !== 'string') malformed(201);
-  return raw as unknown as BrowserSessionView;
+  return decodeBrowserSessionView(
+    await sendSameOrigin('POST', '/auth/browser/password/signup', 201, { body }),
+    201,
+  );
 }
 
 /** `POST /auth/browser/password/change` (204). */
@@ -208,12 +258,10 @@ export async function postPasswordChange(body: PasswordChangeRequest): Promise<v
 export async function postPasswordResetRequest(
   body: PasswordResetCodeRequest,
 ): Promise<ProofStatusResponse> {
-  const raw = expectObject(
+  return decodeProofStatus(
     await sendSameOrigin('POST', '/auth/browser/password/reset/request', 202, { body }),
     202,
   );
-  if (typeof raw.status !== 'string') malformed(202);
-  return raw as unknown as ProofStatusResponse;
 }
 
 /** `POST /auth/browser/password/reset` (204). */
@@ -225,25 +273,19 @@ export async function postPasswordReset(body: PasswordResetRequest): Promise<voi
 export async function postEmailSignupBegin(
   body: SignupBeginRequestEmail,
 ): Promise<ProofStatusResponse> {
-  const raw = expectObject(await sendSameOrigin('POST', '/auth/signup', 202, { body }), 202);
-  if (typeof raw.status !== 'string') malformed(202);
-  return raw as unknown as ProofStatusResponse;
+  return decodeProofStatus(await sendSameOrigin('POST', '/auth/signup', 202, { body }), 202);
 }
 
 /** `POST /auth/signup` with `method: "social"` (200). */
 export async function postSocialSignupBegin(
   body: SignupBeginRequestSocial,
 ): Promise<BrowserLoginResponse> {
-  const raw = expectObject(await sendSameOrigin('POST', '/auth/signup', 200, { body }), 200);
-  if (typeof raw.authorization_url !== 'string') malformed(200);
-  return raw as unknown as BrowserLoginResponse;
+  return decodeBrowserLogin(await sendSameOrigin('POST', '/auth/signup', 200, { body }), 200);
 }
 
 /** `POST /auth/signup/verify` (200). */
 export async function postSignupVerify(body: SignupVerifyRequest): Promise<ProofStatusResponse> {
-  const raw = expectObject(await sendSameOrigin('POST', '/auth/signup/verify', 200, { body }), 200);
-  if (typeof raw.status !== 'string') malformed(200);
-  return raw as unknown as ProofStatusResponse;
+  return decodeProofStatus(await sendSameOrigin('POST', '/auth/signup/verify', 200, { body }), 200);
 }
 
 /** `GET /auth/signup/proof` (200). */
@@ -264,27 +306,18 @@ export async function postSignupComplete(
 
 /** `POST /auth/browser/workspaces/request` (202). */
 export async function postDiscoveryRequest(body: DiscoveryRequest): Promise<ProofStatusResponse> {
-  const raw = expectObject(
+  return decodeProofStatus(
     await sendSameOrigin('POST', '/auth/browser/workspaces/request', 202, { body }),
     202,
   );
-  if (typeof raw.status !== 'string') malformed(202);
-  return raw as unknown as ProofStatusResponse;
 }
 
 /** `POST /auth/browser/workspaces/verify` (200). */
 export async function postDiscoveryVerify(body: DiscoveryVerifyRequest): Promise<DiscoveryPage> {
-  const raw = expectObject(
+  return decodeDiscoveryPage(
     await sendSameOrigin('POST', '/auth/browser/workspaces/verify', 200, { body }),
     200,
   );
-  if (
-    !Array.isArray(raw.workspaces) ||
-    !raw.workspaces.every((item) => isRecord(item) && typeof item.tenant === 'string')
-  ) {
-    malformed(200);
-  }
-  return raw as unknown as DiscoveryPage;
 }
 
 /** `GET /auth/browser/workspaces?cursor=...` (200). */
@@ -293,27 +326,18 @@ export async function getDiscoveryPage(
   signal?: AbortSignal,
 ): Promise<DiscoveryPage> {
   const qs = query.cursor ? `?cursor=${encodeURIComponent(query.cursor)}` : '';
-  const raw = expectObject(
+  return decodeDiscoveryPage(
     await sendSameOrigin('GET', `/auth/browser/workspaces${qs}`, 200, { signal }),
     200,
   );
-  if (
-    !Array.isArray(raw.workspaces) ||
-    !raw.workspaces.every((item) => isRecord(item) && typeof item.tenant === 'string')
-  ) {
-    malformed(200);
-  }
-  return raw as unknown as DiscoveryPage;
 }
 
 /** `POST /auth/browser/email/request` (202). */
 export async function postContactRequest(body: ContactRequest): Promise<ProofStatusResponse> {
-  const raw = expectObject(
+  return decodeProofStatus(
     await sendSameOrigin('POST', '/auth/browser/email/request', 202, { body }),
     202,
   );
-  if (typeof raw.status !== 'string') malformed(202);
-  return raw as unknown as ProofStatusResponse;
 }
 
 /** `POST /auth/browser/email/verify` (204). */
@@ -332,7 +356,13 @@ export async function getCurrentUserProfile(
     }),
     200,
   );
-  if (typeof raw.principal_id !== 'string' || typeof raw.authentication !== 'string') malformed(200);
+  if (
+    typeof raw.principal_id !== 'string' ||
+    typeof raw.authentication !== 'string' ||
+    !isOptionalStringArray(raw.permissions)
+  ) {
+    malformed(200);
+  }
   return raw as unknown as CurrentUserProfile;
 }
 
@@ -345,10 +375,7 @@ export async function listPrincipalCredentials(
 ): Promise<CredentialListResponse> {
   const path = `/v1/tenants/${encodeURIComponent(tenantKey)}${credentialsPath(principalId, query)}`;
   const raw = expectObject(await sendSameOrigin('GET', path, 200, { signal }), 200);
-  if (
-    !Array.isArray(raw.credentials) ||
-    !raw.credentials.every((item) => isRecord(item) && typeof item.id === 'string')
-  ) {
+  if (!Array.isArray(raw.credentials) || !raw.credentials.every(isCredentialSummaryRecord)) {
     malformed(200);
   }
   return raw as unknown as CredentialListResponse;
@@ -362,7 +389,13 @@ export async function postCreateUserCredential(
 ): Promise<IssuedCredential> {
   const path = `/v1/tenants/${encodeURIComponent(tenantKey)}${principalCredentialsBasePath(principalId)}`;
   const raw = expectObject(await sendSameOrigin('POST', path, 200, { body }), 200);
-  if (typeof raw.id !== 'string' || typeof raw.credential !== 'string') malformed(200);
+  if (
+    typeof raw.id !== 'string' ||
+    typeof raw.credential !== 'string' ||
+    !isOptionalStringArray(raw.permission_ceiling)
+  ) {
+    malformed(200);
+  }
   return raw as unknown as IssuedCredential;
 }
 

@@ -105,8 +105,8 @@ To review real pull requests instead, connect your own App:
 
    | Field | Value |
    | --- | --- |
-   | Callback URL | `http://127.0.0.1:8080/v1/integrations/github/callback` |
-   | Setup URL | `http://127.0.0.1:8080/v1/integrations/github/setup` |
+   | Callback URL | `http://localhost:8080/v1/integrations/github/callback` (match `WYRD_PUBLIC_URL`; use `127.0.0.1:8080` if overriding to loopback IP) |
+   | Setup URL | `http://localhost:8080/v1/integrations/github/setup` (match `WYRD_PUBLIC_URL`) |
    | Webhook URL | your relay channel, such as `https://smee.io/<channel>` |
 
 2. Forward the App's webhooks to the server with a relay, as
@@ -114,7 +114,7 @@ To review real pull requests instead, connect your own App:
    describes. Keep it running beside `dev:full`:
 
    ```console
-   pnpm dlx smee-client --url https://smee.io/<channel> --target http://127.0.0.1:8080/v1/integrations/github/webhook
+   pnpm dlx smee-client --url https://smee.io/<channel> --target http://localhost:8080/v1/integrations/github/webhook
    ```
 
 3. Export the App's settings in the shell that runs `dev:full`. Keep the three

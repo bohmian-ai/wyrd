@@ -72,12 +72,17 @@ echo "==> Embedding and serving version A from disposable worktree"
 
 echo "==> Mutating a reachable nested projection via gen_ts_types and proving stale refusal"
 contracts_file="$ui_dir/spa/generated/contracts.ts"
-cp "$contracts_file" "$tmp/contracts.orig.ts"
-python3 - "$worktree" "$contracts_file" "$dist_dir/index.html" <<'PY'
+mutated_bundle="$tmp/mutated-bundle.json"
+python3 - "$worktree" "$contracts_file" "$dist_dir/index.html" "$mutated_bundle" <<'PY'
 import json, os, subprocess, sys
 from pathlib import Path
 
-worktree, contracts_path, idx_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+worktree, contracts_path, idx_path, bundle_out = (
+    Path(sys.argv[1]),
+    Path(sys.argv[2]),
+    Path(sys.argv[3]),
+    Path(sys.argv[4]),
+)
 sys.path.insert(0, str(worktree))
 from scripts import gen_ts_types
 
@@ -87,6 +92,7 @@ proc = subprocess.run(
 )
 bundle = json.loads(proc.stdout)
 bundle["$defs"]["BrowserSessionView"]["properties"]["__verify_nested_probe"] = {"type": "string"}
+bundle_out.write_text(json.dumps(bundle), encoding="utf-8")
 spa_text, _ = gen_ts_types.render_spa(bundle)
 assert "readonly __verify_nested_probe?: string;" in spa_text
 assert gen_ts_types.write_if_changed(contracts_path, spa_text) is True
@@ -108,18 +114,37 @@ grep -q "stale local SPA build" "$tmp/stale.log" || {
   exit 1
 }
 
-echo "==> Rebuilding SPA version B into the SAME path $dist_dir and verifying idempotent regeneration preserves freshness"
-cp "$tmp/contracts.orig.ts" "$contracts_file"
+echo "==> Typechecking a consumer requiring the mutated nested field before rebuilding"
+probe_ts="$ui_dir/spa/__verify_nested_probe.ts"
+cat >"$probe_ts" <<'TS'
+import type { BrowserSessionView } from './generated/contracts';
+export function readNestedProbe(view: BrowserSessionView): string | undefined {
+  return view.__verify_nested_probe;
+}
+TS
+pnpm --dir "$ui_dir" exec tsc --noEmit
+rm -f "$probe_ts"
+
+echo "==> Rebuilding SPA version B with the mutated projection active and proving idempotent regeneration"
 build_variant "rebuild-v2"
 mtime_before="$(stat -c %Y.%N "$contracts_file")"
-(
-  cd "$worktree"
-  cargo run --locked -p wyrd-spec --example gen_schemas --features server -- contracts \
-    | python3 scripts/gen_ts_types.py >/dev/null
-)
+bytes_before="$(sha256sum "$contracts_file" | awk '{print $1}')"
+python3 - "$worktree" "$contracts_file" "$mutated_bundle" <<'PY'
+import json, sys
+from pathlib import Path
+
+worktree, contracts_path, bundle_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+sys.path.insert(0, str(worktree))
+from scripts import gen_ts_types
+
+bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+spa_text, _ = gen_ts_types.render_spa(bundle)
+assert gen_ts_types.write_if_changed(contracts_path, spa_text) is False
+PY
 mtime_after="$(stat -c %Y.%N "$contracts_file")"
-if [[ "$mtime_before" != "$mtime_after" ]]; then
-  echo "error: unchanged regeneration altered contracts.ts mtime ($mtime_before != $mtime_after)" >&2
+bytes_after="$(sha256sum "$contracts_file" | awk '{print $1}')"
+if [[ "$mtime_before" != "$mtime_after" || "$bytes_before" != "$bytes_after" ]]; then
+  echo "error: unchanged regeneration altered mutated contracts.ts ($mtime_before/$bytes_before != $mtime_after/$bytes_after)" >&2
   exit 1
 fi
 

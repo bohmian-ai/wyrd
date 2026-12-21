@@ -8,6 +8,7 @@ import {
   createHumanUser,
   exchangeApiKey,
   extractProofLink as proofLink,
+  extractResetCode,
   newestMail,
   submitPasswordLogin,
 } from './support/browser';
@@ -1924,9 +1925,8 @@ test('Mail-backed verified signup, browser-bound discovery, recovery email, and 
     await resetPage.getByRole('button', { name: 'Email me a code', exact: true }).click();
     await expect.poll(() => resetPage.locator('main').innerText()).toContain('a code is on its way');
     const mailedResetText = await newestMail(mail.api, recoveryEmail);
-    const mailedResetCode = /paste this code there:\s+(\S+)/.exec(mailedResetText)?.[1];
-    expect(mailedResetCode).toBeTruthy();
-    await resetPage.getByLabel('Reset code').fill(mailedResetCode ?? '');
+    const mailedResetCode = extractResetCode(mailedResetText);
+    await resetPage.getByLabel('Reset code').fill(mailedResetCode);
     await resetPage.getByLabel('New password').fill(nextResetPw);
     await resetPage.getByRole('button', { name: 'Set password', exact: true }).click();
     await expect.poll(() => new URL(resetPage.url()).pathname).toBe(`/t/${workspaceSlug}/login`);
@@ -2272,14 +2272,17 @@ test('Account pages 51 active personal credentials across the 50-row boundary wi
     expect(recorder.all().some((r) => r.path.includes('/principals/me'))).toBe(false);
     expect(recorder.all().some((r) => r.path.includes('/access/counts'))).toBe(false);
 
-    // Return to newest keys: warm cache hit with zero product reads or session enumerations.
+    // Return to newest keys: warm cache hit with zero product reads, zero selected-session lookups,
+    // and zero session enumerations after the navigation settles.
     recorder.reset();
     await coldPage.getByRole('link', { name: 'Newest keys' }).click();
     await expect.poll(() => coldPage.locator('[data-testid="credential-name"]').count()).toBe(50);
+    await coldPage.waitForLoadState('networkidle');
     expect(await coldPage.locator('[data-testid="credential-name"]').allInnerTexts()).toEqual(
       expectedPage1.map((k) => k.name),
     );
     expect(recorder.byCategory('product')).toHaveLength(0);
+    expect(recorder.byCategory('session')).toHaveLength(0);
     expect(recorder.all().filter(isSessionEnumeration)).toHaveLength(0);
 
     expect(errors).toEqual([]);
@@ -2413,12 +2416,39 @@ test('Rust deep link, ambiguous cookies, foreign origin mutation, workspace swit
     });
     expect(revokedRes.status).toBe(204);
 
-    // Click the revoked target workspace in Account's switcher: MUST land on tenantB login after EXACTLY 1 selection check, zero target content.
+    // Click the revoked target workspace in Account's switcher: MUST land on tenantB login after EXACTLY 1 selection check,
+    // with zero transient protected tenantB content rendered at any point during replacement.
+    await pageA.evaluate(
+      ({ targetKey, targetUser }: { targetKey: string; targetUser: string }) => {
+        const revealed: string[] = [];
+        const check = () => {
+          if (window.location.pathname.startsWith(`/t/${targetKey}`) && !window.location.pathname.endsWith('/login')) {
+            if (document.querySelector('[data-testid="profile"]')) revealed.push('profile');
+            if (document.querySelector('table[aria-label="API keys"] tbody tr')) revealed.push('credential-row');
+            if (document.body?.innerText?.includes(targetUser)) revealed.push('target-username');
+          }
+        };
+        const observer = new MutationObserver(check);
+        observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+        (window as unknown as { __wyrdRevokedSwitchObs?: { revealed: string[]; stop: () => void } }).__wyrdRevokedSwitchObs = {
+          revealed,
+          stop: () => observer.disconnect(),
+        };
+      },
+      { targetKey: tenantB.key, targetUser: tenantB.username },
+    );
     const switchRec = new SpaRequestRecorder(pageA, fixture.origin);
     switchRec.reset();
     await switchRegion.locator('button:not([aria-current="true"])').filter({ hasNotText: 'Sign out' }).first().click();
     await expect.poll(() => new URL(pageA.url()).pathname).toBe(`/t/${tenantB.key}/login`);
     await pageA.getByLabel('Username').waitFor();
+    const transientReveals = await pageA.evaluate(() => {
+      const obs = (window as unknown as { __wyrdRevokedSwitchObs?: { revealed: string[]; stop: () => void } })
+        .__wyrdRevokedSwitchObs;
+      obs?.stop();
+      return obs?.revealed ?? [];
+    });
+    expect(transientReveals).toEqual([]);
     expect(await pageA.locator('[data-testid="profile"]').count()).toBe(0);
     const targetSessionChecks = switchRec
       .all()

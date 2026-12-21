@@ -307,18 +307,8 @@ impl LocalDev {
             Some("text/html; charset=utf-8")
         );
         let html = root.text().await.expect("root html");
-        let script = html
-            .split("src=\"")
-            .skip(1)
-            .filter_map(|tail| tail.split('"').next())
-            .find(|src| {
-                src.starts_with("/assets/")
-                    && Path::new(src)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
-            })
-            .expect("embedded SPA root references a hashed /assets/*.js script")
-            .to_owned();
+        let script = wyrd_server::http::spa::extract_spa_script(&html)
+            .expect("embedded SPA root references a hashed /assets/*-*.js <script>");
         let asset = browser
             .get(format!("{origin}{script}"))
             .send()

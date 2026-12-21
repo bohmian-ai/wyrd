@@ -2100,6 +2100,7 @@ mise run codegen:regen
 shasum -a 256 $GENERATED > "$AFTER"
 diff -u "$BEFORE" "$AFTER" \
   || { echo 'codegen drift detected - run mise run codegen:regen and commit'; exit 1; }
+pnpm --dir crates/wyrd/wyrd-server/wyrd-ui install --frozen-lockfile --prefer-offline
 python3 scripts/test_gen_ts_types.py
 (cd crates/wyrd/wyrd-server/wyrd-ui && node --test brand/gen-theme.test.mjs && node brand/gen-theme.mjs --check)
 """

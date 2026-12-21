@@ -9,6 +9,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from 'playwrig
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import {
   extractProofLink,
+  extractResetCode,
   mailCount as sharedMailCount,
   newestMail as sharedNewestMail,
   submitPasswordLogin,
@@ -341,10 +342,9 @@ test('a password account resets its password with a mailed code', async () => {
     await page.getByRole('button', { name: 'Email me a code' }).click();
     await page.getByText(`If ${slug} has a password account named owner`).waitFor();
     await expect.poll(() => mailCount(owner)).toBe(before + 1);
-    const code = /paste this code there:\s+(\S+)/.exec(await newestMail(owner))?.[1];
-    expect(code, 'the message carries the reset code').toBeDefined();
+    const code = extractResetCode(await newestMail(owner));
 
-    await page.getByLabel('Reset code').fill(code!);
+    await page.getByLabel('Reset code').fill(code);
     await page.getByLabel('New password', { exact: true }).fill('a brand new passphrase for owner');
     await page.getByRole('button', { name: 'Set password' }).click();
     await page.waitForURL(`${journey.origin}/t/${slug}/login?reset=done`);

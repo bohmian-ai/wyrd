@@ -256,7 +256,7 @@ fn validate_index_references(
             }
         }
     }
-    let Some(script_path) = extract_hashed_script_src(index_html) else {
+    let Some(script_path) = extract_spa_script(index_html) else {
         return Err(format!(
             "SPA shell {} does not reference any hashed local /assets/*-*.js <script>; run `{REBUILD_COMMAND}`",
             index_path.display()
@@ -271,73 +271,7 @@ fn validate_index_references(
     Ok(())
 }
 
-/// Return whether `asset_bytes` looks like an HTML document rather than JS.
-fn looks_like_html_fallback(asset_bytes: &[u8], root_bytes: &[u8]) -> bool {
-    if asset_bytes == root_bytes {
-        return true;
-    }
-    let trimmed = asset_bytes
-        .iter()
-        .copied()
-        .skip_while(u8::is_ascii_whitespace)
-        .take(32)
-        .map(|b| b.to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    let prefix = std::str::from_utf8(&trimmed).unwrap_or("");
-    prefix.starts_with("<!doctype")
-        || prefix.starts_with("<html")
-        || prefix.starts_with("<head")
-        || prefix.starts_with("<body")
-        || prefix.starts_with("<script")
-}
-
-/// Extract the first hashed local `/assets/*-*.js` or `.mjs` `src` from `<script ...>` tags.
-fn extract_hashed_script_src(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let mut offset = 0;
-    while let Some(rel) = lower[offset..].find("<script") {
-        let tag_start = offset + rel;
-        let Some(tag_end_rel) = html[tag_start..].find('>') else {
-            break;
-        };
-        let tag = &html[tag_start..tag_start + tag_end_rel];
-        for quote in ['"', '\''] {
-            let needle = format!("src={quote}");
-            let mut rest = tag;
-            while let Some(pos) = rest.find(&needle) {
-                let after = &rest[pos + needle.len()..];
-                let Some(end) = after.find(quote) else {
-                    break;
-                };
-                let candidate = after[..end].split(['?', '#']).next().unwrap_or("");
-                if is_hashed_js_asset(candidate) {
-                    return Some(candidate.to_owned());
-                }
-                rest = &after[end + 1..];
-            }
-        }
-        offset = tag_start + tag_end_rel + 1;
-    }
-    None
-}
-
-/// Return whether `path` is a hashed Vite JS/MJS bundle under `/assets/`.
-fn is_hashed_js_asset(path: &str) -> bool {
-    let Some(file) = path.strip_prefix("/assets/") else {
-        return false;
-    };
-    if file.is_empty() || file.contains('/') {
-        return false;
-    }
-    let Some((stem, ext)) = file.rsplit_once('.') else {
-        return false;
-    };
-    if !(ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")) {
-        return false;
-    }
-    stem.rsplit_once('-')
-        .is_some_and(|(base, hash)| !base.is_empty() && !hash.is_empty())
-}
+include!("src/http/spa_manifest.rs");
 
 /// Extract `(attribute, url_path)` pairs for local `/assets/...` `src` and
 /// `href` attributes in `html`.

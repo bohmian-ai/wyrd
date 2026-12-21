@@ -122,3 +122,10 @@ export function extractProofLink(text: string): string {
   if (!match) throw new Error('Expected proof link in email');
   return match;
 }
+
+/** Extract the one-time password-reset code carried in a Wyrd reset email. */
+export function extractResetCode(text: string): string {
+  const match = /paste this code there:\s+(\S+)/.exec(text)?.[1];
+  if (!match) throw new Error('Expected reset code in email');
+  return match;
+}

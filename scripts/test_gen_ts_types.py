@@ -358,7 +358,8 @@ def test_failure_modes_name_owning_type() -> None:
             "PrefixTupleContract",
         )
 
-    # Synthesized Card envelope collision (`RegisteredCard` registered as integer) fails in both audiences.
+    # Synthesized Card envelope collision (`RegisteredCard` registered as integer) fails in both audiences,
+    # both directly as a root and indirectly via a typed Card spec dependency (`DataSpec.count`).
     for audience in ("sdk", "spa"):
         collision = copy.deepcopy(bundle)
         collision["$defs"]["RegisteredCard"] = {"type": "integer"}
@@ -369,6 +370,16 @@ def test_failure_modes_name_owning_type() -> None:
         }
         _assert_system_exit(
             lambda aud=audience, doc=collision: gen_ts_types.lower(doc, audience=aud),
+            "RegisteredCard",
+        )
+
+        indirect = copy.deepcopy(bundle)
+        indirect["$defs"]["RegisteredCard"] = {"type": "integer"}
+        indirect["$defs"]["DataSpec"]["properties"]["__collision_probe"] = {
+            "$ref": "#/$defs/RegisteredCard"
+        }
+        _assert_system_exit(
+            lambda aud=audience, doc=indirect: gen_ts_types.lower(doc, audience=aud),
             "RegisteredCard",
         )
 

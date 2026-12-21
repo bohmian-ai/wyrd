@@ -3532,57 +3532,65 @@ async fn retained_reads_resolve_current_and_history_membership() {
         "older generations read last do not replace the current set"
     );
     let newest_set = generations.last().expect("the newest generation");
-    // Pinned generation membership continues via keyset cursor across pages
-    // without duplicating or omitting any member.
-    let first_member_page = deployment
-        .texts(
-            &reader,
-            &format!(
-                "SELECT execution_id FROM {REVIEWS} \
-                  WHERE pr_number = 51 AND generation = '{}' \
-                  ORDER BY execution_id ASC LIMIT 1",
-                newest_set.id
+    // Pinned generation membership continues via the canonical 4-tuple keyset
+    // `(verifier_name, verifier_version, verifier_uid, execution_id)` scoped by
+    // repository, PR, and generation without duplicating, omitting, or reordering members.
+    let member_tuple_sql = |after: Option<(&str, &str, &str, &str)>| {
+        let cursor_pred = match after {
+            Some((n, v, u, e)) => format!(
+                " AND (verifier_ref['name'] > '{n}' \
+                   OR (verifier_ref['name'] = '{n}' AND (verifier_ref['version'] > '{v}' \
+                   OR (verifier_ref['version'] = '{v}' AND (verifier_ref['uid'] > '{u}' \
+                   OR (verifier_ref['uid'] = '{u}' AND execution_id > '{e}'))))))"
             ),
+            None => String::new(),
+        };
+        format!(
+            "SELECT verifier_ref['name'], verifier_ref['version'], verifier_ref['uid'], execution_id \
+               FROM {REVIEWS} \
+              WHERE repository_id = '{REPOSITORY}' AND pr_number = 51 AND generation = '{}'{cursor_pred} \
+              ORDER BY verifier_ref['name'] ASC, verifier_ref['version'] ASC, verifier_ref['uid'] ASC, execution_id ASC \
+              LIMIT 1",
+            newest_set.id
         )
-        .await;
+    };
+    let first_member_page = deployment.texts(&reader, &member_tuple_sql(None)).await;
     assert_eq!(first_member_page.len(), 1, "{first_member_page:?}");
-    let first_cursor = &first_member_page[0][0];
+    let p1 = &first_member_page[0];
     let second_member_page = deployment
         .texts(
             &reader,
-            &format!(
-                "SELECT execution_id FROM {REVIEWS} \
-                  WHERE pr_number = 51 AND generation = '{}' AND execution_id > '{}' \
-                  ORDER BY execution_id ASC LIMIT 1",
-                newest_set.id, first_cursor
-            ),
+            &member_tuple_sql(Some((&p1[0], &p1[1], &p1[2], &p1[3]))),
         )
         .await;
     assert_eq!(second_member_page.len(), 1, "{second_member_page:?}");
-    let second_cursor = &second_member_page[0][0];
-    assert_ne!(first_cursor, second_cursor, "member pages must be disjoint");
+    let p2 = &second_member_page[0];
     let third_member_page = deployment
         .texts(
             &reader,
-            &format!(
-                "SELECT execution_id FROM {REVIEWS} \
-                  WHERE pr_number = 51 AND generation = '{}' AND execution_id > '{}' \
-                  ORDER BY execution_id ASC LIMIT 1",
-                newest_set.id, second_cursor
-            ),
+            &member_tuple_sql(Some((&p2[0], &p2[1], &p2[2], &p2[3]))),
         )
         .await;
     assert!(third_member_page.is_empty(), "{third_member_page:?}");
-    let mut paged_members: Vec<Uuid> = vec![
-        Uuid::parse_str(first_cursor).expect("first member uuid"),
-        Uuid::parse_str(second_cursor).expect("second member uuid"),
-    ];
-    paged_members.sort();
-    let mut expected_members = newest_set.members.clone();
-    expected_members.sort();
     assert_eq!(
-        paged_members, expected_members,
-        "keyset continuation over pinned generation must yield the exact complete member set"
+        vec![p1[0].as_str(), p2[0].as_str()],
+        vec!["a-review", "z-review"],
+        "keyset continuation must preserve canonical Verifier name order without post-sorting"
+    );
+    assert_eq!(p1[1], "1.0.0");
+    assert_eq!(p2[1], "1.0.0");
+    assert_ne!(p1[3], p2[3], "member pages must be disjoint");
+    let paged_set: std::collections::BTreeSet<Uuid> = [
+        Uuid::parse_str(&p1[3]).expect("first member uuid"),
+        Uuid::parse_str(&p2[3]).expect("second member uuid"),
+    ]
+    .into_iter()
+    .collect();
+    let expected_set: std::collections::BTreeSet<Uuid> =
+        newest_set.members.iter().copied().collect();
+    assert_eq!(
+        paged_set, expected_set,
+        "4-tuple keyset continuation over pinned generation must yield the exact complete member set"
     );
     let cutoff = &of(&history, newest_set)[0].recorded_at;
     let earlier = deployment

@@ -360,10 +360,10 @@ done
 ci_complete="$(job lints-test.yml ci-complete)"
 if ! grep -q '^  deps:' "$WORKFLOWS/lints-test.yml" "$WORKFLOWS/nightly.yml" \
   && ! grep -q 'needs\.deps' <<< "$ci_complete" \
-  && grep -q 'needs: \[changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image, image-rocky\]' <<< "$ci_complete"; then
+  && grep -q 'needs: \[changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image, build-rocky-bundle, image-rocky\]' <<< "$ci_complete"; then
   ok "no warm-up job; ci complete aggregates every job including Debian and Rocky images"
 else
-  fail "ci complete must aggregate every job including image-rocky and no warm-up job may remain"
+  fail "ci complete must aggregate every job including build-rocky-bundle and image-rocky and no warm-up job may remain"
 fi
 # Verify test:identity:journey:suite never indirectly runs test:identity:ui:suite
 # so SDK-only changes stay decoupled from the SPA identity browser suite.
@@ -509,6 +509,37 @@ else
   fail "missing digest record must be rejected"
 fi
 rm -rf "$artifacts"
+
+# Rocky image verification must provision Rust/mise via the shared setup action,
+# and ci-complete must aggregate build-rocky-bundle directly so a failed bundle
+# cannot slip past verify-required-jobs.sh when image-rocky is skipped.
+image_rocky_block="$(job lints-test.yml image-rocky)"
+if grep -q './.github/actions/setup-rust-ci' <<< "$image_rocky_block"; then
+  ok "image-rocky provisions Rust/mise via setup-rust-ci"
+else
+  fail "image-rocky must invoke ./.github/actions/setup-rust-ci"
+fi
+
+ci_complete_block="$(job lints-test.yml ci-complete)"
+if grep -q 'build-rocky-bundle' <<< "$ci_complete_block" \
+  && grep -q 'needs\.build-rocky-bundle\.result' <<< "$ci_complete_block" \
+  && grep -q 'needs\.image-rocky\.result' <<< "$ci_complete_block"; then
+  ok "ci-complete aggregates build-rocky-bundle and image-rocky directly"
+else
+  fail "ci-complete must list and aggregate build-rocky-bundle and image-rocky"
+fi
+
+VERIFY_REQUIRED="$SCRIPT_DIR/../verify-required-jobs.sh"
+if ! bash "$VERIFY_REQUIRED" success success success skipped skipped skipped skipped skipped skipped failure skipped > /dev/null 2>&1; then
+  ok "selected Rocky bundle failure fails required-job aggregation even when image-rocky is skipped"
+else
+  fail "failed build-rocky-bundle with skipped image-rocky must fail verify-required-jobs.sh"
+fi
+if bash "$VERIFY_REQUIRED" success success success skipped skipped skipped skipped skipped skipped skipped skipped > /dev/null 2>&1; then
+  ok "unselected Rocky bundle and image skips pass required-job aggregation"
+else
+  fail "unselected skipped Rocky jobs must pass verify-required-jobs.sh"
+fi
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

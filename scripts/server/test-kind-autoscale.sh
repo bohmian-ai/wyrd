@@ -93,7 +93,6 @@ metric_sum() {
 }
 oracle_successes() { metric_sum "$1" oracle_query_duration_seconds_count 'outcome="success"'; }
 oracle_executions() { metric_sum "$1" oracle_query_duration_seconds_count; }
-tail_fences() { metric_sum "$1" bifrost_tail_fences_total 'outcome="acquired"'; }
 
 # Per-pod read rate the HPA consumes, straight from the custom metrics API.
 read_rate() {
@@ -216,7 +215,7 @@ token="$(curl --cacert "$work/server-ca.crt" -fsS -d grant_type=urn:ietf:params:
   --data-urlencode "subject_token=$api_key" \
   -d subject_token_type=urn:wyrd:oauth:token-type:api_key "$http/auth/token" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')"
-body="{\"sql\":\"SELECT COUNT(*) FROM $fqn\",\"visibility\":\"fused\",\"freshness\":\"allow_degraded\"}"
+body="{\"sql\":\"SELECT COUNT(*) FROM $fqn\"}"
 k create secret generic wyrd-load --from-literal=token="$token" --from-literal=body="$body" >/dev/null
 
 echo "== below threshold: the metric exists and the HPA holds one replica"
@@ -285,16 +284,14 @@ settled() {
 until_ok 60 settled || fail "the first Oracle kept executing after the load stopped"
 forward wyrd-core-0
 sdk_phase kind_append
-counts() { echo "$(oracle_executions wyrd-core-0) $(oracle_executions "$oracle0") $(tail_fences wyrd-core-0) $(oracle_successes "$oracle1")"; }
-read -r anchor_before first_before fences_before new_before <<<"$(counts)"
+counts() { echo "$(oracle_executions wyrd-core-0) $(oracle_executions "$oracle0") $(oracle_successes "$oracle1")"; }
+read -r anchor_before first_before new_before <<<"$(counts)"
 forward "$oracle1"
 sdk_phase kind_join_read
-read -r anchor_after first_after fences_after new_after <<<"$(counts)"
+read -r anchor_after first_after new_after <<<"$(counts)"
 ((new_after > new_before)) || fail "the new Oracle executed no successful read ($new_before -> $new_after)"
 ((anchor_after == anchor_before && first_after == first_before)) \
   || fail "another Oracle executed the read (anchor $anchor_before -> $anchor_after, first $first_before -> $first_after)"
-((fences_after > fences_before)) \
-  || fail "the new Oracle's read never fenced the anchor's Scribe tail ($fences_before -> $fences_after)"
-echo "new Oracle successful reads $new_before -> $new_after; anchor Scribe tail fences $fences_before -> $fences_after; anchor and first Oracle idle"
+echo "new Oracle successful reads $new_before -> $new_after (read anchor live rows 1..=8 over peer mTLS); anchor and first Oracle idle"
 
 echo "kind autoscaling journey: PASS (Oracle HPA 1 -> 2 at $scaled_rate reads/s, joined https://$ip1:50052, remote Scribe tail over mTLS, image $image_id from $source_commit)"

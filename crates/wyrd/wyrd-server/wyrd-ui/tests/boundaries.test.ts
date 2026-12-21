@@ -328,6 +328,38 @@ function analyzeSpaBoundaries(
         if (ts.isPropertyAccessExpression(expr) && expr.name.text === 'json') {
           violations.push(`${rel}: calls .json() outside spa/lib/http.ts`);
         }
+        if (ts.isPropertyAccessExpression(expr) && expr.name.text === 'text') {
+          const recvType = checker.getTypeAtLocation(expr.expression);
+          const constituents = recvType.isUnion() ? recvType.types : [recvType];
+          const isResponse = constituents.some(
+            (t) => t.getSymbol()?.name === 'Response' || checker.typeToString(t) === 'Response',
+          );
+          if (isResponse) {
+            violations.push(`${rel}: reads Response.text() outside spa/lib/http.ts`);
+          }
+        }
+        if (
+          ts.isPropertyAccessExpression(expr) &&
+          expr.name.text === 'parse' &&
+          ts.isIdentifier(expr.expression) &&
+          expr.expression.text === 'JSON'
+        ) {
+          let readsResponseText = false;
+          const scanArg = (n: ts.Node) => {
+            if (
+              ts.isCallExpression(n) &&
+              ts.isPropertyAccessExpression(n.expression) &&
+              n.expression.name.text === 'text'
+            ) {
+              readsResponseText = true;
+            }
+            ts.forEachChild(n, scanArg);
+          };
+          for (const arg of node.arguments) scanArg(arg);
+          if (readsResponseText) {
+            violations.push(`${rel}: decodes Response.text() via JSON.parse outside spa/lib/http.ts`);
+          }
+        }
       }
 
       // Response casts to generated wire types outside spa/lib/http.ts.
@@ -355,65 +387,48 @@ function analyzeSpaBoundaries(
         }
       }
 
-      // HTTP operation boundary audit inside spa/lib/http.ts (both function declarations and exported arrow/function variables).
-      const auditHttpSignature = (
-        fnName: string,
-        fnNode: ts.SignatureDeclaration,
-      ) => {
-        if (fnNode.typeParameters && fnNode.typeParameters.length > 0) {
-          violations.push(
-            `${rel}: exported HTTP function ${fnName} must not have unrestricted generic type parameters`,
-          );
-        }
-        const sig = checker.getSignatureFromDeclaration(fnNode);
-        if (sig) {
+      ts.forEachChild(node, visit);
+    };
+
+    visit(source);
+
+    // Audit every resolved callable export of spa/lib/http.ts (covers `export function`,
+    // `export const`, `export { fn }`, `export { fn as alias }`, and `export default`).
+    if (abs === HTTP_FILE) {
+      const moduleSymbol = checker.getSymbolAtLocation(source);
+      for (const exp of moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : []) {
+        const target =
+          exp.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exp) : exp;
+        const decl = target.valueDeclaration ?? target.declarations?.[0];
+        if (!decl) continue;
+        const type = checker.getTypeOfSymbolAtLocation(target, decl);
+        for (const sig of checker.getSignaturesOfType(type, ts.SignatureKind.Call)) {
+          const typeParams = sig.getTypeParameters();
+          if (typeParams && typeParams.length > 0) {
+            violations.push(
+              `${rel}: exported HTTP function ${exp.name} must not have unrestricted generic type parameters`,
+            );
+          }
           const ret = checker.getAwaitedType(sig.getReturnType());
           if (!ret || !isGeneratedOrPrimitiveType(checker, ret)) {
             violations.push(
-              `${rel}: exported HTTP function ${fnName} returns non-generated wire type ${ret ? checker.typeToString(ret) : 'unknown'}`,
+              `${rel}: exported HTTP function ${exp.name} returns non-generated wire type ${ret ? checker.typeToString(ret) : 'unknown'}`,
             );
           }
           for (const param of sig.getParameters()) {
-            const paramType = checker.getTypeOfSymbolAtLocation(param, fnNode);
+            const paramType = checker.getTypeOfSymbolAtLocation(param, decl);
             if (
               !isAbortSignalType(paramType) &&
               !isGeneratedOrPrimitiveType(checker, paramType)
             ) {
               violations.push(
-                `${rel}: exported HTTP function ${fnName} parameter ${param.name} uses non-generated wire type ${checker.typeToString(paramType)}`,
+                `${rel}: exported HTTP function ${exp.name} parameter ${param.name} uses non-generated wire type ${checker.typeToString(paramType)}`,
               );
             }
           }
         }
-      };
-
-      if (abs === HTTP_FILE && ts.isFunctionDeclaration(node) && node.name) {
-        const exported = ts
-          .getModifiers(node)
-          ?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
-        if (exported) auditHttpSignature(node.name.text, node);
       }
-      if (abs === HTTP_FILE && ts.isVariableStatement(node)) {
-        const exported = ts
-          .getModifiers(node)
-          ?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
-        if (exported) {
-          for (const decl of node.declarationList.declarations) {
-            if (
-              ts.isIdentifier(decl.name) &&
-              decl.initializer &&
-              (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
-            ) {
-              auditHttpSignature(decl.name.text, decl.initializer);
-            }
-          }
-        }
-      }
-
-      ts.forEachChild(node, visit);
-    };
-
-    visit(source);
+    }
   }
 
   return violations;
@@ -481,6 +496,16 @@ test('boundary analyzer failing controls catch every prohibited violation', () =
   expectViolation(probeRoute, "export async function winLeak() { return window.fetch('/x'); }\n", /calls fetch\(\) outside/);
   expectViolation(probeRoute, "export async function globalLeak() { return globalThis.fetch('/x'); }\n", /calls fetch\(\) outside/);
   expectViolation(probeRoute, "export async function decodeLeak(r: Response) { return r.json(); }\n", /calls \.json\(\) outside/);
+  expectViolation(
+    probeRoute,
+    "export async function textDecodeLeak(r: Response) { return JSON.parse(await r.text()); }\n",
+    /Response\.text\(\) outside/,
+  );
+  expectViolation(
+    HTTP_FILE,
+    readFileSync(HTTP_FILE, 'utf8') + '\nasync function raw<T>(p: string): Promise<T> { return (await fetch(p)).json(); }\nexport { raw };\n',
+    /unrestricted generic type parameters/,
+  );
   expectViolation(
     probeRoute,
     "import type { BrowserSessionView } from '@spa/generated/contracts';\nexport const cast = (v: unknown) => v as BrowserSessionView;\n",

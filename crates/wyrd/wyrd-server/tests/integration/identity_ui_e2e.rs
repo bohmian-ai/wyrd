@@ -1382,6 +1382,23 @@ async fn seed_account_tenant(
 ///
 /// Runs `tests/account.integration.test.ts` directly against one bound
 /// `WyrdTestServer` with `WYRD_PUBLIC_URL` matching its bound listener address
+/// Resolve the single family filter that governs `board_ui_journey` for a given
+/// suite selection: `Providers` belongs to the Identity family (`WYRD_UI_FILTER`),
+/// while `Core` and `Full` belong to the Board family (`WYRD_UI_BOARD_FILTER`).
+fn family_filter_for_board_selection(
+    selection: BoardSuiteSelection,
+    board_filter: Option<&str>,
+    identity_filter: Option<&str>,
+) -> Option<String> {
+    let raw = match selection {
+        BoardSuiteSelection::Providers => identity_filter,
+        BoardSuiteSelection::Core | BoardSuiteSelection::Full => board_filter,
+    };
+    raw.filter(|f| !f.is_empty()).map(str::to_owned)
+}
+
+/// Real Chromium Account and embedded-SPA journeys directly against one bound
+/// Rust `WyrdTestServer` serving two seeded workspaces with real PostgreSQL
 /// and zero Node BFF. `WYRD_UI_BOARD_SUITE` selects `'account'` (default:
 /// 10 provider-independent cases), `'providers'` (2 Mailpit/Keycloak/Dex cases),
 /// or `'full'` (all 12 cases).
@@ -1395,15 +1412,13 @@ async fn board_ui_journey() {
     const EXPECTED_SOCIAL_PROVIDERS: [&str; 2] = ["google", "github"];
     let suite_env = std::env::var("WYRD_UI_BOARD_SUITE").ok();
     let selection = parse_board_suite(suite_env.as_deref()).unwrap_or_else(|err| panic!("{err}"));
-    let user_filter = std::env::var("WYRD_UI_BOARD_FILTER")
-        .ok()
-        .filter(|f| !f.is_empty())
-        .or_else(|| {
-            matches!(selection, BoardSuiteSelection::Providers)
-                .then(|| std::env::var("WYRD_UI_FILTER").ok())
-                .flatten()
-                .filter(|f| !f.is_empty())
-        });
+    let board_filter = std::env::var("WYRD_UI_BOARD_FILTER").ok();
+    let identity_filter = std::env::var("WYRD_UI_FILTER").ok();
+    let user_filter = family_filter_for_board_selection(
+        selection,
+        board_filter.as_deref(),
+        identity_filter.as_deref(),
+    );
 
     let needs_providers = matches!(
         selection,
@@ -2495,6 +2510,32 @@ mod launcher_tests {
             invalid.contains("invalid UI case filter regex"),
             "{invalid}"
         );
+
+        // Simultaneous Board and Identity env filters never cross-interfere:
+        // `Providers` belongs to the Identity family (`WYRD_UI_FILTER`), so
+        // an unrelated `WYRD_UI_BOARD_FILTER` cannot suppress `^Provider login`.
+        let providers_filter = family_filter_for_board_selection(
+            BoardSuiteSelection::Providers,
+            Some("Google proof"),
+            Some("^Provider login"),
+        );
+        assert_eq!(providers_filter.as_deref(), Some("^Provider login"));
+        let provider_matched =
+            resolve_family_selection(&family, ACCOUNT_PROVIDER_CASES, providers_filter.as_deref())
+                .expect("Providers selection uses WYRD_UI_FILTER");
+        assert_eq!(
+            provider_matched,
+            vec![
+                "Provider login verifies advertised order, mandatory SSO, real completion redirect, and sibling broadcast"
+            ]
+        );
+
+        let core_filter = family_filter_for_board_selection(
+            BoardSuiteSelection::Core,
+            Some("^Workspace shell"),
+            Some("^Provider login"),
+        );
+        assert_eq!(core_filter.as_deref(), Some("^Workspace shell"));
     }
 
     #[test]

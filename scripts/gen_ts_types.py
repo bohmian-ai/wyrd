@@ -83,11 +83,16 @@ class Lowering:
     """Lower JSON Schema definitions into named intermediate nodes."""
 
     def __init__(
-        self, definitions: dict, inputs: set[str], copies: set[str] = frozenset()
+        self,
+        definitions: dict,
+        inputs: set[str],
+        copies: set[str] = frozenset(),
+        reserved: frozenset[str] = frozenset(),
     ) -> None:
         self.definitions = definitions
         self.inputs = inputs
         self.copies = copies
+        self.reserved = reserved
         self.copy_of: dict[str, str] = {}
         self.output = False
         self.nodes: dict[str, tuple] = {}
@@ -97,15 +102,25 @@ class Lowering:
         """Queue a referenced definition for lowering and return its name.
 
         An input-mode reference to a definition in `copies` names its
-        input-mode `<Name>Input` copy instead.
+        input-mode `<Name>Input` copy instead. Rejects any real schema
+        definition whose lowered name collides with a reserved synthesized
+        Card envelope name.
         """
         if name not in self.definitions:
             raise SystemExit(
                 f"{name}: referenced definition is missing from the contract bundle"
             )
+        if name in self.reserved:
+            raise SystemExit(
+                f"{name}: definition name collides with synthesized Card envelope type"
+            )
         if not self.output and name in self.copies:
             copy = f"{name}Input"
-            if self.copy_of.setdefault(copy, name) != name or copy in self.definitions:
+            if (
+                self.copy_of.setdefault(copy, name) != name
+                or copy in self.definitions
+                or copy in self.reserved
+            ):
                 raise SystemExit(f"{copy}: input copy collides with another definition")
             name = copy
         if name not in self.nodes and name not in self.pending:
@@ -122,7 +137,11 @@ class Lowering:
     def fresh(self, name: str) -> str:
         """Return a hoisted-type name that collides with no definition."""
         candidate, index = name, 2
-        while candidate in self.nodes or candidate in self.definitions:
+        while (
+            candidate in self.nodes
+            or candidate in self.definitions
+            or candidate in self.reserved
+        ):
             candidate, index = f"{name}{index}", index + 1
         return candidate
 
@@ -547,33 +566,33 @@ def lower(bundle: dict, audience: str = "sdk") -> dict[str, tuple]:
     )
     responses = reachable(definitions, response_seeds)
     shared = (split & responses) - inputs
-    lowering = Lowering(
-        definitions, inputs | (split - responses), mode_sensitive(definitions, shared)
-    )
-
+    synthesized_names: frozenset[str] = frozenset()
+    card_kinds: list[str] = []
     if include_card:
         if "Card" not in definitions or "CardKind" not in definitions:
             raise SystemExit("Card: missing `Card` or `CardKind` definition in `$defs`")
-        card_kinds = definitions["CardKind"].get("enum")
-        if not isinstance(card_kinds, list):
+        raw_card_kinds = definitions["CardKind"].get("enum")
+        if not isinstance(raw_card_kinds, list):
             raise SystemExit("CardKind: expected string enum in `$defs`")
+        card_kinds = raw_card_kinds
         unknown_kinds = [kind for kind in supported_kinds if kind not in card_kinds]
         if unknown_kinds:
             raise SystemExit(
                 f"typed_card_kinds: unknown CardKind entries {unknown_kinds!r}"
             )
-        synthesized_names = (
+        synthesized_names = frozenset(
             {f"Registered{kind}Card" for kind in card_kinds}
             | {"RegisteredUntypedCard", "TypedCardKind", "RegisteredCard"}
         )
-        reachable_defs = (
-            inputs | split | responses | {target(roots, root) for root in wire_roots}
-        )
-        collisions = sorted(synthesized_names & reachable_defs)
-        if collisions:
-            raise SystemExit(
-                f"{collisions[0]}: definition name collides with synthesized Card envelope type"
-            )
+
+    lowering = Lowering(
+        definitions,
+        inputs | (split - responses),
+        mode_sensitive(definitions, shared),
+        reserved=synthesized_names,
+    )
+
+    if include_card:
         schema = definitions["Card"]
         names = []
         for kind in supported_kinds:

@@ -35,6 +35,14 @@ spec:
       annotations: {wyrd.ai/scrape-port: "9464"}
     spec:
       terminationGracePeriodSeconds: 45
+      initContainers:
+        - name: prepare-signing-key
+          image: wyrd:kind
+          imagePullPolicy: Never
+          command: [/bin/sh, -c, "install -m 0600 /var/run/wyrd-secrets/signing.pem /run/wyrd/signing.pem"]
+          volumeMounts:
+            - {name: signing-secret, mountPath: /var/run/wyrd-secrets, readOnly: true}
+            - {name: signing, mountPath: /run/wyrd}
       containers:
         - name: wyrd
           image: wyrd:kind
@@ -81,8 +89,10 @@ spec:
           secret: {secretName: wyrd-peer-tls}
         - name: server-tls
           secret: {secretName: wyrd-server-tls}
-        - name: signing
+        - name: signing-secret
           secret: {secretName: wyrd-secrets, items: [{key: signing.pem, path: signing.pem}]}
+        - name: signing
+          emptyDir: {medium: Memory}
   volumeClaimTemplates:
     - metadata: {name: data}
       spec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 2Gi}}}
@@ -107,6 +117,14 @@ spec:
       annotations: {wyrd.ai/scrape-port: "9464"}
     spec:
       terminationGracePeriodSeconds: 45
+      initContainers:
+        - name: prepare-signing-key
+          image: wyrd:kind
+          imagePullPolicy: Never
+          command: [/bin/sh, -c, "install -m 0600 /var/run/wyrd-secrets/signing.pem /run/wyrd/signing.pem"]
+          volumeMounts:
+            - {name: signing-secret, mountPath: /var/run/wyrd-secrets, readOnly: true}
+            - {name: signing, mountPath: /run/wyrd}
       containers:
         - name: wyrd
           image: wyrd:kind
@@ -153,8 +171,10 @@ spec:
           secret: {secretName: wyrd-peer-tls}
         - name: server-tls
           secret: {secretName: wyrd-server-tls}
-        - name: signing
+        - name: signing-secret
           secret: {secretName: wyrd-secrets, items: [{key: signing.pem, path: signing.pem}]}
+        - name: signing
+          emptyDir: {medium: Memory}
 ---
 # Illustrative local target, not a production default: about ten successful
 # Oracle-executed reads per second per Oracle pod, capped at two replicas.

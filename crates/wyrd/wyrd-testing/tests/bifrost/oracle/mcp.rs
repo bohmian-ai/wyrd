@@ -752,6 +752,15 @@ mod pg_tests {
                 sdk_rows.push((labels.value(idx).to_owned(), scores.value(idx)));
             }
         }
+        let sdk_terminal = sdk_stream
+            .terminal()
+            .expect("SDK query stream received a validated terminal frame");
+        assert_eq!(
+            sdk_terminal.outcome,
+            wyrd_spec::vala::api::QueryTerminalOutcome::Success,
+            "SDK query terminal must succeed (not degraded): {sdk_terminal:?}"
+        );
+        assert_eq!(sdk_terminal.row_count, 3);
         assert_eq!(
             sdk_rows,
             vec![
@@ -868,17 +877,16 @@ mod pg_tests {
             .await
             .err()
             .expect("cards-only SDK query must be refused");
-        assert!(
-            sdk_err.to_string().contains("403")
-                || sdk_err
-                    .to_string()
-                    .contains("WYRD_PERMISSION_403_DENIED_RBAC")
-                || sdk_err
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("permission"),
-            "unexpected SDK refusal: {sdk_err}"
-        );
+        match &sdk_err {
+            wyrd_client::bifrost::BifrostClientError::Transport(transport) => {
+                assert_eq!(
+                    transport.code(),
+                    "WYRD_PERMISSION_403_DENIED_RBAC",
+                    "cards-only SDK refusal must carry exact RBAC problem code: {transport:?}"
+                );
+            }
+            other => panic!("expected Transport RBAC refusal from SDK, got: {other:?}"),
+        }
 
         let cards_only_token = bearer(&server, cards_only_secret)
             .await

@@ -24,7 +24,7 @@ echo "==> Preparing node_modules inside disposable worktree (offline-preferred)"
 pnpm --dir "$ui_dir" install --frozen-lockfile --prefer-offline >/dev/null
 
 cat >"$tmp/vite.rebuild.config.mts" <<EOF
-import base from "$ui_dir/vite.spa.config.ts";
+import base from "$ui_dir/vite.config.ts";
 const tag = process.env.WYRD_TEST_REBUILD_TAG ?? 'v1';
 const outDir = process.env.WYRD_TEST_REBUILD_OUT;
 export default {

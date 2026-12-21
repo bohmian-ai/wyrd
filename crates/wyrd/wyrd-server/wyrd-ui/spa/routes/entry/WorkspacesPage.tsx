@@ -1,11 +1,11 @@
 /** Generic, non-enumerating workspace discovery request (`/workspaces`). */
 import { useRef, useState, type FormEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { PROBLEMS, emailError, openProof, requestWorkspaceDiscovery } from '$lib/onboarding';
-import { CheckEmail, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '~/components/onboarding';
-import { Button, Field, Input } from '~/components/ui/core';
-import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { methodsQueryOptions } from '../../lib/queries';
+import { PROBLEMS, emailError, openProof, requestWorkspaceDiscovery } from '@spa/lib/onboarding';
+import { CheckEmail, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '@spa/components/onboarding';
+import { Button, Field, Input } from '@spa/components/ui/core';
+import { SpaHttpError, type ShownProblem } from '@spa/lib/problems';
+import { methodsQueryOptions } from '@spa/lib/queries';
 
 export default function WorkspacesPage() {
   const input = useRef<HTMLInputElement>(null);

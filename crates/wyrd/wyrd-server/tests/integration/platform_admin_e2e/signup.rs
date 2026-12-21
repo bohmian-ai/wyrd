@@ -390,31 +390,138 @@ async fn complete_from(
 /// A self-service signup cannot claim a reserved workspace slug such as
 /// `admin`, `platform` or `support`: completion answers the same `409` as
 /// a taken slug and no tenant row is written, so nobody can pose as the
-/// service operator.
+/// service operator. An operator may still provision `admin`, after which
+/// users can sign in and navigate to `/t/admin/...` without filtering.
 ///
 /// # Panics
-/// Panics when a reserved slug is claimed or refused differently from a
-/// taken one.
+/// Panics when a reserved slug is claimed, refused differently from a taken
+/// one, or fails operator provisioning, sign-in, or SPA routing.
 #[tokio::test(flavor = "multi_thread")]
 async fn signup_cannot_claim_a_reserved_slug() {
     let google = wiremock::MockServer::start().await;
-    let (srv, _session) = signup_server(&google).await;
+    let (srv, session) = signup_server(&google).await;
     let superuser = srv
         .pg_fixture()
         .superuser_pool()
         .expect("superuser pool opens");
     let proof = prove_signup(&srv, &google, "google-squatter").await;
 
+    let taken_slug = srv.pg_fixture().tenant_slug().to_owned();
+    let (taken_status, taken_session, taken_body) = complete_with(
+        &srv,
+        &proof,
+        "198.51.100.140",
+        &json!({ "slug": taken_slug, "display_name": "Taken" }),
+    )
+    .await;
+    assert_eq!(taken_status, StatusCode::CONFLICT, "{taken_body}");
+    assert!(taken_session.is_none());
+
     for slug in ["admin", "platform", "support"] {
         let body = json!({ "slug": slug, "display_name": "Official" });
-        let (status, session, body) = complete_with(&srv, &proof, "198.51.100.140", &body).await;
+        let (status, session_cookie, body) =
+            complete_with(&srv, &proof, "198.51.100.140", &body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{slug} is reserved: {body}");
-        assert!(session.is_none(), "{slug}: no session is issued");
+        assert_eq!(
+            body["code"], taken_body["code"],
+            "{slug} must return the exact same unavailable error code as a taken slug"
+        );
+        assert!(session_cookie.is_none(), "{slug}: no session is issued");
         assert!(
             statuses(&superuser, slug).await.is_empty(),
             "{slug}: no tenant row"
         );
     }
+
+    // Operator provisioning still permits `admin`, and human login + SPA routing work.
+    let (prov_status, prov_body) = social_call(
+        &srv,
+        social_request(
+            Method::POST,
+            "/platform/tenants",
+            Some(&session),
+            Some(json!({
+                "slug": "admin",
+                "display_name": "Admin Workspace",
+                "human_admin": {
+                    "username": "ops-admin",
+                    "password": "correct horse battery staple",
+                    "email": "ops-admin@example.test"
+                }
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(prov_status, StatusCode::OK, "{prov_body}");
+
+    let origin = super::SOCIAL_ORIGIN;
+    let login_req = Request::builder()
+        .method(Method::POST)
+        .uri("/auth/browser/password/login")
+        .header(header::ORIGIN, origin)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "tenant": "admin",
+                "username": "ops-admin",
+                "password": "correct horse battery staple"
+            })
+            .to_string(),
+        ))
+        .expect("login request");
+    let login_resp = srv.oneshot(login_req).await.expect("login response");
+    assert_eq!(
+        login_resp.status(),
+        StatusCode::OK,
+        "login to operator-provisioned admin tenant"
+    );
+    let session_cookie = login_resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|raw| {
+            raw.split(';')
+                .next()
+                .filter(|kv| kv.starts_with("wyrd_session_admin="))
+        })
+        .expect("session cookie for admin tenant")
+        .to_owned();
+
+    let session_req = Request::builder()
+        .method(Method::GET)
+        .uri("/auth/browser/session?tenant=admin")
+        .header(header::COOKIE, &session_cookie)
+        .body(Body::empty())
+        .expect("session request");
+    let session_resp = srv.oneshot(session_req).await.expect("session response");
+    assert_eq!(session_resp.status(), StatusCode::OK);
+    let session_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(session_resp.into_body(), 1024 * 64)
+            .await
+            .expect("session bytes"),
+    )
+    .expect("session json");
+    assert_eq!(
+        session_json["sessions"][0]["tenant"], "admin",
+        "{session_json}"
+    );
+
+    let spa_resp = srv
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/t/admin/settings/account")
+                .body(Body::empty())
+                .expect("spa request"),
+        )
+        .await
+        .expect("spa response");
+    assert_ne!(
+        spa_resp.status(),
+        StatusCode::NOT_FOUND,
+        "/t/admin/settings/account must route to the SPA, not 404"
+    );
 }
 
 /// Every signup throttle answers `429` with a whole-second `Retry-After`

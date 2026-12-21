@@ -109,9 +109,18 @@ rm -rf "$orphan"
 
 # --- Scenario 2: cross-boundary changes and uncertainty preserve proof -------
 
-check_selection "wire contract selects codegen, SDKs, and journeys" \
-  "full_gate=false rust_client=true typescript=true python=true storage=true identity=true docs=true ci_lanes~codegen:check ci_lanes~py:test:integration ci_lanes~ts:test:integration ci_lanes~ts:napi:check ci_lanes~test:bifrost:gate ci_lanes~test:wyrd ci_lanes~test:shared" \
+check_selection "wire contract selects codegen, SDKs, UI, browser suites, and packaging" \
+  "full_gate=false rust_client=true typescript=true python=true storage=true identity=true docs=true ui=true package_server=true ci_lanes~codegen:check ci_lanes~py:test:integration ci_lanes~ts:test:integration ci_lanes~ts:napi:check ci_lanes~test:bifrost:gate ci_lanes~test:wyrd ci_lanes~test:shared ci_lanes~test:board:ui" \
   "crates/wyrd-spec/src/lib.rs"
+check_selection "schema registration selects codegen, docs, SDKs, UI, browser suites, and packaging" \
+  "full_gate=false rust_client=true typescript=true python=true identity=true docs=true ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui" \
+  "crates/wyrd-spec/examples/gen_schemas.rs"
+check_selection "Python contract generator selects generator drift, docs, SDKs, UI, browser suites, and packaging" \
+  "full_gate=false docs=true typescript=true ui=true package_server=true ci_lanes~codegen:check ci_lanes~ts:napi:check ci_lanes~ts:test:integration ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "scripts/gen_ts_types.py"
+check_selection "Python contract generator tests select generator drift, docs, SDKs, UI, browser suites, and packaging" \
+  "full_gate=false docs=true typescript=true ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "scripts/test_gen_ts_types.py"
 check_selection "shared client selects SDK platforms and journeys" \
   "full_gate=false rust_client=true typescript=true python=true identity=true ci_lanes~codegen:check ci_lanes~py:test:integration ci_lanes~ts:test:integration ci_lanes~test:bifrost:gate" \
   "crates/shared/wyrd-client/src/config.rs"
@@ -154,14 +163,35 @@ check_selection "planning-only change selects nothing" \
 check_selection "docs-only change runs docs checks" \
   "full_gate=false docs=true ui=false ci_lanes= rust_client=false identity=false" \
   "docs/src/index.mdx"
-check_selection "UI-only change runs UI checks" \
-  "full_gate=false ui=true ci_lanes= identity=false storage=false rust_client=false" \
-  "crates/wyrd/wyrd-server/wyrd-ui/app/routes/home.tsx"
+check_selection "SPA source change selects UI checks, Chromium suites, and server packaging" \
+  "full_gate=false ui=true package_server=true ci_lanes~test:board:ui ci_lanes~test:identity:ui identity=false storage=false rust_client=false" \
+  "crates/wyrd/wyrd-server/wyrd-ui/spa/routes/tenant/AccountPage.tsx"
+check_selection "browser harness change selects UI checks and Chromium suites without server packaging" \
+  "full_gate=false ui=true package_server=false ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "crates/wyrd/wyrd-server/wyrd-ui/tests/account.integration.test.ts"
+check_selection "brand token change selects codegen drift, UI checks, Chromium suites, and server packaging" \
+  "full_gate=false ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "crates/wyrd/wyrd-server/wyrd-ui/brand/palette.json"
+check_selection "generated SPA contracts change selects codegen drift, UI checks, Chromium suites, and server packaging" \
+  "full_gate=false ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "crates/wyrd/wyrd-server/wyrd-ui/spa/generated/contracts.ts"
+check_selection "installer or init change selects CLI suite and local-dev journey" \
+  "full_gate=false ci_lanes~test:wyrd ci_lanes~test:local-dev:journey" \
+  "crates/wyrd/wyrd-cli/src/init.rs"
+check_selection "bundle script change selects CLI suite, local-dev journey, and image packaging" \
+  "full_gate=false package_server=true ci_lanes~test:wyrd ci_lanes~test:local-dev:journey" \
+  "scripts/build.sh"
+check_selection "Dockerfile or startup script change selects image packaging without full gate" \
+  "full_gate=false package_server=true ci_lanes=" \
+  "docker/official/debian/Dockerfile"
+check_selection "startup identity forwarding script selects image packaging" \
+  "full_gate=false package_server=true ci_lanes=" \
+  "scripts/server/test-startup-identity.sh"
 check_selection "Python SDK change runs Python on both platforms and its journey" \
   "full_gate=false python=true typescript=false ci_lanes~py:test:integration ci_lanes~codegen:check" \
   "sdks/wyrd-sdk-python/python/wyrd/__init__.py"
-check_selection "TypeScript SDK change runs TypeScript on both platforms, its journey, and the UI" \
-  "full_gate=false typescript=true ui=true python=false ci_lanes~ts:test:integration ci_lanes~ts:napi:check" \
+check_selection "TypeScript SDK change runs TypeScript on both platforms and its journey without UI coupling" \
+  "full_gate=false typescript=true ui=false package_server=false python=false ci_lanes~ts:test:integration ci_lanes~ts:napi:check ci_lanes~codegen:check" \
   "sdks/wyrd-sdk-ts/wyrd/src/index.ts"
 check_selection "Python example runs Python checks" "full_gate=false python=true" \
   "examples/python/demo.py"
@@ -247,7 +277,7 @@ rust:gateway: test:gateway:gate (cache test)
 rust:bifrost: test:bifrost:gate (cache test)
 storage: test:storage:matrix (cache test)
 python: py:test:integration (cache test)
-typescript+rust:journeys: ts:napi:check ts:test:integration test:identity:journey test:rust-sdk:journey test:examples (cache journeys-typescript, saves cache, on RunsOn)" \
+typescript+rust:journeys: ts:napi:check ts:test:integration test:identity:journey test:rust-sdk:journey test:local-dev:journey test:examples (cache journeys-typescript, saves cache, on RunsOn)" \
   "$(jobs_for crates/wyrd/wyrd-server/src/state.rs)"
 
 # The complete gate runs every gate shard in mise.toml exactly once: six hosted
@@ -361,9 +391,12 @@ check_selection "shared Skald change builds the server image" \
 check_selection "wire contract builds the server image" \
   "package_server=true" \
   "crates/wyrd-spec/src/lib.rs"
-check_selection "UI change leaves the server image alone" \
+check_selection "shipped SPA source builds the server image" \
+  "package_server=true" \
+  "crates/wyrd/wyrd-server/wyrd-ui/spa/routes/tenant/AccountPage.tsx"
+check_selection "browser test harness leaves the server image alone" \
   "package_server=false" \
-  "crates/wyrd/wyrd-server/wyrd-ui/app/routes/home.tsx"
+  "crates/wyrd/wyrd-server/wyrd-ui/tests/account.integration.test.ts"
 check_selection "TypeScript SDK change leaves the server image alone" \
   "package_server=false" \
   "sdks/wyrd-sdk-ts/wyrd/src/index.ts"

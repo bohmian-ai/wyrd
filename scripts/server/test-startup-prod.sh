@@ -10,9 +10,9 @@
 #                                policy-less schema); a failed migration
 #                                exits nonzero, serve stays unready, and the
 #                                retry succeeds without losing tenant data.
-#   startup_image_journey        migrate, serve, idempotent setup, nginx routes
-#                                (API, OAuth metadata, health, MCP stream, no
-#                                authz check),
+#   startup_image_journey        migrate, serve, idempotent setup, direct Rust
+#                                routes (API, OAuth metadata, health, MCP stream,
+#                                embedded SPA, no authz check),
 #                                public Rust SDK over HTTP and derived gRPC,
 #                                restart into APP_ENV=production, persistence.
 #
@@ -41,6 +41,7 @@ migrate() { docker run --rm --network "$net" "${serving_env[@]:0:4}" "$image" wy
 expect_serve_refusal() {
   local output
   if output="$(timeout 120 docker run --rm --network "$net" "${serving_env[@]}" "${serving_mounts[@]}" \
+      -e WYRD_SERVER_TLS_DIR=/run/wyrd/tls \
       "$image" wyrd-server 2>&1)"; then
     fail "serve started against a schema that should be refused ($1)"
   fi
@@ -57,7 +58,7 @@ expect_migrate_refusal() {
 }
 
 sdk_phase() {
-  WYRD_SERVER_URL="$http" WYRD_API_KEY="$api_key" WYRD_STARTUP_STATE_DIR="$work" \
+  SSL_CERT_FILE="$ca_cert" WYRD_SERVER_URL="$http" WYRD_API_KEY="$api_key" WYRD_STARTUP_STATE_DIR="$work" \
     cargo nextest run --locked -p wyrd-client --test integration \
     --run-ignored=only -E "test(=startup_image_journey::$1)"
 }
@@ -99,17 +100,17 @@ api_key="$(sed -n 's/^admin_credential: //p' <<<"$setup_out")"
 setup_acme | grep -q "already set up" \
   || fail "second setup was not a no-op"
 
-[[ "$(curl -fsS "$http/healthz")" == ok ]] || fail "healthz through nginx"
-curl -fsS "$http/openapi.json" | python3 -c '
+[[ "$(tls_curl -fsS "$http/healthz")" == ok ]] || fail "healthz"
+tls_curl -fsS "$http/openapi.json" | python3 -c '
 import json, sys
 paths = json.load(sys.stdin)["paths"]
 if "/v1/tenants/{tenantKey}/cards" not in paths or "/v1/cards" in paths:
     sys.exit("expected only the tenant-scoped Cards route")
 ' || fail "served Cards inventory"
-curl -fsS "$http/openapi.json" | grep -q 'authz/check' && fail "authz check still in OpenAPI"
-curl -fsS "$http/.well-known/oauth-authorization-server" | grep -q '"issuer"' \
-  || fail "OAuth metadata through nginx"
-token="$(curl -fsS -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+tls_curl -fsS "$http/openapi.json" | grep -q 'authz/check' && fail "authz check still in OpenAPI"
+tls_curl -fsS "$http/.well-known/oauth-authorization-server" | grep -q '"issuer"' \
+  || fail "OAuth metadata"
+token="$(tls_curl -fsS -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
   --data-urlencode "subject_token=$api_key" \
   -d subject_token_type=urn:wyrd:oauth:token-type:api_key "$http/auth/token" \
   | python3 -c '
@@ -120,10 +121,10 @@ if grant.get("tenant") != "acme":
 print(grant["access_token"])
 ')" || fail "tenant token exchange"
 # The tenant mount authenticates before routing, so only an authenticated probe can see 404.
-authz_check="$(curl -s -w '\n%{http_code}' -X POST -H "x-wyrd-access-token: Bearer $token" \
+authz_check="$(tls_curl -s -w '\n%{http_code}' -X POST -H "x-wyrd-access-token: Bearer $token" \
   -H 'content-type: application/json' -d '{}' "$http/v1/tenants/acme/authz/check")"
 [[ "${authz_check##*$'\n'}" == 404 ]] || fail "/v1/tenants/acme/authz/check is still routed: $authz_check"
-mcp="$(curl -sS -N --max-time 30 -D - -H "x-wyrd-access-token: Bearer $token" \
+mcp="$(tls_curl -sS -N --max-time 30 -D - -H "x-wyrd-access-token: Bearer $token" \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -H 'mcp-method: server/discover' -H 'mcp-protocol-version: 2026-07-28' \
   -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
@@ -158,9 +159,10 @@ passed+=(migration_refusal_and_retry)
 echo "== startup_image_journey: restart in the production profile"
 start_app production
 ui_sign_in "$api_key"
+platform_console_routes
 passed+=(startup_image_journey:ui_prod)
 sdk_phase startup_image_verify
 passed+=(startup_image_journey:verify)
 
 [[ ${#passed[@]} -eq 4 ]] || fail "only ${passed[*]} ran"
-echo "server startup prod lane: PASS (${passed[*]})"
+echo "server startup prod lane: PASS (${passed[*]}, image $image)"

@@ -1,6 +1,6 @@
 /** Signup email proof confirmation (`/signup/verify`). */
-import { verifySignup } from '$lib/onboarding';
-import { Done, Proof, WIDE_PRIMARY } from '~/components/onboarding';
+import { verifySignup } from '@spa/lib/onboarding';
+import { Done, Proof, WIDE_PRIMARY } from '@spa/components/onboarding';
 
 export default function SignupVerifyPage() {
   return (

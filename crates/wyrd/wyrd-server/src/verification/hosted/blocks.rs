@@ -705,6 +705,7 @@ mod tests {
     /// # Panics
     /// Panics when the run fails, the histogram observation, wait,
     /// residual, or parts are wrong, or a production histogram repeats it.
+    #[cfg(feature = "bench")]
     #[tokio::test]
     async fn histogram_overhead_excludes_real_overlapping_blocks() {
         use wyrd_benchmark as timing;

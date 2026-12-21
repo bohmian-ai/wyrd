@@ -3453,5 +3453,42 @@ async fn console_private_responses() {
             public.headers().get("cache-control")
         );
     }
+
+    // Platform SPA document routes serve the anonymous HTML shell (or 503 when
+    // compiled without embedded assets), while platform APIs never fall through to HTML.
+    for page in ["/platform", "/platform/ui", "/platform/ui/callback"] {
+        let resp = http
+            .get(format!("{base}{page}"))
+            .header("accept", "text/html")
+            .send()
+            .await
+            .expect("platform page");
+        assert_ne!(resp.status(), StatusCode::NOT_FOUND, "{page}");
+        if resp.status() == StatusCode::OK {
+            assert_eq!(resp.headers()["content-type"], "text/html; charset=utf-8");
+            assert_eq!(resp.headers()["cache-control"], "no-cache");
+        }
+    }
+    for api_path in [
+        "/platform/tenants",
+        "/platform/admins",
+        "/platform/browser/session",
+    ] {
+        let resp = http
+            .get(format!("{base}{api_path}"))
+            .header("accept", "text/html")
+            .send()
+            .await
+            .expect("platform api");
+        let media = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            !media.starts_with("text/html"),
+            "{api_path} fell through to HTML ({media})"
+        );
+    }
     server.shutdown().await.expect("shutdown");
 }

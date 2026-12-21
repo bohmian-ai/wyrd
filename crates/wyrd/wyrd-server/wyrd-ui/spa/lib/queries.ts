@@ -1,23 +1,31 @@
 /**
- * Shared TanStack Query options for entry, session, shell, and Account reads.
- * Route loaders and components share these exact option objects so preloads
- * and re-renders never trigger duplicate requests.
+ * Shared TanStack Query keys, options, invalidation prefixes, and Account
+ * credential mutations. Route loaders and components share these exact option
+ * objects so preloads and re-renders never trigger duplicate requests.
  */
-import { queryOptions } from '@tanstack/react-query';
-import { credentialsPath } from '$lib/account';
+import { queryOptions, type QueryClient } from '@tanstack/react-query';
 import type {
   BrowserSessionView,
-  BrowserSessionsResponse,
+  CreateUserCredentialRequest,
   CredentialListResponse,
   CurrentUserProfile,
-  LoginMethods,
-} from '$lib/browser-contracts';
-import { loadMoreWorkspaces, readSignupProof, type DiscoveryPage } from '$lib/onboarding';
+  DiscoveryPage,
+  IssuedCredential,
+  LoginMethodsResponse,
+  SignupProofResponse,
+} from '@spa/generated/contracts';
+import {
+  deleteUserCredential,
+  getBrowserSessions,
+  getCurrentUserProfile,
+  getLoginMethods,
+  listPrincipalCredentials,
+  postCreateUserCredential,
+} from './http';
+import { fetchDiscoveryPage, fetchSignupProof } from './onboarding';
 import { CACHE_TIERS } from './query';
-import { classifyHttpError, fallbackProblem, SpaHttpError, type WyrdProblem } from './problems';
-import { sameOriginJson } from './session';
 
-/** Normalized query keys: always scoped by tenant, viewer (when known), operation, and normalized inputs. */
+/** Normalized query keys and invalidation prefixes: always scoped by tenant, viewer (when known), operation, and normalized inputs. */
 export const queryKeys = {
   session: (tenantKey: string) => ['session', tenantKey] as const,
   sessionList: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'session-list'] as const,
@@ -25,26 +33,18 @@ export const queryKeys = {
   signupProof: () => ['signup', 'proof'] as const,
   discoveryPage: (cursor: string) => ['workspaces', 'discovery', cursor] as const,
   profile: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'profile'] as const,
+  credentialsPrefix: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'credentials'] as const,
   credentials: (tenantKey: string, viewerId: string, after: string | null) =>
     ['tenant', tenantKey, viewerId, 'credentials', after ?? ''] as const,
 };
-
-function onboardingReadError(problem: WyrdProblem, signal: AbortSignal): SpaHttpError {
-  if (problem.status === 0 && signal.aborted) {
-    return new SpaHttpError(0, fallbackProblem(0), 'aborted');
-  }
-  return new SpaHttpError(problem.status, problem, classifyHttpError(problem.status, problem));
-}
 
 /** Selected workspace session (`GET /auth/browser/session?tenant=<key>`). */
 export function selectedSessionQueryOptions(tenantKey: string) {
   return queryOptions({
     queryKey: queryKeys.session(tenantKey),
     queryFn: async ({ signal }): Promise<BrowserSessionView | null> => {
-      const result = await sameOriginJson<BrowserSessionsResponse>(
-        `/auth/browser/session?tenant=${encodeURIComponent(tenantKey)}`,
-        { signal },
-      );
+      const result = await getBrowserSessions({ tenant: tenantKey }, signal);
       return result.sessions.find((session) => session.tenant === tenantKey) ?? null;
     },
     staleTime: 0,
@@ -56,10 +56,10 @@ export function selectedSessionQueryOptions(tenantKey: string) {
 
 /** Advertised authentication methods (`GET /auth/browser/methods[?tenant=<key>]`). */
 export function methodsQueryOptions(tenantKey: string | null) {
-  const query = tenantKey === null ? '' : `?tenant=${encodeURIComponent(tenantKey)}`;
   return queryOptions({
     queryKey: queryKeys.methods(tenantKey),
-    queryFn: ({ signal }) => sameOriginJson<LoginMethods>(`/auth/browser/methods${query}`, { signal }),
+    queryFn: ({ signal }): Promise<LoginMethodsResponse> =>
+      getLoginMethods(tenantKey === null ? {} : { tenant: tenantKey }, signal),
     ...CACHE_TIERS.settings,
   });
 }
@@ -68,11 +68,7 @@ export function methodsQueryOptions(tenantKey: string | null) {
 export function signupProofQueryOptions() {
   return queryOptions({
     queryKey: queryKeys.signupProof(),
-    queryFn: async ({ signal }): Promise<{ method: string }> => {
-      const result = await readSignupProof(signal);
-      if ('method' in result) return result;
-      throw onboardingReadError(result.problem, signal);
-    },
+    queryFn: ({ signal }): Promise<SignupProofResponse> => fetchSignupProof(signal),
     staleTime: 0,
     gcTime: 0,
   });
@@ -82,11 +78,7 @@ export function signupProofQueryOptions() {
 export function discoveryPageQueryOptions(cursor: string) {
   return queryOptions({
     queryKey: queryKeys.discoveryPage(cursor),
-    queryFn: async ({ signal }): Promise<DiscoveryPage> => {
-      const result = await loadMoreWorkspaces(cursor, signal);
-      if ('workspaces' in result) return result;
-      throw onboardingReadError(result.problem, signal);
-    },
+    queryFn: ({ signal }): Promise<DiscoveryPage> => fetchDiscoveryPage(cursor, signal),
     staleTime: Number.POSITIVE_INFINITY,
     gcTime: 300_000,
   });
@@ -96,8 +88,7 @@ export function discoveryPageQueryOptions(cursor: string) {
 export function profileQueryOptions(tenantKey: string, viewerId: string) {
   return queryOptions({
     queryKey: queryKeys.profile(tenantKey, viewerId),
-    queryFn: ({ signal }) =>
-      sameOriginJson<CurrentUserProfile>(`/v1/tenants/${encodeURIComponent(tenantKey)}/principals/me`, { signal }),
+    queryFn: ({ signal }): Promise<CurrentUserProfile> => getCurrentUserProfile(tenantKey, signal),
     ...CACHE_TIERS.settings,
   });
 }
@@ -106,10 +97,12 @@ export function profileQueryOptions(tenantKey: string, viewerId: string) {
 export function credentialsQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
   return queryOptions({
     queryKey: queryKeys.credentials(tenantKey, viewerId, after),
-    queryFn: ({ signal }) =>
-      sameOriginJson<CredentialListResponse>(
-        `/v1/tenants/${encodeURIComponent(tenantKey)}${credentialsPath(viewerId, after)}`,
-        { signal },
+    queryFn: ({ signal }): Promise<CredentialListResponse> =>
+      listPrincipalCredentials(
+        tenantKey,
+        viewerId,
+        after ? { limit: 50, cursor: after } : { limit: 50 },
+        signal,
       ),
     ...CACHE_TIERS.settings,
   });
@@ -119,10 +112,44 @@ export function credentialsQueryOptions(tenantKey: string, viewerId: string, aft
 export function sessionListQueryOptions(tenantKey: string, viewerId: string) {
   return queryOptions({
     queryKey: queryKeys.sessionList(tenantKey, viewerId),
-    queryFn: async ({ signal }) => {
-      const result = await sameOriginJson<BrowserSessionsResponse>('/auth/browser/session', { signal });
+    queryFn: async ({ signal }): Promise<readonly BrowserSessionView[]> => {
+      const result = await getBrowserSessions({}, signal);
       return result.sessions;
     },
     ...CACHE_TIERS.settings,
   });
+}
+
+/** Invalidate only the specified viewer's personal credential pages without touching profile, sessions, or other viewers. */
+export function invalidateViewerCredentials(
+  queryClient: QueryClient,
+  tenantKey: string,
+  viewerId: string,
+): Promise<void> {
+  return queryClient.invalidateQueries({
+    queryKey: queryKeys.credentialsPrefix(tenantKey, viewerId),
+  });
+}
+
+/** Issue a personal API key through the single HTTP owner and invalidate only that viewer's credential pages. */
+export async function issueViewerCredential(
+  queryClient: QueryClient,
+  tenantKey: string,
+  viewerId: string,
+  body: CreateUserCredentialRequest,
+): Promise<IssuedCredential> {
+  const issued = await postCreateUserCredential(tenantKey, viewerId, body);
+  await invalidateViewerCredentials(queryClient, tenantKey, viewerId);
+  return issued;
+}
+
+/** Revoke a personal API key through the single HTTP owner and invalidate only that viewer's credential pages. */
+export async function revokeViewerCredential(
+  queryClient: QueryClient,
+  tenantKey: string,
+  viewerId: string,
+  credentialId: string,
+): Promise<void> {
+  await deleteUserCredential(tenantKey, viewerId, credentialId);
+  await invalidateViewerCredentials(queryClient, tenantKey, viewerId);
 }

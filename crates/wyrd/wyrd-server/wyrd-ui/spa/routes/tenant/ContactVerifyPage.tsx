@@ -1,8 +1,8 @@
 /** Initiating-browser recovery email proof verification (`/t/$tenantKey/contact/verify`). */
 import { useState } from 'react';
 import { useParams } from '@tanstack/react-router';
-import { PROBLEMS, verifyContactProof } from '$lib/onboarding';
-import { Done, Proof, WIDE } from '~/components/onboarding';
+import { PROBLEMS, verifyContactProof } from '@spa/lib/onboarding';
+import { Done, Proof, WIDE } from '@spa/components/onboarding';
 
 export default function ContactVerifyPage() {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };

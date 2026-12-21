@@ -12,12 +12,12 @@ import {
   startEmailSignup,
   turnstile,
   verifySignup,
-} from '$lib/onboarding';
-import { CheckEmail, Done, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '~/components/onboarding';
-import { PasswordInput } from '~/components/settings/controls';
-import { Button, Field, Input } from '~/components/ui/core';
-import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { methodsQueryOptions, signupProofQueryOptions } from '../../lib/queries';
+} from '@spa/lib/onboarding';
+import { CheckEmail, Done, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '@spa/components/onboarding';
+import { PasswordInput } from '@spa/components/settings/controls';
+import { Button, Field, Input } from '@spa/components/ui/core';
+import { SpaHttpError, type ShownProblem } from '@spa/lib/problems';
+import { methodsQueryOptions, signupProofQueryOptions } from '@spa/lib/queries';
 
 export default function SignupWorkspacePage() {
   const methodsQuery = useQuery(methodsQueryOptions(null));

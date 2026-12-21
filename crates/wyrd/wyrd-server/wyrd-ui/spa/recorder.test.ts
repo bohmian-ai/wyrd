@@ -7,7 +7,7 @@ import {
   computeWaves,
   sanitizePath,
   type RecordedRequest,
-} from '../app/lib/spa-recorder';
+} from '../tests/support/recorder';
 
 function req(
   id: number,

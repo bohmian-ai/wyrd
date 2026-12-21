@@ -69,11 +69,10 @@ function block(css, selector) {
 
 test('all application projections carry every approved role value in both modes', () => {
   const workbench = byName('brand/theme.css');
-  const components = byName('packages/ui/src/lib/theme.css');
   const docs = byName('docs/src/styles/wyrd-tokens.css');
   const blocks = {
-    light: [block(components, '[data-mode="light"]'), block(workbench, '[data-mode="light"]'), block(docs, ':root[data-theme="light"]')],
-    dark: [block(components, '[data-mode="dark"]'), block(workbench, '[data-mode="dark"]'), block(docs, ':root[data-theme="dark"]')]
+    light: [block(workbench, '[data-mode="light"]'), block(docs, ':root[data-theme="light"]')],
+    dark: [block(workbench, '[data-mode="dark"]'), block(docs, ':root[data-theme="dark"]')]
   };
   for (const [token, [light, dark]] of Object.entries(ROLES)) {
     for (const b of blocks.light) assert.equal(b[token], light, `${token} light`);
@@ -82,14 +81,12 @@ test('all application projections carry every approved role value in both modes'
 });
 
 test('each mode block draws native scrollbars and controls in its own scheme', () => {
-  for (const path of ['brand/theme.css', 'packages/ui/src/lib/theme.css']) {
-    for (const mode of ['light', 'dark']) {
-      const css = byName(path);
-      const start = css.indexOf(`[data-mode="${mode}"] {`);
-      const body = css.slice(start, css.indexOf('}', start));
-      assert.match(body, new RegExp(`color-scheme: ${mode};`), `${path} ${mode}`);
-      assert.match(body, /scrollbar-color: var\(--muted\) transparent;/, `${path} ${mode}`);
-    }
+  for (const mode of ['light', 'dark']) {
+    const css = byName('brand/theme.css');
+    const start = css.indexOf(`[data-mode="${mode}"] {`);
+    const body = css.slice(start, css.indexOf('}', start));
+    assert.match(body, new RegExp(`color-scheme: ${mode};`), `brand/theme.css ${mode}`);
+    assert.match(body, /scrollbar-color: var\(--muted\) transparent;/, `brand/theme.css ${mode}`);
   }
 });
 
@@ -143,17 +140,4 @@ test('a used pair below its contrast floor fails in the mode that breaks it', ()
   const failures = contrastFailures(faded);
   assert.ok(failures.length > 0);
   assert.ok(failures.every((f) => f.includes('--muted') && f.includes('[dark]')), failures.join('\n'));
-});
-
-test('component contracts list exactly the built components and the placeable catalog', async () => {
-  const { readFileSync } = await import('node:fs');
-  const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
-  const { components } = JSON.parse(read('./components.json'));
-  const exported = [...read('../packages/ui/src/lib/index.ts').matchAll(/export \{ default as (\w+)/g)].map((m) => m[1]);
-  const chrome = Object.keys(components).filter((name) => !exported.includes(name));
-  assert.deepEqual(exported.filter((name) => !components[name]), [], 'every wyrd-ai-ui component has a contract');
-  for (const name of chrome) assert.equal(components[name].catalog, false, `${name} is chrome, never placeable`);
-  const placeable = Object.keys(components).filter((name) => components[name].catalog).sort();
-  const catalog = Object.keys(JSON.parse(read('../packages/ui/src/lib/catalog.json')).components).sort();
-  assert.deepEqual(placeable, catalog, 'catalog: true matches catalog.json');
 });

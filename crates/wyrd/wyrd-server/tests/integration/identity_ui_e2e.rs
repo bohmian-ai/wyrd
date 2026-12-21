@@ -1,47 +1,22 @@
-//! Production UI identity journey host.
+//! Embedded SPA browser journey host and single Vitest launcher.
 //!
-//! Starts two real Wyrd server replicas over one Postgres on bound sockets,
-//! with nothing configured for sign-in, seeds an SSO tenant (Active Keycloak
-//! connection), an OIDC-off tenant (API keys only), three switch tenants (two
-//! on the same Keycloak issuer, one on Dex, a different provider), and a
-//! provider-replacement tenant (Active first realm, replaced by the second
-//! Keycloak realm through the settings page), starts two production
-//! BFF processes (`node build`) configured as `wyrd init` configures
-//! them, with the public origin set and `/auth/*` forwarded to their server —
-//! the first in front of replica A over loopback HTTP, the second in front of
-//! replica B only through a Node TLS terminator whose certificate the
-//! repository's test CA issues and the BFF trusts — and runs the Vitest HTTP journey
-//! `app/lib/server/auth/production-auth.integration.test.ts` against them. The
-//! journey drives both BFFs over HTTP like a browser behind a TCP load
-//! balancer, reaching every `/auth/*` route only through a BFF's public
-//! origin; no Vitest mock stands in for the BFF or the server. Rust owns every
-//! browser session in Postgres; the BFFs hold none, so the journey also signs
-//! in on one replica, uses the session on the other, and on a BFF replica it
-//! starts only after sign-in.
-//!
-//! Ignored so the family lanes, which start no identity provider or BFF, skip
-//! it visibly; `mise run test:identity:ui` builds the UI and runs it.
-//!
-//! `production_ui_nginx_journey` drives the same browser flow through the
-//! official image's nginx public origin instead; its lane,
-//! `mise run test:identity:ui:container`, builds and serves that image.
-//!
-//! Every connection is activated as a deployment would: staged, tested
-//! through one real provider sign-in returned to the server's callback, and
-//! activated with the tenant's recovery key.
+//! Owns [`run_ui_vitest`], the single crate-visible Vitest invocation owner
+//! shared across browser journey tests, together with real-server fixtures for
+//! Account (`board_ui_journey`), onboarding (`onboarding_ui_journey`),
+//! multi-replica SSO (`production_ui_journey`), direct container identity
+//! (`production_ui_container_journey`), and direct Rust usage verification
+//! (`usage_ui_journey`). Zero Node BFF or bundled NGINX is started.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
-use wyrd_testing::bifrost::peer_ca::BifrostPeerCa;
-use wyrd_testing::github::{GithubAppMock, PullRequest};
+use wyrd_testing::human_login::{post_password_login, tenant_session_cookie};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
-
-use super::pg_github_pull_requests::{INSTALLATION, REPOSITORY, install};
 
 /// Keycloak realm issuer the lane's compose service serves.
 fn keycloak_issuer() -> String {
@@ -75,25 +50,145 @@ const SWITCH_SECOND_TENANT: &str = "ui-switch-second";
 /// Switch tenant on the same Keycloak issuer and client as
 /// [`SWITCH_KEYCLOAK_TENANT`], for same-issuer cross-tenant refusal.
 const SWITCH_PEER_TENANT: &str = "ui-switch-peer";
-/// Tenant whose first-realm connection is replaced by the second realm
-/// through settings.
-const REPLACEMENT_TENANT: &str = "ui-replace";
+/// The password of each board/account tenant's local User, `<service>-human`.
+const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
+/// The client-address header trusted ingress supplies.
+const CLIENT_ADDRESS_HEADER: &str = "x-real-ip";
 
-/// A journey child process (a BFF replica or the TLS terminator) killed when
-/// the journey ends, however it ends.
-struct Bff {
-    /// The running `node` process.
-    child: Child,
-    /// The origin the process listens on.
-    url: String,
+/// Provider-independent Account and 003B Board-transfer cases run by `test:board:ui`.
+const ACCOUNT_CORE_CASES: &[&str] = &[
+    "Workspace shell keeps navigation, modal focus cycle, desktop-resize close, and content within the viewport",
+    "Account cold load overlaps session and route module, proves real cursor continuation, warm reuse, zero-read shell, and live negative controls",
+    "Account personal API key lifecycle enforces bounds, scopes, authoritative metadata, secret cleanup, and durable revocation",
+    "Password change distinguishes wrong current password from expiry, then rotates password and revokes sibling sessions",
+    "Entry availability exhausts retries before manual Retry, preserves mounted draft on non-placeholder chunk failure, and allows explicit Reload",
+    "Delayed identity transitions cancel real server reads, preserve source tabs, recover Back retry, and evict only refused resource",
+    "Visual & responsive check covers all six assigned studies at 1280, 1440, and 390 in both themes",
+    "Invitations and direct admin reset codes enforce acceptance, revocation, single use, and no auto-login",
+    "Account pages 51 active personal credentials across the 50-row boundary without rediscovery or unrelated counts",
+    "Rust deep link, ambiguous cookies, foreign origin mutation, workspace switch, and sign-out enforce embedded host isolation",
+];
+
+/// Provider-dependent Account cases run under `test:identity:ui`.
+const ACCOUNT_PROVIDER_CASES: &[&str] = &[
+    "Mail-backed verified signup, browser-bound discovery, recovery email, and mailed password reset work end-to-end",
+    "Provider login verifies advertised order, mandatory SSO, real completion redirect, and sibling broadcast",
+];
+
+/// Active Vitest integration suites under `wyrd-ui/tests/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveUiSuite {
+    /// Embedded Account, shell, and entry journeys (`tests/account.integration.test.ts`).
+    Account,
+    /// Mailpit and Google/Turnstile onboarding journeys (`tests/onboarding.integration.test.ts`).
+    Onboarding,
+    /// Multi-replica Rust SSO and credential journeys (`tests/production-auth.integration.test.ts`).
+    ProductionAuth,
 }
 
-impl Drop for Bff {
-    /// Kill and reap the process so no child outlives the journey.
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+impl ActiveUiSuite {
+    /// Repository-relative test file path inside `wyrd-ui/`.
+    pub(crate) const fn file(self) -> &'static str {
+        match self {
+            Self::Account => "tests/account.integration.test.ts",
+            Self::Onboarding => "tests/onboarding.integration.test.ts",
+            Self::ProductionAuth => "tests/production-auth.integration.test.ts",
+        }
     }
+
+    /// Environment variable carrying the serialized fixture JSON for this suite.
+    pub(crate) const fn fixture_env(self) -> &'static str {
+        match self {
+            Self::Account => "WYRD_UI_BOARD",
+            Self::Onboarding => "WYRD_UI_ONBOARDING",
+            Self::ProductionAuth => "WYRD_UI_JOURNEY",
+        }
+    }
+}
+
+/// Selected subset of `board_ui_journey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoardSuiteSelection {
+    /// Provider-independent Account and 003B Board-transfer cases.
+    Core,
+    /// Mailpit + Keycloak + Dex provider-dependent Account cases.
+    Providers,
+    /// All Account cases (requires Mailpit + Keycloak + Dex).
+    Full,
+}
+
+/// Parse `WYRD_UI_BOARD_SUITE` and reject unknown or retired suite names.
+fn parse_board_suite(raw: Option<&str>) -> Result<BoardSuiteSelection, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(BoardSuiteSelection::Core),
+        Some(value) => match value.to_ascii_lowercase().as_str() {
+            "account" | "core" => Ok(BoardSuiteSelection::Core),
+            "providers" => Ok(BoardSuiteSelection::Providers),
+            "full" => Ok(BoardSuiteSelection::Full),
+            other => Err(format!(
+                "unknown WYRD_UI_BOARD_SUITE={other:?}; expected one of 'account', 'providers', or 'full'"
+            )),
+        },
+    }
+}
+
+/// Mailpit and OIDC issuer endpoints required for provider-dependent suites.
+#[derive(Debug)]
+struct ProviderEnv {
+    /// Mailpit `(smtp, api)` endpoints.
+    mailpit: (String, String),
+    /// OIDC `(keycloak, dex)` issuer URLs.
+    oidc: (String, String),
+}
+
+/// Require Mailpit and OIDC provider environment variables for provider suites.
+fn require_provider_env(
+    smtp: Option<String>,
+    api: Option<String>,
+    keycloak: Option<String>,
+    dex: Option<String>,
+) -> Result<ProviderEnv, String> {
+    let smtp = smtp.filter(|s| !s.is_empty()).ok_or_else(|| {
+        "WYRD_TEST_MAILPIT_SMTP is required for provider Account suite".to_owned()
+    })?;
+    let api = api
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "WYRD_TEST_MAILPIT_API is required for provider Account suite".to_owned())?;
+    let keycloak = keycloak
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "WYRD_KEYCLOAK_ISSUER is required for provider Account suite".to_owned())?;
+    let dex = dex
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "WYRD_DEX_ISSUER is required for provider Account suite".to_owned())?;
+    Ok(ProviderEnv {
+        mailpit: (smtp, api),
+        oidc: (keycloak, dex),
+    })
+}
+
+/// Parsed summary of a Vitest JSON report.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct UiVitestOutcome {
+    /// Passed test case titles in execution order.
+    pub(crate) passed: Vec<String>,
+    /// Failed test case titles.
+    pub(crate) failed: Vec<String>,
+    /// Skipped/pending/todo test case titles.
+    pub(crate) skipped: Vec<String>,
+}
+
+/// Invocation parameters for [`run_ui_vitest`].
+pub(crate) struct UiVitestRequest<'a> {
+    /// Active test suite under `wyrd-ui/tests/`.
+    pub(crate) suite: ActiveUiSuite,
+    /// Bound Rust server origin(s) whose embedded SPA entry and script must load.
+    pub(crate) verify_origins: &'a [&'a str],
+    /// Fixture payload passed via `suite.fixture_env()`.
+    pub(crate) fixture: Value,
+    /// Optional Vitest `-t` regex filter.
+    pub(crate) filter: Option<&'a str>,
+    /// Exact test titles that must pass when `filter` is not narrowing further.
+    pub(crate) required_cases: &'a [&'a str],
 }
 
 /// An unused loopback port.
@@ -108,79 +203,306 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// The UI package directory.
+/// The UI directory.
 fn ui_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("wyrd-ui")
 }
 
-/// Start one production BFF replica against `server_url` at public `origin`,
-/// configured as `wyrd init` configures it (the public origin is set,
-/// never read from request headers), and wait until it answers. `extra_ca` is the
-/// PEM file Node adds to its trust store, so a replica given the TLS
-/// terminator's `https:` origin verifies it through the ordinary native
-/// `fetch` path. `extra_env` adds deployment settings to the process.
-///
-/// # Panics
-/// Panics when the build output is missing or the process never answers.
-async fn start_bff(
-    server_url: &str,
-    origin: &str,
-    extra_ca: Option<&std::path::Path>,
-    extra_env: &[(&str, &str)],
-) -> Bff {
-    let ui = ui_dir();
-    assert!(
-        ui.join("build/index.js").is_file(),
-        "build the UI first: pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build"
-    );
-    let port = free_port();
-    let mut node = Command::new("node");
-    if let Some(ca) = extra_ca {
-        node.env("NODE_EXTRA_CA_CERTS", ca);
-    }
-    let child = node
-        .arg("build")
-        .current_dir(&ui)
-        .env("HOST", "127.0.0.1")
-        .env("PORT", port.to_string())
-        .env("ORIGIN", origin)
-        .env("WYRD_SERVER_URL", server_url)
-        .envs(extra_env.iter().copied())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("node starts the BFF");
-    let bff = Bff {
-        child,
-        url: format!("http://127.0.0.1:{port}"),
-    };
-    let client = reqwest::Client::new();
-    for _ in 0..100 {
-        if client.get(format!("{}/", bff.url)).send().await.is_ok() {
-            return bff;
+/// Extract the first local `/assets/*.js` script path from embedded SPA HTML.
+fn extract_spa_script(html: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("src={quote}");
+        let mut rest = html;
+        while let Some(pos) = rest.find(&needle) {
+            let after = &rest[pos + needle.len()..];
+            let end = after.find(quote)?;
+            let candidate = &after[..end];
+            if candidate.starts_with("/assets/")
+                && std::path::Path::new(candidate)
+                    .extension()
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")
+                    })
+            {
+                return Some(candidate.to_owned());
+            }
+            rest = &after[end + 1..];
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("BFF on port {port} never answered");
+    None
 }
 
-/// The client-address header the official image names: its bundled nginx
-/// states each visitor's TCP address in `X-Real-IP`, replacing any value the
-/// browser sent.
-const CLIENT_ADDRESS_HEADER: &str = "x-real-ip";
+/// Build a `reqwest::Client` that trusts `SSL_CERT_FILE` when set for native
+/// TLS container journeys.
+fn journey_http_client(follow_redirects: bool) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder();
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    if let Ok(path) = std::env::var("SSL_CERT_FILE")
+        && !path.is_empty()
+    {
+        let pem = std::fs::read(&path)
+            .unwrap_or_else(|err| panic!("failed to read SSL_CERT_FILE {path}: {err}"));
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .unwrap_or_else(|err| panic!("failed to parse SSL_CERT_FILE {path}: {err}"));
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build().expect("journey HTTP client builds")
+}
 
-/// A production BFF started as the official image starts it is the trusted
-/// ingress of its server: behind the bundled nginx, which states each
-/// visitor in `X-Real-IP`, it carries that visitor's address to a replica
-/// trusting the BFF's loopback peer, on both its page-action calls and its
-/// forwarded `/auth/*` requests. Each distinct visitor fails into its own
-/// password source window, never the BFF's own address, and a forwarding
-/// chain the browser forges chooses no window.
+/// Verify that `origin` serves the embedded SPA HTML document (`200 OK`,
+/// `text/html`) and its referenced hashed JavaScript asset (`200 OK`,
+/// JavaScript content type, non-empty bytes).
+///
+/// # Errors
+/// Returns a diagnostic if the SPA is not embedded (`503`), returns a non-HTML
+/// body, omits a hashed `/assets/*.js` script, or fails to serve that script.
+pub(crate) async fn verify_embedded_spa_entry(origin: &str) -> Result<String, String> {
+    let client = journey_http_client(true);
+    let doc = client
+        .get(format!("{origin}/"))
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch embedded SPA entry at {origin}/: {err}"))?;
+    if doc.status() != reqwest::StatusCode::OK {
+        return Err(format!(
+            "embedded SPA entry at {origin}/ returned {} (compile with WYRD_REQUIRE_SPA=1 after `mise run ui:build:spa`)",
+            doc.status()
+        ));
+    }
+    let doc_ct = doc
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    if !doc_ct.starts_with("text/html") {
+        return Err(format!(
+            "embedded SPA entry at {origin}/ returned non-HTML content-type {doc_ct:?}"
+        ));
+    }
+    let html = doc
+        .text()
+        .await
+        .map_err(|err| format!("failed reading SPA HTML at {origin}/: {err}"))?;
+    let script = extract_spa_script(&html).ok_or_else(|| {
+        format!("embedded SPA HTML at {origin}/ referenced no /assets/*.js script")
+    })?;
+    let asset = client
+        .get(format!("{origin}{script}"))
+        .send()
+        .await
+        .map_err(|err| format!("failed to fetch embedded SPA script {origin}{script}: {err}"))?;
+    if asset.status() != reqwest::StatusCode::OK {
+        return Err(format!(
+            "embedded SPA script {origin}{script} returned {}",
+            asset.status()
+        ));
+    }
+    let asset_ct = asset
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    if !asset_ct.contains("javascript") {
+        return Err(format!(
+            "embedded SPA script {origin}{script} returned non-JS content-type {asset_ct:?}"
+        ));
+    }
+    let bytes = asset
+        .bytes()
+        .await
+        .map_err(|err| format!("failed reading SPA script {origin}{script}: {err}"))?;
+    if bytes.is_empty() {
+        return Err(format!("embedded SPA script {origin}{script} was empty"));
+    }
+    Ok(script)
+}
+
+/// Validate a parsed Vitest JSON report against execution success, zero-test,
+/// skipped-test, and required-case invariants.
+fn verify_vitest_report(
+    report: &Value,
+    exit_ok: bool,
+    suite_file: &str,
+    required_cases: &[&str],
+) -> Result<UiVitestOutcome, String> {
+    let mut passed = Vec::new();
+    let mut failed = Vec::new();
+    let mut skipped = Vec::new();
+    let results = report["testResults"]
+        .as_array()
+        .ok_or_else(|| format!("{suite_file}: Vitest JSON report missing testResults array"))?;
+    for file_result in results {
+        let assertions = file_result["assertionResults"]
+            .as_array()
+            .ok_or_else(|| format!("{suite_file}: Vitest report missing assertionResults"))?;
+        for assertion in assertions {
+            let title = assertion["title"]
+                .as_str()
+                .unwrap_or("<unnamed>")
+                .to_owned();
+            match assertion["status"].as_str().unwrap_or("unknown") {
+                "passed" => passed.push(title),
+                "failed" => failed.push(title),
+                "skipped" | "pending" | "todo" => skipped.push(title),
+                other => failed.push(format!("{title} (status={other})")),
+            }
+        }
+    }
+
+    if !failed.is_empty() {
+        return Err(format!(
+            "{suite_file}: {} test(s) failed: {:?}",
+            failed.len(),
+            failed
+        ));
+    }
+    if passed.is_empty() {
+        return Err(format!(
+            "{suite_file}: selected 0 passed tests (skipped={skipped:?}); refusing empty or unmatched selection"
+        ));
+    }
+    if !required_cases.is_empty() {
+        let passed_set: BTreeSet<&str> = passed.iter().map(String::as_str).collect();
+        let missing: Vec<&str> = required_cases
+            .iter()
+            .copied()
+            .filter(|name| !passed_set.contains(name))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "{suite_file}: missing required case(s): {missing:?} (passed={passed:?}, skipped={skipped:?})"
+            ));
+        }
+    }
+    if !exit_ok {
+        return Err(format!(
+            "{suite_file}: Vitest exited with failure (passed={}, failed={}, skipped={})",
+            passed.len(),
+            failed.len(),
+            skipped.len()
+        ));
+    }
+    Ok(UiVitestOutcome {
+        passed,
+        failed,
+        skipped,
+    })
+}
+
+/// Escape literal test names into an exact alternation regex for Vitest `-t`.
+fn exact_case_filter(cases: &[&str]) -> String {
+    let mut parts = Vec::with_capacity(cases.len());
+    for case in cases {
+        let mut escaped = String::with_capacity(case.len() + 8);
+        escaped.push('^');
+        for ch in case.chars() {
+            if matches!(
+                ch,
+                '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+            ) {
+                escaped.push('\\');
+            }
+            escaped.push(ch);
+        }
+        escaped.push('$');
+        parts.push(escaped);
+    }
+    parts.join("|")
+}
+
+/// Single crate-visible Vitest invocation owner for all active browser suites.
+///
+/// Verifies embedded SPA HTML and hashed script delivery on every supplied
+/// bound origin before launching `pnpm exec vitest run` against the exact file
+/// under `wyrd-ui/tests/`, captures machine-readable per-case JSON results,
+/// and rejects nonzero exits, zero-test selections, skipped-only runs, and
+/// missing required cases.
+///
+/// # Errors
+/// Returns a diagnostic describing any failed embedded-asset preflight,
+/// Vitest execution failure, empty selection, or missing required case.
+pub(crate) async fn run_ui_vitest(request: UiVitestRequest<'_>) -> Result<UiVitestOutcome, String> {
+    assert!(
+        !request.verify_origins.is_empty(),
+        "run_ui_vitest requires at least one bound origin to verify embedded SPA entry"
+    );
+    for origin in request.verify_origins {
+        verify_embedded_spa_entry(origin).await?;
+    }
+
+    let ui = ui_dir();
+    let suite_file = request.suite.file();
+    if !ui.join(suite_file).is_file() {
+        return Err(format!("active UI suite file is missing: {suite_file}"));
+    }
+
+    let report_dir = tempfile::tempdir().map_err(|err| format!("tempdir failed: {err}"))?;
+    let report_path = report_dir.path().join("vitest-report.json");
+    let report_arg = report_path.to_string_lossy().into_owned();
+    let fixture_env = request.suite.fixture_env();
+    let fixture_json = request.fixture.to_string();
+    let filter_owned = request.filter.map(ToOwned::to_owned);
+
+    let status = tokio::task::spawn_blocking(move || {
+        let mut vitest = Command::new("pnpm");
+        vitest
+            .current_dir(&ui)
+            .args([
+                "exec",
+                "vitest",
+                "run",
+                suite_file,
+                "--reporter=verbose",
+                "--reporter=json",
+                &format!("--outputFile={report_arg}"),
+            ])
+            .env("WYRD_UI_INTEGRATION", "1")
+            .env(fixture_env, fixture_json);
+        if let Some(pattern) = filter_owned.as_deref() {
+            vitest.args(["-t", pattern]);
+        }
+        vitest.status()
+    })
+    .await
+    .map_err(|err| format!("vitest join error: {err}"))?
+    .map_err(|err| format!("failed spawning pnpm vitest: {err}"))?;
+
+    let raw_report = std::fs::read_to_string(&report_path).map_err(|err| {
+        format!("{suite_file}: Vitest exited {status} without writing JSON report: {err}")
+    })?;
+    let report: Value = serde_json::from_str(&raw_report)
+        .map_err(|err| format!("{suite_file}: invalid Vitest JSON report: {err}"))?;
+    let outcome = verify_vitest_report(
+        &report,
+        status.success(),
+        suite_file,
+        request.required_cases,
+    )?;
+    eprintln!(
+        "[ui-vitest] {suite_file}: {} passed ({:?})",
+        outcome.passed.len(),
+        outcome.passed
+    );
+    Ok(outcome)
+}
+
+/// Verify direct Rust trusted-ingress and untrusted spoofed-header behavior:
+///
+/// 1. A replica trusting loopback `X-Real-IP` attributes each visitor's
+///    failed password login to its own `X-Real-IP` source window while ignoring
+///    browser-spoofed `X-Forwarded-For`.
+/// 2. A default replica without trusted ingress ignores spoofed `X-Real-IP`
+///    and `X-Forwarded-For` headers and records under the real peer loopback
+///    address instead.
 ///
 /// # Panics
-/// Panics when the replica or BFF fails to start or a stored window differs.
-async fn bff_preserves_trusted_sources(srv: &WyrdTestServer, origin: &str) {
-    let replica = Box::pin(
+/// Panics when replica setup fails or stored source windows diverge.
+async fn direct_rust_trusted_ingress_preserves_sources(srv: &WyrdTestServer, origin: &str) {
+    let trusted = Box::pin(
         srv.start_bound_replica(
             WyrdTestServerBuilder::default()
                 .with_public_url_for_test(origin)
@@ -189,47 +511,46 @@ async fn bff_preserves_trusted_sources(srv: &WyrdTestServer, origin: &str) {
     )
     .await
     .expect("trusted-ingress replica starts");
-    let bff = start_bff(
-        replica.base_url().expect("bound replica has a URL"),
-        origin,
-        None,
-        // The client-address settings the official entrypoint passes its BFF:
-        // its entry reads the visitor from the header the server trusts.
-        &[
-            ("WYRD_CLIENT_ADDRESS_HEADER", CLIENT_ADDRESS_HEADER),
-            ("ADDRESS_HEADER", CLIENT_ADDRESS_HEADER),
-        ],
+    let untrusted = Box::pin(
+        srv.start_bound_replica(WyrdTestServerBuilder::default().with_public_url_for_test(origin)),
     )
-    .await;
+    .await
+    .expect("untrusted replica starts");
+
+    let trusted_url = trusted.base_url().expect("trusted URL");
+    let untrusted_url = untrusted.base_url().expect("untrusted URL");
     let tenant = srv.pg_fixture().tenant_slug().to_owned();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("client builds");
+
     for visitor in ["198.51.100.31", "198.51.100.32"] {
-        client
-            .post(format!("{}/t/{tenant}/login", bff.url))
+        let resp = client
+            .post(format!("{trusted_url}/auth/browser/password/login"))
             .header("origin", origin)
             .header(CLIENT_ADDRESS_HEADER, visitor)
             .header("x-forwarded-for", "203.0.113.9")
-            .form(&[
-                ("intent", "password"),
-                ("username", "nobody"),
-                ("password", "not-the-password"),
-            ])
+            .json(
+                &json!({ "tenant": tenant, "username": "nobody", "password": "not-the-password" }),
+            )
             .send()
             .await
-            .expect("the BFF answers the sign-in action");
+            .expect("trusted replica answers");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
-    client
-        .post(format!("{}/auth/browser/password/login", bff.url))
+
+    let spoofed = client
+        .post(format!("{untrusted_url}/auth/browser/password/login"))
         .header("origin", origin)
-        .header(CLIENT_ADDRESS_HEADER, "198.51.100.33")
+        .header(CLIENT_ADDRESS_HEADER, "198.51.100.99")
         .header("x-forwarded-for", "203.0.113.9")
         .json(&json!({ "tenant": tenant, "username": "nobody", "password": "not-the-password" }))
         .send()
         .await
-        .expect("the BFF forwards the sign-in request");
+        .expect("untrusted replica answers");
+    assert_eq!(spoofed.status(), reqwest::StatusCode::UNAUTHORIZED);
+
     let superuser = srv
         .pg_fixture()
         .superuser_pool()
@@ -241,86 +562,39 @@ async fn bff_preserves_trusted_sources(srv: &WyrdTestServer, origin: &str) {
     .fetch_all(&superuser)
     .await
     .expect("source windows read");
-    assert_eq!(
-        windows,
-        [
-            ("198.51.100.31".to_owned(), 1),
-            ("198.51.100.32".to_owned(), 1),
-            ("198.51.100.33".to_owned(), 1),
-        ],
-        "each visitor fails into its own window"
+    assert!(
+        windows.contains(&("198.51.100.31".to_owned(), 1)),
+        "missing trusted visitor 1: {windows:?}"
     );
-    drop(bff);
-    replica
+    assert!(
+        windows.contains(&("198.51.100.32".to_owned(), 1)),
+        "missing trusted visitor 2: {windows:?}"
+    );
+    assert!(
+        !windows
+            .iter()
+            .any(|(s, _)| s == "203.0.113.9" || s == "198.51.100.99"),
+        "spoofed headers must never create source windows: {windows:?}"
+    );
+    assert!(
+        windows.iter().any(|(s, _)| s == "127.0.0.1" || s == "::1"),
+        "untrusted replica must record real loopback peer: {windows:?}"
+    );
+
+    untrusted
         .shutdown()
         .await
-        .expect("trusted-ingress replica shuts down");
+        .expect("untrusted replica shuts down");
+    trusted
+        .shutdown()
+        .await
+        .expect("trusted replica shuts down");
 }
 
-/// Node TLS terminator: accepts TLS with `TLS_KEY`/`TLS_CERT` on `TLS_PORT`
-/// (dual-stack, so `localhost` resolves either way) and pipes each connection
-/// to the loopback server on `UPSTREAM_PORT`.
-const TLS_TERMINATOR_JS: &str = "\
-const tls = require('node:tls'), net = require('node:net'), fs = require('node:fs');\
-const env = process.env;\
-tls.createServer({ key: fs.readFileSync(env.TLS_KEY), cert: fs.readFileSync(env.TLS_CERT) }, (client) => {\
-  const upstream = net.connect(Number(env.UPSTREAM_PORT), '127.0.0.1');\
-  client.on('error', () => upstream.destroy());\
-  upstream.on('error', () => client.destroy());\
-  client.pipe(upstream).pipe(client);\
-}).listen(Number(env.TLS_PORT));";
-
-/// Front the bound server with a TLS terminator whose `localhost` leaf is
-/// issued by the repository's test certificate authority, and return it with
-/// the CA file a BFF must trust.
-///
-/// A BFF reaches Wyrd over `https:` off loopback; this gives one BFF a real
-/// trusted TLS hop to its server replica.
+/// Call one authenticated JSON route on the bound server as reached at `host`.
 ///
 /// # Panics
-/// Panics when the material cannot be minted or written, or the terminator
-/// never accepts connections.
-async fn start_tls_terminator(server_url: &str, material: &std::path::Path) -> (Bff, PathBuf) {
-    let upstream = reqwest::Url::parse(server_url)
-        .expect("server URL parses")
-        .port()
-        .expect("bound server URL names its port");
-    let tls = BifrostPeerCa::generate("localhost")
-        .expect("test CA generates")
-        .materialize(material, "ui-server")
-        .expect("TLS material writes");
-    let port = free_port();
-    let child = Command::new("node")
-        .args(["-e", TLS_TERMINATOR_JS])
-        .env("TLS_KEY", &tls.private_key_path)
-        .env("TLS_CERT", &tls.certificate_path)
-        .env("TLS_PORT", port.to_string())
-        .env("UPSTREAM_PORT", upstream.to_string())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("node starts the TLS terminator");
-    let terminator = Bff {
-        child,
-        url: format!("https://localhost:{port}"),
-    };
-    for _ in 0..100 {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return (terminator, tls.ca_path);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("TLS terminator on port {port} never accepted");
-}
-
-/// Call one authenticated JSON route on the bound server as reached at the
-/// public `host`, as the gateway forwards it.
-///
-/// # Panics
-/// Panics when the request fails or does not return `200`.
+/// Panics when the request fails or does not return success.
 async fn call(
     server: &str,
     host: &str,
@@ -329,7 +603,7 @@ async fn call(
     path: &str,
     body: Value,
 ) -> Value {
-    let response = reqwest::Client::new()
+    let response = journey_http_client(true)
         .request(method, format!("{server}{path}"))
         .header("x-forwarded-host", host)
         .header("x-wyrd-access-token", format!("Bearer {token}"))
@@ -348,7 +622,7 @@ async fn call(
 /// # Panics
 /// Panics when the exchange fails.
 async fn access_token(server: &str, api_key: &str) -> String {
-    let body: Value = reqwest::Client::new()
+    let body: Value = journey_http_client(true)
         .post(format!("{server}/auth/token"))
         .form(&[
             (
@@ -370,8 +644,23 @@ async fn access_token(server: &str, api_key: &str) -> String {
         .to_owned()
 }
 
-/// The public Keycloak `wyrd-human` connection, granting `admin` to
-/// `wyrd-admins`, `editor` to `wyrd-editors`, and `viewer` to `wyrd-viewers`.
+/// POST JSON with a bearer token and assert a 2xx answer.
+async fn post(server: &str, token: &str, path: &str, body: Value) -> Value {
+    let reply = journey_http_client(true)
+        .post(format!("{server}{path}"))
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
+        .header("idempotency-key", uuid::Uuid::now_v7().to_string())
+        .json(&body)
+        .send()
+        .await
+        .expect("post sends");
+    let status = reply.status();
+    let parsed: Value = reply.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "POST {path} -> {status}: {parsed}");
+    parsed
+}
+
+/// The public Keycloak `wyrd-human` connection.
 fn keycloak_connection() -> Value {
     json!({
         "issuer": keycloak_issuer(),
@@ -386,8 +675,7 @@ fn keycloak_connection() -> Value {
     })
 }
 
-/// The public Dex `wyrd-human` connection. Dex asserts no groups, so its
-/// users hold no roles.
+/// The public Dex `wyrd-human` connection.
 fn dex_connection() -> Value {
     json!({
         "issuer": dex_issuer(),
@@ -397,12 +685,7 @@ fn dex_connection() -> Value {
     })
 }
 
-/// Stage, test, and activate `connection` as the tenant's Active human
-/// connection, using `admin_key` as both caller and recovery key.
-///
-/// The test returns a provider authorization URL; `user` signs in there, and
-/// the provider's return is sent to the server's `/auth/callback` as the
-/// gateway routes it, which marks the candidate tested before activation.
+/// Stage, test, and activate `connection` as the tenant's Active human connection.
 ///
 /// # Panics
 /// Panics when any step fails.
@@ -444,7 +727,7 @@ async fn activate_connection(
         .find(|(name, _)| name == "redirect_uri")
         .expect("the sign-in names the deployment callback");
     let returned = provider_sign_in(&authorization_url, user.0, user.1, &callback).await;
-    let reply = reqwest::Client::new()
+    let reply = journey_http_client(true)
         .get(format!(
             "{server}/auth/callback?{}",
             returned.query().unwrap_or_default()
@@ -469,12 +752,7 @@ async fn activate_connection(
     .await;
 }
 
-/// Seed tenant `slug` with a headless `admin` owner and activate `connection`
-/// for it, testing it as `user`; returns the owner's API key, the tenant's
-/// recovery credential.
-///
-/// # Panics
-/// Panics when seeding, bootstrapping, or activation fails.
+/// Seed tenant `slug` with a headless `admin` owner and activate `connection`.
 async fn sso_tenant(
     srv: &WyrdTestServer,
     server: &str,
@@ -497,18 +775,15 @@ async fn sso_tenant(
     key
 }
 
-/// The production UI journey over two BFF replicas in front of two Wyrd
-/// replicas.
-///
-/// Each browser session is an opaque Rust-owned cookie the server resolves
-/// on every request, so logout, deactivation, and connection replacement end
-/// a session at once on every replica; no BFF caches a token to outlive them.
+/// Multi-replica production authentication journey over two real Rust
+/// `wyrd-server` replicas sharing one PostgreSQL database, Keycloak, and Dex.
+/// Zero Node BFF is started.
 ///
 /// # Panics
-/// Panics when any setup step fails or the Vitest journey does not pass.
+/// Panics when setup fails or the Vitest journey does not pass.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires Keycloak and a built UI; run via `mise run test:identity:ui`"]
-async fn production_ui_bff_journey() {
+#[ignore = "requires Keycloak, Dex, and embedded SPA; run via `mise run test:identity:ui`"]
+async fn production_ui_journey() {
     let host = format!("localhost:{}", free_port());
     let origin = format!("http://{host}");
     let srv = WyrdTestServerBuilder::default()
@@ -574,7 +849,7 @@ async fn production_ui_bff_journey() {
         DEX_ALICE,
     )
     .await;
-    let peer_owner_key = sso_tenant(
+    sso_tenant(
         &srv,
         &server,
         &host,
@@ -583,28 +858,12 @@ async fn production_ui_bff_journey() {
         KEYCLOAK_ALICE,
     )
     .await;
-    let replacement_owner_key = sso_tenant(
-        &srv,
-        &server,
-        &host,
-        REPLACEMENT_TENANT,
-        keycloak_connection(),
-        KEYCLOAK_ALICE,
-    )
-    .await;
 
-    // BFF 0 reaches server replica A over loopback HTTP; BFF 1 reaches
-    // replica B only through a trusted TLS origin, so every journey step it
-    // serves crosses a real TLS hop to the other server replica.
-    let material = std::env::temp_dir().join(format!("wyrd-ui-tls-{}", uuid::Uuid::new_v4()));
-    let (terminator, ca) = start_tls_terminator(&replica_url, &material).await;
-    let first = start_bff(&server, &origin, None, &[]).await;
-    let second = start_bff(&terminator.url, &origin, Some(&ca), &[]).await;
-    bff_preserves_trusted_sources(&srv, &origin).await;
+    direct_rust_trusted_ingress_preserves_sources(&srv, &origin).await;
+
     let fixture = json!({
         "origin": origin,
         "servers": [server, replica_url],
-        "bffs": [first.url, second.url],
         "ssoTenant": SSO_TENANT,
         "apiKeyTenant": API_KEY_TENANT,
         "ssoAdminKey": sso_admin_key,
@@ -615,50 +874,41 @@ async fn production_ui_bff_journey() {
             "second": SWITCH_SECOND_TENANT,
             "peer": SWITCH_PEER_TENANT,
         },
-        "replacementTenant": REPLACEMENT_TENANT,
-        "replacementOwnerKey": replacement_owner_key,
-        "peerOwnerKey": peer_owner_key,
         "users": {
             "admin": { "username": "alice", "password": "alice-password" },
             "reader": { "username": "bob", "password": "wyrd-test" },
             "dex": { "login": DEX_ALICE.0, "password": DEX_ALICE.1 },
         },
     });
+    let filter = std::env::var("WYRD_UI_FILTER")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let required: &[&str] = if filter.is_none() {
+        &[
+            "production SSO crosses replicas",
+            "OIDC-off credential UI",
+            "production multi-provider tenant switch",
+            "production SSO account settings",
+        ]
+    } else {
+        &[]
+    };
+    let result = run_ui_vitest(UiVitestRequest {
+        suite: ActiveUiSuite::ProductionAuth,
+        verify_origins: &[&server, &replica_url],
+        fixture,
+        filter: filter.as_deref(),
+        required_cases: required,
+    })
+    .await;
 
-    let mut vitest = Command::new("pnpm");
-    vitest
-        .current_dir(ui_dir())
-        .args([
-            "exec",
-            "vitest",
-            "run",
-            "app/lib/server/auth/production-auth.integration.test.ts",
-        ])
-        .env("WYRD_UI_INTEGRATION", "1")
-        .env("WYRD_UI_JOURNEY", fixture.to_string());
-    if let Ok(filter) = std::env::var("WYRD_UI_FILTER") {
-        vitest.args(["-t", &filter]);
-    }
-    let status = tokio::task::spawn_blocking(move || vitest.status())
-        .await
-        .expect("vitest task joins")
-        .expect("vitest runs");
-    drop((first, second, terminator));
-    let _ = std::fs::remove_dir_all(&material);
     replica.shutdown().await.expect("server replica shuts down");
     srv.shutdown().await.expect("server shuts down");
-    assert!(
-        status.success(),
-        "the production UI journey failed: {status}"
-    );
+    result.expect("production UI journey passes");
 }
 
 /// Establish the deployment's platform root and exchange its disclosed
-/// credential for an operator bearer token at the bound `server`, as an
-/// operator does once after installing.
-///
-/// # Panics
-/// Panics when initialization discloses no credential or the exchange fails.
+/// credential for an operator bearer token at the bound `server`.
 async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
     let mut disclosure = Vec::new();
     wyrd_server::boot::init::initialize_platform_root(&srv.operator_pool(), &mut disclosure)
@@ -691,32 +941,24 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
         .to_owned()
 }
 
-/// Settings → Usage in a real Chromium through a production BFF in front of
-/// one bound Wyrd server.
-///
-/// A seeded tenant's administrator writes three labels of 6 logical bytes
-/// through the SDK and the pod records their usage. The Vitest journey
-/// `app/lib/server/usage.integration.test.ts` signs in on the tenant's API key
-/// page as a member holding only `usage:read` and asserts the exact totals and
-/// export, the legend selection across Table and Chart, one page-data load per
-/// month change and none per view change, the refusal of a viewer, and the
-/// session's tenant boundary. The
-/// host then makes the deployment's accounting unreadable and runs the
-/// journey's `unavailable` phase, which must show the outage, never zero.
+/// Direct Rust Usage report journey preserving exact accounting, RBAC refusal,
+/// tenant isolation, and outage semantics until TASK-009 restores Chromium.
 ///
 /// # Panics
-/// Panics when setup fails or either Vitest phase does not pass.
+/// Panics when seeding, accounting projection, or usage read assertions fail.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a built UI; run via `mise run test:identity:ui`"]
+#[ignore = "exercises real Bifrost usage accounting against Postgres"]
 async fn usage_ui_journey() {
     use wyrd_client::bifrost::{BifrostOptions, Correlation, TableConfig};
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
     use wyrd_client::{Bifrost, WyrdClient};
 
-    let host = format!("localhost:{}", free_port());
-    let origin = format!("http://{host}");
+    let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let origin = format!("http://{http_addr}");
     let srv = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(http_addr, grpc_addr)
         .with_public_url_for_test(&origin)
         .start_bound()
         .await
@@ -726,27 +968,16 @@ async fn usage_ui_journey() {
     srv.seed_tenant("ui-usage-other")
         .await
         .expect("tenant seeds");
-    let key = |bootstrap: wyrd_testing::Bootstrap| {
-        bootstrap
-            .api_key()
-            .expect("a service has a key")
-            .expose_secret()
-            .to_owned()
-    };
-    let admin_key = key(srv
+    let admin_key = srv
         .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
         .await
-        .expect("admin bootstraps"));
-    let viewer_key = key(srv
-        .bootstrap_service_in_tenant(tenant, "ui-usage-viewer", &["viewer"])
-        .await
-        .expect("viewer bootstraps"));
-    // A member holding only `usage:read`, granted as the administrator grants one.
-    let reader = srv
-        .bootstrap_service_in_tenant(tenant, "ui-usage-reader", &[])
-        .await
-        .expect("a member bootstraps");
+        .expect("admin bootstraps")
+        .api_key()
+        .expect("admin key")
+        .expose_secret()
+        .to_owned();
     let token = access_token(&server, &admin_key).await;
+    let host = http_addr.to_string();
     call(
         &server,
         &host,
@@ -756,23 +987,8 @@ async fn usage_ui_journey() {
         json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
     )
     .await;
-    call(
-        &server,
-        &host,
-        &token,
-        reqwest::Method::POST,
-        "/v1/tenants/ui-usage/access/bindings",
-        json!({
-            "subject": { "principal": { "id": reader.id(), "kind": "service" } },
-            "role": "usage_reader",
-            "scope": "all",
-        }),
-    )
-    .await;
-    let reader_key = key(reader);
     let usage_password = "usage journey human password 2026";
     for (username, role) in [
-        ("ui-usage-admin-human", "admin"),
         ("ui-usage-viewer-human", "viewer"),
         ("ui-usage-reader-human", "usage_reader"),
     ] {
@@ -790,6 +1006,7 @@ async fn usage_ui_journey() {
         )
         .await;
     }
+
     let admin = WyrdClient::with_config(ClientConfig {
         http: HttpConfig {
             base_url: server.clone(),
@@ -799,7 +1016,7 @@ async fn usage_ui_journey() {
             endpoint: srv.grpc_url().expect("bound server has a gRPC URL"),
             ..GrpcConfig::default()
         },
-        credential: Some(admin_key.clone().into()),
+        credential: Some(admin_key.into()),
         ..ClientConfig::default()
     })
     .expect("client builds");
@@ -834,375 +1051,110 @@ async fn usage_ui_journey() {
     labels.shutdown().await.expect("writer drains");
     srv.project_usage().await.expect("usage is recorded");
 
-    let bff = start_bff(&server, &origin, None, &[]).await;
-    let fixture = json!({
-        "origin": origin,
-        "server": server,
-        "bff": bff.url,
-        "tenant": "ui-usage",
-        "otherTenant": "ui-usage-other",
-        "adminKey": admin_key,
-        "viewerKey": viewer_key,
-        "readerKey": reader_key,
-        "adminUser": { "username": "ui-usage-admin-human", "password": usage_password },
-        "viewerUser": { "username": "ui-usage-viewer-human", "password": usage_password },
-        "readerUser": { "username": "ui-usage-reader-human", "password": usage_password },
-    });
-    let phase = |name: &str| {
-        let mut vitest = Command::new("pnpm");
-        vitest
-            .current_dir(ui_dir())
-            .args([
-                "exec",
-                "vitest",
-                "run",
-                "app/lib/server/usage.integration.test.ts",
-                "-t",
-                &format!("^{name}:"),
-            ])
-            .env("WYRD_UI_INTEGRATION", "1")
-            .env("WYRD_UI_USAGE", fixture.to_string());
-        vitest
-    };
-    let run = |mut vitest: Command| async move {
-        tokio::task::spawn_blocking(move || vitest.status())
-            .await
-            .expect("vitest task joins")
-            .expect("vitest runs")
-    };
-    let available = run(phase("available")).await;
+    let http = reqwest::Client::new();
+    let reader_resp = post_password_login(
+        &http,
+        &server,
+        &origin,
+        "ui-usage",
+        "ui-usage-reader-human",
+        usage_password,
+    )
+    .await
+    .expect("usage_reader signs in");
+    assert_eq!(reader_resp.status(), reqwest::StatusCode::OK);
+    let reader_cookie = tenant_session_cookie(reader_resp.headers(), "ui-usage")
+        .expect("usage_reader session cookie");
+    let viewer_resp = post_password_login(
+        &http,
+        &server,
+        &origin,
+        "ui-usage",
+        "ui-usage-viewer-human",
+        usage_password,
+    )
+    .await
+    .expect("viewer signs in");
+    assert_eq!(viewer_resp.status(), reqwest::StatusCode::OK);
+    let viewer_cookie =
+        tenant_session_cookie(viewer_resp.headers(), "ui-usage").expect("viewer session cookie");
+
+    let now = chrono::Utc::now();
+    let from = (now - chrono::TimeDelta::days(1)).to_rfc3339();
+    let to = (now + chrono::TimeDelta::days(1)).to_rfc3339();
+    let usage_query = [
+        ("from", from.as_str()),
+        ("to", to.as_str()),
+        ("granularity", "day"),
+    ];
+
+    // 1. usage_reader sees exact 6 logical bytes of custom_data.
+    let ok_resp = http
+        .get(format!("{server}/v1/tenants/ui-usage/usage"))
+        .query(&usage_query)
+        .header("cookie", &reader_cookie)
+        .send()
+        .await
+        .expect("usage reads");
+    assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+    let report: Value = ok_resp.json().await.expect("usage report json");
+    let custom_bytes = report["totals"]
+        .as_array()
+        .expect("totals array")
+        .iter()
+        .find(|entry| entry["source"] == "custom_data")
+        .and_then(|entry| entry["bytes"].as_u64())
+        .unwrap_or_else(|| panic!("expected custom_data total in {report}"));
+    assert_eq!(
+        custom_bytes, 6,
+        "exact logical bytes across a/bb/ccc: {report}"
+    );
+
+    // 2. viewer without usage:read is refused 403 RBAC, never zero.
+    let denied = http
+        .get(format!("{server}/v1/tenants/ui-usage/usage"))
+        .query(&usage_query)
+        .header("cookie", &viewer_cookie)
+        .send()
+        .await
+        .expect("denied usage reads");
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let denied_body: Value = denied.json().await.expect("denied json");
+    assert_eq!(denied_body["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+
+    // 3. Cross-tenant isolation: ui-usage cookie cannot read ui-usage-other.
+    let cross = http
+        .get(format!("{server}/v1/tenants/ui-usage-other/usage"))
+        .query(&usage_query)
+        .header("cookie", &reader_cookie)
+        .send()
+        .await
+        .expect("cross-tenant usage reads");
+    assert_eq!(cross.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 4. Unreadable accounting surfaces unavailable problem (5xx), never zero.
     sqlx::query("DELETE FROM vala.usage_accounting")
         .execute(srv.operator_pool().pool())
         .await
         .expect("accounting becomes unreadable");
-    let unavailable = run(phase("unavailable")).await;
-    drop(bff);
+    let unavailable = http
+        .get(format!("{server}/v1/tenants/ui-usage/usage"))
+        .query(&usage_query)
+        .header("cookie", &reader_cookie)
+        .send()
+        .await
+        .expect("unavailable usage reads");
+    assert!(
+        unavailable.status().is_server_error(),
+        "unreadable accounting must return 5xx, got {}",
+        unavailable.status()
+    );
+
     srv.shutdown().await.expect("server shuts down");
-    assert!(
-        available.success(),
-        "the usage UI journey failed: {available}"
-    );
-    assert!(
-        unavailable.success(),
-        "the unavailable usage UI journey failed: {unavailable}"
-    );
-}
-
-/// The password of each board tenant's local User, `<service>-human`.
-const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
-
-/// One board tenant's seed: its route key, the service its records name,
-/// its Verifier's name, and how many logs and executions it holds.
-struct BoardSeed {
-    tenant: &'static str,
-    service: &'static str,
-    severity: &'static str,
-    verifier: &'static str,
-    records: usize,
-}
-
-/// POST `body` to `path` as `token` under a fresh idempotency key and return
-/// the JSON reply.
-///
-/// # Panics
-/// Panics when the request fails or does not succeed.
-async fn post(server: &str, token: &str, path: &str, body: Value) -> Value {
-    let response = reqwest::Client::new()
-        .post(format!("{server}{path}"))
-        .header("x-wyrd-access-token", format!("Bearer {token}"))
-        .header("Idempotency-Key", uuid::Uuid::now_v7().to_string())
-        .json(&body)
-        .send()
-        .await
-        .expect("server answers");
-    let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
-    assert!(status.is_success(), "{path} returned {status}: {body}");
-    body
-}
-
-/// Seed one board tenant through public HTTP: `records` OTLP log records,
-/// one every 30 seconds back from `now_ns`, alternating `seed.severity` and
-/// `ERROR` past the first, a root span of its own trace at each record's
-/// instant, named like it and alternating `OK` and `ERROR` the same way,
-/// `records` direct verifications of its
-/// Verifier against version 1.0.0 of its Prompt (which also has a 2.0.0),
-/// failing every third, up to 51 refused Gateway calls each naming its own
-/// model, a local password User `<service>-human` holding
-/// `viewer`, and one saved Dashboard over its logs whose
-/// authored panel order (trend, total, errors) differs from its saved visual
-/// order (total and errors above trend); its Verifier then gains a 2.0.0.
-/// Returns the tenant and its journey fixture entry: route key, service,
-/// Verifier, record count, admin key, the verified Prompt's 1.0.0 uid and
-/// the Dashboard's id.
-///
-/// # Panics
-/// Panics when any seed write is refused.
-async fn seed_board(
-    srv: &WyrdTestServer,
-    server: &str,
-    seed: &BoardSeed,
-    now_ns: i64,
-) -> (wyrd_spec::ids::DataTenantId, Value) {
-    let tenant = srv.seed_tenant(seed.tenant).await.expect("tenant seeds");
-    for (namespace, table) in [("traces", "spans"), ("logs", "records")] {
-        srv.ensure_builtin_table_for_test(tenant, namespace, table)
-            .await
-            .expect("signal table provisions");
-    }
-    let admin_key = srv
-        .bootstrap_service_in_tenant(tenant, &format!("{}-admin", seed.tenant), &["admin"])
-        .await
-        .expect("admin bootstraps")
-        .api_key()
-        .expect("a service has a key")
-        .expose_secret()
-        .to_owned();
-    let records: Vec<Value> = (0..seed.records)
-        .map(|index| {
-            let severity = if index % 2 == 1 {
-                "ERROR"
-            } else {
-                seed.severity
-            };
-            json!({
-                "timeUnixNano": (now_ns - 30_000_000_000 * i64::try_from(index + 1).expect("a seeded record index fits i64")).to_string(),
-                "severityText": severity,
-                "body": { "stringValue": format!("{}-{index:03}", seed.service) },
-            })
-        })
-        .collect();
-    let logs = reqwest::Client::new()
-        .post(format!("{server}/v1/logs"))
-        .header("x-wyrd-api-key", &admin_key)
-        .json(&json!({ "resourceLogs": [{
-            "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": seed.service } }] },
-            "scopeLogs": [{ "scope": { "name": "board" }, "logRecords": records }],
-        }] }))
-        .send()
-        .await
-        .expect("OTLP answers");
-    assert!(logs.status().is_success(), "logs ingest: {}", logs.status());
-    // One root span per record, at the same instant: its own trace, named
-    // like the record, `index + 1` ms long, and an error past the first
-    // alternate one.
-    let spans: Vec<Value> = (0..seed.records)
-        .map(|index| {
-            let ordinal = i64::try_from(index + 1).expect("a seeded span index fits i64");
-            let start = now_ns - 30_000_000_000 * ordinal;
-            json!({
-                "traceId": format!("{:016x}{:016x}", seed.service.len(), index + 1),
-                "spanId": format!("{:016x}", index + 1),
-                "name": format!("{}-{index:03}", seed.service),
-                "kind": 2,
-                "startTimeUnixNano": start.to_string(),
-                "endTimeUnixNano": (start + 1_000_000 * ordinal).to_string(),
-                "status": { "code": if index % 2 == 1 { 2 } else { 1 } },
-            })
-        })
-        .collect();
-    let traces = reqwest::Client::new()
-        .post(format!("{server}/v1/traces"))
-        .header("x-wyrd-api-key", &admin_key)
-        .json(&json!({ "resourceSpans": [{
-            "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": seed.service } }] },
-            "scopeSpans": [{ "scope": { "name": "board" }, "spans": spans }],
-        }] }))
-        .send()
-        .await
-        .expect("OTLP answers");
-    assert!(
-        traces.status().is_success(),
-        "traces ingest: {}",
-        traces.status()
-    );
-
-    let token = access_token(server, &admin_key).await;
-    post(
-        server,
-        &token,
-        &format!("/v1/tenants/{}/principals/users", seed.tenant),
-        json!({
-            "username": format!("{}-human", seed.service),
-            "password": BOARD_HUMAN_PASSWORD,
-            "assignments": [{ "role": "viewer", "scope": "all" }],
-        }),
-    )
-    .await;
-    // Each refused Gateway call still records its requested model, so 51
-    // models give Gateway Overview's 50-row model table a second page.
-    for index in 0..seed.records.min(51) {
-        let answer = reqwest::Client::new()
-            .post(format!("{server}/v1/chat/completions"))
-            .bearer_auth(&token)
-            .json(
-                &json!({ "model": format!("board/m{index:02}"), "max_completion_tokens": 16,
-                "messages": [{ "role": "user", "content": "hi" }] }),
-            )
-            .send()
-            .await
-            .expect("gateway answers");
-        assert_eq!(
-            answer.status(),
-            reqwest::StatusCode::NOT_FOUND,
-            "an undeployed model is refused"
-        );
-    }
-    let prompt = |version: &str| {
-        json!({ "apiVersion": "wyrd/v1", "kind": "Prompt",
-            "metadata": { "name": format!("{}-prompt", seed.service), "version": version },
-            "spec": { "provider": "openai", "model": "gpt-4o", "messages": [{ "role": "user", "content": version }] },
-            "artifacts": [] })
-    };
-    let subject = post(
-        server,
-        &token,
-        &format!("/v1/tenants/{}/cards", seed.tenant),
-        json!({ "submissions": [prompt("1.0.0")] }),
-    )
-    .await;
-    let verifier = post(server, &token, &format!("/v1/tenants/{}/cards", seed.tenant), json!({ "submissions": [
-        { "apiVersion": "wyrd/v1", "kind": "Verifier",
-          "metadata": { "name": seed.verifier, "version": "1.0.0" },
-          "spec": { "inputs": { "answer": { "type": "json" } }, "requirements": [{
-              "id": "answer-is-one", "statement": "The answer is one.",
-              "check": { "kind": "assert", "path": "inputs.answer", "operator": "equals", "expected": 1 } }] },
-          "artifacts": [] },
-    ] })).await;
-    post(
-        server,
-        &token,
-        &format!("/v1/tenants/{}/cards", seed.tenant),
-        json!({ "submissions": [prompt("2.0.0")] }),
-    )
-    .await;
-    let uid = |declared: Value| {
-        declared["outcomes"][0]["card_ref"]["uid"]
-            .as_str()
-            .unwrap_or_else(|| panic!("no uid in {declared}"))
-            .to_owned()
-    };
-    let (subject, verifier) = (uid(subject), uid(verifier));
-    for index in 0..seed.records {
-        post(server, &token, &format!("/v1/tenants/{}/verification/execute", seed.tenant), json!({
-            "verifier_card_uid": verifier,
-            "card_uid": subject,
-            "inputs": { "answer": { "kind": "json", "value": if index % 3 == 2 { 2 } else { 1 } } },
-        })).await;
-    }
-    // A later version of the Verifier, so an execution's Card link must pin the one it ran.
-    post(server, &token, &format!("/v1/tenants/{}/cards", seed.tenant), json!({ "submissions": [
-        { "apiVersion": "wyrd/v1", "kind": "Verifier",
-          "metadata": { "name": seed.verifier, "version": "2.0.0" },
-          "spec": { "inputs": { "answer": { "type": "json" } }, "requirements": [{
-              "id": "answer-is-one", "statement": "The answer is one.",
-              "check": { "kind": "assert", "path": "inputs.answer", "operator": "equals", "expected": 1 } }] },
-          "artifacts": [] },
-    ] })).await;
-    let window = "time_unix_nano >= $1::timestamptz AND time_unix_nano < $2::timestamptz";
-    let ranged = json!([{ "binding": "range_start" }, { "binding": "range_end" }]);
-    let stat = |sql: String| {
-        json!({ "inline": { "visualization": { "type": "stat", "y": "records" },
-            "query": { "inline": { "sql": sql, "parameters": ranged } } } })
-    };
-    let panels = json!([
-        { "id": "trend", "title": "Records per bucket", "layout": { "x": 0, "y": 6, "w": 12, "h": 6 },
-          "chart": { "inline": { "visualization": { "type": "timeseries", "x": "at", "y": ["records"] },
-            "query": { "inline": {
-                "sql": format!("SELECT date_bin($3::interval, time_unix_nano, $1::timestamptz) AS at, count(*) AS records FROM bifrost.logs.records WHERE {window} GROUP BY 1 ORDER BY at"),
-                "parameters": [{ "binding": "range_start" }, { "binding": "range_end" }, { "binding": "bucket" }] } } } } },
-        { "id": "total", "title": "Records in range", "layout": { "x": 0, "y": 0, "w": 6, "h": 6 },
-          "chart": stat(format!("SELECT count(*) AS records FROM bifrost.logs.records WHERE {window}")) },
-        { "id": "errors", "title": "Errors in range", "layout": { "x": 6, "y": 0, "w": 6, "h": 6 },
-          "chart": stat(format!("SELECT count(*) AS records FROM bifrost.logs.records WHERE {window} AND severity_text = 'ERROR'")) },
-    ]);
-    let dashboard = post(server, &token, &format!("/v1/tenants/{}/analytics/assets", seed.tenant), json!({
-        "title": format!("{} board", seed.service),
-        "definition": { "kind": "dashboard", "spec": { "default_range": { "last": "1h" }, "panels": panels } },
-    })).await;
-    let dashboard = dashboard["summary"]["id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no dashboard id in {dashboard}"))
-        .to_owned();
-    let fixture = json!({
-        "key": seed.tenant, "service": seed.service, "verifier": seed.verifier,
-        "records": seed.records, "adminKey": admin_key, "prompt": subject, "dashboard": dashboard,
-    });
-    (tenant, fixture)
-}
-
-/// The two heads pull request 7 of `acme/policy` has had, oldest first.
-const PULL_HEADS: [&str; 2] = [
-    "aaaaaaa000000000000000000000000000000001",
-    "bbbbbbb000000000000000000000000000000002",
-];
-
-/// Connect `tenant` (route key `slug`) to the GitHub mock's `acme/policy`,
-/// declare a Repository binding the queued Verifier `pr-review` to its pull
-/// requests, open pull request 7 at the first of [`PULL_HEADS`] and push the
-/// second, so the pull request has two review generations: the first's
-/// execution superseded, the second's queued.
-///
-/// # Panics
-/// Panics when the connection, declaration or a delivery is refused.
-async fn seed_pull_request(
-    srv: &WyrdTestServer,
-    server: &str,
-    mock: &GithubAppMock,
-    tenant: wyrd_spec::ids::DataTenantId,
-    slug: &str,
-    admin_key: &str,
-) {
-    install(srv, mock, tenant, slug, &format!("{slug}-github-admin")).await;
-    let dir = tempfile::tempdir().expect("checkout creates");
-    std::fs::write(
-        dir.path().join("pr-review.yaml"),
-        "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: pr-review\n  version: 1.0.0\nspec:\n  inputs:\n    answer: {type: json}\n  requirements:\n    - id: approves\n      statement: The answer is approve\n      check: {kind: assert, path: inputs.answer, operator: equals, expected: approve}\n",
-    )
-    .expect("verifier file writes");
-    std::fs::write(
-        dir.path().join("policy.yaml"),
-        format!("apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.0\nspec:\n  repository_id: \"{REPOSITORY}\"\n  verified_by:\n    - verifier: ./pr-review.yaml\n      runs_on: {{kind: pull_request}}\n"),
-    )
-    .expect("policy file writes");
-    let input = wyrd_loader::build_declaration_input(
-        wyrd_loader::load(&dir.path().join("policy.yaml")).expect("policy loads"),
-    )
-    .expect("declaration input builds");
-    let token = access_token(server, admin_key).await;
-    post(
-        server,
-        &token,
-        &format!("/v1/tenants/{slug}/cards"),
-        serde_json::to_value(input.to_declare_card_request()).expect("request serializes"),
-    )
-    .await;
-    mock.set_pull_request(
-        REPOSITORY,
-        7,
-        PullRequest::open(
-            REPOSITORY,
-            "base000000000000000000000000000000000000",
-            PULL_HEADS[0],
-        ),
-    );
-    for (action, head) in [("opened", PULL_HEADS[0]), ("synchronize", PULL_HEADS[1])] {
-        mock.edit_pull_request(REPOSITORY, 7, |pull| head.clone_into(&mut pull.head_sha));
-        let payload = mock.pull_request_event(INSTALLATION, REPOSITORY, 7, action);
-        let (status, _) = mock
-            .deliver_new(server, "pull_request", &payload)
-            .await
-            .expect("delivery sends");
-        assert_eq!(status.as_u16(), 202, "{action} is accepted");
-    }
 }
 
 /// Seed a lightweight workspace, human user, and known personal credentials
 /// directly on `srv` for the Account SPA journey.
-///
-/// # Panics
-/// Panics if tenant creation, admin bootstrap, user creation, or credential
-/// seeding fails.
 async fn seed_account_tenant(
     srv: &WyrdTestServer,
     server: &str,
@@ -1280,7 +1232,6 @@ async fn seed_account_tenant(
         seeded_names.push(name);
     }
     conn.commit().await.expect("commit seeded credentials");
-    // Reverse to match the API's newest-first order (created_at DESC, id DESC).
     seeded_ids.reverse();
     seeded_names.reverse();
     let expired_invitation_code = if seed_expired_invitation {
@@ -1386,675 +1337,510 @@ async fn seed_account_tenant(
     })
 }
 
-/// Run one Vitest integration test file against `fixture` and return its exit
-/// status so multi-suite journeys complete teardown and execute all selected
-/// branches before asserting aggregate success.
+/// Direct Rust-served Account, shell, and 003B Board-transfer Chromium journey.
+///
+/// Runs `tests/account.integration.test.ts` directly against one bound
+/// `WyrdTestServer` with `WYRD_PUBLIC_URL` matching its bound listener address
+/// and zero Node BFF. `WYRD_UI_BOARD_SUITE` selects `'account'` (default:
+/// 10 provider-independent cases), `'providers'` (2 Mailpit/Keycloak/Dex cases),
+/// or `'full'` (all 12 cases).
 ///
 /// # Panics
-/// Panics if Vitest fails to spawn or its blocking join handle panics.
-async fn run_board_vitest(
-    file: &str,
-    fixture: Value,
-    filter: Option<&str>,
-) -> std::process::ExitStatus {
-    let mut vitest = Command::new("pnpm");
-    vitest
-        .current_dir(ui_dir())
-        .args(["exec", "vitest", "run", file])
-        .env("WYRD_UI_INTEGRATION", "1")
-        .env("WYRD_UI_BOARD", fixture.to_string());
-    if let Some(filter) = filter {
-        vitest.args(["-t", filter]);
-    }
-    tokio::task::spawn_blocking(move || vitest.status())
-        .await
-        .expect("vitest task joins")
-        .expect("vitest runs")
-}
-
-/// The Verify and Observe board journey and the direct Rust Account SPA journey.
-///
-/// `board.integration.test.ts` runs through a production BFF and recording proxy
-/// at `http://localhost:<proxy>` in front of one bound Wyrd server whose
-/// `WYRD_PUBLIC_URL` matches that proxy origin.
-///
-/// `account.integration.test.ts` navigates directly to its own bound Wyrd
-/// server (`http://127.0.0.1:<port>`) with NO Node BFF or proxy, so that
-/// server's `WYRD_PUBLIC_URL` equals its own bound listener address.
-///
-/// # Panics
-/// Panics when setup fails or the Vitest journey does not pass.
+/// Panics on unknown suite selection, absent provider prerequisites, or any
+/// failed Vitest assertion.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a built UI; run via `mise run test:board:ui`"]
+#[ignore = "requires embedded SPA and Chromium; run via `mise run test:board:ui`"]
 async fn board_ui_journey() {
-    let filter = std::env::var("WYRD_UI_BOARD_FILTER")
+    const EXPECTED_SOCIAL_PROVIDERS: [&str; 2] = ["google", "github"];
+    let user_filter = std::env::var("WYRD_UI_BOARD_FILTER")
         .ok()
         .filter(|f| !f.is_empty());
-    let suite = std::env::var("WYRD_UI_BOARD_SUITE")
+    let suite_env = std::env::var("WYRD_UI_BOARD_SUITE").ok();
+    let selection = parse_board_suite(suite_env.as_deref()).unwrap_or_else(|err| panic!("{err}"));
+
+    let needs_providers = matches!(
+        selection,
+        BoardSuiteSelection::Providers | BoardSuiteSelection::Full
+    );
+    let provider_env = if needs_providers {
+        Some(
+            require_provider_env(
+                std::env::var("WYRD_TEST_MAILPIT_SMTP").ok(),
+                std::env::var("WYRD_TEST_MAILPIT_API").ok(),
+                std::env::var("WYRD_KEYCLOAK_ISSUER").ok(),
+                std::env::var("WYRD_DEX_ISSUER").ok(),
+            )
+            .unwrap_or_else(|err| panic!("{err}")),
+        )
+    } else {
+        require_provider_env(
+            std::env::var("WYRD_TEST_MAILPIT_SMTP").ok(),
+            std::env::var("WYRD_TEST_MAILPIT_API").ok(),
+            std::env::var("WYRD_KEYCLOAK_ISSUER").ok(),
+            std::env::var("WYRD_DEX_ISSUER").ok(),
+        )
         .ok()
-        .filter(|s| !s.is_empty());
-    let account_filter = filter
-        .as_deref()
-        .is_some_and(|f| f.contains("Workspace shell keeps"));
-    let (run_board, run_account) = match suite.as_deref().map(str::to_ascii_lowercase).as_deref() {
-        Some("board") => {
-            assert!(
-                !account_filter,
-                "WYRD_UI_BOARD_SUITE=board conflicts with Account filter {filter:?}"
-            );
-            (true, false)
-        }
-        Some("account") => (false, true),
-        Some(other) => {
-            panic!("unknown WYRD_UI_BOARD_SUITE={other:?}; expected 'board' or 'account'")
-        }
-        None if account_filter => (false, true),
-        None => (true, true),
     };
 
-    let mut failures = Vec::new();
+    let google_mock = wiremock::MockServer::start().await;
+    let github_mock = wiremock::MockServer::start().await;
+    let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let account_origin = format!("http://{http_addr}");
+    let gate = wyrd_testing::request_gate::RequestGate::new();
+    let (delay_control_url, gate_task) = std::sync::Arc::clone(&gate)
+        .spawn_control_server()
+        .await
+        .expect("delay control server starts");
+    let srv = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(http_addr, grpc_addr)
+        .with_public_url_for_test(&account_origin)
+        .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
+            google_issuer: Some(google_mock.uri()),
+            github_url: Some(github_mock.uri()),
+            github_api_url: Some(github_mock.uri()),
+            ..Default::default()
+        })
+        .with_request_gate_for_test(gate)
+        .start_bound()
+        .await
+        .expect("account server starts");
+    let server = srv.base_url().expect("bound server has a URL").to_owned();
+    let platform_token = operator_token(&srv, &server).await;
+    let tenants = vec![
+        seed_account_tenant(&srv, &server, "board-a", "alpha", 55, true, true).await,
+        seed_account_tenant(&srv, &server, "board-b", "beta", 1, false, false).await,
+    ];
+    let mut fixture = json!({
+        "origin": account_origin,
+        "server": server,
+        "humanPassword": BOARD_HUMAN_PASSWORD,
+        "platformToken": platform_token,
+        "delayControlUrl": delay_control_url,
+        "tenants": tenants,
+    });
 
-    if run_board {
-        let host = format!("localhost:{}", free_port());
-        let origin = format!("http://{host}");
-        let mock = GithubAppMock::start().expect("the GitHub mock starts");
-        mock.add_installation(INSTALLATION, &[(REPOSITORY, "acme/policy")]);
-        mock.add_user("octo", &[INSTALLATION]);
-        mock.sign_in("octo");
-        mock.install_target(INSTALLATION);
-        let srv = WyrdTestServerBuilder::default()
-            .with_public_url_for_test(&origin)
-            .with_github_app_for_test(&mock)
-            .start_bound()
-            .await
-            .expect("server starts");
-        let server = srv.base_url().expect("bound server has a URL").to_owned();
-        let now_ns = i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock is after the epoch")
-                .as_nanos(),
-        )
-        .expect("now fits in i64 nanoseconds");
-        let seeds = [
-            BoardSeed {
-                tenant: "board-a",
-                service: "alpha",
-                severity: "INFO",
-                verifier: "alpha-verifier",
-                records: 70,
-            },
-            BoardSeed {
-                tenant: "board-b",
-                service: "beta",
-                severity: "WARN",
-                verifier: "beta-verifier",
-                records: 3,
-            },
-        ];
-        let mut tenants = Vec::new();
-        for seed in &seeds {
-            let (tenant, fixture) = seed_board(&srv, &server, seed, now_ns).await;
-            tenants.push((tenant, fixture));
-        }
-        let (pulled, pulled_fixture) = &tenants[1];
-        seed_pull_request(
-            &srv,
-            &server,
-            &mock,
-            *pulled,
-            seeds[1].tenant,
-            pulled_fixture["adminKey"].as_str().expect("admin key"),
-        )
-        .await;
-        let tenants: Vec<Value> = tenants.into_iter().map(|(_, fixture)| fixture).collect();
-        srv.flush_bifrost().await.expect("seeded records flush");
-
-        let fixture = json!({
-            "origin": origin,
-            "server": server,
-            "seededAt": now_ns.to_string(),
-            "humanPassword": BOARD_HUMAN_PASSWORD,
-            "pullHeads": PULL_HEADS,
-            "tenants": tenants,
-        });
-        let board_status = run_board_vitest(
-            "app/lib/board.integration.test.ts",
-            fixture,
-            filter.as_deref(),
-        )
-        .await;
-        srv.shutdown().await.expect("server shuts down");
-        if !board_status.success() {
-            failures.push(format!("board.integration.test.ts: {board_status}"));
-        }
-    }
-
-    if run_account {
-        const EXPECTED_SOCIAL_PROVIDERS: [&str; 2] = ["google", "github"];
-        let require_full_account_env = filter.is_none();
-        let mail_env = if require_full_account_env {
-            Some((
-                std::env::var("WYRD_TEST_MAILPIT_SMTP").expect(
-                    "WYRD_TEST_MAILPIT_SMTP is required for full WYRD_UI_BOARD_SUITE=account",
-                ),
-                std::env::var("WYRD_TEST_MAILPIT_API").expect(
-                    "WYRD_TEST_MAILPIT_API is required for full WYRD_UI_BOARD_SUITE=account",
-                ),
-            ))
-        } else {
-            match (
-                std::env::var("WYRD_TEST_MAILPIT_SMTP"),
-                std::env::var("WYRD_TEST_MAILPIT_API"),
-            ) {
-                (Ok(smtp), Ok(api)) => Some((smtp, api)),
-                _ => None,
-            }
-        };
-        let sso_env = if require_full_account_env {
-            Some((
-                std::env::var("WYRD_KEYCLOAK_ISSUER").expect(
-                    "WYRD_KEYCLOAK_ISSUER is required for full WYRD_UI_BOARD_SUITE=account",
-                ),
-                std::env::var("WYRD_DEX_ISSUER")
-                    .expect("WYRD_DEX_ISSUER is required for full WYRD_UI_BOARD_SUITE=account"),
-            ))
-        } else {
-            match (
-                std::env::var("WYRD_KEYCLOAK_ISSUER"),
-                std::env::var("WYRD_DEX_ISSUER"),
-            ) {
-                (Ok(kc), Ok(dex)) => Some((kc, dex)),
-                _ => None,
-            }
-        };
-        let google_mock = wiremock::MockServer::start().await;
-        let github_mock = wiremock::MockServer::start().await;
-        let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
-        let account_origin = format!("http://{http_addr}");
-        let gate = wyrd_testing::request_gate::RequestGate::new();
-        let (delay_control_url, gate_task) = std::sync::Arc::clone(&gate)
-            .spawn_control_server()
-            .await
-            .expect("delay control server starts");
-        let srv = WyrdTestServerBuilder::default()
-            .with_bind_addrs_for_test(http_addr, grpc_addr)
-            .with_public_url_for_test(&account_origin)
-            .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
-                google_issuer: Some(google_mock.uri()),
-                github_url: Some(github_mock.uri()),
-                github_api_url: Some(github_mock.uri()),
-                ..Default::default()
-            })
-            .with_request_gate_for_test(gate)
-            .start_bound()
-            .await
-            .expect("account server starts");
-        let server = srv.base_url().expect("bound server has a URL").to_owned();
-        let platform_token = operator_token(&srv, &server).await;
-        let tenants = vec![
-            seed_account_tenant(&srv, &server, "board-a", "alpha", 55, true, true).await,
-            seed_account_tenant(&srv, &server, "board-b", "beta", 1, false, false).await,
-        ];
-        let mut fixture = json!({
-            "origin": account_origin,
-            "server": server,
-            "humanPassword": BOARD_HUMAN_PASSWORD,
-            "platformToken": platform_token,
-            "delayControlUrl": delay_control_url,
-            "tenants": tenants,
-        });
-        if let Some((smtp, api)) = mail_env {
-            let (host, port) = smtp
-                .rsplit_once(':')
-                .expect("WYRD_TEST_MAILPIT_SMTP is host:port");
-            let port: u16 = port.parse().expect("mailpit SMTP port is u16");
-            // Configure Mailpit relay upfront and seed 21 workspaces sharing one verified
-            // contact address so discovery continuation recovery exercises real server pagination.
-            let mail_http = reqwest::Client::new();
-            let mail_cfg = mail_http
-                .put(format!("{server}/platform/mail"))
-                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
-                .json(&json!({
-                    "host": host,
-                    "port": port,
-                    "tls": "none",
-                    "sender": "onboarding@wyrd.test",
-                }))
-                .send()
-                .await
-                .expect("configure mail relay");
-            assert!(
-                mail_cfg.status().is_success(),
-                "configure mail relay: {}",
-                mail_cfg.status()
-            );
-            let pager_email = "pager@example.test";
-            let pager_slugs: Vec<String> = (0..21).map(|n| format!("disc-{n:02}")).collect();
-            for slug in &pager_slugs {
-                let created = mail_http
-                    .post(format!("{server}/platform/tenants"))
-                    .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
-                    .json(&json!({
-                        "slug": slug,
-                        "display_name": format!("Discovery {slug}"),
-                        "human_admin": { "username": "admin", "password": BOARD_HUMAN_PASSWORD },
-                    }))
-                    .send()
-                    .await
-                    .expect("create discovery pager tenant");
-                assert!(
-                    created.status().is_success(),
-                    "create {slug}: {}",
-                    created.status()
-                );
-            }
-            let superuser = srv
-                .pg_fixture()
-                .superuser_pool()
-                .expect("superuser pool opens");
-            sqlx::query(
-                "INSERT INTO wyrd.auth_user_contacts (data_tenant_id, user_id, address) \
-                 SELECT u.data_tenant_id, u.id, $1 \
-                   FROM wyrd.auth_users u JOIN platform.tenants t USING (data_tenant_id) \
-                  WHERE t.slug LIKE 'disc-%'",
-            )
-            .bind(pager_email)
-            .execute(&superuser)
-            .await
-            .expect("seed discovery pager contacts");
-            let mut synced = 0_i64;
-            for _ in 0..100 {
-                synced = sqlx::query_scalar("SELECT count(*) FROM platform.workspace_directory")
-                    .fetch_one(&superuser)
-                    .await
-                    .expect("count workspace_directory");
-                if synced >= 21 {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            assert!(
-                synced >= 21,
-                "expected >=21 synced workspace_directory rows, got {synced}"
-            );
-            fixture["mail"] = json!({
+    if let Some(ProviderEnv {
+        mailpit: (smtp, api),
+        oidc: (kc, dex),
+    }) = provider_env
+    {
+        let (host, port) = smtp
+            .rsplit_once(':')
+            .expect("WYRD_TEST_MAILPIT_SMTP is host:port");
+        let port: u16 = port.parse().expect("mailpit SMTP port is u16");
+        let mail_http = reqwest::Client::new();
+        let mail_cfg = mail_http
+            .put(format!("{server}/platform/mail"))
+            .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+            .json(&json!({
                 "host": host,
                 "port": port,
-                "api": api,
-            });
-            fixture["discoveryPager"] = json!({
-                "email": pager_email,
-                "expectedPage1": &pager_slugs[..20],
-                "expectedPage2": &pager_slugs[20..],
-            });
-        }
-        if let Some((kc, dex)) = sso_env {
-            let account_host = http_addr.to_string();
-            let http = reqwest::Client::new();
-            // Configure, test, and enable Google and GitHub via the real
-            // platform API so advertised provider order is genuinely non-empty.
-            super::platform_admin_e2e::mount_platform_provider(
-                &google_mock,
-                super::platform_admin_e2e::platform_key_set("google-key"),
-                wiremock::ResponseTemplate::new(500),
-            )
-            .await;
-            let google_stored: Value = http
-                .put(format!("{server}/platform/social/providers/google"))
+                "tls": "none",
+                "sender": "onboarding@wyrd.test",
+            }))
+            .send()
+            .await
+            .expect("configure mail relay");
+        assert!(
+            mail_cfg.status().is_success(),
+            "configure mail relay: {}",
+            mail_cfg.status()
+        );
+        let pager_email = "pager@example.test";
+        let pager_slugs: Vec<String> = (0..21).map(|n| format!("disc-{n:02}")).collect();
+        for slug in &pager_slugs {
+            let created = mail_http
+                .post(format!("{server}/platform/tenants"))
                 .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
-                .json(&json!({ "client_id": "wyrd-google", "client_secret": "google-secret" }))
-                .send()
-                .await
-                .expect("configure google")
-                .json()
-                .await
-                .expect("google config json");
-            let google_rev = google_stored["revision"].as_u64().expect("google revision");
-            let google_begun: Value = http
-                .post(format!("{server}/platform/social/providers/google/test"))
-                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
-                .json(&json!({ "expected_revision": google_rev }))
-                .send()
-                .await
-                .expect("begin google test")
-                .json()
-                .await
-                .expect("google test json");
-            let google_query = super::platform_admin_e2e::authorization_query(
-                google_begun["authorization_url"]
-                    .as_str()
-                    .expect("google authorization_url"),
-            );
-            super::platform_admin_e2e::mount_platform_provider(
-                &google_mock,
-                super::platform_admin_e2e::platform_key_set("google-key"),
-                super::platform_admin_e2e::platform_token_reply(
-                    &google_mock.uri(),
-                    &google_query["nonce"],
-                    "wyrd-google",
-                    "google-key",
-                ),
-            )
-            .await;
-            let google_cb = http
-                .get(format!(
-                    "{server}{}",
-                    super::platform_admin_e2e::social_callback(
-                        &google_query["state"],
-                        &google_mock.uri()
-                    )
-                ))
-                .send()
-                .await
-                .expect("google test callback");
-            assert!(
-                google_cb.status().is_success(),
-                "google cb: {}",
-                google_cb.status()
-            );
-            let google_enabled = http
-                .put(format!("{server}/platform/social/providers/google/enabled"))
-                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
-                .json(&json!({ "enabled": true, "expected_revision": google_rev }))
-                .send()
-                .await
-                .expect("enable google");
-            assert!(
-                google_enabled.status().is_success(),
-                "enable google: {}",
-                google_enabled.status()
-            );
-
-            let github_stored: Value = http
-                .put(format!("{server}/platform/social/providers/github"))
-                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
-                .json(&json!({ "client_id": "wyrd-github", "client_secret": "github-secret" }))
-                .send()
-                .await
-                .expect("configure github")
-                .json()
-                .await
-                .expect("github config json");
-            let github_rev = github_stored["revision"].as_u64().expect("github revision");
-            let github_begun: Value = http
-                .post(format!("{server}/platform/social/providers/github/test"))
-                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
-                .json(&json!({ "expected_revision": github_rev }))
-                .send()
-                .await
-                .expect("begin github test")
-                .json()
-                .await
-                .expect("github test json");
-            let github_query = super::platform_admin_e2e::authorization_query(
-                github_begun["authorization_url"]
-                    .as_str()
-                    .expect("github authorization_url"),
-            );
-            super::platform_admin_e2e::mount_github(
-                &github_mock,
-                "gho_operator",
-                json!({ "id": 1, "login": "operator" }),
-            )
-            .await;
-            let github_cb = http
-                .get(format!(
-                    "{server}{}",
-                    super::platform_admin_e2e::github_callback(&github_query["state"])
-                ))
-                .send()
-                .await
-                .expect("github test callback");
-            assert!(
-                github_cb.status().is_success(),
-                "github cb: {}",
-                github_cb.status()
-            );
-            let github_enabled = http
-                .put(format!("{server}/platform/social/providers/github/enabled"))
-                .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
-                .json(&json!({ "enabled": true, "expected_revision": github_rev }))
-                .send()
-                .await
-                .expect("enable github");
-            assert!(
-                github_enabled.status().is_success(),
-                "enable github: {}",
-                github_enabled.status()
-            );
-
-            let sso_owner_key = sso_tenant(
-                &srv,
-                &server,
-                &account_host,
-                "board-sso",
-                keycloak_connection(),
-                KEYCLOAK_ALICE,
-            )
-            .await;
-            let sso_methods_resp = http
-                .get(format!("{server}/auth/browser/methods?tenant=board-sso"))
-                .send()
-                .await
-                .expect("sso methods respond");
-            assert_eq!(
-                sso_methods_resp.status(),
-                reqwest::StatusCode::OK,
-                "mixed-SSO methods must return HTTP 200"
-            );
-            let sso_methods: Value = sso_methods_resp.json().await.expect("sso methods json");
-            assert_eq!(sso_methods["company_sso"], true, "{sso_methods}");
-            assert_eq!(sso_methods["password"], true, "{sso_methods}");
-            assert_eq!(
-                sso_methods["providers"],
-                json!(EXPECTED_SOCIAL_PROVIDERS),
-                "advertised providers must match independent server configuration: {sso_methods}"
-            );
-            fixture["ssoTenant"] = json!({
-                "key": "board-sso",
-                "adminKey": sso_owner_key,
-                "provider": "keycloak",
-                "username": KEYCLOAK_ALICE.0,
-                "password": KEYCLOAK_ALICE.1,
-                "expectedProviders": EXPECTED_SOCIAL_PROVIDERS,
-                "expectedMethods": sso_methods,
-            });
-
-            // Dedicated mandatory SSO tenant: activate Keycloak, complete a
-            // real browser company sign-in as KEYCLOAK_ALICE, and enable
-            // `require_company_sso` via the real login-policy endpoint.
-            let mandatory_owner_key = sso_tenant(
-                &srv,
-                &server,
-                &account_host,
-                "board-sso-only",
-                keycloak_connection(),
-                KEYCLOAK_ALICE,
-            )
-            .await;
-            let mandatory_bearer = access_token(&server, &mandatory_owner_key).await;
-            let policy_client = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("policy client");
-            let current_policy: Value = policy_client
-                .get(format!(
-                    "{server}/v1/tenants/board-sso-only/identity/login-policy"
-                ))
-                .header("x-wyrd-access-token", format!("Bearer {mandatory_bearer}"))
-                .send()
-                .await
-                .expect("read login policy")
-                .json()
-                .await
-                .expect("login policy json");
-            let begin = policy_client
-                .post(format!("{server}/auth/browser/login"))
-                .header("origin", &account_origin)
-                .json(&json!({ "tenant": "board-sso-only" }))
-                .send()
-                .await
-                .expect("begin company login");
-            assert!(begin.status().is_success(), "begin: {}", begin.status());
-            let login_cookie = begin
-                .headers()
-                .get_all(reqwest::header::SET_COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .find_map(|v| v.split(';').next().filter(|p| p.starts_with("wyrd_login=")))
-                .expect("wyrd_login cookie")
-                .to_owned();
-            let begin_body: Value = begin.json().await.expect("begin json");
-            let auth_url: reqwest::Url = begin_body["authorization_url"]
-                .as_str()
-                .expect("authorization_url")
-                .parse()
-                .expect("auth url parses");
-            let (_, callback_uri) = auth_url
-                .query_pairs()
-                .find(|(k, _)| k == "redirect_uri")
-                .expect("redirect_uri");
-            let returned =
-                provider_sign_in(&auth_url, KEYCLOAK_ALICE.0, KEYCLOAK_ALICE.1, &callback_uri)
-                    .await;
-            let callback_resp = policy_client
-                .get(format!(
-                    "{server}/auth/callback?{}",
-                    returned.query().unwrap_or_default()
-                ))
-                .header("cookie", &login_cookie)
-                .send()
-                .await
-                .expect("callback responds");
-            assert_eq!(
-                callback_resp.status(),
-                reqwest::StatusCode::SEE_OTHER,
-                "callback status: {}",
-                callback_resp.status()
-            );
-            let session_cookie = wyrd_testing::human_login::tenant_session_cookie(
-                callback_resp.headers(),
-                "board-sso-only",
-            )
-            .expect("board-sso-only session cookie");
-            let policy_resp = policy_client
-                .put(format!(
-                    "{server}/v1/tenants/board-sso-only/identity/login-policy"
-                ))
-                .header("origin", &account_origin)
-                .header("cookie", &session_cookie)
                 .json(&json!({
-                    "require_company_sso": true,
-                    "expected_revision": current_policy["revision"],
-                    "expected_connection": current_policy["connection"],
+                    "slug": slug,
+                    "display_name": format!("Discovery {slug}"),
+                    "human_admin": { "username": "admin", "password": BOARD_HUMAN_PASSWORD },
                 }))
                 .send()
                 .await
-                .expect("enable mandatory sso");
-            assert_eq!(
-                policy_resp.status(),
-                reqwest::StatusCode::OK,
-                "enable mandatory sso: {}",
-                policy_resp.text().await.unwrap_or_default()
+                .expect("create discovery pager tenant");
+            assert!(
+                created.status().is_success(),
+                "create {slug}: {}",
+                created.status()
             );
-            let mandatory_methods_resp = policy_client
-                .get(format!(
-                    "{server}/auth/browser/methods?tenant=board-sso-only"
-                ))
-                .send()
-                .await
-                .expect("mandatory methods");
-            assert_eq!(
-                mandatory_methods_resp.status(),
-                reqwest::StatusCode::OK,
-                "mandatory-SSO methods must return HTTP 200"
-            );
-            let mandatory_methods: Value = mandatory_methods_resp
-                .json()
-                .await
-                .expect("mandatory methods json");
-            assert_eq!(
-                mandatory_methods["company_sso"], true,
-                "{mandatory_methods}"
-            );
-            assert_eq!(mandatory_methods["password"], false, "{mandatory_methods}");
-            fixture["mandatorySsoTenant"] = json!({
-                "key": "board-sso-only",
-                "adminKey": mandatory_owner_key,
-                "provider": "keycloak",
-                "username": KEYCLOAK_ALICE.0,
-                "password": KEYCLOAK_ALICE.1,
-                "expectedMethods": mandatory_methods,
-            });
-            fixture["providers"] = json!({
-                "keycloakIssuer": kc,
-                "dexIssuer": dex,
-                "keycloak": {
-                    "issuer": kc,
-                    "clientId": "wyrd-human",
-                    "username": KEYCLOAK_ALICE.0,
-                    "password": KEYCLOAK_ALICE.1,
-                },
-                "dex": {
-                    "issuer": dex,
-                    "clientId": "wyrd-human",
-                    "username": DEX_ALICE.0,
-                    "password": DEX_ALICE.1,
-                },
-            });
         }
-        let account_status = run_board_vitest(
-            "app/lib/account.integration.test.ts",
-            fixture,
-            filter.as_deref(),
+        let superuser = srv
+            .pg_fixture()
+            .superuser_pool()
+            .expect("superuser pool opens");
+        sqlx::query(
+            "INSERT INTO wyrd.auth_user_contacts (data_tenant_id, user_id, address) \
+             SELECT u.data_tenant_id, u.id, $1 \
+               FROM wyrd.auth_users u JOIN platform.tenants t USING (data_tenant_id) \
+              WHERE t.slug LIKE 'disc-%'",
+        )
+        .bind(pager_email)
+        .execute(&superuser)
+        .await
+        .expect("seed discovery pager contacts");
+        let mut synced = 0_i64;
+        for _ in 0..100 {
+            synced = sqlx::query_scalar("SELECT count(*) FROM platform.workspace_directory")
+                .fetch_one(&superuser)
+                .await
+                .expect("count workspace_directory");
+            if synced >= 21 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            synced >= 21,
+            "expected >=21 synced workspace_directory rows, got {synced}"
+        );
+        fixture["mail"] = json!({
+            "host": host,
+            "port": port,
+            "api": api,
+        });
+        fixture["discoveryPager"] = json!({
+            "email": pager_email,
+            "expectedPage1": &pager_slugs[..20],
+            "expectedPage2": &pager_slugs[20..],
+        });
+
+        let account_host = http_addr.to_string();
+        let http = reqwest::Client::new();
+        super::platform_admin_e2e::mount_platform_provider(
+            &google_mock,
+            super::platform_admin_e2e::platform_key_set("google-key"),
+            wiremock::ResponseTemplate::new(500),
         )
         .await;
-        gate_task.abort();
-        srv.shutdown().await.expect("account server shuts down");
-        if !account_status.success() {
-            failures.push(format!("account.integration.test.ts: {account_status}"));
-        }
+        let google_stored: Value = http
+            .put(format!("{server}/platform/social/providers/google"))
+            .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+            .json(&json!({ "client_id": "wyrd-google", "client_secret": "google-secret" }))
+            .send()
+            .await
+            .expect("configure google")
+            .json()
+            .await
+            .expect("google config json");
+        let google_rev = google_stored["revision"].as_u64().expect("google revision");
+        let google_begun: Value = http
+            .post(format!("{server}/platform/social/providers/google/test"))
+            .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+            .json(&json!({ "expected_revision": google_rev }))
+            .send()
+            .await
+            .expect("begin google test")
+            .json()
+            .await
+            .expect("google test json");
+        let google_query = super::platform_admin_e2e::authorization_query(
+            google_begun["authorization_url"]
+                .as_str()
+                .expect("google authorization_url"),
+        );
+        super::platform_admin_e2e::mount_platform_provider(
+            &google_mock,
+            super::platform_admin_e2e::platform_key_set("google-key"),
+            super::platform_admin_e2e::platform_token_reply(
+                &google_mock.uri(),
+                &google_query["nonce"],
+                "wyrd-google",
+                "google-key",
+            ),
+        )
+        .await;
+        let google_cb = http
+            .get(format!(
+                "{server}{}",
+                super::platform_admin_e2e::social_callback(
+                    &google_query["state"],
+                    &google_mock.uri()
+                )
+            ))
+            .send()
+            .await
+            .expect("google test callback");
+        assert!(
+            google_cb.status().is_success(),
+            "google cb: {}",
+            google_cb.status()
+        );
+        let google_enabled = http
+            .put(format!("{server}/platform/social/providers/google/enabled"))
+            .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+            .json(&json!({ "enabled": true, "expected_revision": google_rev }))
+            .send()
+            .await
+            .expect("enable google");
+        assert!(
+            google_enabled.status().is_success(),
+            "enable google: {}",
+            google_enabled.status()
+        );
+
+        let github_stored: Value = http
+            .put(format!("{server}/platform/social/providers/github"))
+            .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+            .json(&json!({ "client_id": "wyrd-github", "client_secret": "github-secret" }))
+            .send()
+            .await
+            .expect("configure github")
+            .json()
+            .await
+            .expect("github config json");
+        let github_rev = github_stored["revision"].as_u64().expect("github revision");
+        let github_begun: Value = http
+            .post(format!("{server}/platform/social/providers/github/test"))
+            .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+            .json(&json!({ "expected_revision": github_rev }))
+            .send()
+            .await
+            .expect("begin github test")
+            .json()
+            .await
+            .expect("github test json");
+        let github_query = super::platform_admin_e2e::authorization_query(
+            github_begun["authorization_url"]
+                .as_str()
+                .expect("github authorization_url"),
+        );
+        super::platform_admin_e2e::mount_github(
+            &github_mock,
+            "gho_operator",
+            json!({ "id": 1, "login": "operator" }),
+        )
+        .await;
+        let github_cb = http
+            .get(format!(
+                "{server}{}",
+                super::platform_admin_e2e::github_callback(&github_query["state"])
+            ))
+            .send()
+            .await
+            .expect("github test callback");
+        assert!(
+            github_cb.status().is_success(),
+            "github cb: {}",
+            github_cb.status()
+        );
+        let github_enabled = http
+            .put(format!("{server}/platform/social/providers/github/enabled"))
+            .header("x-wyrd-access-token", format!("Bearer {platform_token}"))
+            .json(&json!({ "enabled": true, "expected_revision": github_rev }))
+            .send()
+            .await
+            .expect("enable github");
+        assert!(
+            github_enabled.status().is_success(),
+            "enable github: {}",
+            github_enabled.status()
+        );
+
+        let sso_owner_key = sso_tenant(
+            &srv,
+            &server,
+            &account_host,
+            "board-sso",
+            keycloak_connection(),
+            KEYCLOAK_ALICE,
+        )
+        .await;
+        let sso_methods_resp = http
+            .get(format!("{server}/auth/browser/methods?tenant=board-sso"))
+            .send()
+            .await
+            .expect("sso methods respond");
+        assert_eq!(sso_methods_resp.status(), reqwest::StatusCode::OK);
+        let sso_methods: Value = sso_methods_resp.json().await.expect("sso methods json");
+        assert_eq!(sso_methods["company_sso"], true, "{sso_methods}");
+        assert_eq!(sso_methods["password"], true, "{sso_methods}");
+        assert_eq!(
+            sso_methods["providers"],
+            json!(EXPECTED_SOCIAL_PROVIDERS),
+            "{sso_methods}"
+        );
+        fixture["ssoTenant"] = json!({
+            "key": "board-sso",
+            "adminKey": sso_owner_key,
+            "provider": "keycloak",
+            "username": KEYCLOAK_ALICE.0,
+            "password": KEYCLOAK_ALICE.1,
+            "expectedProviders": EXPECTED_SOCIAL_PROVIDERS,
+            "expectedMethods": sso_methods,
+        });
+
+        let mandatory_owner_key = sso_tenant(
+            &srv,
+            &server,
+            &account_host,
+            "board-sso-only",
+            keycloak_connection(),
+            KEYCLOAK_ALICE,
+        )
+        .await;
+        let mandatory_bearer = access_token(&server, &mandatory_owner_key).await;
+        let policy_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("policy client");
+        let current_policy: Value = policy_client
+            .get(format!(
+                "{server}/v1/tenants/board-sso-only/identity/login-policy"
+            ))
+            .header("x-wyrd-access-token", format!("Bearer {mandatory_bearer}"))
+            .send()
+            .await
+            .expect("read login policy")
+            .json()
+            .await
+            .expect("login policy json");
+        let begin = policy_client
+            .post(format!("{server}/auth/browser/login"))
+            .header("origin", &account_origin)
+            .json(&json!({ "tenant": "board-sso-only" }))
+            .send()
+            .await
+            .expect("begin company login");
+        assert!(begin.status().is_success(), "begin: {}", begin.status());
+        let login_cookie = begin
+            .headers()
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|v| v.split(';').next().filter(|p| p.starts_with("wyrd_login=")))
+            .expect("wyrd_login cookie")
+            .to_owned();
+        let begin_body: Value = begin.json().await.expect("begin json");
+        let auth_url: reqwest::Url = begin_body["authorization_url"]
+            .as_str()
+            .expect("authorization_url")
+            .parse()
+            .expect("auth url parses");
+        let (_, callback_uri) = auth_url
+            .query_pairs()
+            .find(|(k, _)| k == "redirect_uri")
+            .expect("redirect_uri");
+        let returned =
+            provider_sign_in(&auth_url, KEYCLOAK_ALICE.0, KEYCLOAK_ALICE.1, &callback_uri).await;
+        let callback_resp = policy_client
+            .get(format!(
+                "{server}/auth/callback?{}",
+                returned.query().unwrap_or_default()
+            ))
+            .header("cookie", &login_cookie)
+            .send()
+            .await
+            .expect("callback responds");
+        assert_eq!(callback_resp.status(), reqwest::StatusCode::SEE_OTHER);
+        let session_cookie = tenant_session_cookie(callback_resp.headers(), "board-sso-only")
+            .expect("board-sso-only session cookie");
+        let policy_resp = policy_client
+            .put(format!(
+                "{server}/v1/tenants/board-sso-only/identity/login-policy"
+            ))
+            .header("origin", &account_origin)
+            .header("cookie", &session_cookie)
+            .json(&json!({
+                "require_company_sso": true,
+                "expected_revision": current_policy["revision"],
+                "expected_connection": current_policy["connection"],
+            }))
+            .send()
+            .await
+            .expect("enable mandatory sso");
+        assert_eq!(policy_resp.status(), reqwest::StatusCode::OK);
+        let mandatory_methods: Value = policy_client
+            .get(format!(
+                "{server}/auth/browser/methods?tenant=board-sso-only"
+            ))
+            .send()
+            .await
+            .expect("mandatory methods")
+            .json()
+            .await
+            .expect("mandatory methods json");
+        assert_eq!(mandatory_methods["company_sso"], true);
+        assert_eq!(mandatory_methods["password"], false);
+        fixture["mandatorySsoTenant"] = json!({
+            "key": "board-sso-only",
+            "adminKey": mandatory_owner_key,
+            "provider": "keycloak",
+            "username": KEYCLOAK_ALICE.0,
+            "password": KEYCLOAK_ALICE.1,
+            "expectedMethods": mandatory_methods,
+        });
+        fixture["providers"] = json!({
+            "keycloakIssuer": kc,
+            "dexIssuer": dex,
+            "keycloak": {
+                "issuer": kc,
+                "clientId": "wyrd-human",
+                "username": KEYCLOAK_ALICE.0,
+                "password": KEYCLOAK_ALICE.1,
+            },
+            "dex": {
+                "issuer": dex,
+                "clientId": "wyrd-human",
+                "username": DEX_ALICE.0,
+                "password": DEX_ALICE.1,
+            },
+        });
     }
 
-    assert!(
-        failures.is_empty(),
-        "UI journeys failed: {}",
-        failures.join(", ")
-    );
+    let (effective_filter, required_cases): (Option<String>, Vec<&str>) = match user_filter {
+        Some(custom) => (Some(custom), Vec::new()),
+        None => match selection {
+            BoardSuiteSelection::Core => (
+                Some(exact_case_filter(ACCOUNT_CORE_CASES)),
+                ACCOUNT_CORE_CASES.to_vec(),
+            ),
+            BoardSuiteSelection::Providers => (
+                Some(exact_case_filter(ACCOUNT_PROVIDER_CASES)),
+                ACCOUNT_PROVIDER_CASES.to_vec(),
+            ),
+            BoardSuiteSelection::Full => {
+                let mut all = ACCOUNT_CORE_CASES.to_vec();
+                all.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+                (None, all)
+            }
+        },
+    };
+
+    let result = run_ui_vitest(UiVitestRequest {
+        suite: ActiveUiSuite::Account,
+        verify_origins: &[&account_origin],
+        fixture,
+        filter: effective_filter.as_deref(),
+        required_cases: &required_cases,
+    })
+    .await;
+    gate_task.abort();
+    srv.shutdown().await.expect("account server shuts down");
+    result.expect("Account UI journey passes");
 }
 
-/// The production onboarding UI journey: a real Chromium at the public
-/// origin of a production BFF in front of one bound Wyrd server, with the
-/// repository Mailpit as the deployment's mail relay, and the journey's own
-/// fake Google and fake Turnstile Siteverify as the deployment's provider
-/// endpoints.
-///
-/// The Vitest journey `app/lib/server/auth/onboarding.integration.test.ts`
-/// configures the relay and signup through the platform API with the
-/// operator token, then drives the root, signup, email-proof, workspace,
-/// discovery, recovery-contact and reset pages, and Google and challenged
-/// workspace signup, as a visitor would, reading
-/// each mailed link or code from Mailpit. Rust owns every proof, cookie and
-/// session; the pages only render and call the browser's `/auth/*` leg.
+/// Embedded SPA onboarding journey directly against one bound Rust
+/// `WyrdTestServer` with Mailpit, fake Google, and fake Siteverify. Zero BFF.
 ///
 /// # Panics
-/// Panics when setup fails, Mailpit is not provisioned, or the Vitest
-/// journey does not pass.
+/// Panics when setup fails, Mailpit is not provisioned, or Vitest fails.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires Mailpit and a built UI; run via `mise run test:identity:ui`"]
+#[ignore = "requires Mailpit and embedded SPA; run via `mise run test:identity:ui`"]
 async fn onboarding_ui_journey() {
     let smtp = std::env::var("WYRD_TEST_MAILPIT_SMTP")
         .expect("WYRD_TEST_MAILPIT_SMTP is set by scripts/postgres/with-test-postgres.sh");
     let mail_api = std::env::var("WYRD_TEST_MAILPIT_API").expect("WYRD_TEST_MAILPIT_API is set");
     let (smtp_host, smtp_port) = smtp.rsplit_once(':').expect("Mailpit SMTP is host:port");
-    let host = format!("localhost:{}", free_port());
-    let origin = format!("http://{host}");
-    // The journeys serve a fake Google and a fake Siteverify on these ports.
+    let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let origin = format!("http://{http_addr}");
     let google = format!("http://127.0.0.1:{}", free_port());
     let siteverify = format!("http://127.0.0.1:{}/siteverify", free_port());
     let srv = WyrdTestServerBuilder::default()
+        .with_bind_addrs_for_test(http_addr, grpc_addr)
         .with_public_url_for_test(&origin)
         .with_social_endpoints_for_test(wyrd_server::config::SocialConfig {
             google_issuer: Some(google.clone()),
@@ -2066,10 +1852,8 @@ async fn onboarding_ui_journey() {
         .expect("server starts");
     let server = srv.base_url().expect("bound server has a URL").to_owned();
     let operator = operator_token(&srv, &server).await;
-    let bff = start_bff(&server, &origin, None, &[]).await;
     let fixture = json!({
         "origin": origin,
-        "bff": bff.url,
         "server": server,
         "operator": operator,
         "google": google,
@@ -2080,97 +1864,56 @@ async fn onboarding_ui_journey() {
             "api": mail_api,
         },
     });
-    let mut vitest = Command::new("pnpm");
-    vitest
-        .current_dir(ui_dir())
-        .args([
-            "exec",
-            "vitest",
-            "run",
-            "app/lib/server/auth/onboarding.integration.test.ts",
-        ])
-        .env("WYRD_UI_INTEGRATION", "1")
-        .env("WYRD_UI_ONBOARDING", fixture.to_string());
-    if let Ok(filter) = std::env::var("WYRD_UI_FILTER") {
-        vitest.args(["-t", &filter]);
-    }
-    let status = tokio::task::spawn_blocking(move || vitest.status())
-        .await
-        .expect("vitest task joins")
-        .expect("vitest runs");
-    drop(bff);
+    let filter = std::env::var("WYRD_UI_FILTER")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let result = run_ui_vitest(UiVitestRequest {
+        suite: ActiveUiSuite::Onboarding,
+        verify_origins: &[&origin],
+        fixture,
+        filter: filter.as_deref(),
+        required_cases: &[],
+    })
+    .await;
     srv.shutdown().await.expect("server shuts down");
-    assert!(
-        status.success(),
-        "the onboarding UI journey failed: {status}"
-    );
+    result.expect("onboarding UI journey passes");
 }
 
-/// One answer a [`NginxBrowser`] observed, redirects unfollowed.
+/// One HTTP answer a [`ContainerBrowser`] observed, redirects unfollowed.
 struct Visit {
-    /// The response status.
     status: reqwest::StatusCode,
-    /// The `Location` header, when one was sent.
     location: Option<String>,
-    /// Every raw `Set-Cookie` header.
+    content_type: String,
     set_cookies: Vec<String>,
-    /// Whether React Router answered it as route data (`X-Remix-Response`).
-    router_data: bool,
-    /// The response body as text.
     body: String,
 }
 
-/// A browser at the official image's nginx public origin: a host-only cookie
-/// jar that follows no redirect, so every `Set-Cookie` and `Location` nginx
-/// returns is observed. Cookies are sent to every path, as the jar ignores
-/// cookie paths: the deployment itself must select what each owner reads.
-struct NginxBrowser {
-    /// Redirect-free HTTP client.
+/// Direct HTTP cookie jar targeting the official container image's Rust origin.
+struct ContainerBrowser {
     client: reqwest::Client,
-    /// The public origin every request goes to.
     origin: String,
-    /// Live cookies by name.
-    cookies: std::collections::BTreeMap<String, String>,
+    cookies: BTreeMap<String, String>,
 }
 
-impl NginxBrowser {
-    /// A browser with an empty jar at `origin`.
-    ///
-    /// # Panics
-    /// Panics when the HTTP client cannot be built.
+impl ContainerBrowser {
     fn new(origin: &str) -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("client builds"),
+            client: journey_http_client(false),
             origin: origin.to_owned(),
-            cookies: std::collections::BTreeMap::new(),
+            cookies: BTreeMap::new(),
         }
     }
 
-    /// Visit `path` on the public origin: a `GET`, or with `form` a form
-    /// `POST` sent from `origin` (the page's own origin unless given). Applies
-    /// every returned cookie to the jar, deleting `Max-Age=0` ones.
-    ///
-    /// # Panics
-    /// Panics when the request fails.
-    async fn go(
-        &mut self,
-        path: &str,
-        form: Option<&[(&str, &str)]>,
-        origin: Option<&str>,
-    ) -> Visit {
+    async fn go(&mut self, path: &str, json_body: Option<Value>, origin: Option<&str>) -> Visit {
         let url = format!("{}{path}", self.origin);
-        let mut request = match form {
-            Some(fields) => self
+        let mut request = match json_body {
+            Some(body) => self
                 .client
                 .post(&url)
                 .header("origin", origin.unwrap_or(&self.origin))
-                .form(fields),
+                .json(&body),
             None => self.client.get(&url),
-        }
-        .header("accept", "text/html");
+        };
         if !self.cookies.is_empty() {
             let jar = self
                 .cookies
@@ -2180,13 +1923,19 @@ impl NginxBrowser {
                 .join("; ");
             request = request.header("cookie", jar);
         }
-        let response = request.send().await.expect("nginx answers");
+        let response = request.send().await.expect("container server answers");
         let status = response.status();
         let location = response
             .headers()
             .get("location")
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
         let set_cookies: Vec<String> = response
             .headers()
             .get_all("set-cookie")
@@ -2205,47 +1954,52 @@ impl NginxBrowser {
                 self.cookies.insert(name.to_owned(), value.to_owned());
             }
         }
-        let router_data = response.headers().contains_key("x-remix-response");
         let body = response.text().await.unwrap_or_default();
         Visit {
             status,
             location,
+            content_type,
             set_cookies,
-            router_data,
             body,
         }
     }
 }
 
-/// Run `docker restart` on one container.
-///
-/// # Panics
-/// Panics when Docker refuses.
-fn docker_restart(container: &str) {
+/// Run a `docker` command and assert success.
+fn docker_ok(args: &[&str]) {
     let status = Command::new("docker")
-        .args(["restart", container])
+        .args(args)
         .stdout(Stdio::null())
         .status()
         .expect("docker runs");
-    assert!(status.success(), "docker restart {container}: {status}");
+    assert!(status.success(), "docker {args:?}: {status}");
 }
 
-/// The public origin nginx is published on after a restart, which may move
-/// the ephemeral host port, once it is ready again.
-///
-/// # Panics
-/// Panics when the port cannot be read or nginx never becomes ready.
-async fn published_origin(app: &str) -> String {
-    let output = Command::new("docker")
-        .args(["port", app, "8080/tcp"])
-        .output()
-        .expect("docker runs");
-    let published = String::from_utf8_lossy(&output.stdout);
-    let origin = format!(
-        "http://{}",
-        published.lines().next().expect("nginx is published").trim()
-    );
-    let client = reqwest::Client::new();
+/// Recreate the test-only provider forwarder container sharing `app`'s network
+/// stack after `app` restarts.
+fn recreate_forwarder(app: &str, forwarder: &str, forwarder_image: &str, forwarder_script: &str) {
+    let _ = Command::new("docker")
+        .args(["rm", "-f", forwarder])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    docker_ok(&[
+        "run",
+        "-d",
+        "--name",
+        forwarder,
+        "--network",
+        &format!("container:{app}"),
+        forwarder_image,
+        "node",
+        "-e",
+        forwarder_script,
+    ]);
+}
+
+/// Wait until the restarted container is ready at `origin`.
+async fn wait_container_ready(origin: &str) {
+    let client = journey_http_client(true);
     for _ in 0..180 {
         if client
             .get(format!("{origin}/readyz"))
@@ -2253,31 +2007,21 @@ async fn published_origin(app: &str) -> String {
             .await
             .is_ok_and(|response| response.status().is_success())
         {
-            return origin;
+            return;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     panic!("the restarted app never became ready at {origin}");
 }
 
-/// Real provider sign-in through the official Debian image's nginx public
-/// origin, where nginx sends `/auth/*` and `/v1` straight to Rust and every
-/// page to the BFF.
-///
-/// `scripts/server/test-startup-identity.sh` builds the image, serves tenant
-/// `acme`, and hands this journey the origin and setup credential in
-/// `WYRD_UI_JOURNEY`. The journey activates a Keycloak connection with
-/// the credential, then as a browser begins SSO on the sign-in page, signs in
-/// at Keycloak, completes Wyrd's callback, uses the session on pages and
-/// directly on `/v1`, is refused a replayed callback and foreign-origin
-/// mutations, signs in to the platform console and navigates it through its
-/// route data, keeps the session across a container restart, and logs out.
+/// Real provider sign-in directly against the official container image's
+/// single Rust `wyrd-server` process (no NGINX, no Node BFF).
 ///
 /// # Panics
-/// Panics when the fixture is missing or any step fails.
+/// Panics when the fixture is missing or any verification step fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the official image; run via `mise run test:identity:ui:container`"]
-async fn production_ui_nginx_journey() {
+async fn production_ui_container_journey() {
     let fixture: Value = serde_json::from_str(
         &std::env::var("WYRD_UI_JOURNEY").expect("run via `mise run test:identity:ui:container`"),
     )
@@ -2294,7 +2038,39 @@ async fn production_ui_nginx_journey() {
         field("app"),
         field("forwarder"),
     );
-    let host = origin.trim_start_matches("http://").to_owned();
+    let forwarder_image = field("forwarder_image");
+    let forwarder_script = field("forwarder_script");
+    let expected_image = field("image");
+
+    let running_image = |container: &str| {
+        let output = Command::new("docker")
+            .args(["inspect", "-f", "{{.Image}}", container])
+            .output()
+            .expect("docker inspect image");
+        assert!(
+            output.status.success(),
+            "docker inspect failed for {container}"
+        );
+        String::from_utf8(output.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(
+        running_image(&app),
+        expected_image,
+        "app container must run pinned image"
+    );
+
+    // 1. Embedded SPA HTML and hashed asset serve directly from Rust.
+    verify_embedded_spa_entry(&origin)
+        .await
+        .expect("container serves embedded SPA entry and script");
+
+    let host = origin
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .to_owned();
     activate_connection(
         &origin,
         &host,
@@ -2305,28 +2081,45 @@ async fn production_ui_nginx_journey() {
     )
     .await;
 
-    // Sign-in begins at the BFF's page, which sets Rust's login binding for the callback alone.
-    let mut browser = NginxBrowser::new(&origin);
-    let home = browser.go("/t/acme", None, None).await;
-    assert_eq!(home.location.as_deref(), Some("/t/acme/login"));
-    let page = browser.go("/t/acme/login", None, None).await;
+    let mut browser = ContainerBrowser::new(&origin);
+
+    // 2. Direct SPA routes serve HTML; `/platform` and `/platform/ui` serve HTML while `/platform/tenants` stays JSON 401.
+    for spa_path in ["/t/acme", "/t/acme/login", "/platform", "/platform/ui"] {
+        let doc = browser.go(spa_path, None, None).await;
+        assert_eq!(doc.status, reqwest::StatusCode::OK, "{spa_path}");
+        assert!(
+            doc.content_type.starts_with("text/html"),
+            "{spa_path} content-type: {}",
+            doc.content_type
+        );
+    }
+    let platform_api = browser.go("/platform/tenants", None, None).await;
+    assert_eq!(platform_api.status, reqwest::StatusCode::UNAUTHORIZED);
     assert!(
-        page.body.contains("Sign in with SSO"),
-        "the sign-in page renders"
+        !platform_api.content_type.starts_with("text/html"),
+        "platform API must never fall through to HTML"
     );
-    let begun = browser
-        .go("/t/acme/login", Some(&[("intent", "sso")]), None)
+
+    // 3. Begin real Keycloak SSO via Rust `/auth/browser/login` and complete `/auth/callback`.
+    let methods = browser
+        .go("/auth/browser/methods?tenant=acme", None, None)
         .await;
-    assert_eq!(
-        begun.status,
-        reqwest::StatusCode::SEE_OTHER,
-        "{}",
-        begun.body
-    );
-    let authorization: reqwest::Url = begun
-        .location
-        .as_deref()
-        .expect("sign-in redirects to the provider")
+    assert_eq!(methods.status, reqwest::StatusCode::OK);
+    let methods_json: Value = serde_json::from_str(&methods.body).expect("methods json");
+    assert_eq!(methods_json["company_sso"], true, "{methods_json}");
+
+    let begun = browser
+        .go(
+            "/auth/browser/login",
+            Some(json!({ "tenant": "acme" })),
+            None,
+        )
+        .await;
+    assert_eq!(begun.status, reqwest::StatusCode::OK, "{}", begun.body);
+    let begun_json: Value = serde_json::from_str(&begun.body).expect("login json");
+    let authorization: reqwest::Url = begun_json["authorization_url"]
+        .as_str()
+        .expect("authorization_url")
         .parse()
         .expect("provider URL parses");
     assert!(authorization.as_str().starts_with(&keycloak_issuer()));
@@ -2335,11 +2128,10 @@ async fn production_ui_nginx_journey() {
             .set_cookies
             .iter()
             .any(|raw| raw.starts_with("wyrd_login=") && raw.contains("Path=/auth/callback")),
-        "the login binding is scoped to the callback: {:?}",
+        "wyrd_login must be scoped to /auth/callback: {:?}",
         begun.set_cookies
     );
 
-    // Keycloak returns to Wyrd's callback on nginx's origin, which signs the browser in.
     let callback = format!("{origin}/auth/callback");
     let returned = provider_sign_in(
         &authorization,
@@ -2361,32 +2153,23 @@ async fn production_ui_nginx_journey() {
     let session = browser
         .cookies
         .get("wyrd_session_acme")
-        .expect("the tenant session is set")
+        .expect("wyrd_session_acme set")
         .clone();
 
-    // The callback is one-use.
+    // Callback is one-use.
     let replay = browser.go(&completion, None, None).await;
     assert_eq!(replay.status, reqwest::StatusCode::BAD_REQUEST);
-    assert!(
-        replay.body.contains("WYRD_AUTH_400_INVALID_STATE"),
-        "{}",
-        replay.body
-    );
+    assert!(replay.body.contains("WYRD_AUTH_400_INVALID_STATE"));
     assert!(replay.set_cookies.is_empty());
 
-    // The session serves pages through the BFF and `/v1` directly at Rust.
-    let settings = browser.go("/t/acme/settings", None, None).await;
-    assert_eq!(settings.status, reqwest::StatusCode::OK);
-    assert!(
-        !settings.body.contains(&session),
-        "page data never carries the session"
-    );
+    // Session works on `/auth/browser/session` and `/v1/tenants/acme/identity/oidc/connections` without leaking cookie.
+    let session_view = browser
+        .go("/auth/browser/session?tenant=acme", None, None)
+        .await;
+    assert_eq!(session_view.status, reqwest::StatusCode::OK);
+    assert!(!session_view.body.contains(&session));
     let connections = browser
-        .go(
-            "/v1/tenants/test-tenant-1/identity/oidc/connections",
-            None,
-            None,
-        )
+        .go("/v1/tenants/acme/identity/oidc/connections", None, None)
         .await;
     assert_eq!(
         connections.status,
@@ -2396,131 +2179,221 @@ async fn production_ui_nginx_journey() {
     );
     assert!(connections.body.contains(&keycloak_issuer()));
 
-    // Foreign-origin mutations are refused at both owners.
-    let evil = Some("http://evil.test");
+    // Foreign-origin mutation refused with 403 WYRD_AUTH_403_ORIGIN_REFUSED before session mutation.
     let refused = browser
         .go(
-            "/v1/tenants/test-tenant-1/identity/oidc/candidate/test",
-            Some(&[]),
-            evil,
+            "/auth/browser/logout",
+            Some(json!({ "tenant": "acme" })),
+            Some("http://evil.test"),
         )
         .await;
     assert_eq!(refused.status, reqwest::StatusCode::FORBIDDEN);
-    assert!(
-        refused.body.contains("WYRD_AUTH_403_ORIGIN_REFUSED"),
-        "{}",
-        refused.body
-    );
-    // React Router refuses a cross-site page post before any action runs.
-    let csrf = browser
-        .go(
-            "/t/acme/settings/sign-in",
-            Some(&[("intent", "deactivate")]),
-            evil,
-        )
-        .await;
-    assert_eq!(
-        csrf.status,
-        reqwest::StatusCode::BAD_REQUEST,
-        "{}",
-        csrf.body
-    );
-    let kept = browser
-        .go(
-            "/v1/tenants/test-tenant-1/identity/oidc/connections",
-            None,
-            None,
-        )
-        .await;
-    assert_eq!(
-        kept.body, connections.body,
-        "the refused post changed nothing"
-    );
+    assert!(refused.body.contains("WYRD_AUTH_403_ORIGIN_REFUSED"));
 
-    // The platform console signs in on its page and navigates by its data route.
-    let mut console = NginxBrowser::new(&origin);
-    let entered = console
-        .go(
-            "/platform",
-            Some(&[("username", "acme-admin"), ("password", "acme-admin-local")]),
-            None,
-        )
-        .await;
+    // 4. Stop test-only forwarder before app restart, restart app, recreate forwarder,
+    //    recheck pinned image, readiness, discovery issuers, persisted session, and fresh login.
+    docker_ok(&["rm", "-f", &forwarder]);
+    docker_ok(&["restart", &app]);
     assert_eq!(
-        entered.location.as_deref(),
-        Some("/platform/ui"),
-        "{}",
-        entered.body
+        running_image(&app),
+        expected_image,
+        "restarted app container must keep the exact same immutable image ID"
     );
-    let console_session = console
-        .cookies
-        .get("wyrd_platform_session")
-        .expect("the console session is set")
-        .clone();
-    // nginx's exact console data locations reach the BFF, not the Rust `/platform` API.
-    for path in ["/platform.data", "/platform/ui.data"] {
-        let entry = console.go(path, None, None).await;
-        assert!(
-            entry.router_data,
-            "{path} answered from the server: {}",
-            entry.body
-        );
-        assert!(
-            entry.status.is_success(),
-            "{path}: {} {}",
-            entry.status,
-            entry.body
-        );
+    recreate_forwarder(&app, &forwarder, &forwarder_image, &forwarder_script);
+    wait_container_ready(&origin).await;
+
+    // Recheck both provider discovery issuers through the recreated forwarder.
+    let kc = keycloak_issuer();
+    let dex = dex_issuer();
+    let check_js = format!(
+        "Promise.all([\
+          fetch('{kc}/.well-known/openid-configuration').then(r => r.json()).then(j => {{ if (j.issuer !== '{kc}') process.exit(2); }}),\
+          fetch('{dex}/.well-known/openid-configuration').then(r => r.json()).then(j => {{ if (j.issuer !== '{dex}') process.exit(3); }})\
+        ]).catch(() => process.exit(1));"
+    );
+    let mut issuers_ok = false;
+    for _ in 0..30 {
+        let ok = Command::new("docker")
+            .args(["exec", &forwarder, "node", "-e", &check_js])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            issuers_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    let navigated = console.go("/platform/ui/workspaces.data", None, None).await;
-    assert!(navigated.router_data, "{}", navigated.body);
-    assert_eq!(
-        navigated.status,
-        reqwest::StatusCode::OK,
-        "{}",
-        navigated.body
-    );
-    assert!(navigated.body.contains("acme"), "{}", navigated.body);
     assert!(
-        !navigated.body.contains(&console_session),
-        "route data never carries the console session"
+        issuers_ok,
+        "provider discovery issuers failed after restart"
     );
-    let unsigned = NginxBrowser::new(&origin)
-        .go("/platform/ui/workspaces.data", None, None)
+
+    let after_restart = browser
+        .go("/auth/browser/session?tenant=acme", None, None)
         .await;
-    assert!(
-        !unsigned.body.contains("acme"),
-        "route data needs a console session: {}",
-        unsigned.body
-    );
-
-    // The session outlives a restart of the whole container: Rust keeps it in Postgres.
-    // The forwarder shares the app's network namespace, so it restarts after it.
-    docker_restart(&app);
-    docker_restart(&forwarder);
-    browser.origin = published_origin(&app).await;
-    let restarted = browser.go("/t/acme/settings", None, None).await;
     assert_eq!(
-        restarted.status,
+        after_restart.status,
         reqwest::StatusCode::OK,
         "{}",
-        restarted.body
+        after_restart.body
     );
 
-    // Logout revokes this session at once and clears its cookie.
+    // Fresh login in a clean browser after restart proves provider reachability & login flow.
+    let mut fresh = ContainerBrowser::new(&origin);
+    let fresh_begun = fresh
+        .go(
+            "/auth/browser/login",
+            Some(json!({ "tenant": "acme" })),
+            None,
+        )
+        .await;
+    assert_eq!(
+        fresh_begun.status,
+        reqwest::StatusCode::OK,
+        "{}",
+        fresh_begun.body
+    );
+    let fresh_auth: reqwest::Url = serde_json::from_str::<Value>(&fresh_begun.body)
+        .expect("fresh login json")["authorization_url"]
+        .as_str()
+        .expect("fresh authorization_url")
+        .parse()
+        .expect("fresh url");
+    let fresh_returned =
+        provider_sign_in(&fresh_auth, KEYCLOAK_ALICE.0, KEYCLOAK_ALICE.1, &callback).await;
+    let fresh_done = fresh
+        .go(
+            &format!(
+                "/auth/callback?{}",
+                fresh_returned.query().unwrap_or_default()
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        fresh_done.status,
+        reqwest::StatusCode::SEE_OTHER,
+        "{}",
+        fresh_done.body
+    );
+    let fresh_session = fresh
+        .go("/auth/browser/session?tenant=acme", None, None)
+        .await;
+    assert_eq!(fresh_session.status, reqwest::StatusCode::OK);
+    let fresh_refused = fresh
+        .go(
+            "/auth/browser/logout",
+            Some(json!({ "tenant": "acme" })),
+            Some("http://evil.test"),
+        )
+        .await;
+    assert_eq!(fresh_refused.status, reqwest::StatusCode::FORBIDDEN);
+    let fresh_logout = fresh
+        .go(
+            "/auth/browser/logout",
+            Some(json!({ "tenant": "acme" })),
+            None,
+        )
+        .await;
+    assert_eq!(fresh_logout.status, reqwest::StatusCode::NO_CONTENT);
+
+    // 5. Logout revokes session and clears cookie.
     let logout = browser
         .go(
-            "/t/acme/settings/account",
-            Some(&[("intent", "logout")]),
+            "/auth/browser/logout",
+            Some(json!({ "tenant": "acme" })),
             None,
         )
         .await;
-    assert_eq!(logout.location.as_deref(), Some("/t/acme/login"));
+    assert_eq!(logout.status, reqwest::StatusCode::NO_CONTENT);
     assert!(!browser.cookies.contains_key("wyrd_session_acme"));
     browser
         .cookies
         .insert("wyrd_session_acme".to_owned(), session);
-    let ended = browser.go("/t/acme", None, None).await;
-    assert_eq!(ended.location.as_deref(), Some("/t/acme/login"));
+    let ended = browser
+        .go("/auth/browser/session?tenant=acme", None, None)
+        .await;
+    assert_eq!(ended.status, reqwest::StatusCode::UNAUTHORIZED);
     assert!(!browser.cookies.contains_key("wyrd_session_acme"));
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+
+    #[test]
+    fn launcher_rejects_unknown_board_suite() {
+        let err = parse_board_suite(Some("board")).expect_err("retired board suite must fail");
+        assert!(err.contains("board"), "{err}");
+        let err2 = parse_board_suite(Some("bogus")).expect_err("unknown suite must fail");
+        assert!(err2.contains("bogus"), "{err2}");
+        assert_eq!(
+            parse_board_suite(None).expect("default suite"),
+            BoardSuiteSelection::Core
+        );
+        assert_eq!(
+            parse_board_suite(Some("providers")).expect("providers suite"),
+            BoardSuiteSelection::Providers
+        );
+    }
+
+    #[test]
+    fn launcher_rejects_zero_skipped_and_missing_required_cases() {
+        let zero = json!({ "testResults": [{ "assertionResults": [] }] });
+        let zero_err = verify_vitest_report(&zero, true, "tests/account.integration.test.ts", &[])
+            .expect_err("zero tests must fail");
+        assert!(zero_err.contains("0 passed tests"), "{zero_err}");
+
+        let skipped_only = json!({
+            "testResults": [{
+                "assertionResults": [{ "title": "case-a", "status": "skipped" }]
+            }]
+        });
+        let skip_err = verify_vitest_report(
+            &skipped_only,
+            true,
+            "tests/account.integration.test.ts",
+            &[],
+        )
+        .expect_err("skipped-only must fail");
+        assert!(skip_err.contains("0 passed tests"), "{skip_err}");
+
+        let partial = json!({
+            "testResults": [{
+                "assertionResults": [{ "title": "case-a", "status": "passed" }]
+            }]
+        });
+        let missing_err = verify_vitest_report(
+            &partial,
+            true,
+            "tests/account.integration.test.ts",
+            &["case-a", "case-b"],
+        )
+        .expect_err("missing required case must fail");
+        assert!(missing_err.contains("case-b"), "{missing_err}");
+    }
+
+    #[test]
+    fn launcher_rejects_absent_provider_prerequisites() {
+        let err = require_provider_env(
+            None,
+            Some("http://mail".into()),
+            Some("kc".into()),
+            Some("dex".into()),
+        )
+        .expect_err("missing mailpit smtp must fail");
+        assert!(err.contains("WYRD_TEST_MAILPIT_SMTP"), "{err}");
+
+        let err2 = require_provider_env(
+            Some("127.0.0.1:1025".into()),
+            Some("http://mail".into()),
+            None,
+            Some("dex".into()),
+        )
+        .expect_err("missing keycloak must fail");
+        assert!(err2.contains("WYRD_KEYCLOAK_ISSUER"), "{err2}");
+    }
 }

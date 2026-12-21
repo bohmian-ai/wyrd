@@ -1,10 +1,8 @@
 /**
- * Browser session lifecycle, same-origin transport, tenant validation,
- * tab-local Recent state, and credential-free cross-tab change notifications.
+ * Browser session lifecycle, tab-local Recent state, and credential-free
+ * cross-tab change notifications. Same-origin transport lives in `@spa/lib/http`.
  */
 import type { QueryClient } from '@tanstack/react-query';
-import { TENANT_KEY_PATTERN, isValidTenantKey, tenantKeyOf } from 'wyrd-ai-ui/tenant';
-import { safeNextPath } from '$lib/tenant-navigation';
 import type {
   BrowserSessionView,
   BrowserSessionsResponse,
@@ -12,11 +10,14 @@ import type {
   CredentialMetadata,
   CurrentUserProfile,
   IssuedCredential,
-  LoginMethods,
+  LoginMethodsResponse,
   SocialProvider,
-} from '$lib/browser-contracts';
-import { classifyHttpError, fallbackProblem, isAbortError, parseProblem, SpaHttpError, type WyrdProblem } from './problems';
+} from '@spa/generated/contracts';
+import { postBrowserLogout } from './http';
+import { localFailureDisplay, SpaHttpError, type ShownProblem } from './problems';
 import { createSessionQueryClient } from './query';
+import { TENANT_KEY_PATTERN, isValidTenantKey, tenantKeyOf } from './tenant';
+import { safeNextPath } from './tenant-navigation';
 
 export {
   TENANT_KEY_PATTERN,
@@ -29,7 +30,7 @@ export {
   type CredentialMetadata,
   type CurrentUserProfile,
   type IssuedCredential,
-  type LoginMethods,
+  type LoginMethodsResponse,
   type SocialProvider,
 };
 
@@ -100,7 +101,11 @@ export function consumePendingProviderLogin(
     if (parsed.tenant !== tenant) return false;
     sessionStorage.removeItem(PENDING_PROVIDER_LOGIN_KEY);
     const now = options.now ?? Date.now();
-    return typeof parsed.startedAt === 'number' && now - parsed.startedAt >= 0 && now - parsed.startedAt <= PENDING_PROVIDER_LOGIN_MAX_AGE_MS;
+    return (
+      typeof parsed.startedAt === 'number' &&
+      now - parsed.startedAt >= 0 &&
+      now - parsed.startedAt <= PENDING_PROVIDER_LOGIN_MAX_AGE_MS
+    );
   } catch {
     try {
       sessionStorage.removeItem(PENDING_PROVIDER_LOGIN_KEY);
@@ -122,44 +127,6 @@ export type SessionBroadcastEvent = {
   readonly event: 'login' | 'logout' | 'switch' | 'password-changed' | 'expired';
   readonly nonce: string;
 };
-
-/**
- * Perform a same-origin JSON request, forwarding TanStack Query's `AbortSignal`
- * and always keeping cookies on the same origin. Throws `SpaHttpError` for
- * non-2xx responses and network failures.
- */
-export async function sameOriginJson<T>(
-  path: string,
-  options: { method?: 'GET' | 'POST' | 'PUT' | 'DELETE'; body?: unknown; signal?: AbortSignal } = {},
-): Promise<T> {
-  const { method = 'GET', body, signal } = options;
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method,
-      credentials: 'same-origin',
-      headers: body === undefined ? { accept: 'application/json' } : { accept: 'application/json', 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
-    });
-  } catch (cause) {
-    if (isAbortError(cause)) {
-      throw new SpaHttpError(0, fallbackProblem(0), 'aborted');
-    }
-    throw new SpaHttpError(503, fallbackProblem(503), 'unavailable');
-  }
-
-  if (response.status === 204) {
-    return undefined as T;
-  }
-
-  const parsed = await response.json().catch(() => null);
-  if (!response.ok) {
-    const problem = parseProblem(response.status, parsed);
-    throw new SpaHttpError(response.status, problem, classifyHttpError(response.status, problem));
-  }
-  return parsed as T;
-}
 
 /** Parse and validate a cross-tab session event payload; never carries secrets or credentials. */
 export function parseSessionBroadcast(raw: unknown): SessionBroadcastEvent | null {
@@ -270,7 +237,11 @@ export class SessionController {
 
   /** Record the currently authenticated tenant/viewer; resets if either changed. */
   bindIdentity(tenant: string, viewer: string): void {
-    if (this.#activeTenant && this.#activeViewer && (this.#activeTenant !== tenant || this.#activeViewer !== viewer)) {
+    if (
+      this.#activeTenant &&
+      this.#activeViewer &&
+      (this.#activeTenant !== tenant || this.#activeViewer !== viewer)
+    ) {
       this.resetForIdentityChange({ broadcast: false });
     }
     this.#activeTenant = tenant;
@@ -297,7 +268,9 @@ export class SessionController {
    * discard the old QueryClient, allocate a fresh one, and optionally notify
    * other tabs for the same tenant without any credentials.
    */
-  resetForIdentityChange(options: { tenant?: string; event?: SessionBroadcastEvent['event']; broadcast?: boolean } = {}): QueryClient {
+  resetForIdentityChange(
+    options: { tenant?: string; event?: SessionBroadcastEvent['event']; broadcast?: boolean } = {},
+  ): QueryClient {
     const tenant = options.tenant ?? this.#activeTenant ?? undefined;
     const oldClient = this.#queryClient;
     this.#hidden = true;
@@ -324,7 +297,10 @@ export class SessionController {
   /** Broadcast a credential-free session change event to sibling tabs. */
   broadcast(tenant: string, event: SessionBroadcastEvent['event']): void {
     if (!isValidTenantKey(tenant)) return;
-    const nonce = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+    const nonce =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random()}`;
     this.#lastNonce = nonce;
     const payload: SessionBroadcastEvent = { tenant, event, nonce };
     this.#channel?.postMessage(payload);
@@ -340,20 +316,17 @@ export class SessionController {
 
   /**
    * Single authoritative logout action shared by both `WorkspaceShell` and
-   * `AccountPage`. Treats `2xx` and already-expired `401` as signed out;
+   * `AccountPage`. Treats `204` and already-expired `401` as signed out;
    * preserves valid sessions and returns the real problem on other failures.
    */
-  async logout(tenantKey: string): Promise<{ ok: true } | { ok: false; problem: WyrdProblem }> {
+  async logout(tenantKey: string): Promise<{ ok: true } | { ok: false; problem: ShownProblem }> {
     try {
-      await sameOriginJson<void>('/auth/browser/logout', {
-        method: 'POST',
-        body: { tenant: tenantKey },
-      });
+      await postBrowserLogout({ tenant: tenantKey });
     } catch (cause) {
       if (!(cause instanceof SpaHttpError && cause.kind === 'unauthenticated')) {
         return {
           ok: false,
-          problem: cause instanceof SpaHttpError ? cause.problem : fallbackProblem(503),
+          problem: cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'),
         };
       }
     }

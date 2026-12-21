@@ -6,13 +6,15 @@
 import { useState, type FormEvent } from 'react';
 import { useParams } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
-import { PROBLEMS, passwordError, refusal } from '$lib/onboarding';
-import { Done, Entry, EntryLink, Links, Or } from '~/components/onboarding';
-import { PasswordInput } from '~/components/settings/controls';
-import { Button, Field, Input } from '~/components/ui/core';
-import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { methodsQueryOptions } from '../../lib/queries';
-import { isValidTenantKey, sameOriginJson, type SessionController } from '../../lib/session';
+import { postPasswordReset, postPasswordResetRequest } from '@spa/lib/http';
+import { PROBLEMS, passwordError, refusal } from '@spa/lib/onboarding';
+import { Done, Entry, EntryLink, Links, Or } from '@spa/components/onboarding';
+import { PasswordInput } from '@spa/components/settings/controls';
+import { Button, Field, Input } from '@spa/components/ui/core';
+import { SpaHttpError, type ShownProblem } from '@spa/lib/problems';
+import { methodsQueryOptions } from '@spa/lib/queries';
+import type { SessionController } from '@spa/lib/session';
+import { isValidTenantKey } from '@spa/lib/tenant';
 
 export default function ResetPage({ controller }: { controller: SessionController }) {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
@@ -44,22 +46,10 @@ export default function ResetPage({ controller }: { controller: SessionControlle
     setRequesting(true);
     setIssue(null);
     try {
-      await sameOriginJson<unknown>('/auth/browser/password/reset/request', {
-        method: 'POST',
-        body: { tenant: tenantKey, username: trimmed },
-      });
+      await postPasswordResetRequest({ tenant: tenantKey, username: trimmed });
       setSent(trimmed);
     } catch (cause) {
-      if (cause instanceof SpaHttpError) {
-        setIssue(
-          refusal(
-            { status: cause.status, body: cause.problem },
-            { WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.resetOff },
-          ),
-        );
-      } else {
-        setIssue(PROBLEMS.unavailable);
-      }
+      setIssue(refusal(cause, { WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.resetOff }));
     } finally {
       setRequesting(false);
     }
@@ -75,24 +65,17 @@ export default function ResetPage({ controller }: { controller: SessionControlle
     setSetting(true);
     setIssue(null);
     try {
-      await sameOriginJson<unknown>('/auth/browser/password/reset', {
-        method: 'POST',
-        body: { tenant: tenantKey, reset_code: resetCode.trim(), new_password: password },
-      });
+      await postPasswordReset({ tenant: tenantKey, reset_code: resetCode.trim(), new_password: password });
       controller.broadcast(tenantKey, 'password-changed');
       window.location.assign(`${base}/login?reset=done`);
     } catch (cause) {
       setSetting(false);
-      if (cause instanceof SpaHttpError) {
-        setIssue(
-          refusal(
-            { status: cause.status, body: cause.problem },
-            { WYRD_AUTH_401_ONE_TIME_CODE_INVALID: PROBLEMS.resetCode, WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.resetOff },
-          ),
-        );
-      } else {
-        setIssue(PROBLEMS.unavailable);
-      }
+      setIssue(
+        refusal(cause, {
+          WYRD_AUTH_401_ONE_TIME_CODE_INVALID: PROBLEMS.resetCode,
+          WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.resetOff,
+        }),
+      );
     }
   }
 

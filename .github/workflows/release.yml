@@ -578,7 +578,12 @@ jobs:
         run: |
           tar -czf "$BUNDLE" -C release .
           tar -tzf "$BUNDLE" | grep -qx './wyrd-server'
-          tar -tzf "$BUNDLE" | grep -qx './ui/build/index.js'
+          ! tar -tzf "$BUNDLE" | grep -qE '^\./ui(/|$)'
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_dir"' EXIT
+          tar -xzf "$BUNDLE" -C "$verify_dir"
+          "$verify_dir/wyrd-server" --version
+          "$verify_dir/wyrd-server" check-spa
           shasum -a 256 "$BUNDLE" > SHA256SUMS.wyrd-server-${{ matrix.bundle }}
 
       - uses: actions/upload-artifact@v7
@@ -680,6 +685,7 @@ jobs:
         id: push
         run: |
           docker run --rm --entrypoint /usr/local/bin/wyrd-server "$IMAGE" --version
+          docker run --rm --entrypoint /usr/local/bin/wyrd-server "$IMAGE" check-spa
           docker push "$IMAGE"
           digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE" | cut -d@ -f2)"
           test -n "$digest"

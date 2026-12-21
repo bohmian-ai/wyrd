@@ -2,13 +2,16 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useParams } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
-import { PROVIDERS } from '$lib/onboarding';
-import { Entry, EntryLink, Links } from '~/components/onboarding';
-import { Mark, PasswordInput } from '~/components/settings/controls';
-import { Button, Field, Input } from '~/components/ui/core';
-import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { methodsQueryOptions } from '../../lib/queries';
-import { clearPendingProviderLogin, isValidTenantKey, markPendingProviderLogin, sameOriginJson, type SessionController, type SocialProvider } from '../../lib/session';
+import type { SocialProvider } from '@spa/generated/contracts';
+import { postBrowserLogin, postPasswordSignup } from '@spa/lib/http';
+import { PROVIDERS } from '@spa/lib/onboarding';
+import { Entry, EntryLink, Links } from '@spa/components/onboarding';
+import { Mark, PasswordInput } from '@spa/components/settings/controls';
+import { Button, Field, Input } from '@spa/components/ui/core';
+import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { methodsQueryOptions } from '@spa/lib/queries';
+import { clearPendingProviderLogin, markPendingProviderLogin, type SessionController } from '@spa/lib/session';
+import { isValidTenantKey } from '@spa/lib/tenant';
 
 export default function InvitationPage({ controller }: { controller: SessionController }) {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
@@ -51,15 +54,17 @@ export default function InvitationPage({ controller }: { controller: SessionCont
     setBusy(true);
     setIssue(null);
     try {
-      await sameOriginJson<unknown>('/auth/browser/password/signup', {
-        method: 'POST',
-        body: { tenant: tenantKey, invitation_code: code.trim(), username: username.trim(), password },
+      await postPasswordSignup({
+        tenant: tenantKey,
+        invitation_code: code.trim(),
+        username: username.trim(),
+        password,
       });
       controller.resetForIdentityChange({ tenant: tenantKey, event: 'login', broadcast: true });
       window.location.assign(base);
     } catch (cause) {
       setBusy(false);
-      setIssue(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Sign-up unavailable', remediation: 'Please try again later.' });
+      setIssue(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
     }
   }
 
@@ -67,15 +72,16 @@ export default function InvitationPage({ controller }: { controller: SessionCont
     setBusy(true);
     setIssue(null);
     try {
-      const begun = await sameOriginJson<{ authorization_url: string }>('/auth/browser/login', {
-        method: 'POST',
-        body: { tenant: tenantKey, provider, invitation_code: code.trim() },
+      const begun = await postBrowserLogin({
+        tenant: tenantKey,
+        provider,
+        invitation_code: code.trim(),
       });
       markPendingProviderLogin(tenantKey);
       window.location.assign(begun.authorization_url);
     } catch (cause) {
       setBusy(false);
-      setIssue(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Sign-up unavailable', remediation: 'Please try again later.' });
+      setIssue(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
     }
   }
 

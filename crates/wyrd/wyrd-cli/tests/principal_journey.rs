@@ -685,7 +685,7 @@ async fn password_reset_recovers_local_admin_without_smtp() {
     let initial_pw = shown("password: ").expect("wyrd init discloses the initial password");
     let tenant = "local".to_owned();
     let base_url = format!("http://{}", local.bind);
-    let ui_origin = format!("http://{}", local.ui);
+    let ui_origin = base_url.clone();
     let admin_key = GlobalConfig::local_api_key(&local.environment())
         .expect("saved credentials.toml is protected")
         .expect("wyrd init saved administrator api_key")

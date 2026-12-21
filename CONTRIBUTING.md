@@ -64,8 +64,7 @@ only sends more workload requests.
 The local dev stack starts:
 
 - Example API: <http://127.0.0.1:8000/docs>
-- UI: <http://localhost:3000>
-- wyrd-server: <http://localhost:8080/healthz>
+- Wyrd console and server: <http://localhost:8080> (health check: <http://localhost:8080/healthz>)
 
 All developer tasks live in `mise.toml`. There is no `Makefile` and no
 `justfile`. Run `mise tasks` to list available commands.
@@ -87,8 +86,8 @@ The harness then registers the repository, requests a review of #1 through the
 SDK and prints its pull request and report links:
 
 ```console
-review       pull request #1 admitted: http://127.0.0.1:3000/t/dev/repositories/wyrd-example-py/pulls/1?set=<generation>
-review       #1 failed; report http://127.0.0.1:3000/t/dev/verify/executions/<id>?node=report
+review       pull request #1 admitted: http://localhost:8080/t/dev/repositories/wyrd-example-py/pulls/1?set=<generation>
+review       #1 failed; report http://localhost:8080/t/dev/verify/executions/<id>?node=report
 ```
 
 The pull request's `[wyrd-demo-fail]` title makes MockServer's scripted
@@ -133,9 +132,9 @@ To review real pull requests instead, connect your own App:
    ```
 
 4. While it prints `review       waiting: GitHub connection is not_connected`,
-   sign in at <http://127.0.0.1:3000/t/dev/login> as `development` /
-   `development` (use `127.0.0.1`, not `localhost`, throughout), open
-   <http://127.0.0.1:3000/t/dev/settings/integrations/github> and select
+   sign in at <http://127.0.0.1:8080/t/dev/login> as `development` /
+   `development-local` (matching `WYRD_PUBLIC_URL` / `WYRD_GITHUB_PUBLIC_URL`), open
+   <http://127.0.0.1:8080/t/dev/settings/integrations/github> and select
    **Connect GitHub**. Install
    the App on the demo repository and authorize it. The browser ends on the
    connection's JSON; go back to the UI yourself.
@@ -167,9 +166,8 @@ mise run pre-pr
 4. If your change touches the UI, also run:
 
 ```console
-cd crates/wyrd/wyrd-server/wyrd-ui
-pnpm run check
-pnpm run build
+mise run ui:check
+mise run ui:build:spa
 ```
 
 5. Open a pull request after local validation passes.

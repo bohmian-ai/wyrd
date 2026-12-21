@@ -1158,6 +1158,7 @@ mod tests {
     ///
     /// # Panics
     /// Panics when an outcome, count, or elapsed bound is wrong.
+    #[cfg(feature = "bench")]
     #[tokio::test]
     async fn histograms_cover_arrival_through_terminal_handoff() {
         use wyrd_benchmark as timing;

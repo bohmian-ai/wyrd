@@ -1,6 +1,6 @@
 /** Honest destination view for console routes not yet ported to the SPA. Never fabricates data. */
 import { Link } from '@tanstack/react-router';
-import { EmptyState, PageHeader } from '~/components/ui/core';
+import { EmptyState, PageHeader } from '@spa/components/ui/core';
 import { useTenantSession } from './TenantLayout';
 
 export default function PlaceholderPage({ title }: { title: string }) {

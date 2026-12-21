@@ -286,22 +286,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # The UI typechecks and tests against the built wyrd-ai addon. It runs
-      # whenever the addon changes, so it refreshes the Linux napi cache.
-      - uses: ./.github/actions/setup-rust-ci
+      # The SPA is pure browser TypeScript + Vite and has no wyrd-ai N-API addon dependency.
+      - uses: jdx/mise-action@v3
         with:
-          cache-key: napi
-          save-cache: "true"
+          install_args: node npm:pnpm
+          cache: true
 
-      - name: Typecheck and test the UI
+      - name: Typecheck and test the SPA
         run: mise run ui:check
 
       - name: Token drift lock
         working-directory: crates/wyrd/wyrd-server/wyrd-ui
         run: node brand/gen-theme.mjs --check
 
-  # The official debian image built from this runner's bundle, then both
-  # startup journeys against it, on Linux x86 and arm.
+  # The official debian image built once from this runner's bundle, then both
+  # startup modes and the container identity journey against that exact ID.
   image:
     name: image (${{ matrix.os }})
     needs: changes
@@ -324,8 +323,12 @@ jobs:
       - name: Install system deps
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev pkg-config lld
 
-      - name: Startup journeys
-        run: mise run test:server:startup
+      - name: Build official image and run startup and container identity journeys
+        run: |
+          image_id="$(scripts/build.sh image debian wyrd:ci)"
+          echo "Built official image: $image_id"
+          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
+          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
 
   ci-complete:
     name: ci complete

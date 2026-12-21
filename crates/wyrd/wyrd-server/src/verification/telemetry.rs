@@ -633,6 +633,7 @@ mod tests {
     ///
     /// # Panics
     /// Panics when a disabled execution or default record holds state.
+    #[cfg(feature = "bench")]
     #[test]
     fn disabled_envelopes_do_not_create_records() {
         assert!(!wyrd_benchmark::enabled());
@@ -658,6 +659,7 @@ mod tests {
     /// # Panics
     /// Panics when the setup part is missing or mismeasured, or the outside
     /// part absorbs it.
+    #[cfg(feature = "bench")]
     #[test]
     fn hosted_setup_is_a_direct_part_outside_the_engine() {
         wyrd_benchmark::install().expect("the benchmark recorder installs");
@@ -703,6 +705,7 @@ mod tests {
     ///
     /// # Panics
     /// Panics when a split part is missing or mismeasured.
+    #[cfg(feature = "bench")]
     #[test]
     fn outside_time_splits_around_the_phases() {
         wyrd_benchmark::install().expect("the benchmark recorder installs");
@@ -746,6 +749,7 @@ mod tests {
     /// Panics when an envelope part is missing, mismeasured, or counted for
     /// an execution that never reached it, or when it changes the total or
     /// the outside part.
+    #[cfg(feature = "bench")]
     #[test]
     fn canonical_phases_explain_total_latency() {
         wyrd_benchmark::install().expect("the benchmark recorder installs");

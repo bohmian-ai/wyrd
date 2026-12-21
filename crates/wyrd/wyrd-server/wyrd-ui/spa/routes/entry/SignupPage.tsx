@@ -1,13 +1,13 @@
 /** Start workspace creation (`/signup`) using only methods advertised by Rust. */
 import { useRef, useState, type FormEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { PROBLEMS, PROVIDERS, emailError, openProof, startEmailSignup, startSocialSignup } from '$lib/onboarding';
-import { CheckEmail, Entry, EntryLink, Links, NOTE, Or, WIDE } from '~/components/onboarding';
-import { Mark } from '~/components/settings/controls';
-import { Button, Field, Input } from '~/components/ui/core';
-import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { methodsQueryOptions } from '../../lib/queries';
-import type { SocialProvider } from '../../lib/session';
+import { PROBLEMS, PROVIDERS, emailError, openProof, startEmailSignup, startSocialSignup } from '@spa/lib/onboarding';
+import { CheckEmail, Entry, EntryLink, Links, NOTE, Or, WIDE } from '@spa/components/onboarding';
+import { Mark } from '@spa/components/settings/controls';
+import { Button, Field, Input } from '@spa/components/ui/core';
+import { SpaHttpError, type ShownProblem } from '@spa/lib/problems';
+import { methodsQueryOptions } from '@spa/lib/queries';
+import type { SocialProvider } from '@spa/generated/contracts';
 
 export default function SignupPage() {
   const input = useRef<HTMLInputElement>(null);

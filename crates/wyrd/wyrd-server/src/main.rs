@@ -327,6 +327,12 @@ enum Command {
     /// Idempotent. Rerunning after the tenant is active changes nothing and
     /// discloses nothing. Each credential is printed exactly once.
     Setup(SetupArgs),
+    /// Verify in-process that compiled SPA assets are embedded and servable.
+    ///
+    /// Exercises `SpaAssets::embedded().router()` locally without starting
+    /// Postgres, storage, or any network listener. Used by installer staging,
+    /// release bundle verification, and image checks.
+    CheckSpa,
 }
 
 /// Inputs to [`Command::Setup`].
@@ -408,6 +414,7 @@ async fn server_main() {
         Some(Command::RecoverRoot) => recover_root().await,
         Some(Command::Migrate) => migrate().await,
         Some(Command::Setup(args)) => setup(args).await,
+        Some(Command::CheckSpa) => check_spa().await,
     };
 
     let exit_code = match result {
@@ -441,6 +448,20 @@ fn stable_code(err: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<
         ServerBootError::Sql(sql) => Some(sql.code()),
         _ => None,
     }
+}
+
+/// Verify in-process that this binary embeds a servable Vite SPA bundle.
+///
+/// # Errors
+/// Returns [`BootExit::Other`] when the binary was built without embedded SPA
+/// assets or when the embedded shell / referenced script fails verification.
+async fn check_spa() -> Result<(), BootExit> {
+    wyrd_server::http::spa::SpaAssets::embedded()
+        .verify_embedded()
+        .await
+        .map_err(|reason| BootExit::Other(Box::new(std::io::Error::other(reason))))?;
+    println!("Embedded SPA assets verified.");
+    Ok(())
 }
 
 /// Establish the deployment's administrative root and print its credential.

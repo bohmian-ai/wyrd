@@ -11,11 +11,12 @@
 //! SPA routes are intentionally excluded from OpenAPI.
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, to_bytes};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use tower::ServiceExt as _;
 use wyrd_spec::TenantSlug;
 
 include!(concat!(env!("OUT_DIR"), "/spa_assets.rs"));
@@ -61,6 +62,9 @@ impl SpaAssets {
             .route("/signup/workspace", get(serve_root_document))
             .route("/workspaces", get(serve_root_document))
             .route("/workspaces/verify", get(serve_root_document))
+            .route("/platform", get(serve_root_document))
+            .route("/platform/ui", get(serve_root_document))
+            .route("/platform/ui/{*path}", get(serve_platform_ui_document))
             .route("/t/{tenantKey}", get(serve_tenant_document))
             .route("/t/{tenantKey}/login", get(serve_tenant_document))
             .route("/t/{tenantKey}/signup", get(serve_tenant_document))
@@ -130,6 +134,183 @@ impl SpaAssets {
             bytes,
         )
     }
+
+    /// Exercise [`Self::router`] in-process to prove this build embeds a
+    /// servable SPA HTML shell and at least one referenced JavaScript asset.
+    ///
+    /// Runs without opening a listener or touching any product service. Used
+    /// by `wyrd-server check-spa`, installer `check_payload`, release bundle
+    /// checks, and image verification before publication.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic when the SPA is unembedded (`503`),
+    /// an entry document returns non-HTML or non-`200`, no `/assets/*.js`
+    /// script is referenced, the referenced script fails to serve nonempty
+    /// JavaScript, or a missing asset probe falls through to HTML.
+    pub async fn verify_embedded(self) -> Result<(), String> {
+        const MAX_CHECK_BODY_BYTES: usize = 64 * 1024 * 1024;
+        let router = self.router();
+
+        let root_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/")
+                    .body(Body::empty())
+                    .map_err(|err| format!("failed to build SPA root request: {err}"))?,
+            )
+            .await
+            .map_err(|err| format!("in-process SPA root request failed: {err}"))?;
+        if root_resp.status() != StatusCode::OK {
+            return Err(format!(
+                "embedded SPA root `/` returned {} (expected 200 OK)",
+                root_resp.status()
+            ));
+        }
+        let root_ct = root_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !root_ct.starts_with("text/html") {
+            return Err(format!(
+                "embedded SPA root `/` returned non-HTML content-type {root_ct:?}"
+            ));
+        }
+        let root_bytes = to_bytes(root_resp.into_body(), MAX_CHECK_BODY_BYTES)
+            .await
+            .map_err(|err| format!("failed to read embedded SPA root body: {err}"))?;
+        let html = std::str::from_utf8(&root_bytes)
+            .map_err(|err| format!("embedded SPA root `/` is not valid UTF-8: {err}"))?;
+        let script_path = first_embedded_script_src(html).ok_or_else(|| {
+            "embedded SPA root `/` does not reference any local `/assets/*.js` script".to_owned()
+        })?;
+
+        let asset_resp = router
+            .clone()
+            .oneshot(
+                Request::get(&script_path)
+                    .body(Body::empty())
+                    .map_err(|err| {
+                        format!("failed to build asset request for {script_path}: {err}")
+                    })?,
+            )
+            .await
+            .map_err(|err| format!("in-process asset request for {script_path} failed: {err}"))?;
+        if asset_resp.status() != StatusCode::OK {
+            return Err(format!(
+                "embedded SPA asset `{script_path}` returned {} (expected 200 OK)",
+                asset_resp.status()
+            ));
+        }
+        let asset_ct = asset_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let is_js = asset_ct.starts_with("text/javascript")
+            || asset_ct.starts_with("application/javascript");
+        if !is_js {
+            return Err(format!(
+                "embedded SPA asset `{script_path}` returned non-JavaScript content-type {asset_ct:?}"
+            ));
+        }
+        let asset_bytes = to_bytes(asset_resp.into_body(), MAX_CHECK_BODY_BYTES)
+            .await
+            .map_err(|err| format!("failed to read embedded SPA asset `{script_path}`: {err}"))?;
+        if asset_bytes.is_empty() {
+            return Err(format!("embedded SPA asset `{script_path}` is empty"));
+        }
+
+        for page_path in ["/platform", "/platform/ui"] {
+            let page_resp = router
+                .clone()
+                .oneshot(
+                    Request::get(page_path)
+                        .body(Body::empty())
+                        .map_err(|err| format!("failed to build request for {page_path}: {err}"))?,
+                )
+                .await
+                .map_err(|err| format!("in-process request for {page_path} failed: {err}"))?;
+            if page_resp.status() != StatusCode::OK {
+                return Err(format!(
+                    "embedded SPA route `{page_path}` returned {} (expected 200 OK)",
+                    page_resp.status()
+                ));
+            }
+            let page_ct = page_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !page_ct.starts_with("text/html") {
+                return Err(format!(
+                    "embedded SPA route `{page_path}` returned non-HTML content-type {page_ct:?}"
+                ));
+            }
+        }
+
+        let missing_resp = router
+            .oneshot(
+                Request::get("/assets/__wyrd_missing_asset_probe__.js")
+                    .body(Body::empty())
+                    .map_err(|err| format!("failed to build missing asset probe: {err}"))?,
+            )
+            .await
+            .map_err(|err| format!("in-process missing asset probe failed: {err}"))?;
+        if missing_resp.status() != StatusCode::NOT_FOUND {
+            return Err(format!(
+                "missing SPA asset probe returned {} (expected 404 Not Found)",
+                missing_resp.status()
+            ));
+        }
+        let missing_ct = missing_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if missing_ct.starts_with("text/html") {
+            return Err("missing SPA asset probe fell through to HTML".to_owned());
+        }
+
+        Ok(())
+    }
+}
+
+/// Extract the first local `/assets/*.js` or `/assets/*.mjs` `src` reference
+/// from an HTML document's `<script ...>` tags.
+fn first_embedded_script_src(html: &str) -> Option<String> {
+    for attr_quote in ['"', '\''] {
+        let needle = format!("src={attr_quote}");
+        let mut rest = html;
+        while let Some(pos) = rest.find(&needle) {
+            let after = &rest[pos + needle.len()..];
+            let end = after.find(attr_quote)?;
+            let raw = &after[..end];
+            let clean = raw.split(['?', '#']).next().unwrap_or(raw);
+            if clean.starts_with("/assets/")
+                && std::path::Path::new(clean).extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")
+                })
+            {
+                return Some(clean.to_owned());
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    None
+}
+
+/// Serve the anonymous SPA HTML shell for `/platform/ui/{*path}` sub-pages
+/// after rejecting unsafe or dotfile segments.
+async fn serve_platform_ui_document(
+    State(assets): State<SpaAssets>,
+    Path(subpath): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !is_safe_asset_path(&subpath) {
+        return plain_text(StatusCode::NOT_FOUND, "page not found");
+    }
+    assets.document_response(&headers)
 }
 
 /// Serve the anonymous SPA HTML shell for non-tenant entry routes.
@@ -254,10 +435,6 @@ mod spa_build;
 mod tests {
     use std::fs;
     use std::time::{Duration, SystemTime};
-
-    use axum::body::to_bytes;
-    use axum::http::Request;
-    use tower::ServiceExt as _;
 
     use super::*;
 
@@ -452,12 +629,17 @@ mod tests {
     async fn misses_invalid_slugs_and_unembedded_builds_never_return_html() {
         let app = TEST_ASSETS.router();
 
-        // Valid TenantSlug values that match top-level route names are safe under /t/.
+        // Valid TenantSlug values that match top-level route names are safe under /t/,
+        // and /platform, /platform/ui, and registered /platform/ui/* sub-pages serve HTML.
         for path in [
             "/t/assets/settings/account",
             "/t/v1/login",
             "/t/acme/pulls",
             "/t/acme/settings/gateway",
+            "/platform",
+            "/platform/ui",
+            "/platform/ui/callback",
+            "/platform/ui/tenants",
         ] {
             let response = app
                 .clone()
@@ -470,6 +652,10 @@ mod tests {
                 .await
                 .expect("response");
             assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(
+                response.headers()["content-type"],
+                "text/html; charset=utf-8"
+            );
         }
 
         for path in [
@@ -479,6 +665,12 @@ mod tests {
             "/t/Acme/settings/account",
             "/t/acme.corp/login",
             "/t/-bad/login",
+            "/platform/tenants",
+            "/platform/admins",
+            "/platform/browser/session",
+            "/platform/telemetry/status",
+            "/platform/ui/../tenants",
+            "/platform/ui/.hidden",
             "/unknown/route",
         ] {
             let response = app
@@ -512,6 +704,67 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn verify_embedded_accepts_valid_bundle_and_fails_closed_on_defects() {
+        TEST_ASSETS
+            .verify_embedded()
+            .await
+            .expect("valid embedded SPA passes");
+
+        let unembedded_err = EMPTY_ASSETS
+            .verify_embedded()
+            .await
+            .expect_err("unembedded build must fail closed");
+        assert!(unembedded_err.contains("503"), "{unembedded_err}");
+
+        let missing_script = SpaAssets {
+            embedded: true,
+            index_html:
+                b"<!doctype html><script type=\"module\" src=\"/assets/missing.js\"></script>",
+            index_etag: "\"index-v1\"",
+            assets: &[],
+        };
+        let missing_err = missing_script
+            .verify_embedded()
+            .await
+            .expect_err("missing referenced script must fail closed");
+        assert!(missing_err.contains("404"), "{missing_err}");
+
+        let html_asset = SpaAssets {
+            embedded: true,
+            index_html: b"<!doctype html><script type=\"module\" src=\"/assets/app.js\"></script>",
+            index_etag: "\"index-v1\"",
+            assets: &[(
+                "/assets/app.js",
+                "text/html; charset=utf-8",
+                "\"bad\"",
+                b"<html>fallback</html>",
+            )],
+        };
+        let html_err = html_asset
+            .verify_embedded()
+            .await
+            .expect_err("HTML content-type on script must fail closed");
+        assert!(html_err.contains("non-JavaScript"), "{html_err}");
+
+        let empty_asset = SpaAssets {
+            embedded: true,
+            index_html: b"<!doctype html><script type=\"module\" src=\"/assets/app.js\"></script>",
+            index_etag: "\"index-v1\"",
+            assets: &[(
+                "/assets/app.js",
+                "text/javascript; charset=utf-8",
+                "\"empty\"",
+                b"",
+            )],
+        };
+        let empty_err = empty_asset
+            .verify_embedded()
+            .await
+            .expect_err("empty script must fail closed");
+        assert!(empty_err.contains("is empty"), "{empty_err}");
+    }
+
     #[test]
     fn build_script_handles_absent_required_stale_and_rebuilt_bundles() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -524,7 +777,6 @@ mod tests {
         let allowed = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
-            generated_problems: None,
             out_file: out.clone(),
             require_spa: false,
             skip_freshness_check: false,
@@ -541,13 +793,15 @@ mod tests {
         let required_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
-            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
         })
         .expect_err("required build must fail when missing");
-        assert!(required_err.contains("build:spa"), "{required_err}");
+        assert!(
+            required_err.contains("pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build"),
+            "{required_err}"
+        );
 
         // Stale dist-spa fails freshness check when a source file is newer than index.html.
         write_with_mtime(&src.join("main.tsx"), b"console.log(1);", 5);
@@ -561,7 +815,6 @@ mod tests {
         let stale_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
-            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -588,7 +841,6 @@ mod tests {
         let first = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
-            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -611,7 +863,6 @@ mod tests {
         let second = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
-            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -622,66 +873,17 @@ mod tests {
         assert!(second_rs.contains("/assets/app-333.js"));
         assert_ne!(first_rs, second_rs);
 
-        // Identical rewrite of generated problems.json (legacy pnpm package) passes,
-        // while content drift or lockfile edits fail freshness.
-        let canonical_problems = temp.path().join("ui_problem_examples.json");
-        let generated_problems = temp.path().join("problems.json");
+        // Lockfile edit fails freshness.
         let lockfile = temp.path().join("pnpm-lock.yaml");
-        write_with_mtime(&canonical_problems, b"{\"ok\":true}", 60);
-        write_with_mtime(&generated_problems, b"{\"ok\":true}", 0);
-        write_with_mtime(&lockfile, b"lockfileVersion: '9.0'\n", 60);
+        write_with_mtime(&lockfile, b"lockfileVersion: '9.1'\n", 0);
         write_with_mtime(
             &dist.join("index.html"),
             b"<script src=\"/assets/app-333.js\"></script>",
             5,
         );
-        let same_problems = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
-            dist_dir: dist.clone(),
-            source_paths: vec![
-                src.clone(),
-                generated_problems.clone(),
-                canonical_problems.clone(),
-                lockfile.clone(),
-            ],
-            generated_problems: Some((generated_problems.clone(), canonical_problems.clone())),
-            out_file: out.clone(),
-            require_spa: true,
-            skip_freshness_check: false,
-        })
-        .expect("identical problems.json rewrite must not trigger false staleness");
-        assert!(same_problems.embedded);
-
-        write_with_mtime(&generated_problems, b"{\"ok\":false}", 60);
-        let drifted_problems = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
-            dist_dir: dist.clone(),
-            source_paths: vec![
-                src.clone(),
-                generated_problems.clone(),
-                canonical_problems.clone(),
-                lockfile.clone(),
-            ],
-            generated_problems: Some((generated_problems.clone(), canonical_problems.clone())),
-            out_file: out.clone(),
-            require_spa: true,
-            skip_freshness_check: false,
-        })
-        .expect_err("drifted problems.json must fail freshness");
-        assert!(
-            drifted_problems.contains("differs from"),
-            "{drifted_problems}"
-        );
-
-        write_with_mtime(&generated_problems, b"{\"ok\":true}", 60);
-        write_with_mtime(&lockfile, b"lockfileVersion: '9.1'\n", 0);
         let stale_lock = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
-            source_paths: vec![
-                src.clone(),
-                generated_problems.clone(),
-                canonical_problems.clone(),
-                lockfile.clone(),
-            ],
-            generated_problems: Some((generated_problems.clone(), canonical_problems.clone())),
+            source_paths: vec![src.clone(), lockfile.clone()],
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -694,7 +896,6 @@ mod tests {
         let missing_input = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone(), lockfile],
-            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -710,7 +911,6 @@ mod tests {
         let missing_chunk_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
-            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -730,7 +930,6 @@ mod tests {
         let missing_script_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
-            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -750,7 +949,6 @@ mod tests {
             60,
         );
         write_with_mtime(&dist.join("assets/app-444.js"), b"console.log(4);", 60);
-        // Backdate src dir itself before removing extra so deletion bumps dir mtime past index.html.
         let old_time = SystemTime::now()
             .checked_sub(Duration::from_secs(120))
             .expect("valid time");
@@ -762,7 +960,6 @@ mod tests {
         let dir_stale_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist,
             source_paths: vec![src],
-            generated_problems: None,
             out_file: out,
             require_spa: true,
             skip_freshness_check: false,

@@ -21,10 +21,10 @@ import {
   isValidKeyLifetimeDays,
   keyLifetimeSeconds,
   keyState,
-} from '$lib/account';
-import type { CredentialMetadata, IssuedCredential } from '$lib/browser-contracts';
-import { RecoveryEmail } from '~/components/settings/RecoveryEmail';
-import { HINT, IssuedKey, PasswordInput, Pill, ROWS, Row } from '~/components/settings/controls';
+} from '@spa/lib/account';
+import type { CredentialMetadata, IssuedCredential } from '@spa/generated/contracts';
+import { RecoveryEmail } from '@spa/components/settings/RecoveryEmail';
+import { HINT, IssuedKey, PasswordInput, Pill, ROWS, Row } from '@spa/components/settings/controls';
 import {
   Button,
   Checkbox,
@@ -40,16 +40,19 @@ import {
   Section,
   TD,
   cn,
-} from '~/components/ui/core';
-import { SpaHttpError, type ShownProblem } from '../../lib/problems';
+} from '@spa/components/ui/core';
+import { postPasswordChange } from '@spa/lib/http';
+import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
 import {
   credentialsQueryOptions,
+  issueViewerCredential,
   methodsQueryOptions,
   profileQueryOptions,
+  revokeViewerCredential,
   selectedSessionQueryOptions,
   sessionListQueryOptions,
-} from '../../lib/queries';
-import { sameOriginJson, type SessionController } from '../../lib/session';
+} from '@spa/lib/queries';
+import type { SessionController } from '@spa/lib/session';
 import { useTenantLogout, useTenantSession } from './TenantLayout';
 
 const STAMP = cn(TD, 'whitespace-nowrap font-mono text-[12px] text-[var(--muted)]');
@@ -174,29 +177,22 @@ export default function AccountPage({ controller }: { controller: SessionControl
     setCreateProblem(null);
     setRevokeNotice(null);
     try {
-      const issued = await sameOriginJson<IssuedCredential>(
-        `/v1/tenants/${encodeURIComponent(tenantKey)}/principals/${encodeURIComponent(principalId)}/credentials`,
-        {
-          method: 'POST',
-          body: {
-            name: keyName.trim(),
-            permission_ceiling: selectedScopes,
-            expires_in: keyLifetimeSeconds(days),
-          },
-        },
-      );
+      const issued = await issueViewerCredential(queryClient, tenantKey, principalId, {
+        name: keyName.trim(),
+        permission_ceiling: selectedScopes,
+        expires_in: keyLifetimeSeconds(days),
+      });
       setIssuedSecret({ id: issued.id, credential: issued.credential });
       setCreateOpen(false);
       setKeyName('');
       setKeyDays(String(DEFAULT_KEY_LIFETIME_DAYS));
       setSelectedScopes([]);
-      await queryClient.invalidateQueries({ queryKey: ['tenant', tenantKey, principalId, 'credentials'] });
     } catch (cause) {
       if (cause instanceof SpaHttpError && cause.kind === 'unauthenticated') {
         handleExpired();
         return;
       }
-      setCreateProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Unable to create key', remediation: 'Try again later.' });
+      setCreateProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
     } finally {
       setCreateBusy(false);
     }
@@ -207,19 +203,15 @@ export default function AccountPage({ controller }: { controller: SessionControl
     setRevokeBusy(true);
     setActionProblem(null);
     try {
-      await sameOriginJson<void>(
-        `/v1/tenants/${encodeURIComponent(tenantKey)}/principals/${encodeURIComponent(principalId)}/credentials/${encodeURIComponent(revokeTarget.id)}`,
-        { method: 'DELETE' },
-      );
+      await revokeViewerCredential(queryClient, tenantKey, principalId, revokeTarget.id);
       setRevokeNotice(revokeTarget.name ?? revokeTarget.prefix);
       setRevokeTarget(null);
-      await queryClient.invalidateQueries({ queryKey: ['tenant', tenantKey, principalId, 'credentials'] });
     } catch (cause) {
       if (cause instanceof SpaHttpError && cause.kind === 'unauthenticated') {
         handleExpired();
         return;
       }
-      setActionProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Unable to revoke key', remediation: 'Try again later.' });
+      setActionProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
       setRevokeTarget(null);
     } finally {
       setRevokeBusy(false);
@@ -231,9 +223,10 @@ export default function AccountPage({ controller }: { controller: SessionControl
     setPasswordBusy(true);
     setPasswordProblem(null);
     try {
-      await sameOriginJson<void>('/auth/browser/password/change', {
-        method: 'POST',
-        body: { tenant: tenantKey, current_password: currentPassword, new_password: newPassword },
+      await postPasswordChange({
+        tenant: tenantKey,
+        current_password: currentPassword,
+        new_password: newPassword,
       });
       setCurrentPassword('');
       setNewPassword('');
@@ -246,7 +239,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
         return;
       }
       setPasswordBusy(false);
-      setPasswordProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Unable to change password', remediation: 'Try again later.' });
+      setPasswordProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
     }
   }
 
@@ -269,7 +262,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
         window.location.assign(`/t/${encodeURIComponent(targetTenant)}/login`);
         return;
       }
-      setActionProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Unable to switch workspace', remediation: 'Try again later.' });
+      setActionProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
     }
   }
 

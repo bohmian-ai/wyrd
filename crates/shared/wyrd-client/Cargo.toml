@@ -83,6 +83,8 @@ bifrost-oracle = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
+# Client HTTP timing observations are proved by this crate's own integration tests.
+wyrd-benchmark = { workspace = true, features = ["bench"] }
 wyrd-testing = { workspace = true }
 wyrd-tonic = { path = "../../wyrd/wyrd-tonic", features = ["client", "server"] }
 

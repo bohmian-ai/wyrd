@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 // Generates every Evidence Thread projection from brand/palette.json (the one
 // canonical token source):
-//   brand/theme.css                                   workbench Tailwind theme
+//   brand/theme.css                                   SPA Tailwind theme
 //   docs/src/styles/wyrd-tokens.css                   docs site tokens
-//   packages/ui/src/lib/theme.css                     wyrd-ai-ui component tokens
 //   brand/logo.svg, brand/logo-light.svg, brand/app-icon.svg,
 //   docs/src/assets/wyrd-mark.svg, docs/public/favicon.svg   Wyrd mark renderings
 // Usage:
@@ -178,15 +177,6 @@ function docsCss({ modes, tokens }) {
   return [BANNER, '', ...modeBlocks, ''].join('\n');
 }
 
-/** wyrd-ai-ui: the workbench tokens without the Tailwind mapping, for any host page. */
-function packageCss({ modes, scale, tokens }) {
-  const fonts = `:root {\n${fontLines(scale).join('\n')}\n}`;
-  const modeBlocks = modes.map(
-    (mode) => `[data-mode="${mode}"] {\n${tokenLines(tokens, mode).join('\n')}\n}`
-  );
-  return [BANNER, '', fonts, '', ...modeBlocks, ''].join('\n');
-}
-
 const BANNER = [
   '/* GENERATED FILE — do not edit by hand.',
   ' * Source of truth: crates/wyrd/wyrd-server/wyrd-ui/brand/palette.json.',
@@ -228,7 +218,6 @@ export function renderTargets(palette) {
   return [
     { path: join(here, 'theme.css'), content: workbenchCss(palette) },
     { path: join(repo, 'docs/src/styles/wyrd-tokens.css'), content: docsCss(palette) },
-    { path: join(here, '../packages/ui/src/lib/theme.css'), content: packageCss(palette) },
     { path: join(here, 'logo.svg'), content: markSvg(palette, 'dark') },
     { path: join(here, 'logo-light.svg'), content: markSvg(palette, 'light') },
     { path: join(here, 'app-icon.svg'), content: markSvg(palette, 'adaptive') },

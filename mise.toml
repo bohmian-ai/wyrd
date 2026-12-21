@@ -215,16 +215,13 @@ run = "cargo test --locked -p wyrd-cli --test cli -- --nocapture --test-threads=
 
 [tasks."test:local-dev:journey"]
 description = "Installed CLI bootstrap, guided setup, CLI gateway setup, and fresh saved-config Rust, Python, TypeScript, and MCP callers"
-depends = ["py:setup", "ts:build:dev", "ts:build:testing"]
+depends = ["py:setup", "ts:build:dev", "ts:build:testing", "ui:build:spa"]
 run = [
   # --tests puts the dev-only workspace-hack in the graph, so these binaries
   # share the test builds' third-party artifacts instead of rebuilding them.
-  "cargo build --locked -p wyrd-cli -p wyrd-server --bins --tests",
+  "WYRD_REQUIRE_SPA=1 cargo build --locked -p wyrd-cli -p wyrd-server --bins --tests",
   # The Failures guide's Rust program runs inside a timed window, so it is built here.
   "cargo build --locked -p wyrd-rust-examples --bin failed_verification_dispatches -p workspace-hack -p wyrd-testing",
-  # `wyrd init` launches the installed production UI build.
-  "pnpm --dir crates/wyrd/wyrd-server/wyrd-ui install --frozen-lockfile",
-  "pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build",
   "scripts/postgres/with-test-postgres.sh -- cargo nextest run --locked -p wyrd-cli --test cli --run-ignored=all -E 'test(=pg_tests::init_first_run_is_client_ready) | test(=pg_tests::init_repeat_and_partial_failure_preserve_state) | test(=pg_tests::init_selected_mcp_host_reads) | test(=pg_tests::init_keeps_one_stored_secret_key_for_every_owner) | test(=pg_tests::init_saved_settings_survive_working_directory_change) | test(=pg_tests::guided_init_lifecycle_and_prompt) | test(=pg_tests::init_first_use_discloses_admin_password_once)'",
   "scripts/postgres/with-test-postgres.sh -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_installed_cli_guided_setup",
   "scripts/postgres/with-test-postgres.sh -- uv run --directory sdks/wyrd-sdk-python python -m pytest -q -m local_dev tests/integration/test_local_development.py::test_standalone_examples_use_saved_local_setup",
@@ -1225,8 +1222,8 @@ env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DE
 run = """
 set -e
 
-# Every identity journey, in order: the server's OIDC journeys, the production
-# UI BFF journey, the CLI device login, and each client's saved-login journey.
+# Every identity journey, in order: the server's OIDC journeys, the embedded
+# SPA identity journeys, the CLI device login, and each client's saved-login journey.
 # Run one with its own nextest/pytest/vitest command while Keycloak and Dex are up.
 # --tests puts the dev-only workspace-hack in the graph, so the binary shares
 # the test builds' third-party artifacts instead of rebuilding them.
@@ -1267,8 +1264,8 @@ cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -
 """
 
 [tasks."test:identity:ui"]
-description = """The production UI journey alone: two Node BFF replicas in front of two Wyrd replicas against real
-Keycloak and Dex, driving Rust-owned browser sessions over HTTP. Builds the UI first."""
+description = """The embedded SPA identity journeys: two Rust replicas against real Keycloak, Dex, and Mailpit,
+driving direct Rust-owned browser sessions, onboarding, account provider flows, and usage reads."""
 env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556", WYRD_PUBLIC_URL = "http://test-tenant-1.wyrd.test" }
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && mise run test:identity:ui:inner'"
 [tasks."test:identity:ui:inner"]
@@ -1278,20 +1275,19 @@ env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DE
 run = "scripts/identity/with-identity-providers.sh -- mise run test:identity:ui:suite"
 [tasks."test:identity:ui:suite"]
 hide = true
-description = "Build the UI and run the production sign-in, onboarding, and usage UI journeys against already-running Postgres, Mailpit, Keycloak, and Dex."
-depends = ["ts:build:dev"]
+description = "Build the SPA and run the embedded sign-in, onboarding, provider account, and usage journeys against already-running Postgres, Mailpit, Keycloak, and Dex."
 env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556", WYRD_PUBLIC_URL = "http://test-tenant-1.wyrd.test" }
 run = """
 set -e
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui install --frozen-lockfile
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec playwright install --only-shell chromium
-pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build
-cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E 'test(=identity_ui_e2e::production_ui_bff_journey) | test(=identity_ui_e2e::onboarding_ui_journey) | test(=identity_ui_e2e::usage_ui_journey)'
+pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build
+WYRD_REQUIRE_SPA=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E 'test(=identity_ui_e2e::production_ui_journey) | test(=identity_ui_e2e::onboarding_ui_journey) | test(=identity_ui_e2e::usage_ui_journey)'
+WYRD_REQUIRE_SPA=1 WYRD_UI_BOARD_SUITE=providers cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E 'test(=identity_ui_e2e::board_ui_journey)'
 """
 [tasks."test:board:ui"]
-description = """The Verify and Observe board journey: a real Chromium through a production BFF and a recording proxy in
-front of one bound Wyrd server, over two seeded workspaces. Builds the UI first."""
-depends = ["ts:build:dev"]
+description = """Real Chromium account and embedded SPA journeys directly against one bound Rust Wyrd server over
+two seeded workspaces (no Node BFF). Builds the SPA first."""
 env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
 run = """
 scripts/postgres/with-test-postgres.sh -- bash -lc '
@@ -1299,14 +1295,13 @@ set -e
 mise run db:migrate:inner
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui install --frozen-lockfile
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec playwright install --only-shell chromium
-pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build:spa
-pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build
+pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build
 scripts/identity/with-identity-providers.sh -- env WYRD_REQUIRE_SPA=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=identity_ui_e2e::board_ui_journey)"
 '
 """
 [tasks."test:identity:ui:container"]
 description = """Official Debian image: real Keycloak sign-in, session use on pages and /v1, refusals, restart
-continuity, and logout at nginx's public origin. Builds the image on Linux."""
+continuity, and logout directly against Rust. Uses WYRD_STARTUP_IMAGE_ID when set or builds Debian on Linux."""
 env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
 run = "scripts/identity/with-identity-providers.sh -- bash scripts/server/test-startup-identity.sh"
 
@@ -1339,7 +1334,7 @@ description = "Official image, development setup: one ordinary login that owns i
 run = "bash scripts/server/test-startup-dev.sh"
 
 [tasks."test:server:startup:prod"]
-description = "Official image, team deployment: platform and tenant logins, migrate, setup, nginx HTTP and gRPC, restart, migration refusal and retry"
+description = "Official image, team deployment: platform and tenant logins, migrate, setup, direct Rust HTTP and gRPC, restart, migration refusal and retry"
 run = "bash scripts/server/test-startup-prod.sh"
 
 [tasks."test:server:peer"]
@@ -1757,32 +1752,32 @@ run = [
 ]
 
 [tasks."dev:backend"]
-description = "Build and run wyrd-server on :8080"
-run = ["cargo build -p wyrd-server -p wyrd-cli", "scripts/postgres/dev-server.sh"]
+description = "Build the SPA and run wyrd-server with embedded SPA on WYRD_PUBLIC_URL (default http://localhost:8080)"
+depends = ["ui:build:spa"]
+run = ["WYRD_REQUIRE_SPA=1 cargo build -p wyrd-server -p wyrd-cli", "scripts/postgres/dev-server.sh"]
 
 [tasks."cli:init"]
 description = "Establish this deployment's platform administrative root and print its credential once"
 run = "cargo run --locked -p wyrd-server -- init"
 
 [tasks."dev:frontend"]
-description = "Run the local UI on localhost:3000 with the development sign-in identity"
+description = "Watch and rebuild the Vite SPA assets into dist-spa/ for the embedded Rust server"
 dir = "crates/wyrd/wyrd-server/wyrd-ui"
-run = "WYRD_UI_LOCAL_AUTH=${WYRD_UI_LOCAL_AUTH:-true} pnpm run dev --host 127.0.0.1 --port ${WYRD_UI_PORT:-3000}"
+run = ["pnpm install --frozen-lockfile", "pnpm run build -- --watch"]
 
 [tasks."ui:build:spa"]
 description = "Build the standalone Vite SPA bundle embedded into wyrd-server"
 dir = "crates/wyrd/wyrd-server/wyrd-ui"
-run = ["pnpm install --frozen-lockfile", "pnpm run build:spa"]
+run = ["pnpm install --frozen-lockfile", "pnpm run build"]
 
 [tasks."verify:spa-rebuild"]
 description = "Run the two-build SPA embedding, staleness refusal, and HTTP serving/ETag verification"
 run = "bash scripts/checks/verify-spa-rebuild.sh"
 
 [tasks."ui:check"]
-description = "Typecheck the wyrd-ai-ui package and the UI host, then run the UI unit and component tests"
-depends = ["ts:build:dev"]
+description = "Typecheck the TanStack SPA and browser tests, then run unit, component, and boundary tests"
 dir = "crates/wyrd/wyrd-server/wyrd-ui"
-run = ["pnpm install --frozen-lockfile", "pnpm check", "pnpm test"]
+run = ["pnpm install --frozen-lockfile", "pnpm run check", "pnpm test"]
 
 [tasks."docs:install"]
 hide = true
@@ -1874,15 +1869,17 @@ dir = "docs"
 run = "pnpm dev --mode mocks --host 0.0.0.0 --port ${WYRD_DOCS_PORT:-4321}"
 
 [tasks."dev:both"]
-description = "Run wyrd-server (:8080) and UI (:3000) in parallel"
+description = "Build the SPA and run wyrd-server (single public origin, default http://localhost:8080) with SPA watch rebuilds"
+depends = ["ui:build:spa"]
 run = """
-cargo build -p wyrd-server -p wyrd-cli
+set -Eeuo pipefail
+WYRD_REQUIRE_SPA=1 cargo build -p wyrd-server -p wyrd-cli
 scripts/postgres/dev-server.sh &
 BACKEND_PID=$!
-cd crates/wyrd/wyrd-server/wyrd-ui && pnpm run dev --host 0.0.0.0 --port ${WYRD_UI_PORT:-3000} &
-FRONTEND_PID=$!
-trap 'kill $BACKEND_PID $FRONTEND_PID 2>/dev/null' EXIT INT TERM
-wait $BACKEND_PID $FRONTEND_PID
+pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build -- --watch &
+WATCH_PID=$!
+trap 'kill $BACKEND_PID $WATCH_PID 2>/dev/null || true' EXIT INT TERM
+wait $BACKEND_PID
 """
 
 [tasks."dev:mockserver"]
@@ -1905,17 +1902,18 @@ printf "\nMockServer ready on http://127.0.0.1:1080 with %s OpenAI expectations\
 """
 
 [tasks."dev:full"]
-description = "Clone or fast-forward the sibling wyrd-example-py when it is absent or clean main, boot MockServer, wyrd-server, the UI on :3000 and the app on :8000, then send one workload batch"
+description = "Clone or fast-forward the sibling wyrd-example-py when it is absent or clean main, boot MockServer, wyrd-server with embedded SPA on WYRD_PUBLIC_URL (default http://localhost:8080) and the app on :8000, then send one workload batch"
 usage = """
 flag "--requests <n>" default="500" help="Workload requests in the startup batch"
 flag "--concurrency <n>" default="8" help="Requests in flight at once"
 flag "--real-github" help="Use configured WYRD_GITHUB_* credentials instead of the local mock GitHub App"
 """
+depends = ["ui:build:spa"]
 shell = "bash -c"
 run = """
 set -Eeuo pipefail
 scripts/dev/example-app.sh prepare
-cargo build -p wyrd-server -p wyrd-cli
+WYRD_REQUIRE_SPA=1 cargo build -p wyrd-server -p wyrd-cli
 # By default, a local loopback GitHub App serves the demo repository and pull request #1
 # with no external GitHub credentials; pass --real-github to use configured WYRD_GITHUB_* settings.
 # A separate build: one with the server would unify the test harness's features into the development server.
@@ -1947,7 +1945,9 @@ mise run dev:mockserver &
 pids+=($!)
 config=${WYRD_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/wyrd}
 credentials=$config/credentials.toml
-ui=http://127.0.0.1:${WYRD_UI_PORT:-3000}
+public_url=${WYRD_PUBLIC_URL:-http://localhost:8080}
+public_url=${public_url%/}
+export WYRD_PUBLIC_URL="$public_url"
 started=$(mktemp)
 if [[ -n $github ]]; then
   settings=target/dev/github.env
@@ -1966,28 +1966,19 @@ server=$!
 pids+=($server)
 # The server is ready once it serves and holds this start's new tenant key, written once the tenant and User exist.
 # A first run pulls the Postgres and MockServer images first, which can take minutes.
-echo "Waiting for wyrd-server; the UI starts once it is ready"
+echo "Waiting for wyrd-server at $public_url"
 until curl -sf http://127.0.0.1:8080/readyz >/dev/null && [[ $credentials -nt $started ]]; do
   kill -0 "$server" 2>/dev/null || { echo "wyrd-server exited before it was ready" >&2; exit 1; }
   sleep 1
 done
-# The UI starts only now, so :3000 never serves a sign-in page with no server behind it.
-# Sign-in is the real local User login, never the UI's fixture identity.
-(cd crates/wyrd/wyrd-server/wyrd-ui && pnpm install --frozen-lockfile && WYRD_UI_LOCAL_AUTH=false exec pnpm run dev --host 0.0.0.0 --port ${WYRD_UI_PORT:-3000}) &
-ui_pid=$!
-pids+=($ui_pid)
-until curl -sf -o /dev/null "$ui/t/dev/login"; do
-  kill -0 "$ui_pid" 2>/dev/null || { echo "the UI exited before it was ready" >&2; exit 1; }
-  sleep 1
-done
 rm -f "$started"
-printf '\nUI ready     %s/t/dev/login (sign in as development / development-local)\n' "$ui"
-printf 'Platform UI  %s/platform (sign in as development / development-local)\n\n' "$ui"
+printf '\nConsole ready %s/t/dev/login (sign in as development / development-local)\n' "$public_url"
+printf 'Platform UI   %s/platform (sign in as development / development-local)\n\n' "$public_url"
 until curl -sf http://127.0.0.1:1080/mockserver/ready >/dev/null; do
   kill -0 "${pids[0]}" 2>/dev/null || { echo "MockServer exited before it was ready" >&2; exit 1; }
   sleep 1
 done
-# A failed setup or batch leaves the server, UI and MockServer running for diagnosis.
+# A failed setup or batch leaves the server and MockServer running for diagnosis.
 if scripts/dev/example-app.sh setup; then
   # Registers the demo repository for pull request review once GitHub covers it, then exits; never awaited below.
   scripts/dev/example-app.sh register ${github:+--review 1} &
@@ -2006,7 +1997,7 @@ if scripts/dev/example-app.sh setup; then
   fi
 else
   example="not started: setup FAILED (see above)"
-  batch="not sent: setup FAILED; the server, UI and MockServer are still running for diagnosis"
+  batch="not sent: setup FAILED; the server and MockServer are still running for diagnosis"
 fi
 if [[ -n $review ]]; then
   if [[ -n $github ]]; then
@@ -2017,9 +2008,9 @@ if [[ -n $review ]]; then
 else
   reviews="not started: setup FAILED"
 fi
-printf '\nwyrd-server  http://127.0.0.1:8080 (fresh database; tenant dev key replaced %s)\n' "$credentials"
-printf 'UI           %s/t/dev/login (sign in as development / development-local)\n' "$ui"
-printf 'Platform UI  %s/platform (sign in as development / development-local)\n' "$ui"
+printf '\nwyrd-server  %s (fresh database; tenant dev key replaced %s)\n' "$public_url" "$credentials"
+printf 'Console      %s/t/dev/login (sign in as development / development-local)\n' "$public_url"
+printf 'Platform UI  %s/platform (sign in as development / development-local)\n' "$public_url"
 printf 'example app  %s\n' "$example"
 printf 'MockServer   http://127.0.0.1:1080/mockserver/dashboard\n'
 printf 'batch        %s\n' "$batch"
@@ -2077,7 +2068,7 @@ cargo hakari verify
 """
 
 [tasks."codegen:regen"]
-description = "Regenerate the consumed contract outputs: UI problem examples, TypeScript error codes, and TypeScript wire types"
+description = "Regenerate the consumed contract outputs: UI problem examples, TypeScript SDK error codes and wire types, and SPA browser contracts"
 run = """
 set -eu
 cargo run --locked -p wyrd-spec --example gen_schemas --features server
@@ -2086,10 +2077,10 @@ cargo run --locked -q -p wyrd-spec --example gen_schemas --features server -- co
 """
 
 [tasks."codegen:check"]
-description = "Fail if UI problem examples, TypeScript error codes, TypeScript wire types, UI theme tokens, or the UI component catalog drift from source"
+description = "Fail if UI problem examples, TypeScript error codes, SDK wire types, SPA browser contracts, generator tests, or UI theme tokens drift from source"
 run = """
 set -eu
-GENERATED="crates/wyrd-spec/schemas/ui_problem_examples.json sdks/wyrd-sdk-ts/wyrd/src/error-codes.ts sdks/wyrd-sdk-ts/wyrd/src/card-types.ts"
+GENERATED="crates/wyrd-spec/schemas/ui_problem_examples.json sdks/wyrd-sdk-ts/wyrd/src/error-codes.ts sdks/wyrd-sdk-ts/wyrd/src/card-types.ts crates/wyrd/wyrd-server/wyrd-ui/spa/generated/contracts.ts"
 BEFORE=$(mktemp)
 AFTER=$(mktemp)
 trap 'rm -f "$BEFORE" "$AFTER"' EXIT
@@ -2098,8 +2089,8 @@ mise run codegen:regen
 shasum -a 256 $GENERATED > "$AFTER"
 diff -u "$BEFORE" "$AFTER" \
   || { echo 'codegen drift detected - run mise run codegen:regen and commit'; exit 1; }
+python3 -m unittest -v scripts/test_gen_ts_types.py
 (cd crates/wyrd/wyrd-server/wyrd-ui && node --test brand/gen-theme.test.mjs && node brand/gen-theme.mjs --check)
-(cd crates/wyrd/wyrd-server/wyrd-ui && pnpm install --frozen-lockfile && node packages/ui/scripts/catalog.ts --check)
 """
 
 # --- napi TypeScript pipeline -----------------------------------------------------
@@ -2314,8 +2305,8 @@ depends = ["test:bifrost:gate"]
 
 [tasks."gate:rust:journeys"]
 hide = true
-description = "Gate shard: the identity, Rust SDK, installed-CLI local development, docs example, and KMS Vault journeys"
-depends = ["test:identity:journey", "test:rust-sdk:journey", "test:local-dev:journey", "test:examples", "test:kms:vault"]
+description = "Gate shard: the identity, embedded SPA board, Rust SDK, installed-CLI local development, docs example, and KMS Vault journeys"
+depends = ["test:identity:journey", "test:board:ui", "test:rust-sdk:journey", "test:local-dev:journey", "test:examples", "test:kms:vault"]
 
 [tasks."gate:storage"]
 hide = true

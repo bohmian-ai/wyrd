@@ -2,11 +2,11 @@
 import { useState, type FormEvent } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
-import { Entry, EntryLink, Links, NOTE } from '~/components/onboarding';
-import { Button, Field, Input } from '~/components/ui/core';
-import { methodsQueryOptions } from '../../lib/queries';
-import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { tenantKeyOf } from '../../lib/session';
+import { Entry, EntryLink, Links, NOTE } from '@spa/components/onboarding';
+import { Button, Field, Input } from '@spa/components/ui/core';
+import { methodsQueryOptions } from '@spa/lib/queries';
+import { SpaHttpError, type ShownProblem } from '@spa/lib/problems';
+import { tenantKeyOf } from '@spa/lib/tenant';
 
 export default function HomeEntry() {
   const navigate = useNavigate();

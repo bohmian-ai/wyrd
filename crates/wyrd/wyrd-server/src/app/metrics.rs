@@ -672,11 +672,14 @@ mod tests {
             None,
         );
         assert!(!wyrd_benchmark::enabled());
-        let snapshot = wyrd_benchmark::snapshot();
-        assert!(
-            snapshot.series.is_empty() && snapshot.metrics.is_empty(),
-            "an ordinary process accumulates no benchmark observation"
-        );
+        #[cfg(feature = "bench")]
+        {
+            let snapshot = wyrd_benchmark::snapshot();
+            assert!(
+                snapshot.series.is_empty() && snapshot.metrics.is_empty(),
+                "an ordinary process accumulates no benchmark observation"
+            );
+        }
         assert!(handle.render().contains(HTTP_REQUESTS_TOTAL));
     }
 
@@ -795,6 +798,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics when the route does not answer 200 with a `BenchmarkSnapshot`.
+    #[cfg(feature = "bench")]
     async fn timings(router: &Router) -> wyrd_benchmark::BenchmarkSnapshot {
         let (status, body) = fetch(router, "GET", BENCHMARK_SNAPSHOT_PATH).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -806,6 +810,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics when another recorder was installed first.
+    #[cfg(feature = "bench")]
     fn benchmark() -> Router {
         let backend = MetricsBackend::install(true).expect("the benchmark backend installs");
         assert!(matches!(backend, MetricsBackend::Benchmark));
@@ -821,6 +826,7 @@ mod tests {
     ///
     /// Panics when a Prometheus backend is installed or served, a
     /// registration is missing from the snapshot, or a fallback succeeds.
+    #[cfg(feature = "bench")]
     #[tokio::test]
     async fn benchmark_mode_installs_only_benchmark_recorder() {
         let router = benchmark();
@@ -882,6 +888,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics when a population, residual, or problem is wrong.
+    #[cfg(feature = "bench")]
     #[tokio::test]
     async fn benchmark_timings_preserve_server_boundaries() {
         use std::time::Duration;
@@ -973,6 +980,7 @@ mod tests {
     ///
     /// Panics when the route accepts a mutation, resets, or leaks an
     /// identity.
+    #[cfg(feature = "bench")]
     #[tokio::test]
     async fn benchmark_snapshots_are_local_read_only_and_opt_in() {
         let router = benchmark();

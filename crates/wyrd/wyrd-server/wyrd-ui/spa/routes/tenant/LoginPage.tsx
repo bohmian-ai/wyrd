@@ -6,13 +6,17 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useParams, useSearch } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
-import { PROVIDERS } from '$lib/onboarding';
-import { EntryLink, NOTE } from '~/components/onboarding';
-import { Mark, PasswordInput } from '~/components/settings/controls';
-import { Button, Field, Input, Notice, WyrdLogo } from '~/components/ui/core';
-import { SpaHttpError, problemGuidance, type ShownProblem } from '../../lib/problems';
-import { methodsQueryOptions, selectedSessionQueryOptions } from '../../lib/queries';
-import { clearPendingProviderLogin, isValidTenantKey, markPendingProviderLogin, safeNextPath, sameOriginJson, type SessionController, type SocialProvider } from '../../lib/session';
+import type { SocialProvider } from '@spa/generated/contracts';
+import { postBrowserLogin, postPasswordLogin } from '@spa/lib/http';
+import { PROVIDERS } from '@spa/lib/onboarding';
+import { EntryLink, NOTE } from '@spa/components/onboarding';
+import { Mark, PasswordInput } from '@spa/components/settings/controls';
+import { Button, Field, Input, Notice, WyrdLogo } from '@spa/components/ui/core';
+import { SpaHttpError, localFailureDisplay, problemGuidance, type ShownProblem } from '@spa/lib/problems';
+import { methodsQueryOptions, selectedSessionQueryOptions } from '@spa/lib/queries';
+import { clearPendingProviderLogin, markPendingProviderLogin, type SessionController } from '@spa/lib/session';
+import { isValidTenantKey } from '@spa/lib/tenant';
+import { safeNextPath } from '@spa/lib/tenant-navigation';
 
 export default function LoginPage({ controller }: { controller: SessionController }) {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
@@ -61,23 +65,20 @@ export default function LoginPage({ controller }: { controller: SessionControlle
           : null;
 
   const issue = actionProblem ?? loadProblem;
-  const down = (issue?.status ?? 0) >= 500;
+  const down = (issue?.status ?? 0) >= 500 || (issue !== null && issue.status === undefined && !issue.code);
 
   async function submitPassword(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
     setActionProblem(null);
     try {
-      await sameOriginJson<unknown>('/auth/browser/password/login', {
-        method: 'POST',
-        body: { tenant: tenantKey, username, password },
-      });
+      await postPasswordLogin({ tenant: tenantKey, username, password });
       // Dispose any prior session cache/Recent before entering the new session.
       controller.resetForIdentityChange({ tenant: tenantKey, event: 'login', broadcast: true });
       window.location.assign(next ?? base);
     } catch (cause) {
       setBusy(false);
-      setActionProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Sign-in unavailable', remediation: 'Please try again later.' });
+      setActionProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
     }
   }
 
@@ -85,15 +86,12 @@ export default function LoginPage({ controller }: { controller: SessionControlle
     setBusy(true);
     setActionProblem(null);
     try {
-      const begun = await sameOriginJson<{ authorization_url: string }>('/auth/browser/login', {
-        method: 'POST',
-        body: provider ? { tenant: tenantKey, provider } : { tenant: tenantKey },
-      });
+      const begun = await postBrowserLogin(provider ? { tenant: tenantKey, provider } : { tenant: tenantKey });
       markPendingProviderLogin(tenantKey);
       window.location.assign(begun.authorization_url);
     } catch (cause) {
       setBusy(false);
-      setActionProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Sign-in unavailable', remediation: 'Please try again later.' });
+      setActionProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
     }
   }
 

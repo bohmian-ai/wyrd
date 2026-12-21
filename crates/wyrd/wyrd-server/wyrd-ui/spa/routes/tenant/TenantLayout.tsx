@@ -10,17 +10,14 @@
 import { createContext, use, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Outlet, useLocation, useParams } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Entry } from '~/components/onboarding';
-import { Button, Notice, ProblemNotice } from '~/components/ui/core';
-import { WorkspaceShell } from '../../components/WorkspaceShell';
-import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { profileQueryOptions, queryKeys, selectedSessionQueryOptions } from '../../lib/queries';
-import {
-  consumePendingProviderLogin,
-  isValidTenantKey,
-  type BrowserSessionView,
-  type SessionController,
-} from '../../lib/session';
+import { Entry } from '@spa/components/onboarding';
+import { Button, Notice, ProblemNotice } from '@spa/components/ui/core';
+import { WorkspaceShell } from '@spa/components/WorkspaceShell';
+import type { BrowserSessionView } from '@spa/generated/contracts';
+import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
+import { profileQueryOptions, queryKeys, selectedSessionQueryOptions } from '@spa/lib/queries';
+import { consumePendingProviderLogin, type SessionController } from '@spa/lib/session';
+import { isValidTenantKey } from '@spa/lib/tenant';
 
 type LogoutHandler = () => Promise<{ ok: true } | { ok: false; problem: ShownProblem }>;
 
@@ -82,7 +79,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     staleTime: Number.POSITIVE_INFINITY,
     refetchOnMount: false,
     retry: (count, error) => {
-      if (error instanceof SpaHttpError && error.kind !== 'unavailable') return false;
+      if (error instanceof SpaHttpError && error.kind !== 'unavailable' && error.kind !== 'network') return false;
       return count < 2;
     },
   });
@@ -138,7 +135,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
         }
         // Keep private content hidden while offering manual retry.
         controller.hideUntilReconciled();
-        setReconcileProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Workspace unavailable', remediation: 'Please try again later.' });
+        setReconcileProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));
       } finally {
         if (activeRef.current) setReconciling(false);
       }
@@ -235,7 +232,13 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   }
 
   const activeUnavailableProblem =
-    reconcileProblem ?? (sessionQuery.error instanceof SpaHttpError && sessionQuery.error.kind === 'unavailable' ? sessionQuery.error.problem : null);
+    reconcileProblem ??
+    (sessionQuery.error instanceof SpaHttpError &&
+    (sessionQuery.error.kind === 'unavailable' ||
+      sessionQuery.error.kind === 'network' ||
+      sessionQuery.error.kind === 'malformed')
+      ? sessionQuery.error.problem
+      : null);
 
   if (sessionQuery.error instanceof SpaHttpError) {
     if (sessionQuery.error.kind === 'unauthenticated') {

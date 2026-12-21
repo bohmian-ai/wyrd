@@ -23,13 +23,13 @@ export const MAX_TRANSIENT_READ_RETRIES = 2;
 /**
  * Determine whether a failed query read may retry automatically under RT-4.
  * Retries transient 5xx / network errors up to twice; never retries cancelled
- * requests, 4xx refusals, authentication failures, or conflicts.
+ * requests, malformed replies, 4xx refusals, authentication failures, or conflicts.
  */
 export function shouldRetryRead(failureCount: number, error: unknown): boolean {
   if (failureCount >= MAX_TRANSIENT_READ_RETRIES) return false;
   if (isAbortError(error)) return false;
   if (error instanceof SpaHttpError) {
-    return error.kind === 'unavailable';
+    return error.kind === 'unavailable' || error.kind === 'network';
   }
   return true;
 }

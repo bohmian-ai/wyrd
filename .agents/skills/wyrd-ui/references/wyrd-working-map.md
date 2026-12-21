@@ -4,9 +4,17 @@ Paths start at `crates/wyrd/wyrd-server/wyrd-ui` unless noted.
 
 - `brand/DESIGN.md`, `brand/palette.json`, `brand/gen-theme.mjs` own visual
   rules, token input and generation. Check all generated consumers.
-- `app/` owns pages, URL state, composition and route-local controls.
-  Reuse `app/components/ui/primitives.tsx` and the internal components in
-  `packages/ui/src/lib`. Keep reusable presentation independent of transport.
+- `spa/` owns the single Rust-embedded TanStack Router + TanStack Query SPA:
+  - `spa/generated/contracts.ts` is generated from `wyrd-spec` via
+    `mise run codegen:regen` (never hand-edited).
+  - `spa/lib/http.ts` is the sole same-origin `fetch` and JSON wire owner.
+  - `spa/lib/problems.ts` owns RFC 9457 server problems and local failures.
+  - `spa/lib/queries.ts` owns query keys, fetch options, and invalidations.
+  - `spa/components/ui/core.tsx` and `spa/components/` hold internal reusable
+    presentation components; keep them independent of transport.
+- `tests/` holds the real-server Chromium journeys (`account`, `onboarding`,
+  `production-auth`), `tests/support/`, and TypeScript Compiler API boundary
+  checks (`tests/boundaries.test.ts`).
 - `crates/wyrd-spec` owns wire contracts. `crates/wyrd/wyrd-server` owns
   authentication, static serving, query compilation and product behavior.
   Bifrost serves retained evidence. Postgres serves control metadata.

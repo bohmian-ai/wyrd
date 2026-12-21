@@ -886,7 +886,7 @@ impl Decoder for LogsRequestDecoder {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bench"))]
 mod tests {
     //! Proof of the OTLP export boundary's benchmark histogram observations.
 

@@ -848,3 +848,87 @@ A clean installation serves the interactive console from `wyrd-server` alone. Th
 All eighteen audit findings have a named owner and observable disposition. The retired application has no remaining build, runtime, test or downstream task dependency. Every displaced browser outcome has an assigned delivery task and preserved server proof where applicable.
 
 Hand 004 the actual application, generated contracts, internal primitives, real-server fixtures, request recorder and coverage ledger. Require independent task review before investigation work begins.
+
+---
+
+## Implementation and verification evidence
+
+**Base revision:** `2c090fced6a6d25ff7a3da063a720df83ddef85a` (`spike/platform-console`, Phase 0 S01–S06 complete). Working tree contains `TASK-003B` changes (uncommitted for maintainer review).
+
+### Single-owner & 18-DUP disposition ledger
+
+| Finding | Single owner after 003B | Disposition |
+| --- | --- | --- |
+| `DUP-01` | `crates/wyrd-spec/src/auth/{browser,social}.rs` → `spa/generated/contracts.ts` | Deleted hand-written `app/lib/browser-contracts.ts`; SPA consumes generated `BrowserSessionView`, `BrowserCredential`, `LoginMethodsResponse`, etc. |
+| `DUP-02` | `crates/wyrd-spec/src/auth/tenant_principals.rs` → `spa/generated/contracts.ts` | SPA consumes generated `CurrentUserProfile`, `CredentialListResponse`, `IssuedCredential`, `CreateUserCredentialRequest`. |
+| `DUP-03` | `crates/wyrd-spec/src/error.rs` → `spa/generated/contracts.ts` + `spa/lib/problems.ts` | Deleted `packages/ui/src/lib/problems.json`, `packages/ui/scripts/catalog.ts`, and `app/lib/problems.ts`; single generated `WyrdErrorCode` + `PROBLEM_EXAMPLES` map consumed by `spa/lib/problems.ts`. |
+| `DUP-04` | `crates/wyrd-spec/src/ids.rs` → `spa/generated/contracts.ts` (`TENANT_SLUG_*`) → `spa/lib/tenant.ts` | Declarative constants exported from `ids.rs`, verified by `tenant_slug_grammar_matches_declarative_constants`, emitted into `contracts.ts`, consumed solely by `spa/lib/tenant.ts`. |
+| `DUP-05` | `crates/wyrd/wyrd-auth/src/authority.rs::AuthorityCache::require_route` | Preserved single Rust owner across HTTP auth, gRPC, and permission catalog. |
+| `DUP-06` | `crates/wyrd/wyrd-server/src/auth/browser.rs` + `http/middleware/authenticate.rs` (`CatalogTenantSelector`) | Preserved single selector decoder; `components/principals/access.rs` consumes extension directly. |
+| `DUP-07` | `spa/lib/tenant-navigation.ts` | Single `safeNextPath` and workspace URL parser moved from `app/lib/tenant-navigation.ts`. |
+| `DUP-08` | `spa/lib/onboarding.ts` + `spa/lib/http.ts` | Consolidated onboarding flows onto typed `spa/lib/http.ts` transport + generated contracts; deleted independent `app/lib/onboarding.ts::auth` and `sameOriginJson<T>`. |
+| `DUP-09` | `crates/wyrd-spec/src/auth/browser.rs::is_bare_http_origin` | Preserved single Rust owner shared by `wyrd-client` and `wyrd-server/src/config.rs`. |
+| `DUP-10` | `crates/wyrd/wyrd-testing/src/human_login.rs` | Preserved single Rust human-login and cookie-extraction fixture owner. |
+| `DUP-11` | `wyrd-ui/tests/support/browser.ts::createHumanUser` | Consolidated human provisioning helper outside production SPA graph. |
+| `DUP-12` | `wyrd-ui/tests/support/browser.ts::submitPasswordLogin` | Consolidated Playwright password login helper outside production SPA graph. |
+| `DUP-13` | `spa/components/ui/core.tsx` | Deleted redundant `spa/components/primitives.tsx` and `app/components/ui/core.tsx`; single internal primitive owner. |
+| `DUP-14` | `spa/components/settings/controls.tsx` | Moved single password/provider/credential control owner into SPA. |
+| `DUP-15` | `spa/components/onboarding.tsx` | Deleted redundant `spa/components/EntryLayout.tsx` and `app/components/onboarding.tsx`; single entry layout/proof owner. |
+| `DUP-16` | `spa/components/settings/RecoveryEmail.tsx` | Deleted redundant copy; single authenticated recovery email workflow owner. |
+| `DUP-17` | `spa/lib/account.ts` + `spa/lib/queries.ts` | Single Account key lifecycle, bounds, and shared TanStack Query options/invalidation owner (literal prefixes removed from `AccountPage.tsx`). |
+| `DUP-18` | `spa/lib/theme.ts` + `brand/palette.json` + `brand/gen-theme.mjs` | Single theme initializer/persistence consumed by Vite and SPA; `packages/ui/src/lib/theme.css` emission removed. |
+
+### Removed retired surfaces & hosts
+
+- Deleted `wyrd-ui/{app,packages,react-router.config.ts,scripts,vite.spa.config.ts,tsconfig.spa.json,.react-router,build}` and `docker/official/extras/nginx/nginx.conf.template`.
+- Removed `react-router*`, `isbot`, `wyrd-ai`, `wyrd-ai-ui`, `@modelcontextprotocol/ext-apps` from `wyrd-ui/package.json` and regenerated `wyrd-ui/pnpm-lock.yaml` (`pnpm-workspace.yaml` retains only `allowBuilds: { esbuild: true }` with no `packages:` key for pnpm 11.20.0).
+- Removed Node child/version/UI-port supervision from `crates/wyrd/wyrd-cli/src/{init.rs,server/install.rs}` and added bounded in-process `wyrd-server check-spa` verification in `check_payload`, `scripts/build.sh bundle`, both official Dockerfiles, and `.github/workflows/release.yml`.
+- Removed NGINX and Node runtime from `docker/official/{debian,rocky}/Dockerfile` and `docker/official/extras/entrypoint.sh`; container startup lanes verify absence of `node`/`nginx`, fail-closed plaintext non-loopback refusal, and native Rust TLS (`WYRD_SERVER_TLS_DIR`) serving HTTP/1.1 + HTTP/2 gRPC on port `8080`.
+- Also fixed six pre-existing `wyrd-server` benchmark-only unit test blocks (missing `#[cfg(feature = "bench")]` exposed by Phase 0 decoupling `wyrd-testing` from `wyrd-server/bench`) and added `wyrd-benchmark/bench` in `wyrd-client` `[dev-dependencies]` so verbatim `cargo clippy --all-targets`, `wyrd-server --lib`, and `test:local-dev:journey` compile cleanly without `--features bench`.
+
+### Executed verification commands and observed results
+
+#### Code generation, UI, SDKs, docs & CI selection
+
+| Command | Selection / Observed Result |
+| --- | --- |
+| `mise run codegen:check` | **PASS** — `SDK: 1008 wire types`, `SPA: 522 wire types`, `scripts/test_gen_ts_types.py` 7/7 passed, `brand/gen-theme.test.mjs` 7/7 passed, theme & contracts in sync. |
+| `mise run codegen:regen` (twice, mtime check) | **PASS** — second run reported `(unchanged ...)` for both `card-types.ts` and `spa/generated/contracts.ts` with identical `stat` mtimes and bytes. |
+| Deliberate drift control (append comment to `spa/generated/contracts.ts`, run `mise run codegen:check`, restore via `mise run codegen:regen`) | **PASS** — `codegen:check` exited non-zero reporting SHA-256 mismatch on `spa/generated/contracts.ts`; regeneration restored clean pass. |
+| `mise run docs:test` | **PASS** — 11/11 test files, 92/92 tests (including `diagrams.test.ts` `$defs` lookups). |
+| `CI=true mise run ui:check` | **PASS** — `tsc --noEmit` 0 errors; 9/9 Vitest files, 33/33 tests (including `tests/boundaries.test.ts` with all 12 failing controls, `spa/contracts.test.ts`, `spa/lib/plan-bounds.test.ts`, `spa/query-lifecycle.test.ts`, `spa/primitives.dom.test.tsx`). |
+| `mise run ui:build:spa` | **PASS** — built `dist-spa/` cleanly in 1.15–1.28s via sole `vite.config.ts`. |
+| `mise run ts:typecheck` & `mise run ts:test:unit` | **PASS** — SDK + browser + example typechecks clean; 16/16 unit test files passed. |
+| `mise run check:ci-selection` | **PASS** — 81/81 path-selection assertions passed across all 7 isolated change groups in `.github/scripts/tests/test-detect-changes.sh`. |
+
+#### Rust lints, contracts, embedding & migrated Postgres integration
+
+| Command | Selection / Observed Result |
+| --- | --- |
+| `mise run fmt:check` | **PASS** |
+| `WYRD_REQUIRE_SPA=1 mise exec -- cargo clippy --locked -p wyrd-spec -p wyrd-auth -p wyrd-client -p wyrd-server -p wyrd-testing -p wyrd-cli --all-targets -- -D warnings` | **PASS** — 0 warnings (no `--features bench` required). |
+| `mise exec -- cargo nextest run --locked -p wyrd-spec --lib -E 'test(/auth::browser::/) \| test(/error::tests::/) \| test(=ids::tests::tenant_slug_grammar_matches_declarative_constants)'` | **PASS** — all selected `wyrd-spec` browser, error-catalog, and tenant-slug grammar tests passed. |
+| `WYRD_REQUIRE_SPA=1 mise exec -- cargo nextest run --locked -p wyrd-server --lib --run-ignored=all -E 'test(/http::spa::tests::/)'` | **PASS** — 5/5 passed (`build_script_handles_absent_required_stale_and_rebuilt_bundles`, `serves_document_and_assets_with_caching_and_304`, `embedded_spa_serves_expected_dist_bytes_and_etag`, `misses_invalid_slugs_and_unembedded_builds_never_return_html`, `verify_embedded_accepts_valid_bundle_and_fails_closed_on_defects`). |
+| `mise exec -- cargo nextest run --locked -p wyrd-server --test integration -E 'test(/identity_ui_e2e::launcher_tests::/)'` | **PASS** — launcher negative controls (wrong name, skipped suite, zero tests, absent required case) all passed. |
+| `mise exec -- cargo nextest run --locked -p wyrd-cli --test cli -E 'test(/server_install/)'` | **PASS** — signed checksum-valid unembedded binary rejected by `check-spa` (`WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED`), staging cleaned, `current` preserved, cached incomplete version refused, valid embedded control passes. |
+| Migrated Postgres integration batch (`pg_router_smoke::console_*`, `pg_openapi_contract::console_live_route_inventory`, `pg_browser_sessions::*`, `pg_principal_roles::*`, `pg_analytics::*`, `pg_approvals::*`, `pg_experiment_tracking::*`, `pg_github_pull_requests::*`, `pg_verification_routes::*`, `platform_admin_e2e::{console,signup}::*`) | **PASS** — 26/26 passed (including `/platform` & `/platform/ui` SPA HTML vs `/platform/{tenants,admins,browser/session}` non-HTML, and reserved-slug `admin` public refusal + operator provisioning + login + `/t/admin/settings/account` routing). |
+| Direct server transfers (`identity_ui_e2e::usage_ui_journey` & `pg_experiment_ui_e2e::experiment_ui_journey`) | **PASS** — 2/2 passed (no BFF, real SDK/HTTP seeds). |
+| Lower-tier ledger anchors (`components::gateway::pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements`, `wyrd-testing::server platform_telemetry::tenant_work_reads_back_as_a_safe_platform_trace`, `wyrd-testing::scribe usage::pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage`, `wyrd-testing::oracle mcp::pg_tests::agent_runs_three_table_analytical_query_through_mcp`) | **PASS** — 4/4 passed. |
+
+#### Real Chromium browser, installed CLI & official container image suites
+
+| Command | Selection / Observed Result |
+| --- | --- |
+| `mise run test:board:ui` (`identity_ui_e2e::board_ui_journey`) | **PASS** — 10/10 Chromium cases in `tests/account.integration.test.ts` (all 8 provider-independent Account cases + 51 active personal credentials 50+1 paging + Rust deep-link / ambiguous cookies / foreign origin / workspace switch / sign-out). |
+| `mise run test:identity:ui` | **PASS** — 4/4 suites: `onboarding_ui_journey` (11/11), `production_ui_journey` (4/4), `usage_ui_journey` (1/1), `WYRD_UI_BOARD_SUITE=providers board_ui_journey` (2/2 provider Account cases). |
+| `mise run test:local-dev:journey` | **PASS** — 7/7 `wyrd-cli::cli pg_tests` (including `wyrd init` without Node, rejected unembedded upgrade preserving prior working install, MCP host discovery `init_selected_mcp_host_reads`) + Python/Rust/TS saved-config local-dev journeys (11 passed; `test_standalone_examples_use_saved_local_setup` skipped in 0.01s due to env gate). |
+| `bash -n` on `scripts/build.sh`, `docker/official/extras/entrypoint.sh`, `scripts/server/{startup-common,test-startup-dev,test-startup-prod,test-startup-identity}.sh`, `scripts/postgres/dev-server.sh`, `scripts/checks/verify-spa-rebuild.sh` | **PASS** |
+| `mise exec -- scripts/build.sh image debian wyrd:003b-verify` (executes `bundle` + Debian image build) | **PASS** — `release/` contains only `wyrd-server` (566,478,136 bytes; no `release/ui/`), `wyrd-server 0.4.2`, `Embedded SPA assets verified.`, immutable Debian image ID `sha256:b8bc236ecfa30717c108726dae3bcc5e9a4ea841931f3d690c1140465e81c29c` (`org.opencontainers.image.revision=2c090fced6a6d25ff7a3da063a720df83ddef85a+dirty`). |
+| Invalid `WYRD_STARTUP_IMAGE_ID=not-a-sha mise run test:server:startup:dev` | **PASS (fail-closed control)** — exited non-zero immediately without building or falling back. |
+| `WYRD_STARTUP_IMAGE_ID=sha256:b8bc236ecfa30717c108726dae3bcc5e9a4ea841931f3d690c1140465e81c29c mise run test:server:startup` | **PASS** — verified absence of `node`/`nginx`, `wyrd-server check-spa`, fail-closed plaintext `0.0.0.0:8080` refusal without `WYRD_SERVER_TLS_DIR`, native Rust TLS dev lane (embedded SPA, platform routes, bounded stop & restart) and prod lane (4/4: `migration_refusal_and_retry`, `startup_image_journey:write` over HTTPS + derived ALPN HTTP/2 gRPC, `startup_image_journey:ui_prod`, `startup_image_journey:verify`). |
+| `WYRD_STARTUP_IMAGE_ID=sha256:b8bc236ecfa30717c108726dae3bcc5e9a4ea841931f3d690c1140465e81c29c mise run test:identity:ui:container` | **PASS** — `production_ui_container_journey` (1/1) over native HTTPS with real Keycloak SSO, test-only `node:26.2.0-trixie-slim` forwarder container, issuer checks before & after container restart, persisted session, fresh login, foreign-origin refusal, logout; caller-owned image ID verified intact after all runs. |
+
+### Limitations & host constraints
+
+- **Rocky Linux 9 image runtime:** This host runs Ubuntu x86_64 (glibc 2.39). Per `architecture/operations/deployment-and-release.md` and `scripts/build.sh`, the Rocky 9 image requires a bundle compiled on Rocky Linux 9 (`rockylinux:9` / glibc 2.34); `docker/official/rocky/Dockerfile` has been updated identically to `debian/Dockerfile` and verified structurally, while Rocky 9 image execution runs in release CI on the Rocky 9 build host.
+- **TASK-004 readiness confirmed:** `TASK-004` references resolve directly to `spa/generated/contracts.ts`, `spa/lib/{http,session,query,queries,problems}.ts`, `spa/components/ui/core.tsx`, `wyrd-ui/tests/support/{browser,recorder}.ts`, and `crates/wyrd/wyrd-server/tests/integration/identity_ui_e2e.rs::run_ui_vitest` with zero dependency on deleted SSR/BFF/package artifacts.

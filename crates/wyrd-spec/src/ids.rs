@@ -538,8 +538,17 @@ fn validate_identifier(value: &str) -> Result<(), IdError> {
     }
 }
 
+/// Minimum character length of a [`TenantSlug`], shared with generated browser validation.
+pub const TENANT_SLUG_MIN_LEN: usize = 1;
+
+/// Maximum character length of a [`TenantSlug`], shared with generated browser validation.
+pub const TENANT_SLUG_MAX_LEN: usize = 63;
+
+/// Anchored regular expression grammar of [`TenantSlug`], shared with generated browser validation.
+pub const TENANT_SLUG_PATTERN: &str = "^[a-z0-9][a-z0-9_-]{0,62}$";
+
 fn validate_tenant_slug(value: &str) -> Result<(), IdError> {
-    if value.is_empty() || value.len() > 63 {
+    if !(TENANT_SLUG_MIN_LEN..=TENANT_SLUG_MAX_LEN).contains(&value.len()) {
         return Err(IdError::InvalidTenantSlug);
     }
     let mut chars = value.chars();
@@ -669,6 +678,40 @@ mod tests {
         }
         for invalid in ["", "a b", "a\nb", &"g".repeat(257)] {
             assert!(GroupId::new(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    /// Tenant slugs accept 1..=63 lowercase ASCII alphanumeric, underscore, or
+    /// hyphen characters starting with an alphanumeric character and match the
+    /// exported declarative constants.
+    ///
+    /// # Panics
+    /// Panics when `TenantSlug` validation diverges from the declarative bounds.
+    #[test]
+    fn tenant_slug_grammar_matches_declarative_constants() {
+        assert_eq!(TENANT_SLUG_MIN_LEN, 1);
+        assert_eq!(TENANT_SLUG_MAX_LEN, 63);
+        assert_eq!(TENANT_SLUG_PATTERN, "^[a-z0-9][a-z0-9_-]{0,62}$");
+        for valid in [
+            "a",
+            "0",
+            "acme",
+            "team_1-a",
+            &"a".repeat(TENANT_SLUG_MAX_LEN),
+        ] {
+            TenantSlug::new(valid).expect(valid);
+        }
+        for invalid in [
+            "",
+            "Acme",
+            "-acme",
+            "_acme",
+            "acme!",
+            "a/b",
+            "a b",
+            &"a".repeat(TENANT_SLUG_MAX_LEN + 1),
+        ] {
+            assert!(TenantSlug::new(invalid).is_err(), "{invalid}");
         }
     }
 

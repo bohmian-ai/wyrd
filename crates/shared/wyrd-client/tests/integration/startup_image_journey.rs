@@ -1,11 +1,11 @@
 //! Public Rust SDK half of the `test:server:startup:prod` image journey.
 //!
 //! `scripts/server/test-startup-prod.sh` starts the official application image and
-//! runs these two ignored tests against it through nginx: `write` before a
+//! runs these two ignored tests directly against Rust: `write` before a
 //! container restart and `verify` after it. Each client is configured only by
-//! `WYRD_SERVER_URL` and `WYRD_API_KEY`, so gRPC must reach nginx's public
-//! port `50051` through the address derived from the server URL. The tests
-//! share the Card uid and table name through `WYRD_STARTUP_STATE_DIR`.
+//! `WYRD_SERVER_URL` and `WYRD_API_KEY`, so gRPC must reach `wyrd-server`'s
+//! public port `50051` through the address derived from the server URL. The
+//! tests share the Card uid and table name through `WYRD_STARTUP_STATE_DIR`.
 //!
 //! `scripts/server/test-kind-autoscale.sh` runs the three `kind_*` phases the
 //! same way against port-forwarded pods: `kind_seed` and `kind_append` on the
@@ -161,8 +161,12 @@ async fn read_ids(
 async fn startup_image_write() {
     let client = env_client();
     let server_url = client.server_url().to_owned();
-    assert!(server_url.starts_with("http://127.0.0.1:"));
-    let derived = "http://127.0.0.1:50051";
+    let derived = if server_url.starts_with("https://127.0.0.1:") {
+        server_url.clone()
+    } else {
+        assert!(server_url.starts_with("http://127.0.0.1:"));
+        "http://127.0.0.1:50051".to_owned()
+    };
     assert_eq!(client.grpc_url(), derived, "gRPC derives from server_url");
 
     let dir = state_dir();
@@ -171,7 +175,7 @@ async fn startup_image_write() {
         .expect("handle connects")
         .declare_from_path(std::path::Path::new(CARD))
         .await
-        .expect("register a Card with a local artifact through nginx");
+        .expect("register a Card with a local artifact");
     let card_uid = receipt.root.uid.expect("registered root carries its uid");
 
     let fqn = format!("bifrost.datasets.startup_{}", uuid::Uuid::now_v7().simple());
@@ -207,7 +211,7 @@ async fn startup_image_write() {
     let overridden = WyrdClient::with_config(ClientConfig::from_global_with_overrides(
         &GlobalConfig::default(),
         Some(&server_url),
-        Some(derived),
+        Some(&derived),
     ))
     .expect("client with explicit gRPC override");
     let explicit = Bifrost::connect_with(

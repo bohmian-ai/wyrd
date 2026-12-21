@@ -48,11 +48,28 @@ DOCS = re.compile(
     r"^(docs/|openapi\.yaml|crates/wyrd-spec/(src|examples)/|examples/"
     r"|(crates|sdks)/.+/src/.+\.rs$)"
 )
-# UI also covers the generated token targets so the token drift check fires on a
-# hand-edit to any of them. The UI is bundled beside the server binary, not
-# compiled into it, so it does not select the server's Rust closure.
+# UI covers the SPA application, brand tokens, tests, and generated token targets.
+# Shipped SPA inputs are compiled into wyrd-server at build time, so they also
+# select browser journeys and server packaging.
 UI = re.compile(
-    r"^(crates/wyrd/wyrd-server/wyrd-ui/|docs/src/styles/wyrd-tokens\.css)"
+    r"^(crates/wyrd/wyrd-server/wyrd-ui/|docs/src/styles/wyrd-tokens\.css$)"
+)
+UI_SHIPPED = re.compile(
+    r"^crates/wyrd/wyrd-server/wyrd-ui/"
+    r"(spa/|brand/|package\.json$|pnpm-lock\.yaml$|vite\.config\.ts$|tsconfig\.json$)"
+)
+UI_GENERATED_CONTRACTS = re.compile(
+    r"^crates/wyrd/wyrd-server/wyrd-ui/spa/generated/contracts\.ts$"
+)
+UI_TOKENS = re.compile(
+    r"^(crates/wyrd/wyrd-server/wyrd-ui/brand/|docs/src/styles/wyrd-tokens\.css$)"
+)
+CODEGEN_SCRIPTS = re.compile(r"^scripts/(gen_ts_types|test_gen_ts_types)\.py$")
+BUNDLE_SCRIPTS = re.compile(r"^scripts/build\.sh$")
+IMAGE_INPUTS = re.compile(
+    r"^(docker/official/"
+    r"|scripts/server/(startup-common|test-startup-(dev|prod|identity))\.sh$"
+    r"|\.dockerignore$)"
 )
 # A docs example (examples/<guide>/) is run by every SDK's journeys, so its
 # Card files select both language lanes as well as its program.
@@ -213,6 +230,8 @@ def ci_jobs(sel, outputs, root):
         lanes = ["check", "check:deps", *lanes]
     if sel.flags.get("identity"):
         lanes.append("test:identity:journey")
+        # test:identity:journey runs test:identity:ui:suite, so avoid running it twice.
+        lanes = [lane for lane in lanes if lane != "test:identity:ui"]
     if sel.flags.get("storage"):
         lanes.append("test:storage:matrix")
     groups = []
@@ -356,6 +375,9 @@ def select(paths, root):
             or UNVERIFIED.match(path)
             or DOCS.match(path)
             or UI.match(path)
+            or CODEGEN_SCRIPTS.match(path)
+            or BUNDLE_SCRIPTS.match(path)
+            or IMAGE_INPUTS.match(path)
             or PYTHON.match(path)
             or TYPESCRIPT.match(path)
             or STORAGE.match(path)
@@ -369,6 +391,28 @@ def select(paths, root):
             sel.flag("docs", f"docs input {path}")
         if UI.match(path):
             sel.flag("ui", f"UI input {path}")
+            sel.lane("test:board:ui", f"browser board suite covers {path}")
+            sel.lane("test:identity:ui", f"browser identity suite covers {path}")
+        if UI_SHIPPED.match(path):
+            sel.flag("package_server", f"embedded SPA input {path}")
+        if UI_GENERATED_CONTRACTS.match(path) or UI_TOKENS.match(path):
+            sel.lane("codegen:check", f"generated UI contract/token input {path}")
+        if CODEGEN_SCRIPTS.match(path):
+            sel.lane("codegen:check", f"contract generator input {path}")
+            sel.flag("docs", f"contract generator input {path}")
+            sel.flag("typescript", f"contract generator input {path}")
+            sel.lane("ts:napi:check", f"contract generator input {path}")
+            sel.lane("ts:test:integration", f"contract generator input {path}")
+            sel.flag("ui", f"contract generator input {path}")
+            sel.lane("test:board:ui", f"contract generator input {path}")
+            sel.lane("test:identity:ui", f"contract generator input {path}")
+            sel.flag("package_server", f"contract generator input {path}")
+        if BUNDLE_SCRIPTS.match(path):
+            sel.lane("test:wyrd", f"server bundle script {path}")
+            sel.lane("test:local-dev:journey", f"server bundle script {path}")
+            sel.flag("package_server", f"server bundle script {path}")
+        if IMAGE_INPUTS.match(path):
+            sel.flag("package_server", f"image/startup input {path}")
         if STORAGE.match(path):
             sel.flag("storage", f"storage environment input {path}")
         if IDENTITY.match(path):
@@ -415,12 +459,17 @@ def select(paths, root):
             else f"TypeScript input {typescript[0]}"
         )
         sel.flag("typescript", why)
-        sel.flag("ui", why)
         sel.lane("ts:napi:check", why)
         sel.lane("ts:test:integration", why)
         sel.flag("identity", why)
     if hits := sorted(shipped & CODEGEN_PACKAGES) or typescript:
         sel.lane("codegen:check", f"generated contracts derive from {hits[0]}")
+    if "wyrd-spec" in shipped:
+        sel.flag("ui", "SPA browser contracts derive from wyrd-spec")
+        sel.lane("test:board:ui", "SPA browser contracts derive from wyrd-spec")
+        sel.lane("test:identity:ui", "SPA browser contracts derive from wyrd-spec")
+    if "wyrd-cli" in affected:
+        sel.lane("test:local-dev:journey", "wyrd-cli owns local-dev and installer flows")
     if hits := sorted(affected.keys() & BIFROST_JOURNEY):
         sel.lane("test:bifrost:gate", f"Bifrost journeys exercise {hits[0]}")
     if hits := sorted(affected.keys() & GATEWAY_JOURNEY):

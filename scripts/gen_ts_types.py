@@ -1,12 +1,12 @@
-"""Generate the TypeScript SDK's wire-contract types from `wyrd-spec`.
+"""Generate the TypeScript SDK and browser SPA wire contracts from `wyrd-spec`.
 
-The Rust `wyrd-spec` types are the single source. `mise run codegen:regen`
-pipes the transient contract bundle printed by
+The Rust `wyrd-spec` types and `gen_schemas.rs` registrations are the single
+source. `mise run codegen:regen` pipes the transient contract bundle printed by
 `cargo run -p wyrd-spec --example gen_schemas --features server -- contracts`
-into this script, which keeps the Card envelopes the SDK types
-(`SUPPORTED_KINDS`), the wire roots the SDK exposes (`WIRE_ROOTS`), and every
-definition those reach, and writes one TypeScript module. It is a generated
-output: `mise run codegen:check` regenerates it and fails on drift.
+into this script, which derives each audience's (`sdk` and `spa`) roots,
+direction rules, and typed Card kinds from the bundle metadata and writes both
+TypeScript modules in one invocation using byte-compared writes so unchanged
+outputs keep their mtimes.
 
 Schemas are lowered to a small intermediate form first. Inline object schemas
 (tagged-union variants, nested properties) are hoisted into named types, and
@@ -25,250 +25,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TS_OUT = ROOT / "sdks/wyrd-sdk-ts/wyrd/src/card-types.ts"
+SPA_OUT = ROOT / "crates/wyrd/wyrd-server/wyrd-ui/spa/generated/contracts.ts"
 
-# Card kinds whose envelopes are typed; every other kind stays untyped until
-# it is implemented and tested.
-SUPPORTED_KINDS = [
-    "Data",
-    "Model",
-    "Artifact",
-    "Experiment",
-    "Prompt",
-    "Agent",
-    "Mcp",
-    "Service",
-    "Audit",
-    "Verifier",
-    "Trigger",
-    "Operator",
-    "Repository",
-]
-
-# Bundle roots, by Rust type name, whose wire contracts the SDK exposes. Each
-# is emitted under its schema name with everything it reaches; `src/index.ts`
-# re-exports them under their public SDK names.
-WIRE_ROOTS = [
-    # Registry.
-    "ArtifactInventoryResponse",
-    "CardDeclarationOutcome",
-    "CardSummary",
-    "ListCardsRequest",
-    "ListCardsResponse",
-    "CardInventoryResponse",
-    "CardLookupRequest",
-    "CardLookupResponse",
-    "RelatedCardsRequest",
-    "RelatedCardsResponse",
-    "ListRepositoriesRequest",
-    "ListRepositoriesResponse",
-    "DeclarationReceipt",
-    # Bifrost.
-    "AlterTableRequest",
-    "BifrostQueryRequest",
-    "BifrostTableDescription",
-    "CancelRunningQueryResponse",
-    "ListTablesQuery",
-    "QueryProfileHistoryEntry",
-    "QueryTerminalFrame",
-    "RunningQuerySummary",
-    "SpanRecord",
-    # Authentication and principals.
-    "CreateServicePrincipalRequest",
-    "CreateServicePrincipalResponse",
-    "CredentialListQuery",
-    "CredentialListResponse",
-    "CurrentUserProfile",
-    "IssuedCredential",
-    "PrincipalChoicePage",
-    "PrincipalChoiceQuery",
-    "PrincipalPage",
-    "PrincipalQuery",
-    "RevokePrincipalRequest",
-    # Scoped access administration.
-    "AccessCounts",
-    "AccessQuery",
-    "AccessSummary",
-    "CreateGroupRequest",
-    "CreateRoleBindingRequest",
-    "GroupList",
-    "PutRoleRequest",
-    "RoleBindingList",
-    "RoleBindingQuery",
-    "RoleList",
-    "RoleQuery",
-    "TokenAudience",
-    # Gateway.
-    "GatewayCapturePolicy",
-    "GatewayCapturePolicyWrite",
-    "GatewayControlsView",
-    "GatewayDeploymentsView",
-    "GatewayFallbackPolicy",
-    "GatewayGovernancePatch",
-    "GatewayGovernancePolicy",
-    "GatewayModelPricing",
-    "GatewayOverviewView",
-    "GatewayPriceRetired",
-    "GatewayPriceRetirement",
-    "GatewayPriceVersionWrite",
-    "GatewayPricingView",
-    "GatewayStatusView",
-    "GatewayViewQuery",
-    "ProviderCredentialInventory",
-    "ProviderCredentialView",
-    "ProviderDeployment",
-    # Verification and Operator connections.
-    "CancelExecutionResponse",
-    "CreateOperatorConnectionRequest",
-    "DownloadInitResponse",
-    "ExecutionPageQuery",
-    "InvocationPage",
-    "Publication",
-    "PublicationPage",
-    "PublicationSelector",
-    "OperatorConnectionView",
-    "GithubConnectResponse",
-    "GithubConnectionView",
-    "GithubPullRequestReviewRequest",
-    "GithubPullRequestReviewResponse",
-    "UsageQuery",
-    "UsageReport",
-    "TenantPolicyDocument",
-    "TenantPolicyRevision",
-    "PutTenantResourcesRequest",
-    "TenantResourcesRevision",
-    "UsagePricingDocument",
-    "UsagePricingRevision",
-    "UpdateOperatorConnectionRequest",
-    "ExecutionPlan",
-    "VerificationDetails",
-    "VerificationExecutionState",
-    "VerificationResult",
-    "PublishEvidenceResponse",
-    "ApprovalDecision",
-    "ApprovalReceipt",
-    # Experiment tracking.
-    "ExperimentSource",
-    "MetricHistoryQuery",
-    "MetricPoint",
-    "RunArtifact",
-    "RunArtifactsQuery",
-    "RunFile",
-    "RunFilesQuery",
-    "CardFilePreviewRequest",
-    "CardFilePreview",
-    "RunQuery",
-    "RunRecord",
-    "RunSummary",
-    # Browser RUM.
-    "RumApplication",
-    "RumApplicationList",
-    "RumApplicationPage",
-    "RumExplorer",
-    "RumExplorerQuery",
-    "RumApplicationWrite",
-    "RumBatch",
-    "RumBatchReceipt",
-    "RumErrorDetail",
-    "RumErrorGroupList",
-    "RumErrorOccurrenceList",
-    "RumPageQuery",
-    "RumPerformance",
-    "RumRange",
-    "RumSessionList",
-    "RumSessionTimeline",
-    "RumSourceArtifact",
-    "RumSourceArtifactIdentity",
-    "RumSourceArtifactList",
-    # Saved analytics.
-    "AnalyticsAsset",
-    "AnalyticsAssetList",
-    "AnalyticsAssetQuery",
-    "AnalyticsAssetSummary",
-    "AnalyticsExecution",
-    "AnalyticsHome",
-    "AssetAccessList",
-    "AssetPageQuery",
-    "AssetReferenceList",
-    "AssetRevisionList",
-    "CopyAnalyticsAssetRequest",
-    "CreateAnalyticsAssetRequest",
-    "DashboardExecution",
-    "ExecuteAnalyticsRequest",
-    "ExecuteDashboardDefinitionRequest",
-    "ExecuteDashboardRequest",
-    "GrantAssetAccessRequest",
-    "ListAnalyticsAssetsQuery",
-    "ListAssetAccessQuery",
-    "SelectAnalyticsHomeRequest",
-    "SetMaintainerRequest",
-    "UpdateAnalyticsAssetRequest",
-    # Code review findings.
-    "ReviewInspection",
-    "CodeReviewReport",
-    "FindingTarget",
-    "FindingAssessment",
-    "FindingFeedbackQuery",
-    "SaveFindingFeedbackRequest",
-    "FindingFeedback",
-    "FindingFeedbackPage",
-]
-
-# Wire roots the SDK sends. Every definition reachable from one of these or
-# from the Card envelope keeps input optionality; every other definition is
-# only read from a response, so a field the server always serializes is required.
-REQUEST_ROOTS = {
-    "AccessQuery",
-    "BifrostQueryRequest",
-    "CardFilePreviewRequest",
-    "CardLookupRequest",
-    "CreateOperatorConnectionRequest",
-    "CreateServicePrincipalRequest",
-    "CredentialListQuery",
-    "ExecutionPageQuery",
-    "FindingFeedbackQuery",
-    "GatewayCapturePolicyWrite",
-    "GatewayFallbackPolicy",
-    "GatewayGovernancePolicy",
-    "ListCardsRequest",
-    "ListRepositoriesRequest",
-    "MetricHistoryQuery",
-    "PrincipalQuery",
-    "RelatedCardsRequest",
-    "ProviderDeployment",
-    "PublicationSelector",
-    "RevokePrincipalRequest",
-    "RoleQuery",
-    "RunArtifactsQuery",
-    "RunFilesQuery",
-    "RunQuery",
-    "SaveFindingFeedbackRequest",
-    "UpdateOperatorConnectionRequest",
-    "UsageQuery",
-}
-
-# Request roots that reach definitions a response also returns, such as
-# `AlterTableRequest` reaching the `FieldSpec` a `BifrostTableDescription`
-# returns. A definition only these roots reach keeps input optionality. A shared
-# one whose modes differ keeps its output-mode node and gains an input-mode
-# `<Name>Input` copy that the request side references, so a defaulted request
-# field stays optional without loosening the response.
-SPLIT_REQUEST_ROOTS = {
-    "AlterTableRequest",
-    "AssetPageQuery",
-    "CopyAnalyticsAssetRequest",
-    "CreateAnalyticsAssetRequest",
-    "ExecuteAnalyticsRequest",
-    "ExecuteDashboardDefinitionRequest",
-    "ExecuteDashboardRequest",
-    "GrantAssetAccessRequest",
-    "ListAnalyticsAssetsQuery",
-    "ListAssetAccessQuery",
-    "PutTenantResourcesRequest",
-    "SetMaintainerRequest",
-    "TenantPolicyDocument",
-    "UpdateAnalyticsAssetRequest",
-    "UsagePricingDocument",
-}
+VALID_AUDIENCES = {"sdk", "spa", "both", "schema_only"}
+VALID_DIRECTIONS = {"input", "output", "split_input"}
 
 # Property extension carrying the schema of the value an omitted-when-`None`
 # field holds whenever it is serialized (`wyrd_spec::schema::skipped_option`).
@@ -435,7 +195,12 @@ class Lowering:
         """
         if "$ref" not in schema or "properties" not in schema:
             return {}
-        return self.definitions[schema["$ref"].split("/")[-1]]
+        ref_name = schema["$ref"].split("/")[-1]
+        if ref_name not in self.definitions:
+            raise SystemExit(
+                f"{ref_name}: referenced definition is missing from the contract bundle"
+            )
+        return self.definitions[ref_name]
 
     def serialized(self, schema: dict | bool) -> dict | bool:
         """Return a property's schema as lowered in the current mode."""
@@ -587,7 +352,7 @@ class TypeScript:
             f"{indent} */",
         ]
 
-    def render(self, nodes: dict[str, tuple]) -> str:
+    def render(self, nodes: dict[str, tuple], footer: list[str] | None = None) -> str:
         """Render the complete TypeScript module."""
         out = [f"// {HEADER}", "", "/** Any value JSON can carry. */", JSON_VALUE, ""]
         for name in sorted(nodes):
@@ -603,6 +368,8 @@ class TypeScript:
                     out.append(f"  readonly {key}{optional}: {self.expr(expr)};")
                 out.append("}")
             out.append("")
+        if footer:
+            out.extend(footer)
         return "\n".join(out)
 
 
@@ -614,6 +381,10 @@ def reachable(definitions: dict, names: list[str]) -> set[str]:
         name = stack.pop()
         if name in seen:
             continue
+        if name not in definitions:
+            raise SystemExit(
+                f"{name}: referenced definition is missing from the contract bundle"
+            )
         seen.add(name)
         stack.extend(
             ref.split("/")[-1]
@@ -685,95 +456,260 @@ def envelope(
     lowering.nodes[name] = ("object", fields, description)
 
 
-def lower(bundle: dict) -> dict[str, tuple]:
-    """Lower the supported Card envelopes, the wire roots, and everything they reach.
+def audience_selection(bundle: dict, audience: str) -> tuple[list[str], set[str], set[str], bool]:
+    """Derive `(wire_roots, request_roots, split_request_roots, include_card)` from Rust metadata."""
+    if audience not in ("sdk", "spa"):
+        raise SystemExit(f"{audience}: unknown generation audience")
+    roots = bundle.get("roots")
+    root_meta = bundle.get("root_meta")
+    if not isinstance(roots, dict) or not isinstance(root_meta, dict):
+        raise SystemExit("contract bundle is missing `roots` or `root_meta`")
 
-    Each supported kind gets `Registered<Kind>Card` with its typed spec. Every
+    for name in root_meta:
+        if name not in roots:
+            raise SystemExit(f"{name}: root_meta entry has no schema in `roots`")
+    for name in roots:
+        if name not in root_meta:
+            raise SystemExit(f"{name}: root schema is missing `root_meta` metadata")
+
+    wire_roots: list[str] = []
+    request_roots: set[str] = set()
+    split_request_roots: set[str] = set()
+    include_card = False
+    target_to_root: dict[str, str] = {}
+
+    for root in sorted(root_meta):
+        meta = root_meta[root]
+        if not isinstance(meta, dict):
+            raise SystemExit(f"{root}: invalid root_meta entry")
+        root_audience = meta.get("audience")
+        direction = meta.get("direction")
+        if root_audience not in VALID_AUDIENCES:
+            raise SystemExit(f"{root}: invalid audience {root_audience!r}")
+        if direction not in VALID_DIRECTIONS:
+            raise SystemExit(f"{root}: invalid direction {direction!r}")
+        if root_audience not in (audience, "both"):
+            continue
+        def_name = target(roots, root)
+        if def_name in target_to_root:
+            raise SystemExit(
+                f"{def_name}: conflicting audience roots {target_to_root[def_name]!r} and {root!r} map to the same definition"
+            )
+        target_to_root[def_name] = root
+        if root == "Card":
+            include_card = True
+            continue
+        wire_roots.append(root)
+        if direction == "input":
+            request_roots.add(root)
+        elif direction == "split_input":
+            split_request_roots.add(root)
+
+    return wire_roots, request_roots, split_request_roots, include_card
+
+
+def lower(bundle: dict, audience: str = "sdk") -> dict[str, tuple]:
+    """Lower one audience's Card envelopes, wire roots, and reachable definitions.
+
+    Each typed Card kind gets `Registered<Kind>Card` with its typed spec. Every
     other kind gets an envelope whose spec stays a JSON map, grouped as
-    `RegisteredUntypedCard`, so `RegisteredCard` covers every envelope the registry can return while
-    exposing typed specs only for the supported kinds.
+    `RegisteredUntypedCard`, so `RegisteredCard` covers every envelope the
+    registry can return while exposing typed specs only for the registered kinds.
     """
     definitions = bundle["$defs"]
     roots = bundle["roots"]
-    requests = [target(roots, root) for root in sorted(REQUEST_ROOTS)]
-    inputs = reachable(definitions, ["Card", *requests])
+    supported_kinds = bundle.get("typed_card_kinds")
+    if not isinstance(supported_kinds, list) or not all(
+        isinstance(kind, str) for kind in supported_kinds
+    ):
+        raise SystemExit("contract bundle is missing `typed_card_kinds`")
+
+    wire_roots, request_roots, split_request_roots, include_card = audience_selection(
+        bundle, audience
+    )
+    requests = [target(roots, root) for root in sorted(request_roots)]
+    input_seeds = [*requests]
+    response_seeds = [
+        target(roots, root) for root in wire_roots if root not in split_request_roots
+    ]
+    if include_card:
+        input_seeds.insert(0, "Card")
+        response_seeds.insert(0, "Card")
+
+    inputs = reachable(definitions, input_seeds)
     split = reachable(
-        definitions, [target(roots, root) for root in sorted(SPLIT_REQUEST_ROOTS)]
+        definitions, [target(roots, root) for root in sorted(split_request_roots)]
     )
-    responses = reachable(
-        definitions,
-        [
-            "Card",
-            *(
-                target(roots, root)
-                for root in WIRE_ROOTS
-                if root not in SPLIT_REQUEST_ROOTS
-            ),
-        ],
-    )
+    responses = reachable(definitions, response_seeds)
     shared = (split & responses) - inputs
     lowering = Lowering(
         definitions, inputs | (split - responses), mode_sensitive(definitions, shared)
     )
-    schema = definitions["Card"]
-    names = []
-    for kind in SUPPORTED_KINDS:
-        name = f"Registered{kind}Card"
-        spec = ("ref", lowering.require(f"{kind}Spec"))
-        envelope(
-            lowering,
-            schema,
-            name,
-            ("lit", kind),
-            spec,
-            f"Registered `{kind}` Card envelope.",
+
+    if include_card:
+        if "Card" not in definitions or "CardKind" not in definitions:
+            raise SystemExit("Card: missing `Card` or `CardKind` definition in `$defs`")
+        card_kinds = definitions["CardKind"].get("enum")
+        if not isinstance(card_kinds, list):
+            raise SystemExit("CardKind: expected string enum in `$defs`")
+        unknown_kinds = [kind for kind in supported_kinds if kind not in card_kinds]
+        if unknown_kinds:
+            raise SystemExit(
+                f"typed_card_kinds: unknown CardKind entries {unknown_kinds!r}"
+            )
+        schema = definitions["Card"]
+        names = []
+        for kind in supported_kinds:
+            name = f"Registered{kind}Card"
+            spec = ("ref", lowering.require(f"{kind}Spec"))
+            envelope(
+                lowering,
+                schema,
+                name,
+                ("lit", kind),
+                spec,
+                f"Registered `{kind}` Card envelope.",
+            )
+            names.append(("ref", name))
+        deferred = [kind for kind in card_kinds if kind not in supported_kinds]
+        untyped = []
+        for kind in deferred:
+            name = f"Registered{kind}Card"
+            envelope(
+                lowering,
+                schema,
+                name,
+                ("lit", kind),
+                ("map", ("prim", "any")),
+                f"Registered `{kind}` Card envelope; its spec is not typed yet.",
+            )
+            untyped.append(("ref", name))
+        lowering.nodes["RegisteredUntypedCard"] = (
+            "alias",
+            ("union", untyped),
+            "Registered Card envelope of a kind whose spec is not typed yet.",
         )
-        names.append(("ref", name))
-    deferred = [
-        kind for kind in definitions["CardKind"]["enum"] if kind not in SUPPORTED_KINDS
-    ]
-    # One envelope per deferred kind keeps every `kind` a single literal, so
-    # `card["kind"] == "Data"` narrows the `RegisteredCard` union in checkers
-    # that only discriminate on single-literal tags.
-    untyped = []
-    for kind in deferred:
-        name = f"Registered{kind}Card"
-        envelope(
-            lowering,
-            schema,
-            name,
-            ("lit", kind),
-            ("map", ("prim", "any")),
-            f"Registered `{kind}` Card envelope; its spec is not typed yet.",
+        names.append(("ref", "RegisteredUntypedCard"))
+        lowering.nodes["TypedCardKind"] = (
+            "alias",
+            ("union", [("lit", kind) for kind in supported_kinds]),
+            "Card kinds whose `spec` and `status` `cards.get` types.",
         )
-        untyped.append(("ref", name))
-    lowering.nodes["RegisteredUntypedCard"] = (
-        "alias",
-        ("union", untyped),
-        "Registered Card envelope of a kind whose spec is not typed yet.",
-    )
-    names.append(("ref", "RegisteredUntypedCard"))
-    lowering.nodes["TypedCardKind"] = (
-        "alias",
-        ("union", [("lit", kind) for kind in SUPPORTED_KINDS]),
-        "Card kinds whose `spec` and `status` `cards.get` types.",
-    )
-    lowering.nodes["RegisteredCard"] = (
-        "alias",
-        ("union", names),
-        "One registered Card envelope as `cards.get` returns it, discriminated by `kind`.",
-    )
-    for root in WIRE_ROOTS:
+        lowering.nodes["RegisteredCard"] = (
+            "alias",
+            ("union", names),
+            "One registered Card envelope as `cards.get` returns it, discriminated by `kind`.",
+        )
+
+    for root in wire_roots:
         lowering.require(target(roots, root))
     lowering.drain()
     return lowering.nodes
 
 
+def render_spa_constants(bundle: dict) -> list[str]:
+    """Render browser-safe error codes, problem examples, and tenant-slug constants."""
+    error_codes = bundle.get("error_codes")
+    if not isinstance(error_codes, list) or not error_codes or not all(
+        isinstance(code, str) for code in error_codes
+    ):
+        raise SystemExit("error_codes: missing or invalid generated error code catalog")
+    code_set = set(error_codes)
+
+    problem_examples = bundle.get("problem_examples")
+    if not isinstance(problem_examples, dict) or not problem_examples:
+        raise SystemExit("problem_examples: missing generated safe problem examples")
+    required_problem_fields = {"type", "title", "status", "detail", "code", "details", "remediation"}
+    for key, value in sorted(problem_examples.items()):
+        if not isinstance(value, dict):
+            raise SystemExit(f"problem_examples.{key}: expected object")
+        missing = required_problem_fields - value.keys()
+        if missing:
+            raise SystemExit(
+                f"problem_examples.{key}: missing WyrdProblem fields {sorted(missing)!r}"
+            )
+        if value["code"] not in code_set:
+            raise SystemExit(
+                f"problem_examples.{key}: code {value['code']!r} is absent from WyrdError catalog"
+            )
+
+    tenant_slug = bundle.get("tenant_slug")
+    if not isinstance(tenant_slug, dict):
+        raise SystemExit("tenant_slug: missing generated tenant slug grammar metadata")
+    min_len = tenant_slug.get("min_len")
+    max_len = tenant_slug.get("max_len")
+    pattern = tenant_slug.get("pattern")
+    if (
+        not isinstance(min_len, int)
+        or not isinstance(max_len, int)
+        or not isinstance(pattern, str)
+        or not pattern
+    ):
+        raise SystemExit("tenant_slug: invalid generated tenant slug grammar metadata")
+
+    variants = "\n".join(f'  | {json.dumps(code)}' for code in sorted(code_set))
+    examples_json = json.dumps(problem_examples, indent=2, sort_keys=True)
+    return [
+        "/** Stable Wyrd error code from the derive-backed catalog. */",
+        f"export type WyrdErrorCode =\n{variants};",
+        "",
+        "/** Canonical safe problem examples generated from `wyrd_spec::error::WyrdError`. */",
+        f"export const PROBLEM_EXAMPLES = {examples_json} as const satisfies Readonly<Record<string, WyrdProblem & {{ readonly code: WyrdErrorCode }}>>;",
+        "",
+        "/** Named fallback problem example keys generated from Rust. */",
+        "export type ProblemKind = keyof typeof PROBLEM_EXAMPLES;",
+        "",
+        "/** Minimum character length of a canonical `TenantSlug`. */",
+        f"export const TENANT_SLUG_MIN_LEN = {min_len} as const;",
+        "",
+        "/** Maximum character length of a canonical `TenantSlug`. */",
+        f"export const TENANT_SLUG_MAX_LEN = {max_len} as const;",
+        "",
+        "/** Anchored regular expression source of a canonical `TenantSlug`. */",
+        f"export const TENANT_SLUG_PATTERN_SOURCE = {json.dumps(pattern)} as const;",
+        "",
+    ]
+
+
+def render_sdk(bundle: dict) -> tuple[str, int]:
+    """Lower and render the TypeScript SDK wire contract module."""
+    nodes = lower(bundle, audience="sdk")
+    return TypeScript().render(nodes), len(nodes)
+
+
+def render_spa(bundle: dict) -> tuple[str, int]:
+    """Lower and render the browser SPA wire contract module."""
+    nodes = lower(bundle, audience="spa")
+    if "WyrdProblem" not in nodes:
+        raise SystemExit("WyrdProblem: required SPA contract root is missing")
+    return TypeScript().render(nodes, footer=render_spa_constants(bundle)), len(nodes)
+
+
+def write_if_changed(path: Path, content: str) -> bool:
+    """Write `content` to `path` only if its UTF-8 bytes differ; return whether written."""
+    encoded = content.encode("utf-8")
+    if path.exists() and path.read_bytes() == encoded:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(encoded)
+    return True
+
+
 def main() -> None:
-    """Write the generated TypeScript module from the bundle on stdin."""
-    nodes = lower(json.load(sys.stdin))
-    TS_OUT.write_text(TypeScript().render(nodes), encoding="utf-8")
-    print(f"Wrote {len(nodes)} wire types to {TS_OUT}", file=sys.stderr)
+    """Write both generated TypeScript modules from the bundle on stdin."""
+    bundle = json.load(sys.stdin)
+    sdk_text, sdk_count = render_sdk(bundle)
+    spa_text, spa_count = render_spa(bundle)
+    sdk_written = write_if_changed(TS_OUT, sdk_text)
+    spa_written = write_if_changed(SPA_OUT, spa_text)
+    print(
+        f"SDK: {sdk_count} wire types ({'wrote' if sdk_written else 'unchanged'} {TS_OUT})",
+        file=sys.stderr,
+    )
+    print(
+        f"SPA: {spa_count} wire types ({'wrote' if spa_written else 'unchanged'} {SPA_OUT})",
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":

@@ -4,10 +4,10 @@ import { createRoot } from 'react-dom/client';
 import { expect, test, vi } from 'vitest';
 import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
-import { PasswordInput } from '~/components/settings/controls';
-import { Field, Input } from '~/components/ui/core';
-import { credentialsQueryOptions, profileQueryOptions, queryKeys } from './lib/queries';
-import { SessionController } from './lib/session';
+import { PasswordInput } from '@spa/components/settings/controls';
+import { Field, Input } from '@spa/components/ui/core';
+import { credentialsQueryOptions, profileQueryOptions, queryKeys } from '@spa/lib/queries';
+import { SessionController } from '@spa/lib/session';
 import { createSpaRouter } from './router';
 
 function render(node: React.ReactNode) {
@@ -126,11 +126,9 @@ test('AccountPage 403 refusal on a populated credentials query evicts ONLY that 
             principal_id: principalId,
             principal_kind: 'user',
             username: 'alice',
-            display_name: 'Alice',
-            email: 'alice@wyrd.test',
-            authentication: 'password',
-            credential: null,
+            credential: 'password',
             permissions: ['cards:read'],
+            expires_at: '2027-01-01T00:00:00Z',
           },
         ],
       });
@@ -145,11 +143,9 @@ test('AccountPage 403 refusal on a populated credentials query evicts ONLY that 
             principal_id: principalId,
             principal_kind: 'user',
             username: 'alice',
-            display_name: 'Alice',
-            email: 'alice@wyrd.test',
-            authentication: 'password',
-            credential: null,
+            credential: 'password',
             permissions: ['cards:read'],
+            expires_at: '2027-01-01T00:00:00Z',
           },
         ],
       });
@@ -214,7 +210,7 @@ test('AccountPage 403 refusal on a populated credentials query evicts ONLY that 
   vi.stubGlobal('fetch', fetchMock);
   const history = createMemoryHistory({ initialEntries: [`/t/${tenant}/settings/account`] });
   const router = createSpaRouter(controller);
-  router.update({ history });
+  router.update({ history, context: router.options.context });
   const view = render(
     <QueryClientProvider client={controller.queryClient}>
       <RouterProvider router={router} />

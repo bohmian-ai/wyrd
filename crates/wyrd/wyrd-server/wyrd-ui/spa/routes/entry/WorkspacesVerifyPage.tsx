@@ -1,14 +1,15 @@
 /** Verify a workspace discovery proof (`/workspaces/verify`). */
 import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { verifyWorkspaceDiscovery, type DiscoveryPage, type DiscoveryWorkspace } from '$lib/onboarding';
-import { EntryLink, Links, NOTE, Proof } from '~/components/onboarding';
-import { Button, ProblemNotice } from '~/components/ui/core';
-import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { discoveryPageQueryOptions } from '../../lib/queries';
+import type { DiscoveredWorkspace, DiscoveryPage } from '@spa/generated/contracts';
+import { verifyWorkspaceDiscovery } from '@spa/lib/onboarding';
+import { EntryLink, Links, NOTE, Proof } from '@spa/components/onboarding';
+import { Button, ProblemNotice } from '@spa/components/ui/core';
+import { SpaHttpError, type ShownProblem } from '@spa/lib/problems';
+import { discoveryPageQueryOptions } from '@spa/lib/queries';
 
 export default function WorkspacesVerifyPage() {
-  const [shown, setShown] = useState<DiscoveryWorkspace[]>([]);
+  const [shown, setShown] = useState<DiscoveredWorkspace[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [requestedCursor, setRequestedCursor] = useState<string | null>(null);
   const [takenCursors, setTakenCursors] = useState<Set<string>>(() => new Set());
@@ -23,7 +24,7 @@ export default function WorkspacesVerifyPage() {
       const seen = new Set(before.map((item) => item.tenant));
       return [...before, ...page.workspaces.filter((item) => !seen.has(item.tenant))];
     });
-    setCursor(page.nextCursor);
+    setCursor(page.next_cursor ?? null);
     if (completedCursor) {
       setTakenCursors((prev) => new Set(prev).add(completedCursor));
     }

@@ -1,18 +1,13 @@
-//! Experiment workspace end-to-end UI journey host.
+//! Experiment workspace end-to-end journey host.
 //!
 //! Starts a real bound [`WyrdTestServer`] backed by real Postgres, Bifrost, and
 //! object storage, seeds two isolated workspaces (`exp-alpha` and `exp-beta`)
 //! through the real public Rust SDK ([`Cards`], [`Experiments`], [`WyrdClient`]),
-//! flushes Bifrost so analytical reads are complete, and launches the Vitest /
-//! Playwright real-browser journey `app/lib/experiment.integration.test.ts` with
-//! `WYRD_UI_INTEGRATION=1`.
-//!
-//! Ignored by default so fast lanes without a built UI skip it visibly; run
-//! with `WYRD_UI_INTEGRATION=1` and `--ignored` against a built UI.
+//! flushes Bifrost so analytical reads are complete, and verifies multipage
+//! Run and file reads, previews, native Bifrost tables, and authorization
+//! boundaries directly against the server. TASK-006 restores Chromium execution
+//! through the shared launcher (`tests/experiment.integration.test.ts`).
 
-use std::net::TcpListener;
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,23 +55,6 @@ const README_TEXT: &str = "Experiment trial-alpha notes\nLine 2: verified real s
 
 /// Unsupported binary bytes for limitation display and byte-exact download.
 const UNSUPPORTED_BINARY: &[u8] = &[0x00, 0x9f, 0x92, 0x96, 0xde, 0xad, 0xbe, 0xef];
-
-/// An unused loopback port.
-///
-/// # Panics
-/// Panics when no loopback port can be bound.
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("loopback port binds")
-        .local_addr()
-        .expect("bound port has an address")
-        .port()
-}
-
-/// The React UI package directory.
-fn ui_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("wyrd-ui")
-}
 
 /// Build an authenticated public [`WyrdClient`] pointed at `server`'s HTTP and
 /// gRPC listeners using `api_key`.
@@ -762,20 +740,16 @@ async fn seed_tenant_b(srv: &WyrdTestServer) -> (DataTenantId, Value) {
     (tenant, fixture)
 }
 
-/// The Experiment workspace UI journey: boots a real bound [`WyrdTestServer`]
-/// with Postgres, Bifrost, and storage, seeds two tenants through the real
-/// public Rust SDK, and drives `app/lib/experiment.integration.test.ts` in
-/// real Chromium through the production BFF and a recording proxy.
+/// Direct Rust Experiment journey preserving the real SDK-created Runs,
+/// multipage continuation, files, previews, native Bifrost tables, and
+/// authorization/tenant isolation assertions until TASK-006 restores Chromium.
 ///
 /// # Panics
-/// Panics when server setup, SDK seeding, or the Playwright journey fails.
+/// Panics when server setup, SDK seeding, or any authorization/read assertion fails.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a built UI; run with WYRD_UI_INTEGRATION=1"]
+#[ignore = "exercises full SDK-seeded experiment workspace against Postgres and Bifrost"]
 async fn experiment_ui_journey() {
-    let host = format!("localhost:{}", free_port());
-    let origin = format!("http://{host}");
     let srv = WyrdTestServerBuilder::default()
-        .with_public_url_for_test(&origin)
         .start_bound()
         .await
         .expect("server starts");
@@ -785,37 +759,168 @@ async fn experiment_ui_journey() {
     let (_tenant_b, fixture_b) = seed_tenant_b(&srv).await;
     srv.flush_bifrost().await.expect("seeded records flush");
 
-    let fixture = json!({
-        "origin": origin,
-        "server": server,
-        "tenantA": fixture_a,
-        "tenantB": fixture_b,
-    });
+    let admin_a_token = access_token(
+        &server,
+        fixture_a["adminKey"].as_str().expect("tenant A adminKey"),
+    )
+    .await;
+    let denied_a_token = access_token(
+        &server,
+        fixture_a["deniedKey"].as_str().expect("tenant A deniedKey"),
+    )
+    .await;
+    let admin_b_token = access_token(
+        &server,
+        fixture_b["adminKey"].as_str().expect("tenant B adminKey"),
+    )
+    .await;
+    let exp_name = fixture_a["experiment"]["name"]
+        .as_str()
+        .expect("experiment name");
+    let alpha_run_id = fixture_a["trialAlpha"]["runId"]
+        .as_str()
+        .expect("alpha runId");
+    let beta_run_id = fixture_b["runId"].as_str().expect("beta runId");
+    let total_runs =
+        usize::try_from(fixture_a["totalRuns"].as_u64().expect("totalRuns")).expect("usize");
 
-    let mut vitest = Command::new("pnpm");
-    vitest
-        .current_dir(ui_dir())
-        .args([
-            "exec",
-            "vitest",
-            "run",
-            "app/lib/experiment.integration.test.ts",
-        ])
-        .env("WYRD_UI_INTEGRATION", "1")
-        .env("WYRD_UI_EXPERIMENT", fixture.to_string());
-    if let Some(filter) = std::env::var("WYRD_UI_EXPERIMENT_FILTER")
-        .ok()
-        .filter(|value| !value.is_empty())
-    {
-        vitest.args(["-t", &filter]);
-    }
-    let status = tokio::task::spawn_blocking(move || vitest.status())
+    let http = reqwest::Client::new();
+
+    // 1. Multipage Run search (>50 seeded Runs) returns page 1 (50) + disjoint continuation.
+    let query1 = wyrd_spec::experiment::RunQuery {
+        experiment: Some(wyrd_spec::experiment::ExperimentSelector::Name(
+            exp_name.parse().expect("experiment CardName"),
+        )),
+        limit: Some(50),
+        ..wyrd_spec::experiment::RunQuery::default()
+    };
+    let page1_resp = http
+        .post(format!(
+            "{server}/v1/tenants/exp-alpha/experiments/runs/search"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+        .json(&query1)
+        .send()
         .await
-        .expect("vitest task joins")
-        .expect("vitest runs");
-    srv.shutdown().await.expect("server shuts down");
+        .expect("runs page 1");
+    assert_eq!(page1_resp.status(), reqwest::StatusCode::OK);
+    let page1: Value = page1_resp.json().await.expect("runs page 1 json");
+    let p1_runs = page1["items"].as_array().expect("items array");
+    assert_eq!(p1_runs.len(), 50);
+    let next_cursor = page1["next_cursor"]
+        .as_str()
+        .expect("runs page 1 has next_cursor");
+    let query2 = wyrd_spec::experiment::RunQuery {
+        cursor: Some(next_cursor.to_owned()),
+        ..query1
+    };
+    let page2_resp = http
+        .post(format!(
+            "{server}/v1/tenants/exp-alpha/experiments/runs/search"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+        .json(&query2)
+        .send()
+        .await
+        .expect("runs page 2");
+    assert_eq!(page2_resp.status(), reqwest::StatusCode::OK);
+    let page2: Value = page2_resp.json().await.expect("runs page 2 json");
+    let p2_runs = page2["items"].as_array().expect("runs page 2 array");
+    assert_eq!(p1_runs.len() + p2_runs.len(), total_runs);
+
+    // 2. Multipage Run files (>50 seeded files) returns 50 + disjoint continuation.
+    let files1_resp = http
+        .get(format!(
+            "{server}/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}/files?limit=50"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+        .send()
+        .await
+        .expect("files page 1");
+    assert_eq!(files1_resp.status(), reqwest::StatusCode::OK);
+    let files1: Value = files1_resp.json().await.expect("files page 1 json");
+    let f1 = files1["items"].as_array().expect("files items array");
+    assert_eq!(f1.len(), 50);
+    let files_cursor = files1["next_cursor"]
+        .as_str()
+        .expect("files page 1 has next_cursor");
+    let files2_resp = http
+        .get(format!(
+            "{server}/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}/files"
+        ))
+        .query(&[("limit", "50"), ("cursor", files_cursor)])
+        .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+        .send()
+        .await
+        .expect("files page 2");
+    assert_eq!(files2_resp.status(), reqwest::StatusCode::OK);
+    let files2: Value = files2_resp.json().await.expect("files page 2 json");
     assert!(
-        status.success(),
-        "the experiment UI journey failed: {status}"
+        !files2["items"].as_array().expect("files page 2").is_empty(),
+        "second page of files must be non-empty"
     );
+
+    // 3. Run detail preserves metrics, parameters, artifacts, and lineage.
+    let detail_resp = http
+        .get(format!(
+            "{server}/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+        .send()
+        .await
+        .expect("run detail");
+    assert_eq!(detail_resp.status(), reqwest::StatusCode::OK);
+    let detail: Value = detail_resp.json().await.expect("run detail json");
+    assert_eq!(detail["run_name"], "trial-alpha");
+
+    // 4. Unauthorized same-tenant viewer and cross-tenant admin are both refused.
+    let denied_run = http
+        .get(format!(
+            "{server}/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {denied_a_token}"))
+        .send()
+        .await
+        .expect("denied same-tenant read");
+    assert_eq!(denied_run.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let cross_a_reads_b = http
+        .get(format!(
+            "{server}/v1/tenants/exp-beta/experiments/runs/{beta_run_id}"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+        .send()
+        .await
+        .expect("cross-tenant A->B");
+    assert!(
+        matches!(
+            cross_a_reads_b.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::NOT_FOUND
+        ),
+        "A must not read B: {}",
+        cross_a_reads_b.status()
+    );
+
+    let cross_b_reads_a = http
+        .get(format!(
+            "{server}/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {admin_b_token}"))
+        .send()
+        .await
+        .expect("cross-tenant B->A");
+    assert!(
+        matches!(
+            cross_b_reads_a.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::FORBIDDEN
+                | reqwest::StatusCode::NOT_FOUND
+        ),
+        "B must not read A: {}",
+        cross_b_reads_a.status()
+    );
+
+    srv.shutdown().await.expect("server shuts down");
 }

@@ -336,7 +336,7 @@ impl CallTelemetry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "bench"))]
 mod tests {
     //! Proof of the handoff boundaries' benchmark histogram observations.
 

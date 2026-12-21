@@ -348,7 +348,7 @@ test('FIND-003-20 same-tenant navigation guard keeps cumulative selected-session
   const controller = new SessionController();
   const router = createSpaRouter(controller);
   const history = createMemoryHistory({ initialEntries: ['/t/board-a/settings/account'] });
-  router.update({ history });
+  router.update({ history, context: router.options.context });
 
   const sessionCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/auth/browser/session?tenant=board-a')).length;
 

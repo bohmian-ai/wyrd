@@ -526,8 +526,6 @@ pub(crate) struct PreparedWalAppend {
 #[derive(Debug)]
 pub(crate) struct WalAppendResult {
     pub(crate) lsn: WalLsn,
-    #[cfg(feature = "bench-support")]
-    pub(crate) encoded_bytes: u64,
     pub(crate) touched_segments: Vec<Arc<WalSegment>>,
     /// Digest of the exact payload protected by this record's CRC.
     pub(crate) payload_digest: ContentDigest,
@@ -2872,8 +2870,6 @@ impl WalWriter {
         state.current_segment_records = state.current_segment_records.saturating_add(1);
         Ok(WalAppendResult {
             lsn,
-            #[cfg(feature = "bench-support")]
-            encoded_bytes,
             touched_segments: vec![segment],
             payload_digest,
             payload_len,
@@ -3063,12 +3059,7 @@ impl WalWriter {
         self.faults.post_sync_failure.swap(false, Ordering::AcqRel)
     }
 
-    #[cfg(feature = "bench-support")]
-    pub(crate) fn sync_data(&self) -> Result<(), ScribeError> {
-        self.sync_data_for_shard(0)
-    }
-
-    #[cfg(any(test, feature = "bench-support"))]
+    #[cfg(test)]
     fn sync_data_for_shard(&self, shard_id: u8) -> Result<(), ScribeError> {
         let segment = self.states[usize::from(shard_id)]
             .lock()

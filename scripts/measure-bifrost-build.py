@@ -342,7 +342,7 @@ def measure(cls: Class, pkgs: dict[str, Path], pkg_args: list[str], target: Path
     elif cls.command == "server":
         cmd = ["cargo", "build", "--locked", "-p", "wyrd-server", "--bin", "wyrd-server", "--timings"]
     elif cls.command == "test_compile":
-        cmd = ["cargo", "test", "--locked", *pkg_args, *feature_args(pkgs, ("test-support", "bench-support")), "--no-run",
+        cmd = ["cargo", "test", "--locked", *pkg_args, *feature_args(pkgs, ("test-support",)), "--no-run",
                "--timings"]
     elif cls.command == "release":
         cmd = ["mise", "run", "bench:build:release"]

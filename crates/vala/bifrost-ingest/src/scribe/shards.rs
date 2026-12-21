@@ -5890,8 +5890,6 @@ impl ShardOwner {
             },
             crate::scribe::wal::WalAppendResult {
                 lsn: previous.lsn,
-                #[cfg(feature = "bench-support")]
-                encoded_bytes: 0,
                 touched_segments: Vec::new(),
                 payload_digest: previous.payload_digest,
                 payload_len: previous.payload_len,

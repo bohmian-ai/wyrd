@@ -7,8 +7,6 @@
 //! and never depends on Forge, Oracle, or Gate.
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-#[cfg(feature = "bench-support")]
-pub mod bench_support;
 pub mod scribe;
 
 use bifrost_storage::{

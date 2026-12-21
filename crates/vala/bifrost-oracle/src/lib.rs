@@ -9,8 +9,6 @@
 
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
-#[cfg(feature = "bench-support")]
-pub mod bench_support;
 pub mod bulk;
 
 pub use bifrost_forge::forge;

@@ -61,7 +61,7 @@ run = [
 
 [tasks."lints:bifrost"]
 description = "Scoped Clippy over all five Bifrost crates (all targets, support features) with -D warnings; keeps full `lints` for final acceptance."
-run = "cargo clippy --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --all-targets --features bifrost-storage/test-support,bifrost-ingest/test-support,bifrost-ingest/bench-support,bifrost-forge/test-support,bifrost-execution/test-support,bifrost-oracle/test-support,bifrost-oracle/bench-support -- -D warnings"
+run = "cargo clippy --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --all-targets --features bifrost-oracle/test-support -- -D warnings"
 
 [tasks."lints:bifrost:exec"]
 description = "Scoped Clippy for bifrost-execution (all targets, test-support) with -D warnings."
@@ -419,7 +419,7 @@ run = "pnpm exec vitest run tests/unit/bifrost-query.test.ts"
 [tasks."test:bifrost:integration:oracle:inner"]
 hide = true
 description = "Run the unit tests of the five Bifrost production packages (bifrost-storage, bifrost-ingest, bifrost-forge, bifrost-execution, bifrost-oracle) and the single bifrost-oracle tier-2 integration binary, with explicit test/bench support features."
-run = "cargo nextest run --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --features bifrost-oracle/test-support,bifrost-oracle/bench-support --no-tests=fail --run-ignored=all"
+run = "cargo nextest run --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --features bifrost-oracle/test-support --no-tests=fail --run-ignored=all"
 
 [tasks."test:bifrost:integration:oracle"]
 description = "Run the five Bifrost production packages' unit tests and the bifrost-oracle tier-2 integration suite."

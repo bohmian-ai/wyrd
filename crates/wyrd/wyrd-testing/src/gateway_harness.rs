@@ -18,6 +18,8 @@
 
 use std::time::Duration;
 
+use crate::Bootstrap;
+use crate::server::{WyrdTestServer, WyrdTestServerBuilder};
 use reqwest::{Client, Response};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -27,11 +29,9 @@ use wyrd_client::bifrost::BifrostOptions;
 use wyrd_kms::KmsConfig;
 use wyrd_runtime::Permission;
 use wyrd_spec::auth::GatewayAccess;
-use wyrd_testing::Bootstrap;
-use wyrd_testing::server::{WyrdTestServer, WyrdTestServerBuilder};
 
 /// Anthropic Messages stream with usage in `message_start` and `message_delta`.
-pub(crate) const ANTHROPIC_EVENTS: &str = concat!(
+pub const ANTHROPIC_EVENTS: &str = concat!(
     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
     "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
@@ -41,23 +41,23 @@ pub(crate) const ANTHROPIC_EVENTS: &str = concat!(
 );
 
 /// Anthropic stream that ends before `message_stop`.
-pub(crate) const ANTHROPIC_TRUNCATED: &str = concat!(
+pub const ANTHROPIC_TRUNCATED: &str = concat!(
     "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_3\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
     "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
 );
 
 /// Gemini SSE stream whose last event carries the finish reason and usage.
-pub(crate) const GEMINI_EVENTS: &str = concat!(
+pub const GEMINI_EVENTS: &str = concat!(
     "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"h\"}]},\"index\":0}],\"modelVersion\":\"gemini-2.5-flash\"}\r\n\r\n",
     "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"i\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":2,\"totalTokenCount\":9},\"modelVersion\":\"gemini-2.5-flash\"}\r\n\r\n",
 );
 
 /// Gemini SSE stream that ends before any candidate finishes.
-pub(crate) const GEMINI_TRUNCATED: &str = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"h\"}]},\"index\":0}]}\r\n\r\n";
+pub const GEMINI_TRUNCATED: &str = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"h\"}]},\"index\":0}]}\r\n\r\n";
 
 /// Provider key the tenant administrator submits; only it may reach the
 /// upstream.
-pub(crate) const PROVIDER_KEY: &str = "sk-native-upstream";
+pub const PROVIDER_KEY: &str = "sk-native-upstream";
 
 /// Deployments the journeys deploy, and so the only ones the invoking principal
 /// is granted. It holds no administration permission at all.
@@ -72,26 +72,26 @@ const INVOKED_DEPLOYMENTS: [&str; 7] = [
 ];
 
 /// Role name carrying exactly those invoke permissions.
-pub(crate) const INVOKER_ROLE: &str = "gateway_invoker";
+pub const INVOKER_ROLE: &str = "gateway_invoker";
 
 /// One bound server, its mock upstream, and the callers a journey uses.
-pub(crate) struct Journey {
+pub struct Journey {
     /// Bound server whose built-in adapters target `upstream`.
-    pub(crate) server: WyrdTestServer,
+    pub server: WyrdTestServer,
     /// Mock Anthropic and Gemini API.
-    pub(crate) upstream: MockServer,
+    pub upstream: MockServer,
     /// Plain HTTP client standing in for the SDK transport.
-    pub(crate) http: Client,
+    pub http: Client,
     /// Server base URL.
-    pub(crate) base: String,
+    pub base: String,
     /// Access token of the tenant administrator, who configures the gateway
     /// and submits provider keys but is not the principal that invokes.
-    pub(crate) admin: String,
+    pub admin: String,
     /// Access token of an ordinary service holding only the invoke scope its
     /// work needs, the principal every journey calls the gateway as.
-    pub(crate) caller: String,
+    pub caller: String,
     /// Access token of a principal without gateway permissions.
-    pub(crate) reader: String,
+    pub reader: String,
     /// Durable API keys of the admin, caller, and reader, in that order,
     /// re-exchanged for fresh access tokens when the server restarts.
     api_keys: [SecretString; 3],
@@ -107,7 +107,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when startup, role seeding, bootstrap, or token exchange fails.
-    pub(crate) async fn start() -> Self {
+    pub async fn start() -> Self {
         Self::start_on(None).await
     }
 
@@ -117,7 +117,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when startup, role seeding, bootstrap, or token exchange fails.
-    pub(crate) async fn start_on(kms: Option<KmsConfig>) -> Self {
+    pub async fn start_on(kms: Option<KmsConfig>) -> Self {
         Self::start_priced(kms, None).await
     }
 
@@ -126,7 +126,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when startup, role seeding, bootstrap, or token exchange fails.
-    pub(crate) async fn start_priced(kms: Option<KmsConfig>, catalog: Option<Url>) -> Self {
+    pub async fn start_priced(kms: Option<KmsConfig>, catalog: Option<Url>) -> Self {
         let upstream = MockServer::start().await;
         let mut builder = Self::builder(&upstream, catalog.as_ref());
         if let Some(kms) = kms {
@@ -161,7 +161,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when shutdown, restart, or token exchange fails.
-    pub(crate) async fn restart(self) -> Self {
+    pub async fn restart(self) -> Self {
         let builder = Self::builder(&self.upstream, self.catalog.as_ref());
         let server = Box::pin(self.server.restart_bound(builder))
             .await
@@ -170,7 +170,7 @@ impl Journey {
     }
 
     /// Invalidation notifications the server's snapshot cache has received.
-    pub(crate) fn invalidations(&self) -> u64 {
+    pub fn invalidations(&self) -> u64 {
         self.server.state().gateway.snapshot_invalidations()
     }
 
@@ -180,7 +180,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the cache does not settle within ten seconds.
-    pub(crate) async fn settled(&self, invalidations: u64) {
+    pub async fn settled(&self, invalidations: u64) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let gateway = &self.server.state().gateway;
         while gateway.snapshot_invalidations() < invalidations || !gateway.snapshots_settled() {
@@ -239,7 +239,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the request cannot be sent.
-    pub(crate) async fn try_put(&self, route: &str, body: Value) -> Response {
+    pub async fn try_put(&self, route: &str, body: Value) -> Response {
         self.try_put_as(&self.admin, route, body).await
     }
 
@@ -266,7 +266,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the request fails or is refused.
-    pub(crate) async fn put(&self, route: &str, body: Value) {
+    pub async fn put(&self, route: &str, body: Value) {
         self.put_as(&self.admin, route, body).await;
     }
 
@@ -275,7 +275,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the request fails or is refused.
-    pub(crate) async fn put_as(&self, admin: &str, route: &str, body: Value) {
+    pub async fn put_as(&self, admin: &str, route: &str, body: Value) {
         let response = self.try_put_as(admin, route, body).await;
         let status = response.status();
         assert!(
@@ -296,7 +296,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when either request fails to send or is refused.
-    pub(crate) async fn deploy(&self, provider: &str, header: &str, capabilities: &[&str]) {
+    pub async fn deploy(&self, provider: &str, header: &str, capabilities: &[&str]) {
         self.deploy_as(&self.admin, provider, header, capabilities)
             .await;
     }
@@ -311,7 +311,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when either request fails to send or is refused.
-    pub(crate) async fn deploy_as(
+    pub async fn deploy_as(
         &self,
         admin: &str,
         provider: &str,
@@ -354,12 +354,7 @@ impl Journey {
     /// # Panics
     /// Panics when the request cannot be sent or the state does not load
     /// within ten seconds.
-    pub(crate) async fn post(
-        &self,
-        route: &str,
-        headers: &[(&str, String)],
-        body: &Value,
-    ) -> Response {
+    pub async fn post(&self, route: &str, headers: &[(&str, String)], body: &Value) -> Response {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let response = self.post_once(route, headers, body).await;
@@ -386,7 +381,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the request cannot be sent.
-    pub(crate) async fn post_once(
+    pub async fn post_once(
         &self,
         route: &str,
         headers: &[(&str, String)],
@@ -400,7 +395,10 @@ impl Journey {
     }
 
     /// Upstream requests received so far.
-    pub(crate) async fn upstream_calls(&self) -> Vec<Request> {
+    ///
+    /// # Panics
+    /// Panics when request recording is disabled on the mock upstream.
+    pub async fn upstream_calls(&self) -> Vec<Request> {
         self.upstream
             .received_requests()
             .await
@@ -412,11 +410,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the rows do not land within thirty seconds or the query fails.
-    pub(crate) async fn captured_calls(
-        &self,
-        inspector: &SecretString,
-        expected: usize,
-    ) -> Vec<String> {
+    pub async fn captured_calls(&self, inspector: &SecretString, expected: usize) -> Vec<String> {
         use arrow::util::display::{ArrayFormatter, FormatOptions};
 
         let mut rows = Vec::new();
@@ -452,7 +446,7 @@ impl Journey {
     /// # Panics
     /// Panics when the rows do not land, the query fails, or a row cannot be
     /// rendered as JSON.
-    pub(crate) async fn captured_json(
+    pub async fn captured_json(
         &self,
         inspector: &SecretString,
         sql: &str,
@@ -530,7 +524,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the tasks do not drain within thirty seconds.
-    pub(crate) async fn drain_calls(&self) {
+    pub async fn drain_calls(&self) {
         let tasks = self.server.state().gateway.tasks();
         tasks.close();
         tokio::time::timeout(Duration::from_secs(30), tasks.wait())
@@ -550,7 +544,7 @@ impl Journey {
     /// # Panics
     /// Panics when the tasks do not drain, the rows do not land, or a row
     /// cannot be read as JSON.
-    pub(crate) async fn settled_calls(&self, expected: usize) -> Vec<(u64, Value)> {
+    pub async fn settled_calls(&self, expected: usize) -> Vec<(u64, Value)> {
         self.drain_calls().await;
         let mut writer = arrow::json::ArrayWriter::new(Vec::new());
         for batch in self
@@ -581,7 +575,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics as [`Self::settled_calls`] does.
-    pub(crate) async fn settled_usage(&self, expected: usize) -> Vec<Value> {
+    pub async fn settled_usage(&self, expected: usize) -> Vec<Value> {
         self.settled_calls(expected)
             .await
             .into_iter()
@@ -596,11 +590,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the tasks do not drain or the rows do not land.
-    pub(crate) async fn refused_calls(
-        &self,
-        inspector: &SecretString,
-        expected: usize,
-    ) -> Vec<Value> {
+    pub async fn refused_calls(&self, inspector: &SecretString, expected: usize) -> Vec<Value> {
         self.drain_calls().await;
         self.captured_json(
             inspector,
@@ -616,7 +606,7 @@ impl Journey {
     ///
     /// # Panics
     /// Panics when the policy is refused.
-    pub(crate) async fn capture_metadata(&self) {
+    pub async fn capture_metadata(&self) {
         self.put(
             "capture-policy",
             json!({"mode": "metadata", "payload_fields": []}),
@@ -629,7 +619,7 @@ impl Journey {
 ///
 /// # Panics
 /// Panics when bootstrap returns a user or token exchange fails.
-pub(crate) async fn token(server: &WyrdTestServer, name: &str, roles: &[&str]) -> String {
+pub async fn token(server: &WyrdTestServer, name: &str, roles: &[&str]) -> String {
     exchange(server, &api_key(server, name, roles).await).await
 }
 
@@ -638,7 +628,7 @@ pub(crate) async fn token(server: &WyrdTestServer, name: &str, roles: &[&str]) -
 ///
 /// # Panics
 /// Panics when bootstrap fails or returns a user.
-pub(crate) async fn api_key(server: &WyrdTestServer, name: &str, roles: &[&str]) -> SecretString {
+pub async fn api_key(server: &WyrdTestServer, name: &str, roles: &[&str]) -> SecretString {
     let Bootstrap::Machine { api_key, .. } = server
         .bootstrap_service(name, roles)
         .await
@@ -653,7 +643,7 @@ pub(crate) async fn api_key(server: &WyrdTestServer, name: &str, roles: &[&str])
 ///
 /// # Panics
 /// Panics when the exchange fails.
-pub(crate) async fn exchange(server: &WyrdTestServer, key: &SecretString) -> String {
+pub async fn exchange(server: &WyrdTestServer, key: &SecretString) -> String {
     server
         .exchange_api_key(key)
         .await
@@ -669,7 +659,7 @@ pub(crate) async fn exchange(server: &WyrdTestServer, key: &SecretString) -> Str
 ///
 /// # Panics
 /// Panics when the system clock is before the Unix epoch.
-pub(crate) async fn within_one_limit_window(needed: Duration) {
+pub async fn within_one_limit_window(needed: Duration) {
     let into = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("invariant: the system clock is after the Unix epoch")
@@ -682,7 +672,7 @@ pub(crate) async fn within_one_limit_window(needed: Duration) {
 }
 
 /// Token usage list the ledger records.
-pub(crate) fn tokens(input: u64, output: u64) -> Value {
+pub fn tokens(input: u64, output: u64) -> Value {
     json!([
         {"dimension": "input_tokens", "unit": "tokens", "quantity": input.to_string()},
         {"dimension": "output_tokens", "unit": "tokens", "quantity": output.to_string()},
@@ -695,7 +685,7 @@ pub(crate) fn tokens(input: u64, output: u64) -> Value {
 ///
 /// # Panics
 /// Panics when the status, request id, envelope, or code differs.
-pub(crate) async fn refusal(
+pub async fn refusal(
     response: Response,
     status: u16,
     code: &str,
@@ -710,7 +700,7 @@ pub(crate) async fn refusal(
 }
 
 /// Wyrd code of an `OpenAI` error envelope, or `None` when `body` is not one.
-pub(crate) fn openai_code(body: &Value) -> Option<&str> {
+pub fn openai_code(body: &Value) -> Option<&str> {
     let error = &body["error"];
     (error["type"].is_string() && error["message"].is_string())
         .then(|| error["code"].as_str())
@@ -718,7 +708,7 @@ pub(crate) fn openai_code(body: &Value) -> Option<&str> {
 }
 
 /// Wyrd code of an Anthropic error envelope, or `None` when `body` is not one.
-pub(crate) fn anthropic_code(body: &Value) -> Option<&str> {
+pub fn anthropic_code(body: &Value) -> Option<&str> {
     let error = &body["error"];
     (body["type"] == "error" && error["type"].is_string() && error["message"].is_string())
         .then(|| error["code"].as_str())
@@ -727,7 +717,7 @@ pub(crate) fn anthropic_code(body: &Value) -> Option<&str> {
 
 /// Wyrd code of a Google error envelope's `ErrorInfo`, or `None` when `body`
 /// is not one.
-pub(crate) fn google_code(body: &Value) -> Option<&str> {
+pub fn google_code(body: &Value) -> Option<&str> {
     let error = &body["error"];
     let info = &error["details"][0];
     (error["code"].is_u64()
@@ -744,12 +734,7 @@ pub(crate) fn google_code(body: &Value) -> Option<&str> {
 ///
 /// # Panics
 /// Panics when a caller credential leaks or the provider key is missing.
-pub(crate) fn assert_provider_credentials(
-    calls: &[Request],
-    header: &str,
-    expected: &str,
-    token: &str,
-) {
+pub fn assert_provider_credentials(calls: &[Request], header: &str, expected: &str, token: &str) {
     for call in calls {
         assert_eq!(
             call.headers
@@ -773,4 +758,64 @@ pub(crate) fn assert_provider_credentials(
             call.url
         );
     }
+}
+
+/// How long a timed upstream holds each answer so provider wait is
+/// distinguishable from the gateway's own work.
+pub const UPSTREAM_DELAY: Duration = Duration::from_millis(50);
+
+/// One Chat Completions request body addressing `model`.
+#[must_use]
+pub fn chat(model: &str) -> Value {
+    json!({
+        "model": model,
+        "max_completion_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+}
+
+/// Stores one `openai_compatible` deployment named `name` serving any model,
+/// whose routes live under `prefix` of the journey's mock upstream.
+///
+/// # Panics
+/// Panics when the deployment administration request is refused.
+pub async fn deploy_compatible(journey: &Journey, name: &str, prefix: &str) {
+    deploy_at(
+        journey,
+        &journey.admin,
+        name,
+        &format!("{}{prefix}/v1", journey.upstream.uri()),
+    )
+    .await;
+}
+
+/// Stores `admin`'s tenant deployment `name`, serving any model from
+/// `base_url`, authenticated with `none`.
+///
+/// # Panics
+/// Panics when the deployment administration request is refused.
+pub async fn deploy_at(journey: &Journey, admin: &str, name: &str, base_url: &str) {
+    journey
+        .put_as(
+            admin,
+            &format!("provider-deployments/{name}"),
+            json!({
+                "name": name,
+                "adapter": {"openai_compatible": {"base_url": base_url}},
+                "auth": "none",
+                "capabilities": ["chat_completions"],
+            }),
+        )
+        .await;
+}
+
+/// Delta of `family` restricted to `labels` from `before` to `after`.
+#[must_use]
+pub fn metric_delta(
+    before: &crate::metrics::Metrics,
+    after: &crate::metrics::Metrics,
+    family: &str,
+    labels: &[&str],
+) -> f64 {
+    after.sum(family, labels) - before.sum(family, labels)
 }

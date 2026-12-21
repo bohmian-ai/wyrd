@@ -9,6 +9,7 @@ pub mod object_reads;
 pub mod peer_ca;
 pub mod query_fixture;
 pub mod revisions;
+pub mod scribe_helpers;
 pub mod scribe_workload;
 pub mod telemetry;
 /// The two Bifrost write doors tests are allowed to use.

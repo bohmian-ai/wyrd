@@ -42,3 +42,17 @@ jobs:
 
       - name: Run Scribe production-geometry journey
         run: mise run test:bifrost:journey:scribe:production-geometry
+
+  bench-feature-journeys:
+    name: benchmark-feature journeys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-rust-ci
+        with:
+          docker-images: "false"
+
+      - name: Run benchmark-feature Scribe, Gateway, and platform control journeys
+        run: mise run test:bench:journeys

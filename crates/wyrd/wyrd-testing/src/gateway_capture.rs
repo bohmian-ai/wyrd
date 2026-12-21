@@ -6,7 +6,7 @@
 //! through the gateway against a local `wiremock` provider.
 //!
 //! Server-free upstream builders and [`PacedUpstream`] live in
-//! [`wyrd_capacity::gateway_upstream`] and are re-exported here.
+//! [`wyrd_dev_fixtures::gateway_upstream`] and are re-exported here.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use url::Url;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-pub use wyrd_capacity::gateway_upstream::{
+pub use wyrd_dev_fixtures::gateway_upstream::{
     FIXTURE_ROOT, Leaf, PacedUpstream, Pacing, Reply, Step, pick,
 };
 use wyrd_runtime::Permission;
@@ -58,13 +58,13 @@ pub struct GatewayCapture {
 impl GatewayCapture {
     /// Buffered Chat Completions answer the mock upstream returns.
     pub fn completion() -> Value {
-        wyrd_capacity::gateway_upstream::completion()
+        wyrd_dev_fixtures::gateway_upstream::completion()
     }
 
     /// A buffered Chat Completions answer whose message content is
     /// `content_bytes` bytes of [`Self::prose`], for answers of a chosen size.
     pub fn sized_completion(content_bytes: usize) -> Value {
-        wyrd_capacity::gateway_upstream::sized_completion(content_bytes)
+        wyrd_dev_fixtures::gateway_upstream::sized_completion(content_bytes)
     }
 
     /// A buffered Chat Completions answer whose message content is a passing
@@ -72,14 +72,14 @@ impl GatewayCapture {
     /// [`Self::completion`], for an Agent check that answers in the plain
     /// `verdict` format.
     pub fn verdict_completion(slot: &str) -> Value {
-        wyrd_capacity::gateway_upstream::verdict_completion(slot)
+        wyrd_dev_fixtures::gateway_upstream::verdict_completion(slot)
     }
 
     /// Exactly `bytes` bytes of ASCII English-like text, identical on every
     /// call, so sized messages compress like chat rather than like one
     /// repeated byte.
     pub fn prose(bytes: usize) -> String {
-        wyrd_capacity::gateway_upstream::prose(bytes)
+        wyrd_dev_fixtures::gateway_upstream::prose(bytes)
     }
 
     /// The frames of one Chat Completions stream with id `id`, each one
@@ -87,12 +87,12 @@ impl GatewayCapture {
     /// character each (the first naming the assistant role, the last
     /// finishing with `stop`), then a usage event and the `[DONE]` sentinel.
     pub fn chat_event_frames(id: &str, chunks: usize) -> Vec<String> {
-        wyrd_capacity::gateway_upstream::chat_event_frames(id, chunks)
+        wyrd_dev_fixtures::gateway_upstream::chat_event_frames(id, chunks)
     }
 
     /// One whole Chat Completions stream: [`Self::chat_event_frames`] joined.
     pub fn chat_events(id: &str, chunks: usize) -> String {
-        wyrd_capacity::gateway_upstream::chat_events(id, chunks)
+        wyrd_dev_fixtures::gateway_upstream::chat_events(id, chunks)
     }
 
     /// Start a bound server whose gateway providers resolve to a mock

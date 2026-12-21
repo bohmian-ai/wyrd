@@ -10,6 +10,16 @@ autotests = false
 
 [features]
 default = []
+# Enables the instrumented benchmark server, Bifrost bench-support hooks,
+# capacity harness types, and benchmark-only journey targets (`scribe_bench`,
+# `gateway_bench`). Ordinary integration and SDK testing stay bench-free.
+bench = [
+    "dep:wyrd-capacity",
+    "wyrd-benchmark/bench",
+    "wyrd-dev-fixtures/bench",
+    "wyrd-server/bench",
+    "bifrost-oracle/bench-support",
+]
 
 # Capability-scoped Bifrost test binaries. Each target is named for the
 # capability it proves and lives in `tests/bifrost/<capability>/`, where
@@ -47,9 +57,19 @@ path = "tests/bifrost/server/main.rs"
 name = "gateway"
 path = "tests/gateway/main.rs"
 
+[[test]]
+name = "scribe_bench"
+path = "tests/bifrost/scribe_bench/main.rs"
+required-features = ["bench"]
+
+[[test]]
+name = "gateway_bench"
+path = "tests/gateway_bench/main.rs"
+required-features = ["bench"]
+
 [dependencies]
-wyrd-benchmark = { workspace = true, features = ["bench"] }
-wyrd-capacity = { workspace = true }
+wyrd-benchmark = { workspace = true }
+wyrd-capacity = { workspace = true, optional = true }
 # A normal edge, unlike every other member's dev-only one: the Python
 # `testing` extension and the TypeScript testing addon reach the hack only
 # through this harness, so their builds reuse the Rust test builds' third-party
@@ -79,6 +99,7 @@ http-body = { workspace = true }
 http-body-util = "0.1"
 object_store = { workspace = true }
 parquet = { workspace = true }
+parquet-variant-compute = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
@@ -98,7 +119,7 @@ tokio-util = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 wyrd-tonic = { workspace = true, features = ["server", "client"] }
 uuid = { workspace = true, features = ["v4", "v7"] }
-bifrost-oracle = { workspace = true, features = ["bench-support", "test-support"] }
+bifrost-oracle = { workspace = true, features = ["test-support"] }
 vala-sql = { workspace = true }
 vala-verify = { workspace = true }
 wyrd-auth = { workspace = true }
@@ -110,15 +131,14 @@ wyrd-kms = { workspace = true }
 wyrd-client = { workspace = true, features = ["internal", "test-support"] }
 wyrd-queue = { workspace = true }
 wyrd-types = { workspace = true }
-wyrd-dev-fixtures = { workspace = true, features = ["pg"] }
+wyrd-dev-fixtures = { workspace = true, features = ["pg", "gateway-upstream"] }
 wyrd-runtime = { workspace = true }
 wyrd-semver = { workspace = true }
 wyrd-gateway = { workspace = true }
 skald-providers = { workspace = true }
-# `bench` here, not as a dev-dependency, so every test graph that reaches the
-# server through this crate resolves one feature set: the benchmark-control
-# journeys drive its `bench` Scribe stage/publish routes.
-wyrd-server = { workspace = true, features = ["bench", "test-support"] }
+# Ordinary testing resolves `test-support` only; benchmark-control journeys
+# opt into `wyrd-server/bench` through the explicit `wyrd-testing/bench` feature.
+wyrd-server = { workspace = true, features = ["test-support"] }
 wyrd-spec = { workspace = true, features = ["test-utils"] }
 wyrd-sql = { workspace = true, features = ["test-support"] }
 wyrd-storage = { workspace = true }
@@ -133,8 +153,6 @@ sysinfo = { workspace = true }
 [dev-dependencies]
 # The peer-context journey encodes a Scribe fragment exactly as a leader does.
 datafusion-proto = { workspace = true }
-# The Variant recovery journey builds Variant ingest batches from JSON.
-parquet-variant-compute = { workspace = true }
 metrics = { workspace = true }
 # Local provider upstream of the native gateway ingress journey.
 wiremock = { workspace = true }

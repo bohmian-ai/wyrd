@@ -4,6 +4,10 @@
 //! embedded database dependencies.
 
 pub mod google;
+pub mod metrics;
+
+#[cfg(feature = "gateway-upstream")]
+pub mod gateway_upstream;
 
 #[cfg(feature = "pg")]
 pub mod pg;

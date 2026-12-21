@@ -2,6 +2,7 @@
 
 pub mod bifrost;
 pub mod gateway_capture;
+pub mod gateway_harness;
 /// A loopback GitHub for GitHub App connection journeys.
 pub mod github;
 pub mod human_login;
@@ -18,7 +19,9 @@ pub mod statements;
 pub mod time;
 pub mod verification;
 
+#[cfg(feature = "bench")]
 pub use wyrd_capacity::{capacity, experiment, profile, release_server};
+pub use wyrd_dev_fixtures::metrics;
 
 pub use oidc_fixture::{
     DiscoveryFixture, KeycloakAdmin, LoginResult, OidcIssuerFixture, provider_sign_in,

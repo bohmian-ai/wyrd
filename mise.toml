@@ -77,10 +77,53 @@ run = [
   "cargo clippy --locked -p wyrd-sdk-python --lib --features python -- -D warnings",
 ]
 
+[tasks."lint:crate"]
+description = "Focused library Clippy with -D warnings for one crate (`mise run lint:crate -- <owner>`)"
+usage = 'arg "<crate>" help="Workspace package name to lint"'
+run = 'cargo clippy --locked -p "$usage_crate" --lib -- -D warnings'
+
 [tasks."impl:warm"]
 hide = true
-description = "Seed the shared cargo target dir by compiling the workspace before dispatching a wave. All executors share one CARGO_TARGET_DIR, so warming once builds the heavy deps (DataFusion/Arrow/Iceberg) a single time; each executor then reuses them instead of cold-building in parallel and racing on cargo's build lock."
-run = "cargo build --workspace --all-features --all-targets"
+description = "Warm ordinary Rust development crates without unifying cloud, benchmark, or binding features"
+run = "cargo build --locked -p wyrd-spec -p wyrd-client -p wyrd-cli -p wyrd-mcp -p workspace-hack"
+
+[tasks."impl:warm:server"]
+hide = true
+description = "Warm the ordinary test-support server and journey harness graph"
+depends = ["build:server"]
+env = { WYRD_REQUIRE_SPA = "1" }
+run = "cargo build --locked -p wyrd-server --bin wyrd-server -p workspace-hack -p wyrd-testing"
+
+[tasks."impl:warm:python"]
+hide = true
+description = "Warm the Python testing extension graph via host Cargo"
+depends = ["py:setup"]
+run = "true"
+
+[tasks."impl:warm:typescript"]
+hide = true
+description = "Warm the TypeScript public and testing addons via host Cargo"
+depends = ["ts:build:dev", "ts:build:testing"]
+run = "true"
+
+[tasks."impl:warm:bench"]
+hide = true
+description = "Warm the explicit benchmark-feature server, testing, and capacity graph"
+depends = ["ui:build:spa"]
+env = { WYRD_REQUIRE_SPA = "1" }
+run = "cargo build --locked -p wyrd-server --features bench -p wyrd-testing --features bench -p wyrd-capacity --lib --bins"
+
+[tasks."inspect:rust:disk"]
+description = "Report Cargo target profile directories, duplicate library hashes, incremental state, executable sizes, and obsolete target triples"
+run = "python3 scripts/rust-disk.py inspect"
+
+[tasks."clean:rust:stale"]
+description = "Remove obsolete host-triple and temporary packaging target directories while preserving target/debug; refuses to run while Cargo is active"
+run = "python3 scripts/rust-disk.py clean-stale"
+
+[tasks."clean:rust:fast"]
+description = "Remove release-fast, profiling, and temporary packaging caches while preserving target/debug; refuses to run while Cargo is active"
+run = "python3 scripts/rust-disk.py clean-fast"
 
 [tasks."test:wyrd"]
 hide = true
@@ -172,7 +215,7 @@ run = "cargo test --locked -p wyrd-cli --test cli -- --nocapture --test-threads=
 
 [tasks."test:local-dev:journey"]
 description = "Installed CLI bootstrap, guided setup, CLI gateway setup, and fresh saved-config Rust, Python, TypeScript, and MCP callers"
-depends = ["py:setup", "ts:build", "ts:build:testing"]
+depends = ["py:setup", "ts:build:dev", "ts:build:testing"]
 run = [
   # --tests puts the dev-only workspace-hack in the graph, so these binaries
   # share the test builds' third-party artifacts instead of rebuilding them.
@@ -247,7 +290,7 @@ MCP, and Rust SDK administration journeys, the Python
 official-client journeys over all four provider backends with their Bifrost capture evidence, and the
 TypeScript inference journey. Credential-free: every provider is a local mock upstream.
 """
-depends = ["py:setup", "ts:build", "ts:build:testing"]
+depends = ["py:setup", "ts:build:dev", "ts:build:testing"]
 run = """scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner \
   && mise run test:gateway:native:inner \
   && mise run test:gateway:vault:inner \
@@ -410,7 +453,7 @@ run = "uv run python -m pytest -q -rs -s -m smoke tests/smoke/test_mlflow_extern
 
 [tasks."ts:test:rum:journey"]
 description = "Run the real-server TypeScript browser RUM ingest and source-map journeys"
-depends = ["ts:build", "ts:build:testing"]
+depends = ["ts:build:dev", "ts:build:testing"]
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run ts:test:rum:journey:inner'"
 
 [tasks."ts:test:rum:journey:inner"]
@@ -455,12 +498,26 @@ hide = true
 description = "Run the Rust SDK projection unit tests"
 run = "cargo nextest run --locked -p wyrd-ai --lib"
 
+[tasks."prepare:bifrost"]
+hide = true
+description = "Build shared Rust and native SDK prerequisites ahead of the test:bifrost Postgres lifecycle"
+run = "bash scripts/run-bifrost-tests.sh --prepare-only"
+
+[tasks."prepare:bifrost:rust"]
+hide = true
+description = "Build shared Rust prerequisites ahead of the test:bifrost:rust Postgres lifecycle"
+run = "bash scripts/run-bifrost-tests.sh --rust-only --prepare-only"
+
 [tasks."test:bifrost"]
 description = "Run every Bifrost unit, integration, and Rust/Python/TypeScript journey test under one Postgres lifecycle."
+depends = ["prepare:bifrost"]
+env = { WYRD_BIFROST_PREPARED = "1" }
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bifrost:inner'"
 
 [tasks."test:bifrost:rust"]
 description = "Run Rust-only Bifrost unit, integration, and journey lanes under one Postgres lifecycle, skipping Python and TypeScript setup, builds, and journeys."
+depends = ["prepare:bifrost:rust"]
+env = { WYRD_BIFROST_PREPARED = "1" }
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bifrost:rust:inner'"
 
 [tasks."test:bifrost:rust:inner"]
@@ -528,7 +585,7 @@ cargo nextest run --locked -p wyrd-testing -p wyrd-server -p wyrd-client --lib -
 hide = true
 description = "Run TypeScript Bifrost unit tests."
 dir = "sdks/wyrd-sdk-ts/wyrd"
-depends = ["ts:build"]
+depends = ["ts:build:dev"]
 run = "pnpm exec vitest run tests/unit/bifrost-query.test.ts"
 
 [tasks."test:bifrost:integration:oracle:inner"]
@@ -813,6 +870,20 @@ run = "cargo run --locked -p wyrd-capacity --bin capacity -- report"
 description = "Compare a candidate ClickBench result.json against a frozen control and stage-specific reference with strict provenance, reuse-regime, and exact repetition-pairing checks."
 run = "cargo run --locked -p wyrd-capacity --bin capacity -- compare"
 
+[tasks."test:bench:journeys"]
+description = "Run benchmark-feature Scribe, Gateway, and platform benchmark-control journeys under one Postgres lifecycle"
+depends = ["ui:build:spa"]
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bench:journeys:inner'"
+
+[tasks."test:bench:journeys:inner"]
+hide = true
+description = "Run benchmark-feature Scribe, Gateway, and platform benchmark-control journeys with Postgres already provisioned"
+env = { WYRD_REQUIRE_SPA = "1" }
+run = [
+  "cargo nextest run --locked -p wyrd-testing --features bench --test scribe_bench --test gateway_bench -P journey --run-ignored=all",
+  "cargo nextest run --locked -p wyrd-server --features bench --test integration -E 'test(=platform_admin_e2e::the_benchmark_control_exists_only_in_a_bench_build)'",
+]
+
 [tasks."test:benchmark:l1"]
 description = "Harness lane for the L1 sweep path: one smoke-scale case per category (Bifrost reads, Bifrost writes, Verification, Gateway) runs through the real supervisor, PostgreSQL wrapper and records, and each must be VALID, keep its case record and summary row, and leave no Compose resource or storage behind; the four run one at a time, each case with its own fresh PostgreSQL project. Checks the workflow, never performance; needs Docker and is part of no gate or CI lane."
 depends = ["bench:build"]
@@ -878,7 +949,7 @@ run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:a
 hide = true
 description = "Run the TypeScript Bifrost journey against an already-provisioned Postgres lifecycle."
 dir = "sdks/wyrd-sdk-ts/wyrd"
-depends = ["ts:build", "ts:build:testing"]
+depends = ["ts:build:dev", "ts:build:testing"]
 run = "pnpm exec vitest run tests/integration/query-bifrost.test.ts tests/integration/query-results.test.ts tests/integration/variant-tables.test.ts tests/integration/every-iceberg-column-type.test.ts tests/integration/register-a-table-from-a-model.test.ts tests/integration/three-timestamp-types.test.ts tests/integration/table-time-column.test.ts tests/integration/bifrost-write.test.ts tests/integration/otel-export.test.ts tests/integration/otel-signals.test.ts tests/integration/agents-trace-processor.test.ts tests/integration/observe-a-run.test.ts tests/integration/observation-surface.test.ts tests/integration/verify-in-real-time.test.ts tests/integration/verifier-building-blocks.test.ts tests/integration/action-timeline.test.ts tests/integration/local-development.test.ts tests/integration/support-desk.test.ts tests/integration/scheduled-drift-alerts-operator.test.ts"
 
 [tasks."lint:bifrost:file-lines"]
@@ -1171,7 +1242,7 @@ cargo nextest run --locked -p wyrd-ai --test integration --run-ignored=all -E 't
 mise run py:setup
 (cd sdks/wyrd-sdk-python && uv run python -m pytest -q -m identity tests/integration/test_saved_user_auth.py tests/integration/test_signed_in_development.py)
 
-mise run ts:build
+mise run ts:build:dev
 mise run ts:build:testing
 (cd sdks/wyrd-sdk-ts/wyrd && pnpm exec vitest run tests/integration/saved-user-auth.test.ts tests/integration/signed-in-development.test.ts)
 """
@@ -1184,7 +1255,7 @@ run = """
 set -e
 command -v caddy >/dev/null 2>&1 || { echo "test:ingress:journey requires caddy on PATH" >&2; exit 1; }
 mise run py:setup
-mise run ts:build
+mise run ts:build:dev
 mise run ts:build:testing
 mise run build:server
 scripts/postgres/with-test-postgres.sh -- bash -lc '
@@ -1208,7 +1279,7 @@ run = "scripts/identity/with-identity-providers.sh -- mise run test:identity:ui:
 [tasks."test:identity:ui:suite"]
 hide = true
 description = "Build the UI and run the production sign-in, onboarding, and usage UI journeys against already-running Postgres, Mailpit, Keycloak, and Dex."
-depends = ["ts:build"]
+depends = ["ts:build:dev"]
 env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556", WYRD_PUBLIC_URL = "http://test-tenant-1.wyrd.test" }
 run = """
 set -e
@@ -1220,7 +1291,7 @@ cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -
 [tasks."test:board:ui"]
 description = """The Verify and Observe board journey: a real Chromium through a production BFF and a recording proxy in
 front of one bound Wyrd server, over two seeded workspaces. Builds the UI first."""
-depends = ["ts:build"]
+depends = ["ts:build:dev"]
 env = { WYRD_KEYCLOAK_ISSUER = "http://localhost:8180/realms/wyrd-test", WYRD_DEX_ISSUER = "http://localhost:5556" }
 run = """
 scripts/postgres/with-test-postgres.sh -- bash -lc '
@@ -1466,10 +1537,38 @@ hide = true
 description = "Refresh committed sqlx offline query metadata"
 run = "cargo sqlx prepare --workspace"
 
-[tasks."py:setup"]
-description = "Sync Python dev dependencies and build the Wyrd native extension with the wyrd.testing harness"
+[tasks."py:env"]
+description = "Synchronize Python dev dependencies without rebuilding the native extension"
 dir = "sdks/wyrd-sdk-python"
-run = ["uv sync --all-extras --group dev", "uv run maturin develop --features testing"]
+run = "uv sync --inexact --all-extras --group dev"
+
+[tasks."py:build"]
+description = "Build and install the ordinary wyrd._wyrd native extension via host Cargo (no wyrd-testing or server graph)"
+depends = ["py:env"]
+dir = "sdks/wyrd-sdk-python"
+run = "uv run python scripts/install_dev_extension.py --features python"
+
+[tasks."py:build:testing"]
+description = "Build and install the wyrd._wyrd native extension with wyrd.testing via host Cargo"
+depends = ["py:env"]
+dir = "sdks/wyrd-sdk-python"
+env = { WYRD_REQUIRE_SPA = "1" }
+run = """
+set -eu
+[ -f ../../crates/wyrd/wyrd-server/wyrd-ui/dist-spa/index.html ] || (cd ../.. && mise run ui:build:spa)
+uv run python scripts/install_dev_extension.py --features testing
+"""
+
+[tasks."py:setup"]
+description = "Sync Python dev dependencies and build the Wyrd native extension with the wyrd.testing harness via host Cargo"
+depends = ["py:env", "py:build:testing"]
+run = "true"
+
+[tasks."py:wheel"]
+description = "Build a distributable wyrd-ai Python wheel with maturin"
+depends = ["py:env"]
+dir = "sdks/wyrd-sdk-python"
+run = "uv run maturin build --release"
 
 [tasks."py:test:unit"]
 description = "Run Python unit tests except TensorFlow-marked tests"
@@ -1585,22 +1684,23 @@ description = "Assert the production wyrd-sdk-python wheel exposes neither wyrd.
 dir = "sdks/wyrd-sdk-python"
 depends = ["py:setup"]
 # py:setup installs the testing-enabled development build, so the check builds
-# the default wheel itself and imports it from an isolated environment; the
-# plain `import wyrd` proves that environment loads the wheel at all.
+# the default wheel itself and imports it from an isolated environment outside
+# the checkout; the plain `import wyrd` proves that environment loads the wheel
+# rather than the editable source tree.
 run = """
 set -eu
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 uv run maturin build --out "$out"
 wheel="$(ls "$out"/*.whl)"
-uv run --isolated --no-project --with "$wheel" python -c 'import wyrd'
-if uv run --isolated --no-project --with "$wheel" python -c 'import wyrd.testing' 2>/dev/null; then
+(cd "$out" && uv run --isolated --no-project --with "$wheel" python -I -c 'import pathlib, wyrd; p = pathlib.Path(wyrd.__file__).resolve(); assert "sdks/wyrd-sdk-python/python" not in p.as_posix(), f"loaded checkout instead of wheel: {p}"')
+if (cd "$out" && uv run --isolated --no-project --with "$wheel" python -I -c 'import wyrd.testing' 2>/dev/null); then
   echo 'FAIL: wyrd.testing leaked into the default wyrd-sdk-python wheel'
   exit 1
 fi
 # A bench build has the _benchmark submodule and the benchmark registry,
 # whose histogram setup message no other code carries.
-if uv run --isolated --no-project --with "$wheel" python -c 'import wyrd._wyrd._benchmark' 2>/dev/null; then
+if (cd "$out" && uv run --isolated --no-project --with "$wheel" python -I -c 'import wyrd._wyrd._benchmark' 2>/dev/null); then
   echo 'FAIL: the benchmark recorder leaked into the default wyrd-sdk-python wheel'
   exit 1
 fi
@@ -1636,7 +1736,7 @@ run = "cargo run -p wyrd-rust-examples --bin support_desk"
 [tasks."examples:typescript:support-desk"]
 description = "Run the support desk example against WYRD_SERVER_URL (TypeScript)"
 dir = "examples/support-desk/typescript"
-depends = ["ts:build"]
+depends = ["ts:build:dev"]
 run = "pnpm start"
 
 [tasks."examples:cli:registration-progress"]
@@ -1680,7 +1780,7 @@ run = "bash scripts/checks/verify-spa-rebuild.sh"
 
 [tasks."ui:check"]
 description = "Typecheck the wyrd-ai-ui package and the UI host, then run the UI unit and component tests"
-depends = ["ts:build"]
+depends = ["ts:build:dev"]
 dir = "crates/wyrd/wyrd-server/wyrd-ui"
 run = ["pnpm install --frozen-lockfile", "pnpm check", "pnpm test"]
 
@@ -2022,8 +2122,44 @@ description = "Install the sdks/wyrd-sdk-ts/ pnpm workspace (wyrd-ai + @wyrd/tes
 dir = "sdks/wyrd-sdk-ts"
 run = "pnpm install --frozen-lockfile"
 
+[tasks."ts:build:dev"]
+description = "Fast host Cargo build of the public wyrd-ai addon and TypeScript compilation (no host-triple target tree)"
+depends = ["ts:install"]
+run = """
+set -eu
+cargo build --locked -p wyrd-sdk-ts
+target_dir="${CARGO_TARGET_DIR:-target}"
+case "$(uname -s):$(uname -m)" in
+  Linux:x86_64)
+    src="${target_dir}/debug/libwyrd_sdk_ts.so"
+    dst="sdks/wyrd-sdk-ts/wyrd/wyrd.linux-x64-gnu.node"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    src="${target_dir}/debug/libwyrd_sdk_ts.so"
+    dst="sdks/wyrd-sdk-ts/wyrd/wyrd.linux-arm64-gnu.node"
+    ;;
+  Darwin:arm64)
+    src="${target_dir}/debug/libwyrd_sdk_ts.dylib"
+    dst="sdks/wyrd-sdk-ts/wyrd/wyrd.darwin-arm64.node"
+    ;;
+  *)
+    echo "unsupported host platform for wyrd-ai: $(uname -s):$(uname -m)" >&2
+    exit 1
+    ;;
+esac
+tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+cp -f "$src" "$tmp"
+mv -f "$tmp" "$dst"
+(
+  cd sdks/wyrd-sdk-ts/wyrd
+  cp index.d.ts index.d.cts
+  node -e 'require("node:fs").rmSync("dist", { recursive: true, force: true })'
+  pnpm exec tsc -p tsconfig.build.json
+)
+"""
+
 [tasks."ts:build"]
-description = "Build the public wyrd-ai napi addon (sdks/wyrd-sdk-ts/native) in the WYRD_PROFILE Cargo profile (default dev) + emit index.d.ts into sdks/wyrd-sdk-ts/wyrd (slice 13a)"
+description = "Authoritative napi generation and public wyrd-ai addon build (sdks/wyrd-sdk-ts/native) in the WYRD_PROFILE Cargo profile (default dev) + emit index.d.ts into sdks/wyrd-sdk-ts/wyrd (slice 13a)"
 depends = ["ts:install"]
 dir = "sdks/wyrd-sdk-ts/wyrd"
 run = "pnpm exec napi build --platform $([ \"${WYRD_PROFILE:-dev}\" = dev ] || echo --profile \"$WYRD_PROFILE\") --manifest-path ../native/Cargo.toml --output-dir . --package-json-path package.json && test ! -f index.js || mv index.js index.generated.cjs && cp index.d.ts index.d.cts && node -e 'require(\"node:fs\").rmSync(\"dist\", { recursive: true, force: true })' && pnpm exec tsc -p tsconfig.build.json && node -e 'require(\"node:fs\").rmSync(\"index.generated.cjs\", { force: true })'"
@@ -2031,8 +2167,10 @@ run = "pnpm exec napi build --platform $([ \"${WYRD_PROFILE:-dev}\" = dev ] || e
 [tasks."ts:build:testing"]
 description = "Build the private @wyrd/testing napi harness addon (sdks/wyrd-sdk-ts/native-testing) into sdks/wyrd-sdk-ts/testing using the host Cargo target directory; feeds the integration lane only (slice 13a)"
 depends = ["ts:install"]
+env = { WYRD_REQUIRE_SPA = "1" }
 run = """
 set -eu
+[ -f crates/wyrd/wyrd-server/wyrd-ui/dist-spa/index.html ] || mise run ui:build:spa
 cargo build --locked -p wyrd-sdk-ts-testing
 target_dir="${CARGO_TARGET_DIR:-target}"
 case "$(uname -s):$(uname -m)" in
@@ -2053,18 +2191,33 @@ case "$(uname -s):$(uname -m)" in
     exit 1
     ;;
 esac
-cp -f "$src" "$dst"
+tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+cp -f "$src" "$tmp"
+mv -f "$tmp" "$dst"
 """
 
 [tasks."ts:napi:check"]
-description = "Fail if the public wyrd-ai napi-generated index.d.ts is not committed/current (slice 13a; Node analogue of .pyi drift). Scoped to the SDK declaration, not the harness."
-depends = ["ts:build"]
-dir = "sdks/wyrd-sdk-ts/wyrd"
-run = "git diff --exit-code -- index.d.ts || { echo 'napi .d.ts drift - run mise run ts:build and commit sdks/wyrd-sdk-ts/wyrd/index.d.ts'; exit 1; }"
+description = "Fail if the public wyrd-ai napi-generated index.d.ts is not committed/current (slice 13a; Node analogue of .pyi drift), isolating explicit-target generation artifacts from the ordinary host target tree."
+depends = ["ts:install"]
+run = """
+set -eu
+target_base="${CARGO_TARGET_DIR:-target}"
+mkdir -p "$target_base"
+abs_base="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$target_base")"
+tmp_target="$(mktemp -d "$abs_base/napi-check.XXXXXX")"
+trap 'rm -rf "$tmp_target"' EXIT
+(
+  cd sdks/wyrd-sdk-ts/wyrd
+  pnpm exec napi build --platform --target-dir "$tmp_target" --manifest-path ../native/Cargo.toml --output-dir . --package-json-path package.json
+  test ! -f index.js || rm -f index.js
+  cp index.d.ts index.d.cts
+  git diff --exit-code -- index.d.ts || { echo 'napi .d.ts drift - run mise run ts:build and commit sdks/wyrd-sdk-ts/wyrd/index.d.ts'; exit 1; }
+)
+"""
 
 [tasks."ts:pack:check"]
 description = "Pack the compiled wyrd-ai and current-host napi addon, then import the installed package from a clean ESM project"
-depends = ["ts:build"]
+depends = ["ts:build:dev"]
 run = "node scripts/check_ts_package.mjs"
 
 [tasks."ts:format"]
@@ -2086,13 +2239,13 @@ run = "pnpm exec biome lint --error-on-warnings"
 
 [tasks."ts:typecheck"]
 description = "Typecheck wyrd-ai incl. integration sources that resolve the local @wyrd/testing workspace dep (slice 13a), the support-desk TypeScript reference app, and the docs examples"
-depends = ["ts:build", "ts:build:testing"]
+depends = ["ts:build:dev", "ts:build:testing"]
 dir = "sdks/wyrd-sdk-ts/wyrd"
 run = ["pnpm exec tsc --noEmit", "pnpm exec tsc --noEmit -p tsconfig.browser.json", "pnpm --dir .. --filter @wyrd/example-support-desk-app exec tsc --noEmit", "pnpm --dir .. --filter @wyrd/examples exec tsc --noEmit"]
 
 [tasks."ts:test:unit"]
 description = "wyrd-ai unit tests: auth-parity + an error-set native {value,error} envelope makes unwrapNative throw instanceof WyrdError (hand-authored TS class) exposing code/status/title/detail as properties, not parsed from message (slice 13a)"
-depends = ["ts:build", "ts:build:testing"]
+depends = ["ts:build:dev", "ts:build:testing"]
 dir = "sdks/wyrd-sdk-ts/wyrd"
 run = "pnpm exec vitest run tests/unit"
 
@@ -2103,7 +2256,7 @@ Vitest, which boots WyrdTestServer IN-PROCESS against the repository-managed Pos
 seeds a tenant, mints a key, and drives wyrd-ai against it, tearing down via shutdown()
 in finally — symmetric with the Python journey.
 """
-depends = ["ts:build", "ts:build:testing", "build:server"]
+depends = ["ts:build:dev", "ts:build:testing", "build:server"]
 
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && mise run ts:test:integration:inner'"
 [tasks."ts:test:integration:inner"]

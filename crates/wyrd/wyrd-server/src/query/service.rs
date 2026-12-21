@@ -505,6 +505,8 @@ async fn revalidated_http_with_authority(
     stream_authority: Option<wyrd_auth::authority::StreamAuthority>,
     mut stream: OracleQueryStream,
 ) -> Result<HttpQueryStream, WyrdError> {
+    #[cfg(not(feature = "test-support"))]
+    let _ = state;
     let Some(mut authority) = stream_authority else {
         return Ok(HttpQueryStream::Streaming {
             stream,

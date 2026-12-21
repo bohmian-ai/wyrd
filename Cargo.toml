@@ -236,6 +236,7 @@ statrs = "0.18"
 jsonpath-rust = "0.7"
 tracing-opentelemetry = "0.32"
 pyo3 = { version = "0.29", features = ["abi3-py310", "chrono", "py-clone"] }
+pyo3-build-config = "0.29"
 toml = "0.8"
 toml_edit = "0.22"
 shellexpand = "3"
@@ -433,6 +434,8 @@ assert_is_empty = "allow"
 # full debug info costs gigabytes of linker memory and target/ per binary.
 [profile.dev]
 debug = "line-tables-only"
+incremental = true
+opt-level = 0
 
 # Pin build scripts and proc-macros to the same debug info. Left unset, Cargo
 # gives a build-time crate debug info only when the same build also uses it as

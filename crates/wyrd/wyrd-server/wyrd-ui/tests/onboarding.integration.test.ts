@@ -7,6 +7,12 @@
 import { createServer } from 'node:http';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import {
+  extractProofLink,
+  mailCount as sharedMailCount,
+  newestMail as sharedNewestMail,
+  submitPasswordLogin,
+} from './support/browser';
 import { startFakeGoogle, type GoogleAccount } from './support/fake-google';
 
 type Onboarding = {
@@ -101,38 +107,18 @@ async function visitor(): Promise<{ context: BrowserContext; page: Page }> {
 }
 
 /** The text of the newest message Mailpit holds for `address`, waiting for it to arrive. */
-async function newestMail(address: string): Promise<string> {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    const search = await fetch(`${journey!.mail.api}/api/v1/search?query=${encodeURIComponent(`to:"${address}"`)}`);
-    const { messages } = (await search.json()) as { messages: { ID: string }[] };
-    if (messages.length) {
-      const message = await fetch(`${journey!.mail.api}/api/v1/message/${messages[0].ID}`);
-      return ((await message.json()) as { Text: string }).Text;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error('no message arrived');
-}
+const newestMail = (address: string) => sharedNewestMail(journey!.mail.api, address);
 
 /** How many messages Mailpit holds for `address`. */
-async function mailCount(address: string): Promise<number> {
-  const search = await fetch(`${journey!.mail.api}/api/v1/search?query=${encodeURIComponent(`to:"${address}"`)}`);
-  return ((await search.json()) as { messages: unknown[] }).messages.length;
-}
+const mailCount = (address: string) => sharedMailCount(journey!.mail.api, address);
 
 /** The link a proof message carries, its proof in the fragment. */
-function mailedLink(text: string): string {
-  const link = /(https?:\/\/\S+#proof=\S+)/.exec(text)?.[1];
-  expect(link, 'the message links its proof in a fragment').toBeDefined();
-  return link!;
-}
+const mailedLink = extractProofLink;
 
 /** Sign in to workspace `slug` with a password and wait for its home page. */
 async function signIn(page: Page, slug: string, username: string, password: string): Promise<void> {
   await page.goto(`${journey!.origin}/t/${slug}/login`);
-  await page.getByLabel('Username').fill(username);
-  await page.getByLabel('Password', { exact: true }).fill(password);
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await submitPasswordLogin(page, username, password);
   await page.waitForURL(`${journey!.origin}/t/${slug}`);
 }
 
@@ -244,11 +230,7 @@ test('an emailed proof creates a workspace whose administrator signs in with a p
 
   const returning = await visitor();
   try {
-    await returning.page.goto(`${journey.origin}/t/${slug}/login`);
-    await returning.page.getByLabel('Username').fill('owner');
-    await returning.page.getByLabel('Password', { exact: true }).fill('correct horse battery staple');
-    await returning.page.getByRole('button', { name: 'Sign in', exact: true }).click();
-    await returning.page.waitForURL(`${journey.origin}/t/${slug}`);
+    await signIn(returning.page, slug, 'owner', 'correct horse battery staple');
   } finally {
     await returning.context.close();
   }
@@ -367,9 +349,7 @@ test('a password account resets its password with a mailed code', async () => {
     await page.getByRole('button', { name: 'Set password' }).click();
     await page.waitForURL(`${journey.origin}/t/${slug}/login?reset=done`);
     await page.getByText('Password set. Sign in with your new password.').waitFor();
-    await page.getByLabel('Username').fill('owner');
-    await page.getByLabel('Password', { exact: true }).fill('a brand new passphrase for owner');
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await submitPasswordLogin(page, 'owner', 'a brand new passphrase for owner');
     await page.waitForURL(`${journey.origin}/t/${slug}`);
   } finally {
     await context.close();

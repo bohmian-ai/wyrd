@@ -40,7 +40,11 @@ import type {
   SignupProofResponse,
   SignupVerifyRequest,
 } from '@spa/generated/contracts';
-import { credentialsPath } from './account';
+import {
+  credentialItemPath,
+  credentialsPath,
+  principalCredentialsBasePath,
+} from './account';
 import {
   classifyHttpError,
   isAbortError,
@@ -53,6 +57,17 @@ type RequestMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function readResponseText(response: Response): Promise<string> {
+  try {
+    return await response.text();
+  } catch (cause) {
+    if (isAbortError(cause)) {
+      throw new SpaHttpError(0, localFailureDisplay('aborted'), 'aborted', null);
+    }
+    throw new SpaHttpError(0, localFailureDisplay('network'), 'network', null);
+  }
 }
 
 /**
@@ -85,7 +100,15 @@ async function sendSameOrigin(
   }
 
   if (!response.ok) {
-    const rawError = await response.json().catch(() => null);
+    const rawText = await readResponseText(response);
+    let rawError: unknown = null;
+    if (rawText.trim().length > 0) {
+      try {
+        rawError = JSON.parse(rawText);
+      } catch {
+        rawError = null;
+      }
+    }
     const problem = parseProblem(response.status, rawError);
     throw new SpaHttpError(response.status, problem, classifyHttpError(response.status, problem), problem);
   }
@@ -98,9 +121,10 @@ async function sendSameOrigin(
     return undefined;
   }
 
+  const rawText = await readResponseText(response);
   let parsed: unknown;
   try {
-    parsed = await response.json();
+    parsed = JSON.parse(rawText);
   } catch {
     throw new SpaHttpError(response.status, localFailureDisplay('malformed'), 'malformed', null);
   }
@@ -134,7 +158,18 @@ export async function getBrowserSessions(
 ): Promise<BrowserSessionsResponse> {
   const qs = query.tenant ? `?tenant=${encodeURIComponent(query.tenant)}` : '';
   const raw = expectObject(await sendSameOrigin('GET', `/auth/browser/session${qs}`, 200, { signal }), 200);
-  if (!Array.isArray(raw.sessions)) malformed(200);
+  if (
+    !Array.isArray(raw.sessions) ||
+    !raw.sessions.every(
+      (item) =>
+        isRecord(item) &&
+        typeof item.tenant === 'string' &&
+        typeof item.principal_id === 'string' &&
+        typeof item.credential === 'string',
+    )
+  ) {
+    malformed(200);
+  }
   return raw as unknown as BrowserSessionsResponse;
 }
 
@@ -243,7 +278,12 @@ export async function postDiscoveryVerify(body: DiscoveryVerifyRequest): Promise
     await sendSameOrigin('POST', '/auth/browser/workspaces/verify', 200, { body }),
     200,
   );
-  if (!Array.isArray(raw.workspaces)) malformed(200);
+  if (
+    !Array.isArray(raw.workspaces) ||
+    !raw.workspaces.every((item) => isRecord(item) && typeof item.tenant === 'string')
+  ) {
+    malformed(200);
+  }
   return raw as unknown as DiscoveryPage;
 }
 
@@ -257,7 +297,12 @@ export async function getDiscoveryPage(
     await sendSameOrigin('GET', `/auth/browser/workspaces${qs}`, 200, { signal }),
     200,
   );
-  if (!Array.isArray(raw.workspaces)) malformed(200);
+  if (
+    !Array.isArray(raw.workspaces) ||
+    !raw.workspaces.every((item) => isRecord(item) && typeof item.tenant === 'string')
+  ) {
+    malformed(200);
+  }
   return raw as unknown as DiscoveryPage;
 }
 
@@ -300,7 +345,12 @@ export async function listPrincipalCredentials(
 ): Promise<CredentialListResponse> {
   const path = `/v1/tenants/${encodeURIComponent(tenantKey)}${credentialsPath(principalId, query)}`;
   const raw = expectObject(await sendSameOrigin('GET', path, 200, { signal }), 200);
-  if (!Array.isArray(raw.credentials)) malformed(200);
+  if (
+    !Array.isArray(raw.credentials) ||
+    !raw.credentials.every((item) => isRecord(item) && typeof item.id === 'string')
+  ) {
+    malformed(200);
+  }
   return raw as unknown as CredentialListResponse;
 }
 
@@ -310,7 +360,7 @@ export async function postCreateUserCredential(
   principalId: string,
   body: CreateUserCredentialRequest,
 ): Promise<IssuedCredential> {
-  const path = `/v1/tenants/${encodeURIComponent(tenantKey)}/principals/${encodeURIComponent(principalId)}/credentials`;
+  const path = `/v1/tenants/${encodeURIComponent(tenantKey)}${principalCredentialsBasePath(principalId)}`;
   const raw = expectObject(await sendSameOrigin('POST', path, 200, { body }), 200);
   if (typeof raw.id !== 'string' || typeof raw.credential !== 'string') malformed(200);
   return raw as unknown as IssuedCredential;
@@ -322,6 +372,6 @@ export async function deleteUserCredential(
   principalId: string,
   credentialId: string,
 ): Promise<void> {
-  const path = `/v1/tenants/${encodeURIComponent(tenantKey)}/principals/${encodeURIComponent(principalId)}/credentials/${encodeURIComponent(credentialId)}`;
+  const path = `/v1/tenants/${encodeURIComponent(tenantKey)}${credentialItemPath(principalId, credentialId)}`;
   await sendSameOrigin('DELETE', path, 204, { expectEmpty: true });
 }

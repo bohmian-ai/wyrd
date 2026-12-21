@@ -2902,11 +2902,17 @@ async fn terminal_selection_and_inspection_use_run_state() {
     let limits = HostedLimits::default();
     let caller = leased.publisher([]);
     let task = TaskId::new("review").expect("task");
+    let second_task = TaskId::new("judge").expect("second task");
     leased
         .run
         .begin(&Producer::plain(&task, 1))
         .await
         .expect("the attempt begins");
+    leased
+        .run
+        .begin(&Producer::plain(&second_task, 1))
+        .await
+        .expect("the second attempt begins");
     let producer = Producer {
         step_id: task.clone(),
         item_index: None,
@@ -2979,7 +2985,7 @@ async fn terminal_selection_and_inspection_use_run_state() {
             .expect("the body reads");
         serde_json::from_slice::<Value>(&body).expect("the page is JSON")
     };
-    let invocations = read("invocations").await;
+    let invocations = read("invocations?limit=200").await;
     assert_eq!(
         invocations["items"]
             .as_array()
@@ -2987,8 +2993,41 @@ async fn terminal_selection_and_inspection_use_run_state() {
             .iter()
             .map(|item| item["producer"]["step_id"].clone())
             .collect::<Vec<_>>(),
-        [json!("review")],
+        [json!("review"), json!("judge")],
         "{invocations}"
+    );
+    assert!(
+        invocations["next_cursor"].is_null(),
+        "complete page emits no continuation cursor: {invocations}"
+    );
+    let page1 = read("invocations?limit=1").await;
+    assert_eq!(
+        page1["items"]
+            .as_array()
+            .expect("page1 items")
+            .iter()
+            .map(|item| item["producer"]["step_id"].clone())
+            .collect::<Vec<_>>(),
+        [json!("review")],
+        "{page1}"
+    );
+    let cursor = page1["next_cursor"]
+        .as_str()
+        .expect("page1 emits continuation cursor");
+    let page2 = read(&format!("invocations?limit=1&cursor={cursor}")).await;
+    assert_eq!(
+        page2["items"]
+            .as_array()
+            .expect("page2 items")
+            .iter()
+            .map(|item| item["producer"]["step_id"].clone())
+            .collect::<Vec<_>>(),
+        [json!("judge")],
+        "{page2}"
+    );
+    assert!(
+        page2["next_cursor"].is_null(),
+        "final invocation page ends continuation: {page2}"
     );
     let publications = read("publications").await;
     assert_eq!(

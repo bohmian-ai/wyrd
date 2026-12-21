@@ -59,14 +59,27 @@ export function turnstile(): Promise<Turnstile> {
   return loading;
 }
 
-/** Local display state for one known onboarding refusal; codes are constrained to `WyrdErrorCode`. */
-function notice(
-  status: number,
-  title: string,
-  remediation: string,
-  code?: WyrdErrorCode,
-): ShownProblem {
-  return code ? { status, code, title, remediation } : { status, title, remediation };
+/** Local presentation wording for onboarding states (never fabricates server codes or statuses). */
+function notice(title: string, remediation: string): ShownProblem {
+  return { title, remediation };
+}
+
+/** Match a displayed problem (including one enriched with real server status/code) against a canonical wording template. */
+export function isProblem(issue: ShownProblem | null | undefined, target: ShownProblem): boolean {
+  return issue != null && issue.title === target.title;
+}
+
+/** Combine human-readable onboarding wording with actual server status/code metadata. */
+function withServerMetadata(wording: ShownProblem, cause: SpaHttpError): ShownProblem {
+  const server = cause.serverProblem;
+  return {
+    title: wording.title,
+    remediation: wording.remediation,
+    status: cause.status,
+    ...(server?.code ? { code: server.code } : {}),
+    ...(server?.detail ? { detail: server.detail } : {}),
+    ...(server?.details !== undefined ? { details: server.details } : {}),
+  };
 }
 
 /** Display names of the shared sign-in providers. */
@@ -75,118 +88,78 @@ export const PROVIDERS: Record<SocialProvider, string> = { google: 'Google', git
 /** The refusals the onboarding pages explain in their own words. */
 export const PROBLEMS = {
   failed: notice(
-    401,
     'Sign-in was not confirmed',
     'The provider did not confirm who you are, so no workspace was created. Try again.',
   ),
   taken: notice(
-    409,
     'That URL is already taken',
     'Choose a different URL slug and create the workspace again.',
-    'WYRD_SPEC_409_CONFLICT',
   ),
   limit: notice(
-    403,
     'Workspace limit reached',
     'This account already owns the maximum number of workspaces. Sign in to an existing workspace, or contact the operator to raise the limit.',
-    'WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT',
   ),
   challenge: notice(
-    403,
     'Challenge not passed',
     'Complete the challenge below, then create the workspace again.',
-    'WYRD_AUTH_403_SIGNUP_CHALLENGE',
   ),
   disabled: notice(
-    401,
     'Workspace signup is no longer available',
     'The operator turned off signup, or this sign-in method, after you started. No workspace was created.',
-    'WYRD_AUTH_401_INVALID_TOKEN',
   ),
   expired: notice(
-    400,
     'This signup expired',
     'Start again to confirm who you are, then name your workspace.',
-    'WYRD_AUTH_400_INVALID_STATE',
   ),
   contact: notice(
-    409,
     'Confirm an email address to continue',
     'GitHub did not share a verified email address. Confirm one by email; you still sign in with GitHub and set no password.',
-    'WYRD_SPEC_409_CONFLICT',
   ),
   contactNoMail: notice(
-    409,
     'GitHub did not share a verified email address',
     'This deployment cannot send email, so this account cannot create a workspace. Verify an email address at GitHub, then start again.',
-    'WYRD_SPEC_409_CONFLICT',
   ),
   created: notice(
-    409,
     'This signup already created a workspace',
     'Sign in to the workspace it created from that workspace’s sign-in page.',
-    'WYRD_SPEC_409_CONFLICT',
   ),
   proofInvalid: notice(
-    401,
     'This link was not accepted',
     'Each link works once, and only in the browser that asked for it. Open the newest message in that browser, or start again.',
-    'WYRD_AUTH_401_ONE_TIME_CODE_INVALID',
   ),
   readExpired: notice(
-    400,
     'This list expired',
     'The list stays readable for five minutes. Request a new link to see it again.',
-    'WYRD_AUTH_400_INVALID_STATE',
   ),
   discoveryOff: notice(
-    403,
     'Finding workspaces by email is not available',
     'This deployment does not send email. Use a saved workspace URL, an invitation link, or ask your administrator.',
-    'WYRD_AUTH_403_METHOD_UNAVAILABLE',
   ),
   proofExpired: notice(
-    400,
     'This link expired',
     'Links last fifteen minutes. Start again to get a new one.',
-    'WYRD_AUTH_400_INVALID_STATE',
   ),
   recent: notice(
-    403,
     'Sign in again first',
     'Changing your recovery email needs a password or provider sign-in from the last five minutes.',
-    'WYRD_AUTH_403_RECENT_LOGIN_REQUIRED',
   ),
   contactOff: notice(
-    403,
     'Recovery email is not available',
     'This deployment does not send email. An administrator can still issue you a reset code.',
-    'WYRD_AUTH_403_METHOD_UNAVAILABLE',
   ),
   signedOut: notice(
-    401,
     'You are signed out',
     'Sign in to this workspace in this browser, then open the link again.',
-    'WYRD_AUTH_401_INVALID_TOKEN',
   ),
   resetCode: notice(
-    401,
     'Reset code not accepted',
     'A code works once, for fifteen minutes, and a newer request replaces it. Request a new code, or ask an administrator for one.',
-    'WYRD_AUTH_401_ONE_TIME_CODE_INVALID',
   ),
   resetOff: notice(
-    403,
     'Password reset is not available',
     'This workspace does not offer password sign-in. Sign in with SSO from the sign-in page.',
-    'WYRD_AUTH_403_METHOD_UNAVAILABLE',
   ),
-  unavailable: notice(
-    502,
-    'Upstream dependency failed',
-    'Please try again later.',
-    'WYRD_SPEC_502_UPSTREAM_FAILURE',
-  ),
+  unavailable: notice('Upstream dependency failed', 'Please try again later.'),
 } as const;
 
 /** Throttle titles by server code; Entry tells the person when to retry. */
@@ -197,10 +170,8 @@ const THROTTLES: Partial<Record<WyrdErrorCode, string>> = {
 };
 
 /**
- * Map a transport `SpaHttpError` to the onboarding display state: `known` when
- * it matches a specific server code, a throttle carrying its retry details,
- * the server's own public title and remediation for another 4xx, a local
- * browser failure display for network/malformed/aborted errors, else unavailable.
+ * Map a transport `SpaHttpError` to the onboarding display state while
+ * preserving the server's actual HTTP status and error code.
  */
 export function refusal(
   cause: unknown,
@@ -212,17 +183,17 @@ export function refusal(
   }
   const server = cause.serverProblem;
   const code = server?.code as WyrdErrorCode | undefined;
-  if (code && known[code]) return known[code];
+  if (code && known[code]) return withServerMetadata(known[code], cause);
   if (code && THROTTLES[code]) {
     return {
-      status: 429,
+      status: cause.status,
       code,
       title: THROTTLES[code],
       remediation: '',
       details: server?.details,
     };
   }
-  if (cause.status >= 400 && cause.status < 500 && server) {
+  if (server) {
     return {
       status: cause.status,
       code: server.code,
@@ -232,7 +203,7 @@ export function refusal(
       details: server.details,
     };
   }
-  return PROBLEMS.unavailable;
+  return cause.problem;
 }
 
 /** The refusals of a pasted or linked email proof. */
@@ -282,7 +253,7 @@ export async function fetchSignupProof(signal?: AbortSignal): Promise<SignupProo
     return await getSignupProof(signal);
   } catch (cause) {
     if (cause instanceof SpaHttpError && cause.status === 401) {
-      throw new SpaHttpError(401, PROBLEMS.expired, 'client', cause.serverProblem);
+      throw new SpaHttpError(401, withServerMetadata(PROBLEMS.expired, cause), 'client', cause.serverProblem);
     }
     throw cause;
   }
@@ -300,13 +271,13 @@ export function resolveCompletionRefusal(
         ? (rawDetails as { reason?: unknown; field?: unknown; tenant?: unknown })
         : {};
     if (details.reason === 'contact_required') {
-      return { problem: mail ? PROBLEMS.contact : PROBLEMS.contactNoMail };
+      return { problem: withServerMetadata(mail ? PROBLEMS.contact : PROBLEMS.contactNoMail, cause) };
     }
     if (details.reason === 'workspace_created') {
-      return { problem: PROBLEMS.created };
+      return { problem: withServerMetadata(PROBLEMS.created, cause) };
     }
     return {
-      problem: PROBLEMS.taken,
+      problem: withServerMetadata(PROBLEMS.taken, cause),
       resumeSlug:
         details.field === 'slug' && typeof details.tenant === 'string' ? details.tenant : undefined,
     };
@@ -383,7 +354,7 @@ export async function fetchDiscoveryPage(
     return await getDiscoveryPage({ cursor }, signal);
   } catch (cause) {
     if (cause instanceof SpaHttpError && cause.serverProblem?.code === 'WYRD_AUTH_400_INVALID_STATE') {
-      throw new SpaHttpError(400, PROBLEMS.readExpired, 'client', cause.serverProblem);
+      throw new SpaHttpError(400, withServerMetadata(PROBLEMS.readExpired, cause), 'client', cause.serverProblem);
     }
     throw cause;
   }

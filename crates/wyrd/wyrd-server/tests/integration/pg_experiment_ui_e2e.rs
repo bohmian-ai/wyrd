@@ -781,12 +781,19 @@ async fn experiment_ui_journey() {
         .as_str()
         .expect("alpha runId");
     let beta_run_id = fixture_b["runId"].as_str().expect("beta runId");
+    let populated_table = fixture_a["trialAlpha"]["populatedTable"]
+        .as_str()
+        .expect("populatedTable");
+    let empty_table = fixture_a["trialAlpha"]["emptyTable"]
+        .as_str()
+        .expect("emptyTable");
+    let beta_table = fixture_b["tableName"].as_str().expect("beta tableName");
     let total_runs =
         usize::try_from(fixture_a["totalRuns"].as_u64().expect("totalRuns")).expect("usize");
 
     let http = reqwest::Client::new();
 
-    // 1. Multipage Run search (>50 seeded Runs) returns page 1 (50) + disjoint continuation.
+    // 1. Multipage Run search (>50 seeded Runs) returns 50 + disjoint continuation with unique Run IDs.
     let query1 = wyrd_spec::experiment::RunQuery {
         experiment: Some(wyrd_spec::experiment::ExperimentSelector::Name(
             exp_name.parse().expect("experiment CardName"),
@@ -807,6 +814,11 @@ async fn experiment_ui_journey() {
     let page1: Value = page1_resp.json().await.expect("runs page 1 json");
     let p1_runs = page1["items"].as_array().expect("items array");
     assert_eq!(p1_runs.len(), 50);
+    let p1_ids: std::collections::BTreeSet<String> = p1_runs
+        .iter()
+        .map(|row| row["run_id"].as_str().expect("run_id").to_owned())
+        .collect();
+    assert_eq!(p1_ids.len(), 50, "page 1 Run IDs must be unique");
     let next_cursor = page1["next_cursor"]
         .as_str()
         .expect("runs page 1 has next_cursor");
@@ -826,9 +838,27 @@ async fn experiment_ui_journey() {
     assert_eq!(page2_resp.status(), reqwest::StatusCode::OK);
     let page2: Value = page2_resp.json().await.expect("runs page 2 json");
     let p2_runs = page2["items"].as_array().expect("runs page 2 array");
-    assert_eq!(p1_runs.len() + p2_runs.len(), total_runs);
+    let p2_ids: std::collections::BTreeSet<String> = p2_runs
+        .iter()
+        .map(|row| row["run_id"].as_str().expect("run_id").to_owned())
+        .collect();
+    assert_eq!(p2_ids.len(), p2_runs.len(), "page 2 Run IDs must be unique");
+    assert!(
+        p1_ids.is_disjoint(&p2_ids),
+        "Run pages 1 and 2 must be disjoint"
+    );
+    let all_run_ids: std::collections::BTreeSet<&str> = p1_ids
+        .iter()
+        .chain(p2_ids.iter())
+        .map(String::as_str)
+        .collect();
+    assert_eq!(all_run_ids.len(), total_runs);
+    assert!(
+        all_run_ids.contains(alpha_run_id),
+        "union includes trial-alpha"
+    );
 
-    // 2. Multipage Run files (>50 seeded files) returns 50 + disjoint continuation.
+    // 2. Multipage Run files (>50 seeded files) returns 50 + disjoint path-ordered continuation.
     let files1_resp = http
         .get(format!(
             "{server}/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}/files?limit=50"
@@ -841,6 +871,16 @@ async fn experiment_ui_journey() {
     let files1: Value = files1_resp.json().await.expect("files page 1 json");
     let f1 = files1["items"].as_array().expect("files items array");
     assert_eq!(f1.len(), 50);
+    let f1_paths: std::collections::BTreeSet<String> = f1
+        .iter()
+        .map(|row| {
+            row["relative_path"]
+                .as_str()
+                .expect("relative_path")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(f1_paths.len(), 50, "page 1 file paths must be unique");
     let files_cursor = files1["next_cursor"]
         .as_str()
         .expect("files page 1 has next_cursor");
@@ -855,12 +895,27 @@ async fn experiment_ui_journey() {
         .expect("files page 2");
     assert_eq!(files2_resp.status(), reqwest::StatusCode::OK);
     let files2: Value = files2_resp.json().await.expect("files page 2 json");
+    let f2 = files2["items"].as_array().expect("files page 2");
+    let f2_paths: std::collections::BTreeSet<String> = f2
+        .iter()
+        .map(|row| {
+            row["relative_path"]
+                .as_str()
+                .expect("relative_path")
+                .to_owned()
+        })
+        .collect();
     assert!(
-        !files2["items"].as_array().expect("files page 2").is_empty(),
+        !f2_paths.is_empty(),
         "second page of files must be non-empty"
     );
+    assert_eq!(f2_paths.len(), f2.len(), "page 2 file paths must be unique");
+    assert!(
+        f1_paths.is_disjoint(&f2_paths),
+        "file pages 1 and 2 must be disjoint"
+    );
 
-    // 3. Run detail preserves metrics, parameters, artifacts, and lineage.
+    // 3. Run detail, actual file preview + byte-exact download, and native Bifrost tables.
     let detail_resp = http
         .get(format!(
             "{server}/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"
@@ -872,55 +927,317 @@ async fn experiment_ui_journey() {
     assert_eq!(detail_resp.status(), reqwest::StatusCode::OK);
     let detail: Value = detail_resp.json().await.expect("run detail json");
     assert_eq!(detail["run_name"], "trial-alpha");
+    let (alpha_artifact_uid, alpha_rel_path) = f1
+        .iter()
+        .chain(f2.iter())
+        .find(|row| row["path"] == "notes/readme.txt")
+        .map(|row| {
+            (
+                row["artifact"]["uid"]
+                    .as_str()
+                    .expect("notes/readme.txt artifact.uid")
+                    .to_owned(),
+                row["relative_path"]
+                    .as_str()
+                    .expect("notes/readme.txt relative_path")
+                    .to_owned(),
+            )
+        })
+        .expect("notes/readme.txt file row");
+    let (binary_artifact_uid, binary_rel_path) = f1
+        .iter()
+        .chain(f2.iter())
+        .find(|row| row["path"] == "weights/model.bin")
+        .map(|row| {
+            (
+                row["artifact"]["uid"]
+                    .as_str()
+                    .expect("weights/model.bin artifact.uid")
+                    .to_owned(),
+                row["relative_path"]
+                    .as_str()
+                    .expect("weights/model.bin relative_path")
+                    .to_owned(),
+            )
+        })
+        .expect("weights/model.bin file row");
 
-    // 4. Unauthorized same-tenant viewer and cross-tenant admin are both refused.
-    let denied_run = http
-        .get(format!(
-            "{server}/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"
-        ))
-        .header("x-wyrd-access-token", format!("Bearer {denied_a_token}"))
+    // Text preview returns exact uploaded content.
+    let preview_resp = http
+        .post(format!("{server}/v1/tenants/exp-alpha/cards/preview"))
+        .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+        .json(&json!({
+            "card_uid": alpha_artifact_uid,
+            "relative_path": alpha_rel_path,
+            "selection": { "text": {} },
+        }))
         .send()
         .await
-        .expect("denied same-tenant read");
-    assert_eq!(denied_run.status(), reqwest::StatusCode::FORBIDDEN);
+        .expect("readme preview");
+    assert_eq!(preview_resp.status(), reqwest::StatusCode::OK);
+    let preview_json: Value = preview_resp.json().await.expect("preview json");
+    assert!(
+        preview_json.to_string().contains("trial-alpha"),
+        "preview must return actual readme content: {preview_json}"
+    );
 
-    let cross_a_reads_b = http
-        .get(format!(
-            "{server}/v1/tenants/exp-beta/experiments/runs/{beta_run_id}"
-        ))
+    // Binary download returns exact uploaded bytes with nosniff.
+    let dl_init = http
+        .post(format!("{server}/v1/tenants/exp-alpha/cards/download/init"))
+        .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+        .json(&json!({
+            "card_uid": binary_artifact_uid,
+            "relative_path": binary_rel_path,
+        }))
+        .send()
+        .await
+        .expect("binary download init");
+    assert_eq!(dl_init.status(), reqwest::StatusCode::OK);
+    let dl_json: Value = dl_init.json().await.expect("download init json");
+    let dl_url = dl_json["plan"]["get_url"]
+        .as_str()
+        .expect("download plan.get_url");
+    let full_dl_url = if dl_url.starts_with("http") {
+        dl_url.to_owned()
+    } else {
+        format!("{server}{dl_url}")
+    };
+    let dl_bytes_resp = http
+        .get(&full_dl_url)
         .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
         .send()
         .await
-        .expect("cross-tenant A->B");
-    assert!(
-        matches!(
-            cross_a_reads_b.status(),
-            reqwest::StatusCode::UNAUTHORIZED
-                | reqwest::StatusCode::FORBIDDEN
-                | reqwest::StatusCode::NOT_FOUND
-        ),
-        "A must not read B: {}",
-        cross_a_reads_b.status()
+        .expect("binary download bytes");
+    assert_eq!(dl_bytes_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        dl_bytes_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
     );
+    let downloaded_bytes = dl_bytes_resp.bytes().await.expect("download bytes");
+    assert_eq!(downloaded_bytes.as_ref(), UNSUPPORTED_BINARY);
 
-    let cross_b_reads_a = http
-        .get(format!(
-            "{server}/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"
-        ))
-        .header("x-wyrd-access-token", format!("Bearer {admin_b_token}"))
+    // Native Bifrost output tables distinguish populated vs empty tables via real SQL reads.
+    let admin_a_client = sdk_client(
+        &srv,
+        &secrecy::SecretString::from(
+            fixture_a["adminKey"]
+                .as_str()
+                .expect("tenant A adminKey")
+                .to_owned(),
+        ),
+    );
+    let bifrost_a = wyrd_client::bifrost::Bifrost::connect_with(
+        &admin_a_client,
+        wyrd_client::bifrost::BifrostOptions::default(),
+    )
+    .await
+    .expect("bifrost A connects");
+    let mut pop_stream = bifrost_a
+        .query(&wyrd_spec::vala::api::BifrostQueryRequest {
+            sql: format!("SELECT COUNT(*) AS n FROM {populated_table}"),
+            params: Vec::new(),
+            deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
+        })
+        .await
+        .expect("populated native table query succeeds");
+    let pop_batch = pop_stream
+        .next_batch()
+        .await
+        .expect("pop batch")
+        .expect("pop row");
+    let pop_count = pop_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .expect("int64 count")
+        .value(0);
+    assert!(pop_count > 0, "populated native output table has rows");
+
+    let mut empty_stream = bifrost_a
+        .query(&wyrd_spec::vala::api::BifrostQueryRequest {
+            sql: format!("SELECT COUNT(*) AS n FROM {empty_table}"),
+            params: Vec::new(),
+            deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
+        })
+        .await
+        .expect("empty native table query succeeds");
+    let empty_batch = empty_stream
+        .next_batch()
+        .await
+        .expect("empty batch")
+        .expect("empty row");
+    let empty_count = empty_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow::array::Int64Array>()
+        .expect("int64 count")
+        .value(0);
+    assert_eq!(empty_count, 0, "empty native output table has 0 rows");
+
+    // 4. Full refusal matrix: same-tenant denied viewer AND cross-tenant reads through BOTH
+    // the foreign workspace path AND the caller's own workspace path.
+    for denied_path in [
+        format!("/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"),
+        format!("/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}/files?limit=50"),
+    ] {
+        let resp = http
+            .get(format!("{server}{denied_path}"))
+            .header("x-wyrd-access-token", format!("Bearer {denied_a_token}"))
+            .send()
+            .await
+            .expect("denied same-tenant read");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "{denied_path}"
+        );
+    }
+    let denied_preview = http
+        .post(format!("{server}/v1/tenants/exp-alpha/cards/preview"))
+        .header("x-wyrd-access-token", format!("Bearer {denied_a_token}"))
+        .json(&json!({
+            "card_uid": alpha_artifact_uid,
+            "relative_path": alpha_rel_path,
+            "selection": { "text": {} },
+        }))
         .send()
         .await
-        .expect("cross-tenant B->A");
-    assert!(
-        matches!(
-            cross_b_reads_a.status(),
-            reqwest::StatusCode::UNAUTHORIZED
-                | reqwest::StatusCode::FORBIDDEN
-                | reqwest::StatusCode::NOT_FOUND
+        .expect("denied preview");
+    assert_eq!(denied_preview.status(), reqwest::StatusCode::FORBIDDEN);
+    let denied_a_client = sdk_client(
+        &srv,
+        &secrecy::SecretString::from(
+            fixture_a["deniedKey"]
+                .as_str()
+                .expect("tenant A deniedKey")
+                .to_owned(),
         ),
-        "B must not read A: {}",
-        cross_b_reads_a.status()
     );
+    let bifrost_denied = wyrd_client::bifrost::Bifrost::connect_with(
+        &denied_a_client,
+        wyrd_client::bifrost::BifrostOptions::default(),
+    )
+    .await
+    .expect("denied bifrost connects");
+    assert!(
+        bifrost_denied
+            .query(&wyrd_spec::vala::api::BifrostQueryRequest {
+                sql: format!("SELECT COUNT(*) FROM {populated_table}"),
+                params: Vec::new(),
+                deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
+            })
+            .await
+            .is_err(),
+        "denied same-tenant viewer must not query native output table"
+    );
+
+    // Cross-tenant A -> B on BOTH foreign path (`/v1/tenants/exp-beta/...`) and caller's own path (`/v1/tenants/exp-alpha/...`).
+    for (label, path) in [
+        (
+            "A->B foreign path run",
+            format!("/v1/tenants/exp-beta/experiments/runs/{beta_run_id}"),
+        ),
+        (
+            "A->B foreign path files",
+            format!("/v1/tenants/exp-beta/experiments/runs/{beta_run_id}/files"),
+        ),
+        (
+            "A->B own path foreign run",
+            format!("/v1/tenants/exp-alpha/experiments/runs/{beta_run_id}"),
+        ),
+        (
+            "A->B own path foreign files",
+            format!("/v1/tenants/exp-alpha/experiments/runs/{beta_run_id}/files"),
+        ),
+    ] {
+        let resp = http
+            .get(format!("{server}{path}"))
+            .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+            .send()
+            .await
+            .expect(label);
+        assert!(
+            matches!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED
+                    | reqwest::StatusCode::FORBIDDEN
+                    | reqwest::StatusCode::NOT_FOUND
+            ),
+            "{label}: {}",
+            resp.status()
+        );
+    }
+    assert!(
+        bifrost_a
+            .query(&wyrd_spec::vala::api::BifrostQueryRequest {
+                sql: format!("SELECT COUNT(*) FROM {beta_table}"),
+                params: Vec::new(),
+                deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
+            })
+            .await
+            .is_err(),
+        "tenant A must not query tenant B's native table"
+    );
+
+    // Cross-tenant B -> A on BOTH foreign path and caller's own path.
+    for (label, path) in [
+        (
+            "B->A foreign path run",
+            format!("/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}"),
+        ),
+        (
+            "B->A foreign path files",
+            format!("/v1/tenants/exp-alpha/experiments/runs/{alpha_run_id}/files"),
+        ),
+        (
+            "B->A own path foreign run",
+            format!("/v1/tenants/exp-beta/experiments/runs/{alpha_run_id}"),
+        ),
+        (
+            "B->A own path foreign files",
+            format!("/v1/tenants/exp-beta/experiments/runs/{alpha_run_id}/files"),
+        ),
+    ] {
+        let resp = http
+            .get(format!("{server}{path}"))
+            .header("x-wyrd-access-token", format!("Bearer {admin_b_token}"))
+            .send()
+            .await
+            .expect(label);
+        assert!(
+            matches!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED
+                    | reqwest::StatusCode::FORBIDDEN
+                    | reqwest::StatusCode::NOT_FOUND
+            ),
+            "{label}: {}",
+            resp.status()
+        );
+    }
+    let cross_b_preview_own = http
+        .post(format!("{server}/v1/tenants/exp-beta/cards/preview"))
+        .header("x-wyrd-access-token", format!("Bearer {admin_b_token}"))
+        .json(&json!({
+            "card_uid": alpha_artifact_uid,
+            "relative_path": alpha_rel_path,
+            "selection": { "text": {} },
+        }))
+        .send()
+        .await
+        .expect("B->A own path foreign card preview");
+    assert_eq!(cross_b_preview_own.status(), reqwest::StatusCode::NOT_FOUND);
 
     srv.shutdown().await.expect("server shuts down");
 }

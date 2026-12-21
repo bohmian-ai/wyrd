@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -74,19 +74,12 @@ impl LocalDev {
             .expect("isolated home");
         let version = env!("CARGO_PKG_VERSION");
         let root = home.path().join("wyrd/server");
-        let installed = root.join("versions").join(version);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&installed)
-            .expect("installation directory");
         let binary = assert_cmd::cargo::cargo_bin("wyrd").with_file_name("wyrd-server");
         assert!(
             binary.is_file(),
             "build the production wyrd-server binary through mise first"
         );
-        symlink(&binary, installed.join("wyrd-server")).expect("installed executable fixture");
-        symlink(format!("versions/{version}"), root.join("current")).expect("active version");
+        install_real_server_bundle(&root, &binary, version).await;
         Self {
             child: None,
             stdout: None,
@@ -882,28 +875,31 @@ async fn init_repeat_and_partial_failure_preserve_state() {
     assert!(errors.contains("readiness"), "{errors}");
     assert!(TcpListener::bind(&local.bind).is_ok());
 
-    // A missing or incompatible system Node on PATH has zero effect on `wyrd init`,
-    // and an active installation whose binary fails `check-spa` is refused as incomplete
-    // before migration while leaving recovery intact.
-    let tools = tempfile::tempdir().expect("PATH with broken Node");
-    let broken_node = tools.path().join("node");
-    fs::write(&broken_node, "#!/bin/sh\necho v14.0.0 >&2\nexit 1\n").expect("broken node");
-    fs::set_permissions(&broken_node, fs::Permissions::from_mode(0o755)).expect("executable");
-    let path_with_broken_node =
-        std::env::join_paths([tools.path(), Path::new("/usr/bin"), Path::new("/bin")])
-            .expect("PATH");
+    // A genuinely Node-free PATH (no `node` executable anywhere on PATH) has zero
+    // effect on `wyrd init`, and a real unembedded `wyrd-server` active binary is
+    // refused as incomplete before migration while leaving recovery intact.
+    let node_free = node_free_path();
+    let unembedded_bin =
+        std::path::PathBuf::from(std::env::var("WYRD_TEST_UNEMBEDDED_SERVER_BIN").expect(
+            "WYRD_TEST_UNEMBEDDED_SERVER_BIN must point to a real unembedded wyrd-server binary",
+        ));
+    assert!(
+        unembedded_bin.is_file(),
+        "real unembedded wyrd-server binary missing at {}",
+        unembedded_bin.display()
+    );
 
     let active_bin = local.home.path().join("wyrd/server/current/wyrd-server");
-    let saved_target = fs::read_link(&active_bin).expect("active binary symlink");
-    fs::remove_file(&active_bin).expect("remove binary symlink");
-    fs::write(
-        &active_bin,
-        "#!/bin/sh\necho 'SPA assets are not embedded in this build' >&2\nexit 70\n",
-    )
-    .expect("unembedded binary");
+    let backup_bin = local
+        .home
+        .path()
+        .join("wyrd/server/embedded-backup-wyrd-server");
+    fs::rename(&active_bin, &backup_bin).expect("move active embedded binary aside");
+    fs::copy(&unembedded_bin, &active_bin).expect("place real unembedded binary");
     fs::set_permissions(&active_bin, fs::Permissions::from_mode(0o755)).expect("executable");
     let unembedded_refused = local
         .command()
+        .env("PATH", &node_free)
         .args(["init", "--tenant", "local"])
         .output()
         .await
@@ -919,12 +915,12 @@ async fn init_repeat_and_partial_failure_preserve_state() {
         !String::from_utf8_lossy(&unembedded_refused.stdout).contains("Migrating"),
         "refused before migration"
     );
-    fs::remove_file(&active_bin).expect("remove fake unembedded binary");
-    symlink(&saved_target, &active_bin).expect("restore real embedded binary");
+    fs::remove_file(&active_bin).expect("remove real unembedded binary");
+    fs::rename(&backup_bin, &active_bin).expect("restore real embedded binary");
 
-    // A rejected signed upgrade carrying an unembedded binary leaves `current`
-    // pointing at the previous real installation, which still starts and serves
-    // the console without system Node on PATH.
+    // A rejected signed upgrade carrying the REAL unembedded wyrd-server binary leaves
+    // `current` pointing at the previous real installation, which still starts and serves
+    // the console on a genuinely Node-free PATH.
     {
         use ed25519_dalek::{Signer as _, SigningKey};
         use sha2::{Digest as _, Sha256};
@@ -932,36 +928,12 @@ async fn init_repeat_and_partial_failure_preserve_state() {
         use wiremock::{Mock, MockServer, ResponseTemplate};
         use wyrd_cli::server::ServerInstaller;
 
-        let target = match (std::env::consts::OS, std::env::consts::ARCH) {
-            ("macos", "aarch64") => "aarch64-apple-darwin",
-            ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-            _ => "x86_64-unknown-linux-gnu",
-        };
+        let target = host_target();
         let mut next_ver = semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("pkg version");
         next_ver.patch += 1;
         let tag = format!("v{next_ver}");
         let bundle_name = format!("wyrd-server-{target}.tar.gz");
-        let work = tempfile::tempdir().expect("upgrade scratch");
-        let content = work.path().join("content");
-        fs::create_dir_all(&content).expect("content dir");
-        let unembedded = content.join("wyrd-server");
-        fs::write(
-            &unembedded,
-            "#!/bin/sh\necho 'embedded SPA root returned 503' >&2\nexit 70\n",
-        )
-        .expect("unembedded binary");
-        fs::set_permissions(&unembedded, fs::Permissions::from_mode(0o755)).expect("exec");
-        let archive = work.path().join(&bundle_name);
-        let packed = std::process::Command::new("tar")
-            .args(["-czf"])
-            .arg(&archive)
-            .args(["-C"])
-            .arg(&content)
-            .arg(".")
-            .status()
-            .expect("tar packs");
-        assert!(packed.success());
-        let bytes = fs::read(&archive).expect("archive bytes");
+        let bytes = pack_real_server_bundle(&unembedded_bin);
         let sums = format!("{:x}  {bundle_name}\n", Sha256::digest(&bytes)).into_bytes();
         let signing_key = SigningKey::from_bytes(&[9; 32]);
         let sig = signing_key.sign(&sums).to_bytes().to_vec();
@@ -1016,7 +988,7 @@ async fn init_repeat_and_partial_failure_preserve_state() {
     assert!(TcpListener::bind(&local.bind).is_ok());
     let mut start_without_node = local.command();
     start_without_node
-        .env("PATH", &path_with_broken_node)
+        .env("PATH", &node_free)
         .args(["init", "--tenant", "local"]);
     local.start_with(start_without_node).await;
     local.sign_in_through_ui().await;
@@ -1715,12 +1687,15 @@ async fn serving(endpoint: &str) -> bool {
 /// Panics when the disclosure is missing, repeated, or the password does
 /// not sign in through the UI before and after the rerun.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "launches the built server and production UI; run via `mise run test:local-dev:journey`"]
+#[ignore = "launches the built server and embedded SPA; run via `mise run test:local-dev:journey`"]
 async fn init_first_use_discloses_admin_password_once() {
     let local = LocalDev::new().await;
+    let node_free = node_free_path();
     let init = || {
         let mut command = local.command();
-        command.args(["init", "--tenant", "local", "--non-interactive"]);
+        command
+            .env("PATH", &node_free)
+            .args(["init", "--tenant", "local", "--non-interactive"]);
         Guided::spawn(command)
     };
     let mut first = init();
@@ -1739,6 +1714,7 @@ async fn init_first_use_discloses_admin_password_once() {
         Some(format!("http://{}/t/local/login", local.bind))
     );
     local.sign_in_with_password(&password).await;
+    verify_interactive_chromium_entry(&format!("http://{}", local.bind), "admin", &password);
     first.interrupt().await;
 
     let mut rerun = init();
@@ -1750,6 +1726,178 @@ async fn init_first_use_discloses_admin_password_once() {
     );
     local.sign_in_with_password(&password).await;
     rerun.interrupt().await;
+}
+
+/// Host target triple matching `ServerInstaller` asset naming.
+fn host_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => "x86_64-unknown-linux-gnu",
+    }
+}
+
+/// Construct a `PATH` containing no `node` executable anywhere on its search
+/// entries, asserting `Command::new("node")` fails with `ErrorKind::NotFound`.
+///
+/// # Panics
+/// Panics if `PATH` cannot be joined or if `node` still resolves on the result.
+fn node_free_path() -> std::ffi::OsString {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let kept: Vec<std::path::PathBuf> = std::env::split_paths(&current)
+        .filter(|dir| !dir.join("node").exists())
+        .collect();
+    let joined = std::env::join_paths(&kept).expect("join node-free PATH");
+    let probe = std::process::Command::new("node")
+        .env("PATH", &joined)
+        .arg("--version")
+        .status();
+    assert!(
+        matches!(probe, Err(ref err) if err.kind() == std::io::ErrorKind::NotFound),
+        "node_free_path must exclude node completely; probe returned {probe:?}"
+    );
+    joined
+}
+
+/// Cached fast-compressed signed bundle bytes for the compiled embedded `wyrd-server`.
+static REAL_EMBEDDED_BUNDLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Pack `binary` into a fast-compressed `.tar.gz` bundle matching release layout.
+fn pack_real_server_bundle(binary: &Path) -> Vec<u8> {
+    let work = tempfile::tempdir().expect("real install bundle scratch");
+    let content = work.path().join("content");
+    fs::create_dir_all(&content).expect("content dir");
+    let staged = content.join("wyrd-server");
+    fs::copy(binary, &staged).expect("copy real wyrd-server binary");
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).expect("exec mode");
+    let archive = work.path().join("bundle.tar.gz");
+    let status = std::process::Command::new("tar")
+        .env("GZIP", "-1")
+        .args(["-czf"])
+        .arg(&archive)
+        .args(["-C"])
+        .arg(&content)
+        .arg(".")
+        .status()
+        .expect("tar packs real wyrd-server");
+    assert!(status.success(), "tar failed packing real wyrd-server");
+    fs::read(&archive).expect("bundle bytes")
+}
+
+/// Install the real compiled `binary` into `root` through `ServerInstaller`
+/// from a signed mock release bundle (matching production installation).
+///
+/// # Panics
+/// Panics if archiving, signing, serving, or installing the bundle fails.
+async fn install_real_server_bundle(root: &Path, binary: &Path, version: &str) {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use sha2::{Digest as _, Sha256};
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wyrd_cli::server::ServerInstaller;
+
+    let target = host_target();
+    let bundle_name = format!("wyrd-server-{target}.tar.gz");
+    let bytes = REAL_EMBEDDED_BUNDLE
+        .get_or_init(|| pack_real_server_bundle(binary))
+        .clone();
+    let sums = format!("{:x}  {bundle_name}\n", Sha256::digest(&bytes)).into_bytes();
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let sig = signing_key.sign(&sums).to_bytes().to_vec();
+
+    let mock = MockServer::start().await;
+    for (name, body) in [
+        (bundle_name.as_str(), bytes),
+        ("checksums.txt", sums),
+        ("checksums.txt.sig", sig),
+    ] {
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/dl/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&mock)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(wm_path("/releases"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "tag_name": format!("v{version}"),
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                { "name": bundle_name, "browser_download_url": format!("{}/dl/{bundle_name}", mock.uri()) },
+                { "name": "checksums.txt", "browser_download_url": format!("{}/dl/checksums.txt", mock.uri()) },
+                { "name": "checksums.txt.sig", "browser_download_url": format!("{}/dl/checksums.txt.sig", mock.uri()) }
+            ]
+        }])))
+        .mount(&mock)
+        .await;
+
+    let installer = ServerInstaller::new(
+        url::Url::parse(&format!("{}/releases", mock.uri())).expect("mock url"),
+        signing_key.verifying_key(),
+        root.to_path_buf(),
+        semver::Version::parse(version).expect("version"),
+        target,
+    )
+    .expect("real installer");
+    installer
+        .install()
+        .await
+        .expect("real embedded wyrd-server bundle installs");
+}
+
+/// Drive real headless Chromium interactively against the installed local
+/// server started on a Node-free PATH: open `/t/local/login`, sign in with
+/// `username`/`password`, verify `/t/local/settings/account` loads and reloads,
+/// and sign out cleanly.
+///
+/// # Panics
+/// Panics if Playwright/Chromium fails or any interactive assertion fails.
+fn verify_interactive_chromium_entry(origin: &str, username: &str, password: &str) {
+    let ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wyrd-server/wyrd-ui");
+    let script = r"
+import { chromium } from 'playwright';
+const [origin, username, password] = process.argv.slice(1);
+const browser = await chromium.launch({ headless: true });
+const context = await browser.newContext();
+const page = await context.newPage();
+try {
+  await page.goto(`${origin}/t/local/login`, { waitUntil: 'networkidle' });
+  await page.getByLabel('Username').fill(username);
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.waitForFunction(() => window.location.pathname === '/t/local', { timeout: 15000 });
+  await page.goto(`${origin}/t/local/settings/account`, { waitUntil: 'networkidle' });
+  await page.getByTestId('profile').waitFor({ timeout: 15000 });
+  const profileText = await page.getByTestId('profile').innerText();
+  if (!profileText.includes(username)) throw new Error(`missing username in profile: ${profileText}`);
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.getByTestId('profile').waitFor({ timeout: 15000 });
+  await page.getByRole('region', { name: 'Session' }).getByRole('button', { name: 'Sign out', exact: true }).click();
+  await page.waitForFunction(() => window.location.pathname === '/t/local/login', { timeout: 15000 });
+} finally {
+  await browser.close();
+}
+";
+    let output = std::process::Command::new("node")
+        .current_dir(&ui_dir)
+        .args([
+            "--input-type=module",
+            "-e",
+            script,
+            origin,
+            username,
+            password,
+        ])
+        .output()
+        .expect("run Playwright Chromium interactive check");
+    assert!(
+        output.status.success(),
+        "interactive Chromium entry failed ({}):\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 /// `wyrd init guided` on a terminal starts only the chosen installed agent,

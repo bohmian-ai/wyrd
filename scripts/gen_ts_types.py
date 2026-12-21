@@ -59,6 +59,7 @@ SHAPE_KEYWORDS = {
     "enum",
     "items",
     "oneOf",
+    "prefixItems",
     "properties",
     "type",
 }
@@ -277,6 +278,10 @@ class Lowering:
             return (
                 "union",
                 [self.expr(owner, {**schema, "type": kind}) for kind in kinds],
+            )
+        if "prefixItems" in schema:
+            raise SystemExit(
+                f"{owner}: tuple-form array (`prefixItems`) is not supported"
             )
         if kinds == "array":
             items = schema.get("items", True)
@@ -556,6 +561,18 @@ def lower(bundle: dict, audience: str = "sdk") -> dict[str, tuple]:
         if unknown_kinds:
             raise SystemExit(
                 f"typed_card_kinds: unknown CardKind entries {unknown_kinds!r}"
+            )
+        synthesized_names = (
+            {f"Registered{kind}Card" for kind in card_kinds}
+            | {"RegisteredUntypedCard", "TypedCardKind", "RegisteredCard"}
+        )
+        reachable_defs = (
+            inputs | split | responses | {target(roots, root) for root in wire_roots}
+        )
+        collisions = sorted(synthesized_names & reachable_defs)
+        if collisions:
+            raise SystemExit(
+                f"{collisions[0]}: definition name collides with synthesized Card envelope type"
             )
         schema = definitions["Card"]
         names = []

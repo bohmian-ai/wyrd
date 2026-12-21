@@ -7,6 +7,7 @@
  * (configured with the same `WYRD_PUBLIC_URL`), configures Keycloak and Dex,
  * and launches this file via the shared Vitest launcher.
  */
+import { createServer, request as httpRequest, type Server } from 'node:http';
 import { chromium, type Browser as Chromium, type Page } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { createHumanUser } from './support/browser';
@@ -38,11 +39,72 @@ const journeyTimeout = 60_000;
 const LOCAL_PASSWORD = 'production-auth-local-password-1';
 
 let chrome: Chromium;
+/**
+ * Test-only HTTP transport forwarder bound on `journey.origin` that forwards
+ * real Chromium requests byte-for-byte to whichever Rust replica (`0` or `1`)
+ * the test selects, without rendering pages or interpreting session state.
+ */
+let forwarder: Server | undefined;
+let activeReplica: 0 | 1 = 0;
+const routedReplicaLog: Array<{ replica: 0 | 1; method: string; path: string; status: number }> = [];
+
+async function startOriginForwarder(): Promise<Server> {
+  const listenUrl = new URL(journey!.origin);
+  const targets = journey!.servers.map((raw) => new URL(raw));
+  const server = createServer((req, res) => {
+    const replica = activeReplica;
+    const target = targets[replica];
+    const reqPath = req.url ?? '/';
+    const upstream = httpRequest(
+      {
+        hostname: target.hostname,
+        port: Number(target.port),
+        method: req.method,
+        path: reqPath,
+        headers: { ...req.headers, host: listenUrl.host },
+      },
+      (upRes) => {
+        routedReplicaLog.push({
+          replica,
+          method: req.method ?? 'GET',
+          path: reqPath,
+          status: upRes.statusCode ?? 0,
+        });
+        res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+        upRes.pipe(res);
+      },
+    );
+    upstream.on('error', (err) => {
+      res.writeHead(502, { 'content-type': 'text/plain' });
+      res.end(String(err));
+    });
+    req.pipe(upstream);
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(Number(listenUrl.port), '127.0.0.1', () => resolve());
+  });
+  return server;
+}
+
+/** Complete an IdP login form currently rendered in Chromium (Keycloak or Dex). */
+async function submitProviderFormInBrowser(page: Page, user: Record<string, string>): Promise<void> {
+  await page.waitForURL((url) => url.origin !== new URL(journey!.origin).origin);
+  const usernameValue = user.username ?? user.login;
+  await page.locator('input[name="username"], input[name="login"]').first().fill(usernameValue);
+  await page.locator('input[name="password"]').first().fill(user.password);
+  await page.locator('button[type="submit"], input[type="submit"]').first().click();
+}
+
 beforeAll(async () => {
+  forwarder = await startOriginForwarder();
   chrome = await chromium.launch();
 });
 afterAll(async () => {
   await chrome?.close();
+  if (forwarder) {
+    await new Promise<void>((resolve) => forwarder!.close(() => resolve()));
+  }
 });
 
 /** Forged forwarded headers that Rust must ignore because `WYRD_PUBLIC_URL` owns the origin. */
@@ -378,13 +440,50 @@ test('production SSO crosses replicas', async () => {
   expect(alice.replicaLog.some((e) => e.replica === 1)).toBe(true);
   await expectNoSecrets(alice, sso, session);
 
-  // Open the real embedded SPA in Chromium on replica 1 using the cookie minted on replica 0.
-  const { page: spaPage, close: closeSpa } = await alice.render(1, `/t/${sso}/settings/account`);
+  // Real Chromium SSO across two live Rust replicas behind the stable `journey.origin` forwarder:
+  // start login on replica 0, complete `/auth/callback` on replica 1, read Account on replica 0, and
+  // sign out on replica 1 without any cookie injection.
+  routedReplicaLog.length = 0;
+  const realCtx = await chrome.newContext();
+  const realPage = await realCtx.newPage();
+  realPage.setDefaultTimeout(15_000);
   try {
-    await expect.poll(() => spaPage.getByTestId('profile').textContent()).toContain('Single sign-on');
-    expect(await spaPage.content()).not.toContain(session);
+    activeReplica = 0;
+    await realPage.goto(`${journey.origin}/t/${sso}/login`);
+    await realPage.getByRole('button', { name: 'Sign in with SSO', exact: true }).click();
+    await realPage.waitForURL((url) => url.origin !== new URL(journey.origin).origin);
+    // Switch the transport forwarder to replica 1 before the provider redirects back to /auth/callback.
+    activeReplica = 1;
+    await realPage.locator('input[name="username"], input[name="login"]').first().fill(journey.users.admin.username);
+    await realPage.locator('input[name="password"]').first().fill(journey.users.admin.password);
+    await realPage.locator('button[type="submit"], input[type="submit"]').first().click();
+    await realPage.waitForURL(`${journey.origin}/t/${sso}`);
+
+    // Read Account on replica 0 using the session minted on replica 1.
+    activeReplica = 0;
+    await realPage.goto(`${journey.origin}/t/${sso}/settings/account`);
+    await expect.poll(() => realPage.getByTestId('profile').textContent()).toContain('Single sign-on');
+    expect(await realPage.content()).not.toContain(session);
+
+    // Sign out via the UI on replica 1 and verify session ended across replicas.
+    activeReplica = 1;
+    await realPage.getByRole('region', { name: 'Session' }).getByRole('button', { name: 'Sign out', exact: true }).click();
+    await expect.poll(() => new URL(realPage.url()).pathname).toBe(`/t/${sso}/login`);
+
+    expect(
+      routedReplicaLog.some((e) => e.replica === 0 && e.method === 'POST' && e.path === '/auth/browser/login'),
+    ).toBe(true);
+    expect(
+      routedReplicaLog.some((e) => e.replica === 1 && e.method === 'GET' && e.path.startsWith('/auth/callback?')),
+    ).toBe(true);
+    expect(
+      routedReplicaLog.some((e) => e.replica === 0 && e.method === 'GET' && e.path === `/v1/tenants/${sso}/principals/me`),
+    ).toBe(true);
+    expect(
+      routedReplicaLog.some((e) => e.replica === 1 && e.method === 'POST' && e.path === '/auth/browser/logout'),
+    ).toBe(true);
   } finally {
-    await closeSpa();
+    await realCtx.close();
   }
 
   // Forged, old-credential, and cross-tenant cookies are refused and cleared.
@@ -513,14 +612,54 @@ test('production multi-provider tenant switch', async () => {
     expect(browser.cookies.has(sessionCookie('ui-ghost'))).toBe(false);
   }
 
-  // Chromium Account page on replica 1 renders the live switcher for both workspaces.
-  const { page: switchPage, close: closeSwitch } = await browser.render(1, `/t/${keycloak}/settings/account`);
+  // Real Chromium multi-provider sign-in and workspace switching across replicas:
+  // sign in to Keycloak workspace (start on replica 0 -> callback on replica 1),
+  // sign in to Dex workspace (start on replica 1 -> callback on replica 0),
+  // then switch Keycloak -> Dex (on replica 0) and Dex -> Keycloak (on replica 1) via Account's switcher.
+  routedReplicaLog.length = 0;
+  const switchCtx = await chrome.newContext();
+  const switchPage = await switchCtx.newPage();
+  switchPage.setDefaultTimeout(15_000);
   try {
-    const sessionSection = switchPage.getByRole('region', { name: 'Session' });
-    await expect.poll(() => sessionSection.textContent()).toContain('Switch workspace');
-    expect(await sessionSection.getByRole('button').count()).toBeGreaterThanOrEqual(3);
+    activeReplica = 0;
+    await switchPage.goto(`${journey.origin}/t/${keycloak}/login`);
+    await switchPage.getByRole('button', { name: 'Sign in with SSO', exact: true }).click();
+    await switchPage.waitForURL((url) => url.origin !== new URL(journey.origin).origin);
+    activeReplica = 1;
+    await submitProviderFormInBrowser(switchPage, journey.users.admin);
+    await switchPage.waitForURL(`${journey.origin}/t/${keycloak}`);
+
+    activeReplica = 1;
+    await switchPage.goto(`${journey.origin}/t/${second}/login`);
+    await switchPage.getByRole('button', { name: 'Sign in with SSO', exact: true }).click();
+    await switchPage.waitForURL((url) => url.origin !== new URL(journey.origin).origin);
+    activeReplica = 0;
+    await submitProviderFormInBrowser(switchPage, journey.users.dex);
+    await switchPage.waitForURL(`${journey.origin}/t/${second}`);
+
+    // Open Keycloak Account on replica 1 and switch to Dex workspace on replica 0.
+    activeReplica = 1;
+    await switchPage.goto(`${journey.origin}/t/${keycloak}/settings/account`);
+    const kcSessionSection = switchPage.getByRole('region', { name: 'Session' });
+    await expect.poll(() => kcSessionSection.textContent()).toContain('You are signed in to 2 workspaces.');
+    activeReplica = 0;
+    await kcSessionSection.locator('button:not([aria-current="true"])').filter({ hasNotText: 'Sign out' }).first().click();
+    await expect.poll(() => new URL(switchPage.url()).pathname).toBe(`/t/${second}`);
+
+    // Open Dex Account on replica 0 and switch back to Keycloak workspace on replica 1.
+    await switchPage.goto(`${journey.origin}/t/${second}/settings/account`);
+    const dexSessionSection = switchPage.getByRole('region', { name: 'Session' });
+    await expect.poll(() => dexSessionSection.textContent()).toContain('You are signed in to 2 workspaces.');
+    activeReplica = 1;
+    await dexSessionSection.locator('button:not([aria-current="true"])').filter({ hasNotText: 'Sign out' }).first().click();
+    await expect.poll(() => new URL(switchPage.url()).pathname).toBe(`/t/${keycloak}`);
+
+    expect(routedReplicaLog.some((e) => e.replica === 0 && e.path.startsWith('/auth/callback?'))).toBe(true);
+    expect(routedReplicaLog.some((e) => e.replica === 1 && e.path.startsWith('/auth/callback?'))).toBe(true);
+    expect(routedReplicaLog.some((e) => e.replica === 0 && e.path === `/auth/browser/session?tenant=${second}`)).toBe(true);
+    expect(routedReplicaLog.some((e) => e.replica === 1 && e.path === `/auth/browser/session?tenant=${keycloak}`)).toBe(true);
   } finally {
-    await closeSwitch();
+    await switchCtx.close();
   }
 
   // Wrong provider and same-issuer wrong tenant returns are refused.

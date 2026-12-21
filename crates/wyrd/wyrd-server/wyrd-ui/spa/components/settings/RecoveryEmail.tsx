@@ -4,7 +4,7 @@
  * `/auth/browser/email` flow cookie stays bound to the initiating browser.
  */
 import { useRef, useState, type FormEvent } from 'react';
-import { PROBLEMS, emailError, openProof, requestContactVerification } from '@spa/lib/onboarding';
+import { PROBLEMS, emailError, isProblem, openProof, requestContactVerification } from '@spa/lib/onboarding';
 import { problemGuidance, type ShownProblem } from '@spa/lib/problems';
 import { CheckEmail } from '@spa/components/onboarding';
 import { HINT, PRIMARY } from '@spa/components/settings/controls';
@@ -67,7 +67,7 @@ export function RecoveryEmail({
           code={issue.code || undefined}
         />
       )}
-      {issue === PROBLEMS.recent ? (
+      {isProblem(issue, PROBLEMS.recent) ? (
         <div>
           <a className={PRIMARY} href={loginHref}>
             Sign in again
@@ -87,7 +87,7 @@ export function RecoveryEmail({
           )}
         </div>
       ) : (
-        issue !== PROBLEMS.contactOff && (
+        !isProblem(issue, PROBLEMS.contactOff) && (
           <form className="grid max-w-[480px] gap-3" noValidate onSubmit={request}>
             <Field label="Email" error={error || undefined}>
               <Input

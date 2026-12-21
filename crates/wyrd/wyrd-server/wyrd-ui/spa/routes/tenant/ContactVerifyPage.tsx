@@ -1,7 +1,7 @@
 /** Initiating-browser recovery email proof verification (`/t/$tenantKey/contact/verify`). */
 import { useState } from 'react';
 import { useParams } from '@tanstack/react-router';
-import { PROBLEMS, verifyContactProof } from '@spa/lib/onboarding';
+import { PROBLEMS, isProblem, verifyContactProof } from '@spa/lib/onboarding';
 import { Done, Proof, WIDE } from '@spa/components/onboarding';
 
 export default function ContactVerifyPage() {
@@ -12,7 +12,7 @@ export default function ContactVerifyPage() {
 
   async function verify(proof: string) {
     const issue = await verifyContactProof(tenantKey, proof);
-    setSignedOut(issue === PROBLEMS.signedOut);
+    setSignedOut(isProblem(issue, PROBLEMS.signedOut));
     return issue;
   }
 

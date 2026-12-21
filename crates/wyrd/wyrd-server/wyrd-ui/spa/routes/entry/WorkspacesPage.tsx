@@ -1,7 +1,7 @@
 /** Generic, non-enumerating workspace discovery request (`/workspaces`). */
 import { useRef, useState, type FormEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { PROBLEMS, emailError, openProof, requestWorkspaceDiscovery } from '@spa/lib/onboarding';
+import { PROBLEMS, emailError, isProblem, openProof, requestWorkspaceDiscovery } from '@spa/lib/onboarding';
 import { CheckEmail, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '@spa/components/onboarding';
 import { Button, Field, Input } from '@spa/components/ui/core';
 import { SpaHttpError, type ShownProblem } from '@spa/lib/problems';
@@ -50,7 +50,7 @@ export default function WorkspacesPage() {
         </p>
       ) : methodsQuery.isError ? null : sent ? (
         <CheckEmail address={email.trim()} onVerify={(code) => openProof('/workspaces/verify', code)} again="/workspaces" />
-      ) : shownIssue === PROBLEMS.discoveryOff || !methodsQuery.data.email_discovery ? (
+      ) : isProblem(shownIssue, PROBLEMS.discoveryOff) || !methodsQuery.data.email_discovery ? (
         <a className={WIDE_PRIMARY} href="/">
           Enter a workspace URL
         </a>

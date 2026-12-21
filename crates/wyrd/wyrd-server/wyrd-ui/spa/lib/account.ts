@@ -21,6 +21,16 @@ export function keyLifetimeSeconds(days: number): number {
   return days * 86_400;
 }
 
+/** Build the principal-relative credentials collection path. */
+export function principalCredentialsBasePath(principalId: string): string {
+  return `/principals/${encodeURIComponent(principalId)}/credentials`;
+}
+
+/** Build the principal-relative single-credential path. */
+export function credentialItemPath(principalId: string, credentialId: string): string {
+  return `${principalCredentialsBasePath(principalId)}/${encodeURIComponent(credentialId)}`;
+}
+
 /** Build the principal-relative credentials list path from a generated `CredentialListQuery`. */
 export function credentialsPath(principalId: string, query: CredentialListQuery): string {
   const params = new URLSearchParams();
@@ -31,7 +41,7 @@ export function credentialsPath(principalId: string, query: CredentialListQuery)
     params.set('cursor', query.cursor);
   }
   const suffix = params.toString();
-  return `/principals/${encodeURIComponent(principalId)}/credentials${suffix ? `?${suffix}` : ''}`;
+  return `${principalCredentialsBasePath(principalId)}${suffix ? `?${suffix}` : ''}`;
 }
 
 /** Whether an API key is active, expired, or revoked at `now`. */

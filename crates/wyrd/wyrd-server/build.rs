@@ -106,7 +106,7 @@ pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, S
         .map_err(|err| format!("{} is not valid UTF-8: {err}", index_path.display()))?;
     let index_etag = strong_etag(&index_bytes);
 
-    let mut assets: BTreeMap<String, (PathBuf, &'static str, String)> = BTreeMap::new();
+    let mut assets: BTreeMap<String, (PathBuf, &'static str, String, Vec<u8>)> = BTreeMap::new();
     for file in &dist_files {
         let relative = file.strip_prefix(&config.dist_dir).map_err(|err| {
             format!(
@@ -123,10 +123,10 @@ pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, S
             .map_err(|err| format!("failed to read asset {}: {err}", file.display()))?;
         let etag = strong_etag(&bytes);
         let mime = mime_type_for(file);
-        assets.insert(url_path, (file.clone(), mime, etag));
+        assets.insert(url_path, (file.clone(), mime, etag, bytes));
     }
 
-    validate_index_references(&index_path, index_html, &assets)?;
+    validate_index_references(&index_path, index_html, &index_bytes, &assets)?;
 
     let asset_paths: Vec<String> = assets.keys().cloned().collect();
     let canonical_index = canonical_or_self(&index_path);
@@ -148,7 +148,7 @@ pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, S
     );
     generated.push_str("/// Embedded SPA assets as `(url_path, content_type, etag, bytes)`.\n");
     generated.push_str("pub const SPA_ASSETS: &[(&str, &str, &str, &[u8])] = &[\n");
-    for (url_path, (file_path, mime, etag)) in &assets {
+    for (url_path, (file_path, mime, etag, _)) in &assets {
         let canonical_file = canonical_or_self(file_path);
         let _ = writeln!(
             generated,
@@ -214,44 +214,129 @@ fn verify_freshness(index_path: &Path, source_paths: &[PathBuf]) -> Result<(), S
     Ok(())
 }
 
-/// Verify that `index_html` references at least one `/assets/*.js` script and
-/// that every local `/assets/...` `src` or `href` reference exists in `assets`.
+/// Verify that `index_html` references at least one hashed `/assets/*-*.js`
+/// `<script>` whose bytes are non-empty JavaScript (never an HTML fallback),
+/// and that every local `/assets/...` `src` or `href` reference exists in `assets`.
 ///
 /// # Errors
-/// Returns a diagnostic naming the missing asset or the missing module script.
+/// Returns a diagnostic naming the missing, unhashed, empty, or HTML-corrupted asset.
 fn validate_index_references(
     index_path: &Path,
     index_html: &str,
-    assets: &BTreeMap<String, (PathBuf, &'static str, String)>,
+    index_bytes: &[u8],
+    assets: &BTreeMap<String, (PathBuf, &'static str, String, Vec<u8>)>,
 ) -> Result<(), String> {
     let refs = extract_local_asset_refs(index_html);
-    let mut saw_script = false;
-    for (attr, raw_path) in refs {
+    for (attr, raw_path) in &refs {
         let clean = raw_path
             .split(['?', '#'])
             .next()
             .unwrap_or(raw_path.as_str());
-        if !assets.contains_key(clean) {
+        let Some((_, _, _, bytes)) = assets.get(clean) else {
             return Err(format!(
                 "SPA shell {} references missing asset {clean} ({attr}); run `{REBUILD_COMMAND}`",
                 index_path.display()
             ));
-        }
-        if attr == "src"
-            && Path::new(clean).extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")
-            })
+        };
+        if Path::new(clean)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"))
         {
-            saw_script = true;
+            if bytes.is_empty() {
+                return Err(format!(
+                    "SPA asset {clean} referenced by {} is empty; run `{REBUILD_COMMAND}`",
+                    index_path.display()
+                ));
+            }
+            if looks_like_html_fallback(bytes, index_bytes) {
+                return Err(format!(
+                    "SPA asset {clean} referenced by {} contains HTML fallback content instead of JavaScript; run `{REBUILD_COMMAND}`",
+                    index_path.display()
+                ));
+            }
         }
     }
-    if !saw_script {
+    let Some(script_path) = extract_hashed_script_src(index_html) else {
         return Err(format!(
-            "SPA shell {} does not reference any local /assets/*.js script; run `{REBUILD_COMMAND}`",
+            "SPA shell {} does not reference any hashed local /assets/*-*.js <script>; run `{REBUILD_COMMAND}`",
+            index_path.display()
+        ));
+    };
+    if !assets.contains_key(&script_path) {
+        return Err(format!(
+            "SPA shell {} references missing hashed script {script_path}; run `{REBUILD_COMMAND}`",
             index_path.display()
         ));
     }
     Ok(())
+}
+
+/// Return whether `asset_bytes` looks like an HTML document rather than JS.
+fn looks_like_html_fallback(asset_bytes: &[u8], root_bytes: &[u8]) -> bool {
+    if asset_bytes == root_bytes {
+        return true;
+    }
+    let trimmed = asset_bytes
+        .iter()
+        .copied()
+        .skip_while(u8::is_ascii_whitespace)
+        .take(32)
+        .map(|b| b.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let prefix = std::str::from_utf8(&trimmed).unwrap_or("");
+    prefix.starts_with("<!doctype")
+        || prefix.starts_with("<html")
+        || prefix.starts_with("<head")
+        || prefix.starts_with("<body")
+        || prefix.starts_with("<script")
+}
+
+/// Extract the first hashed local `/assets/*-*.js` or `.mjs` `src` from `<script ...>` tags.
+fn extract_hashed_script_src(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find("<script") {
+        let tag_start = offset + rel;
+        let Some(tag_end_rel) = html[tag_start..].find('>') else {
+            break;
+        };
+        let tag = &html[tag_start..tag_start + tag_end_rel];
+        for quote in ['"', '\''] {
+            let needle = format!("src={quote}");
+            let mut rest = tag;
+            while let Some(pos) = rest.find(&needle) {
+                let after = &rest[pos + needle.len()..];
+                let Some(end) = after.find(quote) else {
+                    break;
+                };
+                let candidate = after[..end].split(['?', '#']).next().unwrap_or("");
+                if is_hashed_js_asset(candidate) {
+                    return Some(candidate.to_owned());
+                }
+                rest = &after[end + 1..];
+            }
+        }
+        offset = tag_start + tag_end_rel + 1;
+    }
+    None
+}
+
+/// Return whether `path` is a hashed Vite JS/MJS bundle under `/assets/`.
+fn is_hashed_js_asset(path: &str) -> bool {
+    let Some(file) = path.strip_prefix("/assets/") else {
+        return false;
+    };
+    if file.is_empty() || file.contains('/') {
+        return false;
+    }
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if !(ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")) {
+        return false;
+    }
+    stem.rsplit_once('-')
+        .is_some_and(|(base, hash)| !base.is_empty() && !hash.is_empty())
 }
 
 /// Extract `(attribute, url_path)` pairs for local `/assets/...` `src` and

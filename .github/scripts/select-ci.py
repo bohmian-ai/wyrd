@@ -66,8 +66,10 @@ UI_TOKENS = re.compile(
 )
 CODEGEN_SCRIPTS = re.compile(r"^scripts/(gen_ts_types|test_gen_ts_types)\.py$")
 BUNDLE_SCRIPTS = re.compile(r"^scripts/build\.sh$")
-IMAGE_INPUTS = re.compile(
-    r"^(docker/official/"
+IMAGE_DEBIAN = re.compile(r"^docker/official/debian/")
+IMAGE_ROCKY = re.compile(r"^docker/official/rocky/")
+IMAGE_SHARED = re.compile(
+    r"^(docker/official/extras/"
     r"|scripts/server/(startup-common|test-startup-(dev|prod|identity))\.sh$"
     r"|\.dockerignore$)"
 )
@@ -132,6 +134,18 @@ IDENTITY_PACKAGES = {
     "wyrd-sdk-python",
     "wyrd-sdk-ts",
     "wyrd-sdk-ts-testing",
+}
+# Server/auth packages whose changes require the SPA identity browser suite
+# alongside the protocol/SDK identity journey. SDK-only changes run
+# `test:identity:journey` without indirectly triggering the SPA identity suite.
+SPA_IDENTITY_PACKAGES = {
+    "wyrd-auth",
+    "wyrd-auth-check",
+    "wyrd-auth-issue",
+    "wyrd-auth-oidc",
+    "wyrd-auth-verify",
+    "wyrd-server",
+    "wyrd-testing",
 }
 CODEGEN_PACKAGES = {"wyrd-spec", "wyrd-client", "wyrd-sdk-python"}
 RUST_CLIENT_PACKAGES = {"wyrd-client", "wyrd-ai"}
@@ -230,8 +244,6 @@ def ci_jobs(sel, outputs, root):
         lanes = ["check", "check:deps", *lanes]
     if sel.flags.get("identity"):
         lanes.append("test:identity:journey")
-        # test:identity:journey runs test:identity:ui:suite, so avoid running it twice.
-        lanes = [lane for lane in lanes if lane != "test:identity:ui"]
     if sel.flags.get("storage"):
         lanes.append("test:storage:matrix")
     groups = []
@@ -377,7 +389,9 @@ def select(paths, root):
             or UI.match(path)
             or CODEGEN_SCRIPTS.match(path)
             or BUNDLE_SCRIPTS.match(path)
-            or IMAGE_INPUTS.match(path)
+            or IMAGE_DEBIAN.match(path)
+            or IMAGE_ROCKY.match(path)
+            or IMAGE_SHARED.match(path)
             or PYTHON.match(path)
             or TYPESCRIPT.match(path)
             or STORAGE.match(path)
@@ -395,6 +409,8 @@ def select(paths, root):
             sel.lane("test:identity:ui", f"browser identity suite covers {path}")
         if UI_SHIPPED.match(path):
             sel.flag("package_server", f"embedded SPA input {path}")
+            sel.flag("package_server_debian", f"embedded SPA input {path}")
+            sel.flag("package_server_rocky", f"embedded SPA input {path}")
         if UI_GENERATED_CONTRACTS.match(path) or UI_TOKENS.match(path):
             sel.lane("codegen:check", f"generated UI contract/token input {path}")
         if CODEGEN_SCRIPTS.match(path):
@@ -407,16 +423,31 @@ def select(paths, root):
             sel.lane("test:board:ui", f"contract generator input {path}")
             sel.lane("test:identity:ui", f"contract generator input {path}")
             sel.flag("package_server", f"contract generator input {path}")
+            sel.flag("package_server_debian", f"contract generator input {path}")
+            sel.flag("package_server_rocky", f"contract generator input {path}")
         if BUNDLE_SCRIPTS.match(path):
+            changed.setdefault("wyrd-cli", path)
+            changed.setdefault("wyrd-server", path)
             sel.lane("test:wyrd", f"server bundle script {path}")
             sel.lane("test:local-dev:journey", f"server bundle script {path}")
             sel.flag("package_server", f"server bundle script {path}")
-        if IMAGE_INPUTS.match(path):
-            sel.flag("package_server", f"image/startup input {path}")
+            sel.flag("package_server_debian", f"server bundle script {path}")
+            sel.flag("package_server_rocky", f"server bundle script {path}")
+        if IMAGE_DEBIAN.match(path):
+            sel.flag("package_server", f"Debian image input {path}")
+            sel.flag("package_server_debian", f"Debian image input {path}")
+        if IMAGE_ROCKY.match(path):
+            sel.flag("package_server", f"Rocky image input {path}")
+            sel.flag("package_server_rocky", f"Rocky image input {path}")
+        if IMAGE_SHARED.match(path):
+            sel.flag("package_server", f"shared image/startup input {path}")
+            sel.flag("package_server_debian", f"shared image/startup input {path}")
+            sel.flag("package_server_rocky", f"shared image/startup input {path}")
         if STORAGE.match(path):
             sel.flag("storage", f"storage environment input {path}")
         if IDENTITY.match(path):
             sel.flag("identity", f"identity environment input {path}")
+            sel.lane("test:identity:ui", f"identity environment input {path}")
 
     if bifrost_only:
         sel.notes.append(
@@ -470,6 +501,9 @@ def select(paths, root):
         sel.lane("test:identity:ui", "SPA browser contracts derive from wyrd-spec")
     if "wyrd-cli" in affected:
         sel.lane("test:local-dev:journey", "wyrd-cli owns local-dev and installer flows")
+        sel.flag("package_server", "wyrd-cli owns server bundle verification")
+        sel.flag("package_server_debian", "wyrd-cli owns server bundle verification")
+        sel.flag("package_server_rocky", "wyrd-cli owns server bundle verification")
     if hits := sorted(affected.keys() & BIFROST_JOURNEY):
         sel.lane("test:bifrost:gate", f"Bifrost journeys exercise {hits[0]}")
     if hits := sorted(affected.keys() & GATEWAY_JOURNEY):
@@ -488,9 +522,13 @@ def select(paths, root):
         sel.flag("storage", f"{hits[0]} is on the storage server boundary")
     if hits := sorted(affected.keys() & IDENTITY_PACKAGES):
         sel.flag("identity", f"{hits[0]} is on the identity server boundary")
+    if hits := sorted(affected.keys() & SPA_IDENTITY_PACKAGES):
+        sel.lane("test:identity:ui", f"{hits[0]} is on the SPA identity boundary")
 
     if "wyrd-server" in shipped:
         sel.flag("package_server", "the server binary is affected")
+        sel.flag("package_server_debian", "the server binary is affected")
+        sel.flag("package_server_rocky", "the server binary is affected")
     return sel, outputs
 
 
@@ -527,6 +565,8 @@ def main():
         "storage",
         "identity",
         "package_server",
+        "package_server_debian",
+        "package_server_rocky",
     ]
     result = {
         "any": str(bool(paths)).lower(),

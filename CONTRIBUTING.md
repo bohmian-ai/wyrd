@@ -123,7 +123,8 @@ To review real pull requests instead, connect your own App:
    ```console
    export WYRD_GITHUB_APP_ID="<App ID>"
    export WYRD_GITHUB_APP_SLUG="<slug>"
-   export WYRD_GITHUB_PUBLIC_URL="http://127.0.0.1:8080"
+   export WYRD_PUBLIC_URL="http://localhost:8080"
+   export WYRD_GITHUB_PUBLIC_URL="$WYRD_PUBLIC_URL"
    export WYRD_GITHUB_OAUTH_CLIENT_ID="<Client ID>"
    export WYRD_GITHUB_OAUTH_CLIENT_SECRET_FILE="$HOME/.config/wyrd-dev-github/client-secret"
    export WYRD_GITHUB_WEBHOOK_SECRET_FILE="$HOME/.config/wyrd-dev-github/webhook-secret"
@@ -132,9 +133,10 @@ To review real pull requests instead, connect your own App:
    ```
 
 4. While it prints `review       waiting: GitHub connection is not_connected`,
-   sign in at <http://127.0.0.1:8080/t/dev/login> as `development` /
-   `development-local` (matching `WYRD_PUBLIC_URL` / `WYRD_GITHUB_PUBLIC_URL`), open
-   <http://127.0.0.1:8080/t/dev/settings/integrations/github> and select
+   sign in at <http://localhost:8080/t/dev/login> (matching `WYRD_PUBLIC_URL`
+   and `WYRD_GITHUB_PUBLIC_URL`; override both to `http://127.0.0.1:8080` if
+   developing on loopback IP) as `development` / `development-local`, open
+   <http://localhost:8080/t/dev/settings/integrations/github> and select
    **Connect GitHub**. Install
    the App on the demo repository and authorize it. The browser ends on the
    connection's JSON; go back to the UI yourself.

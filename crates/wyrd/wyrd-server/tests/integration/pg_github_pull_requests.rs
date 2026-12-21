@@ -3532,6 +3532,58 @@ async fn retained_reads_resolve_current_and_history_membership() {
         "older generations read last do not replace the current set"
     );
     let newest_set = generations.last().expect("the newest generation");
+    // Pinned generation membership continues via keyset cursor across pages
+    // without duplicating or omitting any member.
+    let first_member_page = deployment
+        .texts(
+            &reader,
+            &format!(
+                "SELECT execution_id FROM {REVIEWS} \
+                  WHERE pr_number = 51 AND generation = '{}' \
+                  ORDER BY execution_id ASC LIMIT 1",
+                newest_set.id
+            ),
+        )
+        .await;
+    assert_eq!(first_member_page.len(), 1, "{first_member_page:?}");
+    let first_cursor = &first_member_page[0][0];
+    let second_member_page = deployment
+        .texts(
+            &reader,
+            &format!(
+                "SELECT execution_id FROM {REVIEWS} \
+                  WHERE pr_number = 51 AND generation = '{}' AND execution_id > '{}' \
+                  ORDER BY execution_id ASC LIMIT 1",
+                newest_set.id, first_cursor
+            ),
+        )
+        .await;
+    assert_eq!(second_member_page.len(), 1, "{second_member_page:?}");
+    let second_cursor = &second_member_page[0][0];
+    assert_ne!(first_cursor, second_cursor, "member pages must be disjoint");
+    let third_member_page = deployment
+        .texts(
+            &reader,
+            &format!(
+                "SELECT execution_id FROM {REVIEWS} \
+                  WHERE pr_number = 51 AND generation = '{}' AND execution_id > '{}' \
+                  ORDER BY execution_id ASC LIMIT 1",
+                newest_set.id, second_cursor
+            ),
+        )
+        .await;
+    assert!(third_member_page.is_empty(), "{third_member_page:?}");
+    let mut paged_members: Vec<Uuid> = vec![
+        Uuid::parse_str(first_cursor).expect("first member uuid"),
+        Uuid::parse_str(second_cursor).expect("second member uuid"),
+    ];
+    paged_members.sort();
+    let mut expected_members = newest_set.members.clone();
+    expected_members.sort();
+    assert_eq!(
+        paged_members, expected_members,
+        "keyset continuation over pinned generation must yield the exact complete member set"
+    );
     let cutoff = &of(&history, newest_set)[0].recorded_at;
     let earlier = deployment
         .history_as(

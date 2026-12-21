@@ -3640,3 +3640,581 @@ async fn console_account_read_budget_and_zero_bifrost() {
 
     server.shutdown().await.expect("server shuts down");
 }
+
+/// Preserves the displaced server-side assertions for Card file previews &
+/// downloads (text preview, binary preview refusal, attachment `nosniff`,
+/// foreign UID 404, wrong-workspace cookie refusal, ungranted 403), foreign vs
+/// same-origin execution cancellation dispatch, and parameterized Bifrost
+/// query success/refusal through the direct Rust server boundary.
+///
+/// # Panics
+/// Panics if any card preview/download, execution cancel origin/dispatch, or
+/// parameterized query authorization assertion fails.
+#[tokio::test]
+async fn displaced_console_server_transfers_preserve_reads_previews_and_refusals() {
+    use secrecy::ExposeSecret;
+    use wyrd_client::WyrdClient;
+    use wyrd_client::cards::Cards;
+    use wyrd_client::config::ClientConfig;
+    use wyrd_client::transport::{GrpcConfig, HttpConfig};
+
+    let server = WyrdTestServerBuilder::default()
+        .start_bound()
+        .await
+        .expect("server starts");
+    let base_url = server.base_url().expect("base url").to_owned();
+    let tenant_a_id = server.data_tenant_id();
+    let tenant_a = server.pg_fixture().tenant_slug().to_owned();
+    let tenant_b = "transfer-peer";
+    let tenant_b_id = server.seed_tenant(tenant_b).await.expect("seed tenant B");
+
+    let admin_a = server
+        .bootstrap_service_in_tenant(tenant_a_id, "transfer-admin-a", &["admin"])
+        .await
+        .expect("admin A");
+    let admin_a_key = admin_a.api_key().expect("key A").expose_secret().to_owned();
+    let admin_b = server
+        .bootstrap_service_in_tenant(tenant_b_id, "transfer-admin-b", &["admin"])
+        .await
+        .expect("admin B");
+    let admin_b_key = admin_b.api_key().expect("key B").expose_secret().to_owned();
+    let ungranted_a = server
+        .bootstrap_service_in_tenant(tenant_a_id, "transfer-ungranted-a", &[])
+        .await
+        .expect("ungranted A");
+    let ungranted_a_key = ungranted_a
+        .api_key()
+        .expect("ungranted key A")
+        .expose_secret()
+        .to_owned();
+
+    // Seed a real Model Card with both a UTF-8 text file and a binary file via the public SDK.
+    let client_a = WyrdClient::with_config(ClientConfig {
+        grpc: GrpcConfig {
+            endpoint: server.grpc_url().expect("grpc url"),
+            ..GrpcConfig::default()
+        },
+        http: HttpConfig {
+            base_url: base_url.clone(),
+            ..HttpConfig::default()
+        },
+        credential: Some(secrecy::SecretString::from(admin_a_key.clone())),
+        ..ClientConfig::default()
+    })
+    .expect("client A");
+    let cards_a = Cards::connect_with(&client_a).await.expect("cards A");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("notes.txt"), "hello-card-preview\n").expect("notes.txt");
+    let binary_bytes: &[u8] = &[0x00, 0xFF, 0x7F, 0x10, 0x89, 0x50, 0x4E, 0x47];
+    std::fs::write(tmp.path().join("weights.bin"), binary_bytes).expect("weights.bin");
+    let card_yaml = tmp.path().join("transfer-model.yaml");
+    std::fs::write(
+        &card_yaml,
+        "apiVersion: wyrd/v1\nkind: Model\nmetadata:\n  name: transfer-model\n  version: \"1.0.0\"\nspec:\n  interface:\n    kind: Custom\n    meta:\n      framework_version: 0.1.0\n      loader_module: transfer\n      loader_class: TransferModel\n      extra: {}\n  task_type: Other\n  signature:\n    inputs:\n      - name: question\n        dtype: utf8\n    outputs:\n      - name: answer\n        dtype: utf8\nartifacts:\n  - relative_path: notes.txt\n    content_type: text/plain\n  - relative_path: weights.bin\n    content_type: application/octet-stream\n",
+    )
+    .expect("card yaml");
+    let receipt = cards_a
+        .declare_from_path(&card_yaml)
+        .await
+        .expect("declare transfer-model");
+    let model_uid = receipt.root.uid.expect("model uid").to_string();
+
+    let http = reqwest::Client::new();
+    let exchange = |key: String| {
+        let http = http.clone();
+        let base_url = base_url.clone();
+        async move {
+            let body: Value = http
+                .post(format!("{base_url}/auth/token"))
+                .form(&[
+                    (
+                        "grant_type",
+                        "urn:ietf:params:oauth:grant-type:token-exchange",
+                    ),
+                    ("subject_token", key.as_str()),
+                    ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+                ])
+                .send()
+                .await
+                .expect("token exchange")
+                .json()
+                .await
+                .expect("token json");
+            body["access_token"]
+                .as_str()
+                .expect("access_token")
+                .to_owned()
+        }
+    };
+    let token_a = exchange(admin_a_key.clone()).await;
+    let token_b = exchange(admin_b_key).await;
+    let token_ungranted = exchange(ungranted_a_key).await;
+
+    // 1. Card text preview succeeds with exact bytes; binary text-preview reports unsupported/refusal.
+    let text_preview = http
+        .post(format!("{base_url}/v1/tenants/{tenant_a}/cards/preview"))
+        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .json(&json!({
+            "card_uid": model_uid,
+            "relative_path": "notes.txt",
+            "selection": { "text": {} },
+        }))
+        .send()
+        .await
+        .expect("text preview");
+    assert_eq!(text_preview.status(), StatusCode::OK);
+    let preview_body: Value = text_preview.json().await.expect("preview json");
+    assert!(
+        preview_body.to_string().contains("hello-card-preview"),
+        "{preview_body}"
+    );
+
+    let binary_preview = http
+        .post(format!("{base_url}/v1/tenants/{tenant_a}/cards/preview"))
+        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .json(&json!({
+            "card_uid": model_uid,
+            "relative_path": "weights.bin",
+            "selection": { "text": {} },
+        }))
+        .send()
+        .await
+        .expect("binary preview");
+    let bp_status = binary_preview.status();
+    let bp_body: Value = binary_preview.json().await.expect("binary preview json");
+    assert!(
+        bp_status == StatusCode::BAD_REQUEST || bp_body["content"].is_null(),
+        "binary preview must refuse or return null content with limitation: {bp_status} {bp_body}"
+    );
+
+    // 2. Card attachment download returns exact bytes with nosniff.
+    let dl_init = http
+        .post(format!(
+            "{base_url}/v1/tenants/{tenant_a}/cards/download/init"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .json(&json!({
+            "card_uid": model_uid,
+            "relative_path": "weights.bin",
+        }))
+        .send()
+        .await
+        .expect("download init");
+    assert_eq!(dl_init.status(), StatusCode::OK);
+    let dl_json: Value = dl_init.json().await.expect("dl json");
+    let dl_url = dl_json["plan"]["get_url"]
+        .as_str()
+        .expect("dl plan.get_url");
+    let full_dl = if dl_url.starts_with("http") {
+        dl_url.to_owned()
+    } else {
+        format!("{base_url}{dl_url}")
+    };
+    let dl = http
+        .get(&full_dl)
+        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .send()
+        .await
+        .expect("download bytes");
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(
+        dl.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert!(
+        dl.headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("attachment")),
+        "expected attachment disposition: {:?}",
+        dl.headers()
+    );
+    assert_eq!(dl.bytes().await.expect("dl bytes").as_ref(), binary_bytes);
+
+    // 3. Foreign UID is concealed as 404, ungranted principal is refused 403, and wrong-workspace cookie is refused 401.
+    let foreign_uid = http
+        .post(format!("{base_url}/v1/tenants/{tenant_b}/cards/preview"))
+        .header("x-wyrd-access-token", format!("Bearer {token_b}"))
+        .json(&json!({
+            "card_uid": model_uid,
+            "relative_path": "notes.txt",
+            "selection": { "text": {} },
+        }))
+        .send()
+        .await
+        .expect("foreign UID preview");
+    assert_eq!(foreign_uid.status(), StatusCode::NOT_FOUND);
+
+    let ungranted_preview = http
+        .post(format!("{base_url}/v1/tenants/{tenant_a}/cards/preview"))
+        .header("x-wyrd-access-token", format!("Bearer {token_ungranted}"))
+        .json(&json!({
+            "card_uid": model_uid,
+            "relative_path": "notes.txt",
+            "selection": { "text": {} },
+        }))
+        .send()
+        .await
+        .expect("ungranted preview");
+    assert_eq!(ungranted_preview.status(), StatusCode::FORBIDDEN);
+
+    let wrong_ws_cookie = http
+        .post(format!("{base_url}/v1/tenants/{tenant_a}/cards/preview"))
+        .header("origin", &base_url)
+        .header("cookie", format!("wyrd_session_{tenant_b}=forged-other-ws"))
+        .json(&json!({
+            "card_uid": model_uid,
+            "relative_path": "notes.txt",
+            "selection": { "text": {} },
+        }))
+        .send()
+        .await
+        .expect("wrong workspace cookie preview");
+    assert_eq!(wrong_ws_cookie.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Real queued execution cancel enforces Origin BEFORE session resolution
+    // (403 WYRD_AUTH_403_ORIGIN_REFUSED with zero dispatch; execution stays queued)
+    // and dispatches same-origin authorized cancel once to durable `cancelled` state.
+    let verifier_yaml = tmp.path().join("cancel-verifier.yaml");
+    std::fs::write(
+        &verifier_yaml,
+        "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: transfer-cancel-verifier\n  version: \"1.0.0\"\nspec:\n  inputs:\n    answer:\n      type: json\n  requirements:\n    - id: eq-one\n      statement: Answer equals 1.\n      check:\n        kind: assert\n        path: inputs.answer\n        operator: equals\n        expected: 1\n",
+    )
+    .expect("verifier yaml");
+    let verifier_receipt = cards_a
+        .declare_from_path(&verifier_yaml)
+        .await
+        .expect("declare transfer-cancel-verifier");
+    let verifier_uid = verifier_receipt.root.uid.expect("verifier uid");
+
+    let enqueued = http
+        .post(format!(
+            "{base_url}/v1/tenants/{tenant_a}/verification/enqueue"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .header("Idempotency-Key", uuid::Uuid::now_v7().to_string())
+        .json(&json!({
+            "verifier_card_uid": verifier_uid,
+            "card_uid": model_uid,
+            "inputs": { "answer": { "kind": "json", "value": 1 } },
+        }))
+        .send()
+        .await
+        .expect("enqueue execution");
+    assert_eq!(enqueued.status(), StatusCode::ACCEPTED);
+    let enqueued_body: Value = enqueued.json().await.expect("enqueue json");
+    let exec_id = enqueued_body["execution_id"]
+        .as_str()
+        .expect("execution_id")
+        .to_owned();
+
+    let foreign_cancel = http
+        .post(format!(
+            "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}/cancel"
+        ))
+        .header("origin", "http://evil.test")
+        .header("cookie", format!("wyrd_session_{tenant_a}=never-resolved"))
+        .send()
+        .await
+        .expect("foreign cancel");
+    assert_eq!(foreign_cancel.status(), StatusCode::FORBIDDEN);
+    let foreign_cancel_body: Value = foreign_cancel.json().await.expect("foreign cancel json");
+    assert_eq!(
+        foreign_cancel_body["code"],
+        json!("WYRD_AUTH_403_ORIGIN_REFUSED")
+    );
+    let after_foreign: Value = http
+        .get(format!(
+            "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .send()
+        .await
+        .expect("execution read after foreign cancel")
+        .json()
+        .await
+        .expect("execution json");
+    assert_eq!(
+        after_foreign["status"],
+        json!("pending"),
+        "foreign-origin cancel must not dispatch: {after_foreign}"
+    );
+
+    let same_origin_cancel = http
+        .post(format!(
+            "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}/cancel"
+        ))
+        .header("origin", &base_url)
+        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .send()
+        .await
+        .expect("same-origin cancel");
+    assert!(
+        same_origin_cancel.status().is_success(),
+        "same-origin cancel failed: {}",
+        same_origin_cancel.status()
+    );
+    let after_cancel: Value = http
+        .get(format!(
+            "{base_url}/v1/tenants/{tenant_a}/verification/executions/{exec_id}"
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {token_a}"))
+        .send()
+        .await
+        .expect("execution read after cancel")
+        .json()
+        .await
+        .expect("execution json");
+    assert_eq!(
+        after_cancel["status"],
+        json!("cancelled"),
+        "same-origin cancel must durably cancel execution: {after_cancel}"
+    );
+
+    // 5. Seeded Logs, Metrics, multi-span Traces (span membership), Gateway model
+    // usage (51 models paged 50+1), seeded execution inputs, and parameterized Bifrost
+    // query success vs cards-only RBAC refusal.
+    for (namespace, table) in [
+        ("traces", "spans"),
+        ("logs", "records"),
+        ("metrics", "points"),
+    ] {
+        server
+            .ensure_builtin_table_for_test(tenant_a_id, namespace, table)
+            .await
+            .expect("signal table provisions");
+    }
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().expect("now nanos");
+    let logs_resp = http
+        .post(format!("{base_url}/v1/logs"))
+        .header("x-wyrd-api-key", &admin_a_key)
+        .json(&json!({
+            "resourceLogs": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "transfer-svc" } }] },
+                "scopeLogs": [{
+                    "scope": { "name": "transfer" },
+                    "logRecords": [
+                        { "timeUnixNano": (now_ns - 60_000_000_000).to_string(), "severityText": "INFO", "body": { "stringValue": "transfer-info-01" } },
+                        { "timeUnixNano": (now_ns - 30_000_000_000).to_string(), "severityText": "ERROR", "body": { "stringValue": "transfer-err-02" } }
+                    ]
+                }]
+            }]
+        }))
+        .send()
+        .await
+        .expect("OTLP logs");
+    assert!(
+        logs_resp.status().is_success(),
+        "logs: {}",
+        logs_resp.status()
+    );
+
+    let metrics_resp = http
+        .post(format!("{base_url}/v1/metrics"))
+        .header("x-wyrd-api-key", &admin_a_key)
+        .json(&json!({
+            "resourceMetrics": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "transfer-svc" } }] },
+                "scopeMetrics": [{
+                    "metrics": [{
+                        "name": "transfer.latency",
+                        "gauge": {
+                            "dataPoints": [{
+                                "timeUnixNano": (now_ns - 20_000_000_000).to_string(),
+                                "asDouble": 42.5
+                            }]
+                        }
+                    }]
+                }]
+            }]
+        }))
+        .send()
+        .await
+        .expect("OTLP metrics");
+    assert!(
+        metrics_resp.status().is_success(),
+        "metrics: {}",
+        metrics_resp.status()
+    );
+
+    let trace_id = "00112233445566778899aabbccddeeff";
+    let traces_resp = http
+        .post(format!("{base_url}/v1/traces"))
+        .header("x-wyrd-api-key", &admin_a_key)
+        .json(&json!({
+            "resourceSpans": [{
+                "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "transfer-svc" } }] },
+                "scopeSpans": [{
+                    "scope": { "name": "transfer" },
+                    "spans": [
+                        {
+                            "traceId": trace_id,
+                            "spanId": "0000000000000001",
+                            "name": "root-op",
+                            "kind": 2,
+                            "startTimeUnixNano": (now_ns - 50_000_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns - 49_000_000_000).to_string(),
+                            "status": { "code": 1 }
+                        },
+                        {
+                            "traceId": trace_id,
+                            "spanId": "0000000000000002",
+                            "parentSpanId": "0000000000000001",
+                            "name": "child-op",
+                            "kind": 3,
+                            "startTimeUnixNano": (now_ns - 49_800_000_000).to_string(),
+                            "endTimeUnixNano": (now_ns - 49_200_000_000).to_string(),
+                            "status": { "code": 2 }
+                        }
+                    ]
+                }]
+            }]
+        }))
+        .send()
+        .await
+        .expect("OTLP traces");
+    assert!(
+        traces_resp.status().is_success(),
+        "traces: {}",
+        traces_resp.status()
+    );
+
+    // Record 51 Gateway model calls so Gateway model usage proves 50+1 paging.
+    for index in 0..51 {
+        let resp = http
+            .post(format!("{base_url}/v1/chat/completions"))
+            .bearer_auth(&token_a)
+            .json(&json!({
+                "model": format!("board/m{index:02}"),
+                "max_completion_tokens": 16,
+                "messages": [{ "role": "user", "content": "hi" }],
+            }))
+            .send()
+            .await
+            .expect("gateway call");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    server.flush_bifrost().await.expect("flush bifrost");
+
+    let bifrost_a = wyrd_client::bifrost::Bifrost::query_only(&client_a);
+
+    let log_rows: Vec<Value> = bifrost_a
+        .sql_as(
+            "SELECT severity_text, body FROM bifrost.logs.records WHERE severity_text = $1 ORDER BY body",
+            &[wyrd_spec::vala::api::QueryParam::String("ERROR".to_owned())],
+        )
+        .await
+        .expect("parameterized logs query");
+    assert_eq!(log_rows.len(), 1, "{log_rows:?}");
+    assert_eq!(log_rows[0]["severity_text"], json!("ERROR"));
+
+    let metric_rows: Vec<Value> = bifrost_a
+        .sql_as(
+            "SELECT metric_name FROM bifrost.metrics.points WHERE metric_name = $1",
+            &[wyrd_spec::vala::api::QueryParam::String(
+                "transfer.latency".to_owned(),
+            )],
+        )
+        .await
+        .expect("parameterized metrics query");
+    assert_eq!(metric_rows.len(), 1, "{metric_rows:?}");
+
+    let span_rows: Vec<Value> = bifrost_a
+        .sql_as(
+            "SELECT name FROM bifrost.traces.spans WHERE encode(trace_id, 'hex') = $1 ORDER BY name",
+            &[wyrd_spec::vala::api::QueryParam::String(trace_id.to_owned())],
+        )
+        .await
+        .expect("parameterized span membership query");
+    let span_names: Vec<&str> = span_rows
+        .iter()
+        .map(|row| row["name"].as_str().expect("span name"))
+        .collect();
+    assert_eq!(span_names, vec!["child-op", "root-op"], "{span_rows:?}");
+
+    let exec_rows: Vec<Value> = bifrost_a
+        .sql_as(
+            "SELECT execution_id FROM bifrost.verification.execution_inputs WHERE execution_id = $1",
+            &[wyrd_spec::vala::api::QueryParam::String(exec_id.clone())],
+        )
+        .await
+        .expect("seeded execution query");
+    assert_eq!(exec_rows.len(), 1, "{exec_rows:?}");
+
+    let gw_page1: Vec<Value> = bifrost_a
+        .sql_as(
+            "SELECT requested_model['model'] AS model, COUNT(*) AS calls \
+               FROM bifrost.gateway.calls \
+              GROUP BY 1 ORDER BY 1 ASC LIMIT 50",
+            &[],
+        )
+        .await
+        .expect("gateway model usage page 1");
+    let gw_p1_models: Vec<&str> = gw_page1
+        .iter()
+        .map(|row| row["model"].as_str().expect("model"))
+        .collect();
+    assert_eq!(gw_p1_models.len(), 50);
+    assert_eq!(gw_p1_models[0], "m00");
+    assert_eq!(gw_p1_models[49], "m49");
+
+    let gw_page2: Vec<Value> = bifrost_a
+        .sql_as(
+            "SELECT requested_model['model'] AS model, COUNT(*) AS calls \
+               FROM bifrost.gateway.calls \
+              WHERE requested_model['model'] > $1 \
+              GROUP BY 1 ORDER BY 1 ASC LIMIT 50",
+            &[wyrd_spec::vala::api::QueryParam::String("m49".to_owned())],
+        )
+        .await
+        .expect("gateway model usage page 2");
+    let gw_p2_models: Vec<&str> = gw_page2
+        .iter()
+        .map(|row| row["model"].as_str().expect("model"))
+        .collect();
+    assert_eq!(gw_p2_models, vec!["m50"]);
+
+    // A cards-only principal is refused parameterized Bifrost queries with RBAC 403.
+    server
+        .seed_role(
+            "transfer_cards_only",
+            &[wyrd_runtime::Permission::card_read()],
+        )
+        .await
+        .expect("seed cards-only role");
+    let cards_only = server
+        .bootstrap_service_in_tenant(tenant_a_id, "transfer-cards-only", &["transfer_cards_only"])
+        .await
+        .expect("cards-only service");
+    let cards_only_client = WyrdClient::with_config(ClientConfig {
+        grpc: GrpcConfig {
+            endpoint: server.grpc_url().expect("grpc url"),
+            ..GrpcConfig::default()
+        },
+        http: HttpConfig {
+            base_url: base_url.clone(),
+            ..HttpConfig::default()
+        },
+        credential: Some(cards_only.api_key().expect("cards-only key").clone()),
+        ..ClientConfig::default()
+    })
+    .expect("cards-only client");
+    let denied_err = wyrd_client::bifrost::Bifrost::query_only(&cards_only_client)
+        .sql_as::<Value>(
+            "SELECT severity_text FROM bifrost.logs.records WHERE severity_text = $1",
+            &[wyrd_spec::vala::api::QueryParam::String("ERROR".to_owned())],
+        )
+        .await
+        .expect_err("cards-only parameterized query must be refused");
+    assert!(
+        denied_err
+            .to_string()
+            .contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+        "expected WYRD_PERMISSION_403_DENIED_RBAC: {denied_err}"
+    );
+
+    server.shutdown().await.expect("server shuts down");
+}

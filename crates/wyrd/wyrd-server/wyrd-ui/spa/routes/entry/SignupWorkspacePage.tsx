@@ -6,6 +6,7 @@ import {
   PROVIDERS,
   completeWorkspaceSignup,
   emailError,
+  isProblem,
   passwordError,
   slugError,
   slugify,
@@ -48,8 +49,8 @@ export default function SignupWorkspacePage() {
   const widget = useRef<string | undefined>(undefined);
 
   const local = method === 'email';
-  const takenSlug = issue === PROBLEMS.taken;
-  const signIn = issue === PROBLEMS.disabled || issue === PROBLEMS.limit;
+  const takenSlug = isProblem(issue, PROBLEMS.taken);
+  const signIn = isProblem(issue, PROBLEMS.disabled) || isProblem(issue, PROBLEMS.limit);
   const nameError = checked && !name.trim() ? 'Enter a workspace name.' : '';
   const slugProblem = checked ? slugError(slug) : '';
   const userError = local && checked && !username.trim() ? 'Enter a username.' : '';
@@ -58,10 +59,10 @@ export default function SignupWorkspacePage() {
   const busy = phase !== 'idle';
   const effectiveIssue = issue ?? loadProblem;
   const ended =
-    effectiveIssue === PROBLEMS.disabled ||
-    effectiveIssue === PROBLEMS.limit ||
-    effectiveIssue === PROBLEMS.expired ||
-    effectiveIssue === PROBLEMS.contactNoMail ||
+    isProblem(effectiveIssue, PROBLEMS.disabled) ||
+    isProblem(effectiveIssue, PROBLEMS.limit) ||
+    isProblem(effectiveIssue, PROBLEMS.expired) ||
+    isProblem(effectiveIssue, PROBLEMS.contactNoMail) ||
     (proofQuery.error instanceof SpaHttpError && proofQuery.error.status === 401);
   const formShown = !ended && method !== null;
 
@@ -174,7 +175,7 @@ export default function SignupWorkspacePage() {
         </p>
       ) : (
         <>
-          {issue === PROBLEMS.contact &&
+          {isProblem(issue, PROBLEMS.contact) &&
             (contactSent ? (
               <CheckEmail address={contactEmail.trim()} onVerify={contactVerified} />
             ) : (

@@ -219,18 +219,31 @@ function analyzeSpaBoundaries(
   const { typeNames: generatedTypes, errorCodes } = collectGeneratedMetadata(program);
   const violations: string[] = [];
 
-  // 1. Generated file must be completely self-contained (zero imports).
+  // 1. Generated file must be completely self-contained (zero static, dynamic, or require imports).
   const contractsSource = program.getSourceFile(CONTRACTS_FILE);
   if (!contractsSource) {
     violations.push('generated/contracts.ts is missing from TypeScript program');
   } else {
-    ts.forEachChild(contractsSource, (node) => {
-      if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-        if (ts.isImportDeclaration(node) || node.moduleSpecifier) {
-          violations.push('generated/contracts.ts must not contain imports or re-exports');
+    const visitContracts = (node: ts.Node) => {
+      if (ts.isImportDeclaration(node) || (ts.isExportDeclaration(node) && node.moduleSpecifier)) {
+        violations.push('generated/contracts.ts must not contain imports or re-exports');
+      }
+      if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+        const firstArg = node.arguments[0];
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword && ts.isStringLiteralLike(firstArg)) {
+          violations.push(`generated/contracts.ts must not dynamically import ${firstArg.text}`);
+        }
+        if (
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === 'require' &&
+          ts.isStringLiteralLike(firstArg)
+        ) {
+          violations.push(`generated/contracts.ts must not require ${firstArg.text}`);
         }
       }
-    });
+      ts.forEachChild(node, visitContracts);
+    };
+    visitContracts(contractsSource);
   }
 
   for (const file of [...new Set([...rootFiles, ...overrides.keys()])]) {
@@ -290,12 +303,29 @@ function analyzeSpaBoundaries(
         }
       }
 
-      // Independent fetch(...) or .json() outside spa/lib/http.ts.
+      // Independent fetch(...) (bare, window/globalThis/self property, or bracket) or .json() outside spa/lib/http.ts.
       if (abs !== HTTP_FILE && ts.isCallExpression(node)) {
-        if (ts.isIdentifier(node.expression) && node.expression.text === 'fetch') {
+        const expr = node.expression;
+        const isBareFetch = ts.isIdentifier(expr) && expr.text === 'fetch';
+        const isGlobalFetchProp =
+          ts.isPropertyAccessExpression(expr) &&
+          expr.name.text === 'fetch' &&
+          ts.isIdentifier(expr.expression) &&
+          (expr.expression.text === 'window' ||
+            expr.expression.text === 'globalThis' ||
+            expr.expression.text === 'self');
+        const isGlobalFetchElem =
+          ts.isElementAccessExpression(expr) &&
+          ts.isStringLiteralLike(expr.argumentExpression) &&
+          expr.argumentExpression.text === 'fetch' &&
+          ts.isIdentifier(expr.expression) &&
+          (expr.expression.text === 'window' ||
+            expr.expression.text === 'globalThis' ||
+            expr.expression.text === 'self');
+        if (isBareFetch || isGlobalFetchProp || isGlobalFetchElem) {
           violations.push(`${rel}: calls fetch() outside spa/lib/http.ts`);
         }
-        if (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'json') {
+        if (ts.isPropertyAccessExpression(expr) && expr.name.text === 'json') {
           violations.push(`${rel}: calls .json() outside spa/lib/http.ts`);
         }
       }
@@ -325,35 +355,56 @@ function analyzeSpaBoundaries(
         }
       }
 
-      // HTTP operation boundary audit inside spa/lib/http.ts.
+      // HTTP operation boundary audit inside spa/lib/http.ts (both function declarations and exported arrow/function variables).
+      const auditHttpSignature = (
+        fnName: string,
+        fnNode: ts.SignatureDeclaration,
+      ) => {
+        if (fnNode.typeParameters && fnNode.typeParameters.length > 0) {
+          violations.push(
+            `${rel}: exported HTTP function ${fnName} must not have unrestricted generic type parameters`,
+          );
+        }
+        const sig = checker.getSignatureFromDeclaration(fnNode);
+        if (sig) {
+          const ret = checker.getAwaitedType(sig.getReturnType());
+          if (!ret || !isGeneratedOrPrimitiveType(checker, ret)) {
+            violations.push(
+              `${rel}: exported HTTP function ${fnName} returns non-generated wire type ${ret ? checker.typeToString(ret) : 'unknown'}`,
+            );
+          }
+          for (const param of sig.getParameters()) {
+            const paramType = checker.getTypeOfSymbolAtLocation(param, fnNode);
+            if (
+              !isAbortSignalType(paramType) &&
+              !isGeneratedOrPrimitiveType(checker, paramType)
+            ) {
+              violations.push(
+                `${rel}: exported HTTP function ${fnName} parameter ${param.name} uses non-generated wire type ${checker.typeToString(paramType)}`,
+              );
+            }
+          }
+        }
+      };
+
       if (abs === HTTP_FILE && ts.isFunctionDeclaration(node) && node.name) {
         const exported = ts
           .getModifiers(node)
           ?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+        if (exported) auditHttpSignature(node.name.text, node);
+      }
+      if (abs === HTTP_FILE && ts.isVariableStatement(node)) {
+        const exported = ts
+          .getModifiers(node)
+          ?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
         if (exported) {
-          if (node.typeParameters && node.typeParameters.length > 0) {
-            violations.push(
-              `${rel}: exported HTTP function ${node.name.text} must not have unrestricted generic type parameters`,
-            );
-          }
-          const sig = checker.getSignatureFromDeclaration(node);
-          if (sig) {
-            const ret = checker.getAwaitedType(sig.getReturnType());
-            if (!ret || !isGeneratedOrPrimitiveType(checker, ret)) {
-              violations.push(
-                `${rel}: exported HTTP function ${node.name.text} returns non-generated wire type ${ret ? checker.typeToString(ret) : 'unknown'}`,
-              );
-            }
-            for (const param of sig.getParameters()) {
-              const paramType = checker.getTypeOfSymbolAtLocation(param, node);
-              if (
-                !isAbortSignalType(paramType) &&
-                !isGeneratedOrPrimitiveType(checker, paramType)
-              ) {
-                violations.push(
-                  `${rel}: exported HTTP function ${node.name.text} parameter ${param.name} uses non-generated wire type ${checker.typeToString(paramType)}`,
-                );
-              }
+          for (const decl of node.declarationList.declarations) {
+            if (
+              ts.isIdentifier(decl.name) &&
+              decl.initializer &&
+              (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
+            ) {
+              auditHttpSignature(decl.name.text, decl.initializer);
             }
           }
         }
@@ -417,6 +468,9 @@ test('boundary analyzer failing controls catch every prohibited violation', () =
   };
 
   expectViolation(probeRoute, "import { WyrdClient } from 'wyrd-ai';\nexport const x = WyrdClient;", /wyrd-ai/);
+  expectViolation(probeRoute, "export { WyrdClient } from 'wyrd-ai';\n", /wyrd-ai/);
+  expectViolation(probeRoute, "export const dyn = () => import('wyrd-ai');\n", /wyrd-ai/);
+  expectViolation(probeRoute, "export const req = () => require('node:fs');\n", /Node built-in/);
   expectViolation(probeRoute, "import { nodeExecutor } from 'wyrd-ai-ui/node';\nexport const x = nodeExecutor;", /wyrd-ai-ui/);
   expectViolation(probeRoute, "import { readFileSync } from 'node:fs';\nexport const x = readFileSync;", /Node built-in/);
   expectViolation(probeRoute, "import { Link } from 'react-router';\nexport const x = Link;", /react-router/);
@@ -424,6 +478,9 @@ test('boundary analyzer failing controls catch every prohibited violation', () =
   expectViolation(probeRoute, "export interface BrowserSessionView { tenant: string }\n", /redeclares generated wire type BrowserSessionView/);
   expectViolation(probeRoute, "export const bad = 'WYRD_INVENTED_403_BOGUS';\n", /unknown Wyrd error code literal WYRD_INVENTED_403_BOGUS/);
   expectViolation(probeRoute, "export async function leak() { return (await fetch('/x')).json(); }\n", /calls fetch\(\) outside/);
+  expectViolation(probeRoute, "export async function winLeak() { return window.fetch('/x'); }\n", /calls fetch\(\) outside/);
+  expectViolation(probeRoute, "export async function globalLeak() { return globalThis.fetch('/x'); }\n", /calls fetch\(\) outside/);
+  expectViolation(probeRoute, "export async function decodeLeak(r: Response) { return r.json(); }\n", /calls \.json\(\) outside/);
   expectViolation(
     probeRoute,
     "import type { BrowserSessionView } from '@spa/generated/contracts';\nexport const cast = (v: unknown) => v as BrowserSessionView;\n",
@@ -441,7 +498,17 @@ test('boundary analyzer failing controls catch every prohibited violation', () =
   );
   expectViolation(
     HTTP_FILE,
-    readFileSync(HTTP_FILE, 'utf8') + '\nexport async function badWire(body: { local: string }): Promise<{ inline: number }> { void body; return { inline: 1 }; }\n',
+    readFileSync(HTTP_FILE, 'utf8') + '\nexport const rawArrow = async <T>(p: string): Promise<T> => (await fetch(p)).json();\n',
+    /unrestricted generic type parameters/,
+  );
+  expectViolation(
+    HTTP_FILE,
+    readFileSync(HTTP_FILE, 'utf8') + '\ntype RenamedSession = { readonly tenant: string };\nexport async function badWire(body: RenamedSession): Promise<RenamedSession> { return body; }\n',
     /non-generated wire type/,
+  );
+  expectViolation(
+    CONTRACTS_FILE,
+    readFileSync(CONTRACTS_FILE, 'utf8') + "\nexport const leak = () => import('node:fs');\n",
+    /must not dynamically import node:fs/,
   );
 }, 30_000);

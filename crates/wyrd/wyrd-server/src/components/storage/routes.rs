@@ -788,6 +788,8 @@ async fn download_local_blob(
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
             (header::CONTENT_LENGTH, &len.to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_DISPOSITION, "attachment"),
         ],
         Body::from_stream(stream),
     )

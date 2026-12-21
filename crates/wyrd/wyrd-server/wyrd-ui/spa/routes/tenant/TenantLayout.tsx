@@ -73,7 +73,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
 
   const sessionQuery = useQuery({
     ...selectedSessionQueryOptions(tenantKey),
-    enabled: validTenant && !hidden,
+    enabled: validTenant && !hidden && !controller.redirecting,
     // Join the route loader's prefetch and reuse the confirmed session across
     // ordinary same-tenant navigations; explicit reconciliation fetches directly.
     staleTime: Number.POSITIVE_INFINITY,
@@ -88,9 +88,11 @@ export default function TenantLayout({ controller }: { controller: SessionContro
 
   const redirectToLogin = useCallback(
     (broadcastExpired: boolean) => {
-      // Guard against duplicate expiry redirects/broadcasts when multiple queries fail together.
-      if (!activeRef.current) return;
+      // Guard against duplicate expiry redirects/broadcasts when multiple queries fail together,
+      // and prevent remounted layouts (caused by version increment) from re-reconciling during navigation.
+      if (!activeRef.current || controller.redirecting) return;
       activeRef.current = false;
+      controller.markRedirecting();
       const next = `${pathname}${searchStr}`;
       controller.resetForIdentityChange({
         tenant: tenantKey,
@@ -168,13 +170,13 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     redirectToLogin(hadActiveSessionRef.current);
   }, [isUnauthenticated, redirectToLogin]);
 
-  // Re-reconcile session after cross-tab reset notification (once per version, never after teardown).
+  // Re-reconcile session after cross-tab reset notification (once per version, never after teardown or redirect).
   useEffect(() => {
-    if (!validTenant || !activeRef.current || version === 0 || !hidden) return;
+    if (!validTenant || !activeRef.current || controller.redirecting || version === 0 || !hidden) return;
     if (lastReconciledVersionRef.current === version) return;
     lastReconciledVersionRef.current = version;
     void reconcileSession({ broadcastOnExpiry: false });
-  }, [hidden, reconcileSession, tenantKey, validTenant, version]);
+  }, [controller, hidden, reconcileSession, tenantKey, validTenant, version]);
 
   // BFCache / history restoration: hide protected content until selected session reconciles.
   useEffect(() => {

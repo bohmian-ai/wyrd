@@ -68,11 +68,33 @@ start_app() {
     -e "APP_ENV=$1" -p "127.0.0.1:${http_port}:8080" "$image" >/dev/null
   [[ "$(docker inspect -f '{{.Image}}' "$app")" == "$image" ]] || fail "app is not running $image"
   for _ in $(seq 1 180); do
-    tls_curl -fsS "$http/readyz" >/dev/null 2>&1 && return 0
+    if tls_curl -fsS "$http/readyz" >/dev/null 2>&1; then
+      verify_container_runtime
+      return 0
+    fi
     docker inspect -f '{{.State.Running}}' "$app" | grep -q true || fail "app exited during start"
     sleep 1
   done
   fail "app never became ready: $(tls_curl -sS "$http/readyz" 2>&1)"
+}
+
+# Verify the running single-process container runs only wyrd-server and does
+# not open retired BFF/internal-gRPC ports (3000, 50053).
+# Note: 127.0.0.1:8081 is wyrd-server's own default loopback metrics listener (http port + 1).
+verify_container_runtime() {
+  local procs
+  procs="$(docker top "$app" -o pid,comm | awk 'NR>1 {print $2}' | sort -u)"
+  [[ "$procs" == "wyrd-server" ]] || fail "unexpected running processes in $app: $procs"
+  docker run --rm --network "container:$app" --entrypoint /bin/bash "$image" -c '
+    set -euo pipefail
+    for port in 3000 50053; do
+      if (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
+        exec 3>&- 3<&-
+        echo "retired port $port is unexpectedly listening" >&2
+        exit 1
+      fi
+    done
+  ' || fail "retired BFF/internal-gRPC listener detected inside $app"
 }
 
 # Direct Rust SPA delivery, hashed assets, device page, browser API-key refusal,
@@ -163,10 +185,10 @@ server_stop_and_restart() {
   ui_sign_in "$key"
 }
 
-if [[ -n "${WYRD_STARTUP_IMAGE_ID:-}" ]]; then
+if [[ "${WYRD_STARTUP_IMAGE_ID+x}" == x ]]; then
   echo "== image: using supplied WYRD_STARTUP_IMAGE_ID"
   [[ "$WYRD_STARTUP_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]] \
-    || fail "WYRD_STARTUP_IMAGE_ID must be a complete immutable local sha256 image ID, got: $WYRD_STARTUP_IMAGE_ID"
+    || fail "WYRD_STARTUP_IMAGE_ID must be a complete immutable local sha256 image ID, got: ${WYRD_STARTUP_IMAGE_ID:-<empty>}"
   inspected_id="$(docker image inspect -f '{{.Id}}' "$WYRD_STARTUP_IMAGE_ID" 2>/dev/null || true)"
   [[ "$inspected_id" == "$WYRD_STARTUP_IMAGE_ID" ]] \
     || fail "supplied WYRD_STARTUP_IMAGE_ID not found locally: $WYRD_STARTUP_IMAGE_ID"
@@ -179,9 +201,27 @@ else
   lane_owned_image=1
 fi
 
-# Verify no Node or NGINX runtime is present in the official product image.
-docker run --rm --entrypoint /bin/sh "$image" -c '! command -v node >/dev/null 2>&1 && ! command -v nginx >/dev/null 2>&1' \
-  || fail "product image unexpectedly contains node or nginx"
+# Verify no Node, NGINX, retired UI directory, or native .node addon is present in the official product image.
+docker run --rm --entrypoint /bin/sh "$image" -c '
+  set -eu
+  for cmd in node npm pnpm nginx; do
+    if command -v "$cmd" >/dev/null 2>&1; then
+      echo "unexpected runtime binary on PATH: $cmd" >&2
+      exit 1
+    fi
+  done
+  for retired in /app/ui /usr/local/lib/wyrd-ui /etc/nginx; do
+    if [ -e "$retired" ]; then
+      echo "unexpected retired directory: $retired" >&2
+      exit 1
+    fi
+  done
+  found_addons="$(find /app /usr/local /opt /srv -maxdepth 4 \( -name "*.node" -o -name "wyrd-ai-ui" \) 2>/dev/null || true)"
+  if [ -n "$found_addons" ]; then
+    echo "unexpected Node/UI artifact in image: $found_addons" >&2
+    exit 1
+  fi
+' || fail "product image failed retired-runtime filesystem inventory check"
 docker run --rm --entrypoint /usr/local/bin/wyrd-server "$image" check-spa >/dev/null \
   || fail "product image failed embedded SPA verification (wyrd-server check-spa)"
 

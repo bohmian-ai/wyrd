@@ -19,6 +19,7 @@ import {
   MAX_KEY_LIFETIME_DAYS,
 } from '@spa/lib/account';
 import { getBrowserSessions, getCurrentUserProfile } from '@spa/lib/http';
+import { fetchSignupProof, PROBLEMS, refusal } from '@spa/lib/onboarding';
 import {
   fallbackProblem,
   parseProblem,
@@ -190,6 +191,91 @@ test('http boundary surfaces network failure, cancellation, malformed 2xx, and s
     kind: 'refused',
     status: 403,
     serverProblem: { code: 'WYRD_PERMISSION_403_DENIED_RBAC' },
+  });
+
+  // Body-stream failure AFTER headers preserves cancellation and network failure distinctly on both 200 and 503.
+  const failingStreamResponse = (status: number, err: unknown) => {
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.error(err);
+      },
+    });
+    return new Response(stream, { status });
+  };
+
+  fetchMock.mockResolvedValueOnce(failingStreamResponse(200, new DOMException('Aborted', 'AbortError')));
+  await expect(getBrowserSessions({ tenant: 'acme' })).rejects.toMatchObject({
+    kind: 'aborted',
+    serverProblem: null,
+  });
+
+  fetchMock.mockResolvedValueOnce(failingStreamResponse(200, new TypeError('network reset')));
+  await expect(getBrowserSessions({ tenant: 'acme' })).rejects.toMatchObject({
+    kind: 'network',
+    serverProblem: null,
+  });
+
+  fetchMock.mockResolvedValueOnce(failingStreamResponse(503, new DOMException('Aborted', 'AbortError')));
+  await expect(getBrowserSessions({ tenant: 'acme' })).rejects.toMatchObject({
+    kind: 'aborted',
+    serverProblem: null,
+  });
+
+  fetchMock.mockResolvedValueOnce(failingStreamResponse(503, new TypeError('network reset')));
+  await expect(getBrowserSessions({ tenant: 'acme' })).rejects.toMatchObject({
+    kind: 'network',
+    serverProblem: null,
+  });
+
+  // Malformed element inside sessions array (`sessions: [null]`) is rejected at decode boundary (non-retryable malformed, never TypeError in Query).
+  fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ sessions: [null] }), { status: 200 }));
+  await expect(getBrowserSessions({ tenant: 'acme' })).rejects.toMatchObject({
+    kind: 'malformed',
+    serverProblem: null,
+  });
+
+  // Onboarding refusal preserves actual server HTTP status and code instead of fabricating replacements.
+  const methodRefusal = new SpaHttpError(
+    403,
+    parseProblem(403, {
+      code: 'WYRD_AUTH_403_METHOD_UNAVAILABLE',
+      status: 403,
+      title: 'Method unavailable',
+    }),
+    'refused',
+    parseProblem(403, {
+      code: 'WYRD_AUTH_403_METHOD_UNAVAILABLE',
+      status: 403,
+      title: 'Method unavailable',
+    }),
+  );
+  const mappedMethod = refusal(methodRefusal, {
+    WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.disabled,
+  });
+  expect(mappedMethod.status).toBe(403);
+  expect(mappedMethod.code).toBe('WYRD_AUTH_403_METHOD_UNAVAILABLE');
+  expect(mappedMethod.title).toBe(PROBLEMS.disabled.title);
+
+  // Unfamiliar 503 upstream failure preserves status 503 and server code.
+  const upstream503 = parseProblem(503, {
+    code: 'WYRD_FUTURE_503_RELAY_DOWN',
+    status: 503,
+    title: 'Relay unavailable',
+  });
+  const mapped503 = refusal(new SpaHttpError(503, upstream503, 'unavailable', upstream503));
+  expect(mapped503.status).toBe(503);
+  expect(mapped503.code).toBe('WYRD_FUTURE_503_RELAY_DOWN');
+
+  // fetchSignupProof 401 preserves status 401 and actual server code.
+  fetchMock.mockResolvedValueOnce(
+    new Response(
+      JSON.stringify({ code: 'WYRD_AUTH_401_INVALID_TOKEN', title: 'Expired', status: 401 }),
+      { status: 401 },
+    ),
+  );
+  await expect(fetchSignupProof()).rejects.toMatchObject({
+    status: 401,
+    problem: { status: 401, code: 'WYRD_AUTH_401_INVALID_TOKEN', title: PROBLEMS.expired.title },
   });
 });
 

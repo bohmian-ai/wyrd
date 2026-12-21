@@ -3,7 +3,14 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { expect, test } from 'vitest';
-import { browserContext, createHumanUser, submitPasswordLogin } from './support/browser';
+import {
+  browserContext,
+  createHumanUser,
+  exchangeApiKey,
+  extractProofLink as proofLink,
+  newestMail,
+  submitPasswordLogin,
+} from './support/browser';
 import { assertIntervalsOverlap, assertRequestBudget, SpaRequestRecorder } from './support/recorder';
 
 type GateStatus = {
@@ -62,47 +69,12 @@ type Fixture = {
   tenants: [TenantFixture, TenantFixture, ...TenantFixture[]];
 };
 
-async function newestMail(mailApi: string, address: string): Promise<string> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    const search = await fetch(`${mailApi}/api/v1/search?query=${encodeURIComponent(`to:"${address}"`)}`);
-    const { messages } = (await search.json()) as { messages: Array<{ ID: string }> };
-    if (messages.length) {
-      const msg = await fetch(`${mailApi}/api/v1/message/${messages[0].ID}`);
-      return ((await msg.json()) as { Text: string }).Text;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error(`No mail arrived for ${address}`);
-}
-
-function proofLink(text: string): string {
-  const match = /(https?:\/\/\S+#proof=\S+)/.exec(text)?.[1];
-  if (!match) throw new Error('Expected proof link in email');
-  return match;
-}
-
 function loadFixture(): Fixture {
   const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture | null;
   if (!fixture || !fixture.server || !fixture.delayControlUrl || fixture.tenants.length < 2) {
     throw new Error('WYRD_UI_BOARD fixture missing required Account metadata');
   }
   return fixture;
-}
-
-async function exchangeApiKey(server: string, apiKey: string): Promise<string> {
-  const res = await fetch(`${server}/auth/token`, {
-    method: 'POST',
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
-      subject_token: apiKey,
-      subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
-    }),
-  });
-  if (res.status !== 200) {
-    throw new Error(`Token exchange failed with status ${res.status}`);
-  }
-  const body = (await res.json()) as { access_token: string };
-  return body.access_token;
 }
 
 async function delayControl(fixture: Fixture, action: 'arm' | 'release' | 'reset', body?: Record<string, unknown>): Promise<GateStatus> {
@@ -162,11 +134,9 @@ test('Workspace shell keeps navigation, modal focus cycle, desktop-resize close,
     });
     const entry = await page.goto(account.href);
     expect(entry?.status()).toBe(200);
-    await page.getByLabel('Username').fill(username);
-    await page.getByLabel('Password').fill(fixture.humanPassword);
     const [response] = await Promise.all([
       page.waitForResponse(profile.href),
-      page.getByRole('button', { name: 'Sign in', exact: true }).click(),
+      submitPasswordLogin(page, username, fixture.humanPassword),
     ]);
     expect(response.status()).toBe(200);
     expect(await response.json()).toMatchObject({ tenant: tenant.key, username });
@@ -1800,21 +1770,14 @@ test('Invitations and direct admin reset codes enforce acceptance, revocation, s
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenant.key}`);
 
     // Direct admin reset code (no mail): invalid refused, valid rotates + revokes sibling + no auto-login + reuse refused!
-    const createdUserRes = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/principals/users`, {
-      method: 'POST',
-      headers: {
-        'x-wyrd-access-token': `Bearer ${adminToken}`,
-        'content-type': 'application/json',
-        'idempotency-key': crypto.randomUUID(),
-      },
-      body: JSON.stringify({
-        username: `reset-u-${runId}`,
-        password: 'initial-reset-passphrase-123',
-        assignments: [{ role: 'viewer', scope: 'all' }],
-      }),
-    });
-    expect(createdUserRes.status).toBeLessThan(300);
-    const { principal_id: resetPrincipalId } = (await createdUserRes.json()) as { principal_id: string };
+    const { principalId: resetPrincipalId } = await createHumanUser(
+      fixture.server,
+      tenant.key,
+      tenant.adminKey,
+      `reset-u-${runId}`,
+      'initial-reset-passphrase-123',
+      [{ role: 'viewer', scope: 'all' }],
+    );
     const codeRes = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/principals/users/${resetPrincipalId}/password-reset`, {
       method: 'POST',
       headers: { 'x-wyrd-access-token': `Bearer ${adminToken}`, 'idempotency-key': crypto.randomUUID() },
@@ -2175,11 +2138,17 @@ test('Account pages 51 active personal credentials across the 50-row boundary wi
   const fixture = loadFixture();
   const tenant = fixture.tenants[0];
   const username = `active51-${Date.now().toString(36)}`;
-  await createHumanUser(fixture.server, tenant.key, tenant.adminKey, username, fixture.humanPassword, [
-    { role: 'admin', scope: 'all' },
-  ]);
+  const { principalId } = await createHumanUser(
+    fixture.server,
+    tenant.key,
+    tenant.adminKey,
+    username,
+    fixture.humanPassword,
+    [{ role: 'admin', scope: 'all' }],
+  );
 
-  // Sign in over HTTP to issue 51 active personal credentials through the real API and read their exact ordered IDs/names.
+  // Sign in over HTTP to issue 51 active personal credentials through the real API and
+  // independently retain every server-minted `{ id, name }` pair (never deriving the oracle from the listing endpoint).
   const loginRes = await fetch(`${fixture.server}/auth/browser/password/login`, {
     method: 'POST',
     headers: { origin: fixture.origin, 'content-type': 'application/json' },
@@ -2191,10 +2160,8 @@ test('Account pages 51 active personal credentials across the 50-row boundary wi
     .map((h) => h.split(';', 1)[0])
     .find((pair) => pair.startsWith(`wyrd_session_${tenant.key}=`));
   expect(cookie).toBeTruthy();
-  const sessionView = (await loginRes.json()) as { principal_id: string };
-  const principalId = sessionView.principal_id;
 
-  const createdNames: string[] = [];
+  const issuedKeys: Array<{ id: string; name: string }> = [];
   for (let i = 0; i < 51; i += 1) {
     const name = `active-key-${String(i).padStart(2, '0')}`;
     const issued = await fetch(
@@ -2214,40 +2181,18 @@ test('Account pages 51 active personal credentials across the 50-row boundary wi
       },
     );
     expect(issued.status, `key ${i}`).toBe(200);
-    createdNames.push(name);
+    const issuedBody = (await issued.json()) as { id: string };
+    expect(issuedBody.id).toBeTruthy();
+    issuedKeys.push({ id: issuedBody.id, name });
   }
 
-  // Independently query the server for the exact ordered two pages.
-  const apiPage1Res = await fetch(
-    `${fixture.server}/v1/tenants/${tenant.key}/principals/${principalId}/credentials?limit=50`,
-    { headers: { cookie: cookie! } },
-  );
-  expect(apiPage1Res.status).toBe(200);
-  const apiPage1 = (await apiPage1Res.json()) as {
-    credentials: Array<{ id: string; name?: string; revoked_at: string | null }>;
-    next_cursor?: string;
-  };
-  expect(apiPage1.credentials).toHaveLength(50);
-  expect(apiPage1.credentials.every((c) => c.revoked_at === null)).toBe(true);
-  expect(apiPage1.next_cursor).toBeTruthy();
-
-  const apiPage2Res = await fetch(
-    `${fixture.server}/v1/tenants/${tenant.key}/principals/${principalId}/credentials?limit=50&cursor=${encodeURIComponent(apiPage1.next_cursor!)}`,
-    { headers: { cookie: cookie! } },
-  );
-  expect(apiPage2Res.status).toBe(200);
-  const apiPage2 = (await apiPage2Res.json()) as {
-    credentials: Array<{ id: string; name?: string; revoked_at: string | null }>;
-    next_cursor?: string;
-  };
-  expect(apiPage2.credentials).toHaveLength(1);
-  expect(apiPage2.next_cursor).toBeUndefined();
-  const page1Ids = new Set(apiPage1.credentials.map((c) => c.id));
-  expect(page1Ids.has(apiPage2.credentials[0].id)).toBe(false);
-  expect(page1Ids.size + apiPage2.credentials.length).toBe(51);
-
-  const expectedPage1Names = apiPage1.credentials.map((c) => c.name ?? '');
-  const expectedPage2Names = apiPage2.credentials.map((c) => c.name ?? '');
+  // Independent oracle: newest-first ordering of the 51 issued credentials.
+  const newestFirst = [...issuedKeys].reverse();
+  const expectedPage1 = newestFirst.slice(0, 50);
+  const expectedPage2 = newestFirst.slice(50);
+  expect(expectedPage1).toHaveLength(50);
+  expect(expectedPage2).toHaveLength(1);
+  expect(new Set(issuedKeys.map((k) => k.id)).size).toBe(51);
 
   const chrome = await chromium.launch();
   try {
@@ -2257,39 +2202,85 @@ test('Account pages 51 active personal credentials across the 50-row boundary wi
     await signInOnPage(page, fixture.server, username, fixture.humanPassword, `/t/${tenant.key}/settings/account`);
     await page.locator('[data-testid="credential-name"]').first().waitFor();
 
-    // Fresh cold Account load with recorder: 1 session enumeration, 0 /access/counts.
+    // Fresh cold Account load with recorder + live response capture:
+    // assert 1 selected-session lookup, 1 session enumeration (no ?tenant=), and 0 /access/counts.
     const coldPage = await context.newPage();
     const recorder = new SpaRequestRecorder(coldPage, fixture.origin);
+    const credPages: Array<{
+      url: string;
+      credentials: Array<{ id: string; name?: string; revoked_at: string | null }>;
+      next_cursor?: string;
+    }> = [];
+    coldPage.on('response', async (res) => {
+      const url = new URL(res.url());
+      if (
+        res.request().method() === 'GET' &&
+        url.pathname === `/v1/tenants/${tenant.key}/principals/${principalId}/credentials` &&
+        res.status() === 200
+      ) {
+        const body = (await res.json()) as {
+          credentials: Array<{ id: string; name?: string; revoked_at: string | null }>;
+          next_cursor?: string;
+        };
+        credPages.push({ url: `${url.pathname}${url.search}`, ...body });
+      }
+    });
+
     await coldPage.goto(new URL(`/t/${tenant.key}/settings/account`, fixture.server).href);
     await expect.poll(() => coldPage.locator('[data-testid="credential-name"]').count()).toBe(50);
+    await expect.poll(() => credPages.length).toBe(1);
+
+    const browserPage1 = credPages[0];
+    expect(browserPage1.credentials.every((c) => c.revoked_at === null)).toBe(true);
+    expect(browserPage1.next_cursor).toBeTruthy();
+    expect(browserPage1.credentials.map((c) => c.id)).toEqual(expectedPage1.map((k) => k.id));
+    expect(browserPage1.credentials.map((c) => c.name ?? '')).toEqual(expectedPage1.map((k) => k.name));
     const domPage1Names = await coldPage.locator('[data-testid="credential-name"]').allInnerTexts();
-    expect(domPage1Names).toEqual(expectedPage1Names);
+    expect(domPage1Names).toEqual(expectedPage1.map((k) => k.name));
 
-    const coldReqs = recorder.all();
-    expect(coldReqs.filter((r) => r.category === 'session')).toHaveLength(1);
-    expect(coldReqs.some((r) => r.path.includes('/access/counts'))).toBe(false);
+    const isSessionEnumeration = (r: { method: string; path: string }) =>
+      r.method === 'GET' && r.path === '/auth/browser/session';
+    expect(recorder.byCategory('session')).toHaveLength(1);
+    expect(recorder.all().filter(isSessionEnumeration)).toHaveLength(1);
+    expect(recorder.all().some((r) => r.path.includes('/access/counts'))).toBe(false);
 
-    // Follow real returned cursor to page 2: ONLY 1 credentials continuation request, 0 profile/session/access reads.
+    // Follow real returned cursor to page 2: ONLY 1 credentials continuation request, 0 session enumerations/lookups/profile/access reads.
     recorder.reset();
     await coldPage.getByRole('link', { name: 'Older keys' }).click();
     await expect.poll(() => coldPage.locator('[data-testid="credential-name"]').count()).toBe(1);
+    await expect.poll(() => credPages.length).toBe(2);
+
+    const browserPage2 = credPages[1];
+    expect(browserPage2.credentials).toHaveLength(1);
+    expect(browserPage2.credentials[0].revoked_at).toBeNull();
+    expect(browserPage2.next_cursor).toBeUndefined();
+    expect(browserPage2.credentials.map((c) => c.id)).toEqual(expectedPage2.map((k) => k.id));
+    expect(browserPage2.credentials.map((c) => c.name ?? '')).toEqual(expectedPage2.map((k) => k.name));
     const domPage2Names = await coldPage.locator('[data-testid="credential-name"]').allInnerTexts();
-    expect(domPage2Names).toEqual(expectedPage2Names);
-    expect(domPage1Names.includes(domPage2Names[0])).toBe(false);
+    expect(domPage2Names).toEqual(expectedPage2.map((k) => k.name));
+
+    // Disjoint 50 + 1 union equals all 51 independently issued IDs.
+    const seenIds = new Set([...browserPage1.credentials, ...browserPage2.credentials].map((c) => c.id));
+    expect(seenIds.size).toBe(51);
+    expect([...seenIds].sort()).toEqual(issuedKeys.map((k) => k.id).sort());
 
     const page2Reqs = recorder.byCategory('product');
     expect(page2Reqs).toHaveLength(1);
-    expect(page2Reqs[0].path).toContain(`cursor=${encodeURIComponent(apiPage1.next_cursor!)}`);
+    expect(page2Reqs[0].path).toContain(`cursor=${encodeURIComponent(browserPage1.next_cursor!)}`);
     expect(recorder.byCategory('session')).toHaveLength(0);
+    expect(recorder.all().filter(isSessionEnumeration)).toHaveLength(0);
     expect(recorder.all().some((r) => r.path.includes('/principals/me'))).toBe(false);
     expect(recorder.all().some((r) => r.path.includes('/access/counts'))).toBe(false);
 
-    // Return to newest keys: warm cache hit with zero product reads.
+    // Return to newest keys: warm cache hit with zero product reads or session enumerations.
     recorder.reset();
     await coldPage.getByRole('link', { name: 'Newest keys' }).click();
     await expect.poll(() => coldPage.locator('[data-testid="credential-name"]').count()).toBe(50);
-    expect(await coldPage.locator('[data-testid="credential-name"]').allInnerTexts()).toEqual(expectedPage1Names);
+    expect(await coldPage.locator('[data-testid="credential-name"]').allInnerTexts()).toEqual(
+      expectedPage1.map((k) => k.name),
+    );
     expect(recorder.byCategory('product')).toHaveLength(0);
+    expect(recorder.all().filter(isSessionEnumeration)).toHaveLength(0);
 
     expect(errors).toEqual([]);
     await context.close();
@@ -2396,27 +2387,71 @@ test('Rust deep link, ambiguous cookies, foreign origin mutation, workspace swit
         .status,
     ).toBe(200);
 
-    // 3. Only Account enumerates & switches live workspaces; revoked target routes to login after 1 check;
-    // both Account sign-out and shell menu sign-out revoke once and leave the other workspace live.
+    // 3. Only Account enumerates & switches live workspaces; a revoked target routes to its login
+    // after EXACTLY ONE selection check without leaking target content; both Account sign-out and
+    // shell Account-menu sign-out revoke once, clear Recent & selected cookie, and preserve the peer session.
     const ctx = await chrome.newContext(browserContext);
     const pageA = await ctx.newPage();
     await signInOnPage(pageA, fixture.server, tenantA.username, fixture.humanPassword, `/t/${tenantA.key}/settings/account`);
     await signInOnPage(pageA, fixture.server, tenantB.username, fixture.humanPassword, `/t/${tenantB.key}/settings/account`);
 
-    // Sign out of tenantB via Account button: revokes B, preserves A.
+    // Navigate back to tenantA Account while both cookies are present, then revoke tenantB's
+    // server session out-of-band so Chromium still holds the now-stale tenantB cookie.
+    await pageA.goto(new URL(`/t/${tenantA.key}/settings/account`, fixture.server).href);
+    const switchRegion = pageA.getByRole('region', { name: 'Session' });
+    await expect.poll(() => switchRegion.innerText()).toContain('You are signed in to 2 workspaces.');
+    const cookieB = (await ctx.cookies(fixture.origin)).find((c) => c.name === `wyrd_session_${tenantB.key}`);
+    expect(cookieB).toBeDefined();
+    const revokedRes = await fetch(`${fixture.server}/auth/browser/logout`, {
+      method: 'POST',
+      headers: {
+        cookie: `${cookieB!.name}=${cookieB!.value}`,
+        origin: fixture.origin,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ tenant: tenantB.key }),
+    });
+    expect(revokedRes.status).toBe(204);
+
+    // Click the revoked target workspace in Account's switcher: MUST land on tenantB login after EXACTLY 1 selection check, zero target content.
+    const switchRec = new SpaRequestRecorder(pageA, fixture.origin);
+    switchRec.reset();
+    await switchRegion.locator('button:not([aria-current="true"])').filter({ hasNotText: 'Sign out' }).first().click();
+    await expect.poll(() => new URL(pageA.url()).pathname).toBe(`/t/${tenantB.key}/login`);
+    await pageA.getByLabel('Username').waitFor();
+    expect(await pageA.locator('[data-testid="profile"]').count()).toBe(0);
+    const targetSessionChecks = switchRec
+      .all()
+      .filter((r) => r.method === 'GET' && r.path === `/auth/browser/session?tenant=${tenantB.key}`);
+    expect(targetSessionChecks).toHaveLength(1);
+
+    // Sign back into tenantB so both workspaces are live again; test Account sign-out revokes B and preserves A.
+    await signInOnPage(pageA, fixture.server, tenantB.username, fixture.humanPassword, `/t/${tenantB.key}/settings/account`);
     const recSignOut = new SpaRequestRecorder(pageA, fixture.origin);
     recSignOut.reset();
-    await pageA.getByRole('region', { name: 'Session' }).getByRole('button', { name: 'Sign out' }).click();
+    await pageA.getByRole('region', { name: 'Session' }).getByRole('button', { name: 'Sign out', exact: true }).click();
     await expect.poll(() => new URL(pageA.url()).pathname).toBe(`/t/${tenantB.key}/login`);
     expect(recSignOut.all().filter((r) => r.method === 'POST' && r.path.startsWith('/auth/browser/logout'))).toHaveLength(1);
+    const cookiesAfterAccountOut = await ctx.cookies(fixture.origin);
+    expect(cookiesAfterAccountOut.some((c) => c.name === `wyrd_session_${tenantB.key}`)).toBe(false);
+    expect(cookiesAfterAccountOut.some((c) => c.name === `wyrd_session_${tenantA.key}`)).toBe(true);
 
-    // Tenant A session is still live; sign out of tenantA via shell menu.
+    // Sign back into tenantB so BOTH A and B are live, open tenantA, then sign out via the SHELL Account menu dialog:
+    // proves menu sign-out revokes A once, clears Recent & A cookie, and leaves B live!
+    await signInOnPage(pageA, fixture.server, tenantB.username, fixture.humanPassword, `/t/${tenantB.key}`);
     await pageA.goto(new URL(`/t/${tenantA.key}/settings/account`, fixture.server).href);
     await expect.poll(() => pageA.getByTestId('profile').innerText()).toContain(tenantA.username);
     recSignOut.reset();
-    await pageA.getByRole('button', { name: /Sign out/ }).first().click();
+    await pageA.getByRole('button', { name: /^Signed in as / }).click();
+    await pageA.getByRole('dialog', { name: 'Account menu' }).getByRole('button', { name: 'Sign out', exact: true }).click();
     await expect.poll(() => new URL(pageA.url()).pathname).toBe(`/t/${tenantA.key}/login`);
     expect(recSignOut.all().filter((r) => r.method === 'POST' && r.path.startsWith('/auth/browser/logout'))).toHaveLength(1);
+    const cookiesAfterMenuOut = await ctx.cookies(fixture.origin);
+    expect(cookiesAfterMenuOut.some((c) => c.name === `wyrd_session_${tenantA.key}`)).toBe(false);
+    expect(cookiesAfterMenuOut.some((c) => c.name === `wyrd_session_${tenantB.key}`)).toBe(true);
+    await pageA.goto(new URL(`/t/${tenantB.key}/settings/account`, fixture.server).href);
+    await expect.poll(() => pageA.getByTestId('profile').innerText()).toContain(tenantB.username);
+    expect(await pageA.getByTestId('sidebar-recent').innerText()).toContain('No recent items');
     await ctx.close();
   } finally {
     await chrome.close();

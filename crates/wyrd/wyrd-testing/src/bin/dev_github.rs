@@ -26,8 +26,20 @@ use wyrd_testing::github::{GithubAppMock, GithubBrowser, PullRequest};
 
 /// Port the mock serves on; `dev:full`'s server is configured before it starts.
 const PORT: u16 = 8090;
-/// The development server the tenant connects on.
-const WYRD: &str = "http://127.0.0.1:8080";
+/// Default public development origin when `WYRD_PUBLIC_URL` is unset, matching `mise.toml`.
+const DEFAULT_PUBLIC_URL: &str = "http://localhost:8080";
+/// Loopback bind address for readiness polling.
+const READY_BASE: &str = "http://127.0.0.1:8080";
+
+/// Resolve the single public origin from `WYRD_PUBLIC_URL` (trimmed of trailing
+/// slashes), falling back to [`DEFAULT_PUBLIC_URL`].
+fn public_url() -> String {
+    std::env::var("WYRD_PUBLIC_URL")
+        .ok()
+        .map(|raw| raw.trim().trim_end_matches('/').to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_PUBLIC_URL.to_owned())
+}
 /// The development tenant.
 const TENANT: &str = "dev";
 /// The one installation, user and repository the App knows.
@@ -216,14 +228,14 @@ impl DemoRepository {
 ///
 /// # Errors
 /// Returns the failure when the file cannot be written.
-fn write_env(mock: &GithubAppMock, path: &Path) -> Result<(), Failure> {
+fn write_env(mock: &GithubAppMock, public_url: &str, path: &Path) -> Result<(), Failure> {
     let config = mock.server_config();
     let values = [
         ("WYRD_GITHUB_APP_ID", config.app_id.map(|id| id.to_string())),
         ("WYRD_GITHUB_APP_SLUG", config.slug),
         ("WYRD_GITHUB_WEB_ORIGIN", config.web_origin),
         ("WYRD_GITHUB_API_ORIGIN", config.api_origin),
-        ("WYRD_GITHUB_PUBLIC_URL", Some(WYRD.to_owned())),
+        ("WYRD_GITHUB_PUBLIC_URL", Some(public_url.to_owned())),
         ("WYRD_GITHUB_OAUTH_CLIENT_ID", config.oauth_client_id),
         (
             "WYRD_GITHUB_APP_PRIVATE_KEY_PEM",
@@ -264,7 +276,7 @@ async fn ready_key(credentials: &Path, since: SystemTime) -> Result<String, Fail
             .and_then(|meta| meta.modified())
             .is_ok_and(|modified| modified > since);
         let ready = http
-            .get(format!("{WYRD}/readyz"))
+            .get(format!("{READY_BASE}/readyz"))
             .send()
             .await
             .is_ok_and(|answer| answer.status().is_success());
@@ -296,20 +308,22 @@ async fn run(arguments: &[String]) -> Result<(), Failure> {
     mock.add_user(LOGIN, &[INSTALLATION]);
     mock.sign_in(LOGIN);
     mock.install_target(INSTALLATION);
-    mock.set_public_url(WYRD);
+    let public = public_url();
+    mock.set_public_url(&public);
     DemoRepository {
         mock: mock.clone(),
         checkout: PathBuf::from(checkout),
     }
     .serve(base, head)?;
-    write_env(&mock, Path::new(env_file))?;
+    write_env(&mock, &public, Path::new(env_file))?;
     println!(
         "github       local App at {} serving {FULL_NAME} pull request #{PULL_REQUEST} ({base:.7}...{head:.7}); scripted, not github.com",
         mock.origin()
     );
     let _key = ready_key(Path::new(credentials), started).await?;
     let mut browser =
-        GithubBrowser::sign_in_password(WYRD, TENANT, "development", "development-local").await?;
+        GithubBrowser::sign_in_password(&public, TENANT, "development", "development-local")
+            .await?;
     let answer = browser
         .open(&format!(
             "{}apps/{}/installations/new",

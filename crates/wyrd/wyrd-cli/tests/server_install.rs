@@ -494,3 +494,167 @@ async fn server_install_preserves_previous_on_failure() {
     assert!(error["remediation"].is_string());
     assert!(!home.path().join("server/current").exists());
 }
+
+/// Pack a real compiled `wyrd-server` executable at `binary_path` into a
+/// gzipped server bundle tar archive.
+///
+/// # Panics
+/// Panics if the binary cannot be copied or `tar` fails.
+fn bundle_from_real_binary(binary_path: &Path) -> Vec<u8> {
+    let work = tempfile::tempdir().expect("real bundle scratch");
+    let content = work.path().join("content");
+    std::fs::create_dir_all(&content).expect("content dir");
+    let staged = content.join("wyrd-server");
+    std::fs::copy(binary_path, &staged).expect("copy real wyrd-server binary");
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).expect("exec mode");
+    let archive = work.path().join("bundle.tar.gz");
+    let status = Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive)
+        .args(["-C"])
+        .arg(&content)
+        .arg(".")
+        .status()
+        .expect("tar runs");
+    assert!(status.success(), "tar packs real binary bundle");
+    std::fs::read(archive).expect("archive bytes")
+}
+
+/// Install a real signed embedded `wyrd-server` binary through
+/// [`ServerInstaller`], then verify a real signed unembedded `wyrd-server`
+/// build is rejected both as a fresh download and as a cached version while
+/// cleaning staging and preserving the working embedded `current` version.
+///
+/// # Panics
+/// Panics if either real compiled binary is absent or any installer invariant fails.
+#[tokio::test]
+#[ignore = "run with real embedded and unembedded wyrd-server binaries"]
+async fn install_real_embedded_and_unembedded_server_binaries() {
+    let embedded_bin = assert_cmd::cargo::cargo_bin("wyrd").with_file_name("wyrd-server");
+    assert!(
+        embedded_bin.is_file(),
+        "embedded wyrd-server binary missing at {}",
+        embedded_bin.display()
+    );
+    let unembedded_bin =
+        std::path::PathBuf::from(std::env::var("WYRD_TEST_UNEMBEDDED_SERVER_BIN").expect(
+            "WYRD_TEST_UNEMBEDDED_SERVER_BIN must point to a real unembedded wyrd-server binary",
+        ));
+    assert!(
+        unembedded_bin.is_file(),
+        "unembedded wyrd-server binary missing at {}",
+        unembedded_bin.display()
+    );
+
+    // Confirm the two fixtures genuinely differ at the real `check-spa` boundary.
+    assert!(
+        Command::new(&embedded_bin)
+            .arg("check-spa")
+            .status()
+            .expect("embedded check-spa runs")
+            .success(),
+        "embedded binary must pass check-spa"
+    );
+    let unembedded_check = Command::new(&unembedded_bin)
+        .arg("check-spa")
+        .output()
+        .expect("unembedded check-spa runs");
+    assert!(
+        !unembedded_check.status.success(),
+        "unembedded binary must fail check-spa"
+    );
+    assert!(
+        String::from_utf8_lossy(&unembedded_check.stderr).contains("503"),
+        "expected 503 diagnostic from unembedded binary: {}",
+        String::from_utf8_lossy(&unembedded_check.stderr)
+    );
+
+    let root = tempfile::tempdir().expect("real install root");
+    let embedded_bytes = bundle_from_real_binary(&embedded_bin);
+    let unembedded_bytes = bundle_from_real_binary(&unembedded_bin);
+
+    let signed_from_bytes = |tag: &'static str, bytes: Vec<u8>| {
+        let name = format!("wyrd-server-{TARGET}.tar.gz");
+        let sums = format!("{:x}  {name}\n", Sha256::digest(&bytes)).into_bytes();
+        let sig = signing_key().sign(&sums).to_bytes().to_vec();
+        MockRelease {
+            tag,
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                (name, bytes),
+                ("checksums.txt".to_owned(), sums),
+                ("checksums.txt.sig".to_owned(), sig),
+            ],
+        }
+    };
+
+    // 1. Fresh install of real signed embedded wyrd-server succeeds and passes check-spa.
+    let initial_srv = MockServer::start().await;
+    mount(&initial_srv, &[signed_from_bytes("v0.2.0", embedded_bytes)]).await;
+    let initial = installer(&initial_srv, root.path(), "0.2.0");
+    let installed = initial
+        .install()
+        .await
+        .expect("real embedded binary installs");
+    assert_eq!(installed.version, Version::new(0, 2, 0));
+    assert_no_staging_dirs(root.path());
+    assert!(
+        Command::new(installed.binary())
+            .arg("check-spa")
+            .status()
+            .expect("installed binary check-spa")
+            .success()
+    );
+
+    // 2. Fresh signed upgrade carrying the real unembedded wyrd-server is rejected,
+    //    cleans staging, leaves no versions/0.2.1, and keeps current at 0.2.0.
+    let bad_srv = MockServer::start().await;
+    mount(&bad_srv, &[signed_from_bytes("v0.2.1", unembedded_bytes)]).await;
+    let upgrade = installer(&bad_srv, root.path(), "0.2.0");
+    let refused = upgrade
+        .install()
+        .await
+        .expect_err("real unembedded upgrade must fail closed");
+    assert_eq!(refused.code(), "WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED");
+    assert!(!root.path().join("versions/0.2.1").exists());
+    assert_no_staging_dirs(root.path());
+    assert_eq!(
+        std::fs::read_link(root.path().join("current")).expect("current link"),
+        std::path::PathBuf::from("versions/0.2.0")
+    );
+    assert!(
+        Command::new(root.path().join("current/wyrd-server"))
+            .arg("check-spa")
+            .status()
+            .expect("surviving binary check-spa")
+            .success()
+    );
+
+    // 3. Cached directory containing the real unembedded wyrd-server cannot be
+    //    activated and leaves current untouched at 0.2.0.
+    let cached_dir = root.path().join("versions/0.2.1");
+    std::fs::create_dir_all(&cached_dir).expect("cached dir");
+    std::fs::copy(&unembedded_bin, cached_dir.join("wyrd-server")).expect("copy unembedded");
+    std::fs::set_permissions(
+        cached_dir.join("wyrd-server"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .expect("exec");
+    let cached_refused = upgrade
+        .install()
+        .await
+        .expect_err("cached real unembedded version must not activate");
+    assert_incomplete(&cached_refused, root.path(), "0.2.1");
+    assert_eq!(
+        std::fs::read_link(root.path().join("current")).expect("current link unchanged"),
+        std::path::PathBuf::from("versions/0.2.0")
+    );
+    assert!(
+        Command::new(root.path().join("current/wyrd-server"))
+            .arg("check-spa")
+            .status()
+            .expect("surviving binary check-spa after cached rejection")
+            .success()
+    );
+}

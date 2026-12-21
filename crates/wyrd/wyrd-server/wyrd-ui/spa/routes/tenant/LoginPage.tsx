@@ -57,15 +57,19 @@ export default function LoginPage({ controller }: { controller: SessionControlle
   const methods = methodsQuery.data;
   const loadProblem: ShownProblem | null =
     !validTenant
-      ? { status: 404, code: 'WYRD_SPEC_404_NOT_FOUND', title: 'Workspace not found', remediation: 'Check the workspace key and try again.' }
+      ? { title: 'Workspace not found', remediation: 'Check the workspace key and try again.' }
       : methodsQuery.error instanceof SpaHttpError
         ? methodsQuery.error.problem
         : loginStatus === 'failed'
-          ? { status: 401, code: 'WYRD_AUTH_401_INVALID_TOKEN', title: 'Sign-in was not accepted', remediation: 'Try again or contact your administrator.' }
+          ? { title: 'Sign-in was not accepted', remediation: 'Try again or contact your administrator.' }
           : null;
 
   const issue = actionProblem ?? loadProblem;
-  const down = (issue?.status ?? 0) >= 500 || (issue !== null && issue.status === undefined && !issue.code);
+  const down =
+    methodsQuery.error instanceof SpaHttpError &&
+    (methodsQuery.error.kind === 'unavailable' ||
+      methodsQuery.error.kind === 'network' ||
+      methodsQuery.error.kind === 'malformed');
 
   async function submitPassword(event: FormEvent) {
     event.preventDefault();

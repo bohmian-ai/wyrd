@@ -23,8 +23,6 @@ export default function HomeEntry() {
     const key = tenantKeyOf(value);
     if (!key) {
       setIssue({
-        status: 400,
-        code: 'WYRD_SPEC_400_VALIDATION',
         title: 'Enter a valid workspace key or URL',
         remediation: 'Use a lowercase slug like acme, or paste a /t/<slug> URL.',
       });

@@ -157,6 +157,7 @@ export class SessionController {
   #activeTenant: string | null = null;
   #activeViewer: string | null = null;
   #hidden = false;
+  #redirecting = false;
   #recent: RecentEntry[] = [];
   #listeners = new Set<Listener>();
   #channel: BroadcastChannel | null = null;
@@ -201,6 +202,16 @@ export class SessionController {
     return this.#hidden;
   }
 
+  get redirecting(): boolean {
+    return this.#redirecting;
+  }
+
+  /** Mark this tab as navigating away to sign-in so remounts do not re-reconcile. */
+  markRedirecting(): void {
+    this.#redirecting = true;
+    this.#hidden = true;
+  }
+
   get version(): number {
     return this.#version;
   }
@@ -231,6 +242,7 @@ export class SessionController {
   #handleIncoming(raw: unknown): void {
     const message = parseSessionBroadcast(raw);
     if (!message || message.nonce === this.#lastNonce) return;
+    this.#lastNonce = message.nonce;
     if (!this.#activeTenant || message.tenant !== this.#activeTenant) return;
     this.resetForIdentityChange({ broadcast: false });
   }

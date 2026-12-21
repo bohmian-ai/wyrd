@@ -11,6 +11,7 @@
     "tokens": "node brand/gen-theme.mjs"
   },
   "dependencies": {
+    "@dagrejs/dagre": "^3.1.4",
     "@fontsource/caprasimo": "5.3.1",
     "@fontsource/ibm-plex-mono": "5.3.2",
     "@fontsource/inter": "5.3.2",

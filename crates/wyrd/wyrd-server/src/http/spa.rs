@@ -181,7 +181,7 @@ impl SpaAssets {
             .map_err(|err| format!("failed to read embedded SPA root body: {err}"))?;
         let html = std::str::from_utf8(&root_bytes)
             .map_err(|err| format!("embedded SPA root `/` is not valid UTF-8: {err}"))?;
-        let script_path = first_embedded_script_src(html).ok_or_else(|| {
+        let script_path = extract_spa_script(html).ok_or_else(|| {
             "embedded SPA root `/` does not reference any local `/assets/*.js` script".to_owned()
         })?;
 
@@ -219,6 +219,11 @@ impl SpaAssets {
             .map_err(|err| format!("failed to read embedded SPA asset `{script_path}`: {err}"))?;
         if asset_bytes.is_empty() {
             return Err(format!("embedded SPA asset `{script_path}` is empty"));
+        }
+        if looks_like_html_fallback(&asset_bytes, &root_bytes) {
+            return Err(format!(
+                "embedded SPA asset `{script_path}` contains HTML fallback content instead of JavaScript"
+            ));
         }
 
         for page_path in ["/platform", "/platform/ui"] {
@@ -276,28 +281,89 @@ impl SpaAssets {
     }
 }
 
-/// Extract the first local `/assets/*.js` or `/assets/*.mjs` `src` reference
-/// from an HTML document's `<script ...>` tags.
-fn first_embedded_script_src(html: &str) -> Option<String> {
-    for attr_quote in ['"', '\''] {
-        let needle = format!("src={attr_quote}");
-        let mut rest = html;
-        while let Some(pos) = rest.find(&needle) {
-            let after = &rest[pos + needle.len()..];
-            let end = after.find(attr_quote)?;
-            let raw = &after[..end];
-            let clean = raw.split(['?', '#']).next().unwrap_or(raw);
-            if clean.starts_with("/assets/")
-                && std::path::Path::new(clean).extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")
-                })
-            {
-                return Some(clean.to_owned());
+/// Return whether `asset_bytes` looks like an HTML document fallback rather
+/// than a compiled JavaScript bundle (catching HTML written into a `.js` file
+/// whose filename-derived MIME header is still `text/javascript`).
+fn looks_like_html_fallback(asset_bytes: &[u8], root_bytes: &[u8]) -> bool {
+    if asset_bytes == root_bytes {
+        return true;
+    }
+    let trimmed = asset_bytes
+        .iter()
+        .copied()
+        .skip_while(u8::is_ascii_whitespace)
+        .take(32)
+        .map(|b| b.to_ascii_lowercase())
+        .collect::<Vec<_>>();
+    let prefix = std::str::from_utf8(&trimmed).unwrap_or("");
+    prefix.starts_with("<!doctype")
+        || prefix.starts_with("<html")
+        || prefix.starts_with("<head")
+        || prefix.starts_with("<body")
+        || prefix.starts_with("<script")
+}
+
+/// Extract the first hashed local `/assets/*-*.js` or `/assets/*-*.mjs` `src`
+/// reference from an HTML document's `<script ...>` tags.
+///
+/// Single owner shared by [`SpaAssets::verify_embedded`] and integration
+/// browser harnesses so embedded-script discovery never drifts.
+#[must_use]
+pub fn extract_spa_script(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(rel_start) = lower[offset..].find("<script") {
+        let tag_start = offset + rel_start;
+        let after_keyword = tag_start + "<script".len();
+        let boundary_ok = lower
+            .as_bytes()
+            .get(after_keyword)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>');
+        let Some(rel_end) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + rel_end;
+        offset = tag_end + 1;
+        if !boundary_ok {
+            continue;
+        }
+        let tag = &html[tag_start..=tag_end];
+        for attr_quote in ['"', '\''] {
+            let needle = format!("src={attr_quote}");
+            let mut rest = tag;
+            while let Some(pos) = rest.find(&needle) {
+                let after = &rest[pos + needle.len()..];
+                let Some(end) = after.find(attr_quote) else {
+                    break;
+                };
+                let raw = &after[..end];
+                let clean = raw.split(['?', '#']).next().unwrap_or(raw);
+                if is_hashed_js_asset(clean) {
+                    return Some(clean.to_owned());
+                }
+                rest = &after[end + 1..];
             }
-            rest = &after[end + 1..];
         }
     }
     None
+}
+
+/// Return whether `path` is a hashed Vite JavaScript bundle under `/assets/`.
+fn is_hashed_js_asset(path: &str) -> bool {
+    let Some(file) = path.strip_prefix("/assets/") else {
+        return false;
+    };
+    if file.is_empty() || file.contains('/') {
+        return false;
+    }
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if !(ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")) {
+        return false;
+    }
+    stem.rsplit_once('-')
+        .is_some_and(|(base, hash)| !base.is_empty() && !hash.is_empty())
 }
 
 /// Serve the anonymous SPA HTML shell for `/platform/ui/{*path}` sub-pages
@@ -720,7 +786,7 @@ mod tests {
         let missing_script = SpaAssets {
             embedded: true,
             index_html:
-                b"<!doctype html><script type=\"module\" src=\"/assets/missing.js\"></script>",
+                b"<!doctype html><script type=\"module\" src=\"/assets/missing-1234.js\"></script>",
             index_etag: "\"index-v1\"",
             assets: &[],
         };
@@ -730,12 +796,33 @@ mod tests {
             .expect_err("missing referenced script must fail closed");
         assert!(missing_err.contains("404"), "{missing_err}");
 
-        let html_asset = SpaAssets {
+        let unhashed_script = SpaAssets {
             embedded: true,
             index_html: b"<!doctype html><script type=\"module\" src=\"/assets/app.js\"></script>",
             index_etag: "\"index-v1\"",
             assets: &[(
                 "/assets/app.js",
+                "text/javascript; charset=utf-8",
+                "\"unhashed\"",
+                b"export const ok = true;",
+            )],
+        };
+        let unhashed_err = unhashed_script
+            .verify_embedded()
+            .await
+            .expect_err("unhashed script reference must fail closed");
+        assert!(
+            unhashed_err.contains("does not reference"),
+            "{unhashed_err}"
+        );
+
+        let html_asset = SpaAssets {
+            embedded: true,
+            index_html:
+                b"<!doctype html><script type=\"module\" src=\"/assets/app-1234.js\"></script>",
+            index_etag: "\"index-v1\"",
+            assets: &[(
+                "/assets/app-1234.js",
                 "text/html; charset=utf-8",
                 "\"bad\"",
                 b"<html>fallback</html>",
@@ -747,12 +834,47 @@ mod tests {
             .expect_err("HTML content-type on script must fail closed");
         assert!(html_err.contains("non-JavaScript"), "{html_err}");
 
-        let empty_asset = SpaAssets {
+        // HTML bytes served under a hashed `.js` filename (real build.rs MIME is text/javascript)
+        // must also fail closed rather than passing by extension alone.
+        let html_in_js_asset = SpaAssets {
             embedded: true,
-            index_html: b"<!doctype html><script type=\"module\" src=\"/assets/app.js\"></script>",
+            index_html:
+                b"<!doctype html><script type=\"module\" src=\"/assets/app-abc123.js\"></script>",
             index_etag: "\"index-v1\"",
             assets: &[(
-                "/assets/app.js",
+                "/assets/app-abc123.js",
+                "text/javascript; charset=utf-8",
+                "\"bad-js\"",
+                b"<!doctype html><html><body>SPA fallback</body></html>",
+            )],
+        };
+        let html_in_js_err = html_in_js_asset
+            .verify_embedded()
+            .await
+            .expect_err("HTML payload inside a .js asset must fail closed");
+        assert!(html_in_js_err.contains("HTML fallback"), "{html_in_js_err}");
+
+        // Non-script `<img src="/assets/fake-1234.js">` and unhashed `<script src="/assets/app.js">`
+        // must not satisfy script discovery.
+        assert!(extract_spa_script("<html><img src=\"/assets/fake-1234.js\"></html>").is_none());
+        assert!(
+            extract_spa_script("<html><script src=\"/assets/app.js\"></script></html>").is_none()
+        );
+        assert_eq!(
+            extract_spa_script(
+                "<html><script type=\"module\" src=\"/assets/index-1234.js\"></script></html>"
+            )
+            .as_deref(),
+            Some("/assets/index-1234.js")
+        );
+
+        let empty_asset = SpaAssets {
+            embedded: true,
+            index_html:
+                b"<!doctype html><script type=\"module\" src=\"/assets/app-1234.js\"></script>",
+            index_etag: "\"index-v1\"",
+            assets: &[(
+                "/assets/app-1234.js",
                 "text/javascript; charset=utf-8",
                 "\"empty\"",
                 b"",
@@ -873,6 +995,48 @@ mod tests {
         assert!(second_rs.contains("/assets/app-333.js"));
         assert_ne!(first_rs, second_rs);
 
+        // Real build.rs embedding must reject HTML bytes placed inside a hashed `.js` asset
+        // and reject an unhashed script path even when the file exists.
+        write_with_mtime(
+            &dist.join("assets/app-333.js"),
+            b"<!doctype html><html><body>corrupted bundle</body></html>",
+            0,
+        );
+        let html_js_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
+            dist_dir: dist.clone(),
+            source_paths: vec![src.clone()],
+            out_file: out.clone(),
+            require_spa: true,
+            skip_freshness_check: false,
+        })
+        .expect_err("build.rs must reject HTML fallback inside a .js bundle");
+        assert!(html_js_err.contains("HTML fallback"), "{html_js_err}");
+
+        write_with_mtime(
+            &dist.join("index.html"),
+            b"<script src=\"/assets/unhashed.js\"></script>",
+            0,
+        );
+        write_with_mtime(&dist.join("assets/unhashed.js"), b"console.log(4);", 0);
+        let unhashed_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
+            dist_dir: dist.clone(),
+            source_paths: vec![src.clone()],
+            out_file: out.clone(),
+            require_spa: true,
+            skip_freshness_check: false,
+        })
+        .expect_err("build.rs must reject unhashed script references");
+        assert!(unhashed_err.contains("hashed"), "{unhashed_err}");
+
+        // Restore valid hashed bundle for subsequent freshness assertions.
+        fs::remove_file(dist.join("assets/unhashed.js")).expect("remove unhashed asset");
+        write_with_mtime(
+            &dist.join("index.html"),
+            b"<script src=\"/assets/app-333.js\"></script>",
+            1,
+        );
+        write_with_mtime(&dist.join("assets/app-333.js"), b"console.log(3);", 1);
+
         // Lockfile edit fails freshness.
         let lockfile = temp.path().join("pnpm-lock.yaml");
         write_with_mtime(&lockfile, b"lockfileVersion: '9.1'\n", 0);
@@ -936,7 +1100,7 @@ mod tests {
         })
         .expect_err("shell without script must fail");
         assert!(
-            missing_script_err.contains("does not reference any local /assets/*.js script"),
+            missing_script_err.contains("does not reference any hashed local /assets/*-*.js"),
             "{missing_script_err}"
         );
 

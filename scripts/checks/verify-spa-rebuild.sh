@@ -70,21 +70,35 @@ echo "==> Embedding and serving version A from disposable worktree"
     -E 'test(=http::spa::tests::embedded_spa_serves_expected_dist_bytes_and_etag)'
 )
 
-echo "==> Mutating watched SPA source inside disposable worktree and proving stale refusal"
-probe_file="$ui_dir/spa/__verify_rebuild_probe.ts"
-printf 'export const __verify_probe = 1;\n' >"$probe_file"
-python3 -c '
-import os, sys
-idx, probe = sys.argv[1], sys.argv[2]
-future = os.stat(idx).st_mtime + 2
-os.utime(probe, (future, future))
-' "$dist_dir/index.html" "$probe_file"
+echo "==> Mutating a reachable nested projection via gen_ts_types and proving stale refusal"
+contracts_file="$ui_dir/spa/generated/contracts.ts"
+cp "$contracts_file" "$tmp/contracts.orig.ts"
+python3 - "$worktree" "$contracts_file" "$dist_dir/index.html" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
+
+worktree, contracts_path, idx_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+sys.path.insert(0, str(worktree))
+from scripts import gen_ts_types
+
+proc = subprocess.run(
+    ["cargo", "run", "--locked", "-p", "wyrd-spec", "--example", "gen_schemas", "--features", "server", "--", "contracts"],
+    cwd=worktree, check=True, capture_output=True, text=True,
+)
+bundle = json.loads(proc.stdout)
+bundle["$defs"]["BrowserSessionView"]["properties"]["__verify_nested_probe"] = {"type": "string"}
+spa_text, _ = gen_ts_types.render_spa(bundle)
+assert "readonly __verify_nested_probe?: string;" in spa_text
+assert gen_ts_types.write_if_changed(contracts_path, spa_text) is True
+future = os.stat(idx_path).st_mtime + 2
+os.utime(contracts_path, (future, future))
+PY
 if (
   cd "$worktree"
   WYRD_REQUIRE_SPA=1 WYRD_SPA_DIST_DIR="$dist_dir" \
     cargo check --locked -p wyrd-server --lib
 ) >"$tmp/stale.log" 2>&1; then
-  echo "error: expected stale dist-spa build to fail" >&2
+  echo "error: expected stale dist-spa build to fail after contracts.ts regeneration" >&2
   cat "$tmp/stale.log" >&2
   exit 1
 fi
@@ -94,9 +108,20 @@ grep -q "stale local SPA build" "$tmp/stale.log" || {
   exit 1
 }
 
-echo "==> Rebuilding SPA version B into the SAME path $dist_dir"
-rm -f "$probe_file"
+echo "==> Rebuilding SPA version B into the SAME path $dist_dir and verifying idempotent regeneration preserves freshness"
+cp "$tmp/contracts.orig.ts" "$contracts_file"
 build_variant "rebuild-v2"
+mtime_before="$(stat -c %Y.%N "$contracts_file")"
+(
+  cd "$worktree"
+  cargo run --locked -p wyrd-spec --example gen_schemas --features server -- contracts \
+    | python3 scripts/gen_ts_types.py >/dev/null
+)
+mtime_after="$(stat -c %Y.%N "$contracts_file")"
+if [[ "$mtime_before" != "$mtime_after" ]]; then
+  echo "error: unchanged regeneration altered contracts.ts mtime ($mtime_before != $mtime_after)" >&2
+  exit 1
+fi
 
 read -r prev_entry prev_etag < <(python3 -c '
 import json, sys

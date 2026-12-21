@@ -208,28 +208,63 @@ fn ui_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("wyrd-ui")
 }
 
-/// Extract the first local `/assets/*.js` script path from embedded SPA HTML.
-fn extract_spa_script(html: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("src={quote}");
-        let mut rest = html;
-        while let Some(pos) = rest.find(&needle) {
-            let after = &rest[pos + needle.len()..];
-            let end = after.find(quote)?;
-            let candidate = &after[..end];
-            if candidate.starts_with("/assets/")
-                && std::path::Path::new(candidate)
-                    .extension()
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")
-                    })
-            {
-                return Some(candidate.to_owned());
-            }
-            rest = &after[end + 1..];
-        }
+/// Active production-auth Chromium cases in `tests/production-auth.integration.test.ts`.
+const PRODUCTION_AUTH_CASES: &[&str] = &[
+    "production SSO crosses replicas",
+    "OIDC-off credential UI",
+    "production multi-provider tenant switch",
+    "production SSO account settings",
+];
+
+/// Active onboarding Chromium cases in `tests/onboarding.integration.test.ts`.
+const ONBOARDING_CASES: &[&str] = &[
+    "the root page offers creation and discovery only when they are usable",
+    "an emailed proof creates a workspace whose administrator signs in with a passphrase",
+    "at the owned-workspace limit the page replaces creation with the way back",
+    "a verified address finds its workspaces by link or pasted code",
+    "a password account resets its password with a mailed code",
+    "a signed-in administrator verifies a recovery email from the account page",
+    "a signed-out browser opening a recovery email link is told to sign in",
+    "the administrator invites a teammate who enrolls and approves a CLI sign-in",
+    "a Google proof creates a workspace its creator signs in to with Google",
+    "a Google proof without a verified email confirms one by mail and creates the same attempt",
+    "a configured challenge refuses a failed token, and the fresh token creates one workspace",
+];
+
+/// Resolve a family-scoped regex `filter` against the full `family_cases`
+/// inventory and return the exact subset of `suite_cases` that must pass in
+/// this file.
+///
+/// - When `filter` is `None`, every case in `suite_cases` is required.
+/// - When `filter` is `Some`, rejects invalid regexes and patterns matching 0
+///   cases across `family_cases`.
+/// - When the pattern matches cases only in another file of the same family,
+///   returns `Ok(Vec::new())` so the caller skips launching Vitest for this
+///   unrelated file cleanly instead of failing.
+fn resolve_family_selection<'a>(
+    family_cases: &[&'a str],
+    suite_cases: &[&'a str],
+    filter: Option<&str>,
+) -> Result<Vec<&'a str>, String> {
+    let Some(pattern) = filter else {
+        return Ok(suite_cases.to_vec());
+    };
+    let regex = regex::Regex::new(pattern)
+        .map_err(|err| format!("invalid UI case filter regex {pattern:?}: {err}"))?;
+    let family_matches = family_cases
+        .iter()
+        .filter(|name| regex.is_match(name))
+        .count();
+    if family_matches == 0 {
+        return Err(format!(
+            "UI case filter {pattern:?} matched 0 active cases in family (candidates={family_cases:?})"
+        ));
     }
-    None
+    Ok(suite_cases
+        .iter()
+        .copied()
+        .filter(|name| regex.is_match(name))
+        .collect())
 }
 
 /// Build a `reqwest::Client` that trusts `SSL_CERT_FILE` when set for native
@@ -286,7 +321,7 @@ pub(crate) async fn verify_embedded_spa_entry(origin: &str) -> Result<String, St
         .text()
         .await
         .map_err(|err| format!("failed reading SPA HTML at {origin}/: {err}"))?;
-    let script = extract_spa_script(&html).ok_or_else(|| {
+    let script = wyrd_server::http::spa::extract_spa_script(&html).ok_or_else(|| {
         format!("embedded SPA HTML at {origin}/ referenced no /assets/*.js script")
     })?;
     let asset = client
@@ -883,24 +918,30 @@ async fn production_ui_journey() {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
-    let required: &[&str] = if filter.is_none() {
-        &[
-            "production SSO crosses replicas",
-            "OIDC-off credential UI",
-            "production multi-provider tenant switch",
-            "production SSO account settings",
-        ]
+    let mut identity_family = Vec::new();
+    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
+    identity_family.extend_from_slice(ONBOARDING_CASES);
+    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let selected =
+        resolve_family_selection(&identity_family, PRODUCTION_AUTH_CASES, filter.as_deref())
+            .expect("production UI case selection is valid");
+    let result = if selected.is_empty() {
+        Ok(UiVitestOutcome {
+            passed: Vec::new(),
+            failed: Vec::new(),
+            skipped: Vec::new(),
+        })
     } else {
-        &[]
+        let exact = exact_case_filter(&selected);
+        run_ui_vitest(UiVitestRequest {
+            suite: ActiveUiSuite::ProductionAuth,
+            verify_origins: &[&server, &replica_url],
+            fixture,
+            filter: Some(&exact),
+            required_cases: &selected,
+        })
+        .await
     };
-    let result = run_ui_vitest(UiVitestRequest {
-        suite: ActiveUiSuite::ProductionAuth,
-        verify_origins: &[&server, &replica_url],
-        fixture,
-        filter: filter.as_deref(),
-        required_cases: required,
-    })
-    .await;
 
     replica.shutdown().await.expect("server replica shuts down");
     srv.shutdown().await.expect("server shuts down");
@@ -1352,11 +1393,17 @@ async fn seed_account_tenant(
 #[ignore = "requires embedded SPA and Chromium; run via `mise run test:board:ui`"]
 async fn board_ui_journey() {
     const EXPECTED_SOCIAL_PROVIDERS: [&str; 2] = ["google", "github"];
-    let user_filter = std::env::var("WYRD_UI_BOARD_FILTER")
-        .ok()
-        .filter(|f| !f.is_empty());
     let suite_env = std::env::var("WYRD_UI_BOARD_SUITE").ok();
     let selection = parse_board_suite(suite_env.as_deref()).unwrap_or_else(|err| panic!("{err}"));
+    let user_filter = std::env::var("WYRD_UI_BOARD_FILTER")
+        .ok()
+        .filter(|f| !f.is_empty())
+        .or_else(|| {
+            matches!(selection, BoardSuiteSelection::Providers)
+                .then(|| std::env::var("WYRD_UI_FILTER").ok())
+                .flatten()
+                .filter(|f| !f.is_empty())
+        });
 
     let needs_providers = matches!(
         selection,
@@ -1790,33 +1837,39 @@ async fn board_ui_journey() {
         });
     }
 
-    let (effective_filter, required_cases): (Option<String>, Vec<&str>) = match user_filter {
-        Some(custom) => (Some(custom), Vec::new()),
-        None => match selection {
-            BoardSuiteSelection::Core => (
-                Some(exact_case_filter(ACCOUNT_CORE_CASES)),
-                ACCOUNT_CORE_CASES.to_vec(),
-            ),
-            BoardSuiteSelection::Providers => (
-                Some(exact_case_filter(ACCOUNT_PROVIDER_CASES)),
-                ACCOUNT_PROVIDER_CASES.to_vec(),
-            ),
-            BoardSuiteSelection::Full => {
-                let mut all = ACCOUNT_CORE_CASES.to_vec();
-                all.extend_from_slice(ACCOUNT_PROVIDER_CASES);
-                (None, all)
-            }
-        },
+    let suite_cases: Vec<&str> = match selection {
+        BoardSuiteSelection::Core => ACCOUNT_CORE_CASES.to_vec(),
+        BoardSuiteSelection::Providers => ACCOUNT_PROVIDER_CASES.to_vec(),
+        BoardSuiteSelection::Full => {
+            let mut all = ACCOUNT_CORE_CASES.to_vec();
+            all.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+            all
+        }
     };
-
-    let result = run_ui_vitest(UiVitestRequest {
-        suite: ActiveUiSuite::Account,
-        verify_origins: &[&account_origin],
-        fixture,
-        filter: effective_filter.as_deref(),
-        required_cases: &required_cases,
-    })
-    .await;
+    let mut family_cases = suite_cases.clone();
+    if matches!(selection, BoardSuiteSelection::Providers) {
+        family_cases.extend_from_slice(PRODUCTION_AUTH_CASES);
+        family_cases.extend_from_slice(ONBOARDING_CASES);
+    }
+    let selected = resolve_family_selection(&family_cases, &suite_cases, user_filter.as_deref())
+        .expect("Account UI case selection is valid");
+    let result = if selected.is_empty() {
+        Ok(UiVitestOutcome {
+            passed: Vec::new(),
+            failed: Vec::new(),
+            skipped: Vec::new(),
+        })
+    } else {
+        let exact = exact_case_filter(&selected);
+        run_ui_vitest(UiVitestRequest {
+            suite: ActiveUiSuite::Account,
+            verify_origins: &[&account_origin],
+            fixture,
+            filter: Some(&exact),
+            required_cases: &selected,
+        })
+        .await
+    };
     gate_task.abort();
     srv.shutdown().await.expect("account server shuts down");
     result.expect("Account UI journey passes");
@@ -1867,14 +1920,29 @@ async fn onboarding_ui_journey() {
     let filter = std::env::var("WYRD_UI_FILTER")
         .ok()
         .filter(|value| !value.is_empty());
-    let result = run_ui_vitest(UiVitestRequest {
-        suite: ActiveUiSuite::Onboarding,
-        verify_origins: &[&origin],
-        fixture,
-        filter: filter.as_deref(),
-        required_cases: &[],
-    })
-    .await;
+    let mut identity_family = Vec::new();
+    identity_family.extend_from_slice(PRODUCTION_AUTH_CASES);
+    identity_family.extend_from_slice(ONBOARDING_CASES);
+    identity_family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+    let selected = resolve_family_selection(&identity_family, ONBOARDING_CASES, filter.as_deref())
+        .expect("onboarding UI case selection is valid");
+    let result = if selected.is_empty() {
+        Ok(UiVitestOutcome {
+            passed: Vec::new(),
+            failed: Vec::new(),
+            skipped: Vec::new(),
+        })
+    } else {
+        let exact = exact_case_filter(&selected);
+        run_ui_vitest(UiVitestRequest {
+            suite: ActiveUiSuite::Onboarding,
+            verify_origins: &[&origin],
+            fixture,
+            filter: Some(&exact),
+            required_cases: &selected,
+        })
+        .await
+    };
     srv.shutdown().await.expect("server shuts down");
     result.expect("onboarding UI journey passes");
 }
@@ -2374,6 +2442,59 @@ mod launcher_tests {
         )
         .expect_err("missing required case must fail");
         assert!(missing_err.contains("case-b"), "{missing_err}");
+        let mixed_skip = json!({
+            "testResults": [{
+                "assertionResults": [
+                    { "title": "case-a", "status": "passed" },
+                    { "title": "case-b", "status": "skipped" }
+                ]
+            }]
+        });
+        let mixed_err = verify_vitest_report(
+            &mixed_skip,
+            true,
+            "tests/account.integration.test.ts",
+            &["case-a", "case-b"],
+        )
+        .expect_err("skipped required case alongside passing case must fail");
+        assert!(mixed_err.contains("case-b"), "{mixed_err}");
+    }
+
+    #[test]
+    fn launcher_resolves_single_file_family_filters_and_rejects_unmatched_or_invalid() {
+        let mut family = Vec::new();
+        family.extend_from_slice(PRODUCTION_AUTH_CASES);
+        family.extend_from_slice(ONBOARDING_CASES);
+        family.extend_from_slice(ACCOUNT_PROVIDER_CASES);
+
+        // Unfiltered onboarding requires all 11 active cases.
+        let all_onboarding =
+            resolve_family_selection(&family, ONBOARDING_CASES, None).expect("unfiltered");
+        assert_eq!(all_onboarding.len(), 11);
+
+        // Single-file family filter matching only an onboarding case skips production-auth cleanly.
+        let prod_for_onboard =
+            resolve_family_selection(&family, PRODUCTION_AUTH_CASES, Some("Google proof"))
+                .expect("valid single-file family filter skips unrelated sibling");
+        assert!(prod_for_onboard.is_empty());
+        let onboard_matched =
+            resolve_family_selection(&family, ONBOARDING_CASES, Some("Google proof"))
+                .expect("matching file selects exact cases");
+        assert_eq!(onboard_matched.len(), 2);
+
+        // Unmatched filter across the whole family fails closed.
+        let unmatched =
+            resolve_family_selection(&family, ONBOARDING_CASES, Some("nonexistent-case"))
+                .expect_err("unmatched family filter must fail");
+        assert!(unmatched.contains("matched 0 active cases"), "{unmatched}");
+
+        // Invalid regex fails closed.
+        let invalid = resolve_family_selection(&family, ONBOARDING_CASES, Some("[unclosed"))
+            .expect_err("invalid regex must fail");
+        assert!(
+            invalid.contains("invalid UI case filter regex"),
+            "{invalid}"
+        );
     }
 
     #[test]

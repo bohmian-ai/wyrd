@@ -198,8 +198,6 @@ impl Direction {
 }
 
 /// Card kinds whose envelopes receive typed `spec` unions in generated TypeScript.
-///
-/// Includes `Audit`, `Trigger`, and `Operator` until TASK-005 removes those kinds.
 const TYPED_CARD_KINDS: &[&str] = &[
     "Data",
     "Model",
@@ -237,7 +235,14 @@ fn main() -> Result<(), Box<dyn StdError>> {
             println!("{}", to_string_pretty(&contracts())?);
             Ok(())
         }
-        Some(other) => Err(format!("unknown argument {other:?}; expected `contracts`").into()),
+        Some("sample-fixtures") => {
+            println!("{}", to_string_pretty(&sample_fixtures())?);
+            Ok(())
+        }
+        Some(other) => Err(format!(
+            "unknown argument {other:?}; expected `contracts` or `sample-fixtures`"
+        )
+        .into()),
     }
 }
 
@@ -894,6 +899,112 @@ fn problem_examples_value() -> Value {
 fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
     let output = to_string_pretty(&problem_examples_value())? + "\n";
     write_if_changed(&out.join("ui_problem_examples.json"), &output)
+}
+
+/// Builds real serialized Rust wire payloads for browser-facing contracts so
+/// contract tests verify generated TypeScript types directly against producer
+/// serialization output.
+fn sample_fixtures() -> Value {
+    use uuid::Uuid;
+    use wyrd_spec::auth::{
+        AccountAuthentication, BrowserCredential, CreationMethods, CredentialMetadata,
+        EmailMethods, PrincipalId, SecretBearer, SignInMethods, SocialProvider,
+    };
+    use wyrd_spec::ids::{DataTenantId, TenantSlug};
+
+    let tenant = TenantSlug::new("acme").expect("valid sample slug");
+    let tenant_id = DataTenantId::SYSTEM_OWNER;
+    let principal_id = PrincipalId::new(Uuid::nil());
+    let expires_at = chrono::DateTime::parse_from_rfc3339("2026-12-31T00:00:00Z")
+        .expect("valid sample timestamp")
+        .to_utc();
+    let password_session = BrowserSessionView {
+        tenant: tenant.clone(),
+        tenant_id,
+        tenant_name: "Acme".to_owned(),
+        principal_id,
+        principal_kind: PrincipalKindTag::User,
+        username: Some("alice".to_owned()),
+        credential: BrowserCredential::Password,
+        permissions: vec!["cards:read".to_owned()],
+        expires_at,
+    };
+    let sso_session = BrowserSessionView {
+        tenant: tenant.clone(),
+        tenant_id,
+        tenant_name: "Acme".to_owned(),
+        principal_id,
+        principal_kind: PrincipalKindTag::User,
+        username: None,
+        credential: BrowserCredential::Sso,
+        permissions: vec!["cards:read".to_owned()],
+        expires_at,
+    };
+    let sessions = BrowserSessionsResponse {
+        sessions: vec![password_session.clone(), sso_session.clone()],
+    };
+    let methods = LoginMethodsResponse {
+        sign_in: SignInMethods {
+            password: true,
+            company_sso: true,
+            providers: vec![SocialProvider::Google, SocialProvider::Github],
+        },
+        email: EmailMethods {
+            email_discovery: true,
+            password_reset: true,
+        },
+        creation: CreationMethods {
+            signup: true,
+            local_signup: true,
+            email_verification_required: true,
+            signup_providers: vec![SocialProvider::Google],
+            signup_challenge_site_key: None,
+        },
+    };
+    let profile = CurrentUserProfile {
+        tenant,
+        tenant_id,
+        principal_id,
+        principal_kind: PrincipalKindTag::User,
+        username: Some("alice".to_owned()),
+        display_name: None,
+        email: Some("alice@acme.test".to_owned()),
+        authentication: AccountAuthentication::Password,
+        permissions: vec!["cards:read".to_owned()],
+    };
+    let credential_list = CredentialListResponse {
+        credentials: vec![CredentialMetadata {
+            id: Uuid::nil(),
+            prefix: "wyrd_sk_abcd".to_owned(),
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+            name: Some("ci-token".to_owned()),
+            permission_ceiling: Some(vec!["cards:read".to_owned()]),
+        }],
+        next_cursor: None,
+    };
+    let issued = IssuedCredential {
+        id: Uuid::nil(),
+        credential: SecretBearer::new("wyrd_sk_sample_secret_value".to_owned()),
+    };
+    let problem = WyrdError::PermissionDeniedRbac {
+        message: "Permission denied".to_owned(),
+        details: json!({ "resource": "cards", "action": "read" }),
+    }
+    .as_problem_json();
+
+    json!({
+        "BrowserSessionView_password": password_session,
+        "BrowserSessionView_sso": sso_session,
+        "BrowserSessionsResponse": sessions,
+        "LoginMethodsResponse": methods,
+        "CurrentUserProfile": profile,
+        "CredentialListResponse": credential_list,
+        "IssuedCredential": issued,
+        "WyrdProblem": problem,
+    })
 }
 
 /// Rebuilds `value` with every object's keys in sorted order.

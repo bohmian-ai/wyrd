@@ -584,4 +584,332 @@ mod pg_tests {
         server.shutdown().await?;
         Ok(())
     }
+
+    /// Headless SDK and MCP read equivalence: both surfaces return the exact
+    /// same Card UID, table listing, three ordered parameterized rows with
+    /// terminal count, and identical RBAC refusal for a cards-only caller.
+    ///
+    /// # Panics
+    /// Panics if SDK and MCP diverge on any authorized read or refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires Postgres; proves headless SDK and MCP parity without the retired MCP App"]
+    async fn sdk_and_mcp_agree_on_card_tables_parameterized_query_and_refusal() {
+        use arrow::array::{Array, Int64Array, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use secrecy::ExposeSecret;
+        use std::sync::Arc;
+        use wyrd_client::WyrdClient;
+        use wyrd_client::bifrost::{Bifrost, BifrostOptions, Correlation, TableConfig};
+        use wyrd_client::cards::{CardSelector, Cards};
+        use wyrd_client::config::ClientConfig;
+        use wyrd_client::transport::{GrpcConfig, HttpConfig};
+        use wyrd_spec::vala::api::{BifrostQueryRequest, QueryParam, RegisterOutcome};
+        use wyrd_testing::server::WyrdTestServerBuilder;
+
+        let server = WyrdTestServerBuilder::default()
+            .start_bound()
+            .await
+            .expect("server starts");
+        let base_url = server.base_url().expect("base url").to_owned();
+        let grpc_url = server.grpc_url().expect("grpc url");
+        let tenant = server.data_tenant_id();
+
+        let admin_service = server
+            .bootstrap_service_in_tenant(tenant, "mcp-parity-admin", &["admin"])
+            .await
+            .expect("admin service");
+        let admin_secret = admin_service.api_key().expect("admin key");
+        let admin_key = admin_secret.expose_secret().to_owned();
+
+        server
+            .seed_role(
+                "mcp_parity_cards_only",
+                &[wyrd_runtime::Permission::card_read()],
+            )
+            .await
+            .expect("seed cards-only role");
+        let cards_only_service = server
+            .bootstrap_service_in_tenant(
+                tenant,
+                "mcp-parity-cards-only",
+                &["mcp_parity_cards_only"],
+            )
+            .await
+            .expect("cards-only service");
+        let cards_only_secret = cards_only_service.api_key().expect("cards-only key");
+        let cards_only_key = cards_only_secret.expose_secret().to_owned();
+        let admin_token = bearer(&server, admin_secret).await.expect("admin token");
+
+        let make_client = |key: &str| {
+            WyrdClient::with_config(ClientConfig {
+                grpc: GrpcConfig {
+                    endpoint: grpc_url.clone(),
+                    ..GrpcConfig::default()
+                },
+                http: HttpConfig {
+                    base_url: base_url.clone(),
+                    ..HttpConfig::default()
+                },
+                credential: Some(secrecy::SecretString::from(key.to_owned())),
+                ..ClientConfig::default()
+            })
+            .expect("wyrd client")
+        };
+        let sdk_admin = make_client(&admin_key);
+        let cards_sdk = Cards::connect_with(&sdk_admin).await.expect("cards sdk");
+        let card_dir = tempfile::tempdir().expect("card dir");
+        let card_file = card_dir.path().join("parity-prompt.yaml");
+        std::fs::write(
+            &card_file,
+            "apiVersion: wyrd/v1\nkind: Prompt\nmetadata:\n  name: mcp-parity-prompt\n  version: \"1.0.0\"\nspec:\n  provider: openai\n  model: gpt-4o\n  messages:\n    - role: user\n      content: \"hello {{name}}\"\n",
+        )
+        .expect("write card");
+        let receipt = cards_sdk
+            .declare_from_path(&card_file)
+            .await
+            .expect("declare card");
+        let expected_uid = receipt.root.uid.as_ref().expect("card uid").to_string();
+
+        let table_fqn = format!(
+            "bifrost.datasets.mcp_parity_{}",
+            uuid::Uuid::now_v7().simple()
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("label", DataType::Utf8, false),
+            Field::new("score", DataType::Int64, false),
+        ]));
+        let bifrost_sdk = Bifrost::connect_with(
+            &sdk_admin,
+            BifrostOptions {
+                table: Some(TableConfig::from_arrow(&table_fqn, schema).expect("table cfg")),
+                ..BifrostOptions::default()
+            },
+        )
+        .await
+        .expect("bifrost sdk");
+        assert_eq!(
+            bifrost_sdk.register().await.expect("register table"),
+            RegisterOutcome::Created
+        );
+        for (label, score) in [("alpha", 42_i64), ("beta", 99_i64), ("gamma", 7_i64)] {
+            bifrost_sdk
+                .insert(
+                    serde_json::to_vec(&serde_json::json!({ "label": label, "score": score }))
+                        .expect("row json"),
+                    Correlation::default(),
+                )
+                .expect("insert row");
+        }
+        bifrost_sdk.flush().await.expect("flush rows");
+        server.flush_bifrost().await.expect("server flush");
+
+        // 1. SDK authorized reads: Card UID, table listing, 3 ordered parameterized rows.
+        let sdk_card = cards_sdk
+            .get(CardSelector::Exact(receipt.root.clone()))
+            .await
+            .expect("sdk cards.get");
+        assert_eq!(
+            sdk_card
+                .metadata
+                .uid
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some(expected_uid.as_str())
+        );
+        let sdk_tables = bifrost_sdk.list_tables().await.expect("sdk list_tables");
+        assert!(
+            sdk_tables
+                .iter()
+                .any(|t| format!("{}.{}", t.namespace, t.name) == table_fqn),
+            "SDK table list missing {table_fqn}: {sdk_tables:?}"
+        );
+        let sql =
+            format!("SELECT label, score FROM {table_fqn} WHERE score >= $1 ORDER BY label ASC");
+        let mut sdk_stream = bifrost_sdk
+            .query(&BifrostQueryRequest {
+                sql: sql.clone(),
+                params: vec![QueryParam::Int(1)],
+                deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
+            })
+            .await
+            .expect("sdk parameterized query");
+        let mut sdk_rows = Vec::new();
+        while let Some(batch) = sdk_stream.next_batch().await.expect("sdk batch") {
+            let labels = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("label col");
+            let scores = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("score col");
+            for idx in 0..batch.num_rows() {
+                sdk_rows.push((labels.value(idx).to_owned(), scores.value(idx)));
+            }
+        }
+        assert_eq!(
+            sdk_rows,
+            vec![
+                ("alpha".to_owned(), 42),
+                ("beta".to_owned(), 99),
+                ("gamma".to_owned(), 7),
+            ]
+        );
+
+        // 2. MCP authorized reads match SDK identically.
+        let mcp_admin = ()
+            .serve_with_lifecycle(
+                transport(&server, &admin_token).expect("mcp transport"),
+                discover(),
+            )
+            .await
+            .expect("mcp admin connects");
+        let mcp_card = structured(
+            mcp_admin
+                .call_tool(
+                    CallToolRequestParams::new("cards.get").with_arguments(
+                        serde_json::json!({ "kind": "Prompt", "card_uid": expected_uid })
+                            .as_object()
+                            .cloned()
+                            .unwrap_or_default(),
+                    ),
+                )
+                .await
+                .expect("mcp cards.get"),
+        )
+        .expect("mcp card json");
+        assert_eq!(
+            mcp_card["card"]["metadata"]["uid"].as_str(),
+            Some(expected_uid.as_str()),
+            "{mcp_card}"
+        );
+
+        let mcp_tables = structured(
+            mcp_admin
+                .call_tool(CallToolRequestParams::new("bifrost.list_tables"))
+                .await
+                .expect("mcp list_tables"),
+        )
+        .expect("mcp tables json");
+        assert!(
+            mcp_tables["tables"]
+                .as_array()
+                .expect("mcp tables array")
+                .iter()
+                .any(|t| {
+                    format!(
+                        "{}.{}",
+                        t["namespace"].as_str().unwrap_or(""),
+                        t["name"].as_str().unwrap_or("")
+                    ) == table_fqn
+                }),
+            "MCP table list missing {table_fqn}: {mcp_tables}"
+        );
+
+        let mcp_query = structured(
+            mcp_admin
+                .call_tool(query(serde_json::json!({
+                    "sql": sql,
+                    "params": [1],
+                })))
+                .await
+                .expect("mcp query"),
+        )
+        .expect("mcp query json");
+        assert_eq!(mcp_query["terminal"]["outcome"], "success");
+        assert_eq!(mcp_query["terminal"]["row_count"], 3);
+        let mcp_rows: Vec<(String, i64)> = mcp_query["rows"]
+            .as_array()
+            .expect("mcp rows")
+            .iter()
+            .map(|r| {
+                (
+                    r[0].as_str().expect("label").to_owned(),
+                    r[1].as_i64().expect("score"),
+                )
+            })
+            .collect();
+        assert_eq!(mcp_rows, sdk_rows);
+
+        // 3. Cards-only principal: succeeds on cards.get, refused with RBAC on bifrost.query in BOTH SDK and MCP.
+        let sdk_cards_only = make_client(&cards_only_key);
+        let cards_only_sdk_cards = Cards::connect_with(&sdk_cards_only)
+            .await
+            .expect("cards-only cards sdk");
+        let co_card = cards_only_sdk_cards
+            .get(CardSelector::Exact(receipt.root.clone()))
+            .await
+            .expect("cards-only reads card");
+        assert_eq!(
+            co_card
+                .metadata
+                .uid
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some(expected_uid.as_str())
+        );
+        let co_bifrost = Bifrost::connect_with(&sdk_cards_only, BifrostOptions::default())
+            .await
+            .expect("cards-only bifrost sdk");
+        let sdk_err = co_bifrost
+            .query(&BifrostQueryRequest {
+                sql: format!("SELECT label, score FROM {table_fqn}"),
+                params: Vec::new(),
+                deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
+            })
+            .await
+            .err()
+            .expect("cards-only SDK query must be refused");
+        assert!(
+            sdk_err.to_string().contains("403")
+                || sdk_err
+                    .to_string()
+                    .contains("WYRD_PERMISSION_403_DENIED_RBAC")
+                || sdk_err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("permission"),
+            "unexpected SDK refusal: {sdk_err}"
+        );
+
+        let cards_only_token = bearer(&server, cards_only_secret)
+            .await
+            .expect("cards-only token");
+        let mcp_cards_only = ()
+            .serve_with_lifecycle(
+                transport(&server, &cards_only_token).expect("mcp cards-only transport"),
+                discover(),
+            )
+            .await
+            .expect("mcp cards-only connects");
+        let mcp_refused = problem(
+            mcp_cards_only
+                .call_tool(query(serde_json::json!({
+                    "sql": format!("SELECT label, score FROM {table_fqn}"),
+                })))
+                .await
+                .expect("mcp query call returns problem"),
+        )
+        .expect("mcp refusal problem");
+        assert_eq!(
+            mcp_refused["code"], "WYRD_PERMISSION_403_DENIED_RBAC",
+            "{mcp_refused}"
+        );
+
+        mcp_cards_only
+            .cancel()
+            .await
+            .expect("cancel mcp cards-only");
+        mcp_admin.cancel().await.expect("cancel mcp admin");
+        bifrost_sdk.shutdown().await.expect("shutdown bifrost");
+        server.shutdown().await.expect("shutdown server");
+    }
 }

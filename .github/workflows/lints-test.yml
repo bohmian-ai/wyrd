@@ -28,6 +28,8 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       ui: ${{ steps.filter.outputs.ui }}
       package_server: ${{ steps.filter.outputs.package_server }}
+      package_server_debian: ${{ steps.filter.outputs.package_server_debian }}
+      package_server_rocky: ${{ steps.filter.outputs.package_server_rocky }}
       full_gate: ${{ steps.filter.outputs.full_gate }}
       rust_packages: ${{ steps.filter.outputs.rust_packages }}
       ci_jobs: ${{ steps.filter.outputs.ci_jobs }}
@@ -304,7 +306,7 @@ jobs:
   image:
     name: image (${{ matrix.os }})
     needs: changes
-    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.package_server == 'true'
+    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.package_server_debian == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -330,9 +332,72 @@ jobs:
           WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
           WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
 
+  # Build the Rocky Linux 9 glibc-linked server bundle inside a Rocky 9 container,
+  # then verify the official Rocky image on a Docker-enabled host.
+  build-rocky-bundle:
+    name: rocky bundle (amd64)
+    needs: changes
+    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.package_server_rocky == 'true'
+    runs-on: ubuntu-24.04
+    container: rockylinux:9
+    timeout-minutes: 90
+    steps:
+      - name: Install Rocky build packages
+        run: |
+          dnf install -y --setopt=install_weak_deps=False gcc gcc-c++ make perl perl-Digest-SHA \
+            git tar gzip xz pkgconf-pkg-config openssl-devel libcurl-devel libatomic
+          dnf clean all
+
+      - uses: actions/checkout@v7
+
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust protoc cmake node npm:pnpm
+          cache: true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-rocky-bundle
+
+      - name: Build Rocky server bundle
+        run: |
+          scripts/build.sh bundle
+          tar -czf wyrd-server-rocky.tar.gz -C release .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ci-wyrd-server-rocky
+          path: wyrd-server-rocky.tar.gz
+          retention-days: 1
+
+  image-rocky:
+    name: image (rocky-9-amd64)
+    needs: [changes, build-rocky-bundle]
+    if: needs.changes.outputs.full_gate == 'true' || needs.changes.outputs.package_server_rocky == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ci-wyrd-server-rocky
+          path: ./artifacts
+
+      - name: Build official Rocky image and run startup and container identity journeys
+        run: |
+          mkdir -p release
+          tar -xzf ./artifacts/wyrd-server-rocky.tar.gz -C release
+          revision="$(git rev-parse HEAD)"
+          image_id="$(docker build -q -f docker/official/rocky/Dockerfile \
+            --label "org.opencontainers.image.revision=$revision" -t wyrd:ci-rocky .)"
+          echo "Built official Rocky image: $image_id"
+          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
+          WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
+
   ci-complete:
     name: ci complete
-    needs: [changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image]
+    needs: [changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image, image-rocky]
     # Not always(): a superseded run must stop here, or the next push's run
     # waits for this job before the concurrency group lets it start.
     if: ${{ !cancelled() }}
@@ -354,3 +419,4 @@ jobs:
           "${{ needs.docs.result }}"
           "${{ needs.ui.result }}"
           "${{ needs.image.result }}"
+          "${{ needs.image-rocky.result }}"

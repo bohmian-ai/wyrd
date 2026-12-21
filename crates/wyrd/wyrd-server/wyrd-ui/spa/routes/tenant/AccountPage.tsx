@@ -157,8 +157,6 @@ export default function AccountPage({ controller }: { controller: SessionControl
     const days = Number(keyDays);
     if (!isValidKeyLifetimeDays(days)) {
       setCreateProblem({
-        status: 400,
-        code: 'WYRD_SPEC_400_VALIDATION',
         title: 'Invalid lifetime',
         remediation: `Enter a whole number of days from 1 to ${MAX_KEY_LIFETIME_DAYS}.`,
       });
@@ -166,8 +164,6 @@ export default function AccountPage({ controller }: { controller: SessionControl
     }
     if (selectedScopes.length === 0) {
       setCreateProblem({
-        status: 400,
-        code: 'WYRD_SPEC_400_VALIDATION',
         title: 'Select at least one permission',
         remediation: 'Choose the explicit permissions this personal key may use.',
       });
@@ -247,19 +243,20 @@ export default function AccountPage({ controller }: { controller: SessionControl
     if (targetTenant === tenantKey) return;
     setSwitchBusy(targetTenant);
     setActionProblem(null);
+    const targetBase = `/t/${encodeURIComponent(targetTenant)}`;
+    const targetLogin = `${targetBase}/login?next=${encodeURIComponent(targetBase)}`;
     try {
       const targetSession = await controller.queryClient.fetchQuery(selectedSessionQueryOptions(targetTenant));
       // Workspace navigation stays local to this tab so independent tabs in the source workspace keep their work.
       setIssuedSecret(null);
       controller.resetForIdentityChange({ tenant: tenantKey, event: 'switch', broadcast: false });
-      const dest = targetSession ? `/t/${encodeURIComponent(targetTenant)}` : `/t/${encodeURIComponent(targetTenant)}/login`;
-      window.location.assign(dest);
+      window.location.assign(targetSession ? targetBase : targetLogin);
     } catch (cause) {
       setSwitchBusy(null);
       if (cause instanceof SpaHttpError && cause.kind === 'unauthenticated') {
         setIssuedSecret(null);
         controller.resetForIdentityChange({ tenant: tenantKey, event: 'switch', broadcast: false });
-        window.location.assign(`/t/${encodeURIComponent(targetTenant)}/login`);
+        window.location.assign(targetLogin);
         return;
       }
       setActionProblem(cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network'));

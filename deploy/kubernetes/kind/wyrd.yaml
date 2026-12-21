@@ -1,5 +1,7 @@
 # Wyrd workloads for the kind autoscaling journey. Apply after `infra.yaml`,
-# the `wyrd-secrets` and `wyrd-peer-tls` Secrets, and the migrate Job.
+# the `wyrd-secrets`, `wyrd-server-tls`, and `wyrd-peer-tls` Secrets, and the
+# migrate Job. Public HTTP and HTTP/2 gRPC share native Rust TLS on port 8080
+# (`WYRD_SERVER_TLS_DIR`), separate from the peer mTLS CA (`WYRD_PEER_TLS_DIR`).
 #
 # `wyrd-core` is one `all` replica. Production scales out by adding `all`
 # replicas first; this journey proves the next step, a role-specific read tier,
@@ -18,7 +20,7 @@ metadata: {name: wyrd-core, namespace: wyrd-kind}
 spec:
   clusterIP: None
   selector: {app: wyrd-core}
-  ports: [{name: http, port: 8080}]
+  ports: [{name: https, port: 8080}]
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -43,6 +45,7 @@ spec:
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - {name: WYRD_PEER_ADDRESS, value: "$(POD_IP):50052"}
             - {name: WYRD_PEER_TLS_DIR, value: /etc/wyrd/peer}
+            - {name: WYRD_SERVER_TLS_DIR, value: /etc/wyrd/server}
             - {name: WYRD_METRICS_BIND, value: "$(POD_IP):9464"}
             - name: WYRD_DATABASE_URL
               valueFrom: {secretKeyRef: {name: wyrd-secrets, key: database-url}}
@@ -56,12 +59,11 @@ spec:
             - {name: AWS_SECRET_ACCESS_KEY, value: wyrd-kind-secret}
             - {name: WYRD_LOG, value: "info"}
           ports:
-            - {name: http, containerPort: 8080}
-            - {name: grpc, containerPort: 50051}
+            - {name: https, containerPort: 8080}
             - {name: peer, containerPort: 50052}
             - {name: metrics, containerPort: 9464}
           readinessProbe:
-            httpGet: {path: /readyz, port: http}
+            httpGet: {path: /readyz, port: https, scheme: HTTPS}
             periodSeconds: 2
             failureThreshold: 3
           # Every role shares one Bifrost cap: the limit less the 1 GiB server
@@ -72,10 +74,13 @@ spec:
           volumeMounts:
             - {name: data, mountPath: /var/lib/wyrd}
             - {name: peer-tls, mountPath: /etc/wyrd/peer, readOnly: true}
+            - {name: server-tls, mountPath: /etc/wyrd/server, readOnly: true}
             - {name: signing, mountPath: /run/wyrd, readOnly: true}
       volumes:
         - name: peer-tls
           secret: {secretName: wyrd-peer-tls}
+        - name: server-tls
+          secret: {secretName: wyrd-server-tls}
         - name: signing
           secret: {secretName: wyrd-secrets, items: [{key: signing.pem, path: signing.pem}]}
   volumeClaimTemplates:
@@ -88,8 +93,7 @@ metadata: {name: wyrd-oracle, namespace: wyrd-kind}
 spec:
   selector: {app: wyrd-oracle}
   ports:
-    - {name: http, port: 8080}
-    - {name: grpc, port: 50051}
+    - {name: https, port: 8080}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -113,6 +117,7 @@ spec:
               valueFrom: {fieldRef: {fieldPath: status.podIP}}
             - {name: WYRD_PEER_ADDRESS, value: "$(POD_IP):50052"}
             - {name: WYRD_PEER_TLS_DIR, value: /etc/wyrd/peer}
+            - {name: WYRD_SERVER_TLS_DIR, value: /etc/wyrd/server}
             - {name: WYRD_METRICS_BIND, value: "$(POD_IP):9464"}
             - name: WYRD_DATABASE_URL
               valueFrom: {secretKeyRef: {name: wyrd-secrets, key: database-url}}
@@ -126,12 +131,11 @@ spec:
             - {name: AWS_SECRET_ACCESS_KEY, value: wyrd-kind-secret}
             - {name: WYRD_LOG, value: "info"}
           ports:
-            - {name: http, containerPort: 8080}
-            - {name: grpc, containerPort: 50051}
+            - {name: https, containerPort: 8080}
             - {name: peer, containerPort: 50052}
             - {name: metrics, containerPort: 9464}
           readinessProbe:
-            httpGet: {path: /readyz, port: http}
+            httpGet: {path: /readyz, port: https, scheme: HTTPS}
             periodSeconds: 2
             failureThreshold: 3
           resources:
@@ -140,12 +144,15 @@ spec:
           volumeMounts:
             - {name: scratch, mountPath: /var/lib/wyrd}
             - {name: peer-tls, mountPath: /etc/wyrd/peer, readOnly: true}
+            - {name: server-tls, mountPath: /etc/wyrd/server, readOnly: true}
             - {name: signing, mountPath: /run/wyrd, readOnly: true}
       volumes:
         - name: scratch
           emptyDir: {sizeLimit: 2Gi}
         - name: peer-tls
           secret: {secretName: wyrd-peer-tls}
+        - name: server-tls
+          secret: {secretName: wyrd-server-tls}
         - name: signing
           secret: {secretName: wyrd-secrets, items: [{key: signing.pem, path: signing.pem}]}
 ---

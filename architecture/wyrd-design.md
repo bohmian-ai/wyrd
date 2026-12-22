@@ -322,8 +322,9 @@ acknowledgements into the execution path. Any operation that must wait for
 durability must explicitly document that boundary in its owning architecture
 contract. Existing boundaries include recoverable queued submission acceptance
 and the Bifrost append acknowledgement. Queued execution also retains its claim
-in background until terminal state and results are acknowledged; computation
-does not retain its engine resources while waiting.
+through terminal history acknowledgement, queue selection and settlement.
+Computation releases its engine resources before these background waits.
+Summary publication follows settlement and retries independently.
 
 Eventual consistency does not excuse lost records. Recording paths retain their
 bounded buffering, retry, overload handling, and loss accounting contracts.
@@ -865,16 +866,15 @@ settlement. Provider/model admission, quota accounting and per-call
 deadlines, including model response time, apply to all calls. Payload, storage, or deadline failures while the
 capture is projected drop it with a counted reason without changing the
 answered call. The same outbox submits Verifier results to the
-three result tables, attributed to the pair the result was produced under —
+history and discovery tables, attributed to the pair the result was produced under —
 the caller's verified pair for a realtime invocation, and the run's subject
 with the tenant's `System` principal as actor for a queued run — which Scribe
 stamps as `sub_principal_id` and `act_principal_id`; each row names the verified Card as `card_uid` and the
 exact Verifier Card as `verifier_card_uid`; a result batch is never dropped for time and is retried under its
 own batch id until Scribe acknowledges it. A queued run commits `completed`
-only after Scribe acknowledges every row of its selected result; a result
-Scribe drops retries the run from its accepted state with
-`result_undelivered` within the attempt budget. Gate refuses every public write to
-`bifrost.gateway.calls` and the three result tables.
+only after durable terminal history and queue selection. Retry publication
+of the winning summary independently of the graph. Gate refuses every public
+write to `bifrost.gateway.calls`, execution history and discovery.
 Tenant principal kinds are `TenantAdmin`, `User`, and `Service`, plus the
 internal credentialless `System` actor. Agent is a Card kind, not a principal
 kind. A `Service` principal is a stable nonhuman account for Services, Agents,
@@ -2355,8 +2355,8 @@ identities; tenant, owner, subject and Verifier identity scope every read.
 A `group_end` activation declares one positive duration, `after`, at most 365 fixed
 days. Binding writes reject larger durations before
 declaration persists them; accepted durations are used exactly, with no silent
-SQL shortening. After Scribe
-acknowledges a matching source input or result, the existing background writer
+SQL shortening. After Scribe acknowledges a matching supplied input,
+direct summary or winning queued summary, the existing background writer
 upserts one PostgreSQL pending scheduling row per tenant, binding and group ID,
 with due time computed as PostgreSQL statement time plus `after`. New activity
 updates that due time; evidence stays in Bifrost. Request handlers add no SQL,
@@ -2422,9 +2422,12 @@ path and consumes the pending row in the same transaction: no accepted
 authority, inputs, snapshot, evaluation, verdict, result or reaction dispatch.
 The stored error message names the missing execution IDs; no persisted details
 object exists. New matching source activity schedules the group again normally.
-Physical identity duplicates count once; distinct executions remain distinct.
-When an execution has multiple visible results, select the latest by ingest time,
-then result ID. Grouping does not consult PostgreSQL submission acceptance or
+Count duplicates once at original first ingest. A queued result first
+qualifies at ingest of its winning summary after settlement. A private
+decision cannot qualify or schedule activity. An ingest at or after the
+exclusive cutoff waits for a later group. Earlier visible ingest qualifies
+even if the scheduling acknowledgement comes later. Among multiple eligible results select the
+latest by ingest time, then result ID. Grouping does not consult PostgreSQL submission acceptance or
 settlement to decide which Bifrost rows participate. Consequently a staged
 input later refused by the queue can participate. Ordinary source authorization
 and pre-staging pressure refusal still apply.
@@ -2433,8 +2436,8 @@ The pending table contains scheduling metadata only, never source evidence,
 readiness inventories or revision state. The execution row holds the
 selection digest; the Bifrost input record holds the selection, which every
 attempt and read resolves to the same values: source declarations from
-`execution_inputs`, requirement outcomes from the selected results'
-`execution_outputs`, and a group source's own values by resolving its
+the input projection, requirement outcomes from selected history,
+and a group source's own values by resolving its
 selection in turn. Every group execution has its own input record, so another
 group can consume it. Ordinary queue claims and retries remain; no additional
 group crash-recovery protocol exists. Query
@@ -2525,10 +2528,10 @@ requires its distinct `verifier:run` action; read alone never permits mutation.
 An inaccessible, absent or other-tenant execution is not found. Pages default to 50 and hold at most 200 entries; a cursor fixes
 its listing's insertion-sequence cut and is bound to the tenant, execution,
 and listing, so a page neither skips nor repeats entries while the execution
-progresses. Execution status reads its records through the tenant's SYSTEM
-read authority granted only `execution_inputs`, `results`, and
-`execution_outputs`; caller-visible results still enforce parent visibility.
-Public Bifrost SQL keeps caller source authority and managed-row visibility.
+progresses. Dedicated reads use the live queue pointer or published
+terminal selection and fixed SYSTEM reads of `execution_history` and
+`executions` under current parent permissions. Public SQL uses the caller's
+separate source grants. Queued SQL progress awaits terminal publication.
 
 Public invocation checks `verifier:run` against the selected Verifier's exact
 Card UID. `PermissionScope::Card` names a Verifier family or exact validated
@@ -2550,11 +2553,13 @@ upload `verifier:run`, and an upload of another tenant is not found.
 Neither Run entry point writes Postgres on the request path. `verify` runs
 inline and stages its pinned inputs and result on the process Scribe outbox.
 `submit` stages its inputs; only after Scribe acknowledges them does the
-batched request outbox insert the queued `wyrd.verifier_executions` row. A
-server-owned `queue_execution` marker on the input record (false for
-`verify`, true for `submit` and for scheduled and group executions) is the
-only thing that activates queued work, so replaying input persistence never
-re-executes `verify`. Scheduled and group executions follow the same
+batched request outbox insert the queued `wyrd.verification_queue` row.
+The server's `queue_execution` marker distinguishes queued origins from
+direct verification. Only a committed activation selecting the acknowledged
+input at revision zero makes work runnable. PR reservations may precede
+input acknowledgement. Refusal or cancellation before activation can leave
+both pointer fields absent. Late IO cannot activate a loser or direct input.
+Scheduled and group executions follow the same
 pipeline: the scheduler prepares the execution and its input without writing
 the queue, stages the input, and on its acknowledgement the same batched
 writer admits the execution, moving the expected schedule cursor or
@@ -2596,7 +2601,7 @@ Read operations remain discoverable; write scopes supplement domain authorizatio
 
 Execution status is `pending`, `running`, `retrying`, `completed`,
 `cancelled`, `timed_out`, or `errored`, separate from the verdict. The runner
-drains `wyrd.verifier_executions` in claim rounds. Each round considers every
+drains `wyrd.verification_queue` in claim rounds. Each round considers every
 tenant with claimable work, oldest first, and claims at most one execution
 per tenant. The shared resources that already admit work bound it: the
 Postgres pool, Oracle admission and memory, the Bifrost memory budget, and
@@ -2612,90 +2617,82 @@ check, and a queued entry never answers a direct lookup. A Card or tenant
 invalidation removes both modes.
 A deleted Verifier terminates the execution `errored`.
 
-One shared verification engine executes the declarative graph. Queued execution
-prepares a live in-memory `RunState` for recovery checkpoints; direct verify
-runs the same engine without that state or the checkpoint adapter.
+One shared verification engine executes the declarative graph. The server
+owns routes, authorization, infrastructure and enforcement of durable writes.
+Vala defines the resource interfaces and owns verification scheduling,
+executor construction and selection, graph budgets, recovery, retry and
+settlement decisions. Skald owns reusable Agent primitives, including prompt
+rendering, model and tool turns and conversation compaction. Vala binds
+the declared tools and evidence, interprets responses and selects the
+continuation that can resume. A host cannot substitute a graph verdict.
+
+Queued execution prepares a live in-memory `RunState` for recovery.
+Direct verify runs the same engine without that state or the checkpoint adapter.
 Preparation (input validation, authorization, exact target
 resolution including cold loads, and for queued work the batched claim, pinned
-input/source/policy, original deadline and newest readable compatible
-recovery) completes before the engine starts. Engine transitions (begin, forget,
+input/source/policy, original deadline and complete selected history)
+completes before graph dispatch. Engine transitions (begin, forget,
 settle, control, publication acceptance and replay, terminal selection and
 failure) validate and mutate live memory and return at once; they never wait for
 SQL, lease confirmation, outbox reservation or staging, or Scribe acknowledgement.
 Model, tool, Python and validated file IO remain actual work under their limits.
-Bifrost is the durable recovery source; PostgreSQL coordinates admission, claims,
-lease renewal, cancellation and retry scheduling, not invocation results or
-publication acceptance.
+Bifrost holds the execution facts. PostgreSQL owns admission, scheduling,
+leases, progress selection, cancellation, settlement and publication tracking.
+It stores no execution payloads.
 
-Only queued execution has recoverable state. Direct execution runs the same
-engine without the checkpoint adapter: it creates no run state, checkpoint,
-execution history or publication receipt, and stages exactly its
-`execution_inputs` (`origin=direct`) and compact result (`execution_outputs`
-then `results`) rows on two outbox slots reserved at admission. Those rows join
-their destination's shared frames, so many direct results deliver as one batch
-per table.
+### Verification progress and settlement
 
-Each state change of a queued run marks it dirty. One background flush per execution
-freezes at most one coalesced snapshot at a time as the next revision and writes
-it as a `bifrost.verification.execution_events` row through the process Scribe
-outbox. The batch id derives from execution and revision, so of competing writes
-of one revision the first fenced is accepted and the other refused; a refused or
-conflicting revision breaks the writer, the engine's next transition fails, and
-existing retry handling applies. Revisions wait in background for a
-reserved outbox slot and retry until accepted or the lease is lost. Complete versioned logical snapshots preserve pinned
-declarations/evidence, settlements, attempts, original deadline/budgets, control
-decisions, accepted publications/exact File descriptors and the selected final
-outcome. No separate writer, recovery store, engine serialization, conversation
-replay or archive handoff is introduced.
+The engine requests one direct recording reservation before effects.
+The server adapter reserves two bounded outbox items together for input
+and result. Refuse immediately on exhausted reservable capacity, never on
+backlog alone. Do not wait for space. Stage
+the original input and final detail in private history and the narrow summary
+in discovery. Release or transfer reservations on every exit. A direct response
+does not certify persistence. No direct checkpoint, lease or recovery exists.
 
-Direct verify returns its result and releases its resources independently of
-persistence; the response does not certify that retained details exist. Its
-status and details reads resolve through its published `direct` input record and
-result, never through execution state. When queued computation ends, the engine and its workspace,
-Python, model and block permits are dropped. The runner keeps the claim: its
-claim-loop capacity permit, acquired before claiming, and its lease-renewal
-registration stay held while it waits in background for Scribe to acknowledge the
-revision holding the terminal decision and then the result rows, then completes
-the claim through the token-fenced batched completion group commit. There is no
-acknowledgement timeout and no pre-claim outbox reservation; full claim capacity
-pauses new claims while running work finishes, and the direct lane stays
-available. A cancelled, timed-out or errored decision is recorded the same way
-before the fenced terminate. A result whose acknowledgement is dropped follows
-the ordinary retry transition with `result_undelivered` within the attempt budget.
-Lease loss or cancellation ends the old owner's waits and settlement and releases
-its claim permit; previously submitted IO can still finish. A tenant without an
-active SYSTEM principal terminates `errored` without a state record. No separate
-finalizer or owed-delivery queue exists. Scheduled/group activation retains the
-same queue path.
+For queued work, the background writer freezes one batch of new facts at a
+time. Independent changes coalesce in memory. Each candidate names its
+predecessor and exact input. Scribe acknowledgement establishes custody.
+The queue owner then advances `accepted_revision` and `accepted_digest`
+together on the existing row. Require the same tenant, execution, running
+status, current token, unexpired lease by PostgreSQL statement time and
+previous pair. Advance one revision only. Group ready updates across
+independent executions. Never hold progress or publication locks across
+storage IO. A stale row cannot invalidate healthy siblings.
 
-A crash loses live and unaccepted progress, including an unaccepted terminal
-decision. Direct work never resumes. Queued redelivery recovers the newest
-readable compatible revision from Bifrost with the same execution ID, input, source,
-policy and original deadline, and may repeat later work, effects and spend; lost
-spend is not reconstructed. A recovered terminal decision is delivered without
-recomputation. If no checkpoint is readable, recovery starts from fresh state.
-A newer accepted revision can temporarily be unreadable. Fixed revision batch
-identities prevent overwriting it: a conflicting save makes the writer stale and
-retries recovery, and settlement waits for its own saves to be acknowledged.
-A failed recovery query defers preparation as unavailable. A snapshot that does not decode
-as a supported `ExecutionState` format defers with `execution_state_incompatible`.
-A revision the old owner froze just before takeover may still be accepted ahead
-of the replacement's and is then inherited; this rare interval is accepted and no
-PostgreSQL ownership table closes it. An attempt's execution failure is recorded
-in the state with the execution's exact identity before the queue settles it, so
-retained reads of it need neither the queue row nor the source Cards. A
-cancellation or revocation settles the queue row, which coordinates live work and
-writes no revision. After that commit its owner stages a `cancelled` `status`
-event with the sanitized cancellation error and the execution's exact Verifier and
-subject UIDs, and the execution's input record names its subject's kind and name,
-so retained reads of work that never checkpointed need neither the queue row nor a
-checkpoint. A running holder learns of the cancellation through
-its lost token and records nothing more.
+The pointer commit selects the only recoverable continuation. Retry uncertain
+appends unchanged. Reconcile an uncertain queue commit against the current
+pair and ownership before continuing. A matching successor proves selection.
+Retry only the exact predecessor while still authorized. Reclaim and selection
+serialize on the row. A late write from a former owner may land in Bifrost
+but cannot change selection after reclaim. Before effects verify the full
+selected chain. Defer unavailable progress even on a final attempt. Never
+substitute the newest readable snapshot. Unselected work can repeat,
+including external effects and spend.
+
+Select all required facts before retry, defer, park or terminal settlement.
+Keep original approval wake checks and File and evidence barriers. Release
+compute resources at graph exit and retain the claim permit and renewal
+through selection and token-fenced settlement. Durable terminal history
+plus selection replaces separate result delivery. Restore a selected terminal
+decision before considering expiry or attempt exhaustion. Do not rejudge it.
+Preserve the missing-SYSTEM error, Operator dispatch, group verdict and PR
+extraction semantics. Cancellation or revocation commits without waiting
+for Scribe, freezes the pointer and suppresses a losing success.
+
+Advance a monotonic lifecycle version and mark publication pending at
+admission and actual status changes, including settlement. Progress and
+renewal leave that version unchanged. Publish the latest disposition under
+its stable version identity. A bounded queue sweep retries pending rows.
+Clear only the acknowledged version. A delayed ACK cannot clear newer work.
+Intermediate states can coalesce. A lost summary ACK never retries the graph.
+Live status follows the queue. Retained status follows the winning published
+version. Recovery and cleanup follow the [operating contract](operations/reliability-and-recovery.md#verification-execution-state-and-recovery).
 
 Queue leases renew on the PostgreSQL clock; expiry never revives an old lease.
 The background lease-renewal owner sets each claim's local lost/cancelled token
 from renewal ticks and from its `LISTEN` on `wyrd_verification_cancelled`, fed by
-the cancellation trigger on `wyrd.verifier_executions`; the engine checks that
+the cancellation trigger on `wyrd.verification_queue`; the engine checks that
 token and its deadline. External calls or buffered writes may still return late.
 A queued execution's original deadline is its admission time (`created_at`) plus
 the runtime execution timeout, computed by PostgreSQL in the claim statement; a
@@ -2712,7 +2709,7 @@ execution identities and exact File references. They do not switch from a Postgr
 payload owner to an archive. Group comparisons/dedup, binding summaries and
 independent provider delivery retain their behavior while old execution-row
 dependencies are removed. Existing storage/session and evidence retention owners
-remain; no new cleanup protocol, tombstones or whole-group serialization is added.
+remain. Queue cleanup preserves dependencies without per-run tombstones or whole-group serialization.
 
 A `VerificationResult` is the compact decision that direct execution, status,
 wait, and typed reads return. It carries `execution_id`, optional `run_id`,
@@ -2738,18 +2735,14 @@ arguments, recipient, delivered-output digest and byte count, and error semantic
 apply to both, including refused calls delivering no source content. The existing
 recording owner retains these records; external calls add no per-tool Cards or
 separate recording pipeline. Rust, Python and TypeScript project this contract.
-`bifrost.verification.results` is the canonical payload-free result summary,
-`bifrost.verification.execution_outputs` holds each result's `requirements`
-and `steps`, and `bifrost.verification.execution_inputs` holds each
-execution's one input record: declarations for direct and submitted work, a
-selector for group and schedule work, and queued activation context. One
-reader assembles both projections from the three: verdict from the summary
-and requirements from outputs by result ID; details add the outputs' checks,
-provenance, and steps and the evidence from inputs by execution ID (a group's
-resolved slot lists; an empty map for scheduled Drift). The compact result
-drops those fields at the response, never in storage. PostgreSQL stores no input payload values. The recoverable
-Bifrost state identifies the exact selected result; never choose
-by result-row recency because abandoned deliveries may leave other rows. Existing
+`bifrost.verification.executions` carries the narrow lifecycle and selected
+result summary. `bifrost.verification.execution_history` carries the original
+input or selector, activation, outcomes and terminal-only details. One reader
+assembles the compact verdict and requirement judgments or adds checks,
+provenance, steps, declared evidence and engine-added citation evidence.
+Resolve group slots using the retained selector. Scheduled Drift retains an
+empty evidence map. The selected digest and result ID identify the exact
+outcome independently of delivery order. Existing
 canonical verification data retains typed invocation/publication metadata, exact
 private File associations, complete sanitized errors and replay identity. State
 loading reconstructs logical progress rather than replaying engine instructions.
@@ -2798,12 +2791,11 @@ Dedicated execution reads check current caller grants on the trusted retained
 authorization parent, plus explicit sensitive-content controls, without requiring
 source Card retrieval or leftover queue rows. At acceptance, the parent is the
 subject Card for ordinary verification, the Verifier for subjectless direct work,
-and the Repository for PR work and all members. Once the queue row is gone, an
-execution's accepted identity proves its parent; for work that never
-checkpointed, its retained input record does, and its newest terminal `status`
-event answers its status and cancellation error. A status event never authorizes on
-its own. Exact and family identity survive
-with inputs, outputs, events, results, evidence and approvals. Unknown/inaccessible
+and the Repository for PR work and all members. After queue retirement,
+use the published terminal selection and trusted retained parent. For
+inputless outcomes require independently proven parent identity. A status
+label alone cannot grant access. Exact and family identity survive with
+history, discovery, evidence and approvals. Unknown/inaccessible
 objects are indistinguishable; unprovable parents remain hidden even from admins.
 Parent visibility governs reads/downloads/lists/search/counts before aggregation
 or pagination, including SQL and peer reads. Opening another Card definition

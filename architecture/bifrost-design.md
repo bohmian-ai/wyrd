@@ -143,8 +143,8 @@ transform, the descending time key (after shared context on attributable built-i
 bounds, and `COUNT(*)`. Built-in tables declare their own: OTLP spans
 `start_time_unix_nano`, OTLP logs and metrics `time_unix_nano`, gateway and
 agent traces `started_at`, Drift observations and
-`bifrost.system.audit_log` `created_at`, and `bifrost.verification.results`
-`ended_at`. Every caller-supplied `wyrd_*` column is reserved and refused.
+`bifrost.system.audit_log` `created_at`, and verification history and discovery
+`admission_at`. Every caller-supplied `wyrd_*` column is reserved and refused.
 
 A physical layout is that required UTC hour or day time partition plus at most
 two declared extra dimensions, each an Iceberg `identity`, `bucket`, or
@@ -493,29 +493,27 @@ typed columns:
     only writes a row again. Rows therefore repeat across replicas and
     restarts, and readers aggregate by `series_id`, never counting rows as
     series.
-- The existing three result tables hold each result payload fact once. One reader assembles both
-  public projections from them: the verdict from `results`, `requirements`
-  and `steps` from `execution_outputs` by `result_id`, and `evidence` from
-  `execution_inputs` by `execution_id`. The compact `VerificationResult`
-  keeps the verdict and each requirement's judgment; `VerificationDetails`
-  adds checks, provenance, steps, and evidence. Projection never changes
-  what is stored. Detail is never copied between them, and no other table
-  projects drift detail.
-- `bifrost.verification.results` is the payload-free summary of one result:
-  result, execution, Run, Verifier, subject, binding, group, trigger, and
-  window identity, execution status, the verdict, and timing. It carries no
-  Variant. Published correlation columns are `execution_id`, nullable
-  `binding_id`, and nullable application `run_id`; result timing remains
-  `started_at` and `ended_at`. A verification execution is never relabelled
+- `bifrost.verification.executions` is the narrow lifecycle and discovery
+  table. Collapse identical source identities and select the greatest
+  committed lifecycle version per tenant and execution. Conflicting terminal
+  identities are integrity failures. Retain the trusted parent, origin,
+  admission bucket, input digest when activated, effective and recorded times,
+  exact Verifier, subject, trigger, group, window, `execution_id`, nullable
+  `binding_id` and nullable application `run_id`. Terminal records carry
+  the selected pair when present, original disposition and sanitized error.
+  Only the winning result carries result ID, verdict, `started_at` and
+  `ended_at`. No Variant or per-step row. A verification is never relabelled
   as an application Run.
-- `bifrost.verification.execution_outputs` holds one result's detailed
-  judgment, keyed by `result_id` with its `execution_id` and `ended_at`: the
-  sensitive `output` Variant holds exactly `requirements` and `steps`,
-  including scores, reasons, computed `actual` values, citations, check and
-  provenance detail, custom Verdict `data`, a drift requirement's per-feature
-  detail, and captured step outputs. It never holds the evidence map or a
-  second verdict. It is staged with its summary in one write, before it.
-- `bifrost.verification.execution_inputs` holds each execution's one input
+- `bifrost.verification.execution_history` holds immutable private input,
+  direct outcomes, queued candidates and independent GitHub delivery facts.
+  A direct call records input and final detail once, framed as needed.
+  Queued history records only changes, including final-only values.
+  Assemble the compact verdict and judgments or detailed steps, scores,
+  reasons, computed values, drift detail, custom data, checks, provenance,
+  captured outputs, citations and evidence from selected records. Preserve
+  engine-added evidence without repeating declared inputs. Never rerun
+  verdict rules to assemble a result.
+- The input projection retains the original input
   record and its closed `origin`: `direct` (`verify`), `submitted`
   (`submit`), `group`, `schedule`, or `pull_request`. The `inputs` Variant holds
   the named
@@ -529,37 +527,34 @@ typed columns:
   never copy their values, and are resolved on every execution, retry, and
   read. The server-owned `queue_execution` marker is true for every queued
   origin, `submitted`, `group`, `schedule`, and `pull_request`, and false for
-  `direct`; only a marked row's acknowledgement admits queued work. A refused
+  `direct`. Only the queue activation transaction after acknowledgement
+  of a marked input can admit work. A refused
   PR member's retained input never activates its terminal queue row. A `submitted` row's
   `activation` holds the accepted route overrides, idempotency key, request
   digest, and authority.
   Its published input timestamp is `recorded_at`, the server-recorded input
   time, distinct from execution timing or sample/window time. It uses the
   same execution/binding/application-Run correlation names where applicable.
-- `bifrost.verification.execution_events` retains typed execution lifecycle, invocation
-  and publication facts, including bounded authored JSON in its existing sensitive value
-  semantics. It preserves server-assigned event identity, execution sequence/cut and
-  producer indices/attempt. A `status` event records a queued execution's lifecycle
-  transition after its queue commit and is never a checkpoint; a cancellation's carries
-  the sanitized error the cancellation recorded, so work that never checkpointed keeps
-  its status and error once its queue row is gone. Extend its versioned metadata for authoritative terminal
-  selection: exact result ID or null, full sanitized error and recorded
-  tenant/Verifier/subject/repository/actor identity; inspectable invocation/disposition
-  records; complete file/directory manifests with private verified File associations,
-  original-call receipt identity and source lineage; and accepted request
-  scope/key/digest for replay. It references existing inputs/results/outputs rather than
-  copying their payload or inventing another verdict. Oversized metadata/bytes use
-  existing immutable File references, never SQL payload custody or a new archive table
-  family.
-  - Verification execution checkpoints extend the existing canonical verification
-    data with complete versioned logical state of queued executions only; direct
-    executions write no checkpoint or history. The engine owns the live object;
-    PostgreSQL queue rows coordinate work, not a duplicate checkpoint/result
-    payload store, owed-delivery record or general event projection backlog. A
-    queued claim settles only after Scribe acknowledges the revision holding its
-    terminal decision and its result rows; the runner retains that terminal state
-    in memory until then. There is no execution-head table, separate finalizer or
-    second writer. Existing inputs/results/outputs retain their meanings.
+- A queued candidate carries the versioned tenant and execution identity,
+  original admission bucket, sequence, predecessor digest, input digest and
+  ordered entries. Use domain-separated SHA-256 over canonical length-delimited
+  fields, including entry kinds, count and contents. Revision zero binds the
+  pinned input under its own domain. Derive transport identity from the scoped
+  candidate. Compare full digests and validate all frame ordinals. Duplicate
+  frames count once. Retain invocation and publication identities, insertion
+  sequence, producer and attempt, receipts, source lineage, bounded authored
+  JSON, exact File manifests and private associations. Large values reference
+  existing immutable Files. Never record the lease secret.
+  - The queue's conditional pointer commit after Scribe acknowledgement
+    selects a chain. A Scribe receipt alone cannot decide a winner. No generic
+    append change, verification callback or new database head is required.
+    The published terminal pointer preserves selection after queue retirement.
+    Dedicated live reads resolve the queue pointer. Public SQL reads only
+    authorized projections. Input, event, output and summary grants remain
+    separate. A direct record is readable on delivery. Queued input requires
+    published activation, queued progress requires a validated terminal
+    selection, and queued detail requires a winning result. No raw candidate
+    access. Current parent checks precede every caller expression.
   - Each Verifier execution admitted for a PR review generation, reserved or
     refused, is one immutable row of `bifrost.github.pull_request_reviews`.
     Every row of a generation repeats its frozen facts: host, provider
@@ -585,7 +580,7 @@ typed columns:
     custody of this history.
   - A pull request extraction's output, with its exact pinned source and
     selected context, is retained as ordinary step output in the queued
-    execution's checkpoint revisions and result rows. Recovery reuses it from
+    execution's selected history. Recovery reuses it from
     the accepted revision without reacquiring from GitHub; the code-review
     library's cache and context-record lifetime are acquisition aids, never
     evidence custody. The baseline eligibility it earns
@@ -594,12 +589,11 @@ typed columns:
   - A `pull_request` execution's GitHub delivery outcome is one
     `github_delivery` event row per accepted state revision, at that revision's
     sequence, holding the status (`delivered`, `skipped` or `failed`), safe
-    reason and refused finding anchors. It is a fenced Scribe write whose batch
-    id derives from event, execution and revision, so the first recorded
-    outcome is final and a replay records nothing. A cancelled execution's
-    outcome is a separate `github_delivery_cancelled` row at the same sequence,
-    with its own batch id, because cancellation settles only the queue row and
-    writes no revision. A revision without the outcome its status needs reads
+    reason and refused finding anchors. Keep the first recorded outcome
+    per tenant, execution, selected revision, digest and event kind. A
+    separate `github_delivery_cancelled` outcome may share the same revision.
+    Use the reservation identity for pre-activation cancellation with no
+    pointer. Neither kind advances progress. A missing required outcome reads
     as `pending`, and recovery redelivers it. No report, Check or review payload
     is copied; the report stays in the accepted step output.
   - The existing shared Scribe outbox provides bounded batching and stable retry
@@ -607,25 +601,14 @@ typed columns:
     for its acknowledgement.
     Exact completed File descriptors stay with accepted publications from the
     start; no terminal archive handoff or PostgreSQL descriptor transfer exists.
-  - Internal execution recovery reads obtain the accepted checkpoint position
-    and its exact compatible state, authoritative absence, or explicit
-    unavailability. Missing required source/record means wait/retry. Ordinary
-    analytical query success does not certify authoritative execution recovery;
-    its documented source-discovery semantics below remain unchanged. No public
-    freshness selector or execution-side source registry is added.
-  - Extend existing checkpoint acceptance/fence machinery for current-writer and
-    expected-revision acceptance. A replacement shuts out stale writes before
-    continuing. Expiry/cancellation/deadline protection remains required, and a
-    rejected WAL write must stay rejected during replay. Existing batch replay
-    deduplication alone does not implement this contract. These are required
-    owner extensions, not claims that the current implementation already does so.
-    Each revision's batch identity derives from its execution and revision, so
-    its Scribe batch fence arbitrates acceptance; recovery reads the contiguous
-    accepted revisions from their Bifrost records, using recent fences to bridge
-    accepted-but-not-yet-visible rows. Expired fences do not truncate that history.
-    No PostgreSQL execution-head table exists. A revision the old
-    owner froze just before takeover may still be accepted first and is then
-    inherited; that rare interval is accepted.
+  - A bounded recovery read validates the complete selected sequence back
+    to its root before dispatch. Missing selected data means unavailable.
+    Never infer a current writer, fresh execution or complete history from
+    SQL success, receipt presence, expiry or physical recency. Unselected
+    branches remain private even across WAL replay. Retain selected records,
+    delivery facts, evidence and referenced inputs during compaction. Follow
+    [recovery and retirement](operations/reliability-and-recovery.md#verification-execution-state-and-recovery)
+    when reconciling duplicates or unreachable branches.
   - External File completion, exact path/digest/length validation, inventory
     acknowledgement and existing storage/session retention remain unchanged.
     Server-produced publication files keep validation and exact descriptors; their
@@ -662,9 +645,8 @@ typed columns:
   SQL null for an absent Struct on hot and published data alike. Admission
   refuses a batch with a partial Struct before ACK with
   `WYRD_VALA_400_SCHEMA_PARSE` naming the row and child.
-- The `bifrost.verification.execution_outputs` output, the
-  `bifrost.verification.execution_inputs` inputs and activation, the
-  `bifrost.verification.execution_events` value,
+- The private input, activation, outcome and event values in
+  `bifrost.verification.execution_history`,
   `bifrost.gateway.calls` `request_payload` and `response_payload`, and
   `bifrost.system.audit_log` `detail` are Variant.
 
@@ -2036,15 +2018,15 @@ to: one row per authorized request rather than continuous high-rate ingest,
 date-range rather than recent-window queries, and retention measured in years
 rather than days.
 
-The seven verification tables — `bifrost.drift.observations`,
-`bifrost.verification.execution_inputs`, `bifrost.verification.execution_outputs`,
-`bifrost.verification.execution_events`, `bifrost.verification.evidence`,
-`bifrost.verification.approvals`, and `bifrost.verification.results` — also partition by UTC day on each table's
-time column — `created_at` for observations, `recorded_at` for execution
-inputs and evidence, `occurred_at` for execution events, `decided_at` for
-approvals, and `ended_at` for
-execution outputs and results —
-never by Verifier, subject, binding, or tenant ID. A Drift schedule window does
+Partition `bifrost.drift.observations` by UTC day on `created_at`,
+`bifrost.verification.evidence` on `recorded_at`, and
+`bifrost.verification.approvals` on `decided_at`. Both verification
+`execution_history` and `executions` use UTC day on immutable `admission_at`.
+Freeze it before input staging and carry it across activation and takeover.
+Use reservation time for inputless dispositions. Keep actual ingest time
+separate. Cluster history within tenant by execution and sequence, discovery
+by admission and execution. Finish-only scans cannot assume admission pruning.
+Never partition by Verifier, subject, binding or tenant ID. A Drift schedule window does
 not determine partition size. `bifrost.storage.objects` partitions by UTC day
 on `recorded_at`.
 
@@ -2573,10 +2555,8 @@ the namespace does not create another storage or authorization model.
 
 Permissions are scoped through `BifrostTable`, `BifrostRecord`, and
 `BifrostQuery`. Generic writes cannot target reserved or system-managed tables;
-`bifrost.gateway.calls`, the six verification tables
-(`bifrost.verification.results`, `bifrost.verification.execution_inputs`,
-`bifrost.verification.execution_outputs`,
-`bifrost.verification.execution_events`,
+`bifrost.gateway.calls`, the four verification tables
+(`bifrost.verification.executions`, `bifrost.verification.execution_history`,
 `bifrost.verification.evidence`, and `bifrost.verification.approvals`), the `bifrost.storage.objects`
 inventory, the `bifrost.metrics.series` index, which Scribe derives from
 admitted points, and `bifrost.rum.events`, which only the server's RUM ingest
@@ -2591,8 +2571,8 @@ tenant's batch may hold rows of many callers: the call's pair for gateway
 capture, the caller's pair for a `verify` result and its inputs, the submitting
 caller's pair for `submit` inputs, and the execution's accepted subject with
 the tenant `System` principal as actor for a queued result. A `submit`
-creates its queued `wyrd.verifier_executions` row only after Scribe
-acknowledges its `execution_inputs` batch, through the existing batched
+creates its queued `wyrd.verification_queue` row only after Scribe
+acknowledges the input in `execution_history`, through the existing batched
 request outbox, and `submit` answers only after that row commits; staged
 inputs not yet acknowledged are lost on abrupt process death, and that
 submission is then never acknowledged. The row stores no input
@@ -2676,8 +2656,8 @@ source authority; one uncovered source refuses the query with
 of managed verification data additionally use the retained parent boundary;
 a table grant alone never unlocks another Card's managed rows.
 
-Managed verification records in execution_inputs, execution_outputs,
-execution_events, results, evidence and approvals retain a trusted exact/family
+Managed verification records in execution_history, executions, evidence
+and approvals retain a trusted exact/family
 authorization parent from acceptance. Ordinary verification uses its subject;
 subjectless direct verification uses the Verifier; PR work and its members use
 the Repository. Server-owned capture/writers retain this identity through normal

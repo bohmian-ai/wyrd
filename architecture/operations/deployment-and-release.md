@@ -283,6 +283,21 @@ all accepted data and audit evidence. Otherwise rollback means restoring the
 verified backup and reconciling object storage under the recovery procedure.
 Destructive best-effort SQL is not rollback.
 
+### Verification queue installation
+
+The verification rebuild targets fresh installations. No earlier
+verification format shipped. Run the ordinary leased migration sequence
+on an empty installation. One forward migration, `verification_progress`,
+renames the queue to `wyrd.verification_queue` in place, updates lease
+renewal and completion, and installs the progress, lifecycle, index and
+constraint changes together. Leave applied migrations and checksums intact.
+
+Provision only the current verification layout and grants. There is no
+supported upgrade from populated pre-release verification stores. Never
+clear or rewrite an existing store implicitly. Verify the current schema
+and forced RLS before serving traffic. Follow the [recovery contract](reliability-and-recovery.md#verification-execution-state-and-recovery)
+for every execution accepted under this layout.
+
 ## Rollout and version skew
 
 Every build publishes an immutable version and contract fingerprint covering

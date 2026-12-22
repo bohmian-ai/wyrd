@@ -89,8 +89,8 @@ row's verified pair or the invocation caller in audit. Gate refuses every
 public write to `bifrost.gateway.calls` and `bifrost.storage.objects`. A pod without Scribe sends its outbox
 writes over the peer plane's capture RPC, admitted by `wyrd-peer` mTLS alone.
 Each request's rows carry the subject/actor pairs the local writer would
-stamp, and the RPC accepts only the seven server-internal destinations: retained audit history, the two capture tables,
-the three Verifier result tables, and the storage object inventory. Only audit history may name the reserved
+stamp, and the RPC accepts only the six server-internal destinations: retained audit history, the two capture tables,
+verification history and discovery, and the storage object inventory. Only audit history may name the reserved
 system tenant; an audit row keeps its decision pair as content. Card file
 reads consult that inventory only after the caller's Card decision, as the
 tenant's `System` principal granted that one table, so they neither need nor
@@ -142,9 +142,10 @@ internal capture writer submits to Scribe like gateway capture, without a
 token or Gate; Gate refuses every public write to the result tables. It
 performs a Verifier's agent-check calls, which the gateway authorizes against
 the execution's accepted authority, never SYSTEM's. And it carries a tokenless
-`bifrost_query:read` authority scoped by table UID to exactly the input table
-a scheduled window Verifier reads (`bifrost.drift.observations`), recorded for the
-execution's subject. That read
+`bifrost_query:read` authority scoped by table UID and operation. Scheduled
+window reads use only `bifrost.drift.observations`, recorded for the
+execution's subject. Dedicated verification reads use only the fixed sources
+and parent checks described below. That read
 authority is not a general Bifrost grant and is never inferred from the
 subject, and Oracle authorizes and audits every read under it like any
 caller's. The server never fabricates a user or other identity for its own
@@ -316,14 +317,19 @@ credential.
 - Dedicated execution status/progress/publication reads authorize and audit current
   read access on the trusted retained parent, with sensitive-content checks.
   Repository-owned data needs no separate referenced-Verifier read grant.
-  Execution reads use accepted/recovered Bifrost state through fixed
-  tenant/execution-scoped statements under the same narrow SYSTEM read authority for
-  registered `bifrost.verification.execution_inputs`, `results`, `execution_outputs` and
-  `execution_events`. Retained identity and full metadata do not require a leftover
-  execution row or fetching a deleted Card. Historical accepted authority is provenance,
-  not a grant to the requesting caller. Ordinary public Bifrost SQL retains caller source and managed-row
-  permissions; no caller SQL runs under internal authority.
-  Accepted publication mounts/download/local-content select the exact private
+  Fixed tenant/execution-scoped statements use narrow SYSTEM authority for
+  `bifrost.verification.execution_history` and `bifrost.verification.executions`.
+  Use the queue-selected pair for live reads and the published terminal anchor
+  after retirement. No unselected branch is visible. A proven retained parent
+  and surviving current grant suffice after Card deletion. Hide unprovable
+  parents even from administrators. Historical authority is provenance only.
+  Public SQL uses separate input, event, output and summary permissions and
+  managed-row filtering before caller expressions on every tier. Direct input
+  and detail follow delivery. Queued input requires published activation,
+  progress requires terminal selection and detail requires a winning result.
+  Reading a granted output does not grant its underlying private events.
+  Never execute arbitrary caller SQL under SYSTEM or grant raw candidate access.
+  Accepted mounts, downloads and local reads select the exact private
   verified File association retained in run state from acceptance onward and
   validate its tenant, producer, path, digest and length through existing storage
   owners. Do not rediscover by global digest or accept a caller storage path.
@@ -332,8 +338,8 @@ credential.
   original evidence retention and independent delivery/replay authority. There
   is no active-Postgres descriptor custody or later reference transfer. Required
   unavailable state is not absence and cannot authorize duplicate execution.
-  Checkpoint acceptance preserves current execution authority and rejects stale
-  writers, including during WAL recovery; historical authority remains provenance.
+  Queue selection enforces current writer authority after durable append.
+  WAL replay alone cannot authorize a stale continuation.
 - Revoking a credential, suspending or deleting a principal, suspending a
   tenant, or changing grants refuses the next issuance immediately. A tenant
   token already issued uses current cached account authority under the freshness

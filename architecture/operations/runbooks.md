@@ -144,18 +144,26 @@ are not keeping up with admission.
 
 1. A rising `outbox_write_failures_total{outbox="scribe"}` means audit
    decisions, gateway captures, verification state revisions, or Verifier
-   results are not reaching Scribe. Requests, gateway calls, direct verification
-   and running engine work keep succeeding. Finished queued executions hold
-   their claims until Scribe acknowledges their terminal state and results, so
-   new queued claims pause once claim capacity is full; they settle without
-   recomputation when Scribe recovers. The writer
+   results are not reaching Scribe. Requests, gateway calls and running
+   engine work can continue. Direct verification proceeds while both
+   recording items can be reserved together and refuses immediately on
+   exhaustion. Finished queued executions hold
+   their claims through terminal history acknowledgement, queue selection
+   and settlement. At full claim capacity new claims pause. After settlement
+   an outage can delay discovery and group eligibility. A queued result
+   first qualifies at ingest of its winning summary and may miss a group
+   cutoff. Check pending lifecycle versions and replay the winning summary
+   without rerunning the graph. The writer
    resubmits the identical slice after each retryable failure, so
    `outbox_pending{outbox="scribe"}` grows while the failure lasts. Restore the
    local Scribe or the peer-plane path to a Scribe pod; the logged error names
    the tenant and the failure.
 2. Once Scribe recovers, the resubmitted slices land and the pending gauge
-   returns toward zero. Scribe's batch-id fence absorbs a slice whose earlier
-   acknowledgement was lost, so it is never retained twice.
+   returns toward zero. Scribe's batch-id fence absorbs retries after a
+   lost acknowledgement while the receipt is retained. After receipt
+   removal a retry can leave physical duplicates. Verification readers
+   count the same logical fact once. If duplicates exceed the read limit,
+   follow [bounded repair](reliability-and-recovery.md#verification-execution-state-and-recovery).
 3. A terminal rejection is logged, counted in
    `outbox_events_lost_total{outbox="scribe",reason="rejected"}`, and consumed.
    Writes shed at the outbox's `scribe.outbox_capacity` or

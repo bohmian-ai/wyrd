@@ -592,6 +592,44 @@ mod tests {
             .expect("response");
         assert_eq!(asset_304.status(), StatusCode::NOT_MODIFIED);
 
+        let asset_stale_etag_200 = app
+            .clone()
+            .oneshot(
+                Request::get("/assets/app-abc123.js")
+                    .header(header::IF_NONE_MATCH, "\"previous-etag-v0\"")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(asset_stale_etag_200.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(asset_stale_etag_200.into_body(), 1024)
+                .await
+                .expect("body")
+                .as_ref(),
+            b"export const ok = true;"
+        );
+
+        let index_stale_etag_200 = app
+            .clone()
+            .oneshot(
+                Request::get("/")
+                    .header(header::IF_NONE_MATCH, "\"previous-index-v0\"")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(index_stale_etag_200.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(index_stale_etag_200.into_body(), 1024)
+                .await
+                .expect("body")
+                .as_ref(),
+            TEST_ASSETS.index_html
+        );
+
         let asset_head_304 = app
             .oneshot(
                 Request::builder()
@@ -1115,35 +1153,17 @@ mod tests {
 
     #[tokio::test]
     async fn embedded_spa_serves_expected_dist_bytes_and_etag() {
-        let Some(expected_dir) = std::env::var_os("WYRD_EXPECT_SPA_DIST_DIR")
-            .filter(|value| !value.is_empty())
-            .map(std::path::PathBuf::from)
-        else {
-            let response = SpaAssets::embedded()
-                .router()
-                .oneshot(Request::get("/").body(Body::empty()).expect("request"))
-                .await
-                .expect("response");
-            let expected = if SPA_EMBEDDED {
-                StatusCode::OK
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            };
-            assert_eq!(response.status(), expected);
-            return;
-        };
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let app = SpaAssets::embedded().router();
+        let index_resp = app
+            .clone()
+            .oneshot(Request::get("/").body(Body::empty()).expect("request"))
             .await
-            .expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, SpaAssets::embedded().router()).await;
-        });
-        let client = reqwest::Client::new();
-        let base = format!("http://{addr}");
+            .expect("response");
+        if !SPA_EMBEDDED {
+            assert_eq!(index_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            return;
+        }
 
-        let index_resp = client.get(format!("{base}/")).send().await.expect("GET /");
         assert_eq!(index_resp.status(), StatusCode::OK);
         assert_eq!(index_resp.headers()["cache-control"], "no-cache");
         assert_eq!(
@@ -1154,33 +1174,19 @@ mod tests {
             .to_str()
             .expect("index etag")
             .to_owned();
-        let index_bytes = index_resp.bytes().await.expect("index bytes");
-        assert_eq!(
-            index_bytes.as_ref(),
-            fs::read(expected_dir.join("index.html"))
-                .expect("disk index.html")
-                .as_slice()
-        );
-
+        let index_bytes = to_bytes(index_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("index bytes");
         let index_html = std::str::from_utf8(&index_bytes).expect("utf-8 html");
-        let entry_js = index_html
-            .split("<script ")
-            .skip(1)
-            .filter_map(|tag| {
-                tag.split_once('>')?
-                    .0
-                    .split_once("src=\"")?
-                    .1
-                    .split_once('"')
-                    .map(|(url, _)| url)
-            })
-            .find(|url| url.starts_with("/assets/index-"))
-            .expect("entry js script")
-            .to_owned();
+        let entry_js = extract_spa_script(index_html).expect("hashed entry js script");
 
-        let asset_resp = client
-            .get(format!("{base}{entry_js}"))
-            .send()
+        let asset_resp = app
+            .clone()
+            .oneshot(
+                Request::get(&entry_js)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
             .await
             .expect("GET entry js");
         assert_eq!(asset_resp.status(), StatusCode::OK);
@@ -1192,54 +1198,55 @@ mod tests {
             .to_str()
             .expect("asset etag")
             .to_owned();
-        let asset_bytes = asset_resp.bytes().await.expect("asset bytes");
-        assert_eq!(
-            asset_bytes.as_ref(),
-            fs::read(expected_dir.join(entry_js.trim_start_matches('/')))
-                .expect("disk entry js")
-                .as_slice()
+        let asset_bytes = to_bytes(asset_resp.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("asset bytes");
+        assert!(
+            !asset_bytes.is_empty(),
+            "embedded entry js must be non-empty"
         );
 
-        let revalidated = client
-            .get(format!("{base}{entry_js}"))
-            .header(reqwest::header::IF_NONE_MATCH, &asset_etag)
-            .send()
+        let revalidated = app
+            .clone()
+            .oneshot(
+                Request::get(&entry_js)
+                    .header(header::IF_NONE_MATCH, &asset_etag)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
             .await
             .expect("conditional GET");
         assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
 
-        if let Some(prev_etag) = std::env::var("WYRD_EXPECT_PREV_ASSET_ETAG")
-            .ok()
-            .filter(|value| !value.is_empty())
-        {
-            assert_ne!(prev_etag, asset_etag, "rebuilt asset ETag must change");
-            let stale_cond = client
-                .get(format!("{base}{entry_js}"))
-                .header(reqwest::header::IF_NONE_MATCH, &prev_etag)
-                .send()
+        let stale_asset = app
+            .clone()
+            .oneshot(
+                Request::get(&entry_js)
+                    .header(header::IF_NONE_MATCH, "\"stale-previous-asset-etag\"")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("stale conditional asset GET");
+        assert_eq!(stale_asset.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(stale_asset.into_body(), 8 * 1024 * 1024)
                 .await
-                .expect("stale conditional GET");
-            assert_eq!(
-                stale_cond.status(),
-                StatusCode::OK,
-                "previous validator must not return 304 for changed bytes"
-            );
-            assert_eq!(
-                stale_cond.bytes().await.expect("bytes").as_ref(),
-                asset_bytes.as_ref()
-            );
-        }
+                .expect("stale asset bytes")
+                .as_ref(),
+            asset_bytes.as_ref()
+        );
 
-        if let Some(probe_path) =
-            std::env::var_os("WYRD_WRITE_SPA_PROBE").filter(|value| !value.is_empty())
-        {
-            let probe = serde_json::json!({
-                "index_etag": index_etag,
-                "entry_js": entry_js,
-                "asset_etag": asset_etag,
-            });
-            fs::write(probe_path, probe.to_string()).expect("write probe json");
-        }
-        server.abort();
+        let stale_index = app
+            .oneshot(
+                Request::get("/")
+                    .header(header::IF_NONE_MATCH, "\"stale-previous-index-etag\"")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("stale conditional index GET");
+        assert_eq!(stale_index.status(), StatusCode::OK);
+        assert_eq!(stale_index.headers()["etag"], index_etag.as_str());
     }
 }

@@ -1161,10 +1161,13 @@ async fn experiment_ui_journey() {
             !body.contains("verified real storage bytes"),
             "{label} leaked readme content: {body}"
         );
-        assert!(
-            !body.contains("alpha-0000") && !body.contains("alpha-0001"),
-            "{label} leaked seeded alpha analytical values: {body}"
-        );
+        for index in 0..6 {
+            let needle = format!("alpha-{index:04}");
+            assert!(
+                !body.contains(&needle),
+                "{label} leaked seeded alpha analytical value {needle}: {body}"
+            );
+        }
     };
     let assert_no_beta_disclosure = |label: &str, body: &str| {
         assert!(
@@ -1175,10 +1178,13 @@ async fn experiment_ui_journey() {
             !body.contains("TENANT_B_CONFIDENTIAL_BYTES"),
             "{label} leaked tenant B bytes: {body}"
         );
-        assert!(
-            !body.contains("beta-secret-0000") && !body.contains("beta-secret-0001"),
-            "{label} leaked seeded beta analytical values: {body}"
-        );
+        for index in 0..3 {
+            let needle = format!("beta-secret-{index:04}");
+            assert!(
+                !body.contains(&needle),
+                "{label} leaked seeded beta analytical value {needle}: {body}"
+            );
+        }
     };
 
     // Denied same-tenant viewer: Run search, Run get, Run files, preview, download init, and Bifrost query.
@@ -1269,14 +1275,15 @@ async fn experiment_ui_journey() {
     )
     .await
     .expect("denied bifrost connects");
+    let denied_query_req = wyrd_spec::vala::api::BifrostQueryRequest {
+        sql: format!("SELECT label, score FROM {populated_table}"),
+        params: Vec::new(),
+        deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
+    };
     let denied_sql_err = bifrost_denied
-        .query(&wyrd_spec::vala::api::BifrostQueryRequest {
-            sql: format!("SELECT label, score FROM {populated_table}"),
-            params: Vec::new(),
-            deadline_ms: Some(30_000),
-            profile: false,
-            row_limit: None,
-        })
+        .query(&denied_query_req)
         .await
         .err()
         .expect("denied same-tenant viewer must not query native output table");
@@ -1287,10 +1294,35 @@ async fn experiment_ui_journey() {
                 "WYRD_PERMISSION_403_DENIED_RBAC",
                 "denied viewer native table refusal must be RBAC: {transport:?}"
             );
-            assert_no_alpha_disclosure("denied native table", &transport.to_string());
+            assert_no_alpha_disclosure("denied native table SDK", &transport.to_string());
         }
         other => panic!("expected Transport RBAC error for denied viewer, got {other:?}"),
     }
+    // Inspect the raw HTTP problem response before lossy SDK error reconstruction so
+    // actual HTTP status, `detail`, and structured `details` are all verified directly.
+    let denied_query_http = http
+        .post(format!("{server}/v1/tenants/exp-alpha/query"))
+        .header("x-wyrd-access-token", format!("Bearer {denied_a_token}"))
+        .json(&denied_query_req)
+        .send()
+        .await
+        .expect("denied viewer raw HTTP native table query");
+    assert_eq!(
+        denied_query_http.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "denied viewer native table query must return HTTP 403"
+    );
+    let denied_query_raw = denied_query_http
+        .text()
+        .await
+        .expect("denied query raw body");
+    assert_no_alpha_disclosure("denied native table HTTP problem", &denied_query_raw);
+    let denied_query_problem: Value =
+        serde_json::from_str(&denied_query_raw).expect("denied query problem json");
+    assert_eq!(
+        denied_query_problem["code"],
+        json!("WYRD_PERMISSION_403_DENIED_RBAC")
+    );
 
     // Cross-tenant A -> B across Runs, files, preview, download init, and native table.
     for (label, path, expected_status) in [
@@ -1372,14 +1404,15 @@ async fn experiment_ui_journey() {
         assert_eq!(resp.status(), expected_status, "{label}");
         assert_no_beta_disclosure(label, &resp.text().await.expect("resp text"));
     }
+    let a_to_b_query_req = wyrd_spec::vala::api::BifrostQueryRequest {
+        sql: format!("SELECT label, score FROM {beta_table}"),
+        params: Vec::new(),
+        deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
+    };
     let a_to_b_sql_err = bifrost_a
-        .query(&wyrd_spec::vala::api::BifrostQueryRequest {
-            sql: format!("SELECT label, score FROM {beta_table}"),
-            params: Vec::new(),
-            deadline_ms: Some(30_000),
-            profile: false,
-            row_limit: None,
-        })
+        .query(&a_to_b_query_req)
         .await
         .err()
         .expect("tenant A must not query tenant B's native table");
@@ -1395,10 +1428,30 @@ async fn experiment_ui_journey() {
                 "WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND",
                 "A->B native table refusal must return foreign-table concealment code: {transport:?}"
             );
-            assert_no_beta_disclosure("A->B native table", &transport.to_string());
+            assert_no_beta_disclosure("A->B native table SDK", &transport.to_string());
         }
         other => panic!("expected Transport refusal for A->B native table, got {other:?}"),
     }
+    let a_to_b_query_http = http
+        .post(format!("{server}/v1/tenants/exp-alpha/query"))
+        .header("x-wyrd-access-token", format!("Bearer {admin_a_token}"))
+        .json(&a_to_b_query_req)
+        .send()
+        .await
+        .expect("A->B raw HTTP native table query");
+    assert_eq!(
+        a_to_b_query_http.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "A->B native table query must return HTTP 404"
+    );
+    let a_to_b_query_raw = a_to_b_query_http.text().await.expect("A->B query raw body");
+    assert_no_beta_disclosure("A->B native table HTTP problem", &a_to_b_query_raw);
+    let a_to_b_query_problem: Value =
+        serde_json::from_str(&a_to_b_query_raw).expect("A->B query problem json");
+    assert_eq!(
+        a_to_b_query_problem["code"],
+        json!("WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND")
+    );
 
     // Cross-tenant B -> A across Runs, files, preview, download init, and native table.
     for (label, path, expected_status) in [
@@ -1495,14 +1548,15 @@ async fn experiment_ui_journey() {
     )
     .await
     .expect("bifrost B connects");
+    let b_to_a_query_req = wyrd_spec::vala::api::BifrostQueryRequest {
+        sql: format!("SELECT label, score FROM {populated_table}"),
+        params: Vec::new(),
+        deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
+    };
     let b_to_a_sql_err = bifrost_b
-        .query(&wyrd_spec::vala::api::BifrostQueryRequest {
-            sql: format!("SELECT label, score FROM {populated_table}"),
-            params: Vec::new(),
-            deadline_ms: Some(30_000),
-            profile: false,
-            row_limit: None,
-        })
+        .query(&b_to_a_query_req)
         .await
         .err()
         .expect("tenant B must not query tenant A's native table");
@@ -1518,10 +1572,30 @@ async fn experiment_ui_journey() {
                 "WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND",
                 "B->A native table refusal must return foreign-table concealment code: {transport:?}"
             );
-            assert_no_alpha_disclosure("B->A native table", &transport.to_string());
+            assert_no_alpha_disclosure("B->A native table SDK", &transport.to_string());
         }
         other => panic!("expected Transport refusal for B->A native table, got {other:?}"),
     }
+    let b_to_a_query_http = http
+        .post(format!("{server}/v1/tenants/exp-beta/query"))
+        .header("x-wyrd-access-token", format!("Bearer {admin_b_token}"))
+        .json(&b_to_a_query_req)
+        .send()
+        .await
+        .expect("B->A raw HTTP native table query");
+    assert_eq!(
+        b_to_a_query_http.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "B->A native table query must return HTTP 404"
+    );
+    let b_to_a_query_raw = b_to_a_query_http.text().await.expect("B->A query raw body");
+    assert_no_alpha_disclosure("B->A native table HTTP problem", &b_to_a_query_raw);
+    let b_to_a_query_problem: Value =
+        serde_json::from_str(&b_to_a_query_raw).expect("B->A query problem json");
+    assert_eq!(
+        b_to_a_query_problem["code"],
+        json!("WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND")
+    );
 
     srv.shutdown().await.expect("server shuts down");
 }

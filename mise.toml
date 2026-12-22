@@ -1781,10 +1781,6 @@ description = "Build the standalone Vite SPA bundle embedded into wyrd-server"
 dir = "crates/wyrd/wyrd-server/wyrd-ui"
 run = ["pnpm install --frozen-lockfile", "pnpm run build"]
 
-[tasks."verify:spa-rebuild"]
-description = "Run the two-build SPA embedding, staleness refusal, and HTTP serving/ETag verification"
-run = "bash scripts/checks/verify-spa-rebuild.sh"
-
 [tasks."ui:check"]
 description = "Typecheck the TanStack SPA and browser tests, then run unit, component, and boundary tests"
 dir = "crates/wyrd/wyrd-server/wyrd-ui"

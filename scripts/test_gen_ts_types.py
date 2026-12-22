@@ -13,6 +13,7 @@ unsupported schema constructs (including 2020-12 `prefixItems` tuples).
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import subprocess
@@ -400,6 +401,152 @@ def test_write_if_changed_preserves_bytes_and_mtime_on_second_run() -> None:
         assert gen_ts_types.write_if_changed(spa_path, spa_text) is False
         assert sdk_path.stat().st_mtime_ns == sdk_mtime
         assert spa_path.stat().st_mtime_ns == spa_mtime
+
+
+def test_mutated_browser_projection_typechecks_trips_build_rs_staleness_and_preserves_mtime() -> None:
+    """Prove a real BrowserSessionView schema mutation compiles a consumer, trips
+    the real `wyrd-server/build.rs` freshness gate until rebuilt, changes the
+    emitted asset/ETag on rebuild, and preserves bytes + `st_mtime_ns` on
+    unchanged regeneration — in seconds without a detached worktree or monolith
+    recompile.
+    """
+    bundle = _load_real_bundle()
+    mutated = copy.deepcopy(bundle)
+    mutated["$defs"]["BrowserSessionView"]["properties"]["__verify_nested_probe"] = {
+        "type": ["string", "null"]
+    }
+
+    base_spa_text, _ = gen_ts_types.render_spa(bundle)
+    mutated_spa_text, _ = gen_ts_types.render_spa(mutated)
+    assert "__verify_nested_probe?: string | null;" in mutated_spa_text
+    assert base_spa_text != mutated_spa_text
+
+    ui_dir = ROOT / "crates" / "wyrd" / "wyrd-server" / "wyrd-ui"
+    build_rs = ROOT / "crates" / "wyrd" / "wyrd-server" / "build.rs"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        # 1. Compile a strict TypeScript consumer requiring the mutated field.
+        mutated_contracts = tmp / "contracts.ts"
+        mutated_contracts.write_text(mutated_spa_text, encoding="utf-8")
+        probe_ts = tmp / "probe.ts"
+        probe_ts.write_text(
+            "import type { BrowserSessionView } from './contracts';\n"
+            "export function readProbe(view: BrowserSessionView): string | null | undefined {\n"
+            "  return view.__verify_nested_probe;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        tsconfig = tmp / "tsconfig.json"
+        tsconfig.write_text(
+            json.dumps(
+                {
+                    "compilerOptions": {
+                        "target": "ES2022",
+                        "module": "ESNext",
+                        "moduleResolution": "Bundler",
+                        "strict": True,
+                        "noEmit": True,
+                    },
+                    "files": [str(mutated_contracts), str(probe_ts)],
+                }
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["pnpm", "--dir", str(ui_dir), "exec", "tsc", "-p", str(tsconfig)],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        # 2. Compile the real dependency-free `wyrd-server/build.rs` once directly.
+        build_bin = tmp / "wyrd_server_build"
+        subprocess.run(
+            [
+                "rustc",
+                "--edition=2024",
+                str(build_rs),
+                "-o",
+                str(build_bin),
+            ],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        # Construct a disposable manifest layout matching `wyrd-server/build.rs`'s watched inputs.
+        manifest_dir = tmp / "manifest"
+        fake_ui = manifest_dir / "wyrd-ui"
+        contracts_path = fake_ui / "spa" / "generated" / "contracts.ts"
+        contracts_path.parent.mkdir(parents=True)
+        (fake_ui / "brand").mkdir(parents=True)
+        (fake_ui / "brand" / "palette.json").write_text("{}", encoding="utf-8")
+        for filename in ("package.json", "pnpm-lock.yaml", "vite.config.ts", "tsconfig.json"):
+            (fake_ui / filename).write_text("{}", encoding="utf-8")
+        contracts_path.write_text(base_spa_text, encoding="utf-8")
+
+        dist_dir = fake_ui / "dist-spa"
+        assets_dir = dist_dir / "assets"
+        assets_dir.mkdir(parents=True)
+        out_dir = tmp / "out"
+        out_dir.mkdir(parents=True)
+        env = {
+            **os.environ,
+            "CARGO_MANIFEST_DIR": str(manifest_dir),
+            "OUT_DIR": str(out_dir),
+            "WYRD_REQUIRE_SPA": "1",
+        }
+        env.pop("WYRD_SPA_DIST_DIR", None)
+        env.pop("WYRD_SKIP_SPA_FRESHNESS_CHECK", None)
+
+        time.sleep(0.02)
+        (assets_dir / "index-11111111.js").write_text("console.log('v1');", encoding="utf-8")
+        (dist_dir / "index.html").write_text(
+            '<!doctype html><script type="module" src="/assets/index-11111111.js"></script>',
+            encoding="utf-8",
+        )
+
+        # 2a. Fresh build succeeds.
+        fresh = subprocess.run([str(build_bin)], env=env, capture_output=True, text=True)
+        assert fresh.returncode == 0, f"fresh build.rs failed: {fresh.stderr}"
+        v1_generated = (out_dir / "spa_assets.rs").read_text(encoding="utf-8")
+        assert "SPA_EMBEDDED: bool = true;" in v1_generated
+        assert "/assets/index-11111111.js" in v1_generated
+
+        # 2b. Regenerating mutated contracts.ts invalidates the bundle until rebuilt.
+        time.sleep(0.02)
+        assert gen_ts_types.write_if_changed(contracts_path, mutated_spa_text) is True
+        stale = subprocess.run([str(build_bin)], env=env, capture_output=True, text=True)
+        assert stale.returncode != 0, "expected stale build.rs failure after contracts.ts mutation"
+        assert "stale local SPA build" in stale.stderr, stale.stderr
+
+        # 2c. Rebuilding dist-spa restores freshness with new hashed asset and ETag.
+        time.sleep(0.02)
+        (assets_dir / "index-11111111.js").unlink()
+        (assets_dir / "index-22222222.js").write_text("console.log('v2');", encoding="utf-8")
+        (dist_dir / "index.html").write_text(
+            '<!doctype html><script type="module" src="/assets/index-22222222.js"></script>',
+            encoding="utf-8",
+        )
+        rebuilt = subprocess.run([str(build_bin)], env=env, capture_output=True, text=True)
+        assert rebuilt.returncode == 0, f"rebuilt build.rs failed: {rebuilt.stderr}"
+        v2_generated = (out_dir / "spa_assets.rs").read_text(encoding="utf-8")
+        assert "/assets/index-22222222.js" in v2_generated
+        assert v1_generated != v2_generated
+
+        # 2d. Unchanged regeneration of the mutated projection preserves SHA-256,
+        # exact nanosecond mtime, and build.rs freshness.
+        mtime_before = contracts_path.stat().st_mtime_ns
+        sha_before = hashlib.sha256(contracts_path.read_bytes()).hexdigest()
+        time.sleep(0.02)
+        assert gen_ts_types.write_if_changed(contracts_path, mutated_spa_text) is False
+        assert contracts_path.stat().st_mtime_ns == mtime_before
+        assert hashlib.sha256(contracts_path.read_bytes()).hexdigest() == sha_before
+        still_fresh = subprocess.run([str(build_bin)], env=env, capture_output=True, text=True)
+        assert still_fresh.returncode == 0, f"unchanged regen tripped freshness: {still_fresh.stderr}"
 
 
 def _run_all() -> None:

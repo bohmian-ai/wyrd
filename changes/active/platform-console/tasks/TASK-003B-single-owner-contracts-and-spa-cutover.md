@@ -1041,3 +1041,10 @@ Hand 004 the actual application, generated contracts, internal primitives, real-
 | Rust clippy | `WYRD_REQUIRE_SPA=1 mise exec -- cargo clippy --locked -p wyrd-server --lib --test integration -- -D warnings` (**PASS**, 0 warnings). |
 | Embedded SPA unit tests | `WYRD_REQUIRE_SPA=1 mise exec -- cargo nextest run --locked --no-capture -p wyrd-server --lib -E 'test(/http::spa::tests::/)'` — **PASS** (`5/5` executed, `0.067s`). |
 | Migrated Postgres — Experiment UI journey | `scripts/postgres/with-test-postgres.sh` + `mise run db:migrate:inner` + `mise exec -- cargo nextest run --locked --run-ignored all --no-capture -p wyrd-server --test integration -E 'test(=pg_experiment_ui_e2e::experiment_ui_journey)'` — **PASS** (`1/1` executed, `33.311s`). |
+
+### R5 Generated-ETag Assertion Closure (`FIND-003B-24`)
+
+**Base candidate:** `2e62b051c087eb00ff174afccaf29a6d6c0e5950` (`spike/platform-console`, following `changes/active/platform-console/review/task-003b-05/verdict.md`: 23/23 original findings closed, 1 replacement ETag gap `FIND-003B-24`).
+
+- Extended `scripts/test_gen_ts_types.py::test_mutated_browser_projection_typechecks_trips_build_rs_staleness_and_preserves_mtime` to parse and independently verify non-empty quoted `SPA_INDEX_ETAG` and entry-asset ETag across v1 -> v2 (both strictly change when HTML and JS bytes change, independent of filename) and v2 -> v3 (both remain identical after unchanged regeneration).
+- Verified via `mise run codegen:check` (**PASS** — `scripts/test_gen_ts_types.py` 9/9 passed, `brand/gen-theme.test.mjs` 7/7 passed), `mise run fmt:check` (**PASS**), and `git diff --check` (**PASS**).

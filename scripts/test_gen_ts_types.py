@@ -16,6 +16,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -509,12 +510,34 @@ def test_mutated_browser_projection_typechecks_trips_build_rs_staleness_and_pres
             encoding="utf-8",
         )
 
-        # 2a. Fresh build succeeds.
+        def _extract_etags(generated_rs: str, asset_url: str) -> tuple[str, str]:
+            index_match = re.search(
+                r'pub const SPA_INDEX_ETAG: &str = ("(?:\\.|[^"\\])*");',
+                generated_rs,
+            )
+            assert index_match is not None, f"missing SPA_INDEX_ETAG in:\n{generated_rs}"
+            index_etag = json.loads(index_match.group(1))
+            assert len(index_etag) > 2 and index_etag.startswith('"') and index_etag.endswith('"'), (
+                f"expected non-empty quoted SPA_INDEX_ETAG, got {index_etag!r}"
+            )
+            asset_match = re.search(
+                rf'\(\s*{re.escape(json.dumps(asset_url))},\s*"(?:\\.|[^"\\])*",\s*("(?:\\.|[^"\\])*"),\s*include_bytes!\(',
+                generated_rs,
+            )
+            assert asset_match is not None, f"missing asset entry for {asset_url} in:\n{generated_rs}"
+            asset_etag = json.loads(asset_match.group(1))
+            assert len(asset_etag) > 2 and asset_etag.startswith('"') and asset_etag.endswith('"'), (
+                f"expected non-empty quoted asset ETag for {asset_url}, got {asset_etag!r}"
+            )
+            return index_etag, asset_etag
+
+        # 2a. Fresh build succeeds with non-empty index & entry asset ETags.
         fresh = subprocess.run([str(build_bin)], env=env, capture_output=True, text=True)
         assert fresh.returncode == 0, f"fresh build.rs failed: {fresh.stderr}"
         v1_generated = (out_dir / "spa_assets.rs").read_text(encoding="utf-8")
         assert "SPA_EMBEDDED: bool = true;" in v1_generated
         assert "/assets/index-11111111.js" in v1_generated
+        v1_index_etag, v1_asset_etag = _extract_etags(v1_generated, "/assets/index-11111111.js")
 
         # 2b. Regenerating mutated contracts.ts invalidates the bundle until rebuilt.
         time.sleep(0.02)
@@ -523,7 +546,7 @@ def test_mutated_browser_projection_typechecks_trips_build_rs_staleness_and_pres
         assert stale.returncode != 0, "expected stale build.rs failure after contracts.ts mutation"
         assert "stale local SPA build" in stale.stderr, stale.stderr
 
-        # 2c. Rebuilding dist-spa restores freshness with new hashed asset and ETag.
+        # 2c. Rebuilding dist-spa restores freshness with new hashed asset and independently changed ETags.
         time.sleep(0.02)
         (assets_dir / "index-11111111.js").unlink()
         (assets_dir / "index-22222222.js").write_text("console.log('v2');", encoding="utf-8")
@@ -536,9 +559,16 @@ def test_mutated_browser_projection_typechecks_trips_build_rs_staleness_and_pres
         v2_generated = (out_dir / "spa_assets.rs").read_text(encoding="utf-8")
         assert "/assets/index-22222222.js" in v2_generated
         assert v1_generated != v2_generated
+        v2_index_etag, v2_asset_etag = _extract_etags(v2_generated, "/assets/index-22222222.js")
+        assert v1_index_etag != v2_index_etag, (
+            f"changed index.html bytes must change SPA_INDEX_ETAG: {v1_index_etag} == {v2_index_etag}"
+        )
+        assert v1_asset_etag != v2_asset_etag, (
+            f"changed entry JS bytes must change asset ETag: {v1_asset_etag} == {v2_asset_etag}"
+        )
 
         # 2d. Unchanged regeneration of the mutated projection preserves SHA-256,
-        # exact nanosecond mtime, and build.rs freshness.
+        # exact nanosecond mtime, build.rs freshness, and emitted ETags.
         mtime_before = contracts_path.stat().st_mtime_ns
         sha_before = hashlib.sha256(contracts_path.read_bytes()).hexdigest()
         time.sleep(0.02)
@@ -547,6 +577,14 @@ def test_mutated_browser_projection_typechecks_trips_build_rs_staleness_and_pres
         assert hashlib.sha256(contracts_path.read_bytes()).hexdigest() == sha_before
         still_fresh = subprocess.run([str(build_bin)], env=env, capture_output=True, text=True)
         assert still_fresh.returncode == 0, f"unchanged regen tripped freshness: {still_fresh.stderr}"
+        v3_generated = (out_dir / "spa_assets.rs").read_text(encoding="utf-8")
+        v3_index_etag, v3_asset_etag = _extract_etags(v3_generated, "/assets/index-22222222.js")
+        assert v3_index_etag == v2_index_etag, (
+            f"unchanged regen altered SPA_INDEX_ETAG: {v2_index_etag} != {v3_index_etag}"
+        )
+        assert v3_asset_etag == v2_asset_etag, (
+            f"unchanged regen altered asset ETag: {v2_asset_etag} != {v3_asset_etag}"
+        )
 
 
 def _run_all() -> None:

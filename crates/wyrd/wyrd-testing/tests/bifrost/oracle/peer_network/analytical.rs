@@ -1,5 +1,5 @@
 use wyrd_client::WyrdClient;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 
 use super::support::PeerJourneyError;

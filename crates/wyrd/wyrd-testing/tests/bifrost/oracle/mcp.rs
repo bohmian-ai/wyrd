@@ -12,7 +12,7 @@ use rmcp::model::{CallToolRequest, CallToolRequestParams, CallToolResult, Client
 use rmcp::service::PeerRequestOptions;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_testing::WyrdTestServer;
 
 use crate::peer_cluster::PeerCluster;

@@ -48,11 +48,7 @@ pub const OAUTH_CLIENT_ID: &str = "Iv1.wyrdtestclient";
 pub const OAUTH_CLIENT_SECRET: &str = "wyrd-test-oauth-client-secret";
 /// The mock App's webhook secret.
 pub const WEBHOOK_SECRET: &str = "wyrd-test-webhook-secret";
-/// The mock App's RSA private key, PKCS#1 like the keys GitHub issues.
-pub const APP_PRIVATE_KEY_PEM: &str = include_str!("github_test_app_key.pem");
-/// The public half of [`APP_PRIVATE_KEY_PEM`], which the mock verifies App
-/// JWTs with. It is not a signing key.
-pub const APP_PUBLIC_KEY_PEM: &str = include_str!("github_test_app_key.pub.pem");
+pub use wyrd_dev_fixtures::github::{APP_PRIVATE_KEY_PEM, APP_PUBLIC_KEY_PEM};
 /// Prefix of every user token the mock issues.
 pub const USER_TOKEN_PREFIX: &str = "gho_wyrdmock_";
 /// Prefix of every installation token the mock issues.

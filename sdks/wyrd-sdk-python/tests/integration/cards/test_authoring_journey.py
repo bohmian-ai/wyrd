@@ -420,10 +420,10 @@ def policy_published(cards: Cards, version: str) -> bool:
 
 
 def cites_policy(report: VerificationResult) -> bool:
-    """Whether ``report``'s passed policy verdict cites a line of the mounted policy."""
+    """Whether ``report``'s passed policy verdict cites the mounted policy page."""
     [policy] = [each for each in report.requirements if each["id"] == "sharing-policy-satisfied"]
     return policy["outcome"] == "passed" and any(
-        each["slot"].startswith("attachment_") and "lines" in (each.get("locator") or {})
+        each["slot"].startswith("attachment_") and (each.get("locator") or {}).get("page") == 1
         for each in policy.get("citations", [])
     )
 
@@ -477,9 +477,9 @@ def test_multi_component_service_verifies_each_subject(
         quoted = {"slot": "report", "locator": {"json_pointer": "/text"}, "quote": "Synthetic"}
         assert quoted in citations, citations
         assert any(
-            each["slot"].startswith("attachment_") and "lines" in (each.get("locator") or {})
+            each["slot"].startswith("attachment_") and (each.get("locator") or {}).get("page") == 1
             for each in citations
-        ), "the judge cites the policy line it read"
+        ), "the judge cites the policy page it read"
 
         prohibited = permitted() | {
             "report": {"text": "Synthetic report. Bank identifier: BANK-ACCOUNT-DEMO-001."}

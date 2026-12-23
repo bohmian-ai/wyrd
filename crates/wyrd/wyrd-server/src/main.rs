@@ -7,7 +7,7 @@ use secrecy::{ExposeSecret, SecretString};
 use wyrd_client::config::ClientConfig;
 use wyrd_client::transport::HttpConfig;
 use wyrd_client::{Platform, WyrdClient};
-use wyrd_server::components::platform::provisioning::LocalAdmin;
+use wyrd_server_platform::platform::provisioning::LocalAdmin;
 use wyrd_spec::auth::{
     CreateTenantRequest, RegisterPlatformAdminRequest, SecretBearer, TenantHumanAdmin,
 };
@@ -20,8 +20,8 @@ use wyrd_server::app::{BootExit, run};
 use wyrd_server::boot::init::{
     InitError, initialize_platform_root, issue_platform_root_credential,
 };
-use wyrd_server::config::ServeMode;
-use wyrd_server::verification::hosted::worker;
+use wyrd_server_foundation::ServeMode;
+use wyrd_server_verification::hosted::worker;
 use wyrd_sql::dsn::ResolvedDsns;
 use wyrd_sql::pool::build_pool;
 use wyrd_sql::{MIGRATION_LEASE_WAIT, PoolConfig, SqlError, WyrdPostgres};

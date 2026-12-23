@@ -1087,7 +1087,7 @@ impl Debug for VortexTopKScanExec {
 }
 
 impl DisplayAs for VortexTopKScanExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "VortexTopKScanExec: skip={}, fetch={}, sort=[{}], skip_phase2={}",
@@ -1095,7 +1095,8 @@ impl DisplayAs for VortexTopKScanExec {
             self.spec.fetch,
             self.spec.sort_exprs,
             self.spec.direct_emit_map.is_some()
-        )
+        )?;
+        self.spec.phase1_source.fmt_extra(t, f)
     }
 }
 

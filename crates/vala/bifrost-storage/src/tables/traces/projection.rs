@@ -22,22 +22,22 @@ use wyrd_tonic::otlp::resource::v1::Resource;
 use wyrd_tonic::otlp::trace::v1::span::Event;
 use wyrd_tonic::otlp::trace::v1::{ResourceSpans, Span};
 
-use super::input::{EventInput, LinkInput, SpanInput, TraceInput};
 use super::spans::{SPAN_EVENT_ELEMENT, SPAN_FIELDS, SPAN_LINK_ELEMENT};
 use crate::otlp_contract::IngestOutcome;
 use crate::tables::TableError;
 use crate::tables::fields::canonical_arrow_fields;
 use crate::tables::signal::{
-    Attributes, Context, ExceptionPromotions, OutputBudget, RecordCorrelation, ResourceEnvelope,
-    ResourcePromotionColumns, RowEnvelopes, ScopeEnvelope, ValueRef, VariantFailure,
-    append_attributes, bool_column, checked_i64, distinct_keys, fixed_binary_column,
-    fixed_binary_opt_column, fixed_row_bytes, i32_column, i32_opt_column, i64_column,
-    i64_opt_column, internal, last_attribute, last_string_attribute, list_column, nested_fields,
-    otlp_instant_column, projected_signal_schema, promoted_int, refuse_forged, span_id_bytes,
-    stored_attributes, struct_column, trace_id_bytes, u32_as_i64_column, utf8_column,
-    utf8_opt_column,
+    Context, ExceptionPromotions, OutputBudget, RecordCorrelation, ResourceEnvelope,
+    ResourcePromotionColumns, RowEnvelopes, ScopeEnvelope, VariantFailure, append_attributes,
+    bool_column, checked_i64, distinct_keys, fixed_binary_column, fixed_binary_opt_column,
+    fixed_row_bytes, i32_column, i32_opt_column, i64_column, i64_opt_column, internal,
+    last_attribute, last_string_attribute, list_column, nested_fields, otlp_instant_column,
+    projected_signal_schema, promoted_int, refuse_forged, span_id_bytes, stored_attributes,
+    struct_column, trace_id_bytes, u32_as_i64_column, utf8_column, utf8_opt_column,
 };
 use wyrd_spec::ids::CardUid;
+use wyrd_tonic::otlp::input::{Attributes, ValueRef};
+use wyrd_tonic::otlp::traces_input::{EventInput, LinkInput, SpanInput, TraceInput};
 
 /// Largest accepted span or event name, in bytes.
 const MAX_NAME_BYTES: usize = 256;

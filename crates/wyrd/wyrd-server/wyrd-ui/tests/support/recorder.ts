@@ -103,10 +103,14 @@ export class SpaRequestRecorder {
   readonly #requests: RecordedRequest[] = [];
   readonly #inFlight = new Set<Request>();
   readonly #byRequest = new Map<Request, RecordedRequest>();
+  readonly #docSeqByRequest = new Map<Request, number>();
   readonly #onRequest: (request: Request) => void;
   readonly #onResponse: (response: Response) => void;
   readonly #onFinished: (request: Request) => void;
   readonly #onFailed: (request: Request) => void;
+  readonly #onDocumentLoad: () => void;
+  readonly #onPageLoad: () => void;
+  #documentSeq = 0;
   #nextId = 1;
 
   constructor(
@@ -127,6 +131,9 @@ export class SpaRequestRecorder {
       if (!this.filter(request.method(), sanitized, category)) return;
       const now = Date.now();
       this.#lastActivityAt = now;
+      if (resourceType === 'document' && request.isNavigationRequest()) {
+        this.#documentSeq += 1;
+      }
       const entry: RecordedRequest = {
         id: this.#nextId++,
         method: request.method(),
@@ -142,6 +149,7 @@ export class SpaRequestRecorder {
       };
       this.#requests.push(entry);
       this.#byRequest.set(request, entry);
+      this.#docSeqByRequest.set(request, this.#documentSeq);
       this.#inFlight.add(request);
     };
 
@@ -176,10 +184,39 @@ export class SpaRequestRecorder {
       this.#inFlight.delete(request);
     };
 
+    this.#onDocumentLoad = () => {
+      // Full-document loads/reloads discard abandoned fetches from the previous
+      // document without always firing `requestfailed`; keep every request from
+      // the current document in flight.
+      for (const req of [...this.#inFlight]) {
+        const docSeq = this.#docSeqByRequest.get(req);
+        if (docSeq !== undefined && docSeq < this.#documentSeq) {
+          this.#inFlight.delete(req);
+        }
+      }
+      this.#lastActivityAt = Date.now();
+    };
+
+    this.#onPageLoad = () => {
+      // Chromium can drop or fulfill a cached font request across `location.replace`
+      // without firing `requestfinished`/`requestfailed`; once `load` completes,
+      // clear any orphaned `font` entry with no response while keeping all
+      // `fetch`/`xhr`/`script`/`document` requests strictly tracked.
+      for (const req of [...this.#inFlight]) {
+        const entry = this.#byRequest.get(req);
+        if (entry && entry.resourceType === 'font' && entry.status === null) {
+          this.#inFlight.delete(req);
+        }
+      }
+      this.#lastActivityAt = Date.now();
+    };
+
     page.on('request', this.#onRequest);
     page.on('response', this.#onResponse);
     page.on('requestfinished', this.#onFinished);
     page.on('requestfailed', this.#onFailed);
+    page.on('domcontentloaded', this.#onDocumentLoad);
+    page.on('load', this.#onPageLoad);
   }
 
   /** Clear recorded entries and restart elapsed timing for a fresh interaction. */
@@ -193,6 +230,7 @@ export class SpaRequestRecorder {
     this.#requests.length = 0;
     this.#inFlight.clear();
     this.#byRequest.clear();
+    this.#docSeqByRequest.clear();
   }
 
   /** Record the moment useful rendered content first appears. */
@@ -219,7 +257,13 @@ export class SpaRequestRecorder {
       }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    throw new Error(`SpaRequestRecorder did not settle within ${timeoutMs}ms (${this.#inFlight.size} in flight)`);
+    const stuck = [...this.#inFlight].map((req) => {
+      const entry = this.#byRequest.get(req);
+      return entry ? `${entry.method} ${entry.path} (${entry.resourceType}, status=${entry.status})` : req.url();
+    });
+    throw new Error(
+      `SpaRequestRecorder did not settle within ${timeoutMs}ms (${this.#inFlight.size} in flight: ${stuck.join(', ')})`,
+    );
   }
 
   /** Snapshot all recorded requests in start order. */
@@ -282,6 +326,8 @@ export class SpaRequestRecorder {
     this.page.off('response', this.#onResponse);
     this.page.off('requestfinished', this.#onFinished);
     this.page.off('requestfailed', this.#onFailed);
+    this.page.off('domcontentloaded', this.#onDocumentLoad);
+    this.page.off('load', this.#onPageLoad);
   }
 }
 

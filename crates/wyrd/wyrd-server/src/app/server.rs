@@ -25,14 +25,17 @@ use crate::app::tls::{PublicServices, load_public_tls, serve_tls};
 use crate::boot::{
     ServerBootError, check_card_recovery_pool, spawn_maintenance_scheduler, spawn_storage_sweeper,
 };
-use crate::components::cards::reconciler;
 use crate::components::health::readiness_loop;
-use crate::config::{BifrostRoles, BifrostRuntimeRole, ServeMode, WyrdServerConfig};
+use crate::config::WyrdServerConfig;
 use crate::grpc::{
     GrpcRouterConfig, build_app_grpc_routes, build_peer_grpc, drive_health_status, grpc_server,
     publish_initial_health, serve_grpc_with_listener, serve_peer_grpc_with_listener,
 };
-use crate::state::{AppState, BifrostShutdownReport};
+use crate::state::AppState;
+use wyrd_server_bifrost::BifrostShutdownReport;
+use wyrd_server_bifrost::config::{BifrostRoles, BifrostRuntimeRole};
+use wyrd_server_foundation::ServeMode;
+use wyrd_server_registry::cards::reconciler;
 
 type BoxWorker = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -104,7 +107,7 @@ pub struct WyrdServer {
     /// metrics listener starts.
     metrics: Option<MetricsBackend>,
     extra_workers: Vec<(&'static str, BoxWorker)>,
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     shutdown_probe: Option<ShutdownTestProbe>,
 }
 
@@ -170,7 +173,7 @@ impl WyrdServer {
             reporter,
             metrics,
             extra_workers: Vec::new(),
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             shutdown_probe: None,
         })
     }
@@ -191,7 +194,7 @@ impl WyrdServer {
 
     /// Wrap the composed HTTP router with a test-only transformation (such as
     /// an inbound request delay and cancellation observer).
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn wrap_http_for_test(mut self, wrap: impl FnOnce(Router) -> Router) -> Self {
         self.http_router = wrap(self.http_router);
@@ -212,8 +215,8 @@ impl WyrdServer {
         // (generic over S, so Router<()> is accepted), then finalize to Router<()>
         // with the auth middleware state so it can be merged into http_router.
         let with_auth = extra.layer(axum::middleware::from_fn_with_state(
-            self.state.clone(),
-            crate::http::middleware::authenticate::require_authenticated,
+            self.state.auth.clone(),
+            wyrd_server_http::middleware::authenticate::require_authenticated,
         ));
         let protected = crate::http::router::apply_protected_edge(with_auth, &self.state);
         self.http_router = self.http_router.merge(protected);
@@ -246,7 +249,7 @@ impl WyrdServer {
     }
 
     /// Installs the test-only production shutdown probe.
-    #[cfg(all(feature = "test-support", test))]
+    #[cfg(test)]
     #[must_use]
     fn with_shutdown_probe(mut self, probe: ShutdownTestProbe) -> Self {
         self.shutdown_probe = Some(probe);
@@ -403,7 +406,7 @@ impl WyrdServer {
             reporter: self.reporter,
             metrics: self.metrics,
             extra_workers: self.extra_workers,
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             shutdown_probe: self.shutdown_probe,
             http_listener,
             grpc_listener,
@@ -453,12 +456,12 @@ pub struct BoundServer {
     http_addr: Option<SocketAddr>,
     grpc_addr: Option<SocketAddr>,
     metrics_addr: Option<SocketAddr>,
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     shutdown_probe: Option<ShutdownTestProbe>,
 }
 
 /// Test-only shutdown boundaries exercised through [`BoundServer::run`].
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShutdownTestPhase {
     Readiness,
@@ -469,14 +472,14 @@ enum ShutdownTestPhase {
 }
 
 /// Test-only recorder and deterministic stall injected into the production owner.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 struct ShutdownTestProbe {
     stall: ShutdownTestPhase,
     calls: Arc<std::sync::Mutex<Vec<(ShutdownTestPhase, tokio::time::Instant)>>>,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl ShutdownTestProbe {
     /// Creates a probe that stalls exactly one production shutdown phase.
     #[cfg(test)]
@@ -712,8 +715,8 @@ impl BoundServer {
         if self.state.github.is_some() && self.config.role.runs_queued() {
             set.spawn(worker_task(
                 TaskId::Worker("github_report_recovery"),
-                crate::components::github::delivery::GithubDeliveries::recover(
-                    self.state.clone(),
+                wyrd_server_verification::GithubDeliveries::recover(
+                    self.state.verification_state().clone(),
                     shutdown.clone(),
                 ),
             ));
@@ -722,7 +725,8 @@ impl BoundServer {
             set.spawn(worker_task(
                 TaskId::Worker("github_delivery_recovery"),
                 async move {
-                    crate::components::github::service::GithubConnections::new(&state)
+                    state
+                        .github_connections()
                         .run_delivery_recovery(shutdown)
                         .await;
                 },
@@ -736,8 +740,8 @@ impl BoundServer {
         {
             set.spawn(worker_task(
                 TaskId::Worker("storage_reconciler"),
-                crate::components::storage::reconciler::StorageReconciler::new(
-                    self.state.clone(),
+                wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+                    self.state.registry().clone(),
                     operator.clone(),
                 )
                 .run(shutdown.clone()),
@@ -758,7 +762,7 @@ impl BoundServer {
             ));
             set.spawn(worker_task(
                 TaskId::Worker("card_reconciler"),
-                reconciler::run(self.state.clone(), operator, shutdown.clone()),
+                reconciler::run(self.state.registry().clone(), operator, shutdown.clone()),
             ));
         }
 
@@ -866,7 +870,7 @@ impl BoundServer {
 
         let drain = Duration::from_millis(self.config.shutdown.drain_ms);
         let bifrost = Arc::clone(&self.state.bifrost);
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         let shutdown_probe = self.shutdown_probe.clone();
         let terminal = classify_first_exit_with_shutdown(&mut set, &shutdown).await;
         let deadline = tokio::time::Instant::now() + drain;
@@ -876,10 +880,10 @@ impl BoundServer {
             deadline,
             || {
                 let bifrost = Arc::clone(&bifrost);
-                #[cfg(feature = "test-support")]
+                #[cfg(any(test, feature = "test-support"))]
                 let shutdown_probe = shutdown_probe.clone();
                 async move {
-                    #[cfg(feature = "test-support")]
+                    #[cfg(any(test, feature = "test-support"))]
                     if let Some(probe) = shutdown_probe {
                         probe.enter(ShutdownTestPhase::Readiness, deadline).await;
                     }
@@ -887,10 +891,10 @@ impl BoundServer {
                 }
             },
             || {
-                #[cfg(feature = "test-support")]
+                #[cfg(any(test, feature = "test-support"))]
                 let shutdown_probe = shutdown_probe.clone();
                 async move {
-                    #[cfg(feature = "test-support")]
+                    #[cfg(any(test, feature = "test-support"))]
                     if let Some(probe) = shutdown_probe {
                         probe.enter(ShutdownTestPhase::Transport, deadline).await;
                         return true;
@@ -952,7 +956,7 @@ impl BoundServer {
                 "Scribe outbox did not drain before the shutdown deadline"
             );
         }
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if shutdown_deadline_active(deadline)
             && let Some(probe) = &self.shutdown_probe
         {
@@ -965,7 +969,7 @@ impl BoundServer {
             )
             .await;
         }
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if shutdown_deadline_active(deadline)
             && let Some(probe) = &self.shutdown_probe
         {
@@ -978,7 +982,7 @@ impl BoundServer {
             )
             .await;
         }
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if shutdown_deadline_active(deadline)
             && let Some(probe) = &self.shutdown_probe
         {
@@ -1065,9 +1069,9 @@ mod pg_tests {
     use wyrd_storage::{LocalSigner, StorageHandle};
 
     use super::*;
-    use crate::components::auth::ServerAuth;
     use crate::config::WyrdServerConfig;
-    use crate::postgres::ServerPostgres;
+    use wyrd_server_auth::ServerAuth;
+    use wyrd_server_foundation::ServerPostgres;
 
     fn test_state_with_auth() -> AppState {
         let app_pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
@@ -1096,19 +1100,18 @@ mod pg_tests {
             WyrdAuthVerifySettings::default(),
         ));
         let storage = Arc::new(StorageHandle::new(signer));
-        let bifrost = crate::state::Bifrost::test_shell(Arc::clone(&verifier));
-        AppState::from_owners_for_test(crate::state::AppStateInner {
-            auth: ServerAuth {
-                issuing_key: Some(issuing_key),
-                token_verifier: Some(verifier),
-                ..ServerAuth::default()
-            },
-            ..crate::test_support::shell_owners(postgres, storage, bifrost)
-        })
+        let bifrost = wyrd_server_bifrost::Bifrost::test_shell(Arc::clone(&verifier));
+        let mut owners = crate::test_support::shell_owners(postgres, storage, bifrost);
+        *owners.auth.auth_mut_for_test() = ServerAuth {
+            issuing_key: Some(issuing_key),
+            token_verifier: Some(verifier),
+            ..ServerAuth::default()
+        };
+        AppState::from_owners_for_test(owners)
     }
 
     /// Proves every production shutdown phase shares one deadline and later phases are skipped.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     #[tokio::test(start_paused = true)]
     async fn bound_server_run_uses_one_deadline_for_each_stalled_phase() {
         let phases = [
@@ -1128,7 +1131,7 @@ mod pg_tests {
             // shutdown is ever reached. `direct` runs no Forge role and reaches
             // the identical readiness, transport, Oracle, and Scribe shutdown
             // phases.
-            config.role = crate::config::ServerTarget::Direct;
+            config.role = wyrd_server_foundation::ServerTarget::Direct;
             let probe = ShutdownTestProbe::new(stall);
             let server = WyrdServer::new(config, test_state_with_auth())
                 .expect("test server builds")

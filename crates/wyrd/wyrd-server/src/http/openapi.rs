@@ -52,7 +52,7 @@ impl Modify for SecurityAddon {
         components.add_security_scheme(
             PLATFORM_BROWSER_SESSION_SCHEME,
             SecurityScheme::ApiKey(ApiKey::Cookie(ApiKeyValue::with_description(
-                crate::components::platform::console::PLATFORM_SESSION_COOKIE,
+                wyrd_server_auth::cookies::PLATFORM_SESSION_COOKIE,
                 "Opaque platform console session, scoped to `/platform`. Only the                  platform console's own session operations read it; tenant routes never                  accept it, and a tenant session cookie never satisfies it.",
             ))),
         );

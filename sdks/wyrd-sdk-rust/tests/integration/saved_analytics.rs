@@ -238,7 +238,8 @@ async fn engineer_saves_shares_and_runs_a_dashboard() {
     };
     let unsaved = teammate
         .execute_dashboard_definition(&ExecuteDashboardDefinitionRequest {
-            definition,
+            definition: Some(definition),
+            preset: None,
             batches: Vec::new(),
             selections: ExecutionSelections::default(),
             family: false,

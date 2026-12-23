@@ -537,7 +537,10 @@ def test_profiled_sql_reports_and_reopens_its_own_execution(
     assert profile is not None
     assert profile["outcome"] == "success"
     assert profile["coverage"]["metrics"] == "complete"
-    assert any(node["operator"] == "AggregateExec" for node in profile["nodes"])
+    assert any(
+        node["operator"] in {"AggregateExec", "VortexAggregateExec", "FusedDictGroupExec"}
+        for node in profile["nodes"]
+    )
     assert "secret_bind_value" not in json.dumps(profile)
     assert reopened(bifrost, profile["request_id"]) == profile
 

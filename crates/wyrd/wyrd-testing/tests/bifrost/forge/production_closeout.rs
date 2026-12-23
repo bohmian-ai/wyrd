@@ -26,7 +26,7 @@ use rand::{RngCore, SeedableRng, rngs::StdRng};
 use uuid::Uuid;
 use vala_sql::row_types::forge_tasks::{ForgeTaskStrategy, evidence_from_json};
 use wyrd_client::WyrdClient;
-use wyrd_server::config::BifrostRuntimeRole;
+use wyrd_server_bifrost::config::BifrostRuntimeRole;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
     NodeId, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,

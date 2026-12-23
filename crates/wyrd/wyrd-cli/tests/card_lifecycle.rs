@@ -781,7 +781,7 @@ mod pg_tests {
     use wyrd_client::cards::CardSelector;
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::{HttpTransport, ResolvedCredential};
-    use wyrd_server::components::storage::inventory::{ObjectOrigin, ObjectState};
+    use wyrd_server_registry::storage::inventory::{ObjectOrigin, ObjectState};
     use wyrd_testing::Bootstrap;
     use wyrd_testing::principal::within_propagation;
 
@@ -1581,10 +1581,12 @@ mod pg_tests {
         };
         server.state().bifrost.scribe_outbox().stage(
             server.data_tenant_id(),
-            wyrd_server::scribe_outbox::ScribeWrite::from(wyrd_runtime::objects::StagedObject {
-                fact,
-                acked: acked_tx,
-            }),
+            wyrd_server_outbox::scribe_outbox::ScribeWrite::from(
+                wyrd_runtime::objects::StagedObject {
+                    fact,
+                    acked: acked_tx,
+                },
+            ),
         );
         acked_rx.await.expect("the escaping object records");
         let unsafe_path = run_cli_async_with_token!(

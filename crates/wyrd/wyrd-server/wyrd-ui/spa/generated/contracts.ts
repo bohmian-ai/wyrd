@@ -15,6 +15,16 @@ export type JsonValue =
 export type AbsoluteUrl = string;
 
 /**
+ * Durable identity of one optional local access group.
+ */
+export type AccessGroupId = string;
+
+/**
+ * Definition access one grant confers.
+ */
+export type AccessLevel = "read" | "edit" | "manage";
+
+/**
  * How a User account authenticates.
  *
  * Read from the account's stored credential and linked identity, never
@@ -190,10 +200,232 @@ export interface AgentSpec {
 }
 
 /**
+ * One asset revision with its definition.
+ */
+export interface AnalyticsAsset {
+  /**
+   * The definition of this revision.
+   */
+  readonly definition: AnalyticsDefinition;
+  /**
+   * Description of this revision.
+   */
+  readonly description?: string | null;
+  /**
+   * The revision this definition belongs to.
+   */
+  readonly revision: number;
+  /**
+   * When this revision was saved.
+   */
+  readonly revision_created_at: string;
+  /**
+   * Account that saved this revision.
+   */
+  readonly revision_created_by: PrincipalId;
+  /**
+   * The asset, as of its current revision.
+   */
+  readonly summary: AnalyticsAssetSummary;
+  /**
+   * Title of this revision.
+   */
+  readonly title: string;
+}
+
+/**
  * Durable identity of one saved analytics asset: a saved query, chart,
  * or dashboard. Revisions share it; a copy gets a new one.
  */
 export type AnalyticsAssetId = string;
+
+/**
+ * Which of the three asset forms one asset is.
+ */
+export type AnalyticsAssetKind = "query" | "chart" | "dashboard";
+
+/**
+ * One page of assets the caller may read, most recently saved first.
+ *
+ * A page examines at most [`LIST_PAGE_SIZE`] assets and returns the
+ * readable ones among them, so a page may hold fewer, even none, while
+ * `next_cursor` is present.
+ */
+export interface AnalyticsAssetList {
+  /**
+   * Readable assets.
+   */
+  readonly assets: readonly AnalyticsAssetSummary[];
+  /**
+   * Pass as `after` for the next page; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * One saved query or chart at its current revision with the query it runs,
+ * as an editor reopens it.
+ *
+ * A query runs its own definition and a chart its inline query. A chart
+ * that pins a saved query revision runs that exact revision, read and
+ * authorized for the caller in the same request.
+ */
+export interface AnalyticsAssetQuery {
+  /**
+   * The query or chart at its current revision.
+   */
+  readonly asset: AnalyticsAsset;
+  /**
+   * The query the asset runs.
+   */
+  readonly query: QueryDefinition;
+}
+
+/**
+ * One asset without its definition.
+ */
+export interface AnalyticsAssetSummary {
+  /**
+   * The caller's current access.
+   */
+  readonly access: AssetAccess;
+  /**
+   * When the asset was archived; archived assets accept no new placements.
+   */
+  readonly archived_at?: string | null;
+  /**
+   * Service family association, if any.
+   */
+  readonly association?: AnalyticsAssociation | null;
+  /**
+   * When the asset was created.
+   */
+  readonly created_at: string;
+  /**
+   * Account that created the asset; history, not ownership.
+   */
+  readonly created_by: PrincipalId;
+  /**
+   * Current description.
+   */
+  readonly description?: string | null;
+  /**
+   * Asset identity.
+   */
+  readonly id: AnalyticsAssetId;
+  /**
+   * Asset kind.
+   */
+  readonly kind: AnalyticsAssetKind;
+  /**
+   * Account that currently maintains a library asset.
+   */
+  readonly maintainer: PrincipalId;
+  /**
+   * Provenance, if copied.
+   */
+  readonly provenance?: AssetProvenance | null;
+  /**
+   * Current revision.
+   */
+  readonly revision: number;
+  /**
+   * Current title.
+   */
+  readonly title: string;
+  /**
+   * When the current revision was saved.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * The Service family an asset is associated with.
+ *
+ * Definition access and editing of an associated asset follow that Service
+ * family's Card authority; association grants no telemetry access.
+ */
+export type AnalyticsAssociation = AnalyticsAssociationServiceFamily;
+
+/**
+ * Every version of one Service Card family.
+ */
+export interface AnalyticsAssociationServiceFamily {
+  readonly service_family: AnalyticsAssociationServiceFamilyServiceFamily;
+}
+
+export interface AnalyticsAssociationServiceFamilyServiceFamily {
+  /**
+   * Service family name.
+   */
+  readonly name: CardName;
+}
+
+/**
+ * One asset's definition, tagged by its kind.
+ */
+export type AnalyticsDefinition = AnalyticsDefinitionQuery | AnalyticsDefinitionChart | AnalyticsDefinitionDashboard;
+
+/**
+ * A saved chart.
+ */
+export interface AnalyticsDefinitionChart {
+  readonly kind: "chart";
+  readonly spec: ChartDefinition;
+}
+
+/**
+ * A dashboard.
+ */
+export interface AnalyticsDefinitionDashboard {
+  readonly kind: "dashboard";
+  readonly spec: DashboardDefinition;
+}
+
+/**
+ * A saved query.
+ */
+export interface AnalyticsDefinitionQuery {
+  readonly kind: "query";
+  readonly spec: QueryDefinition;
+}
+
+/**
+ * One chart or query execution.
+ */
+export interface AnalyticsExecution {
+  /**
+   * Bucket bound for the range.
+   */
+  readonly bucket: string;
+  /**
+   * Chart drawn, when the target was a chart.
+   */
+  readonly chart?: ChartDefinition | null;
+  /**
+   * What ran, when binding succeeded.
+   */
+  readonly executed?: ExecutedQuery | null;
+  /**
+   * Outcome.
+   */
+  readonly outcome: ExecutionOutcome;
+  /**
+   * Range resolved for this execution.
+   */
+  readonly range: ResolvedRange;
+}
+
+/**
+ * The dashboard the caller selected for Home in this tenant.
+ */
+export interface AnalyticsHome {
+  /**
+   * The selected dashboard at its current revision with its definition;
+   * `null` when Home shows its built-in starters.
+   */
+  readonly dashboard?: AnalyticsAsset | null;
+}
 
 /**
  * One finding anchor and the retained source that holds it.
@@ -293,6 +525,11 @@ export type AnnotationValue = string;
 export type ApiVersion = string;
 
 /**
+ * A person's decision on one pending approval.
+ */
+export type ApprovalDecision = "approved" | "rejected";
+
+/**
  * Server-issued identity of one approval occurrence.
  *
  * Derived from the execution and the approval step's logical
@@ -346,6 +583,36 @@ export interface ApprovalOccurrenceState {
    * The approval step.
    */
   readonly step_id: TaskId;
+}
+
+/**
+ * The decision receipt of one approval occurrence, and an approval step's
+ * output.
+ *
+ * Returned only once the decision is durably accepted. `actor_id` and
+ * `decided_at` are absent while pending and for an expired occurrence.
+ */
+export interface ApprovalReceipt {
+  /**
+   * The principal who decided.
+   */
+  readonly actor_id: PrincipalId | null;
+  /**
+   * The occurrence decided.
+   */
+  readonly approval_id: ApprovalId;
+  /**
+   * When the decision was accepted.
+   */
+  readonly decided_at: string | null;
+  /**
+   * The decider's stated reason.
+   */
+  readonly reason: string | null;
+  /**
+   * `approved` or `rejected` once decided.
+   */
+  readonly status: ApprovalStatus;
 }
 
 /**
@@ -430,6 +697,171 @@ export interface ArtifactSpec {
 }
 
 /**
+ * What the caller may do with one asset, under current authority.
+ */
+export interface AssetAccess {
+  /**
+   * May save new revisions and archive.
+   */
+  readonly edit: boolean;
+  /**
+   * May grant and revoke access and reassign maintenance.
+   */
+  readonly manage: boolean;
+  /**
+   * May read the definition.
+   */
+  readonly read: boolean;
+}
+
+/**
+ * One explicit grant on one asset: an ordinary role binding at its scope.
+ */
+export interface AssetAccessGrant {
+  /**
+   * Underlying role binding.
+   */
+  readonly binding_id: RoleBindingId;
+  /**
+   * Level granted.
+   */
+  readonly level: AccessLevel;
+  /**
+   * Account or group granted.
+   */
+  readonly subject: BindingSubject;
+}
+
+/**
+ * Who may use one asset's definition: its maintainer, association and one
+ * page of at most [`LIST_PAGE_SIZE`] explicit grants in grant order.
+ *
+ * A grant or revoke answers the first page as it stands after the change.
+ */
+export interface AssetAccessList {
+  /**
+   * Service family whose authority governs an associated asset.
+   */
+  readonly association?: AnalyticsAssociation | null;
+  /**
+   * This page of explicit grants, oldest first.
+   */
+  readonly grants: readonly AssetAccessGrant[];
+  /**
+   * Maintainer of a library asset.
+   */
+  readonly maintainer: PrincipalId;
+  /**
+   * Pass as `after` for the next page of grants; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * Which page of one asset's revisions or references to read.
+ *
+ * A cursor continues only the collection and asset that returned it, and
+ * grants nothing: every page is authorized again.
+ */
+export interface AssetPageQuery {
+  /**
+   * The previous page's `next_cursor`; the first page when absent.
+   */
+  readonly after?: string | null;
+}
+
+/**
+ * Where an asset's definition came from.
+ */
+export type AssetProvenance = AssetProvenanceCopy | AssetProvenanceDeclaration;
+
+/**
+ * Copied from one exact revision of another asset.
+ */
+export interface AssetProvenanceCopy {
+  readonly copy: AssetRevisionRef;
+}
+
+/**
+ * Copied from one chart declared in one exact Service Card version.
+ */
+export interface AssetProvenanceDeclaration {
+  readonly declaration: AssetProvenanceDeclarationDeclaration;
+}
+
+export interface AssetProvenanceDeclarationDeclaration {
+  /**
+   * Exact declaring Service.
+   */
+  readonly card: CardRef;
+  /**
+   * Declared chart name.
+   */
+  readonly chart: string;
+}
+
+/**
+ * One current revision of an asset that references the requested asset.
+ */
+export interface AssetReference {
+  /**
+   * The referencing asset's current revision.
+   */
+  readonly from: AssetRevisionRef;
+  /**
+   * Its kind.
+   */
+  readonly kind: AnalyticsAssetKind;
+  /**
+   * The pinned revision it references.
+   */
+  readonly pinned: AssetRevisionRef;
+  /**
+   * Its title.
+   */
+  readonly title: string;
+}
+
+/**
+ * One page of at most [`COLLECTION_PAGE_SIZE`] readable references to the
+ * requested asset from current revisions, by referencing asset id and
+ * pinned revision.
+ *
+ * Only readable references fill a page, so unreadable ones never shorten
+ * it.
+ */
+export interface AssetReferenceList {
+  /**
+   * References, over the whole collection and whatever the page, in
+   * assets the caller cannot read; one per pinned revision.
+   */
+  readonly hidden: number;
+  /**
+   * Pass as `after` for the next page; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Visible references on this page.
+   */
+  readonly references: readonly AssetReference[];
+}
+
+/**
+ * One page of at most [`COLLECTION_PAGE_SIZE`] of an asset's revisions,
+ * newest first.
+ */
+export interface AssetRevisionList {
+  /**
+   * Pass as `after` for the next page; absent on the last page.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Revisions.
+   */
+  readonly revisions: readonly AssetRevisionSummary[];
+}
+
+/**
  * One exact immutable revision of one asset.
  */
 export interface AssetRevisionRef {
@@ -441,6 +873,28 @@ export interface AssetRevisionRef {
    * Revision number, starting at 1.
    */
   readonly revision: number;
+}
+
+/**
+ * One revision without its definition.
+ */
+export interface AssetRevisionSummary {
+  /**
+   * When it was saved.
+   */
+  readonly created_at: string;
+  /**
+   * Account that saved it.
+   */
+  readonly created_by: PrincipalId;
+  /**
+   * Revision number.
+   */
+  readonly revision: number;
+  /**
+   * Title of the revision.
+   */
+  readonly title: string;
 }
 
 /**
@@ -496,6 +950,176 @@ export interface AuditSpec {
 }
 
 /**
+ * Public synchronous Oracle query request.
+ *
+ * Every query reads the same sources: its pinned published cut plus
+ * best-effort live rows from selected online Scribes. There is no caller
+ * source, freshness, or class selector, and unknown fields are rejected so a
+ * client that still sends one learns the contract changed instead of silently
+ * receiving different semantics.
+ */
+export interface BifrostQueryRequest {
+  /**
+   * Optional caller deadline in milliseconds, valid in `1..=u32::MAX`.
+   *
+   * The field is a wide signed integer so ordinary below- and above-range
+   * values deserialize and reach request validation, which owns the one
+   * closed range every client surface shares.
+   */
+  readonly deadline_ms?: number | null;
+  /**
+   * Ordered bind values for the `$1..$n` placeholders in `sql`.
+   *
+   * Omitted on the wire when empty, so a request without placeholders keeps
+   * its original shape.
+   */
+  readonly params?: readonly QueryParam[];
+  /**
+   * Whether Oracle snapshots this execution's operator graph and metrics
+   * into the terminal's [`QueryTerminalFrame::profile`] and retains it as
+   * query history.
+   *
+   * Off unless requested; omitted on the wire when false, so a request
+   * that does not profile keeps its original shape.
+   */
+  readonly profile?: boolean;
+  /**
+   * Most rows the result may hold, valid in `1..=u32::MAX`.
+   *
+   * Oracle places it as the outermost `LIMIT` of the statement's plan
+   * before optimization, so the server never produces more rows than
+   * this, ordering is kept, and a smaller authored `LIMIT` stays smaller.
+   * The executed plan, and so a requested profile, shows the limit. It is
+   * the caller's chosen bound, not a truncation signal: a result of
+   * exactly this many rows may have had more. An `EXPLAIN` applies it to
+   * the explained statement. Omitted on the wire when unset, so a request
+   * without one keeps its original shape and semantics.
+   */
+  readonly row_limit?: number | null;
+  /**
+   * One SELECT statement, or one `EXPLAIN [ANALYZE]` of it.
+   */
+  readonly sql: string;
+}
+
+/**
+ * Per-table describe response — the lightweight entry plus the stored schema.
+ */
+export interface BifrostTableDescription {
+  /**
+   * Lower-case 64-character hex of the complete canonical physical
+   * fingerprint, present only for a canonical `OTel` signal built-in.
+   *
+   * [`BifrostTableEntry::fingerprint`] keeps its user-schema meaning for
+   * every table; this is the separate whole-physical-schema identity, and it
+   * is omitted for a dynamically registered table.
+   */
+  readonly canonical_physical_fingerprint?: string;
+  /**
+   * The Forge compaction file target the table's definition stores, in
+   * bytes.
+   *
+   * The registered target, or the deployment default resolved when the
+   * table was created; a later deployment change does not alter it.
+   * Omitted only for a definition that stores no
+   * `write.target-file-size-bytes`.
+   */
+  readonly compaction_target_file_size_bytes?: number;
+  /**
+   * The table's explicit Forge compaction type.
+   *
+   * Present only when the table stores its own `wyrd.forge.compaction.type`;
+   * omitted means Forge compacts it `small-files`.
+   */
+  readonly compaction_type?: CompactionTypeWire;
+  /**
+   * The correlation inputs a writer supplies alongside its user fields.
+   *
+   * Exactly nullable `subject_card_uid: Utf8` then nullable `run_id: Utf8`, each
+   * with the field id its physical column holds.
+   *
+   * Card correlation is optional, so a writer may omit `subject_card_uid` entirely;
+   * the server then stores the row with its authenticated subject/actor
+   * pair and a null `subject_card_uid`. A supplied UID is stored only once the server has
+   * confirmed the writer may correlate to that Card.
+   */
+  readonly correlation_fields: readonly FieldSpec2[];
+  /**
+   * The same lightweight entry returned by the list route.
+   */
+  readonly entry: BifrostTableEntry;
+  /**
+   * Every managed envelope column the server appends to the table, in
+   * stored order, each with the field id its physical column holds.
+   *
+   * Exactly `workload_card_uid`, `subject_card_uid`, `run_id`,
+   * `sub_principal_id`, `act_principal_id`, `wyrd_request_id`,
+   * `wyrd_ingested_at` and `wyrd_row_id`. Every one is readable in SQL, and
+   * no writer declares one; the two writer-supplied correlation inputs appear
+   * here as stored columns as well as in `correlation_fields` as write
+   * inputs.
+   */
+  readonly envelope_fields: readonly FieldSpec2[];
+  /**
+   * The server-resolved canonical physical layout, fully populated.
+   */
+  readonly physical_layout: PhysicalLayoutWire;
+  /**
+   * The table version this schema and layout describe.
+   *
+   * A writer sends it with every batch built from this description; a
+   * batch naming a version other than the table's current one is refused.
+   */
+  readonly table_version: TableVersion;
+  /**
+   * The table's own declared columns, in stored order.
+   *
+   * Server-owned correlation and managed columns are not here; they are
+   * reported separately so a writer can tell what it declares from what the
+   * server appends.
+   */
+  readonly user_fields: readonly FieldSpec2[];
+}
+
+/**
+ * Lightweight table listing entry — one row of the list-tables response.
+ *
+ * Schema-free by design (review M-04): the stored schema is carried only by the
+ * per-table describe contract, [`BifrostTableDescription`], so the list stays
+ * small.
+ */
+export interface BifrostTableEntry {
+  /**
+   * Lower-case hex of the 32-byte user-schema fingerprint.
+   */
+  readonly fingerprint: string;
+  /**
+   * Name component of the fully-qualified name (`<ns>.<name>` → name).
+   */
+  readonly name: string;
+  /**
+   * Namespace component of the fully-qualified name (`<ns>.<name>` → ns).
+   */
+  readonly namespace: string;
+  /**
+   * Wall-clock registration time.
+   */
+  readonly registered_at: string;
+  /**
+   * Lifecycle status.
+   */
+  readonly status: TableStatus;
+  /**
+   * Lower-case hex of the 16-byte table uid.
+   */
+  readonly table_uid: string;
+  /**
+   * Wall-clock last-update time.
+   */
+  readonly updated_at: string;
+}
+
+/**
  * Durable identity of one projected verification binding.
  *
  * A binding is an inline `verified_by` entry on a Service, one of its
@@ -507,6 +1131,46 @@ export interface AuditSpec {
  * address the binding stably.
  */
 export type BindingId = string;
+
+/**
+ * The account or optional local group a role binding assigns to.
+ *
+ * Users and Services are the managed principals; a group is a roster, never
+ * a principal, and never logs in.
+ */
+export type BindingSubject = BindingSubjectPrincipal | BindingSubjectGroup;
+
+/**
+ * One local access group.
+ */
+export interface BindingSubjectGroup {
+  readonly group: BindingSubjectGroupGroup;
+}
+
+export interface BindingSubjectGroupGroup {
+  /**
+   * Group id.
+   */
+  readonly id: AccessGroupId;
+}
+
+/**
+ * One tenant account, with the kind its id resolves under.
+ */
+export interface BindingSubjectPrincipal {
+  readonly principal: BindingSubjectPrincipalPrincipal;
+}
+
+export interface BindingSubjectPrincipalPrincipal {
+  /**
+   * Account id.
+   */
+  readonly id: PrincipalId;
+  /**
+   * Account kind: `user` or `service`.
+   */
+  readonly kind: PrincipalKindTag;
+}
 
 /**
  * Where an image or document block's media comes from.
@@ -703,9 +1367,88 @@ export interface CallProvenanceExtract {
 }
 
 /**
+ * `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/cancel` response.
+ */
+export interface CancelExecutionResponse {
+  /**
+   * The execution.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * Its status after the cancellation fence: `cancelled` for work that
+   * was unfinished, otherwise the terminal status it already had.
+   */
+  readonly status: VerificationExecutionStatus;
+}
+
+/**
+ * Universal registered Card envelope.
+ */
+export interface Card {
+  /**
+   * API version. Must be `wyrd/v1` for v1 Cards.
+   */
+  readonly apiVersion: ApiVersion;
+  /**
+   * Card kind discriminator.
+   */
+  readonly kind: CardKind;
+  /**
+   * Card metadata.
+   */
+  readonly metadata: Metadata;
+  /**
+   * Server-derived relationship summary.
+   */
+  readonly relationships?: Relationships;
+  /**
+   * Kind-specific spec payload.
+   */
+  readonly spec: Spec;
+  /**
+   * Optional server-derived status.
+   */
+  readonly status?: Status | null;
+}
+
+/**
+ * The caller's readable Card inventory at a glance.
+ *
+ * Counts and the newest registrations cover exactly the versions the
+ * caller's `cards:read` grants make visible, the same ones a Card listing
+ * returns: deleted versions are absent and prereleases are present.
+ */
+export interface CardInventoryResponse {
+  /**
+   * One count per kind holding at least one readable version, in display
+   * order: Verifier, Service, Agent, Prompt, Model, Data, then any other
+   * kind by kind name.
+   */
+  readonly counts: readonly CardKindCount[];
+  /**
+   * The most recently registered readable versions, newest first.
+   */
+  readonly recent: readonly CardSummary[];
+}
+
+/**
  * Wyrd Card kind.
  */
 export type CardKind = "Data" | "Model" | "Experiment" | "Prompt" | "Agent" | "Verifier" | "Service" | "Policy" | "Mcp" | "Audit" | "Artifact" | "Trigger" | "Operator" | "Source" | "Repository";
+
+/**
+ * How many listed Card versions of one kind the caller may read.
+ */
+export interface CardKindCount {
+  /**
+   * Readable, non-deleted versions of this kind, prereleases included.
+   */
+  readonly count: number;
+  /**
+   * Card kind.
+   */
+  readonly kind: CardKind;
+}
 
 /**
  * Server-managed lifecycle state for a Card.
@@ -735,6 +1478,44 @@ export interface CardLookupItem {
    * The stored spec, when `include_spec` was asked.
    */
   readonly spec?: JsonValue;
+}
+
+/**
+ * Read many Cards by exact identity in one request.
+ *
+ * Each ref names one exact `kind`/`name`/`version`; a ref that also names a
+ * UID matches only the Card holding that UID. Each UID names one Card of
+ * any kind. A Card that is absent, deleted or outside the caller's Card read
+ * grants is omitted, never refused.
+ */
+export interface CardLookupRequest {
+  /**
+   * Return the live Cards whose relationships point at each Card.
+   */
+  readonly include_inbound?: boolean;
+  /**
+   * Return each Card's stored spec.
+   */
+  readonly include_spec?: boolean;
+  /**
+   * Exact Card references.
+   */
+  readonly refs?: readonly CardRef[];
+  /**
+   * Card UIDs.
+   */
+  readonly uids?: readonly CardUid[];
+}
+
+/**
+ * The Cards a [`CardLookupRequest`] matched, each once, ordered by kind,
+ * name and version.
+ */
+export interface CardLookupResponse {
+  /**
+   * Matched Cards.
+   */
+  readonly items: readonly CardLookupItem[];
 }
 
 /**
@@ -1066,6 +1847,42 @@ export interface Citation {
 }
 
 /**
+ * The report envelope discriminator.
+ */
+export type CodeReviewFormat = "code_review";
+
+/**
+ * The standard code review report: one review's summary, how much of its
+ * scope it covered, and its findings.
+ *
+ * Every member is present; an unlocated finding has empty location arrays
+ * and an unavailable remediation is `null`. Severity and confidence describe
+ * each finding and never decide a verdict.
+ */
+export interface CodeReviewReport {
+  /**
+   * What the review covered.
+   */
+  readonly coverage: Coverage;
+  /**
+   * The findings, each with a report-unique `id`.
+   */
+  readonly findings: readonly Finding[];
+  /**
+   * Always `code_review`.
+   */
+  readonly format: CodeReviewFormat;
+  /**
+   * The review's overall summary.
+   */
+  readonly summary: string;
+  /**
+   * Always `1`.
+   */
+  readonly version: ReportVersion;
+}
+
+/**
  * A code execution runtime.
  */
 export type CodeRuntime = "python";
@@ -1153,6 +1970,17 @@ export interface CommentPlacementSummary {
 
 export type CommitSha = string;
 
+/**
+ * Physical compaction strategy a table asks Forge to apply.
+ *
+ * The public wire spelling is hyphenated (`auto`, `full`, `small-files`,
+ * `files-with-delete`), matching the table's stored
+ * `wyrd.forge.compaction.type` Iceberg property; underscore spellings are
+ * rejected. A table that names no type compacts `small-files`, and a
+ * copy-on-write table always compacts `full` whatever it names.
+ */
+export type CompactionTypeWire = "auto" | "full" | "small-files" | "files-with-delete";
+
 export type ComparisonOperator = ParameterlessComparisonOperatorSchema | ParameterizedComparisonOperator;
 
 /**
@@ -1186,6 +2014,11 @@ export interface Condition {
    */
   readonly path: Reference;
 }
+
+/**
+ * How well the evidence supports a finding.
+ */
+export type Confidence = "high" | "medium" | "low";
 
 /**
  * Immutable tenant-scoped Operator connection name, unique per provider.
@@ -1274,6 +2107,102 @@ export type ContextCapture = "full" | "hash" | "redact";
  * configured token budget.
  */
 export type ContextOverflow = "compact" | "stop";
+
+/**
+ * Copy one revision into a new independent asset.
+ */
+export interface CopyAnalyticsAssetRequest {
+  /**
+   * Association of the copy; none means a private library asset.
+   */
+  readonly association?: AnalyticsAssociation | null;
+  /**
+   * Revision copied; the current one when absent.
+   */
+  readonly revision?: number | null;
+  /**
+   * Title of the copy; the source title when absent.
+   */
+  readonly title?: string | null;
+}
+
+/**
+ * How much of its scope a review covered.
+ */
+export interface Coverage {
+  /**
+   * Whether the review covered everything it was asked to.
+   */
+  readonly complete: boolean;
+  /**
+   * What it could not cover, and why.
+   */
+  readonly limitations: readonly string[];
+}
+
+/**
+ * Create one asset at revision 1.
+ */
+export interface CreateAnalyticsAssetRequest {
+  /**
+   * Service family association; requires that family's Card write.
+   */
+  readonly association?: AnalyticsAssociation | null;
+  /**
+   * The definition.
+   */
+  readonly definition: AnalyticsDefinition;
+  /**
+   * Description, at most 2000 characters.
+   */
+  readonly description?: string | null;
+  /**
+   * For a Service-associated chart: also place it, in the same
+   * transaction, on the family's most recently saved dashboard, or on a
+   * new family dashboard titled `<family> charts` when it has none.
+   */
+  readonly place_on_family_dashboard?: boolean;
+  /**
+   * Declared-chart provenance; the server checks the declaration exists.
+   */
+  readonly provenance?: AssetProvenance | null;
+  /**
+   * Title, 1–200 characters.
+   */
+  readonly title: string;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/short-links`.
+ */
+export interface CreateShortLinkRequest {
+  /**
+   * Closed route-specific navigation target to share.
+   */
+  readonly target: ShortLinkTarget;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/short-links`.
+ */
+export interface CreateShortLinkResponse {
+  /**
+   * PostgreSQL-derived creation timestamp.
+   */
+  readonly created_at: string;
+  /**
+   * PostgreSQL-derived fixed expiry timestamp.
+   */
+  readonly expires_at: string;
+  /**
+   * Opaque tenant-local short-link identifier.
+   */
+  readonly link_id: string;
+  /**
+   * Internal console route category.
+   */
+  readonly route_kind: ShortLinkRouteKind;
+}
 
 /**
  * Body of `POST /v1/tenants/{tenantKey}/principals/{principal_id}/credentials` for a User target.
@@ -1486,6 +2415,125 @@ export interface CustomMeta {
 }
 
 /**
+ * A dashboard: common variables and placed read-only chart panels.
+ */
+export interface DashboardDefinition {
+  /**
+   * Range shown when the viewer selects none.
+   */
+  readonly default_range: RangeSpec;
+  /**
+   * Placed panels, at most 24.
+   */
+  readonly panels: readonly DashboardPanel[];
+  /**
+   * Declared scalar variables.
+   */
+  readonly variables?: readonly DashboardVariable[];
+}
+
+/**
+ * One dashboard revision's executed panels.
+ */
+export interface DashboardExecution {
+  /**
+   * The executed saved revision with its definition, read once for this
+   * execution; absent for an unsaved definition.
+   */
+  readonly asset?: AnalyticsAsset | null;
+  /**
+   * Bucket bound for the range.
+   */
+  readonly bucket: string;
+  /**
+   * Exact dashboard revision executed; absent for an unsaved definition.
+   */
+  readonly dashboard?: AssetRevisionRef | null;
+  /**
+   * The Service family dashboard's execution an unsaved execution asked
+   * for with `family`, absent when the family has none.
+   */
+  readonly family?: DashboardExecution | null;
+  /**
+   * Executed panels, in dashboard order.
+   */
+  readonly panels: readonly PanelExecution[];
+  /**
+   * Range resolved once for every panel.
+   */
+  readonly range: ResolvedRange;
+}
+
+/**
+ * One placed dashboard panel.
+ */
+export interface DashboardPanel {
+  /**
+   * The chart shown.
+   */
+  readonly chart: PanelChart;
+  /**
+   * Panel identity, unique within the dashboard: 1–64 of `[a-z0-9_-]`.
+   */
+  readonly id: string;
+  /**
+   * Grid placement.
+   */
+  readonly layout: PanelLayout;
+  /**
+   * Panel title; a saved chart's title shows when absent.
+   */
+  readonly title?: string | null;
+}
+
+/**
+ * Named built-in dashboard presets executed by Rust without sending raw SQL
+ * from the browser.
+ */
+export type DashboardPreset = "home_starters";
+
+/**
+ * Closed navigation state for a shared Saved Dashboard.
+ */
+export interface DashboardShortLinkState {
+  /**
+   * Required saved dashboard asset UUID (reauthorized before disclosure).
+   */
+  readonly dashboard_id: string;
+  /**
+   * Optional inclusive UTC start bound.
+   */
+  readonly from?: string | null;
+  /**
+   * Required pinned dashboard revision (`>= 1`).
+   */
+  readonly revision: number;
+  /**
+   * Optional exclusive UTC end bound.
+   */
+  readonly to?: string | null;
+}
+
+/**
+ * One dashboard-level scalar variable whose selection binds every panel
+ * parameter of the same name.
+ */
+export interface DashboardVariable {
+  /**
+   * Value used when the viewer selects none.
+   */
+  readonly default?: QueryParam | null;
+  /**
+   * Variable name.
+   */
+  readonly name: VariableName;
+  /**
+   * Declared scalar type.
+   */
+  readonly value_type: ScalarType;
+}
+
+/**
  * Data source interface metadata.
  */
 export type DataInterface = DataInterfacePandas | DataInterfacePolars | DataInterfaceArrow | DataInterfaceParquet | DataInterfaceNumpy | DataInterfaceTorch | DataInterfaceSql | DataInterfaceJsonl | DataInterfaceImage | DataInterfaceText | DataInterfaceHuggingface | DataInterfaceCustom;
@@ -1672,10 +2720,158 @@ export interface DataStats {
 export type DataTenantId = string;
 
 /**
+ * Arrow-free logical column type. The exhaustive set Bifrost accepts on the
+ * register path; the `DataTypeSpec ↔ arrow::DataType` conversion lives in the
+ * server/engine, never in `wyrd-spec`.
+ *
+ * A parameterized variant refuses unknown members, so a misspelled
+ * parameter fails decoding instead of being dropped.
+ */
+export type DataTypeSpec = "Bool" | "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "Float32" | "Float64" | "Utf8" | "LargeUtf8" | "Binary" | "LargeBinary" | DataTypeSpecFixedSizeBinary | "Date32" | "Date64" | DataTypeSpecTimestamp | DataTypeSpecTime32 | DataTypeSpecTime64 | DataTypeSpecDecimal128 | DataTypeSpecList | DataTypeSpecStruct | DataTypeSpecMap | "Variant";
+
+/**
+ * 128-bit fixed-point decimal.
+ */
+export interface DataTypeSpecDecimal128 {
+  readonly Decimal128: DataTypeSpecDecimal128Decimal128;
+}
+
+export interface DataTypeSpecDecimal128Decimal128 {
+  /**
+   * Total number of digits.
+   */
+  readonly precision: number;
+  /**
+   * Number of fractional digits.
+   */
+  readonly scale: number;
+}
+
+/**
+ * Fixed-width binary.
+ */
+export interface DataTypeSpecFixedSizeBinary {
+  readonly FixedSizeBinary: DataTypeSpecFixedSizeBinaryFixedSizeBinary;
+}
+
+export interface DataTypeSpecFixedSizeBinaryFixedSizeBinary {
+  /**
+   * Byte width.
+   */
+  readonly len: number;
+}
+
+/**
+ * Variable-length list whose boxed element declaration carries the child's
+ * name, nullability, metadata, and stable field id.
+ *
+ * The element is a full [`FieldSpec`] rather than a bare type so a nested
+ * child keeps the same identity the physical schema stores; a client that
+ * rebuilds an Arrow schema from a description reproduces the stored list
+ * child exactly instead of inventing a nullable `item`.
+ */
+export interface DataTypeSpecList {
+  readonly List: FieldSpec2;
+}
+
+/**
+ * Unordered key/value entries, the Iceberg `map` type.
+ *
+ * Key and value are full [`FieldSpec`]s for the same reason as
+ * [`Self::List`]'s element: each keeps its name, nullability, metadata,
+ * and stable field id. An Iceberg map key is always required, so register
+ * stores a key declared nullable as non-nullable.
+ */
+export interface DataTypeSpecMap {
+  readonly Map: DataTypeSpecMapMap;
+}
+
+export interface DataTypeSpecMapMap {
+  /**
+   * Declaration of every entry's key.
+   */
+  readonly key: FieldSpec2;
+  /**
+   * Declaration of every entry's value.
+   */
+  readonly value: FieldSpec2;
+}
+
+/**
+ * Nested struct of named fields.
+ */
+export interface DataTypeSpecStruct {
+  readonly Struct: readonly FieldSpec2[];
+}
+
+/**
+ * Time-of-day at second/millisecond precision.
+ */
+export interface DataTypeSpecTime32 {
+  readonly Time32: DataTypeSpecTime32Time32;
+}
+
+export interface DataTypeSpecTime32Time32 {
+  /**
+   * Precision.
+   */
+  readonly unit: TimeUnit;
+}
+
+/**
+ * Time-of-day at microsecond/nanosecond precision.
+ */
+export interface DataTypeSpecTime64 {
+  readonly Time64: DataTypeSpecTime64Time64;
+}
+
+export interface DataTypeSpecTime64Time64 {
+  /**
+   * Precision.
+   */
+  readonly unit: TimeUnit;
+}
+
+/**
+ * Timestamp with explicit precision and optional timezone.
+ */
+export interface DataTypeSpecTimestamp {
+  readonly Timestamp: DataTypeSpecTimestampTimestamp;
+}
+
+export interface DataTypeSpecTimestampTimestamp {
+  /**
+   * IANA timezone string, or `None` for timezone-naive.
+   *
+   * Omitted when `None`; an explicit `null` is refused.
+   */
+  readonly tz?: string;
+  /**
+   * Precision.
+   */
+  readonly unit: TimeUnit;
+}
+
+/**
  * How requirement outcomes combine. Not-applicable requirements are
  * excluded; no applicable requirement is inconclusive.
  */
 export type Decide = "all" | DecidePassRate;
+
+/**
+ * `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/approvals/{approval_id}`
+ * request body.
+ */
+export interface DecideApprovalRequest {
+  /**
+   * `approved` or `rejected`.
+   */
+  readonly decision: ApprovalDecision;
+  /**
+   * Why, recorded with the decision.
+   */
+  readonly reason?: string | null;
+}
 
 /**
  * Passed share of applicable requirements, counting inconclusive ones,
@@ -1822,6 +3018,42 @@ export interface DiscoveryVerifyRequest {
  * [`ComparisonOperator::DivergenceLessThan`].
  */
 export type DivergenceMetric = "kl" | "js" | "wasserstein";
+
+/**
+ * Server response to a download-init request.
+ */
+export interface DownloadInitResponse {
+  /**
+   * Backend-specific download plan.
+   */
+  readonly plan: DownloadPlan;
+  /**
+   * Expected base64-encoded SHA-256 digest.
+   */
+  readonly sha256: string;
+  /**
+   * Expected object size in bytes.
+   */
+  readonly size_bytes: number;
+}
+
+/**
+ * Presigned GET plan for any backend.
+ */
+export interface DownloadPlan {
+  /**
+   * Presigned GET URL or local server route URL.
+   */
+  readonly get_url: string;
+  /**
+   * URL time-to-live in seconds.
+   *
+   * For presigned URL backends (S3, GCS, Azure) this is the URL expiry in
+   * seconds. For the local filesystem backend this field is `0` (the server
+   * route does not expire).
+   */
+  readonly ttl_secs: number;
+}
 
 /**
  * Lifecycle of one PSI or SPC Verifier's server-fitted baseline.
@@ -2040,6 +3272,245 @@ export interface DriftWindow {
 }
 
 /**
+ * Execute one query or chart.
+ */
+export interface ExecuteAnalyticsRequest {
+  /**
+   * With `selections.service` and no `selections.scope`: restrict every
+   * scan to rows recorded under that Service name, across its versions,
+   * as a Service family chart reads. Never set with `scope`.
+   */
+  readonly family?: boolean;
+  /**
+   * Common selections.
+   */
+  readonly selections?: ExecutionSelections;
+  /**
+   * What runs.
+   */
+  readonly target: ExecutionTarget;
+}
+
+/**
+ * Execute one unsaved dashboard definition's panels, or one named Rust-owned
+ * built-in [`DashboardPreset`].
+ *
+ * The definition is validated and run, never stored, as a page runs its
+ * built-in or Card-declared charts in one request.
+ */
+export interface ExecuteDashboardDefinitionRequest {
+  /**
+   * Further definitions run in the same execution, each validated like
+   * `definition`; their panels follow its panels in the response, so panel
+   * ids must be unique across all of them. At most
+   * [`MAX_EXECUTION_DEFINITIONS`] definitions in all.
+   */
+  readonly batches?: readonly DashboardDefinition[];
+  /**
+   * The dashboard run; its saved panel pins are read-checked for the caller.
+   * Required unless `preset` is set.
+   */
+  readonly definition?: DashboardDefinition | null;
+  /**
+   * Run as the Service family `selections.service` names, with no
+   * `selections.scope`: restrict every scan of every definition to rows
+   * recorded under that Service name, across its versions, and also run
+   * the family's most recently saved dashboard, returned as `family`.
+   * Every read shares one deduplication and concurrency bound.
+   */
+  readonly family?: boolean;
+  /**
+   * Named Rust-owned built-in preset to execute instead of an authored
+   * `definition`.
+   */
+  readonly preset?: DashboardPreset | null;
+  /**
+   * Common selections.
+   */
+  readonly selections?: ExecutionSelections;
+}
+
+/**
+ * Execute one dashboard revision's panels.
+ */
+export interface ExecuteDashboardRequest {
+  /**
+   * Only these visible panels; every panel when absent.
+   */
+  readonly panels?: readonly string[] | null;
+  /**
+   * Revision; the current one when absent.
+   */
+  readonly revision?: number | null;
+  /**
+   * Common selections.
+   */
+  readonly selections?: ExecutionSelections;
+  /**
+   * Variable values as text, as a URL carries them, typed by the
+   * dashboard's declarations; a text that names no declared variable or
+   * does not parse as its type is ignored. A typed value in
+   * `selections.variables` wins.
+   */
+  readonly variable_text?: Readonly<Record<string, string>>;
+}
+
+/**
+ * The exact statement and binds one execution ran.
+ */
+export interface ExecutedQuery {
+  /**
+   * Bound values, in order.
+   */
+  readonly params: readonly QueryParam[];
+  /**
+   * Population restriction applied at every scan.
+   */
+  readonly population?: ResolvedPopulation | null;
+  /**
+   * SQL run unchanged.
+   */
+  readonly sql: string;
+}
+
+/**
+ * Closed detail tabs supported by execution inspection links.
+ */
+export type ExecutionDetailTab = "overview" | "invocations" | "publications" | "inputs" | "group" | "drift" | "review";
+
+/**
+ * Typed response for `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/drift`.
+ */
+export interface ExecutionDriftHistoryResponse {
+  /**
+   * Up to 30 preceding selected results from the same binding, oldest first.
+   */
+  readonly history: readonly ExecutionDriftPoint[];
+  /**
+   * Requirement identifier.
+   */
+  readonly requirement: string;
+  /**
+   * Selected execution's drift window end.
+   */
+  readonly window_end?: string | null;
+  /**
+   * Selected execution's drift window start.
+   */
+  readonly window_start?: string | null;
+}
+
+/**
+ * One historical drift point for the same binding (oldest first).
+ */
+export interface ExecutionDriftPoint {
+  /**
+   * Selected result completion timestamp.
+   */
+  readonly ended_at: string;
+  /**
+   * Historical execution identifier.
+   */
+  readonly execution_id: string;
+  /**
+   * Per-feature recorded drift score (`null` when inconclusive or absent).
+   */
+  readonly scores: Readonly<Record<string, number | null>>;
+  /**
+   * Observed drift window end, if recorded.
+   */
+  readonly window_end?: string | null;
+  /**
+   * Observed drift window start, if recorded.
+   */
+  readonly window_start?: string | null;
+}
+
+/**
+ * Query parameters for `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/drift`.
+ */
+export interface ExecutionDriftQuery {
+  /**
+   * Requirement identifier whose drift feature scores are returned.
+   */
+  readonly requirement: string;
+  /**
+   * Optional pinned result ID.
+   */
+  readonly result_id?: string | null;
+}
+
+/**
+ * One pinned member of an execution's group/session source slot.
+ */
+export interface ExecutionGroupMemberItem {
+  /**
+   * Member execution identifier.
+   */
+  readonly execution_id: ExecutionId;
+  /**
+   * Zero-based position in the recorded slot selection.
+   */
+  readonly ordinal: number;
+  /**
+   * Recorded selected result identifier at group evaluation (`null` when none was visible).
+   */
+  readonly result_id: VerificationResultId | null;
+  /**
+   * Recorded lifecycle status when the pinned result is readable (`null` otherwise).
+   */
+  readonly status: string | null;
+  /**
+   * Recorded verdict when the pinned result is readable (`null` otherwise).
+   */
+  readonly verdict: string | null;
+}
+
+/**
+ * Typed page of pinned group/session members.
+ */
+export interface ExecutionGroupMemberPage {
+  /**
+   * Ordered member slice for this page.
+   */
+  readonly items: readonly ExecutionGroupMemberItem[];
+  /**
+   * Zero-based offset of the first returned item.
+   */
+  readonly offset: number;
+  /**
+   * Optional status-read problem while preserving pinned IDs.
+   */
+  readonly problem?: WyrdProblem | null;
+  /**
+   * Source slot name.
+   */
+  readonly slot: string;
+  /**
+   * Total pinned members recorded in the source snapshot.
+   */
+  readonly total: number;
+}
+
+/**
+ * Query parameters for `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/group-members`.
+ */
+export interface ExecutionGroupMembersQuery {
+  /**
+   * Page size (defaults to 50, max 50).
+   */
+  readonly limit?: number | null;
+  /**
+   * Zero-based member offset (defaults to 0).
+   */
+  readonly offset?: number;
+  /**
+   * Source slot name whose pinned member IDs are paged.
+   */
+  readonly slot: string;
+}
+
+/**
  * Server-issued identity of one exact Verifier execution.
  *
  * The server mints it for every real-time or queued execution. One
@@ -2049,6 +3520,37 @@ export interface DriftWindow {
  * lease reclaims keep it.
  */
 export type ExecutionId = string;
+
+/**
+ * Typed response for `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/inputs/{slot}`.
+ */
+export interface ExecutionInputSlotResponse {
+  /**
+   * Execution identifier.
+   */
+  readonly execution_id: string;
+  /**
+   * Selected slot name.
+   */
+  readonly slot: string;
+  /**
+   * Recorded accepted input payload for this slot only.
+   */
+  readonly value: JsonValue;
+}
+
+/**
+ * Typed query parameters for `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}`
+ * and `/details` supporting optional pinned `result_id`.
+ */
+export interface ExecutionInspectionQuery {
+  /**
+   * Optional pinned result ID; when supplied, the server verifies that
+   * `(execution_id, result_id)` matches the retained selected result and
+   * never substitutes a newer or abandoned result.
+   */
+  readonly result_id?: string | null;
+}
 
 /**
  * One checkpointed invocation attempt of a queued execution.
@@ -2125,6 +3627,159 @@ export interface ExecutionInvocationStarted {
 }
 
 /**
+ * How one chart or panel execution ended.
+ */
+export type ExecutionOutcome = ExecutionOutcomePopulated | ExecutionOutcomeSchemaMismatch | ExecutionOutcomeDenied | ExecutionOutcomeFailed;
+
+/**
+ * The viewer lacks definition or data authority.
+ */
+export interface ExecutionOutcomeDenied {
+  /**
+   * Stable problem.
+   */
+  readonly problem: WyrdProblem;
+  readonly state: "denied";
+}
+
+/**
+ * The read failed or was refused as invalid.
+ */
+export interface ExecutionOutcomeFailed {
+  /**
+   * Stable problem.
+   */
+  readonly problem: WyrdProblem;
+  readonly state: "failed";
+}
+
+/**
+ * The bounded result `{columns, rows, terminal}`.
+ */
+export interface ExecutionOutcomePopulated {
+  /**
+   * Result value.
+   */
+  readonly result: JsonValue;
+  readonly state: "populated";
+}
+
+/**
+ * The result no longer fits the chart's columns; the definition is kept.
+ */
+export interface ExecutionOutcomeSchemaMismatch {
+  /**
+   * Each mismatch, such as `y column "p95" is not in the result`.
+   */
+  readonly problems: readonly string[];
+  readonly state: "schema_mismatch";
+}
+
+/**
+ * Query of the paginated execution listings,
+ * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/invocations` and
+ * `/publications`.
+ *
+ * The first page fixes the listing's cut: every page of one listing,
+ * followed through `next_cursor`, reads exactly the entries committed
+ * before the first page was read, in commit order, with no gap or
+ * duplicate. Entries committed later appear when a new listing is started.
+ * A cursor binds its tenant, execution, and listing and confers no
+ * authority, which every page re-checks.
+ */
+export interface ExecutionPageQuery {
+  /**
+   * Opaque continuation from the previous page's `next_cursor`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Page size, 1–200; 50 when omitted.
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * Topologically sorted task DAG.
+ *
+ * Stages are produced in dependency-layer order. Stage 0 contains all tasks
+ * with no dependencies. Each later stage contains tasks whose dependencies
+ * were all emitted by earlier stages.
+ */
+export interface ExecutionPlan {
+  /**
+   * Topological execution layers in dependency order.
+   */
+  readonly stages: readonly Stage[];
+  /**
+   * Total task count across all stages. Equals `tasks.len()` from the
+   * input map.
+   */
+  readonly task_count: number;
+}
+
+/**
+ * Exact selected publication coordinates persisted in an execution short link.
+ */
+export interface ExecutionPublicationLinkSelection {
+  /**
+   * Logical publication name.
+   */
+  readonly name: PublicationName;
+  /**
+   * Optional manifest-relative file path within a directory publication.
+   */
+  readonly path?: string | null;
+  /**
+   * Exact producer coordinates (step, optional item/iteration, positive attempt).
+   */
+  readonly producer: Producer;
+}
+
+/**
+ * Bounded UTF-8 text preview of one single-file publication (`<= 65,536` bytes).
+ */
+export interface ExecutionPublicationTextResponse {
+  /**
+   * Relative path of the previewed file.
+   */
+  readonly path: string;
+  /**
+   * Byte length of the previewed file.
+   */
+  readonly size_bytes: number;
+  /**
+   * Exact UTF-8 text content.
+   */
+  readonly text: string;
+}
+
+/**
+ * Typed response for `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/review`.
+ */
+export interface ExecutionReviewAssociationResponse {
+  /**
+   * Execution identifier.
+   */
+  readonly execution_id: string;
+  /**
+   * Pinned pull-request review generation.
+   */
+  readonly generation: string;
+  /**
+   * Head commit SHA when recorded.
+   */
+  readonly head_sha?: string | null;
+  /**
+   * Pull request number when recorded.
+   */
+  readonly pr_number?: number | null;
+  /**
+   * Repository Card name or identifier.
+   */
+  readonly repository: string;
+}
+
+/**
  * Where an Agent's model calls go.
  *
  * Required on every Agent and replaceable whole for one invocation; it is
@@ -2150,6 +3805,105 @@ export interface ExecutionRouteWyrdGateway {
    */
   readonly deployment: ProviderDeploymentName;
   readonly kind: "wyrd_gateway";
+}
+
+/**
+ * Common execution selections.
+ */
+export interface ExecutionSelections {
+  /**
+   * Selected environment.
+   */
+  readonly environment?: string | null;
+  /**
+   * Range; a dashboard's default range, else the last hour, when absent.
+   */
+  readonly range?: RangeSpec | null;
+  /**
+   * Restrict every scan to one exact Service version's population.
+   */
+  readonly scope?: ServiceScope | null;
+  /**
+   * Selected Service name.
+   */
+  readonly service?: string | null;
+  /**
+   * Selected variable values, by name; never stored.
+   */
+  readonly variables?: Readonly<Record<string, QueryParam>>;
+}
+
+/**
+ * Closed navigation state for a shared Execution detail view.
+ */
+export interface ExecutionShortLinkState {
+  /**
+   * Required execution UUID.
+   */
+  readonly execution_id: string;
+  /**
+   * Opaque continuation cursor for finding feedback.
+   */
+  readonly feedback_cursor?: string | null;
+  /**
+   * Selected code-review finding identifier.
+   */
+  readonly finding?: string | null;
+  /**
+   * Zero-based group member page offset.
+   */
+  readonly group_offset?: number | null;
+  /**
+   * Opaque continuation cursor for invocations.
+   */
+  readonly inv_cursor?: string | null;
+  /**
+   * Selected invocation producer coordinates.
+   */
+  readonly invocation?: Producer | null;
+  /**
+   * Opaque continuation cursor for publications.
+   */
+  readonly pub_cursor?: string | null;
+  /**
+   * Selected publication coordinates and optional directory file path.
+   */
+  readonly publication?: ExecutionPublicationLinkSelection | null;
+  /**
+   * Selected requirement identifier.
+   */
+  readonly requirement?: string | null;
+  /**
+   * Optional pinned result UUID.
+   */
+  readonly result_id?: string | null;
+  /**
+   * Selected input or group slot name.
+   */
+  readonly slot?: string | null;
+  /**
+   * Active detail section.
+   */
+  readonly tab?: ExecutionDetailTab | null;
+}
+
+/**
+ * What one execution runs.
+ */
+export type ExecutionTarget = ExecutionTargetAsset | ExecutionTargetDefinition;
+
+/**
+ * One exact saved query or chart revision.
+ */
+export interface ExecutionTargetAsset {
+  readonly asset: AssetRevisionRef;
+}
+
+/**
+ * An unsaved query or chart definition, as for a preview.
+ */
+export interface ExecutionTargetDefinition {
+  readonly definition: AnalyticsDefinition;
 }
 
 /**
@@ -2312,6 +4066,74 @@ export interface FieldSpec {
 }
 
 /**
+ * Arrow-free field declaration. Follows the `card::field::FieldSpec` precedent
+ * but carries a typed [`DataTypeSpec`] instead of a loose dtype string.
+ *
+ * Unknown members are refused, so a misspelled key fails decoding instead of
+ * being dropped.
+ */
+export interface FieldSpec2 {
+  /**
+   * Logical column type.
+   */
+  readonly data_type: DataTypeSpec;
+  /**
+   * String metadata carried verbatim through every schema conversion.
+   *
+   * [`PARQUET_FIELD_ID_KEY`] is meaningful to Bifrost: it holds the stored
+   * stable field id as decimal text.
+   */
+  readonly metadata?: Readonly<Record<string, string>>;
+  /**
+   * Column name.
+   */
+  readonly name: string;
+  /**
+   * Whether the column is nullable. Defaults to `true`.
+   */
+  readonly nullable: boolean;
+}
+
+/**
+ * One review finding.
+ */
+export interface Finding {
+  /**
+   * How well the evidence supports it.
+   */
+  readonly confidence: Confidence;
+  /**
+   * Supporting source; empty when none.
+   */
+  readonly evidence: readonly SourceAnchor[];
+  /**
+   * The explanation and its impact.
+   */
+  readonly explanation: string;
+  /**
+   * Unique within the report; kept unchanged through aggregation and
+   * every delivery retry.
+   */
+  readonly id: string;
+  /**
+   * Where the problem is; empty when it has no source location.
+   */
+  readonly locations: readonly SourceAnchor[];
+  /**
+   * How to fix it, or `null` when the review offers no remediation.
+   */
+  readonly remediation: Remediation | null;
+  /**
+   * Impact if the finding holds.
+   */
+  readonly severity: Severity;
+  /**
+   * One-line title.
+   */
+  readonly title: string;
+}
+
+/**
  * A principal's assessment of one finding.
  */
 export type FindingAssessment = "correct" | "incorrect" | "not_actionable";
@@ -2371,6 +4193,32 @@ export interface FindingFeedbackPage {
    * Other authors' assessments on this page.
    */
   readonly others: readonly FindingFeedback[];
+}
+
+/**
+ * `GET /v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback` query.
+ */
+export interface FindingFeedbackQuery {
+  /**
+   * Opaque continuation from the previous page's `next_cursor`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * The report-local finding ID.
+   */
+  readonly finding: string;
+  /**
+   * The fanout item holding the report, when the step fans out.
+   */
+  readonly item?: number | null;
+  /**
+   * Other authors' assessments per page, 1–100; 50 when omitted.
+   */
+  readonly limit?: number | null;
+  /**
+   * The step whose output holds the report.
+   */
+  readonly step: TaskId;
 }
 
 /**
@@ -2481,6 +4329,24 @@ export interface FrozenTargetUid {
 }
 
 /**
+ * Full card response.
+ */
+export interface GetCardResponse {
+  /**
+   * Card envelope.
+   */
+  readonly card: Card;
+  /**
+   * Creation time.
+   */
+  readonly created_at: string;
+  /**
+   * Last update time.
+   */
+  readonly updated_at: string;
+}
+
+/**
  * The GitHub delivery of one `pull_request` execution's current state: its
  * one Check and its one `COMMENT` review.
  */
@@ -2512,6 +4378,25 @@ export type GithubDeliveryReason = "superseded" | "access_removed" | "github_ref
  * One outcome of GitHub delivery.
  */
 export type GithubDeliveryStatus = "pending" | "delivered" | "skipped" | "failed";
+
+/**
+ * Grant one account or group access to one library asset.
+ */
+export interface GrantAssetAccessRequest {
+  /**
+   * Also grant read on every private dependency the caller manages.
+   * Without it, an ungranted dependency refuses the share.
+   */
+  readonly include_dependencies?: boolean;
+  /**
+   * Level.
+   */
+  readonly level: AccessLevel;
+  /**
+   * Account or group.
+   */
+  readonly subject: BindingSubject;
+}
 
 /**
  * Caller-chosen opaque group identity, such as a conversation or order ID, scoped to the tenant and owner Service.
@@ -2609,6 +4494,124 @@ export interface HistoryProjection {
    * Events not yet submitted.
    */
   readonly pending: number;
+}
+
+/**
+ * One observed Service ranked by errors desc, operations desc, name asc.
+ */
+export interface HomeServiceSummary {
+  /**
+   * Error percentage (`100.0 * errors / operations`).
+   */
+  readonly error_percent: number;
+  /**
+   * Total ERROR operation spans (`status_code = 2`).
+   */
+  readonly errors: number;
+  /**
+   * Total operation spans (`kind IN (2, 5) OR parent_span_id IS NULL`).
+   */
+  readonly operations: number;
+  /**
+   * Approximate p95 duration in milliseconds.
+   */
+  readonly p95_ms?: number | null;
+  /**
+   * Optional resolved Service Card UID/version metadata when present in registry.
+   */
+  readonly service_card_uid?: string | null;
+  /**
+   * Recorded Service name.
+   */
+  readonly service_name: string;
+}
+
+/**
+ * Operations-per-bucket trend for one ranked Service.
+ */
+export interface HomeServiceTrend {
+  /**
+   * Operation counts aligned to `bucket_starts` (`0` for empty buckets).
+   */
+  readonly counts: readonly number[];
+  /**
+   * Service name.
+   */
+  readonly service_name: string;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/analytics/home/services`.
+ */
+export interface HomeServicesRequest {
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/analytics/home/services`.
+ */
+export interface HomeServicesResponse {
+  /**
+   * Aligned UTC bucket start instants for `trends`.
+   */
+  readonly bucket_starts: readonly string[];
+  /**
+   * Ordered positional binds for `executed_sql`.
+   */
+  readonly executed_params: readonly QueryParam[];
+  /**
+   * Canonical SQL for Open in Query.
+   */
+  readonly executed_sql?: string | null;
+  /**
+   * Resolved SQL bucket interval label.
+   */
+  readonly interval: string;
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  /**
+   * Ordered ranked Services (up to 12).
+   */
+  readonly services: readonly HomeServiceSummary[];
+  /**
+   * Per-service bucketed trends (omitted/empty when `services` is empty or trend read failed).
+   */
+  readonly trends: readonly HomeServiceTrend[];
+  /**
+   * Independent trend failure while preserving ranked `services`.
+   */
+  readonly trends_problem?: WyrdProblem | null;
+}
+
+/**
+ * Closed navigation state for a shared Home view.
+ */
+export interface HomeShortLinkState {
+  /**
+   * Optional saved dashboard asset ID (reauthorized before disclosure).
+   */
+  readonly dashboard_id?: string | null;
+  /**
+   * Optional inclusive UTC start bound.
+   */
+  readonly from?: string | null;
+  /**
+   * Optional pinned dashboard revision (requires `dashboard_id`).
+   */
+  readonly revision?: number | null;
+  /**
+   * Optional exclusive UTC end bound.
+   */
+  readonly to?: string | null;
 }
 
 /**
@@ -3075,6 +5078,46 @@ export interface LightningMeta {
 }
 
 /**
+ * List filters.
+ */
+export interface ListAnalyticsAssetsQuery {
+  /**
+   * The previous page's `next_cursor`; the first page when absent.
+   */
+  readonly after?: string | null;
+  /**
+   * Include archived assets.
+   */
+  readonly include_archived?: boolean;
+  /**
+   * Only this kind.
+   */
+  readonly kind?: AnalyticsAssetKind | null;
+  /**
+   * Only assets associated with this Service family.
+   */
+  readonly service_family?: CardName | null;
+  /**
+   * Only assets associated with this exact Service version's family, read
+   * as viewed in that version: a reader of the version alone sees them.
+   *
+   * Requires Card read on the version; with `service_family`, both must
+   * name the same family.
+   */
+  readonly service_uid?: CardUid | null;
+}
+
+/**
+ * Which page of one asset's explicit grants to read.
+ */
+export interface ListAssetAccessQuery {
+  /**
+   * The previous page's `next_cursor`; the first page when absent.
+   */
+  readonly after?: string | null;
+}
+
+/**
  * The username and password of a workspace's first local administrator.
  */
 export interface LocalCredentials {
@@ -3160,6 +5203,60 @@ export interface LocatorRegionRegion {
  */
 export interface LocatorSlide {
   readonly slide: number;
+}
+
+/**
+ * Log vendor connection. Discriminated by `vendor`.
+ */
+export type LogConnection = LogConnectionLoki | LogConnectionElasticsearch | LogConnectionSplunk;
+
+/**
+ * Elasticsearch / OpenSearch.
+ */
+export interface LogConnectionElasticsearch {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  /**
+   * Default index or data stream.
+   */
+  readonly index?: string | null;
+  readonly vendor: "elasticsearch";
+}
+
+/**
+ * Grafana Loki.
+ */
+export interface LogConnectionLoki {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "loki";
+}
+
+/**
+ * Splunk.
+ */
+export interface LogConnectionSplunk {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "splunk";
 }
 
 /**
@@ -3428,6 +5525,66 @@ export interface MetricPoint {
 }
 
 /**
+ * Metrics vendor connection. Discriminated by `vendor`.
+ */
+export type MetricsConnection = MetricsConnectionPrometheus | MetricsConnectionDatadog | MetricsConnectionCloudwatch;
+
+/**
+ * AWS CloudWatch.
+ */
+export interface MetricsConnectionCloudwatch {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Default metric namespace.
+   */
+  readonly namespace?: string | null;
+  /**
+   * AWS region.
+   */
+  readonly region: string;
+  readonly vendor: "cloudwatch";
+}
+
+/**
+ * Datadog metrics.
+ */
+export interface MetricsConnectionDatadog {
+  /**
+   * Required API read scopes, e.g. `metrics_read`.
+   */
+  readonly api_scopes?: readonly string[];
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * API site, e.g. `datadoghq.com` or `datadoghq.eu`.
+   */
+  readonly site: string;
+  readonly vendor: "datadog";
+}
+
+/**
+ * Prometheus / PromQL. Any PromQL-compatible backend (Grafana Mimir,
+ * Grafana Cloud, Thanos, VictoriaMetrics) targets this variant via
+ * `endpoint`.
+ */
+export interface MetricsConnectionPrometheus {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "prometheus";
+}
+
+/**
  * Framework interface tag for a Model spec.
  */
 export type ModelInterface = ModelInterfaceSklearn | ModelInterfaceXgboost | ModelInterfaceLightgbm | ModelInterfaceCatboost | ModelInterfaceTorch | ModelInterfaceLightning | ModelInterfaceTensorflow | ModelInterfaceHuggingface | ModelInterfaceCustom;
@@ -3669,6 +5826,11 @@ export interface NotifyChannelSlack {
 }
 
 /**
+ * Null placement of one declared physical sort key.
+ */
+export type NullOrderWire = "first" | "last";
+
+/**
  * NumPy serialization formats accepted by DataCard.
  */
 export type NumpyFormat = "Npy" | "Npz";
@@ -3689,6 +5851,1512 @@ export interface NumpyMeta {
    * Array shape inferred by the Python boundary.
    */
   readonly shape?: readonly number[];
+}
+
+/**
+ * Object-store record format.
+ */
+export type ObjectFormat = "parquet" | "jsonl" | "arrow_ipc" | "csv";
+
+/**
+ * One discovered custom attribute key and all observed native OTel value types.
+ */
+export interface ObserveAttributeKey {
+  /**
+   * Source Variant column (`attributes` or `resource_attributes`).
+   */
+  readonly column: string;
+  /**
+   * Exact attribute key (preserving dotted OTel names like `http.method`).
+   */
+  readonly key: string;
+  /**
+   * All observed native OTel value types (`string`, `int`, `double`, `bool`, `array`, `object`).
+   */
+  readonly value_types: readonly string[];
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/attributes`.
+ */
+export interface ObserveAttributeKeysRequest {
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Maximum keys returned (defaults to 50, max 200).
+   */
+  readonly limit?: number | null;
+  /**
+   * Optional substring filter on attribute name.
+   */
+  readonly search?: string | null;
+  /**
+   * Target signal.
+   */
+  readonly signal: ObserveSignalKind;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/attributes`.
+ */
+export interface ObserveAttributeKeysResponse {
+  /**
+   * Discovered keys ordered lexically.
+   */
+  readonly keys: readonly ObserveAttributeKey[];
+}
+
+/**
+ * One facet field result with independent error reporting.
+ */
+export interface ObserveFacetSection {
+  /**
+   * Requested field name.
+   */
+  readonly field: string;
+  /**
+   * Opaque continuation cursor if more values exist.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Independent section problem.
+   */
+  readonly problem?: WyrdProblem | null;
+  /**
+   * Counted values.
+   */
+  readonly values: readonly ObserveFacetValue[];
+}
+
+/**
+ * One counted facet value.
+ */
+export interface ObserveFacetValue {
+  /**
+   * Matching record count.
+   */
+  readonly count: number;
+  /**
+   * Raw value text.
+   */
+  readonly value: string;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/values`.
+ */
+export interface ObserveFacetValuesRequest {
+  /**
+   * Optional per-field continuation cursors.
+   */
+  readonly cursors?: Readonly<Record<string, string>>;
+  /**
+   * Requested facet field names (for example `service_name`, `severity_text`, `status_code`, `name`, `attributes.http.method`).
+   */
+  readonly fields: readonly string[];
+  /**
+   * Shared filters and optional `where_sql` (each field omits only its own structured selection).
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Values per field (defaults to 10, max 100).
+   */
+  readonly limit?: number | null;
+  /**
+   * Optional substring value filter.
+   */
+  readonly search?: string | null;
+  /**
+   * Target signal (`logs`, `traces`, `spans`, `metrics`).
+   */
+  readonly signal: ObserveSignalKind;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/values`.
+ */
+export interface ObserveFacetValuesResponse {
+  /**
+   * One section per requested field.
+   */
+  readonly facets: readonly ObserveFacetSection[];
+}
+
+/**
+ * Shared structured filter and optional `where_sql` across Observe endpoints.
+ */
+export interface ObserveFilter {
+  /**
+   * Structured deployment environments.
+   */
+  readonly environments?: readonly string[];
+  /**
+   * Structured GenAI request model names (`gen_ai_request_model`).
+   */
+  readonly gen_ai_models?: readonly string[];
+  /**
+   * Structured HTTP request methods (`http_request_method`).
+   */
+  readonly http_methods?: readonly string[];
+  /**
+   * Maximum duration in milliseconds.
+   */
+  readonly max_duration_ms?: number | null;
+  /**
+   * Minimum duration in milliseconds.
+   */
+  readonly min_duration_ms?: number | null;
+  /**
+   * Structured span operation names.
+   */
+  readonly operations?: readonly string[];
+  /**
+   * Structured service names (OR within field).
+   */
+  readonly services?: readonly string[];
+  /**
+   * Structured log severities (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`).
+   */
+  readonly severities?: readonly string[];
+  /**
+   * Exact span ID hex lookup.
+   */
+  readonly span_id?: string | null;
+  /**
+   * Structured span kinds (`INTERNAL`, `SERVER`, `CLIENT`, `PRODUCER`, `CONSUMER`).
+   */
+  readonly span_kinds?: readonly string[];
+  /**
+   * Structured status codes/labels (`OK`, `ERROR`, `UNSET`, or numeric codes).
+   */
+  readonly statuses?: readonly string[];
+  /**
+   * Exact trace ID hex lookup.
+   */
+  readonly trace_id?: string | null;
+  /**
+   * Optional bounded SQL `WHERE` predicate compiled against the signal schema.
+   */
+  readonly where_sql?: string | null;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/logs/detail`.
+ */
+export interface ObserveLogDetailRequest {
+  /**
+   * Exact log row identifier.
+   */
+  readonly row_id: string;
+  /**
+   * Exact log timestamp in UTC (for partition pruning).
+   */
+  readonly timestamp: string;
+}
+
+/**
+ * Full authorized log record returned by `observe/logs/detail`.
+ */
+export interface ObserveLogDetailResponse {
+  /**
+   * Authorized attributes JSON (omitted/empty if caller lacks sensitive attribute access).
+   */
+  readonly attributes?: JsonValue;
+  /**
+   * Authorized resource attributes JSON.
+   */
+  readonly resource_attributes?: JsonValue;
+  /**
+   * Summary fields.
+   */
+  readonly row: ObserveLogRow;
+  /**
+   * Correlated execution/run/subject metadata.
+   */
+  readonly run_id?: string | null;
+  /**
+   * Scope name.
+   */
+  readonly scope_name?: string | null;
+  /**
+   * Correlated subject Card UID.
+   */
+  readonly subject_card_uid?: string | null;
+}
+
+/**
+ * One log summary row returned by `observe/logs/search`.
+ */
+export interface ObserveLogRow {
+  /**
+   * Truncated or summary body text.
+   */
+  readonly body?: string | null;
+  /**
+   * Stable row identifier (`wyrd_row_id` or tie key).
+   */
+  readonly row_id: string;
+  /**
+   * Recorded Service name.
+   */
+  readonly service_name?: string | null;
+  /**
+   * Numeric OTel severity number.
+   */
+  readonly severity_number?: number | null;
+  /**
+   * Severity text (`INFO`, `WARN`, `ERROR`, etc.).
+   */
+  readonly severity_text?: string | null;
+  /**
+   * Correlated span ID hex, if present.
+   */
+  readonly span_id?: string | null;
+  /**
+   * Lossless nanosecond timestamp string.
+   */
+  readonly time_unix_nano: string;
+  /**
+   * Exact log timestamp in UTC.
+   */
+  readonly timestamp: string;
+  /**
+   * Correlated trace ID hex, if present.
+   */
+  readonly trace_id?: string | null;
+}
+
+/**
+ * One bucket of the severity-grouped log timeline.
+ */
+export interface ObserveLogTimelineBucket {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Counts keyed by normalized severity (`TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR`, `FATAL`, `UNSET`).
+   */
+  readonly by_severity: Readonly<Record<string, number>>;
+  /**
+   * Total logs in this bucket.
+   */
+  readonly total: number;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/logs/search`.
+ */
+export interface ObserveLogsSearchRequest {
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Sort direction on timestamp (defaults to `desc`).
+   */
+  readonly direction?: ObserveSortDirection | null;
+  /**
+   * Structured filters and optional `where_sql`.
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Page size (defaults to 50, max 200).
+   */
+  readonly limit?: number | null;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/logs/search`.
+ */
+export interface ObserveLogsSearchResponse {
+  /**
+   * Ordered positional binds for `executed_sql`.
+   */
+  readonly executed_params: readonly QueryParam[];
+  /**
+   * Canonical SQL for Open in Query.
+   */
+  readonly executed_sql?: string | null;
+  /**
+   * Ordered authorized log rows on this page.
+   */
+  readonly items: readonly ObserveLogRow[];
+  /**
+   * Opaque cursor for the next page.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/logs/timeline`.
+ */
+export interface ObserveLogsTimelineRequest {
+  /**
+   * Structured filters and optional `where_sql`.
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/logs/timeline`.
+ */
+export interface ObserveLogsTimelineResponse {
+  /**
+   * Severity-grouped timeline buckets.
+   */
+  readonly buckets: readonly ObserveLogTimelineBucket[];
+  /**
+   * Resolved SQL bucket interval label.
+   */
+  readonly interval: string;
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  /**
+   * Whole-window log count.
+   */
+  readonly total: number;
+}
+
+/**
+ * Closed metric aggregation operations supported by Observe Metrics.
+ */
+export type ObserveMetricAggregation = "avg" | "sum" | "min" | "max" | "p50" | "p95" | "p99";
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/metrics/group-keys`.
+ */
+export interface ObserveMetricGroupKeysRequest {
+  /**
+   * Optional filters.
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Optional exact metric identity constraint.
+   */
+  readonly identity?: ObserveMetricIdentity | null;
+  /**
+   * Maximum keys returned (defaults to 50, max 200).
+   */
+  readonly limit?: number | null;
+  /**
+   * Metric name.
+   */
+  readonly metric_name: string;
+  /**
+   * Optional substring search on key name.
+   */
+  readonly search?: string | null;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/metrics/group-keys`.
+ */
+export interface ObserveMetricGroupKeysResponse {
+  /**
+   * Available grouping keys for the selected metric.
+   */
+  readonly keys: readonly string[];
+}
+
+/**
+ * Complete compatible metric measurement identity.
+ */
+export interface ObserveMetricIdentity {
+  /**
+   * Monotonicity flag for sum metrics.
+   */
+  readonly is_monotonic?: boolean | null;
+  /**
+   * Metric name.
+   */
+  readonly metric_name: string;
+  /**
+   * Recorded metric kind (`gauge`, `sum`, `histogram`, `exponential_histogram`, `summary`).
+   */
+  readonly metric_type: string;
+  /**
+   * Normalized aggregation temporality (`cumulative`, `delta`, `unspecified`).
+   */
+  readonly temporality?: string | null;
+  /**
+   * Recorded unit string, when present.
+   */
+  readonly unit?: string | null;
+}
+
+/**
+ * One discovered metric identity with recorded point count.
+ */
+export interface ObserveMetricNameEntry {
+  /**
+   * Monotonicity flag for sum metrics.
+   */
+  readonly is_monotonic?: boolean | null;
+  /**
+   * Metric name.
+   */
+  readonly metric_name: string;
+  /**
+   * Metric kind (`gauge`, `sum`, `histogram`, `exponential_histogram`, `summary`).
+   */
+  readonly metric_type: string;
+  /**
+   * Recorded point count in range.
+   */
+  readonly point_count: number;
+  /**
+   * Normalized aggregation temporality (`cumulative`, `delta`, `unspecified`).
+   */
+  readonly temporality?: string | null;
+  /**
+   * Unit string, when recorded.
+   */
+  readonly unit?: string | null;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/metrics/names`.
+ */
+export interface ObserveMetricNamesRequest {
+  /**
+   * Optional filters.
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Maximum names returned (defaults to 100, max 500).
+   */
+  readonly limit?: number | null;
+  /**
+   * Optional metric name substring search.
+   */
+  readonly search?: string | null;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/metrics/names`.
+ */
+export interface ObserveMetricNamesResponse {
+  /**
+   * Discovered metric identities.
+   */
+  readonly items: readonly ObserveMetricNameEntry[];
+}
+
+/**
+ * One recorded metric point row.
+ */
+export interface ObserveMetricPointRow {
+  /**
+   * Recorded floating-point value when present.
+   */
+  readonly double_value?: number | null;
+  /**
+   * Histogram observation count when applicable.
+   */
+  readonly histogram_count?: number | null;
+  /**
+   * Histogram sum when applicable.
+   */
+  readonly histogram_sum?: number | null;
+  /**
+   * Exact recorded 64-bit integer value serialized as a lossless decimal string.
+   */
+  readonly int_value?: string | null;
+  /**
+   * Monotonicity flag for sum metrics.
+   */
+  readonly is_monotonic?: boolean | null;
+  /**
+   * Metric name.
+   */
+  readonly metric_name: string;
+  /**
+   * Metric kind.
+   */
+  readonly metric_type: string;
+  /**
+   * Recorded row identifier (`wyrd_row_id`).
+   */
+  readonly row_id: string;
+  /**
+   * Recorded series identifier (`series_id`).
+   */
+  readonly series_id: string;
+  /**
+   * Service name.
+   */
+  readonly service_name?: string | null;
+  /**
+   * Normalized aggregation temporality.
+   */
+  readonly temporality?: string | null;
+  /**
+   * Lossless nanosecond timestamp string.
+   */
+  readonly time_unix_nano: string;
+  /**
+   * Exact timestamp in UTC.
+   */
+  readonly timestamp: string;
+  /**
+   * Unit string.
+   */
+  readonly unit?: string | null;
+  /**
+   * Convenience numeric value (`double_value`, `int_value` cast, or `histogram_sum`).
+   */
+  readonly value?: number | null;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/metrics/points`.
+ */
+export interface ObserveMetricPointsRequest {
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Optional filters.
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Optional exact metric identity constraint.
+   */
+  readonly identity?: ObserveMetricIdentity | null;
+  /**
+   * Page size (defaults to 50, max 200).
+   */
+  readonly limit?: number | null;
+  /**
+   * Optional metric name filter.
+   */
+  readonly metric_name?: string | null;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/metrics/points`.
+ */
+export interface ObserveMetricPointsResponse {
+  /**
+   * Ordered positional binds for `executed_sql`.
+   */
+  readonly executed_params: readonly QueryParam[];
+  /**
+   * Canonical SQL for Open in Query.
+   */
+  readonly executed_sql?: string | null;
+  /**
+   * Ordered metric points on this page.
+   */
+  readonly items: readonly ObserveMetricPointRow[];
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * One plotted metric series.
+ */
+export interface ObserveMetricSeries {
+  /**
+   * Exact nullable typed group key-value pairs for this series.
+   */
+  readonly group_values: Readonly<Record<string, QueryParam>>;
+  /**
+   * Stable human-readable series label.
+   */
+  readonly label: string;
+  /**
+   * Ordered bucketed points.
+   */
+  readonly points: readonly ObserveMetricSeriesPoint[];
+}
+
+/**
+ * One plotted point of a metric time series.
+ */
+export interface ObserveMetricSeriesPoint {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Aggregated value (`null` for gaps with no samples).
+   */
+  readonly value?: number | null;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/metrics/series`.
+ */
+export interface ObserveMetricSeriesRequest {
+  /**
+   * Optional aggregation function (defaults to `avg`).
+   */
+  readonly aggregation?: ObserveMetricAggregation | null;
+  /**
+   * Optional filters.
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Optional ordered grouping keys (for example `service_name` or attribute keys).
+   */
+  readonly group_by?: readonly string[];
+  /**
+   * Optional exact metric identity constraint.
+   */
+  readonly identity?: ObserveMetricIdentity | null;
+  /**
+   * Metric name to plot.
+   */
+  readonly metric_name: string;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/metrics/series`.
+ */
+export interface ObserveMetricSeriesResponse {
+  /**
+   * Effective aggregation applied to produce these series.
+   */
+  readonly effective_aggregation: ObserveMetricAggregation;
+  /**
+   * Ordered positional binds for `executed_sql`.
+   */
+  readonly executed_params: readonly QueryParam[];
+  /**
+   * Canonical SQL for Open in Query.
+   */
+  readonly executed_sql?: string | null;
+  /**
+   * Resolved SQL bucket interval label.
+   */
+  readonly interval: string;
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  /**
+   * Monotonicity flag for sum metrics.
+   */
+  readonly is_monotonic?: boolean | null;
+  /**
+   * Metric name.
+   */
+  readonly metric_name: string;
+  /**
+   * Metric type.
+   */
+  readonly metric_type: string;
+  /**
+   * Plotted series.
+   */
+  readonly series: readonly ObserveMetricSeries[];
+  /**
+   * Normalized aggregation temporality.
+   */
+  readonly temporality?: string | null;
+  /**
+   * Whether series exceeded the 20-series limit and was capped to top 10.
+   */
+  readonly truncated: boolean;
+  /**
+   * Unit string.
+   */
+  readonly unit?: string | null;
+}
+
+/**
+ * One time-series bucket for the Overview `requests` section.
+ */
+export interface ObserveOverviewCountBucket {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Operation/request count (`0` when empty).
+   */
+  readonly count: number;
+  /**
+   * Error operation count (`0` when empty).
+   */
+  readonly errors: number;
+}
+
+/**
+ * One time-series bucket for the Overview `error_rate` section.
+ */
+export interface ObserveOverviewErrorRateBucket {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Operation/request count (`0` when empty).
+   */
+  readonly count: number;
+  /**
+   * Error rate in percentage points (`100.0 * errors / count`; `null` when `count == 0`).
+   */
+  readonly error_rate?: number | null;
+  /**
+   * Error operation count (`0` when empty).
+   */
+  readonly errors: number;
+}
+
+/**
+ * One time-series bucket for the Overview `latency` section.
+ */
+export interface ObserveOverviewLatencyBucket {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Approximate p50 latency in ms (`null` when empty).
+   */
+  readonly p50_ms?: number | null;
+  /**
+   * Approximate p95 latency in ms (`null` when empty).
+   */
+  readonly p95_ms?: number | null;
+  /**
+   * Approximate p99 latency in ms (`null` when empty).
+   */
+  readonly p99_ms?: number | null;
+}
+
+/**
+ * Named Overview section (8 independent sections).
+ */
+export type ObserveOverviewSectionKind = "requests" | "error_rate" | "latency" | "trace_totals" | "log_totals" | "services" | "service_count" | "failures";
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/overview/section`.
+ */
+export interface ObserveOverviewSectionRequest {
+  /**
+   * Optional service/environment filter.
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Named Overview section to compute.
+   */
+  readonly section: ObserveOverviewSectionKind;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Closed section-specific response body for
+ * `POST /v1/tenants/{tenantKey}/observe/overview/section`.
+ */
+export type ObserveOverviewSectionResponse = ObserveOverviewSectionResponseRequests | ObserveOverviewSectionResponseErrorRate | ObserveOverviewSectionResponseLatency | ObserveOverviewSectionResponseTraceTotals | ObserveOverviewSectionResponseLogTotals | ObserveOverviewSectionResponseServiceCount | ObserveOverviewSectionResponseServices | ObserveOverviewSectionResponseFailures;
+
+/**
+ * Error rate percentage points per bucket.
+ */
+export interface ObserveOverviewSectionResponseErrorRate {
+  /**
+   * Synchronized error rate buckets.
+   */
+  readonly buckets: readonly ObserveOverviewErrorRateBucket[];
+  /**
+   * Resolved SQL bucket interval label.
+   */
+  readonly interval: string;
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  readonly section: "error_rate";
+}
+
+/**
+ * Recent failing spans.
+ */
+export interface ObserveOverviewSectionResponseFailures {
+  /**
+   * Recent error span summaries.
+   */
+  readonly failures: readonly ObserveSpanRow[];
+  readonly section: "failures";
+}
+
+/**
+ * Approximate p50/p95/p99 latency in milliseconds per bucket.
+ */
+export interface ObserveOverviewSectionResponseLatency {
+  /**
+   * Synchronized latency percentile buckets.
+   */
+  readonly buckets: readonly ObserveOverviewLatencyBucket[];
+  /**
+   * Resolved SQL bucket interval label.
+   */
+  readonly interval: string;
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  readonly section: "latency";
+}
+
+/**
+ * Whole-window log and error log totals.
+ */
+export interface ObserveOverviewSectionResponseLogTotals {
+  /**
+   * Total error/fatal log record count.
+   */
+  readonly errors: number;
+  /**
+   * Total log record count.
+   */
+  readonly logs: number;
+  readonly section: "log_totals";
+}
+
+/**
+ * Requests and error counts per bucket.
+ */
+export interface ObserveOverviewSectionResponseRequests {
+  /**
+   * Synchronized request count buckets.
+   */
+  readonly buckets: readonly ObserveOverviewCountBucket[];
+  /**
+   * Resolved SQL bucket interval label.
+   */
+  readonly interval: string;
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  readonly section: "requests";
+}
+
+/**
+ * Distinct observed nonempty service count.
+ */
+export interface ObserveOverviewSectionResponseServiceCount {
+  readonly section: "service_count";
+  /**
+   * Distinct service count.
+   */
+  readonly services: number;
+}
+
+/**
+ * Ranked observed service summaries.
+ */
+export interface ObserveOverviewSectionResponseServices {
+  readonly section: "services";
+  /**
+   * Top observed services ordered by errors desc, operations desc, name asc.
+   */
+  readonly services: readonly HomeServiceSummary[];
+}
+
+/**
+ * Whole-window trace, span, and error span totals.
+ */
+export interface ObserveOverviewSectionResponseTraceTotals {
+  /**
+   * Total error span count.
+   */
+  readonly errors: number;
+  readonly section: "trace_totals";
+  /**
+   * Total span count.
+   */
+  readonly spans: number;
+  /**
+   * Distinct trace count.
+   */
+  readonly traces: number;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/overview/selectors`.
+ */
+export interface ObserveOverviewSelectorsRequest {
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/overview/selectors`.
+ */
+export interface ObserveOverviewSelectorsResponse {
+  /**
+   * Observed deployment environments in the range.
+   */
+  readonly environments: readonly string[];
+  /**
+   * Observed service names in the range.
+   */
+  readonly services: readonly string[];
+}
+
+/**
+ * Closed navigation state for a shared Observe explorer.
+ */
+export interface ObserveShortLinkState {
+  /**
+   * Selected metric aggregation.
+   */
+  readonly aggregation?: ObserveMetricAggregation | null;
+  /**
+   * Column ordering for Logs.
+   */
+  readonly cols?: readonly string[];
+  /**
+   * Active page continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Sort direction.
+   */
+  readonly dir?: string | null;
+  /**
+   * Selected deployment environments.
+   */
+  readonly environments?: readonly string[];
+  /**
+   * Whether the facet rail is open.
+   */
+  readonly facet_open?: boolean | null;
+  /**
+   * Expanded facet fields (explicit empty list preserves closed facets).
+   */
+  readonly facets?: readonly string[] | null;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from?: string | null;
+  /**
+   * Selected GenAI request models.
+   */
+  readonly gen_ai_models?: readonly string[];
+  /**
+   * Ordered metric grouping keys.
+   */
+  readonly group_by?: readonly string[];
+  /**
+   * Selected HTTP request methods.
+   */
+  readonly http_methods?: readonly string[];
+  /**
+   * Selected span kinds.
+   */
+  readonly kinds?: readonly string[];
+  /**
+   * Selected log record coordinates for exact log detail.
+   */
+  readonly log?: ObserveLogDetailRequest | null;
+  /**
+   * Maximum duration filter in milliseconds.
+   */
+  readonly max_duration_ms?: number | null;
+  /**
+   * Selected metric name.
+   */
+  readonly metric?: string | null;
+  /**
+   * Optional exact metric identity constraints.
+   */
+  readonly metric_identity?: ObserveMetricIdentity | null;
+  /**
+   * Minimum duration filter in milliseconds.
+   */
+  readonly min_duration_ms?: number | null;
+  /**
+   * Selected span operation names.
+   */
+  readonly operations?: readonly string[];
+  /**
+   * Selected RUM application name.
+   */
+  readonly rum_app?: string | null;
+  /**
+   * Opaque continuation cursor for RUM sessions or error groups.
+   */
+  readonly rum_cursor?: string | null;
+  /**
+   * Selected RUM error message.
+   */
+  readonly rum_error?: string | null;
+  /**
+   * Selected RUM error type.
+   */
+  readonly rum_error_type?: string | null;
+  /**
+   * Opaque continuation cursor for RUM session timeline events.
+   */
+  readonly rum_event_cursor?: string | null;
+  /**
+   * Opaque continuation cursor for RUM error occurrences.
+   */
+  readonly rum_occurrence_cursor?: string | null;
+  /**
+   * Selected RUM session UUID.
+   */
+  readonly rum_session?: string | null;
+  /**
+   * Active RUM tab.
+   */
+  readonly rum_tab?: string | null;
+  /**
+   * Selected services.
+   */
+  readonly services?: readonly string[];
+  /**
+   * Selected log severities.
+   */
+  readonly severities?: readonly string[];
+  /**
+   * Sort field.
+   */
+  readonly sort?: string | null;
+  /**
+   * Exact span ID filter.
+   */
+  readonly span_id?: string | null;
+  /**
+   * Selected span statuses.
+   */
+  readonly statuses?: readonly string[];
+  /**
+   * Active signal tab (`overview`, `logs`, `traces`, `spans`, `metrics`, `rum`).
+   */
+  readonly tab?: string | null;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to?: string | null;
+  /**
+   * Exact trace ID filter.
+   */
+  readonly trace_id?: string | null;
+  /**
+   * Committed SQL WHERE filter.
+   */
+  readonly where_sql?: string | null;
+  /**
+   * Whether table cell wrapping is enabled.
+   */
+  readonly wrap?: boolean | null;
+}
+
+/**
+ * Observe signal target for shared facets and attribute discovery.
+ */
+export type ObserveSignalKind = "logs" | "traces" | "spans" | "metrics";
+
+/**
+ * Sort direction for Observe signals.
+ */
+export type ObserveSortDirection = "asc" | "desc";
+
+/**
+ * One matching span row returned by `observe/spans/search` or Overview failures.
+ */
+export interface ObserveSpanRow {
+  /**
+   * Duration in milliseconds.
+   */
+  readonly duration_ms: number;
+  /**
+   * Duration in nanoseconds.
+   */
+  readonly duration_nano: number;
+  /**
+   * Optional GenAI operation name semantic annotation.
+   */
+  readonly gen_ai_operation_name?: string | null;
+  /**
+   * OTel span kind integer (`0`..`5`).
+   */
+  readonly kind: number;
+  /**
+   * Span operation name.
+   */
+  readonly name: string;
+  /**
+   * Hex parent span identifier when present.
+   */
+  readonly parent_span_id?: string | null;
+  /**
+   * Service name.
+   */
+  readonly service_name?: string | null;
+  /**
+   * Hex span identifier.
+   */
+  readonly span_id: string;
+  /**
+   * Start timestamp in UTC.
+   */
+  readonly start_time: string;
+  /**
+   * Lossless start timestamp in nanoseconds.
+   */
+  readonly start_time_unix_nano: string;
+  /**
+   * OTel status code integer (`0`=UNSET, `1`=OK, `2`=ERROR).
+   */
+  readonly status_code: number;
+  /**
+   * Optional status message.
+   */
+  readonly status_message?: string | null;
+  /**
+   * Hex trace identifier.
+   */
+  readonly trace_id: string;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/spans/search`.
+ */
+export interface ObserveSpansSearchRequest {
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Sort direction (defaults to `desc`).
+   */
+  readonly direction?: ObserveSortDirection | null;
+  /**
+   * Structured filters and optional `where_sql`.
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Page size (defaults to 50, max 200).
+   */
+  readonly limit?: number | null;
+  /**
+   * Sort column (`start_time` or `duration`; defaults to `start_time`).
+   */
+  readonly sort?: ObserveTraceSortField | null;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/spans/search`.
+ */
+export interface ObserveSpansSearchResponse {
+  /**
+   * Ordered positional binds for `executed_sql`.
+   */
+  readonly executed_params: readonly QueryParam[];
+  /**
+   * Canonical SQL for Open in Query.
+   */
+  readonly executed_sql?: string | null;
+  /**
+   * Ordered matching spans on this page.
+   */
+  readonly items: readonly ObserveSpanRow[];
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * One trace summary row globally ordered by whole-trace start or duration.
+ */
+export interface ObserveTraceRow {
+  /**
+   * Whole-trace duration in milliseconds (`max(end) - min(start)` across authorized spans).
+   */
+  readonly duration_ms: number;
+  /**
+   * Whole-trace duration in nanoseconds.
+   */
+  readonly duration_nano: number;
+  /**
+   * Error spans in this trace.
+   */
+  readonly error_count: number;
+  /**
+   * Spans in this trace that matched the search filter inside `[from, to)`.
+   */
+  readonly matching_span_count: number;
+  /**
+   * Root or earliest span operation name.
+   */
+  readonly root_name: string;
+  /**
+   * Root or earliest span service name.
+   */
+  readonly root_service?: string | null;
+  /**
+   * Distinct services observed in this trace.
+   */
+  readonly services: readonly string[];
+  /**
+   * Total authorized spans in this trace.
+   */
+  readonly span_count: number;
+  /**
+   * Whole-trace earliest start timestamp (including authorized spans outside the search window).
+   */
+  readonly start_time: string;
+  /**
+   * Lossless start timestamp in nanoseconds.
+   */
+  readonly start_time_unix_nano: string;
+  /**
+   * Hex trace identifier.
+   */
+  readonly trace_id: string;
+}
+
+/**
+ * Sort fields for Traces and Spans lists.
+ */
+export type ObserveTraceSortField = "start_time" | "duration";
+
+/**
+ * One bucket of the Traces/Spans summary histogram & whole-trace percentiles.
+ */
+export interface ObserveTraceSummaryBucket {
+  /**
+   * Inclusive UTC bucket start.
+   */
+  readonly bucket_start: string;
+  /**
+   * Matching error spans starting in this bucket (`0` when empty).
+   */
+  readonly error_count: number;
+  /**
+   * Whole-trace p50 duration in ms over qualifying traces in this bucket (`null` when empty).
+   */
+  readonly p50_ms?: number | null;
+  /**
+   * Whole-trace p95 duration in ms (`null` when empty).
+   */
+  readonly p95_ms?: number | null;
+  /**
+   * Whole-trace p99 duration in ms (`null` when empty).
+   */
+  readonly p99_ms?: number | null;
+  /**
+   * Matching spans starting in this bucket (`0` when empty).
+   */
+  readonly span_count: number;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/traces/search`.
+ */
+export interface ObserveTracesSearchRequest {
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Sort direction (defaults to `desc`).
+   */
+  readonly direction?: ObserveSortDirection | null;
+  /**
+   * Structured filters and optional `where_sql` (all conjuncts must hold on one span starting in range).
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Page size (defaults to 50, max 200).
+   */
+  readonly limit?: number | null;
+  /**
+   * Sort column (`start_time` or `duration`; defaults to `start_time`).
+   */
+  readonly sort?: ObserveTraceSortField | null;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/traces/search`.
+ */
+export interface ObserveTracesSearchResponse {
+  /**
+   * Ordered positional binds for `executed_sql`.
+   */
+  readonly executed_params: readonly QueryParam[];
+  /**
+   * Canonical SQL for Open in Query.
+   */
+  readonly executed_sql?: string | null;
+  /**
+   * Ordered authorized trace rows on this page.
+   */
+  readonly items: readonly ObserveTraceRow[];
+  /**
+   * Opaque continuation cursor.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/traces/summary`.
+ */
+export interface ObserveTracesSummaryRequest {
+  /**
+   * Shared filters and optional `where_sql`.
+   */
+  readonly filters?: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/traces/summary` (`<= 3` Bifrost statements).
+ */
+export interface ObserveTracesSummaryResponse {
+  /**
+   * Synchronized buckets.
+   */
+  readonly buckets: readonly ObserveTraceSummaryBucket[];
+  /**
+   * Whole-window matching error span count.
+   */
+  readonly error_spans: number;
+  /**
+   * Resolved SQL bucket interval label.
+   */
+  readonly interval: string;
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  /**
+   * Whole-window matching span count.
+   */
+  readonly matching_spans: number;
+  /**
+   * Whole-window distinct qualifying trace count.
+   */
+  readonly matching_traces: number;
+  /**
+   * Overall whole-trace p50 duration in ms (`null` when no qualifying traces).
+   */
+  readonly p50_ms?: number | null;
+  /**
+   * Overall whole-trace p95 duration in ms (`null` when no qualifying traces).
+   */
+  readonly p95_ms?: number | null;
+  /**
+   * Overall whole-trace p99 duration in ms (`null` when no qualifying traces).
+   */
+  readonly p99_ms?: number | null;
+  /**
+   * Matching spans per minute across `[from, to)`.
+   */
+  readonly spans_per_minute: number;
 }
 
 /**
@@ -3880,6 +7548,76 @@ export interface PandasMeta {
    * Installed pandas version inferred by the Python boundary.
    */
   readonly framework_version: string;
+}
+
+/**
+ * The read-only chart one panel shows.
+ *
+ * Panels are limited to the shared chart forms. A dashboard cannot embed
+ * scripts, HTML, write actions or credential-bearing executors.
+ */
+export type PanelChart = PanelChartSaved | PanelChartInline;
+
+/**
+ * A chart carried in the dashboard itself.
+ */
+export interface PanelChartInline {
+  readonly inline: ChartDefinition;
+}
+
+/**
+ * One exact saved chart revision.
+ */
+export interface PanelChartSaved {
+  readonly saved: AssetRevisionRef;
+}
+
+/**
+ * One dashboard panel's execution.
+ */
+export interface PanelExecution {
+  /**
+   * Chart drawn, when readable.
+   */
+  readonly chart?: ChartDefinition | null;
+  /**
+   * What ran, when binding succeeded.
+   */
+  readonly executed?: ExecutedQuery | null;
+  /**
+   * Panel id.
+   */
+  readonly id: string;
+  /**
+   * Outcome; one panel's failure never fails another.
+   */
+  readonly outcome: ExecutionOutcome;
+  /**
+   * Title shown.
+   */
+  readonly title?: string | null;
+}
+
+/**
+ * One panel's place on the 12-column grid, in whole grid units.
+ */
+export interface PanelLayout {
+  /**
+   * Height in rows, 1–48.
+   */
+  readonly h: number;
+  /**
+   * Width in columns, 1–12; `x + w` is at most 12.
+   */
+  readonly w: number;
+  /**
+   * Column, 0–11.
+   */
+  readonly x: number;
+  /**
+   * Row.
+   */
+  readonly y: number;
 }
 
 /**
@@ -4107,6 +7845,44 @@ export interface ParquetMeta {
 }
 
 /**
+ * One declared partition field.
+ *
+ * `buckets` is required for and only accepted on a `bucket` transform (2
+ * through 1024); `width` is required for and only accepted on a `truncate`
+ * transform (a positive integer counting Unicode code points for strings).
+ * Each parameter is either omitted or carries a value; an explicit `null` is
+ * refused.
+ */
+export interface PartitionFieldWire {
+  /**
+   * Bucket count of a `bucket` transform.
+   */
+  readonly buckets?: number;
+  /**
+   * Top-level source column of the complete physical schema.
+   */
+  readonly column: string;
+  /**
+   * Transform applied to `column`.
+   */
+  readonly transform: PartitionTransformWire;
+  /**
+   * Truncation width of a `truncate` transform.
+   */
+  readonly width?: number;
+}
+
+/**
+ * Transform one declared partition field applies to its source column.
+ *
+ * `hour` and `day` partition the table's required UTC time column; the
+ * `identity`, `bucket`, and `truncate` transforms form at most two additional
+ * dimensions over `Utf8`, `Int32`, or `Int64` columns. Each follows Iceberg's
+ * transform semantics, including null preservation.
+ */
+export type PartitionTransformWire = "hour" | "day" | "identity" | "bucket" | "truncate";
+
+/**
  * Body of `POST /auth/browser/password/change`, sent with the tenant's
  * local password session.
  */
@@ -4257,6 +8033,50 @@ export interface PermissionCatalogEntry {
 export type PermissionScopeKind = "all" | "card" | "verifier_card" | "service_card" | "bifrost" | "gateway" | "tool" | "analytics" | "github_connection";
 
 /**
+ * The authoritative physical layout of one Bifrost table.
+ *
+ * The same shape is used three ways: as the optional declaration on
+ * [`RegisterTableRequest`], as the canonical server-resolved layout returned by
+ * [`BifrostTableDescription`], and as the exact JSON persisted in the control
+ * row. In the latter two it is always fully populated: `time_column` and
+ * `partition_by` are named, the sort order carries at least one key, and the
+ * Bloom list is the complete resolved set, which may be empty.
+ *
+ * `partition_by` holds at most three fields: exactly one `hour` or `day`
+ * transform of `time_column`, a required UTC microsecond or nanosecond
+ * timestamp, plus at most two `identity`, `bucket`, or `truncate` dimensions.
+ * An omitted or empty list resolves to `hour(time_column)`, and an omitted
+ * `time_column` to `wyrd_ingested_at`.
+ *
+ * On the request path an omitted `sort_keys` and an explicit empty `sort_keys`
+ * resolve identically, because the server injects nothing ahead of a declared
+ * key and defaults an empty order to the time column descending.
+ */
+export interface PhysicalLayoutWire {
+  /**
+   * Bloom-filtered columns; at most sixteen may be declared.
+   */
+  readonly bloom_columns: readonly string[];
+  /**
+   * Ordered partition fields; at most three may be declared.
+   */
+  readonly partition_by: readonly PartitionFieldWire[];
+  /**
+   * Ordered sort keys; at most five may be declared.
+   */
+  readonly sort_keys: readonly SortKeyWire[];
+  /**
+   * The table's time column: a required `TIMESTAMP_LTZ` column at
+   * microsecond or nanosecond precision.
+   *
+   * Omitted on a request, the time column is `wyrd_ingested_at`. The
+   * canonical form in a description and the control row always names it.
+   * An explicit `null` is refused.
+   */
+  readonly time_column?: string;
+}
+
+/**
  * Polars interface metadata.
  */
 export interface PolarsMeta {
@@ -4268,6 +8088,50 @@ export interface PolarsMeta {
    * Installed polars version inferred by the Python boundary.
    */
   readonly framework_version: string;
+}
+
+/**
+ * One policy rule.
+ */
+export interface PolicyRule {
+  /**
+   * Action such as `allow`, `warn`, `block`, or `approval_required`.
+   */
+  readonly action: string;
+  /**
+   * Rule expression.
+   */
+  readonly expression: string;
+  /**
+   * Rule metadata.
+   */
+  readonly metadata?: Readonly<Record<string, NonSecretValue>>;
+  /**
+   * Rule name.
+   */
+  readonly name: string;
+}
+
+/**
+ * Declarative policy rule set.
+ */
+export interface PolicySpec {
+  /**
+   * Policy description.
+   */
+  readonly description?: string | null;
+  /**
+   * Free-form details.
+   */
+  readonly details?: Readonly<Record<string, NonSecretValue>>;
+  /**
+   * Enforcement mode.
+   */
+  readonly enforcement?: string | null;
+  /**
+   * Policy rules.
+   */
+  readonly rules?: readonly PolicyRule[];
 }
 
 /**
@@ -4705,6 +8569,33 @@ export interface PublicationPage {
 }
 
 /**
+ * Producer selection of one publication read or download, the query of
+ * `GET` and `POST /v1/tenants/{tenantKey}/verification/executions/{execution_id}/publications/{step_id}/{name}[/download]`.
+ *
+ * It names the exact producer attempt a listing reports, never the latest
+ * attempt.
+ */
+export interface PublicationSelector {
+  /**
+   * One-based producer attempt.
+   */
+  readonly attempt: number;
+  /**
+   * Zero-based fanout item; omitted without fanout.
+   */
+  readonly item_index?: number | null;
+  /**
+   * Zero-based repeat iteration; omitted without repeat.
+   */
+  readonly iteration_index?: number | null;
+  /**
+   * For a directory download, the regular file's path relative to the
+   * publication root, as its manifest lists it; omitted otherwise.
+   */
+  readonly path?: string | null;
+}
+
+/**
  * One accepted publication as a listing names it, without its content.
  */
 export interface PublicationSummary {
@@ -4816,6 +8707,77 @@ export type QueryName = string;
  * [`QueryParam::Float`].
  */
 export type QueryParam = null | boolean | number | string;
+
+/**
+ * Closed navigation state for a shared Query Workbench view.
+ *
+ * Exclusive tagged union: a shared link carries either an inline SQL draft or
+ * a pinned saved query/chart revision, never both and never neither.
+ */
+export type QueryShortLinkState = QueryShortLinkStateDraft | QueryShortLinkStateSaved;
+
+/**
+ * Unsaved SQL draft text.
+ */
+export interface QueryShortLinkStateDraft {
+  /**
+   * Optional resolved absolute UTC range (`from < to`).
+   */
+  readonly range?: ResolvedRange | null;
+  readonly source: "draft";
+  /**
+   * SQL draft text (must be non-empty).
+   */
+  readonly sql: string;
+}
+
+/**
+ * Saved query or chart asset at a pinned revision.
+ */
+export interface QueryShortLinkStateSaved {
+  /**
+   * Saved query/chart asset ID (reauthorized before disclosure).
+   */
+  readonly asset_id: string;
+  /**
+   * Optional resolved absolute UTC range (`from < to`).
+   */
+  readonly range?: ResolvedRange | null;
+  /**
+   * Pinned asset revision (`>= 1`).
+   */
+  readonly revision: number;
+  readonly source: "saved";
+}
+
+/**
+ * A time range: absolute bounds, or relative to when it is resolved.
+ */
+export type RangeSpec = RangeSpecVariant1 | RangeSpecLast;
+
+/**
+ * The last `last` before resolution: 1–99999 of `m`, `h` or `d`, such as `6h`.
+ */
+export interface RangeSpecLast {
+  /**
+   * Relative span.
+   */
+  readonly last: string;
+}
+
+/**
+ * Absolute bounds; `from` precedes `to`.
+ */
+export interface RangeSpecVariant1 {
+  /**
+   * Inclusive start.
+   */
+  readonly from: string;
+  /**
+   * Exclusive end.
+   */
+  readonly to: string;
+}
 
 /**
  * How much a reasoning model reasons before it answers.
@@ -5358,6 +9320,20 @@ export interface Relationships {
 }
 
 /**
+ * How to fix a finding.
+ */
+export interface Remediation {
+  /**
+   * What to change and why.
+   */
+  readonly explanation: string;
+  /**
+   * A replacement of one exact source range, or `null`.
+   */
+  readonly suggested_edit: SuggestedEdit | null;
+}
+
+/**
  * Bounded sequential repetition of one step's action.
  *
  * Each iteration and its step requirements settle before `until` is
@@ -5388,6 +9364,8 @@ export interface ReportSource {
    */
   readonly step: TaskId;
 }
+
+export type ReportVersion = 1;
 
 /**
  * Stable provider repository id: a positive decimal integer, as a string, that survives repository renames and transfers.
@@ -5635,6 +9613,83 @@ export interface RequirementResult {
 }
 
 /**
+ * The Service population a scoped execution read: one exact version, or
+ * a Service family by its recorded name across versions.
+ */
+export type ResolvedPopulation = ResolvedPopulationExact | ResolvedPopulationFamily;
+
+/**
+ * One exact Service version and its directly declared components.
+ */
+export interface ResolvedPopulationExact {
+  /**
+   * Directly declared exact component UIDs, matched against `subject_card_uid`.
+   */
+  readonly component_uids: readonly CardUid[];
+  readonly mode: "exact";
+  /**
+   * Selected exact Service.
+   */
+  readonly service: CardRef;
+  /**
+   * Exact selected Service UID, matched against `workload_card_uid`.
+   */
+  readonly service_uid: CardUid;
+}
+
+/**
+ * Every row recorded under one Service name, whatever its version,
+ * matched against `service_name`.
+ */
+export interface ResolvedPopulationFamily {
+  readonly mode: "family";
+  /**
+   * Recorded Service name.
+   */
+  readonly service_name: string;
+}
+
+/**
+ * One absolute resolved range.
+ */
+export interface ResolvedRange {
+  /**
+   * Inclusive start.
+   */
+  readonly from: string;
+  /**
+   * Exclusive end.
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `GET /v1/tenants/{tenantKey}/short-links/{link_id}`.
+ */
+export interface ResolvedShortLink {
+  /**
+   * PostgreSQL-derived creation timestamp.
+   */
+  readonly created_at: string;
+  /**
+   * PostgreSQL-derived fixed expiry timestamp.
+   */
+  readonly expires_at: string;
+  /**
+   * Opaque tenant-local short-link identifier.
+   */
+  readonly link_id: string;
+  /**
+   * Internal console route category.
+   */
+  readonly route_kind: ShortLinkRouteKind;
+  /**
+   * Closed route-specific navigation target authorized for the caller.
+   */
+  readonly target: ShortLinkTarget;
+}
+
+/**
  * Resource the permission applies to.
  */
 export type Resource = "cards" | "services" | "operators" | "verifier" | "executions" | "drift" | "artifacts" | "audit" | "policy" | "triggers" | "service_accounts" | "users" | "identity_connections" | "github_connections" | "personal_credentials" | "tenants" | "platform_identity" | "platform_credentials" | "platform_telemetry" | "bifrost_table" | "table_expiration" | "bifrost_record" | "bifrost_query" | "bifrost_peer" | "gateway" | "gateway_payload" | "rum_source" | "tool" | "analytics" | "usage" | "storage" | ResourceAnyOf | "wildcard";
@@ -5736,6 +9791,1098 @@ export interface ReviewInspectionUnavailable {
   readonly reason: InspectionUnavailableReason;
   readonly state: "unavailable";
 }
+
+/**
+ * Durable identity of one scoped role binding.
+ */
+export type RoleBindingId = string;
+
+/**
+ * One explicit named action.
+ */
+export interface RumAction {
+  /**
+   * Duration the application measured, in milliseconds.
+   */
+  readonly duration_ms: number | null;
+  /**
+   * Application-chosen action name.
+   */
+  readonly name: string;
+}
+
+/**
+ * One stored RUM application.
+ */
+export interface RumApplication {
+  /**
+   * Server-minted identity stamped on every event row.
+   */
+  readonly application_id: string;
+  /**
+   * When the application was created.
+   */
+  readonly created_at: string;
+  /**
+   * Deployment environments the application may report.
+   */
+  readonly environments: readonly string[];
+  /**
+   * Tenant-unique application name.
+   */
+  readonly name: RumApplicationName;
+  /**
+   * Service family whose exact versions are this application's releases.
+   */
+  readonly service: CardName;
+  /**
+   * When the application was last replaced.
+   */
+  readonly updated_at: string;
+}
+
+/**
+ * The tenant's RUM applications the caller may read.
+ */
+export interface RumApplicationList {
+  /**
+   * Applications ordered by name, at most the page's limit.
+   */
+  readonly applications: readonly RumApplication[];
+  /**
+   * When more readable applications follow, the name to pass as `after`
+   * for the next page; `None` on the last page.
+   */
+  readonly next_after: RumApplicationName | null;
+}
+
+/**
+ * Tenant-unique name of one browser RUM application.
+ */
+export type RumApplicationName = string;
+
+/**
+ * One keyset page of the application listing.
+ */
+export interface RumApplicationPage {
+  /**
+   * Return applications named after this one; absent for the first page.
+   */
+  readonly after: RumApplicationName | null;
+  /**
+   * Most applications returned, 1 to 500; default 100.
+   */
+  readonly limit: number | null;
+}
+
+/**
+ * Create or replace one RUM application.
+ */
+export interface RumApplicationWrite {
+  /**
+   * Deployment environments the application may report; non-empty.
+   */
+  readonly environments: readonly string[];
+  /**
+   * Service family whose exact versions are this application's releases.
+   */
+  readonly service: CardName;
+}
+
+/**
+ * One JavaScript error.
+ */
+export interface RumError {
+  /**
+   * Build debug id of each stack file URL that registered one, at most
+   * [`MAX_DEBUG_IDS`]; resolution prefers a debug-id artifact over the
+   * release and path.
+   */
+  readonly debug_ids?: Readonly<Record<string, string>>;
+  /**
+   * Error message.
+   */
+  readonly message: string;
+  /**
+   * Where the error came from.
+   */
+  readonly source: RumErrorSource;
+  /**
+   * Raw minified stack, preserved as received.
+   */
+  readonly stack: string | null;
+  /**
+   * Error constructor name.
+   */
+  readonly type: string;
+}
+
+/**
+ * One error occurrence with its stack mapping.
+ */
+export interface RumErrorDetail {
+  /**
+   * The stored error event, its original stack preserved.
+   */
+  readonly event: RumStoredEvent;
+  /**
+   * Its stack mapping.
+   */
+  readonly mapping: RumStackMapping;
+}
+
+/**
+ * Error events with one exact stored type and message.
+ */
+export interface RumErrorGroup {
+  /**
+   * Latest receipt time of an occurrence.
+   */
+  readonly last_seen: string;
+  /**
+   * Error message, as stored.
+   */
+  readonly message: string;
+  /**
+   * Occurrences received in range.
+   */
+  readonly occurrences: number;
+  /**
+   * Approximate number of sessions affected; an estimate, not a count.
+   */
+  readonly sessions_estimate: number;
+  /**
+   * Error constructor name, as stored.
+   */
+  readonly type: string;
+}
+
+/**
+ * One page of error groups in a time range.
+ */
+export interface RumErrorGroupList {
+  /**
+   * At most [`RUM_PAGE_ROWS`] groups, most occurrences first, then latest
+   * `last_seen`, type, and message.
+   */
+  readonly groups: readonly RumErrorGroup[];
+  /**
+   * The opaque continuation of this page, present only when more follow.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * One occurrence of an error group, without its payload.
+ */
+export interface RumErrorOccurrence {
+  /**
+   * When the browser recorded it.
+   */
+  readonly client_time: string;
+  /**
+   * The environment it was collected under.
+   */
+  readonly environment: string;
+  /**
+   * The error event, to open.
+   */
+  readonly event_id: string;
+  /**
+   * When the server accepted it.
+   */
+  readonly ingested_at: string;
+  /**
+   * The release it was collected under.
+   */
+  readonly release: string;
+  /**
+   * Its session.
+   */
+  readonly session_id: string;
+  /**
+   * Its view, when it had one.
+   */
+  readonly view_id?: string | null;
+}
+
+/**
+ * One page of an error group's occurrences in a time range.
+ */
+export interface RumErrorOccurrenceList {
+  /**
+   * The opaque continuation of this page, present only when more follow.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * At most [`RUM_PAGE_ROWS`] occurrences, latest receipt first, then by
+   * event id.
+   */
+  readonly occurrences: readonly RumErrorOccurrence[];
+}
+
+/**
+ * Where a browser error came from.
+ */
+export type RumErrorSource = "error" | "unhandled_rejection" | "manual";
+
+/**
+ * One collected browser event.
+ */
+export type RumEvent = RumEventView | RumEventResource | RumEventError | RumEventAction | RumEventLongTask | RumEventVital;
+
+/**
+ * The application recorded an action.
+ */
+export interface RumEventAction {
+  /**
+   * The action.
+   */
+  readonly action: RumAction;
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "action";
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * An error occurred.
+ */
+export interface RumEventError {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * The error.
+   */
+  readonly error: RumError;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "error";
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * A long task ran.
+ */
+export interface RumEventLongTask {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "long_task";
+  /**
+   * The task.
+   */
+  readonly long_task: RumLongTask;
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * A request settled.
+ */
+export interface RumEventResource {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "resource";
+  /**
+   * The request.
+   */
+  readonly resource: RumResource;
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * A view began.
+ */
+export interface RumEventView {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "view";
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view.
+   */
+  readonly view: RumView;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+}
+
+/**
+ * A vital was sampled.
+ */
+export interface RumEventVital {
+  /**
+   * Browser clock time.
+   */
+  readonly client_time: string;
+  /**
+   * Stable event identity, kept across retries and batches.
+   */
+  readonly event_id: string;
+  readonly kind: "vital";
+  /**
+   * Position of the event in its session.
+   */
+  readonly sequence: number;
+  /**
+   * Ephemeral anonymous session.
+   */
+  readonly session_id: string;
+  /**
+   * Application-supplied user identity, when deliberately configured.
+   */
+  readonly user_id: string | null;
+  /**
+   * The view the event happened in, when one had begun.
+   */
+  readonly view_id: string | null;
+  /**
+   * The sample.
+   */
+  readonly vital: RumVital;
+}
+
+/**
+ * An explorer read's answer. Each requested section is either present or
+ * named in `problems`; a refused section never fails the others.
+ */
+export interface RumExplorer {
+  /**
+   * The application read; absent when none is named and the caller may
+   * read none, or when it is refused.
+   */
+  readonly application?: RumApplication | null;
+  /**
+   * The first selector page, when requested.
+   */
+  readonly applications?: RumApplicationList | null;
+  /**
+   * The open error.
+   */
+  readonly error?: RumErrorDetail | null;
+  /**
+   * The error groups, when that view was requested.
+   */
+  readonly errors?: RumErrorGroupList | null;
+  /**
+   * The open error group's occurrences.
+   */
+  readonly occurrences?: RumErrorOccurrenceList | null;
+  /**
+   * The performance summary, when that view was requested.
+   */
+  readonly performance?: RumPerformance | null;
+  /**
+   * The sections that were refused.
+   */
+  readonly problems: readonly RumSectionProblem[];
+  /**
+   * The session list, when that view was requested.
+   */
+  readonly sessions?: RumSessionList | null;
+  /**
+   * The open session's timeline.
+   */
+  readonly timeline?: RumSessionTimeline | null;
+}
+
+/**
+ * One explorer read: an application, optionally the first selector page,
+ * one view over one range, an open error group's occurrences, and one open
+ * session or error, composed by the server so a page needs one request and
+ * one application lookup. Only the requested sections read events.
+ */
+export interface RumExplorerQuery {
+  /**
+   * The application; absent means the first one the caller may read.
+   */
+  readonly app: RumApplicationName | null;
+  /**
+   * Whether to include the first page of the application selector.
+   */
+  readonly applications: boolean;
+  /**
+   * Continuation of the session list or error groups; needs
+   * `tab=sessions` or `tab=errors`.
+   */
+  readonly cursor: string | null;
+  /**
+   * The error event to read; it wins over `session`.
+   */
+  readonly error: string | null;
+  /**
+   * The open error group's exact type; needs `message`.
+   */
+  readonly error_type: string | null;
+  /**
+   * Continuation of the open session's timeline; needs `session` and no
+   * `error`.
+   */
+  readonly event_cursor: string | null;
+  /**
+   * Inclusive start of ingestion time.
+   */
+  readonly from: string;
+  /**
+   * The open error group's exact message; needs `error_type`.
+   */
+  readonly message: string | null;
+  /**
+   * Continuation of the open group's occurrences; needs the group.
+   */
+  readonly occurrence_cursor: string | null;
+  /**
+   * Only sessions that viewed this exact normalized page name; needs
+   * `tab=sessions`.
+   */
+  readonly page: string | null;
+  /**
+   * The session whose timeline to read.
+   */
+  readonly session: string | null;
+  /**
+   * The view to read; absent reads none.
+   */
+  readonly tab: RumExplorerTab | null;
+  /**
+   * Exclusive end of ingestion time.
+   */
+  readonly to: string;
+}
+
+/**
+ * A section of an explorer read.
+ */
+export type RumExplorerSection = "application" | "sessions" | "errors" | "performance" | "occurrences" | "timeline" | "error";
+
+/**
+ * One view of the Browser explorer.
+ */
+export type RumExplorerTab = "sessions" | "errors" | "performance";
+
+/**
+ * How a browser request was issued.
+ */
+export type RumInitiator = "fetch" | "xhr";
+
+/**
+ * How a view began.
+ */
+export type RumLoadingType = "initial" | "route_change";
+
+/**
+ * One long task.
+ */
+export interface RumLongTask {
+  /**
+   * Task duration in milliseconds.
+   */
+  readonly duration_ms: number;
+}
+
+/**
+ * Whether an error's stack is resolved against an uploaded source map.
+ */
+export type RumMappingStatus = "pending" | "resolved" | "unmatched" | "unavailable" | "not_applicable";
+
+/**
+ * One page of a paged RUM read over a range.
+ */
+export interface RumPageQuery {
+  /**
+   * The `next_cursor` of the previous page, for the same application,
+   * range, and selection.
+   */
+  readonly cursor: string | null;
+  /**
+   * Inclusive start of ingestion time.
+   */
+  readonly from: string;
+  /**
+   * Only sessions that viewed this exact normalized page name; sessions
+   * reads only.
+   */
+  readonly page: string | null;
+  /**
+   * Exclusive end of ingestion time.
+   */
+  readonly to: string;
+}
+
+/**
+ * One page name's views and vitals received in range.
+ */
+export interface RumPageSummary {
+  /**
+   * Approximate unitless CLS p75; `None` is unknown.
+   */
+  readonly cls_p75?: number | null;
+  /**
+   * Of those, views with a CLS sample in range.
+   */
+  readonly cls_views: number;
+  /**
+   * Approximate INP p75 in milliseconds; `None` is unknown.
+   */
+  readonly inp_p75_ms?: number | null;
+  /**
+   * Of those, views with an INP sample in range.
+   */
+  readonly inp_views: number;
+  /**
+   * Approximate LCP p75 in milliseconds; `None` is unknown.
+   */
+  readonly lcp_p75_ms?: number | null;
+  /**
+   * Of those, views with an LCP sample in range.
+   */
+  readonly lcp_views: number;
+  /**
+   * Normalized view name.
+   */
+  readonly page: string;
+  /**
+   * Views declared in range.
+   */
+  readonly views: number;
+}
+
+/**
+ * Browser performance in a time range. Each section is either present or
+ * named in `problems`; a failed section never fails the others.
+ */
+export interface RumPerformance {
+  /**
+   * CLS buckets in time order.
+   */
+  readonly cls_trend?: readonly RumVitalPoint[] | null;
+  /**
+   * INP buckets in time order.
+   */
+  readonly inp_trend?: readonly RumVitalPoint[] | null;
+  /**
+   * LCP buckets in time order; an absent bucket is unmeasured.
+   */
+  readonly lcp_trend?: readonly RumVitalPoint[] | null;
+  /**
+   * At most [`RUM_PREVIEW_ROWS`] pages, highest LCP p75 first.
+   */
+  readonly pages?: readonly RumPageSummary[] | null;
+  /**
+   * The sections that failed.
+   */
+  readonly problems: readonly RumPerformanceProblem[];
+  /**
+   * At most [`RUM_PREVIEW_ROWS`] requests, highest p75 first.
+   */
+  readonly resources?: readonly RumResourceSummary[] | null;
+  /**
+   * The observed sampling rates.
+   */
+  readonly sampling?: RumSampling | null;
+  /**
+   * One summary per vital, in [`RumVitalName::ALL`] order.
+   */
+  readonly vitals?: readonly RumVitalSummary[] | null;
+}
+
+/**
+ * The refusal one performance section was answered with.
+ */
+export interface RumPerformanceProblem {
+  /**
+   * Its stable problem.
+   */
+  readonly problem: WyrdProblem;
+  /**
+   * The failed section.
+   */
+  readonly section: RumPerformanceSection;
+}
+
+/**
+ * A section of a performance read.
+ */
+export type RumPerformanceSection = "vitals" | "lcp_trend" | "inp_trend" | "cls_trend" | "pages" | "resources" | "sampling";
+
+/**
+ * The ingestion-time range of a RUM read.
+ */
+export interface RumRange {
+  /**
+   * Inclusive start of ingestion time.
+   */
+  readonly from: string;
+  /**
+   * Exclusive end of ingestion time.
+   */
+  readonly to: string;
+}
+
+/**
+ * One resolved frame beside the minified frame it came from.
+ */
+export interface RumResolvedFrame {
+  /**
+   * The frame as the browser reported it.
+   */
+  readonly minified: RumStackFrame;
+  /**
+   * The original location, when the frame mapped.
+   */
+  readonly original?: RumStackFrame | null;
+}
+
+/**
+ * One `fetch` or XHR request.
+ */
+export interface RumResource {
+  /**
+   * Elapsed milliseconds from the call to its settlement.
+   */
+  readonly duration_ms: number;
+  /**
+   * How the request was issued.
+   */
+  readonly initiator: RumInitiator;
+  /**
+   * Upper-case HTTP method.
+   */
+  readonly method: string;
+  /**
+   * How the request settled.
+   */
+  readonly outcome: RumResourceOutcome;
+  /**
+   * W3C parent span id sent with the request; present with `trace_id`.
+   */
+  readonly span_id: string | null;
+  /**
+   * Response status, when a response arrived.
+   */
+  readonly status_code: number | null;
+  /**
+   * W3C trace id sent with the request, for an allowed trace origin.
+   */
+  readonly trace_id: string | null;
+  /**
+   * Normalized resource name.
+   */
+  readonly url: string;
+}
+
+/**
+ * How a browser request settled.
+ */
+export type RumResourceOutcome = "ok" | "error" | "aborted";
+
+/**
+ * One method and normalized URL's request latency and failures.
+ */
+export interface RumResourceSummary {
+  /**
+   * `failures` as a percentage of `requests`.
+   */
+  readonly failure_percent: number;
+  /**
+   * Requests without a response or with status ≥ 500.
+   */
+  readonly failures: number;
+  /**
+   * Upper-case method.
+   */
+  readonly method: string;
+  /**
+   * Approximate 75th percentile duration in milliseconds.
+   */
+  readonly p75_ms?: number | null;
+  /**
+   * Requests recorded in range.
+   */
+  readonly requests: number;
+  /**
+   * Normalized resource URL.
+   */
+  readonly url: string;
+}
+
+/**
+ * The session sampling rates observed in range; both `None` when no event
+ * was received. Sampled data is not total traffic.
+ */
+export interface RumSampling {
+  /**
+   * Highest observed rate.
+   */
+  readonly max_sample_rate?: number | null;
+  /**
+   * Lowest observed rate.
+   */
+  readonly min_sample_rate?: number | null;
+}
+
+/**
+ * The refusal one explorer section was answered with.
+ */
+export interface RumSectionProblem {
+  /**
+   * Its stable problem, as the section's own route would return it.
+   */
+  readonly problem: WyrdProblem;
+  /**
+   * The refused section.
+   */
+  readonly section: RumExplorerSection;
+}
+
+/**
+ * One page of sessions with events in a time range.
+ */
+export interface RumSessionList {
+  /**
+   * The opaque continuation of this page, present only when more follow.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * At most [`RUM_PAGE_ROWS`] sessions, latest `last_seen` first, then by
+   * session id.
+   */
+  readonly sessions: readonly RumSessionSummary[];
+}
+
+/**
+ * Summary of one session's events received in the selected range.
+ */
+export interface RumSessionSummary {
+  /**
+   * Environment of its latest event in range.
+   */
+  readonly environment: string;
+  /**
+   * Error events in range.
+   */
+  readonly errors: number;
+  /**
+   * Events in range.
+   */
+  readonly events: number;
+  /**
+   * Earliest client time of its events in range; not the session start.
+   */
+  readonly first_seen: string;
+  /**
+   * Latest client time of its events in range; not the session end.
+   */
+  readonly last_seen: string;
+  /**
+   * Release of its latest event in range.
+   */
+  readonly release: string;
+  /**
+   * Lowest session sampling rate its events were collected under.
+   */
+  readonly sample_rate: number;
+  /**
+   * The session.
+   */
+  readonly session_id: string;
+  /**
+   * View events in range.
+   */
+  readonly views: number;
+}
+
+/**
+ * One page of a session's events in a time range, in sequence order.
+ */
+export interface RumSessionTimeline {
+  /**
+   * At most [`RUM_PAGE_ROWS`] events, by sequence, client time, then id.
+   */
+  readonly events: readonly RumStoredEvent[];
+  /**
+   * The opaque continuation of this page, present only when more follow.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * The session.
+   */
+  readonly session_id: string;
+}
+
+/**
+ * One frame of a minified or resolved stack.
+ */
+export interface RumStackFrame {
+  /**
+   * One-based column.
+   */
+  readonly column: number;
+  /**
+   * Script URL or original source file.
+   */
+  readonly file: string;
+  /**
+   * Function name, when known.
+   */
+  readonly function?: string | null;
+  /**
+   * One-based line.
+   */
+  readonly line: number;
+}
+
+/**
+ * The mapping of one error's stack.
+ */
+export interface RumStackMapping {
+  /**
+   * Resolved frames; present only with source access and a resolved status.
+   */
+  readonly frames?: readonly RumResolvedFrame[] | null;
+  /**
+   * Whether the caller holds `rum_source:read`.
+   */
+  readonly source_access: boolean;
+  /**
+   * Mapping status.
+   */
+  readonly status: RumMappingStatus;
+}
+
+/**
+ * One stored event with its server-stamped context.
+ */
+export interface RumStoredEvent {
+  /**
+   * The environment it was collected under.
+   */
+  readonly environment: string;
+  /**
+   * The event as collected.
+   */
+  readonly event: RumEvent;
+  /**
+   * When the server accepted it.
+   */
+  readonly ingested_at: string;
+  /**
+   * The release it was collected under.
+   */
+  readonly release: string;
+  /**
+   * Session sampling rate it was collected under.
+   */
+  readonly sample_rate: number;
+}
+
+/**
+ * One view: an initial page load or an SPA route change.
+ */
+export interface RumView {
+  /**
+   * How the view began.
+   */
+  readonly loading_type: RumLoadingType;
+  /**
+   * Normalized route name.
+   */
+  readonly name: string;
+  /**
+   * Which Web Vitals the browser can measure; `false` means unknown.
+   */
+  readonly vital_support: RumVitalSupport;
+}
+
+/**
+ * One Web Vitals sample; a view's latest sample of a vital is its value.
+ */
+export interface RumVital {
+  /**
+   * The measurement's identity; its updates share it.
+   */
+  readonly metric_id: string;
+  /**
+   * The vital.
+   */
+  readonly name: RumVitalName;
+  /**
+   * The vital's unit.
+   */
+  readonly unit: RumVitalUnit;
+  /**
+   * Current value in `unit`.
+   */
+  readonly value: number;
+}
+
+/**
+ * A Core Web Vital.
+ */
+export type RumVitalName = "LCP" | "INP" | "CLS";
+
+/**
+ * One bucket of a vital trend: each view's latest sample received in it.
+ */
+export interface RumVitalPoint {
+  /**
+   * Bucket start, binned by ingestion time from the range start.
+   */
+  readonly at: string;
+  /**
+   * Views with a sample received in the bucket.
+   */
+  readonly measured_views: number;
+  /**
+   * Approximate 75th percentile of those samples, in the vital's unit.
+   */
+  readonly p75?: number | null;
+}
+
+/**
+ * One vital's approximate p75 over each measured view's latest sample.
+ */
+export interface RumVitalSummary {
+  /**
+   * Views with a sample received in range; zero when none was measured.
+   */
+  readonly measured_views: number;
+  /**
+   * The vital.
+   */
+  readonly name: RumVitalName;
+  /**
+   * Approximate 75th percentile of those latest samples; `None` is
+   * unknown, never zero. A measured CLS of zero is `Some(0.0)`.
+   */
+  readonly p75?: number | null;
+  /**
+   * Its unit.
+   */
+  readonly unit: RumVitalUnit;
+}
+
+/**
+ * Web Vitals the browser of a view can measure.
+ */
+export interface RumVitalSupport {
+  /**
+   * Cumulative Layout Shift.
+   */
+  readonly cls: boolean;
+  /**
+   * Interaction to Next Paint.
+   */
+  readonly inp: boolean;
+  /**
+   * Largest Contentful Paint.
+   */
+  readonly lcp: boolean;
+}
+
+/**
+ * The unit of a vital value.
+ */
+export type RumVitalUnit = "ms" | "unitless";
 
 /**
  * One named output of a Run: a stored file reference or a native Bifrost
@@ -5955,6 +11102,33 @@ export interface SampleInput {
 export type SampleInputKind = "Pandas" | "Polars" | "Arrow" | "Numpy" | "Torch" | "Tf" | "Dict" | "List" | "Tuple" | "Str" | "None";
 
 /**
+ * `PUT /v1/tenants/{tenantKey}/verification/executions/{execution_id}/feedback` body: the
+ * caller's own assessment of one finding.
+ */
+export interface SaveFindingFeedbackRequest {
+  /**
+   * The assessment.
+   */
+  readonly assessment: FindingAssessment;
+  /**
+   * The revision of the caller's assessment this save replaces, as last
+   * read; absent for a first assessment. A save that changes the
+   * assessment or note is refused unless it is current; one identical to
+   * the current assessment returns it whatever this says.
+   */
+  readonly expected_revision?: number | null;
+  /**
+   * An optional plain-text note of at most [`MAX_FEEDBACK_NOTE_CHARS`]
+   * Unicode scalar values.
+   */
+  readonly note?: string | null;
+  /**
+   * The finding assessed.
+   */
+  readonly target: FindingTarget;
+}
+
+/**
  * Scalar type of one bound value.
  */
 export type ScalarType = "string" | "integer" | "float" | "boolean";
@@ -5963,6 +11137,16 @@ export type ScalarType = "string" | "integer" | "float" | "boolean";
  * Opaque secret. Redacted in logs and audit payloads.
  */
 export type SecretBearer = string;
+
+/**
+ * Select one readable, unassociated, active dashboard for the caller's Home.
+ */
+export interface SelectAnalyticsHomeRequest {
+  /**
+   * Dashboard to show on Home.
+   */
+  readonly dashboard_id: AnalyticsAssetId;
+}
 
 /**
  * Alias-bound service component.
@@ -6044,6 +11228,16 @@ export interface ServiceRuntimePolicy {
    * Whether to invoke Policy Cards around server-side runtime calls.
    */
   readonly runtime_hooks?: boolean;
+}
+
+/**
+ * The exact Service population an execution reads.
+ */
+export interface ServiceScope {
+  /**
+   * Exact selected Service version.
+   */
+  readonly service_uid: CardUid;
 }
 
 /**
@@ -6135,9 +11329,433 @@ export interface ServiceTable {
 }
 
 /**
+ * Reassign maintenance of one library asset.
+ */
+export interface SetMaintainerRequest {
+  /**
+   * New maintainer: a User or Service account of the tenant.
+   */
+  readonly maintainer: PrincipalId;
+}
+
+/**
+ * A finding's impact. It describes the finding, not the verdict.
+ */
+export type Severity = "critical" | "high" | "medium" | "low";
+
+/**
  * SHA-256 digest as exactly 64 lowercase hexadecimal characters.
  */
 export type Sha256Hex = string;
+
+/**
+ * Internal console route categories permitted in a shared short link.
+ */
+export type ShortLinkRouteKind = "verify" | "observe" | "trace" | "execution" | "home" | "query" | "dashboard";
+
+/**
+ * Closed, route-specific target payload carried by a shared short link.
+ */
+export type ShortLinkTarget = ShortLinkTargetVerify | ShortLinkTargetObserve | ShortLinkTargetTrace | ShortLinkTargetExecution | ShortLinkTargetHome | ShortLinkTargetQuery | ShortLinkTargetDashboard;
+
+/**
+ * Pinned saved dashboard.
+ */
+export interface ShortLinkTargetDashboard {
+  /**
+   * Required saved dashboard asset UUID (reauthorized before disclosure).
+   */
+  readonly dashboard_id: string;
+  /**
+   * Optional inclusive UTC start bound.
+   */
+  readonly from?: string | null;
+  /**
+   * Required pinned dashboard revision (`>= 1`).
+   */
+  readonly revision: number;
+  readonly route_kind: "dashboard";
+  /**
+   * Optional exclusive UTC end bound.
+   */
+  readonly to?: string | null;
+}
+
+/**
+ * Execution detail view.
+ */
+export interface ShortLinkTargetExecution {
+  /**
+   * Required execution UUID.
+   */
+  readonly execution_id: string;
+  /**
+   * Opaque continuation cursor for finding feedback.
+   */
+  readonly feedback_cursor?: string | null;
+  /**
+   * Selected code-review finding identifier.
+   */
+  readonly finding?: string | null;
+  /**
+   * Zero-based group member page offset.
+   */
+  readonly group_offset?: number | null;
+  /**
+   * Opaque continuation cursor for invocations.
+   */
+  readonly inv_cursor?: string | null;
+  /**
+   * Selected invocation producer coordinates.
+   */
+  readonly invocation?: Producer | null;
+  /**
+   * Opaque continuation cursor for publications.
+   */
+  readonly pub_cursor?: string | null;
+  /**
+   * Selected publication coordinates and optional directory file path.
+   */
+  readonly publication?: ExecutionPublicationLinkSelection | null;
+  /**
+   * Selected requirement identifier.
+   */
+  readonly requirement?: string | null;
+  /**
+   * Optional pinned result UUID.
+   */
+  readonly result_id?: string | null;
+  readonly route_kind: "execution";
+  /**
+   * Selected input or group slot name.
+   */
+  readonly slot?: string | null;
+  /**
+   * Active detail section.
+   */
+  readonly tab?: ExecutionDetailTab | null;
+}
+
+/**
+ * Workspace Home.
+ */
+export interface ShortLinkTargetHome {
+  /**
+   * Optional saved dashboard asset ID (reauthorized before disclosure).
+   */
+  readonly dashboard_id?: string | null;
+  /**
+   * Optional inclusive UTC start bound.
+   */
+  readonly from?: string | null;
+  /**
+   * Optional pinned dashboard revision (requires `dashboard_id`).
+   */
+  readonly revision?: number | null;
+  readonly route_kind: "home";
+  /**
+   * Optional exclusive UTC end bound.
+   */
+  readonly to?: string | null;
+}
+
+/**
+ * Observe telemetry explorer.
+ */
+export interface ShortLinkTargetObserve {
+  /**
+   * Selected metric aggregation.
+   */
+  readonly aggregation?: ObserveMetricAggregation | null;
+  /**
+   * Column ordering for Logs.
+   */
+  readonly cols?: readonly string[];
+  /**
+   * Active page continuation cursor.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Sort direction.
+   */
+  readonly dir?: string | null;
+  /**
+   * Selected deployment environments.
+   */
+  readonly environments?: readonly string[];
+  /**
+   * Whether the facet rail is open.
+   */
+  readonly facet_open?: boolean | null;
+  /**
+   * Expanded facet fields (explicit empty list preserves closed facets).
+   */
+  readonly facets?: readonly string[] | null;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from?: string | null;
+  /**
+   * Selected GenAI request models.
+   */
+  readonly gen_ai_models?: readonly string[];
+  /**
+   * Ordered metric grouping keys.
+   */
+  readonly group_by?: readonly string[];
+  /**
+   * Selected HTTP request methods.
+   */
+  readonly http_methods?: readonly string[];
+  /**
+   * Selected span kinds.
+   */
+  readonly kinds?: readonly string[];
+  /**
+   * Selected log record coordinates for exact log detail.
+   */
+  readonly log?: ObserveLogDetailRequest | null;
+  /**
+   * Maximum duration filter in milliseconds.
+   */
+  readonly max_duration_ms?: number | null;
+  /**
+   * Selected metric name.
+   */
+  readonly metric?: string | null;
+  /**
+   * Optional exact metric identity constraints.
+   */
+  readonly metric_identity?: ObserveMetricIdentity | null;
+  /**
+   * Minimum duration filter in milliseconds.
+   */
+  readonly min_duration_ms?: number | null;
+  /**
+   * Selected span operation names.
+   */
+  readonly operations?: readonly string[];
+  readonly route_kind: "observe";
+  /**
+   * Selected RUM application name.
+   */
+  readonly rum_app?: string | null;
+  /**
+   * Opaque continuation cursor for RUM sessions or error groups.
+   */
+  readonly rum_cursor?: string | null;
+  /**
+   * Selected RUM error message.
+   */
+  readonly rum_error?: string | null;
+  /**
+   * Selected RUM error type.
+   */
+  readonly rum_error_type?: string | null;
+  /**
+   * Opaque continuation cursor for RUM session timeline events.
+   */
+  readonly rum_event_cursor?: string | null;
+  /**
+   * Opaque continuation cursor for RUM error occurrences.
+   */
+  readonly rum_occurrence_cursor?: string | null;
+  /**
+   * Selected RUM session UUID.
+   */
+  readonly rum_session?: string | null;
+  /**
+   * Active RUM tab.
+   */
+  readonly rum_tab?: string | null;
+  /**
+   * Selected services.
+   */
+  readonly services?: readonly string[];
+  /**
+   * Selected log severities.
+   */
+  readonly severities?: readonly string[];
+  /**
+   * Sort field.
+   */
+  readonly sort?: string | null;
+  /**
+   * Exact span ID filter.
+   */
+  readonly span_id?: string | null;
+  /**
+   * Selected span statuses.
+   */
+  readonly statuses?: readonly string[];
+  /**
+   * Active signal tab (`overview`, `logs`, `traces`, `spans`, `metrics`, `rum`).
+   */
+  readonly tab?: string | null;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to?: string | null;
+  /**
+   * Exact trace ID filter.
+   */
+  readonly trace_id?: string | null;
+  /**
+   * Committed SQL WHERE filter.
+   */
+  readonly where_sql?: string | null;
+  /**
+   * Whether table cell wrapping is enabled.
+   */
+  readonly wrap?: boolean | null;
+}
+
+/**
+ * SQL Workbench.
+ */
+export type ShortLinkTargetQuery = ShortLinkTargetQueryDraft | ShortLinkTargetQuerySaved;
+
+/**
+ * Unsaved SQL draft text.
+ */
+export interface ShortLinkTargetQueryDraft {
+  /**
+   * Optional resolved absolute UTC range (`from < to`).
+   */
+  readonly range?: ResolvedRange | null;
+  readonly route_kind: "query";
+  readonly source: "draft";
+  /**
+   * SQL draft text (must be non-empty).
+   */
+  readonly sql: string;
+}
+
+/**
+ * Saved query or chart asset at a pinned revision.
+ */
+export interface ShortLinkTargetQuerySaved {
+  /**
+   * Saved query/chart asset ID (reauthorized before disclosure).
+   */
+  readonly asset_id: string;
+  /**
+   * Optional resolved absolute UTC range (`from < to`).
+   */
+  readonly range?: ResolvedRange | null;
+  /**
+   * Pinned asset revision (`>= 1`).
+   */
+  readonly revision: number;
+  readonly route_kind: "query";
+  readonly source: "saved";
+}
+
+/**
+ * Trace detail view.
+ */
+export interface ShortLinkTargetTrace {
+  /**
+   * Selected correlated log record coordinates.
+   */
+  readonly log?: ObserveLogDetailRequest | null;
+  /**
+   * Correlated log scope (`trace` or `span`).
+   */
+  readonly log_scope?: TraceLogScope | null;
+  /**
+   * Complete originating Observe search context (for span match highlighting and return navigation).
+   */
+  readonly origin?: TraceOriginState | null;
+  readonly route_kind: "trace";
+  /**
+   * Optional 16-character lowercase hex selected span identifier.
+   */
+  readonly span_id?: string | null;
+  /**
+   * Required 32-character lowercase hex trace identifier.
+   */
+  readonly trace_id: string;
+  /**
+   * Active view (`waterfall`, `tree`, `graph`).
+   */
+  readonly view?: TraceViewKind | null;
+}
+
+/**
+ * Verify investigation board.
+ */
+export interface ShortLinkTargetVerify {
+  /**
+   * Sort direction (`asc` / `desc`).
+   */
+  readonly dir?: string | null;
+  /**
+   * Whether the facet rail is open.
+   */
+  readonly facet_open?: boolean | null;
+  /**
+   * Expanded facet fields (explicit empty list preserves closed facets).
+   */
+  readonly facets?: readonly string[] | null;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from?: string | null;
+  /**
+   * Optional grouping key.
+   */
+  readonly group_by?: string | null;
+  /**
+   * Selected Group IDs.
+   */
+  readonly groups?: readonly string[];
+  /**
+   * Selected pull requests.
+   */
+  readonly pull_requests?: readonly string[];
+  /**
+   * Selected repositories.
+   */
+  readonly repositories?: readonly string[];
+  readonly route_kind: "verify";
+  /**
+   * Selected Run IDs.
+   */
+  readonly runs?: readonly string[];
+  /**
+   * Removable Service scope chip.
+   */
+  readonly service?: string | null;
+  /**
+   * Sort field.
+   */
+  readonly sort?: string | null;
+  /**
+   * Selected execution statuses.
+   */
+  readonly statuses?: readonly string[];
+  /**
+   * Selected subject names.
+   */
+  readonly subjects?: readonly string[];
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to?: string | null;
+  /**
+   * Selected verdicts (including `"__null__"`).
+   */
+  readonly verdicts?: readonly string[];
+  /**
+   * Selected Verifier Card UIDs.
+   */
+  readonly verifiers?: readonly string[];
+  /**
+   * Committed SQL WHERE filter.
+   */
+  readonly where_sql?: string | null;
+}
 
 /**
  * Declaration-only reference to another submission in the same request.
@@ -6289,9 +11907,225 @@ export type SlotName = string;
 export type SocialProvider = "google" | "github";
 
 /**
+ * Sort direction of one declared physical sort key.
+ */
+export type SortDirectionWire = "asc" | "desc";
+
+/**
+ * One declared physical sort key; unknown members are refused.
+ */
+export interface SortKeyWire {
+  /**
+   * Sorted column; must exist in the complete physical schema.
+   */
+  readonly column: string;
+  /**
+   * Sort direction.
+   */
+  readonly direction: SortDirectionWire;
+  /**
+   * Null placement.
+   */
+  readonly null_order: NullOrderWire;
+}
+
+/**
+ * An inclusive line range of one file at one commit.
+ */
+export interface SourceAnchor {
+  /**
+   * The commit whose content the lines index.
+   */
+  readonly commit: string;
+  /**
+   * Last line, inclusive, at least `start_line`.
+   */
+  readonly end_line: number;
+  /**
+   * Canonical repository-relative path.
+   */
+  readonly path: string;
+  /**
+   * First line, one-based.
+   */
+  readonly start_line: number;
+}
+
+/**
+ * Credential reference for Source read access. Every secret is a named
+ * server-side environment variable resolved at read time; the Card carries
+ * only the env-var *name*, never a secret value (Doctrine #7).
+ *
+ * `CredentialRef` (see `common.rs`) is a distinct type used on ServiceSpec
+ * for outbound service identity. `SourceAuth` is the read-path credential
+ * shape, scoped to Source Cards.
+ */
+export type SourceAuth = SourceAuthNone | SourceAuthEnv | SourceAuthBasic | SourceAuthMultiEnv | SourceAuthSecretStore;
+
+/**
+ * Username (non-secret) plus a password read from an env var.
+ */
+export interface SourceAuthBasic {
+  /**
+   * Server-side env-var name holding the password.
+   */
+  readonly password_env: string;
+  readonly scheme: "basic";
+  /**
+   * Login user (redacted in Debug output; omitted from logs to avoid accidental exposure).
+   */
+  readonly username: string;
+}
+
+/**
+ * Single secret read from one env var (bearer token, password, connection
+ * secret, key-pair, or service-account JSON delivered via env).
+ */
+export interface SourceAuthEnv {
+  /**
+   * Server-side env-var name holding the secret.
+   */
+  readonly env: string;
+  readonly scheme: "env";
+}
+
+/**
+ * Multiple named secrets, each read from its own env var. Keys are logical
+ * credential names (e.g. `api_key`, `app_key`); values are env-var names.
+ */
+export interface SourceAuthMultiEnv {
+  readonly scheme: "multi_env";
+  /**
+   * Logical credential name → server-side env-var name.
+   */
+  readonly vars: Readonly<Record<string, string>>;
+}
+
+/**
+ * No credential (public/unauthenticated endpoint).
+ */
+export interface SourceAuthNone {
+  readonly scheme: "none";
+}
+
+/**
+ * Secret stored in a server-side secret store (Vault, AWS SSM, GCP
+ * Secret Manager). Carries only the provider identifier and secret path,
+ * never the secret value.
+ */
+export interface SourceAuthSecretStore {
+  /**
+   * Secret name or path within the provider.
+   */
+  readonly name: string;
+  /**
+   * Provider identifier, e.g. `vault`, `aws-ssm`, `gcp-secretmanager`.
+   */
+  readonly provider: string;
+  readonly scheme: "secret_store";
+}
+
+/**
+ * Read-shape bucket. The top-level discriminator (`kind`) is the *shape of
+ * data a consumer reads*, not the vendor. Vendors live inside each variant.
+ */
+export type SourceKind = SourceKindObjectStore | SourceKindSqlWarehouse | SourceKindMetrics | SourceKindLogs | SourceKindTraces;
+
+/**
+ * Log query. Yields log records.
+ */
+export interface SourceKindLogs {
+  /**
+   * Vendor connection coordinates and auth.
+   */
+  readonly connection: LogConnection;
+  readonly kind: "logs";
+}
+
+/**
+ * Metric/time-series query. Yields a labeled time series.
+ */
+export interface SourceKindMetrics {
+  /**
+   * Vendor connection coordinates and auth.
+   */
+  readonly connection: MetricsConnection;
+  readonly kind: "metrics";
+}
+
+/**
+ * Blobs at a URI parsed by `format`. Vendor (GCS/S3/Azure/file) is the
+ * URI scheme. Yields a record stream.
+ */
+export interface SourceKindObjectStore {
+  /**
+   * Credential reference for the object store. Defaults to `None`
+   * (unauthenticated / ambient IAM). Use `Env` for service-account
+   * keys or `SecretStore` for Vault/SSM-managed credentials.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * On-disk record format.
+   */
+  readonly format: ObjectFormat;
+  readonly kind: "object_store";
+  /**
+   * Object URI, e.g. `gs://bucket/prefix`, `s3://bucket/prefix`,
+   * `az://container/prefix`, or `file:///path`. Must not embed
+   * credentials in the authority component (Doctrine #7).
+   */
+  readonly uri: string;
+}
+
+/**
+ * SQL query against a warehouse. Yields a row set.
+ */
+export interface SourceKindSqlWarehouse {
+  /**
+   * Vendor connection coordinates and auth.
+   */
+  readonly connection: SqlConnection;
+  readonly kind: "sql_warehouse";
+}
+
+/**
+ * Trace/span query. Yields spans.
+ */
+export interface SourceKindTraces {
+  /**
+   * Vendor connection coordinates and auth.
+   */
+  readonly connection: TraceConnection;
+  readonly kind: "traces";
+}
+
+/**
+ * Read-side reference to an external data system. Wyrd reads, never writes.
+ */
+export interface SourceSpec {
+  /**
+   * Non-secret read defaults (projection, page size, time-window hints).
+   */
+  readonly defaults?: Readonly<Record<string, NonSecretValue>>;
+  /**
+   * Source description.
+   */
+  readonly description?: string | null;
+  /**
+   * Read-shape bucket plus its vendor connection.
+   */
+  readonly source: SourceKind;
+}
+
+/**
  * Group source reference: verifiers.<name>.inputs.<slot> or verifiers.<name>.requirements.<requirement>.outcome, selecting one whole slot or requirement outcome per source execution.
  */
 export type SourceText = string;
+
+/**
+ * One typed Wyrd Card spec variant.
+ */
+export type Spec = DataSpec | ModelSpec | ExperimentSpec | PromptSpec | AgentSpec | VerifierSpec | ServiceSpec | PolicySpec | McpSpec | AuditSpec | ArtifactSpec | TriggerSpec | OperatorSpec | SourceSpec | RepositorySpec;
 
 /**
  * Canonical hash of a [`Spec`] over its RFC 8785 (JCS) canonicalized JSON.
@@ -6379,6 +12213,92 @@ export interface SplitStrategyMaterialized {
 }
 
 /**
+ * SQL-warehouse vendor connection. Discriminated by `vendor`.
+ */
+export type SqlConnection = SqlConnectionBigQuery | SqlConnectionSnowflake | SqlConnectionPostgres;
+
+/**
+ * Google BigQuery.
+ */
+export interface SqlConnectionBigQuery {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Default dataset.
+   */
+  readonly dataset?: string | null;
+  /**
+   * Processing location, e.g. `US` or `EU`.
+   */
+  readonly location?: string | null;
+  /**
+   * GCP project id.
+   */
+  readonly project: string;
+  readonly vendor: "big_query";
+}
+
+/**
+ * PostgreSQL (and wire-compatible engines).
+ */
+export interface SqlConnectionPostgres {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Database name.
+   */
+  readonly database: string;
+  /**
+   * Host name.
+   */
+  readonly host: string;
+  /**
+   * TCP port.
+   */
+  readonly port?: number | null;
+  /**
+   * TLS mode, e.g. `require` or `verify-full`.
+   */
+  readonly sslmode?: string | null;
+  readonly vendor: "postgres";
+}
+
+/**
+ * Snowflake.
+ */
+export interface SqlConnectionSnowflake {
+  /**
+   * Account identifier.
+   */
+  readonly account: string;
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Database.
+   */
+  readonly database: string;
+  /**
+   * Session role.
+   */
+  readonly role?: string | null;
+  /**
+   * Default schema.
+   */
+  readonly schema?: string | null;
+  readonly vendor: "snowflake";
+  /**
+   * Virtual warehouse.
+   */
+  readonly warehouse: string;
+}
+
+/**
  * SQL query bundle associated with SQL-backed DataCards.
  */
 export interface SqlLogic {
@@ -6404,6 +12324,22 @@ export interface SqlMeta {
    * SQL dialect name.
    */
   readonly dialect: string;
+}
+
+/**
+ * One topological execution layer.
+ *
+ * Tasks within a stage are independent and may execute in parallel.
+ */
+export interface Stage {
+  /**
+   * Zero-based topological layer index.
+   */
+  readonly index: number;
+  /**
+   * Task ids in this stage, sorted lexicographically for determinism.
+   */
+  readonly tasks: readonly TaskId[];
 }
 
 /**
@@ -6536,6 +12472,27 @@ export interface StepResult {
  */
 export type StepStatus = "succeeded" | "failed" | "skipped";
 
+/**
+ * A suggested replacement of exactly one retained source range.
+ */
+export interface SuggestedEdit {
+  /**
+   * The range the replacement replaces.
+   */
+  readonly location: SourceAnchor;
+  /**
+   * The complete replacement text of that range.
+   */
+  readonly replacement: string;
+}
+
+/**
+ * Lifecycle status of a registered Bifrost table.
+ */
+export type TableStatus = "Active" | "Deprecated" | "Quarantined";
+
+export type TableVersion = string;
+
 export type TaskId = string;
 
 /**
@@ -6584,6 +12541,11 @@ export interface TextMeta {
  * Save format for the Tensorflow model interface.
  */
 export type TfSaveFormat = "Keras" | "SavedModel";
+
+/**
+ * Timestamp / time precision. Arrow-free mirror of `arrow::datatypes::TimeUnit`.
+ */
+export type TimeUnit = "Second" | "Millisecond" | "Microsecond" | "Nanosecond";
 
 /**
  * How a timeseries draws each bucket.
@@ -6735,7 +12697,325 @@ export type TorchSaveFormat = "Safetensors" | "Pickle";
  */
 export type TorchSaveFormat2 = "Safetensors" | "Pickle";
 
+/**
+ * Trace vendor connection. Discriminated by `vendor`.
+ *
+ * No `OtlpHttp` variant: OTLP (OpenTelemetry Protocol) is an
+ * ingestion/push protocol. Wyrd reads traces from vendor query APIs
+ * (Jaeger HTTP Query API, Tempo HTTP API, Datadog APM REST), which are
+ * distinct from OTLP ingest endpoints.
+ */
+export type TraceConnection = TraceConnectionTempo | TraceConnectionDatadogApm | TraceConnectionJaeger;
+
+/**
+ * Datadog APM.
+ */
+export interface TraceConnectionDatadogApm {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * API site, e.g. `datadoghq.com`.
+   */
+  readonly site: string;
+  readonly vendor: "datadog_apm";
+}
+
+/**
+ * Jaeger.
+ */
+export interface TraceConnectionJaeger {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "jaeger";
+}
+
+/**
+ * Grafana Tempo.
+ */
+export interface TraceConnectionTempo {
+  /**
+   * Credential reference.
+   */
+  readonly auth?: SourceAuth;
+  /**
+   * Query endpoint URL.
+   */
+  readonly endpoint: string;
+  readonly vendor: "tempo";
+}
+
 export type TraceId = string;
+
+/**
+ * Closed correlated log scope supported by the Trace detail screen.
+ */
+export type TraceLogScope = "trace" | "span";
+
+/**
+ * Originating Observe Traces/Spans search context preserved by a Trace link.
+ */
+export interface TraceOriginState {
+  /**
+   * Originating page cursor, if any.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Originating sort direction.
+   */
+  readonly dir: ObserveSortDirection;
+  /**
+   * Whether the facet rail was open.
+   */
+  readonly facet_open?: boolean | null;
+  /**
+   * Expanded facet fields (explicit empty list preserves closed facets).
+   */
+  readonly facets?: readonly string[] | null;
+  /**
+   * Originating Observe structured filters and optional `where_sql`.
+   */
+  readonly filters: ObserveFilter;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from: string;
+  /**
+   * Originating sort field.
+   */
+  readonly sort: ObserveTraceSortField;
+  /**
+   * Originating Observe signal tab (`traces` or `spans`).
+   */
+  readonly tab: TraceOriginTab;
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to: string;
+}
+
+/**
+ * Originating Observe signal tab for a shared Trace detail link.
+ */
+export type TraceOriginTab = "traces" | "spans";
+
+/**
+ * Closed navigation state for a shared Trace detail view.
+ */
+export interface TraceShortLinkState {
+  /**
+   * Selected correlated log record coordinates.
+   */
+  readonly log?: ObserveLogDetailRequest | null;
+  /**
+   * Correlated log scope (`trace` or `span`).
+   */
+  readonly log_scope?: TraceLogScope | null;
+  /**
+   * Complete originating Observe search context (for span match highlighting and return navigation).
+   */
+  readonly origin?: TraceOriginState | null;
+  /**
+   * Optional 16-character lowercase hex selected span identifier.
+   */
+  readonly span_id?: string | null;
+  /**
+   * Required 32-character lowercase hex trace identifier.
+   */
+  readonly trace_id: string;
+  /**
+   * Active view (`waterfall`, `tree`, `graph`).
+   */
+  readonly view?: TraceViewKind | null;
+}
+
+/**
+ * Full authorized span detail returned by `GET /v1/tenants/{tenantKey}/observe/traces/{trace_id}/spans/{span_id}`.
+ */
+export interface TraceSpanDetailResponse {
+  /**
+   * Authorized span attributes JSON.
+   */
+  readonly attributes?: JsonValue;
+  /**
+   * Span events JSON array.
+   */
+  readonly events?: JsonValue;
+  /**
+   * Span links JSON array.
+   */
+  readonly links?: JsonValue;
+  /**
+   * Authorized resource attributes JSON.
+   */
+  readonly resource_attributes?: JsonValue;
+  /**
+   * Correlated execution/run/subject metadata.
+   */
+  readonly run_id?: string | null;
+  /**
+   * Instrumentation scope name.
+   */
+  readonly scope_name?: string | null;
+  /**
+   * Correlated subject Card UID.
+   */
+  readonly subject_card_uid?: string | null;
+  /**
+   * Summary fields for this span.
+   */
+  readonly summary: TraceSpanSummary;
+}
+
+/**
+ * One lightweight span summary for Trace waterfall, tree, and graph views.
+ */
+export interface TraceSpanSummary {
+  /**
+   * Optional DB system annotation.
+   */
+  readonly db_system?: string | null;
+  /**
+   * Duration in milliseconds.
+   */
+  readonly duration_ms: number;
+  /**
+   * Duration in nanoseconds.
+   */
+  readonly duration_nano: number;
+  /**
+   * Lossless end timestamp in nanoseconds.
+   */
+  readonly end_time_unix_nano: string;
+  /**
+   * Optional GenAI operation semantic tag (`chat`, `embeddings`, `execute_tool`, `invoke_agent`, etc.).
+   */
+  readonly gen_ai_operation_name?: string | null;
+  /**
+   * Optional GenAI model name annotation.
+   */
+  readonly gen_ai_request_model?: string | null;
+  /**
+   * Optional HTTP method annotation.
+   */
+  readonly http_method?: string | null;
+  /**
+   * OTel span kind integer.
+   */
+  readonly kind: number;
+  /**
+   * Whether this span matched the incoming search window and predicate.
+   */
+  readonly matched: boolean;
+  /**
+   * Span operation name.
+   */
+  readonly name: string;
+  /**
+   * Hex parent span identifier when present.
+   */
+  readonly parent_span_id?: string | null;
+  /**
+   * Service name.
+   */
+  readonly service_name?: string | null;
+  /**
+   * Hex span identifier.
+   */
+  readonly span_id: string;
+  /**
+   * Start timestamp in UTC.
+   */
+  readonly start_time: string;
+  /**
+   * Lossless start timestamp in nanoseconds.
+   */
+  readonly start_time_unix_nano: string;
+  /**
+   * OTel status code integer.
+   */
+  readonly status_code: number;
+  /**
+   * Optional status message.
+   */
+  readonly status_message?: string | null;
+  /**
+   * Hex trace identifier.
+   */
+  readonly trace_id: string;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/observe/traces/{trace_id}/spans`.
+ */
+export interface TraceSpansPageRequest {
+  /**
+   * Opaque continuation cursor ordered by `(start_time_unix_nano, span_id)`.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Optional incoming search filters (used for match highlighting only).
+   */
+  readonly highlight_filters?: ObserveFilter;
+  /**
+   * Optional incoming search start bound (used for match highlighting only).
+   */
+  readonly highlight_from?: string | null;
+  /**
+   * Optional incoming search end bound (used for match highlighting only).
+   */
+  readonly highlight_to?: string | null;
+  /**
+   * Maximum span summaries per page (defaults to 10,000, max 10,000).
+   */
+  readonly limit?: number | null;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/observe/traces/{trace_id}/spans`.
+ */
+export interface TraceSpansPageResponse {
+  /**
+   * Ordered span summaries (`start_time_unix_nano ASC, span_id ASC`).
+   */
+  readonly items: readonly TraceSpanSummary[];
+  /**
+   * Opaque continuation cursor when more spans remain (`true` => partial coverage).
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Authoritative whole-trace latest end instant across authorized spans.
+   */
+  readonly trace_end_time?: string | null;
+  /**
+   * Lossless whole-trace end timestamp in nanoseconds.
+   */
+  readonly trace_end_time_unix_nano?: string | null;
+  /**
+   * Hex trace identifier.
+   */
+  readonly trace_id: string;
+  /**
+   * Authoritative whole-trace earliest start instant across authorized spans.
+   */
+  readonly trace_start_time?: string | null;
+  /**
+   * Lossless whole-trace start timestamp in nanoseconds.
+   */
+  readonly trace_start_time_unix_nano?: string | null;
+}
+
+/**
+ * Closed presentation views supported by the Trace detail screen.
+ */
+export type TraceViewKind = "waterfall" | "tree" | "graph";
 
 /**
  * Positive whole duration <n><unit> with unit s, m, h, or d, such as 30m or 24h, at most one year: 365d = 8760h = 525600m = 31536000s.
@@ -6868,6 +13148,28 @@ export interface TypedInputSlotSamples {
  */
 export interface TypedInputSlotTrace {
   readonly type: "trace";
+}
+
+/**
+ * Save one new revision on top of `base_revision`.
+ */
+export interface UpdateAnalyticsAssetRequest {
+  /**
+   * The revision the editor started from; a stale base is a conflict.
+   */
+  readonly base_revision: number;
+  /**
+   * The new definition, of the asset's kind.
+   */
+  readonly definition: AnalyticsDefinition;
+  /**
+   * Description, at most 2000 characters.
+   */
+  readonly description?: string | null;
+  /**
+   * Title, 1–200 characters.
+   */
+  readonly title: string;
 }
 
 /**
@@ -7113,9 +13415,18 @@ export interface VerificationExecutionState {
    */
   readonly result?: VerificationResult | null;
   /**
+   * Selected result identifier when a result has been recorded and verified
+   * against Bifrost's retained selection.
+   */
+  readonly result_id?: string | null;
+  /**
    * Lifecycle status, independent of the verdict.
    */
   readonly status: VerificationExecutionStatus;
+  /**
+   * Trusted Verifier Card UID for this execution when authorized.
+   */
+  readonly verifier_card_uid?: CardUid | null;
   /**
    * The deferred inputs a `waiting` execution is parked for; empty
    * otherwise.
@@ -7293,6 +13604,556 @@ export interface VerifierSpec {
    * Preparation steps; independent steps may run concurrently.
    */
   readonly steps?: readonly Step[];
+}
+
+/**
+ * One bucket of the synchronized Verify execution & failure timeline.
+ */
+export interface VerifyBucketPoint {
+  /**
+   * Inclusive UTC bucket start timestamp.
+   */
+  readonly bucket_start: string;
+  /**
+   * Executions with `error` verdict.
+   */
+  readonly error: number;
+  /**
+   * Executions with `fail` verdict.
+   */
+  readonly failed: number;
+  /**
+   * Fraction of failed/error judgments when denominator > 0; `null` for empty buckets.
+   */
+  readonly failure_rate?: number | null;
+  /**
+   * Executions with `inconclusive` verdict.
+   */
+  readonly inconclusive: number;
+  /**
+   * Executions with `pass` verdict.
+   */
+  readonly passed: number;
+  /**
+   * Total authorized executions in this bucket (`0` when empty).
+   */
+  readonly total: number;
+  /**
+   * Unfinished executions (null verdict).
+   */
+  readonly unfinished: number;
+}
+
+/**
+ * One authorized execution row returned by Verify search.
+ */
+export interface VerifyExecutionRow {
+  /**
+   * Binding identifier.
+   */
+  readonly binding_id?: string | null;
+  /**
+   * Duration in milliseconds when finished.
+   */
+  readonly duration_ms?: number | null;
+  /**
+   * Completion timestamp when finished.
+   */
+  readonly ended_at?: string | null;
+  /**
+   * Execution identifier.
+   */
+  readonly execution_id: string;
+  /**
+   * Verification group identifier.
+   */
+  readonly group_id?: string | null;
+  /**
+   * Head commit SHA for pull-request reviews.
+   */
+  readonly head_sha?: string | null;
+  /**
+   * Execution origin (`direct`, `queued`, `scheduled`, `pull_request`, etc.).
+   */
+  readonly origin: string;
+  /**
+   * Recorded review policy label.
+   */
+  readonly policy?: string | null;
+  /**
+   * Pull request number.
+   */
+  readonly pr_number?: number | null;
+  /**
+   * Pull request label (for example `owner/repo#42`).
+   */
+  readonly pull_request?: string | null;
+  /**
+   * Primary recorded timestamp (`recorded_at`).
+   */
+  readonly recorded_at: string;
+  /**
+   * Repository name (`owner/repo`) when associated with a pull request.
+   */
+  readonly repository?: string | null;
+  /**
+   * Selected result identifier when a result has been recorded.
+   */
+  readonly result_id?: string | null;
+  /**
+   * Admitting pull-request review generation.
+   */
+  readonly review_set?: string | null;
+  /**
+   * Associated Run identifier.
+   */
+  readonly run_id?: string | null;
+  /**
+   * Recorded Service name.
+   */
+  readonly service_name?: string | null;
+  /**
+   * Start timestamp when known.
+   */
+  readonly started_at?: string | null;
+  /**
+   * Lifecycle status (`queued`, `running`, `waiting_approval`, `waiting_evidence`, `completed`, `cancelled`, `failed`, etc.).
+   */
+  readonly status: string;
+  /**
+   * Subject Card UID.
+   */
+  readonly subject_card_uid?: string | null;
+  /**
+   * Subject Card kind.
+   */
+  readonly subject_kind?: string | null;
+  /**
+   * Subject Card name.
+   */
+  readonly subject_name?: string | null;
+  /**
+   * Selected verdict (`pass`, `fail`, `inconclusive`, `error`, or `null` when unfinished).
+   */
+  readonly verdict?: string | null;
+  /**
+   * Verifier Card UID.
+   */
+  readonly verifier_card_uid?: string | null;
+  /**
+   * Resolved Verifier Card name (when requested and readable).
+   */
+  readonly verifier_name?: string | null;
+  /**
+   * Resolved Verifier Card version (when requested and readable).
+   */
+  readonly verifier_version?: string | null;
+}
+
+/**
+ * One value bucket returned for a Verify facet field.
+ */
+export interface VerifyFacetBucket {
+  /**
+   * Authorized execution count for this value.
+   */
+  readonly count: number;
+  /**
+   * Optional human-readable display label (for example resolved Verifier name@version).
+   */
+  readonly label?: string | null;
+  /**
+   * Raw facet value (`"__null__"` for unfinished verdicts).
+   */
+  readonly value: string;
+}
+
+/**
+ * Facetable fields of the Verify rail, in rail order.
+ */
+export type VerifyFacetField = "status" | "verdict" | "verifier_card_uid" | "repository" | "service_name" | "subject_name" | "run_id" | "group_id" | "pull_request";
+
+/**
+ * Result for one requested Verify facet field, with an independent section problem.
+ */
+export interface VerifyFacetResult {
+  /**
+   * Requested facet field.
+   */
+  readonly field: VerifyFacetField;
+  /**
+   * Opaque continuation cursor if more values exist.
+   */
+  readonly next_cursor?: string | null;
+  /**
+   * Independent section problem if this facet read failed.
+   */
+  readonly problem?: WyrdProblem | null;
+  /**
+   * Top matching values ordered by count descending, value ascending.
+   */
+  readonly values: readonly VerifyFacetBucket[];
+}
+
+/**
+ * Shared structured filter and optional `where_sql` across Verify search,
+ * summary, and facet value reads.
+ */
+export interface VerifyFilter {
+  /**
+   * Optional exact execution ID lookup.
+   */
+  readonly execution_id?: string | null;
+  /**
+   * Structured verification group IDs.
+   */
+  readonly group_ids?: readonly string[];
+  /**
+   * Structured pull request references.
+   */
+  readonly pull_requests?: readonly string[];
+  /**
+   * Structured repository names.
+   */
+  readonly repositories?: readonly string[];
+  /**
+   * Structured Run IDs.
+   */
+  readonly run_ids?: readonly string[];
+  /**
+   * Structured service names.
+   */
+  readonly service_names?: readonly string[];
+  /**
+   * Structured status values (OR within field).
+   */
+  readonly statuses?: readonly string[];
+  /**
+   * Optional exact Model/subject UID filter (up to 20 UIDs for lineage reads).
+   */
+  readonly subject_card_uids?: readonly string[];
+  /**
+   * Structured subject names.
+   */
+  readonly subject_names?: readonly string[];
+  /**
+   * Structured verdict values (OR within field; `"__null__"` matches unfinished rows).
+   */
+  readonly verdicts?: readonly string[];
+  /**
+   * Structured Verifier Card UIDs.
+   */
+  readonly verifier_card_uids?: readonly string[];
+  /**
+   * Optional bounded SQL `WHERE` predicate compiled on the server.
+   */
+  readonly where_sql?: string | null;
+}
+
+/**
+ * Supported grouping columns on Verify execution search.
+ */
+export type VerifyGroupBy = "run_id" | "subject_name" | "service_name" | "group_id" | "pull_request";
+
+/**
+ * Ranked Verifier summary row.
+ */
+export interface VerifyRankedVerifier {
+  /**
+   * Failed or errored executions for this Verifier.
+   */
+  readonly failed: number;
+  /**
+   * Total executions for this Verifier.
+   */
+  readonly total: number;
+  /**
+   * Verifier Card UID.
+   */
+  readonly verifier_card_uid: string;
+  /**
+   * Resolved Verifier Card name (when readable).
+   */
+  readonly verifier_name?: string | null;
+  /**
+   * Resolved Verifier Card version (when readable).
+   */
+  readonly verifier_version?: string | null;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/verification/search`.
+ */
+export interface VerifySearchRequest {
+  /**
+   * Opaque continuation cursor bound to tenant, range, filters, and order.
+   */
+  readonly cursor?: string | null;
+  /**
+   * Sort direction (defaults to `desc`).
+   */
+  readonly direction?: VerifySortDirection | null;
+  /**
+   * Structured filters and optional `where_sql`.
+   */
+  readonly filters?: VerifyFilter;
+  /**
+   * Inclusive UTC start bound (`[from, to)`).
+   */
+  readonly from: string;
+  /**
+   * Optional grouping column (arranges rows without combining judgments).
+   */
+  readonly group_by?: VerifyGroupBy | null;
+  /**
+   * Whether to resolve Verifier Card display names in one server-side batch.
+   */
+  readonly include_labels?: boolean;
+  /**
+   * Page size (defaults to 50, max 200).
+   */
+  readonly limit?: number | null;
+  /**
+   * Sort column (defaults to `recorded_at`).
+   */
+  readonly sort?: VerifySortField | null;
+  /**
+   * Exclusive UTC end bound (`[from, to)`).
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/verification/search`.
+ */
+export interface VerifySearchResponse {
+  /**
+   * Ordered positional binds for `executed_sql`.
+   */
+  readonly executed_params: readonly QueryParam[];
+  /**
+   * Canonical SQL executed for Open-in-Query navigation (excludes internal auth predicates).
+   */
+  readonly executed_sql?: string | null;
+  /**
+   * Ordered authorized execution rows on this page.
+   */
+  readonly items: readonly VerifyExecutionRow[];
+  /**
+   * Opaque cursor for the next page, if lookahead found another row.
+   */
+  readonly next_cursor?: string | null;
+}
+
+/**
+ * Named summary series selectable on `POST /v1/tenants/{tenantKey}/verification/summary`.
+ */
+export type VerifySeriesKind = "timeline" | "verdicts" | "top_verifiers";
+
+/**
+ * Closed navigation state for a shared Verify board.
+ */
+export interface VerifyShortLinkState {
+  /**
+   * Sort direction (`asc` / `desc`).
+   */
+  readonly dir?: string | null;
+  /**
+   * Whether the facet rail is open.
+   */
+  readonly facet_open?: boolean | null;
+  /**
+   * Expanded facet fields (explicit empty list preserves closed facets).
+   */
+  readonly facets?: readonly string[] | null;
+  /**
+   * Inclusive UTC start bound.
+   */
+  readonly from?: string | null;
+  /**
+   * Optional grouping key.
+   */
+  readonly group_by?: string | null;
+  /**
+   * Selected Group IDs.
+   */
+  readonly groups?: readonly string[];
+  /**
+   * Selected pull requests.
+   */
+  readonly pull_requests?: readonly string[];
+  /**
+   * Selected repositories.
+   */
+  readonly repositories?: readonly string[];
+  /**
+   * Selected Run IDs.
+   */
+  readonly runs?: readonly string[];
+  /**
+   * Removable Service scope chip.
+   */
+  readonly service?: string | null;
+  /**
+   * Sort field.
+   */
+  readonly sort?: string | null;
+  /**
+   * Selected execution statuses.
+   */
+  readonly statuses?: readonly string[];
+  /**
+   * Selected subject names.
+   */
+  readonly subjects?: readonly string[];
+  /**
+   * Exclusive UTC end bound.
+   */
+  readonly to?: string | null;
+  /**
+   * Selected verdicts (including `"__null__"`).
+   */
+  readonly verdicts?: readonly string[];
+  /**
+   * Selected Verifier Card UIDs.
+   */
+  readonly verifiers?: readonly string[];
+  /**
+   * Committed SQL WHERE filter.
+   */
+  readonly where_sql?: string | null;
+}
+
+/**
+ * Sort direction shared across typed search requests.
+ */
+export type VerifySortDirection = "asc" | "desc";
+
+/**
+ * Sortable columns of Verify execution search.
+ */
+export type VerifySortField = "recorded_at" | "ended_at" | "started_at" | "duration_ms" | "status" | "verdict" | "subject_name" | "service_name";
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/verification/summary`.
+ */
+export interface VerifySummaryRequest {
+  /**
+   * Shared filters and optional `where_sql`.
+   */
+  readonly filters?: VerifyFilter;
+  /**
+   * Inclusive UTC start bound (`[from, to)`).
+   */
+  readonly from: string;
+  /**
+   * Named series to compute (defaults to all three when empty).
+   */
+  readonly series?: readonly VerifySeriesKind[];
+  /**
+   * Exclusive UTC end bound (`[from, to)`).
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/verification/summary`.
+ */
+export interface VerifySummaryResponse {
+  /**
+   * Synchronized timeline buckets (empty when `timeline` was not requested or failed).
+   */
+  readonly buckets: readonly VerifyBucketPoint[];
+  /**
+   * Section problem when timeline aggregation failed.
+   */
+  readonly buckets_problem?: WyrdProblem | null;
+  /**
+   * Resolved SQL bucket interval label (for example `"5 minutes"`).
+   */
+  readonly interval: string;
+  /**
+   * Bucket width in milliseconds.
+   */
+  readonly interval_ms: number;
+  /**
+   * Ranked Verifier counts with batched Card labels.
+   */
+  readonly top_verifiers: readonly VerifyRankedVerifier[];
+  /**
+   * Section problem when ranked Verifier aggregation failed.
+   */
+  readonly top_verifiers_problem?: WyrdProblem | null;
+  /**
+   * Total authorized executions across the window (absent if verdicts failed).
+   */
+  readonly total_executions?: number | null;
+  /**
+   * Whole-window verdict totals.
+   */
+  readonly verdicts: readonly VerifyVerdictCount[];
+  /**
+   * Section problem when verdict aggregation failed.
+   */
+  readonly verdicts_problem?: WyrdProblem | null;
+}
+
+/**
+ * Request body for `POST /v1/tenants/{tenantKey}/verification/values`.
+ */
+export interface VerifyValuesRequest {
+  /**
+   * Optional per-field opaque continuation cursors keyed by field name.
+   */
+  readonly cursors?: Readonly<Record<string, string>>;
+  /**
+   * Explicitly requested facet fields.
+   */
+  readonly fields: readonly VerifyFacetField[];
+  /**
+   * Shared filters and optional `where_sql` (each field omits only its own structured selection).
+   */
+  readonly filters?: VerifyFilter;
+  /**
+   * Inclusive UTC start bound (`[from, to)`).
+   */
+  readonly from: string;
+  /**
+   * Maximum values per field (defaults to 10, max 100).
+   */
+  readonly limit?: number | null;
+  /**
+   * Optional case-insensitive value substring filter.
+   */
+  readonly search?: string | null;
+  /**
+   * Exclusive UTC end bound (`[from, to)`).
+   */
+  readonly to: string;
+}
+
+/**
+ * Response body for `POST /v1/tenants/{tenantKey}/verification/values`.
+ */
+export interface VerifyValuesResponse {
+  /**
+   * One entry per requested field in request order.
+   */
+  readonly facets: readonly VerifyFacetResult[];
+}
+
+/**
+ * Whole-window execution count for one verdict value (or `null` for unfinished).
+ */
+export interface VerifyVerdictCount {
+  /**
+   * Authorized execution count.
+   */
+  readonly count: number;
+  /**
+   * Verdict spelling, or `null` for unfinished rows.
+   */
+  readonly verdict?: string | null;
 }
 
 /**

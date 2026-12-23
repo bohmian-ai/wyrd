@@ -35,7 +35,7 @@ impl BifrostIngestSink {
     /// # Arguments
     /// * `transport` - The gRPC ingest transport each sealed batch is forwarded to.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn new(transport: Arc<dyn IngestTransport<ClientByteGuard>>) -> Self {
         Self { transport }
     }

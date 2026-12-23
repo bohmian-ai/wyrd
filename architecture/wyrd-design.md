@@ -1003,7 +1003,7 @@ Provider Batch HTTP operations preserve request origin without new per-item
 asynchronous attribution or deduplication machinery.
 
 The normative examples and header contract are in
-changes/active/service-identity-and-telemetry/supplements/auth-system.md,
+changes/inactive/service-identity-and-telemetry/supplements/auth-system.md,
 Stock provider SDK context and approved examples. Physical defaults are unchanged.
 
 #### API key → JWT flow

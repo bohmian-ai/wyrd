@@ -45,29 +45,76 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bifrost_oracle::contracts::DecodedOtlp;
-use bifrost_oracle::gate::{AuthContext, IngestError, IngestOutcome, LogsOutcome};
+use bifrost_oracle::gate::{
+    AuthContext, IngestError, IngestOutcome, LogsOutcome, OtlpWireLimits, PreparedExport,
+};
+use bifrost_oracle::tables::logs::log_row_output_bytes;
+use bifrost_oracle::tables::metrics::MetricOutputWidths;
+use bifrost_oracle::tables::traces::SpanOutputWidths;
 use serde::Serialize;
 use std::sync::Arc;
+use wyrd_server_otlp_codec::{
+    DecodeBudget, DecodeError, DecodedLogs, DecodedTrace, decode_logs, decode_logs_json,
+    decode_metrics_json, decode_metrics_protobuf, decode_trace, decode_trace_json,
+    preflight_logs_json, preflight_logs_protobuf, preflight_metrics_json,
+    preflight_metrics_protobuf, preflight_trace_json, preflight_trace_protobuf,
+};
+use wyrd_tonic::otlp::logs_input::LogInput;
 use wyrd_tonic::otlp::logs_service::{ExportLogsServiceRequest, ExportLogsServiceResponse};
 use wyrd_tonic::otlp::metrics_service::{
     ExportMetricsServiceRequest, ExportMetricsServiceResponse,
 };
 use wyrd_tonic::otlp::trace_service::ExportTraceServiceResponse;
+use wyrd_tonic::otlp::traces_input::TraceInput;
 use wyrd_tonic::prost::Message;
 
-use crate::components::auth::Caller;
-use crate::http::error::WyrdErrorResponse;
-use crate::otlp_decode::{decode_trace, preflight_trace_protobuf};
-use crate::otlp_json::{preflight_logs_json, preflight_metrics_json, preflight_trace_json};
-use crate::otlp_logs_decode::{decode_logs, preflight_logs_protobuf};
-use crate::otlp_logs_json::decode_logs_json;
-use crate::otlp_metrics_decode::{decode_metrics_protobuf, preflight_metrics_protobuf};
-use crate::otlp_metrics_json::decode_metrics_json;
-use crate::otlp_trace_json::decode_trace_json;
 use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
+use wyrd_server_auth::Caller;
+use wyrd_server_bifrost::ServerGate;
+use wyrd_server_http::error::WyrdErrorResponse;
 use wyrd_spec::error::WyrdProblem;
+
+/// Authorize, attribute, and project one decoded trace export through
+/// [`ServerGate::prepare_trace_input`].
+///
+/// # Errors
+///
+/// Returns authorization, attribution, or projection errors.
+pub(crate) async fn prepare_decoded_trace(
+    decoded: &DecodedTrace<'_>,
+    gate: &ServerGate,
+    auth: &AuthContext,
+) -> Result<PreparedExport<IngestOutcome>, IngestError> {
+    match decoded {
+        DecodedTrace::Borrowed(input) => gate.prepare_trace_input(auth, input).await,
+        DecodedTrace::Generated(request) => {
+            gate.prepare_trace_input(auth, &TraceInput::from_generated(&request.resource_spans))
+                .await
+        }
+    }
+}
+
+/// Authorize, attribute, and project one decoded logs export through
+/// [`ServerGate::prepare_log_input`].
+///
+/// # Errors
+///
+/// Returns authorization, attribution, or projection errors.
+pub(crate) async fn prepare_decoded_logs(
+    decoded: &DecodedLogs<'_>,
+    gate: &ServerGate,
+    auth: &AuthContext,
+) -> Result<PreparedExport<LogsOutcome>, IngestError> {
+    match decoded {
+        DecodedLogs::Borrowed(input) => gate.prepare_log_input(auth, input).await,
+        DecodedLogs::Generated(request) => {
+            gate.prepare_log_input(auth, &LogInput::from_generated(&request.resource_logs))
+                .await
+        }
+    }
+}
 
 /// The OTLP signal type handled by a specific export endpoint.
 ///
@@ -76,9 +123,12 @@ use wyrd_spec::error::WyrdProblem;
 /// (`bifrost.traces.spans`, `bifrost.metrics.points`, `bifrost.logs.records`) rather
 /// than always reporting the traces table.
 #[derive(Clone, Copy, Debug)]
-enum OtlpSignal {
+pub(crate) enum OtlpSignal {
+    /// Trace exports.
     Traces,
+    /// Metric exports.
     Metrics,
+    /// Log exports.
     Logs,
 }
 
@@ -89,6 +139,54 @@ impl OtlpSignal {
             Self::Traces => "bifrost.traces.spans",
             Self::Metrics => "bifrost.metrics.points",
             Self::Logs => "bifrost.logs.records",
+        }
+    }
+
+    /// The decode budget of this signal under Gate's `limits`, charging the
+    /// widths its table definition projects.
+    pub(crate) fn budget(self, limits: OtlpWireLimits) -> DecodeBudget {
+        let budget = DecodeBudget {
+            request_bytes: limits.request_bytes,
+            expanded_bytes: limits.expanded_bytes(),
+            value_depth: limits.value_depth,
+            row: 0,
+            event: 0,
+            link: 0,
+            exemplar: 0,
+        };
+        match self {
+            Self::Traces => {
+                let widths = SpanOutputWidths::new();
+                DecodeBudget {
+                    row: widths.row,
+                    event: widths.event,
+                    link: widths.link,
+                    ..budget
+                }
+            }
+            Self::Metrics => {
+                let widths = MetricOutputWidths::new();
+                DecodeBudget {
+                    row: widths.row,
+                    exemplar: widths.exemplar,
+                    ..budget
+                }
+            }
+            Self::Logs => DecodeBudget {
+                row: log_row_output_bytes(),
+                ..budget
+            },
+        }
+    }
+}
+
+/// Convert a codec refusal into Gate's ingest error, which owns the public
+/// problem both transports render.
+pub(crate) fn decode_refusal(error: DecodeError) -> IngestError {
+    match error {
+        DecodeError::Decode(detail) => IngestError::Decode(detail),
+        DecodeError::PayloadTooLarge { bytes, limit } => {
+            IngestError::PayloadTooLarge { bytes, limit }
         }
     }
 }
@@ -241,7 +339,7 @@ where
 )]
 async fn export_traces(
     State(state): State<AppState>,
-    caller: Caller,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -254,14 +352,17 @@ async fn export_traces(
     let gate = bifrost.gate();
     let (owner, request) = match encoding {
         OtlpEncoding::Protobuf => {
-            let (plan, counts) = preflight_trace_protobuf(&body, gate.otlp_wire_limits())
-                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?;
+            let (plan, counts) =
+                preflight_trace_protobuf(&body, OtlpSignal::Traces.budget(gate.otlp_wire_limits()))
+                    .map_err(decode_refusal)
+                    .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?;
             let owner = gate
                 .reserve_otlp_decode(plan.reservation_bytes())
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?;
-            let prepared = decode_trace(&body, counts)
-                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?
-                .prepare(gate, &auth)
+            let decoded = decode_trace(&body, counts)
+                .map_err(decode_refusal)
+                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?;
+            let prepared = prepare_decoded_trace(&decoded, gate, &auth)
                 .await
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?;
             let wire_bytes = body.len();
@@ -275,8 +376,12 @@ async fn export_traces(
             return Ok(trace_response(encoding, &outcome));
         }
         OtlpEncoding::Json => {
-            let plan = preflight_trace_json(&body, bifrost.gate().otlp_wire_limits())
-                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?;
+            let plan = preflight_trace_json(
+                &body,
+                OtlpSignal::Traces.budget(bifrost.gate().otlp_wire_limits()),
+            )
+            .map_err(decode_refusal)
+            .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?;
             let mut owner = bifrost
                 .gate()
                 .reserve_otlp_decode(plan.reservation_bytes())
@@ -286,6 +391,7 @@ async fn export_traces(
                 .map_err(IngestError::from_scribe)
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?;
             let request = decode_trace_json(&body, plan.decode_bytes)
+                .map_err(decode_refusal)
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Traces))?;
             drop(scratch);
             (owner, request)
@@ -370,7 +476,7 @@ fn trace_response(encoding: OtlpEncoding, outcome: &IngestOutcome) -> Response {
 )]
 async fn export_metrics(
     State(state): State<AppState>,
-    caller: Caller,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -382,19 +488,28 @@ async fn export_metrics(
     let bifrost = Arc::clone(&state.bifrost);
     let (owner, request) = match encoding {
         OtlpEncoding::Protobuf => {
-            let plan = preflight_metrics_protobuf(&body, bifrost.gate().otlp_wire_limits())
-                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Metrics))?;
+            let plan = preflight_metrics_protobuf(
+                &body,
+                OtlpSignal::Metrics.budget(bifrost.gate().otlp_wire_limits()),
+            )
+            .map_err(decode_refusal)
+            .map_err(|e| ingest_error_to_response(e, OtlpSignal::Metrics))?;
             let owner = bifrost
                 .gate()
                 .reserve_otlp_decode(plan.reservation_bytes())
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Metrics))?;
             let request = decode_metrics_protobuf(&body, plan)
+                .map_err(decode_refusal)
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Metrics))?;
             (owner, request)
         }
         OtlpEncoding::Json => {
-            let plan = preflight_metrics_json(&body, bifrost.gate().otlp_wire_limits())
-                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Metrics))?;
+            let plan = preflight_metrics_json(
+                &body,
+                OtlpSignal::Metrics.budget(bifrost.gate().otlp_wire_limits()),
+            )
+            .map_err(decode_refusal)
+            .map_err(|e| ingest_error_to_response(e, OtlpSignal::Metrics))?;
             let mut owner = bifrost
                 .gate()
                 .reserve_otlp_decode(plan.reservation_bytes())
@@ -405,6 +520,7 @@ async fn export_metrics(
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Metrics))?;
             let request: ExportMetricsServiceRequest =
                 decode_metrics_json(&body, plan.decode_bytes)
+                    .map_err(decode_refusal)
                     .map_err(|e| ingest_error_to_response(e, OtlpSignal::Metrics))?;
             drop(scratch);
             (owner, request)
@@ -486,7 +602,7 @@ async fn export_metrics(
 )]
 async fn export_logs(
     State(state): State<AppState>,
-    caller: Caller,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, WyrdErrorResponse> {
@@ -499,14 +615,17 @@ async fn export_logs(
     let gate = bifrost.gate();
     let (owner, request) = match encoding {
         OtlpEncoding::Protobuf => {
-            let (plan, counts) = preflight_logs_protobuf(&body, gate.otlp_wire_limits())
-                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?;
+            let (plan, counts) =
+                preflight_logs_protobuf(&body, OtlpSignal::Logs.budget(gate.otlp_wire_limits()))
+                    .map_err(decode_refusal)
+                    .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?;
             let owner = gate
                 .reserve_otlp_decode(plan.reservation_bytes())
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?;
-            let prepared = decode_logs(&body, counts)
-                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?
-                .prepare(gate, &auth)
+            let decoded = decode_logs(&body, counts)
+                .map_err(decode_refusal)
+                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?;
+            let prepared = prepare_decoded_logs(&decoded, gate, &auth)
                 .await
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?;
             let wire_bytes = body.len();
@@ -520,8 +639,12 @@ async fn export_logs(
             return Ok(logs_response(encoding, &outcome));
         }
         OtlpEncoding::Json => {
-            let plan = preflight_logs_json(&body, bifrost.gate().otlp_wire_limits())
-                .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?;
+            let plan = preflight_logs_json(
+                &body,
+                OtlpSignal::Logs.budget(bifrost.gate().otlp_wire_limits()),
+            )
+            .map_err(decode_refusal)
+            .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?;
             let mut owner = bifrost
                 .gate()
                 .reserve_otlp_decode(plan.reservation_bytes())
@@ -531,6 +654,7 @@ async fn export_logs(
                 .map_err(IngestError::from_scribe)
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?;
             let request: ExportLogsServiceRequest = decode_logs_json(&body, plan.decode_bytes)
+                .map_err(decode_refusal)
                 .map_err(|e| ingest_error_to_response(e, OtlpSignal::Logs))?;
             drop(scratch);
             (owner, request)
@@ -584,10 +708,139 @@ fn ingest_error_to_response(error: IngestError, signal: OtlpSignal) -> WyrdError
 
 #[cfg(test)]
 mod tests {
-    use super::{OtlpEncoding, OtlpSignal, ingest_error_to_response};
+    use super::{OtlpEncoding, OtlpSignal, decode_refusal, ingest_error_to_response};
     use axum::http::{HeaderMap, StatusCode, header};
     use bifrost_oracle::gate::IngestError;
+    use bifrost_oracle::gate::attribution::{log_card_uids, span_card_uids};
+    use bifrost_oracle::limits::OTLP_WIRE_LIMITS;
+    use bifrost_oracle::tables::logs::{log_row_output_bytes, project_log_input};
+    use bifrost_oracle::tables::metrics::MetricOutputWidths;
+    use bifrost_oracle::tables::traces::{SpanOutputWidths, project_trace_input};
+    use wyrd_server_otlp_codec::{DecodeBudget, DecodeError, projection_fixtures};
     use wyrd_spec::vala::error::BifrostError;
+
+    /// Prove a borrowed trace decode projects and attributes exactly like the
+    /// generated decode of the same wire, under Gate's own budget.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a fixture falls back or either projection differs.
+    #[test]
+    fn borrowed_trace_decode_projects_like_generated_decode() {
+        let mut compared = 0;
+        projection_fixtures::for_each_trace_input(
+            OtlpSignal::Traces.budget(OTLP_WIRE_LIMITS),
+            |generated, borrowed| {
+                let (expected, expected_outcome) =
+                    project_trace_input(generated, None, usize::MAX).expect("generated projects");
+                let (batch, outcome) =
+                    project_trace_input(borrowed, None, usize::MAX).expect("borrowed projects");
+                assert_eq!(batch, expected);
+                assert_eq!(outcome.accepted_spans, expected_outcome.accepted_spans);
+                assert_eq!(outcome.rejected_spans, expected_outcome.rejected_spans);
+                assert_eq!(
+                    outcome.rejection_message,
+                    expected_outcome.rejection_message
+                );
+                assert_eq!(span_card_uids(borrowed), span_card_uids(generated));
+                compared += 1;
+            },
+        );
+        assert_eq!(compared, 5, "every fixture is compared");
+    }
+
+    /// Prove a borrowed log decode projects and attributes exactly like the
+    /// generated decode of the same wire, under Gate's own budget.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a fixture falls back or either projection differs.
+    #[test]
+    fn borrowed_log_decode_projects_like_generated_decode() {
+        let mut compared = 0;
+        projection_fixtures::for_each_log_input(
+            OtlpSignal::Logs.budget(OTLP_WIRE_LIMITS),
+            |generated, borrowed| {
+                let (expected, expected_outcome) =
+                    project_log_input(generated, None, usize::MAX).expect("generated projects");
+                let (batch, outcome) =
+                    project_log_input(borrowed, None, usize::MAX).expect("borrowed projects");
+                assert_eq!(batch, expected);
+                assert_eq!(outcome.accepted_records, expected_outcome.accepted_records);
+                assert_eq!(outcome.rejected_records, expected_outcome.rejected_records);
+                assert_eq!(
+                    outcome.rejection_message,
+                    expected_outcome.rejection_message
+                );
+                assert_eq!(log_card_uids(borrowed), log_card_uids(generated));
+                compared += 1;
+            },
+        );
+        assert_eq!(compared, 4, "every fixture is compared");
+    }
+
+    /// Prove each signal's budget carries Gate's ceilings and its own table's
+    /// widths, and zero for widths it does not project.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a ceiling or width differs from its owner.
+    #[test]
+    fn budget_carries_gate_ceilings_and_table_widths() {
+        let base = DecodeBudget {
+            request_bytes: OTLP_WIRE_LIMITS.request_bytes,
+            expanded_bytes: OTLP_WIRE_LIMITS.expanded_bytes(),
+            value_depth: OTLP_WIRE_LIMITS.value_depth,
+            row: 0,
+            event: 0,
+            link: 0,
+            exemplar: 0,
+        };
+        let spans = SpanOutputWidths::new();
+        assert_eq!(
+            OtlpSignal::Traces.budget(OTLP_WIRE_LIMITS),
+            DecodeBudget {
+                row: spans.row,
+                event: spans.event,
+                link: spans.link,
+                ..base
+            }
+        );
+        let points = MetricOutputWidths::new();
+        assert_eq!(
+            OtlpSignal::Metrics.budget(OTLP_WIRE_LIMITS),
+            DecodeBudget {
+                row: points.row,
+                exemplar: points.exemplar,
+                ..base
+            }
+        );
+        assert_eq!(
+            OtlpSignal::Logs.budget(OTLP_WIRE_LIMITS),
+            DecodeBudget {
+                row: log_row_output_bytes(),
+                ..base
+            }
+        );
+        assert!(spans.row > 0 && points.row > 0 && log_row_output_bytes() > 0);
+    }
+
+    /// Prove a codec refusal keeps its detail and byte counts.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a refusal changes kind or loses a field.
+    #[test]
+    fn codec_refusals_keep_their_detail_and_sizes() {
+        assert!(matches!(
+            decode_refusal(DecodeError::Decode("bad tag 7".to_owned())),
+            IngestError::Decode(detail) if detail == "bad tag 7"
+        ));
+        assert!(matches!(
+            decode_refusal(DecodeError::PayloadTooLarge { bytes: 9, limit: 4 }),
+            IngestError::PayloadTooLarge { bytes: 9, limit: 4 }
+        ));
+    }
 
     /// Build request headers for an encoding-selection test.
     fn headers_with(content_type: &str) -> HeaderMap {

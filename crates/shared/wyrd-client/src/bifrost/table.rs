@@ -477,6 +477,14 @@ pub struct WriterTable {
 }
 
 impl WriterTable {
+    /// Test-support constructor for a [`WriterTable`] with an explicit schema
+    /// and version.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn new_for_test(fqn: &str, schema: SchemaRef, table_version: TableVersion) -> Self {
+        Self::new(fqn, schema, table_version)
+    }
+
     /// Build a described destination from its resolved config.
     #[must_use]
     pub(crate) fn new(fqn: &str, schema: SchemaRef, table_version: TableVersion) -> Self {

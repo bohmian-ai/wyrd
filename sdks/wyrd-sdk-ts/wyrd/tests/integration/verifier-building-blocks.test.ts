@@ -98,13 +98,6 @@ const CONTROLS = ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"];
 /** The stable code of a permission denial, carried by every denied tool call's error. */
 const DENIED = "WYRD_PERMISSION_403_DENIED_RBAC";
 
-/**
- * The stable code of a query the caller may make but whose table no grant
- * covers: Card read admits the query surface for managed verification rows,
- * and an ordinary telemetry table still needs its own query grant.
- */
-const QUERY_FORBIDDEN = "WYRD_VALA_403_QUERY_FORBIDDEN";
-
 /** The permissions every `tool-review` principal holds: run any Verifier and invoke the gateway its investigator calls the model through. */
 const VERIFIES = ["verifier:run", "gateway:invoke"];
 
@@ -1086,7 +1079,7 @@ test("hosted tools need the tool and domain grants", async ({ server, provider, 
   for (const [name, extra, allowed, queryDenial] of [
     ["all_tools", ["tool:invoke", "cards:read", "bifrost_query:read"], TOOLS, DENIED],
     ["no_tool_grant", ["cards:read", "bifrost_query:read"], [], DENIED],
-    ["no_domain_grant", ["tool:invoke", "cards:read"], [TOOLS[0], TOOLS[2]], QUERY_FORBIDDEN],
+    ["no_domain_grant", ["tool:invoke", "cards:read"], [TOOLS[0], TOOLS[2]], DENIED],
   ] as const) {
     const credential = server.scopedApiKey(name, [...VERIFIES, ...extra]);
 
@@ -1174,6 +1167,7 @@ test("code_mode_reduces_evidence_and_preserves_citations", async ({ server, prov
   const credential = server.scopedApiKey("code_reducer", [
     ...VERIFIES,
     "verifier:read",
+    "executions:read",
     "tool:invoke",
     "cards:read",
     "bifrost_query:read",
@@ -1219,7 +1213,7 @@ test("code_mode_reduces_evidence_and_preserves_citations", async ({ server, prov
         [TOOLS[1], false],
         [TOOLS[0], true],
       ],
-      `query ${QUERY_FORBIDDEN} repaired True`,
+      `query ${DENIED} repaired True`,
     ],
     [
       "NESTED all_tools",
@@ -1243,7 +1237,7 @@ test("code_mode_reduces_evidence_and_preserves_citations", async ({ server, prov
       name,
     ).toEqual([["model", TOOLS[2], true], ...children.map(([tool, allowed]) => ["code", tool, allowed])]);
     for (const call of calls.filter((each) => each.error != null)) {
-      expect(call.error, name).toContain(QUERY_FORBIDDEN);
+      expect(call.error, name).toContain(DENIED);
       expect([call.output_sha256 ?? null, call.returned_bytes], name).toEqual([null, 0]);
     }
     const turn = provider.received.find(

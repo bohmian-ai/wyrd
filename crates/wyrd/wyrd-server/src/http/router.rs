@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::Request;
+use axum::extract::{FromRef, Request};
 use axum::middleware;
 use tower::ServiceBuilder;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -18,41 +18,35 @@ use utoipa::{Modify, OpenApi};
 use utoipa_axum::router::OpenApiRouter;
 use wyrd_spec::error::WyrdError;
 
-use crate::bifrost::routes::router as bifrost_router;
-use crate::components::admin::{admin_router, identity_router};
-use crate::components::analytics::analytics_router;
-use crate::components::auth::AuthenticatedPrincipal;
-use crate::components::auth::auth_router;
-use crate::components::cards::cards_router;
-use crate::components::experiments::experiments_router;
-use crate::components::gateway::{gateway_ingress_router, gateway_router};
-use crate::components::github::{github_router, github_setup_router, github_webhook_router};
-use crate::components::health::health_router;
-use crate::components::operators::operator_connections_router;
-use crate::components::platform::{
-    platform_auth_router, platform_console_router, platform_credentials_router,
-    platform_identity_router, platform_login_router, platform_router, platform_social_router,
-    platform_stored_secrets_router, platform_telemetry_router,
+use wyrd_server_analytics::{
+    analytics_router, bifrost_router, observe_router, query_router, rum_router, short_links_router,
+    usage_router,
 };
-use crate::components::principals::principals_router;
-use crate::components::rum::rum_router;
-use crate::components::storage::storage_router;
-use crate::components::tenant_policy::routes::{
-    platform_tenant_policy_router, tenant_policy_router,
-};
-use crate::components::usage::usage_router;
-use crate::components::verification::verification_router;
-use crate::http::error::WyrdErrorResponse;
-use crate::http::middleware::authenticate::{
+use wyrd_server_auth::AuthHandles;
+use wyrd_server_gateway::{gateway_ingress_router, gateway_router};
+use wyrd_server_github::{github_router, github_setup_router, github_webhook_router};
+use wyrd_server_http::HttpPrincipal;
+use wyrd_server_http::error::WyrdErrorResponse;
+use wyrd_server_http::middleware::authenticate::{
     private_responses, require_authenticated, require_bifrost_authenticated,
     require_otlp_authenticated, require_tenant_authenticated, require_tenant_route,
 };
+use wyrd_server_platform::{
+    admin_router, auth_router, identity_router, operator_connections_router,
+    permissions_catalog_router, platform_auth_router, platform_console_router,
+    platform_credentials_router, platform_identity_router, platform_login_router, platform_router,
+    platform_social_router, platform_stored_secrets_router, platform_telemetry_router,
+    platform_tenant_policy_router, principals_router, tenant_policy_router,
+};
+use wyrd_server_registry::{cards_router, experiments_router, storage_router};
+use wyrd_server_verification::verification_router;
+
+use crate::components::health::health_router;
 use crate::http::openapi::{
     BrowserSessionAddon, ProblemMediaAddon, SecurityAddon, TENANT_MOUNT, TenantRouteAddon,
     WyrdApiDoc,
 };
 use crate::http::otlp::router as otlp_router;
-use crate::query::routes::router as query_router;
 use crate::state::AppState;
 
 /// Build the HTTP router with shared server state.
@@ -61,10 +55,10 @@ pub fn build_router(state: AppState) -> Router {
     // Unprotected: /healthz and /readyz skip the fallible middleware stack so
     // they can respond even when inner layers are under pressure or broken.
     let unprotected = health_router().layer(CatchPanicLayer::custom(
-        crate::http::error::wyrd_panic_response,
+        wyrd_server_http::error::wyrd_panic_response,
     ));
 
-    let auth_routes = auth_router();
+    let auth_routes = auth_router(state.platform_state().clone());
 
     // Default-deny: authentication is a property of the whole /v1 nest, not any
     // single handler. Each route group carries the verification layer for its
@@ -79,54 +73,61 @@ pub fn build_router(state: AppState) -> Router {
     // Both product groups are mounted under `/v1/tenants/{tenantKey}`, and
     // inside each group's authentication layer `require_tenant_route` refuses
     // a key that is not the verified caller's own tenant before any handler.
-    let tenant_route = || middleware::from_fn_with_state(state.clone(), require_tenant_route);
-    let bifrost_group = OpenApiRouter::new()
-        .merge(bifrost_router())
-        .merge(query_router())
+    let auth = AuthHandles::from_ref(&state);
+    let tenant_route = || middleware::from_fn_with_state(auth.clone(), require_tenant_route);
+    let bifrost_group: OpenApiRouter<()> = OpenApiRouter::new()
+        .merge(bifrost_router(state.analytics().clone()))
+        .merge(query_router(state.analytics().clone()))
         .layer(tenant_route())
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            auth.clone(),
             require_bifrost_authenticated,
         ));
     // OTLP alone also admits a stock exporter's `x-wyrd-api-key`.
-    let otlp_group = otlp_router().layer(middleware::from_fn_with_state(
-        state.clone(),
-        require_otlp_authenticated,
-    ));
-    let tenant_group = OpenApiRouter::new()
-        .merge(storage_router(&state))
-        .merge(cards_router())
-        .merge(experiments_router())
-        .merge(principals_router())
-        .merge(analytics_router())
-        .merge(verification_router())
-        .merge(operator_connections_router())
-        .merge(admin_router())
-        .merge(identity_router())
-        .merge(gateway_router())
-        .merge(rum_router())
-        .merge(github_router())
-        .merge(usage_router())
-        .merge(tenant_policy_router())
+    let otlp_group: OpenApiRouter<()> =
+        otlp_router()
+            .with_state(state.clone())
+            .layer(middleware::from_fn_with_state(
+                auth.clone(),
+                require_otlp_authenticated,
+            ));
+    let tenant_group: OpenApiRouter<()> = OpenApiRouter::new()
+        .merge(principals_router(state.platform_state().clone()))
+        .merge(operator_connections_router(state.platform_state().clone()))
+        .merge(admin_router(state.platform_state().clone()))
+        .merge(identity_router(state.platform_state().clone()))
+        .merge(tenant_policy_router(state.platform_state().clone()))
+        .merge(storage_router(state.registry().clone()))
+        .merge(cards_router(state.registry().clone()))
+        .merge(experiments_router(state.registry().clone()))
+        .merge(analytics_router(state.analytics().clone()))
+        .merge(observe_router(state.analytics().clone()))
+        .merge(short_links_router(state.analytics().clone()))
+        .merge(rum_router(state.analytics().clone()))
+        .merge(usage_router(state.analytics().clone()))
+        .merge(gateway_router(state.gateway_state().clone()))
+        .merge(github_router(state.github_state().clone()))
+        .merge(verification_router(state.verification_state().clone()))
         .layer(tenant_route())
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            auth.clone(),
             require_tenant_authenticated,
         ));
     // GitHub returns every tenant's browser to the one App's fixed Setup URL
     // and callback, so those two stay outside the tenant mount: they
     // authenticate the tenant caller exactly as the product routes do, and the
     // caller's verified tenant, not a path key, selects the connection.
-    let github_setup_group = github_setup_router().layer(middleware::from_fn_with_state(
-        state.clone(),
-        require_tenant_authenticated,
-    ));
+    let github_setup_group: OpenApiRouter<()> = github_setup_router(state.github_state().clone())
+        .layer(middleware::from_fn_with_state(
+            auth.clone(),
+            require_tenant_authenticated,
+        ));
     // The shared permission catalog carries static vocabulary only, so it
     // stays outside the tenant mount: cookie calls select one workspace with
     // `?tenant=<key>`, and bearer calls use the verified principal.
-    let shared_access_group =
-        crate::components::principals::access::permissions_catalog_router().layer(
-            middleware::from_fn_with_state(state.clone(), require_tenant_authenticated),
+    let shared_access_group: OpenApiRouter<()> =
+        permissions_catalog_router(state.platform_state().clone()).layer(
+            middleware::from_fn_with_state(auth.clone(), require_tenant_authenticated),
         );
     // The routes whose layer also accepts a browser session, read from the
     // registrations that mount them, so the document offers the cookie there
@@ -148,16 +149,17 @@ pub fn build_router(state: AppState) -> Router {
     // GitHub's webhook authenticates by its delivery signature, verified by
     // the handler before anything is read or routed. It and OTLP are protocol
     // surfaces, so they stay outside the tenant mount.
-    let v1_group = OpenApiRouter::new()
+    let v1_group: OpenApiRouter<()> = OpenApiRouter::new()
+        .fallback(v1_not_found)
+        .with_state(state.clone())
         .nest(
             TENANT_MOUNT.trim_start_matches("/v1"),
             tenant_group.merge(bifrost_group),
         )
         .merge(github_setup_group)
         .merge(shared_access_group)
-        .merge(github_webhook_router())
-        .merge(otlp_group)
-        .fallback(v1_not_found);
+        .merge(github_webhook_router(state.github_state().clone()))
+        .merge(otlp_group);
 
     // One MCP endpoint on the one public listener. It sits inside the same
     // protected edge as `/v1` — request-id, panic capture, load-shed,
@@ -170,9 +172,12 @@ pub fn build_router(state: AppState) -> Router {
     // route layer so it guards `/mcp` alone: a path no route matches stays an
     // ordinary miss rather than an authentication challenge.
     let mcp_route = Router::new()
-        .route_service("/mcp", crate::mcp::mcp_service(&state))
+        .route_service(
+            "/mcp",
+            wyrd_server_mcp::mcp_service(state.mcp_state().clone()),
+        )
         .route_layer(middleware::from_fn_with_state(
-            state.clone(),
+            auth.clone(),
             require_authenticated,
         ));
 
@@ -182,22 +187,24 @@ pub fn build_router(state: AppState) -> Router {
     // keep in step with this one. Gateway inference sits outside `/v1`'s
     // default-deny layer because each protocol authenticates its own SDK
     // credential carrier, but it is documented by the same composition.
-    let api = OpenApiRouter::with_openapi(WyrdApiDoc::openapi())
+    let platform = state.platform_state().clone();
+    let api: OpenApiRouter<()> = OpenApiRouter::with_openapi(WyrdApiDoc::openapi())
         .merge(auth_routes)
-        .merge(platform_auth_router())
-        .merge(platform_login_router())
-        .merge(platform_console_router())
-        .merge(platform_router())
-        .merge(platform_tenant_policy_router())
-        .merge(platform_identity_router())
-        .merge(platform_social_router())
-        .merge(platform_credentials_router())
-        .merge(platform_stored_secrets_router())
-        .merge(platform_telemetry_router())
-        .merge(gateway_ingress_router(&state))
-        .nest("/v1", v1_group);
+        .merge(platform_auth_router(platform.clone()))
+        .merge(platform_login_router(platform.clone()))
+        .merge(platform_console_router(platform.clone()))
+        .merge(platform_router(platform.clone()))
+        .merge(platform_tenant_policy_router(platform.clone()))
+        .merge(platform_identity_router(platform.clone()))
+        .merge(platform_social_router(platform.clone()))
+        .merge(platform_credentials_router(platform.clone()))
+        .merge(platform_stored_secrets_router(platform.clone()))
+        .merge(platform_telemetry_router(platform.clone()));
     #[cfg(feature = "bench")]
-    let api = api.merge(crate::components::platform::benchmark::platform_benchmark_router());
+    let api = api.merge(wyrd_server_platform::platform_benchmark_router(platform));
+    let api: OpenApiRouter<()> = api
+        .merge(gateway_ingress_router(state.gateway_state().clone()))
+        .nest("/v1", v1_group);
     let (routed, mut document) = api.split_for_parts();
     // The document-wide modifiers run after composition because they read the
     // assembled paths.
@@ -213,7 +220,7 @@ pub fn build_router(state: AppState) -> Router {
     let protected = apply_protected_edge(routed.merge(mcp_route), &state);
 
     let router = Router::new()
-        .merge(unprotected)
+        .merge(unprotected.with_state(state))
         .route(
             "/openapi.json",
             axum::routing::get(move || {
@@ -222,13 +229,12 @@ pub fn build_router(state: AppState) -> Router {
             }),
         )
         .merge(protected)
-        .with_state(state)
         .merge(crate::http::spa::SpaAssets::embedded().router())
         .layer(axum::middleware::from_fn(
-            crate::http::middleware::metrics::track_metrics,
+            wyrd_server_http::middleware::metrics::track_metrics,
         ))
         .layer(axum::middleware::from_fn(
-            crate::http::middleware::trace_context::attach_trace_context,
+            wyrd_server_http::middleware::trace_context::attach_trace_context,
         ));
     traced(router, tenant_spans)
 }
@@ -387,19 +393,19 @@ where
 {
     let inner_stack = ServiceBuilder::new()
         .layer(HandleErrorLayer::new(
-            crate::http::error::map_tower_error_to_wyrd,
+            wyrd_server_http::error::map_tower_error_to_wyrd,
         ))
         .layer(
-            crate::http::middleware::edge_capacity::EdgeCapacityLayer::new(
+            wyrd_server_http::middleware::edge_capacity::EdgeCapacityLayer::new(
                 state.settings.limits.concurrency,
             ),
         )
         .layer(
-            crate::http::middleware::edge_timeout::EdgeTimeoutLayer::new(
+            wyrd_server_http::middleware::edge_timeout::EdgeTimeoutLayer::new(
                 state.settings.limits.timeout,
             ),
         )
-        .layer(crate::http::middleware::body_limit::wyrd_body_limit(
+        .layer(wyrd_server_http::middleware::body_limit::wyrd_body_limit(
             state.settings.limits.body_bytes,
             state
                 .bifrost
@@ -417,11 +423,10 @@ where
         .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(inner_stack)
         .layer(CatchPanicLayer::custom(
-            crate::http::error::wyrd_panic_response,
+            wyrd_server_http::error::wyrd_panic_response,
         ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            crate::http::middleware::request_id::attach_request_id,
+        .layer(middleware::from_fn(
+            wyrd_server_http::middleware::request_id::attach_request_id,
         ))
         .layer(middleware::from_fn(private_responses))
 }
@@ -435,7 +440,7 @@ where
 /// # Errors
 /// Always returns an error: the extractor's `400`/`401`/`503`, or `404`.
 async fn v1_not_found(
-    _principal: AuthenticatedPrincipal,
+    _principal: HttpPrincipal,
     request: Request,
 ) -> Result<(), WyrdErrorResponse> {
     Err(WyrdError::NotFound {
@@ -455,7 +460,7 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::*;
-    use wyrd_testing::logs::LogCapture;
+    use wyrd_dev_fixtures::logs::LogCapture;
 
     /// Send `GET path` through `router` and return the response status.
     ///

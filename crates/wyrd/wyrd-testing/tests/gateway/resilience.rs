@@ -11,7 +11,7 @@
 //! public surface — the listener is shut down gracefully, so the connection is
 //! simply refused. That refusal, and the terminal error frame an open stream
 //! receives on drain, are proven in-process by
-//! `wyrd_server::components::gateway::pg_invocation_tests::gateway_onboards_compatible_provider_at_runtime`,
+//! `wyrd_server_gateway::pg_invocation_tests::gateway_onboards_compatible_provider_at_runtime`,
 //! which drives the same handlers over real HTTP dispatch.
 
 use std::collections::{BTreeMap, BTreeSet};

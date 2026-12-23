@@ -10,7 +10,7 @@ use wyrd_client::bifrost::BifrostOptions;
 use wyrd_client::bifrost::Correlation;
 use wyrd_runtime::permission::PermissionSet;
 use wyrd_runtime::{Permission, Principal, PrincipalKind};
-use wyrd_server::query::scheduled::ScheduledQueryCaller;
+use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::request_id::RequestId;
@@ -19,6 +19,8 @@ use wyrd_spec::vala::api::{AuthMethod, BifrostQueryRequest, QueryClass, QueryStr
 use wyrd_testing::WyrdTestServer;
 use wyrd_tonic::wyrd::v1 as proto;
 use wyrd_tonic::wyrd::v1::bifrost_query_service_client::BifrostQueryServiceClient;
+
+mod object_denial;
 
 /// Boxed error carried by every helper in this journey.
 pub(super) type ServerJourneyError = Box<dyn std::error::Error + Send + Sync>;
@@ -447,8 +449,8 @@ async fn prove_shared_query_surfaces() -> Result<(), ServerJourneyError> {
 
     // The same statement through the server's own caller: same entry, same
     // terminal contract, same selected path.
-    let caller = ScheduledQueryCaller::new(
-        server.state().clone(),
+    let caller = AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&server.state().bifrost),
         scheduled_context(tenant)?,
         tokio_util::sync::CancellationToken::new(),
     );
@@ -475,8 +477,8 @@ async fn prove_shared_query_surfaces() -> Result<(), ServerJourneyError> {
     // Cancellation settles the stream rather than abandoning it.
     let cancellation = tokio_util::sync::CancellationToken::new();
     cancellation.cancel();
-    let cancelled = ScheduledQueryCaller::new(
-        server.state().clone(),
+    let cancelled = AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&server.state().bifrost),
         scheduled_context(tenant)?,
         cancellation,
     )
@@ -688,8 +690,8 @@ async fn prove_scheduled_analytical_peer_loss() -> Result<(), ServerJourneyError
     let scheduled = {
         let context = scheduled_context(tenant)?;
         tokio::spawn(async move {
-            ScheduledQueryCaller::new(
-                leader_state,
+            AuthorizedQueryRunner::new(
+                std::sync::Arc::clone(&leader_state.bifrost),
                 context,
                 tokio_util::sync::CancellationToken::new(),
             )
@@ -862,8 +864,8 @@ async fn prove_scheduled_analytical_completion(
     let chain = journey_delegation_chain();
     let delegated = scheduled_context(tenant)?.with_delegation_chain(chain.clone());
     let delegated_request_id = delegated.request_id.to_string();
-    let outcome = ScheduledQueryCaller::new(
-        ingress.state().clone(),
+    let outcome = AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&ingress.state().bifrost),
         delegated,
         tokio_util::sync::CancellationToken::new(),
     )
@@ -919,8 +921,8 @@ async fn prove_scheduled_analytical_completion(
         .worker()
         .bind_execute_pause_for_test(std::sync::Arc::clone(&pause));
     let cancellation = tokio_util::sync::CancellationToken::new();
-    let caller = ScheduledQueryCaller::new(
-        ingress.state().clone(),
+    let caller = AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&ingress.state().bifrost),
         scheduled_context(tenant)?,
         cancellation.clone(),
     );
@@ -1132,6 +1134,11 @@ async fn prove_object_scoped_role_matrix() -> Result<(), ServerJourneyError> {
         .into());
     }
 
+    object_denial::prove_scheduled_object_denial(
+        &server,
+        uuid::Uuid::from_bytes(*logs_uid.as_bytes()),
+    )
+    .await?;
     prove_scoped_bearer_over_grpc(&server, &analyst).await?;
 
     server.shutdown().await?;
@@ -1885,9 +1892,9 @@ const EDGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 #[ignore = "requires the serialized Postgres-backed journey lane"]
 async fn query_edge_timeout_yields_to_oracle_deadline() -> Result<(), ServerJourneyError> {
     let server = WyrdTestServer::builder()
-        .with_limits_for_test(wyrd_server::state::LimitsConfig {
+        .with_limits_for_test(wyrd_server_foundation::LimitsConfig {
             timeout: EDGE_LIMIT,
-            ..wyrd_server::state::LimitsConfig::default()
+            ..wyrd_server_foundation::LimitsConfig::default()
         })
         .start_bound()
         .await?;
@@ -2236,9 +2243,9 @@ async fn configured_default_deadline_is_shared_by_local_and_forwarded_queries()
 -> Result<(), ServerJourneyError> {
     let cluster = wyrd_testing::bifrost::WyrdTestCluster::start_spec(
         wyrd_testing::bifrost::BifrostClusterSpec::role_separated().with_oracle_runtime_for_test(
-            wyrd_server::config::OracleRuntimeConfig {
+            wyrd_server_bifrost::config::OracleRuntimeConfig {
                 default_query_deadline_ms: CONFIGURED_DEADLINE_MS.unsigned_abs(),
-                ..wyrd_server::config::OracleRuntimeConfig::default()
+                ..wyrd_server_bifrost::config::OracleRuntimeConfig::default()
             },
         ),
     )

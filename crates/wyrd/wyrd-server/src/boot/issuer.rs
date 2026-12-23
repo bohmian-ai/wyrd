@@ -7,7 +7,7 @@
 //! [`TrustedIssuer`] domain type, encrypts any client secret with the sealing
 //! key (keeping an unchanged committed envelope), and upserts the row into `wyrd.auth_trusted_issuers`. Postgres is then
 //! the single source of issuer resolution for every request via
-//! [`crate::auth::pg_resolvers::PgIssuerResolver`].
+//! [`wyrd_auth::pg_resolvers::PgIssuerResolver`].
 //!
 //! Issuer trust is tenant-scoped (F02). Boot has no request `Host` to derive
 //! the tenant from, so the operator declares the deployment's implicit tenant
@@ -38,11 +38,11 @@ use wyrd_sql::queries::auth::{
 };
 use wyrd_sql::row_types::auth::TrustedIssuerRow;
 
-use crate::auth::pg_resolvers::{
+use crate::boot::ServerBootError;
+use wyrd_auth::pg_resolvers::{
     IssuerSealError, binding_write_from_binding, client_auth_label, issuer_write_from_trusted,
     issuer_write_with_envelope, trusted_issuer_secret_matches,
 };
-use crate::boot::ServerBootError;
 use wyrd_spec::auth::IssuerTokenPolicy;
 
 use crate::config::{ClaimMappingEntry, ClientAuthEntry, IssuerEntry};
@@ -636,7 +636,7 @@ mod pg_tests {
         let entry = issuer_entry(UNREACHABLE_ISSUER);
         let trusted = build_trusted_issuer(&entry, tenant_id, fake_jwks_uri(UNREACHABLE_ISSUER))
             .expect("issuer maps");
-        let write = crate::auth::pg_resolvers::issuer_write_from_trusted(&trusted, Some(&key))
+        let write = wyrd_auth::pg_resolvers::issuer_write_from_trusted(&trusted, Some(&key))
             .await
             .expect("issuer encodes");
         let mut conn = fixture.tenant_conn().await.expect("tenant conn");

@@ -1,23 +1,24 @@
 ---
 name: wyrd-implement
-description: Implement and verify one bounded Wyrd task or review-produced remediation task, owning reversible local decisions and making the smallest sufficient change.
+description: Implement one verified Wyrd slice or a bounded correction from its current review entry. Reuse existing coverage and run affected checks.
 ---
 
 # Wyrd Implement
 
-Implement one whole task, prove it, record the evidence in the task file, and
-inspect the final diff. Work within the approved spec and accepted scope.
-Own reversible implementation choices. Keep the original task as the plan. Return to the caller once,
-when the task is done or a stop rule below applies. Do not spawn acceptance checkers or reviewers,
-invoke task/change review, or automatically launch a review workflow. The
-maintainer initiates reviews; diagnosticians investigate failures only.
+Implement one assigned slice or correction and return evidence. Follow the
+[delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence).
+An authorized caller can continue to independent review in the same session.
+An implementation request alone ends at handoff. Never approve your own work.
 
 ## Establish the contract
 
 Read the approved spec, the original task, and applicable repository authority.
-For remediation, also read the review verdict and the remediation task under
-`changes/active/<slug>/review/<review-name>/`. The approved spec and governing
-authority define behavior; the task and validated findings identify work and
+For remediation, read the relevant `changes/active/<slug>/review.md` entry
+or the existing packet's verdict and remediation task. Respect the
+[repair limit](../../../changes/spec-driven-development.md#review-and-remediation)
+before editing. For integrated findings follow the linked tasks and preserve
+the integrated round count through handoff. The approved spec and governing
+authority define behavior. The task and validated findings identify work and
 proof gaps within it. Preserve portions already satisfying the contract.
 
 Read `AGENTS.md`, the nested `AGENTS.md` files for every directory the diff touches,
@@ -66,6 +67,12 @@ Never use that exception to bypass an active approved spec.
 
 ## Implement
 
+Trace the real input through its owner, state transitions and storage to the
+consumer. Check the approved architecture, reusable path and invariants first.
+If the task bundles a new foundation with dependent rollout that needs an
+earlier review, return the concrete sequencing conflict for task correction
+before replicating the design. Preserve explicitly approved sequencing.
+
 Implement the smallest cohesive change satisfying the acceptance criteria. Make
 local decisions yourself, including helper decomposition, private signatures,
 module placement inside the established owner, local control flow, use of
@@ -73,6 +80,18 @@ already-approved dependencies, and test structure within the
 accepted boundaries. Reuse the nearest
 repository behavior before adding code, abstractions, configuration, features,
 or dependencies.
+
+Model every durable identity and asynchronous workflow in its authoritative
+owner using exclusive states and typed contracts (router search validators,
+session-scoped Query keys, typed server/chart projections) rather than split
+mutable fields, page-local state machines bypassing shared owners, or
+component-local flag/ref/`Set`/`Map` patch chains. Never cite task, finding, or
+remediation IDs in production code or comments.
+
+When fixing a defect or remediation finding — especially if a prior fix failed
+on the same invariant — inspect why the owning design permitted the failure and
+repair the owning abstraction across all sibling transitions instead of
+patching one failing scenario.
 
 Revalidate relevant reuse evidence against current source before adding
 graph stores, traversals, loaders, parsers, transports, validators, lifecycle
@@ -98,12 +117,21 @@ Drive the task in focused increments, including remediation:
 2. Check the failure cause when available. A setup error or missing symbol
    proves no behavior. Investigate an unexpected pass before changing code.
 3. Make the test pass, refactor and rerun affected checks. Before marking a
-   case complete, inspect the executed assertion and identify the plausible
-   incorrect behavior it would detect. Confirm the required setup occurred,
-   the real caller reached the owner and the specified trigger caused the
-   observation. For a limit, verify useful work occurred and the probe would
-   count prohibited behavior. Missing prerequisites must fail the required
-   selection, never silently skip the case. Leave unsupported claims open.
+   case or remediation closed, verify all four **falsifiability** elements:
+   (a) the exact production failure being prevented, (b) the real triggering
+   action, (c) the independently expected result (never self-derived from the
+   code under test), and (d) the assertion that fails if the fix is reverted.
+   Confirm the required setup occurred, the real caller reached the owner, and
+   the specified trigger caused the observation. For browser journeys, keep
+   real-server execution and distinguish the lifecycle events actually
+   exercised. Share setup or a journey when each observation remains independent.
+   Separate incompatible triggers such as successful late completion and
+   `AbortSignal` cancellation. Never offer request
+   cancellation as proof of successful late-response handling, fabricate
+   continuation state, use proxy triggers, or weaken measurement probes. For a
+   limit, verify useful work occurred and the probe would count prohibited
+   behavior. Missing prerequisites must fail the required selection, never
+   silently skip the case. Leave unsupported claims open.
 4. Record results in place and continue through the entire task. Batch related
    cases when they exercise the same change. Keep independent expected values
    and existing safeguards intact.
@@ -135,25 +163,18 @@ every unaffected journey before returning.
 
 ## Keep going
 
-Your job is the whole task: every assigned journey and checkpoint implemented,
-proven, and recorded in the task file, then one return. Recording evidence in
-the task file is part of each step, not a step that waits for anyone. Do not
-return to list remaining work, confirm a plan the task already states, or ask
-permission for a step it already orders.
-
-A redesign replaces an approved design decision or the approach a journey's
-task text names. It is not a redesign to fix a regression your own change
-caused, to restore required behavior that change broke, to choose a mechanism
-inside the approved design, or to fix a lane you turned red. Diagnose those,
-fix them at the root cause, record the diagnosis, and continue. Stop for a
-redesign only when the approved approach itself cannot meet a requirement;
-the report names the failed approach, the evidence, and your recommendation.
+Complete the assigned scope without pausing for routine implementation choices.
+If an approach fails, diagnose the shared cause and check sibling transitions
+before patching assertions or code. If redesign is needed, stop and present
+the evidence, why the approach failed and viable options. Await a maintainer
+decision before changing approach. Follow the review limit across handoffs.
 
 ## Diagnose unexpected failures
 
-An unexpected test, lane, or check failure is a defect to diagnose, not a gate
-to satisfy. Before editing to fix it, re-run it with tracing on (`WYRD_LOG`,
-else `RUST_LOG`), read the trace, and append a diagnosis to the task evidence:
+Follow [failure routing](../../../changes/implementation-execution.md#failure-routing).
+Read the available trace before editing. If missing, reproduce the affected
+failure with tracing on (`WYRD_LOG`, else `RUST_LOG`). Record a material
+diagnosis once in task evidence:
 
 - **Symptom:** what failed and where;
 - **Evidence:** the trace lines or source locations that show the failure;
@@ -183,22 +204,20 @@ the shared task/spec correction rules; do not invent another obligation.
 
 ## Delegate by acceptance scenario
 
-A subagent receives the verbatim task text and the journeys or owner pieces
-it owns, plus the repository rules for its write set, never a paraphrase. It
-returns evidence for those entries; verify the assertions or inspect the cited
-non-runtime proof, as appropriate, before accepting its work.
+Only delegate implementation when authorized and the
+[delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence)
+permits independent work. Give each worker its task, isolated owner, relevant
+rules and verification. Inspect returned assertions and evidence. Require
+independent review of each slice before integrating outputs.
 
 ## Verify and record evidence
 
-Run one final affected verification set: focused named tests (related tests may
-share an exact selector), owner checks needed for proof outside those tests,
-applicable boundary, format and lint checks, `git diff --check`, and a final
-tracked and untracked diff audit. Reuse passing results while their relevant
-inputs remain unchanged; do not add overlapping lanes or repeat checks as a
-checklist. Do not run full user-journey suites or broad aggregates for a task or
-remediation; they run once at change review. Preserve the required consumer,
-dependencies, assertions, refusal paths and side effects when correcting a
-command or fixture. Record why the substitute is equivalent under
+Use [test design](../../../TESTING.md#writing-a-test) before adding a case.
+Identify the regression, existing coverage gap and cheapest faithful tier.
+Reproduce with an existing test when possible. Follow [verification scope](../../../TESTING.md#which-lane-do-i-run)
+and the [final audit](../../../changes/implementation-execution.md#focused-verification).
+Preserve the consumer, dependencies, assertions, refusal paths and effects
+when correcting a command or fixture. Record why the substitute is equivalent under
 [equivalent verification](../../../changes/implementation-execution.md#equivalent-verification).
 
 Update the existing acceptance entries with actual assertion or observation
@@ -231,10 +250,10 @@ not grant independent acceptance and must not spawn a checker or reviewer.
 Return `IMPLEMENTED` only when every assigned requirement and required proof
 passes. An unproven case is work to finish, not itself a blocker. Continue
 in-scope recovery and unaffected work; return `BLOCKED` only when no in-scope
-solution remains because access, authority or a task correction is needed.
+solution remains because access, authority or a task correction is needed,
+including when the repair limit requires a maintainer decision.
 Name the open requirements and impediment. Return `SPEC_REVISION_REQUIRED`
 under the stop rule in Implement. Include the task path, behavioral results,
 material risks and diff or commit reference. Commit only when requested.
-Return the candidate reference and evidence to the caller. Only an independent
-`$wyrd-task-review` initiated by the maintainer can complete the task.
+Return the candidate and evidence to the caller for independent acceptance.
 Implementation does not approve, merge, push, or deploy it.

@@ -55,13 +55,13 @@ test-group = 'postgres-fixtures'
 # quarantine state that a shared server could not isolate. It carries the same
 # per-fixture connection cost, so it takes the same ceiling.
 [[profile.default.overrides]]
-filter = 'package(wyrd-server) and binary(integration) and test(/^pg_router_smoke::/)'
+filter = 'package(wyrd-testing) and binary(server_transport) and test(/^pg_router_smoke::/)'
 test-group = 'postgres-fixtures'
 
 # The platform administration journeys also boot one WyrdTestServer per test;
 # unbounded default-profile parallelism exhausts Postgres connections at boot.
 [[profile.default.overrides]]
-filter = 'package(wyrd-server) and binary(integration) and test(/^platform_admin_e2e::/)'
+filter = 'package(wyrd-testing) and binary(server_platform) and test(/^platform_admin_e2e::/)'
 test-group = 'postgres-fixtures'
 
 [[profile.default.overrides]]
@@ -98,7 +98,7 @@ test-group = 'release-server-ports'
 max-threads = 8
 
 [[profile.default.overrides]]
-filter = '((package(wyrd-server) | package(wyrd-sql) | package(vala-sql)) and binary(integration) and test(/^pg_/)) or test(/pg_[a-z_]*tests::/)'
+filter = '((package(wyrd-testing) and (binary(server_transport) | binary(server_platform) | binary(server_verification) | binary(server_registry)) and test(/^pg_/)) | ((package(wyrd-sql) | package(vala-sql)) and binary(integration) and test(/^pg_/))) or test(/pg_[a-z_]*tests::/)'
 test-group = 'pg-servers'
 
 [profile.journey]

@@ -27,3 +27,11 @@ platforms = [
 # features (for example PyO3 extension-module) leaking into test binaries.
 [traversal-excludes]
 workspace-members = ["wyrd-sdk-python", "wyrd-sdk-ts", "wyrd-sdk-ts-testing"]
+# Keep sqlx-core/sqlx-postgres out of workspace-hack (only their proc-macro
+# `offline` feature differed between host and target) so SQL-free crates like
+# wyrd-server-otlp-codec share the full third-party feature union with zero SQL.
+third-party = [
+    { name = "sqlx" },
+    { name = "sqlx-core" },
+    { name = "sqlx-postgres" },
+]

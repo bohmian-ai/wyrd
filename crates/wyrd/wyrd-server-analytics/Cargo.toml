@@ -1,0 +1,85 @@
+[package]
+name = "wyrd-server-analytics"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+publish = false
+description = "Server-side public query admission and collection, Bifrost HTTP routes, analytics, usage reads, and RUM."
+
+[features]
+bench = ["wyrd-benchmark/bench", "wyrd-server-bifrost/bench"]
+test-support = [
+    "wyrd-server-outbox/test-support",
+    "wyrd-server-bifrost/test-support",
+    "wyrd-server-auth/test-support",
+]
+
+[dependencies]
+arrow = { workspace = true }
+async-stream = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+bifrost-oracle = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+datafusion = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+metrics = { workspace = true }
+rmcp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+utoipa = { workspace = true }
+utoipa-axum = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+vala-sql = { workspace = true }
+wyrd-auth = { workspace = true }
+wyrd-benchmark = { workspace = true }
+wyrd-gateway = { workspace = true }
+wyrd-queue = { workspace = true }
+wyrd-runtime = { workspace = true }
+wyrd-semver = { workspace = true }
+wyrd-server-auth = { workspace = true }
+wyrd-server-bifrost = { workspace = true }
+wyrd-server-foundation = { workspace = true }
+wyrd-server-http = { workspace = true }
+wyrd-server-outbox = { workspace = true }
+wyrd-spec = { workspace = true, features = ["server"] }
+wyrd-sql = { workspace = true }
+wyrd-storage = { workspace = true }
+wyrd-telemetry = { workspace = true }
+wyrd-tonic = { workspace = true }
+wyrd-types = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+bifrost-oracle = { workspace = true, features = ["test-support", "cloud"] }
+http-body-util = "0.1"
+jsonwebtoken = { workspace = true }
+secrecy = { workspace = true }
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
+workspace-hack.workspace = true
+wyrd-auth-verify = { workspace = true }
+wyrd-client = { workspace = true, features = ["internal", "test-support"] }
+wyrd-dev-fixtures = { workspace = true, features = ["pg", "tracing"] }
+wyrd-server-auth = { workspace = true, features = ["test-support"] }
+wyrd-server-bifrost = { workspace = true, features = ["test-support", "cloud"] }
+wyrd-server-outbox = { workspace = true, features = ["test-support"] }
+wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
+wyrd-sql = { workspace = true, features = ["test-support"] }
+wyrd-storage = { workspace = true, features = ["cloud", "emulator"] }
+wyrd-telemetry = { workspace = true, features = ["test-support"] }
+wyrd-tonic = { workspace = true, features = ["client", "server"] }
+
+[lints]
+workspace = true

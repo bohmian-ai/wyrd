@@ -13,8 +13,8 @@ use bifrost_oracle::tables::github::{AdmissionDisposition, FrozenMember, PullReq
 use chrono::{DateTime, Utc};
 use serde_json::json;
 use wyrd_client::WyrdClient;
-use wyrd_server::scribe_outbox::{ScribeSink, ScribeTable, ScribeWrite};
-use wyrd_server::verification::results::{ResultPayloadBuilder, ResultRun};
+use wyrd_server_outbox::scribe_outbox::{ScribeSink, ScribeTable, ScribeWrite};
+use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PrincipalId};
 use wyrd_spec::card::verifier::Check;
@@ -492,7 +492,7 @@ impl SeedWriter<'_> {
     /// Returns the outcome or payload error.
     fn stage_result(
         &self,
-        outbox: &Arc<wyrd_server::scribe_outbox::ScribeOutbox>,
+        outbox: &Arc<wyrd_server_outbox::scribe_outbox::ScribeOutbox>,
         execution: ExecutionId,
         binding: Option<BindingId>,
         ended: DateTime<Utc>,

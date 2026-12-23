@@ -393,6 +393,13 @@ pub struct EnqueueVerificationResponse {
 pub struct VerificationExecutionState<T = Map<String, Value>> {
     /// The execution.
     pub execution_id: ExecutionId,
+    /// Selected result identifier when a result has been recorded and verified
+    /// against Bifrost's retained selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_id: Option<String>,
+    /// Trusted Verifier Card UID for this execution when authorized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_card_uid: Option<CardUid>,
     /// Lifecycle status, independent of the verdict.
     pub status: VerificationExecutionStatus,
     /// Terminal error of an `errored`, `cancelled`, or `timed_out` execution.
@@ -1380,6 +1387,8 @@ impl VerificationExecutionState {
     ) -> Result<VerificationExecutionState<T>, WyrdError> {
         let Self {
             execution_id,
+            result_id,
+            verifier_card_uid,
             status,
             error,
             result,
@@ -1395,6 +1404,8 @@ impl VerificationExecutionState {
         } = self;
         Ok(VerificationExecutionState {
             execution_id,
+            result_id,
+            verifier_card_uid,
             status,
             error,
             result: result.map(VerificationResult::decode_data).transpose()?,

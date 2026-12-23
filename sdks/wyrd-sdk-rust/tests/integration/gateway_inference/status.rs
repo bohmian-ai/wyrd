@@ -251,9 +251,9 @@ async fn shed_call_row_answers_and_status_reports_the_loss_to_its_tenant() {
     server.flush_bifrost().await.expect("held writes settle");
 }
 
-/// Scribe outbox capacity of the shed story: the smallest a server boots
-/// with, three quarters of it, 20 writes, holding boot's object inventory.
-const SHED_CAPACITY: usize = 28;
+/// Scribe outbox capacity of the shed story: the smallest boot-valid capacity
+/// whose reserved three-quarters share holds boot's object inventory.
+const SHED_CAPACITY: usize = wyrd_testing::WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY;
 
 /// Writes of [`SHED_CAPACITY`] left to unreserved rows: the quarter
 /// reservations may not take.

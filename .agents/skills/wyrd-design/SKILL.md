@@ -1,24 +1,37 @@
 ---
 name: wyrd-design
-description: Design the architecture of a Wyrd change with the user, from the problem and existing context through the complete solution, tradeoffs and evidence of success. Use for exploring or resuming a design before specification and planning.
+description: Scope a Wyrd initiative, feature or change with the user. Agree on shared architecture and select the smallest safe deliverable before specification.
 ---
 
 # Wyrd Design
 
-Be the user's architecture design partner. Understand the goal, investigate
-the current system and propose how the complete solution should work. Bring
-concrete recommendations to the conversation and refine them with the user.
-Maintain the design record as you go. The user owns the decisions and decides
-when the design is finished.
+Start with the user's outcome. The user owns design decisions and finalization.
 
 ## Start or resume
 
-Create `changes/active/<slug>/design/notes.md` at the start of a new design,
-using a short descriptive lowercase slug with internal hyphens. Reuse the
-user's packet when supplied; do not attach a new idea to an unrelated active
-change. Clarify an ambiguous packet before writing. Resume existing notes
-without overwriting decisions or supplemental work. Do not create an empty
-spec or task set, switch branches, stage, or commit.
+Before creating files, apply the [scope classification](../../../changes/spec-driven-development.md#change-artifact-lifecycle).
+State the proposed scope and why. Ask what can ship independently, what must
+move together and whether one failure should hold up the rest. Use available
+evidence to answer before asking the user. Preserve the entire goal even when
+only one increment is selected.
+
+- For an initiative or a feature spanning several changes, maintain shared
+  decisions in `changes/initiatives/<slug>/design.md` and a short `roadmap.md`
+  with outcomes, dependencies, status and the next recommended change. Settle
+  the shared architecture, risks, migration and release conditions. Defer the
+  private design, detailed tests and tasks of future capabilities.
+- For a selected change, use `changes/active/<slug>/design/notes.md`. Link
+  relevant shared decisions. Skip roadmap files for a single change. Identify
+  the smallest meaningful result, what carries forward and what stays on
+  the roadmap. Explain any constraint that prevents independent release.
+- For example, a console rebuild can share session and routing decisions.
+  Verification search can precede dashboards. If a cutover forbids releasing
+  either separately, keep that release constraint explicit while identifying
+  independently reviewable integration points.
+
+Use short lowercase slugs with internal hyphens. Resume supplied work in place.
+Do not overwrite decisions, attach unrelated ideas, create empty packets,
+switch branches, stage or commit.
 
 Read `AGENTS.md` and the relevant parts of
 [spec-driven development](../../../changes/spec-driven-development.md).
@@ -105,9 +118,10 @@ and decisions.
 
 ## Resolve material decisions in the design
 
-Follow each affected path through the proposed architecture. Settle choices
-that affect correctness, resource guarantees, concurrency, ownership, failure
-behavior or required proof, even inside private code. As applicable, explain:
+For the selected change or shared boundary, trace each affected path.
+Settle choices that affect correctness, resource guarantees, concurrency,
+ownership, failure behavior or required proof, even inside private code.
+As applicable, explain the following where relevant.
 
 - which module and type own each capability, how sibling callers reach it
   and which superseded paths or flags the change removes;
@@ -170,8 +184,9 @@ design ready for handoff. Do not reopen settled decisions or require another
 round to resolve ordinary private coding choices. Record those choices as
 implementation-owned. A resumed design returns to `exploring` while revised.
 
-Finalization makes the design ready for specification, not approved for
-implementation. Return the notes path, agreed approach, connected flow and
-proof, and any remaining private choices. Do not automatically invoke
+For an initiative or multi-change feature, return the shared design, roadmap
+and recommended next outcome. Wait for selection before creating a child packet.
+For a finalized change, return the notes path, agreed approach, connected
+flow and proof, and any remaining private choices. Do not automatically invoke
 `$wyrd-spec` or `$wyrd-plan`. The spec records the agreement for human approval;
 planning uses both that approved contract and this design to write tasks.

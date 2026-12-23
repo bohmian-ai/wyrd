@@ -2457,9 +2457,9 @@ async fn prove_saturated_query_waits() -> Result<(), JourneyError> {
     let cluster = WyrdTestCluster::start_spec(
         BifrostClusterSpec::three_oracles_one_scribe()
             .with_system_resources(oracle_queue_observation())
-            .with_oracle_runtime_for_test(wyrd_server::config::OracleRuntimeConfig {
+            .with_oracle_runtime_for_test(wyrd_server_bifrost::config::OracleRuntimeConfig {
                 max_queue_wait_ms: JOURNEY_MAX_QUEUE_WAIT_MS,
-                ..wyrd_server::config::OracleRuntimeConfig::default()
+                ..wyrd_server_bifrost::config::OracleRuntimeConfig::default()
             }),
     )
     .await?;
@@ -2751,9 +2751,9 @@ async fn prove_full_queue_refuses_overflow() -> Result<(), JourneyError> {
     let cluster = WyrdTestCluster::start_spec(
         BifrostClusterSpec::three_oracles_one_scribe()
             .with_system_resources(oracle_queue_observation())
-            .with_oracle_runtime_for_test(wyrd_server::config::OracleRuntimeConfig {
+            .with_oracle_runtime_for_test(wyrd_server_bifrost::config::OracleRuntimeConfig {
                 admission_waiters: OVERFLOW_QUEUE_PLACES,
-                ..wyrd_server::config::OracleRuntimeConfig::default()
+                ..wyrd_server_bifrost::config::OracleRuntimeConfig::default()
             }),
     )
     .await?;

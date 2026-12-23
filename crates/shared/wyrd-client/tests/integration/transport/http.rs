@@ -313,17 +313,10 @@ mod transport_behavior {
     /// Build an API-key [`WyrdClient`] over a mock server, so a public handle
     /// exercises the same renewal the transport owns.
     fn make_api_key_client(base_url: String) -> WyrdClient {
-        let credential = ResolvedCredential::ApiKey("api-key-value".to_owned().into());
         let mut config = ClientConfig::default();
-        config.http.base_url.clone_from(&base_url);
-        let auth = AuthMiddleware::new(&config, credential).expect("auth builds");
-        let http_config = HttpConfig {
-            base_url,
-            ..HttpConfig::default()
-        };
-        let transport =
-            HttpTransport::new(&http_config, Arc::clone(&auth)).expect("transport builds");
-        wyrd_client::WyrdClient::from_parts(auth, transport, config.grpc)
+        config.http.base_url = base_url;
+        config.credential = Some("wyrd_sk_api-key-value".to_owned().into());
+        WyrdClient::with_config(config).expect("client builds")
     }
 
     /// Revoking a credential renews once after an authentication refusal, like

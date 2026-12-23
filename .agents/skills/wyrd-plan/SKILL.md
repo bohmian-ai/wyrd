@@ -13,7 +13,7 @@ coding choices to `$wyrd-implement`.
 Requirements stay defined once in the approved spec. This plan owns the
 scenarios that exercise them, not a second formulation of the promises.
 
-Review owns remediation tasks. Correct task wording when requested and
+Review owns the current remediation entry. Correct task wording when requested and
 leave implementation and regression tests to `$wyrd-implement`.
 
 ## Establish the contract
@@ -42,11 +42,17 @@ boundary. Ordinary implementation uncertainty is not a spec blocker.
 
 ## Decompose only as needed
 
-Default to one task per independently deliverable outcome. Split for a real
-dependency or distinct behavioral owner, even within one journey.
-Each task includes the necessary consumer,
-contract, generated projection and test updates for its outcome. Do not split
-by file, agent, phase, mechanical update or arbitrary size target.
+Follow the [task contract](../../../changes/spec-driven-development.md#task-contract).
+Give each independently testable slice one owner and one observable result.
+Keep its necessary contracts, projections, consumers and tests together.
+Reconsider estimates above the sizing guideline. Explain unavoidable coupling.
+For a shared design, make the first task exercise a real consumer end to end.
+Require its independent acceptance before repeating the pattern. Never make a
+single task the first review point for several independently testable owners.
+
+Identify disjoint work by actual dependencies, state, write sets and proof.
+Sequence the rest. Distinguish internal integration from release constraints.
+Return a material change in delivery promises for approval.
 
 Identify the existing owner and missing behavior. Keep routine reuse references
 brief. When proposing new machinery or a changed ownership boundary, compare
@@ -110,6 +116,12 @@ For each material risk describe the incorrect result the assertion catches.
 For a read budget, for example, specify the expected rows as well as the
 statement ceiling and how to tell the counter was active. At a task boundary
 require the downstream consumer to use the actual predecessor output.
+
+Look for existing proof before assigning new work. For each gap identify
+the missed regression and least expensive faithful boundary. Share one test
+across related criteria and test shared mechanics once at their owner.
+Separate task checks from [integrated checks](../../../TESTING.md#which-lane-do-i-run).
+List only checks needed for the affected behavior and mandatory gates.
 
 Follow [test command precision](../../../changes/spec-driven-development.md#test-command-precision).
 Identify the existing harness and required checks. Leave new test names,

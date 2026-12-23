@@ -908,10 +908,10 @@ fn finance_release(policy: ArtifactFile) -> Service {
     let reviewer = policy_judge("report-reviewer");
     let mut report_policy = Verifier::new("report-policy", "1.0.0")
         .description("The report is fit to share under the company sharing policy.")
-        .inputs(wyrd_testing::verification::card_authoring_release_input_schemas());
+        .inputs(wyrd_dev_fixtures::authoring::card_authoring_release_input_schemas());
     report_policy.add_input(
         "report",
-        wyrd_testing::verification::card_authoring_report_schema(),
+        wyrd_dev_fixtures::authoring::card_authoring_report_schema(),
     );
     let mut judge = Check::agent(reviewer.clone())
         .inputs(["report", "recipient", "purpose"].map(|name| (name, format!("inputs.{name}"))));
@@ -951,7 +951,7 @@ fn finance_release(policy: ArtifactFile) -> Service {
 
     let mut release_access = Verifier::new("release-access", "1.0.0")
         .description("The recipient and destination may receive the report.")
-        .inputs(wyrd_testing::verification::card_authoring_release_input_schemas());
+        .inputs(wyrd_dev_fixtures::authoring::card_authoring_release_input_schemas());
     release_access
         .add_input("notes", json!({"type": "string"}))
         .add_step(fact_step(

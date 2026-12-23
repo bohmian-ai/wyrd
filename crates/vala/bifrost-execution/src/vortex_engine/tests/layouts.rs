@@ -2105,3 +2105,51 @@ async fn q28_regexp_replace_avg_char_length_min_referer_parity() {
         "pool.reserved() must be 0 after Q28 query"
     );
 }
+
+/// Verifies multi-key `FrontLight` (`RowBytes` composite string keys) maps each
+/// logical `proj_col` through `needed_scan_cols` rather than indexing the scan
+/// batch directly when the `GROUP BY` order differs from physical column order
+/// and skips intermediate columns.
+#[tokio::test]
+async fn multi_key_front_light_non_identity_projection_preserves_column_order() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("session_id", DataType::Utf8, false),
+        Field::new("release", DataType::Utf8, false),
+        Field::new("unused_pad", DataType::Utf8, false),
+        Field::new("workload_card_uid", DataType::Utf8, false),
+        Field::new("subject_card_uid", DataType::Utf8, false),
+        Field::new("application_id", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["sess-a", "sess-a", "sess-b"])),
+            Arc::new(StringArray::from(vec!["rel-1.0.0", "rel-1.0.0", "rel-2.0.0"])),
+            Arc::new(StringArray::from(vec!["pad-0", "pad-1", "pad-2"])),
+            Arc::new(StringArray::from(vec!["wkl-alpha", "wkl-alpha", "wkl-beta"])),
+            Arc::new(StringArray::from(vec!["sbj-gamma", "sbj-gamma", "sbj-delta"])),
+            Arc::new(StringArray::from(vec!["app-one", "app-one", "app-two"])),
+        ],
+    )
+    .expect("batch");
+
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+    let sql_rum_order = "SELECT application_id, workload_card_uid, subject_card_uid, release, \
+                                COUNT(*) AS n \
+                         FROM t \
+                         WHERE session_id = 'sess-a' \
+                         GROUP BY application_id, workload_card_uid, subject_card_uid, release";
+    assert_sql_parity(&ctx, sql_rum_order, "layout=RowBytes").await;
+
+    let sql_permuted = "SELECT release, subject_card_uid, application_id, workload_card_uid, \
+                               COUNT(*) AS n \
+                        FROM t \
+                        GROUP BY release, subject_card_uid, application_id, workload_card_uid";
+    assert_sql_parity(&ctx, sql_permuted, "layout=RowBytes").await;
+
+    assert_eq!(
+        ctx.runtime_env().memory_pool.reserved(),
+        0,
+        "pool.reserved() must be 0 after multi-key projection query"
+    );
+}

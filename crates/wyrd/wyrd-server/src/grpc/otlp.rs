@@ -30,15 +30,17 @@ use wyrd_tonic::tonic::server::{Grpc, NamedService, UnaryService};
 use wyrd_tonic::tonic::{Request, Response, Status};
 
 use crate::AppState;
-use crate::auth::exchange_api_key::api_key_invalid;
-use crate::components::auth::routes::TokenGrants;
-use crate::components::auth::token_extract::{
+use crate::http::otlp::{OtlpSignal, decode_refusal, prepare_decoded_logs, prepare_decoded_trace};
+use wyrd_auth::exchange_api_key::api_key_invalid;
+use wyrd_server_auth::grants::TokenGrants;
+use wyrd_server_auth::token::{
     WYRD_ACCESS_TOKEN_HEADER, WYRD_API_KEY_HEADER, WYRD_WORKLOAD_UID_HEADER,
 };
-use crate::otlp_decode::{TracePoolCounts, decode_trace, preflight_trace_protobuf};
-use crate::otlp_logs_decode::{LogPoolCounts, decode_logs, preflight_logs_protobuf};
-use crate::otlp_metrics_decode::{decode_metrics_protobuf, preflight_metrics_protobuf};
-use crate::state::Bifrost;
+use wyrd_server_bifrost::Bifrost;
+use wyrd_server_otlp_codec::{
+    LogPoolCounts, TracePoolCounts, decode_logs, decode_metrics_protobuf, decode_trace,
+    preflight_logs_protobuf, preflight_metrics_protobuf, preflight_trace_protobuf,
+};
 
 /// Canonical OTLP trace export route retained from the generated service.
 const TRACE_EXPORT_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
@@ -301,10 +303,11 @@ impl UnaryService<OtlpWire<TracePoolCounts>> for TraceExportUnary {
             let prepared = {
                 record_codec_activity("decode");
                 let decoded = timed_decode("bifrost.otlp.traces.decode", || {
-                    decode_trace(&bytes, counts).map_err(ingest_status)
+                    decode_trace(&bytes, counts)
+                        .map_err(decode_refusal)
+                        .map_err(ingest_status)
                 })?;
-                decoded
-                    .prepare(gate.gate(), &auth)
+                prepare_decoded_trace(&decoded, gate.gate(), &auth)
                     .await
                     .map_err(ingest_status)?
             };
@@ -369,10 +372,12 @@ impl OtlpGrpcAuthentication {
         };
         let api_key = api_key.to_str().map_err(|_| status(api_key_invalid()))?;
         let request_id = read_or_mint_request_id(metadata);
-        let verified = TokenGrants {
-            state: &self.state,
-            request_id: request_id.as_str(),
-        }
+        let verified = TokenGrants::new(
+            &self.state.postgres,
+            &self.state.auth,
+            self.state.bifrost.scribe_outbox(),
+            request_id.as_str(),
+        )
         .api_key_principal(&SecretString::from(api_key.to_owned()), workload_uid)
         .await
         .map_err(status)?;
@@ -491,8 +496,12 @@ impl Decoder for TraceRequestDecoder {
             ));
         }
         record_codec_activity("preflight");
-        let (plan, counts) = preflight_trace_protobuf(bytes, self.gate.gate().otlp_wire_limits())
-            .map_err(ingest_status)?;
+        let (plan, counts) = preflight_trace_protobuf(
+            bytes,
+            OtlpSignal::Traces.budget(self.gate.gate().otlp_wire_limits()),
+        )
+        .map_err(decode_refusal)
+        .map_err(ingest_status)?;
         record_codec_activity("reserve");
         let owner = self
             .gate
@@ -670,8 +679,12 @@ impl Decoder for MetricsRequestDecoder {
             ));
         }
         record_codec_activity("preflight");
-        let plan = preflight_metrics_protobuf(bytes, self.gate.gate().otlp_wire_limits())
-            .map_err(ingest_status)?;
+        let plan = preflight_metrics_protobuf(
+            bytes,
+            OtlpSignal::Metrics.budget(self.gate.gate().otlp_wire_limits()),
+        )
+        .map_err(decode_refusal)
+        .map_err(ingest_status)?;
         record_codec_activity("reserve");
         let owner = self
             .gate
@@ -679,7 +692,9 @@ impl Decoder for MetricsRequestDecoder {
             .reserve_otlp_decode(plan.reservation_bytes())
             .map_err(ingest_status)?;
         record_codec_activity("decode");
-        let request = decode_metrics_protobuf(bytes, plan).map_err(ingest_status)?;
+        let request = decode_metrics_protobuf(bytes, plan)
+            .map_err(decode_refusal)
+            .map_err(ingest_status)?;
         source.advance(plan.wire_bytes);
         Ok(Some(DecodedOtlp::new(request, plan.wire_bytes, owner)))
     }
@@ -798,10 +813,11 @@ impl UnaryService<OtlpWire<LogPoolCounts>> for LogsExportUnary {
             let prepared = {
                 record_codec_activity("decode");
                 let decoded = timed_decode("bifrost.otlp.logs.decode", || {
-                    decode_logs(&bytes, counts).map_err(ingest_status)
+                    decode_logs(&bytes, counts)
+                        .map_err(decode_refusal)
+                        .map_err(ingest_status)
                 })?;
-                decoded
-                    .prepare(gate.gate(), &auth)
+                prepare_decoded_logs(&decoded, gate.gate(), &auth)
                     .await
                     .map_err(ingest_status)?
             };
@@ -870,8 +886,12 @@ impl Decoder for LogsRequestDecoder {
             ));
         }
         record_codec_activity("preflight");
-        let (plan, counts) = preflight_logs_protobuf(bytes, self.gate.gate().otlp_wire_limits())
-            .map_err(ingest_status)?;
+        let (plan, counts) = preflight_logs_protobuf(
+            bytes,
+            OtlpSignal::Logs.budget(self.gate.gate().otlp_wire_limits()),
+        )
+        .map_err(decode_refusal)
+        .map_err(ingest_status)?;
         record_codec_activity("reserve");
         let owner = self
             .gate

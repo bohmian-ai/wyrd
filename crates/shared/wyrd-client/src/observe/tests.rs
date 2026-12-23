@@ -1,16 +1,16 @@
 //! Server-free proof of the observation surface: one Bifrost lifetime, immutable
 //! Card-scoped views, Verifier execution, and the Drift projection.
 //!
-//! The fixed-table describe bodies are built from the canonical
-//! `bifrost-oracle` table definitions rather than a hand-copied column list,
-//! so a server-side schema change fails these tests instead of passing them.
+//! The fixed-table describe bodies are built from the client's Drift projection
+//! with independent reordered, extra, retyped, and nullability mutations; cross-
+//! crate alignment against `bifrost-oracle`'s canonical fixed-table schema is
+//! proved by `wyrd-testing --test server` (`observe_ingest`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow_schema::{DataType, Field, Schema};
-use bifrost_oracle::tables::{DomainTable, DriftObservationsTable};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -233,13 +233,22 @@ fn route_key(fqn: &str) -> String {
     format!("{namespace}/{name}")
 }
 
-/// The describe bodies a healthy startup sees, from the canonical definitions.
+/// Build the expected authored Arrow fields for `bifrost.drift.observations`
+/// from the client's Drift projection.
+fn drift_projected_fields() -> Vec<Field> {
+    drift::projection_columns()
+        .into_iter()
+        .map(|(name, data_type, nullable)| Field::new(name, data_type, nullable))
+        .collect()
+}
+
+/// The describe bodies a healthy startup sees, from the client projection.
 fn fixed_table_bodies() -> HashMap<String, String> {
     [(
         route_key(DRIFT_OBSERVATIONS_TABLE),
         serde_json::to_string(&description(
             DRIFT_OBSERVATIONS_TABLE,
-            DriftObservationsTable::arrow_fields(),
+            drift_projected_fields(),
         ))
         .expect("drift description serializes"),
     )]
@@ -363,7 +372,7 @@ async fn missing_fixed_table_fails_startup() {
 /// position — reordered, extra, retyped, or renullabled — fails startup.
 #[tokio::test]
 async fn incompatible_fixed_table_fails_startup() {
-    let canonical = DriftObservationsTable::arrow_fields();
+    let canonical = drift_projected_fields();
     let mut reordered = canonical.clone();
     reordered.swap(0, 1);
     let mut extra = canonical.clone();

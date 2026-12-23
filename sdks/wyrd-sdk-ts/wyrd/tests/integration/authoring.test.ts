@@ -330,13 +330,13 @@ function releases(report: VerificationResult, access: VerificationResult): boole
   return report.outcome.verdict === "passed" && access.outcome.verdict === "passed";
 }
 
-/** Whether `report`'s passed policy verdict cites a line of the mounted policy. */
+/** Whether `report`'s passed policy verdict cites the mounted policy page. */
 function citesPolicy(report: VerificationResult): boolean {
   const policy = report.outcome.requirements.find((each) => each.id === "sharing-policy-satisfied");
   return (
     policy?.outcome === "passed" &&
     (policy.citations ?? []).some(
-      (each) => each.slot.startsWith("attachment_") && each.locator != null && "lines" in each.locator,
+      (each) => each.slot.startsWith("attachment_") && each.locator != null && "page" in each.locator,
     )
   );
 }

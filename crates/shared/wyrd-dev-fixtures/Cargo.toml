@@ -18,6 +18,22 @@ gateway-upstream = [
     "dep:tracing",
     "dep:wyrd-benchmark",
 ]
+kms = [
+    "dep:secrecy",
+    "dep:wiremock",
+    "dep:wyrd-kms",
+]
+object-reads = [
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:object_store",
+    "dep:tokio",
+]
+peer-ca = [
+    "dep:rcgen",
+    "dep:thiserror",
+]
 pg = [
     "dep:secrecy",
     "dep:sqlx",
@@ -30,29 +46,42 @@ pg = [
     "dep:wyrd-sql",
     "dep:wyrd-spec",
 ]
+tracing = [
+    "dep:tracing",
+    "dep:tracing-subscriber",
+]
 
 [dependencies]
 async-stream = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true }
 axum = { workspace = true, optional = true }
 base64 = { workspace = true }
+bytes = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+object_store = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
 secrecy = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+tokio = { workspace = true, optional = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true, features = ["v7"] }
 vala-sql = { path = "../../vala/vala-sql", version = "0.4.2", optional = true }
+wiremock = { workspace = true, optional = true }
 wyrd-benchmark = { workspace = true, optional = true }
+wyrd-kms = { workspace = true, optional = true }
 wyrd-runtime = { workspace = true, optional = true }
 wyrd-sql = { path = "../../wyrd/wyrd-sql", version = "0.4.2", optional = true }
 wyrd-spec = { workspace = true, optional = true }
 
 [dev-dependencies]
 reqwest = { workspace = true }
+tempfile = { workspace = true }
 workspace-hack.workspace = true
 wyrd-tls = { workspace = true }
 

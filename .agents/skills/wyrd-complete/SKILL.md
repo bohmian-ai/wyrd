@@ -69,6 +69,11 @@ represents the same reviewed target and completion payload; otherwise return
 `BLOCKED`. When the active packet is already absent and the record matches the
 passed change, return an idempotent `COMPLETE` without writing.
 
+For an initiative, preserve the shared design and roadmap. Include the
+initiative reference in the completed record. Return the matching roadmap
+entry to the caller for the [delivery update](../../../changes/spec-driven-development.md#delivery-sequence).
+Completion alone does not establish release.
+
 ## Retire the active packet
 
 Validate the completed record before removing `changes/active/<slug>/`. Delete

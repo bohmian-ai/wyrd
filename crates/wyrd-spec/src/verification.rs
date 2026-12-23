@@ -15,6 +15,7 @@ pub mod ids;
 pub mod operator;
 pub mod plan;
 pub mod report;
+pub mod search;
 pub mod state;
 
 use std::collections::BTreeMap;

@@ -1,19 +1,40 @@
 //! Development fixture crate.
 //!
-//! SQL fixtures are feature-gated so non-Postgres fixture users do not pull in
-//! embedded database dependencies.
+//! Server-independent fixtures live here so lower-tier crates and server unit
+//! tests can exercise database, tracing, certificate, KMS, allocation, and
+//! object-store probes without pulling in `wyrd-testing` or `wyrd-server`.
+//! Heavier capabilities are feature-gated so minimal consumers pay only for
+//! what they use.
 
+pub mod alloc;
+pub mod authoring;
+pub mod github;
 pub mod google;
 pub mod metrics;
 
 #[cfg(feature = "gateway-upstream")]
 pub mod gateway_upstream;
 
+#[cfg(feature = "kms")]
+pub mod kms;
+
+#[cfg(feature = "tracing")]
+pub mod logs;
+
+#[cfg(feature = "object-reads")]
+pub mod object_reads;
+
+#[cfg(feature = "peer-ca")]
+pub mod peer_ca;
+
 #[cfg(feature = "pg")]
 pub mod pg;
 
 #[cfg(feature = "pg")]
 pub mod cards;
+
+#[cfg(feature = "tracing")]
+pub mod statements;
 
 /// Asserts that no `.rs` source file under `path` imports or references `sqlx`.
 ///

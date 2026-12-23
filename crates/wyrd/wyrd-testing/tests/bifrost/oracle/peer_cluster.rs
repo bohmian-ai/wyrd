@@ -22,7 +22,7 @@ use std::time::Duration;
 use bifrost_oracle::oracle::OraclePreparationPause;
 use bifrost_oracle::oracle::analytical::{AnalyticalExecutePause, AnalyticalPhysicalEvidence};
 use sha2::{Digest as _, Sha256};
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::NodeId;

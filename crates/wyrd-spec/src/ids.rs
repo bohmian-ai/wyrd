@@ -524,6 +524,25 @@ fn validate_positive_decimal(value: &str) -> Result<(), IdError> {
     }
 }
 
+/// Returns true when `value` matches the ASCII identifier grammar
+/// `[a-zA-Z_][a-zA-Z0-9_]*` with no length cap.
+///
+/// Shared by [`validate_identifier`] (which adds the 64-byte identifier
+/// ceiling) and [`crate::card::prompt::is_valid_parameter_name`] (which
+/// permits arbitrary length), keeping `ids` free of any `card::prompt`
+/// dependency.
+#[must_use]
+pub(crate) fn is_ascii_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
 /// Accepts an identifier matching `[a-zA-Z_][a-zA-Z0-9_]{0,63}`.
 ///
 /// # Errors
@@ -531,7 +550,7 @@ fn validate_positive_decimal(value: &str) -> Result<(), IdError> {
 /// Returns [`IdError::InvalidIdentifier`] for an empty, over-long, or
 /// non-identifier value.
 fn validate_identifier(value: &str) -> Result<(), IdError> {
-    if value.len() <= 64 && crate::card::prompt::is_valid_parameter_name(value) {
+    if value.len() <= 64 && is_ascii_identifier(value) {
         Ok(())
     } else {
         Err(IdError::InvalidIdentifier)
@@ -730,5 +749,36 @@ mod tests {
             minted
         );
         assert!(Uuid::nil().to_string().parse::<ExecutionId>().is_err());
+    }
+
+    /// Both `validate_identifier` and `is_valid_parameter_name` reject the same
+    /// invalid characters, while only the ID path enforces the 64-byte cap.
+    ///
+    /// # Panics
+    /// Panics when an invalid identifier is accepted or the 64-byte cap
+    /// diverges from contract.
+    #[test]
+    fn identifier_and_parameter_name_share_grammar_with_id_length_cap() {
+        use crate::card::prompt::is_valid_parameter_name;
+
+        for valid in ["a", "_", "_a1", "Foo_Bar_9", &"a".repeat(64)] {
+            assert!(is_valid_parameter_name(valid), "{valid}");
+            validate_identifier(valid).expect(valid);
+        }
+
+        for invalid in ["", "0abc", "a-b", "a.b", "a b", "é", "a/b"] {
+            assert!(!is_valid_parameter_name(invalid), "{invalid}");
+            assert!(validate_identifier(invalid).is_err(), "{invalid}");
+        }
+
+        let long = "a".repeat(65);
+        assert!(
+            is_valid_parameter_name(&long),
+            "prompt parameter names are not capped at 64 bytes"
+        );
+        assert!(
+            matches!(validate_identifier(&long), Err(IdError::InvalidIdentifier)),
+            "identifiers enforce the 64-byte ceiling"
+        );
     }
 }

@@ -556,9 +556,9 @@ async fn multi_component_service_verifies_each_subject() {
     assert!(
         judged.citations.iter().any(|citation| {
             citation.slot.as_str().starts_with("attachment_")
-                && matches!(citation.locator, Some(Locator::Lines { .. }))
+                && matches!(citation.locator, Some(Locator::Page(1)))
         }),
-        "the judge cites the policy line it read: {judged:#?}"
+        "the judge cites the policy page it read: {judged:#?}"
     );
 
     let mut prohibited = permitted();

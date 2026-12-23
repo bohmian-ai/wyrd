@@ -59,6 +59,10 @@ pub mod server;
 /// naming `opentelemetry_proto` or `tonic` directly.
 #[cfg(feature = "server")]
 pub mod otlp {
+    pub mod input;
+    pub mod logs_input;
+    pub mod traces_input;
+
     /// Logs collector service (`LogsService` trait + `Export*` messages).
     pub use opentelemetry_proto::tonic::collector::logs::v1 as logs_service;
     /// Metrics collector service (`MetricsService` trait + `Export*` messages).

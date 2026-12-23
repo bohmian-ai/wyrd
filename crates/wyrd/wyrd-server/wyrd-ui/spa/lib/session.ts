@@ -153,19 +153,33 @@ type Listener = () => void;
  * list (never persisted to storage), and credential-free cross-tab events.
  */
 export class SessionController {
-  #queryClient: QueryClient = createSessionQueryClient();
+  #queryClient: QueryClient;
   #activeTenant: string | null = null;
   #activeViewer: string | null = null;
   #hidden = false;
   #redirecting = false;
   #recent: RecentEntry[] = [];
   #listeners = new Set<Listener>();
+  #unauthenticatedListeners = new Set<Listener>();
   #channel: BroadcastChannel | null = null;
   #lastNonce: string | null = null;
   #version = 0;
   #cleanupFns: Array<() => void> = [];
 
+  #makeQueryClient(): QueryClient {
+    let created: QueryClient | null = null;
+    created = createSessionQueryClient({
+      onUnauthenticated: () => {
+        // Only the active session's current QueryClient may trigger session expiry teardown.
+        if (created !== this.#queryClient || !this.#activeTenant || this.#redirecting) return;
+        for (const listener of this.#unauthenticatedListeners) listener();
+      },
+    });
+    return created;
+  }
+
   constructor() {
+    this.#queryClient = this.#makeQueryClient();
     if (typeof window !== 'undefined') {
       if (typeof BroadcastChannel !== 'undefined') {
         try {
@@ -235,6 +249,14 @@ export class SessionController {
     };
   }
 
+  /** Subscribe to confirmed `401` expiry on any protected query belonging to the active client. */
+  onUnauthenticated(listener: Listener): () => void {
+    this.#unauthenticatedListeners.add(listener);
+    return () => {
+      this.#unauthenticatedListeners.delete(listener);
+    };
+  }
+
   #emit(): void {
     for (const listener of this.#listeners) listener();
   }
@@ -292,7 +314,7 @@ export class SessionController {
     this.#version += 1;
     void oldClient.cancelQueries();
     oldClient.clear();
-    this.#queryClient = createSessionQueryClient();
+    this.#queryClient = this.#makeQueryClient();
     if (options.broadcast !== false && tenant) {
       this.broadcast(tenant, options.event ?? 'logout');
     }
@@ -300,10 +322,10 @@ export class SessionController {
     return this.#queryClient;
   }
 
-  /** Evict only a single refused resource query without signing out. */
+  /** Evict exactly one resource query, never its siblings, without signing out. */
   evictQuery(queryKey: readonly unknown[]): void {
-    void this.#queryClient.cancelQueries({ queryKey });
-    this.#queryClient.removeQueries({ queryKey });
+    void this.#queryClient.cancelQueries({ queryKey, exact: true });
+    this.#queryClient.removeQueries({ queryKey, exact: true });
   }
 
   /** Broadcast a credential-free session change event to sibling tabs. */

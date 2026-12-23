@@ -1396,6 +1396,10 @@ impl HeldMemory {
 /// # Errors
 /// Returns a Python error when a class cannot be added.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add(
+        "MIN_SCRIBE_OUTBOX_CAPACITY",
+        wyrd_testing::WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY,
+    )?;
     module.add_class::<WyrdTestServer>()?;
     module.add_class::<GithubAppMock>()?;
     module.add_class::<GithubBrowser>()?;

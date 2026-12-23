@@ -208,7 +208,7 @@ mod pg_tests {
     use rmcp::model::{CallToolRequest, CallToolRequestParams, ClientRequest};
     use rmcp::service::PeerRequestOptions;
     use wyrd_runtime::Permission;
-    use wyrd_server::mcp::probe;
+    use wyrd_server_mcp::probe;
     use wyrd_spec::DataTenantId;
     use wyrd_spec::auth::TokenAudience;
     use wyrd_testing::WyrdTestServer;

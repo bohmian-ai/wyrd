@@ -19,196 +19,28 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use wyrd_telemetry::{TelemetryConfig, TelemetryGuard};
 
-/// Histogram buckets (seconds) for request-duration metrics.
-const REQUEST_DURATION_BUCKETS: &[f64] = &[
-    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-];
-
-/// Forge and Bifrost-query duration buckets shared by deployed processes and
-/// the read-only benchmark capture.
-const BIFROST_DURATION_BUCKETS: &[f64] = &[
-    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
-    600.0, 1800.0,
-];
-
-/// Verification execution, queue, phase, and overhead buckets (seconds),
-/// resolving sub-millisecond preparation, the 1 ms direct-overhead p99
-/// objective (a p99 in the `le="0.001"` bucket cannot prove it is below
-/// 1 ms, so finer bounds sit under it), and the 10 ms scoring objective.
-const VERIFICATION_DURATION_BUCKETS: &[f64] = &[
-    0.0001, 0.00025, 0.0005, 0.00075, 0.0009, 0.001, 0.0025, 0.005, 0.0075, 0.009, 0.01, 0.025,
-    0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
-];
-
-/// Source executions pinned by one group snapshot, from a single execution to
-/// a large end-of-group fan-in.
-const VERIFICATION_GROUP_SOURCE_BUCKETS: &[f64] = &[
-    1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
-];
-
-/// Wyrd metric names. Keep these stable — dashboards depend on them.
-pub const HTTP_REQUESTS_TOTAL: &str = "wyrd_http_requests_total";
-/// Histogram of HTTP request latency in seconds, labelled like [`HTTP_REQUESTS_TOTAL`].
-pub const HTTP_REQUEST_DURATION_SECONDS: &str = "wyrd_http_request_duration_seconds";
-
-/// Production-facing Forge task duration metric.
-pub const BIFROST_FORGE_TASK_DURATION_SECONDS: &str = "bifrost_forge_task_duration_seconds";
-/// Gate request latency observed at the public write/query boundary.
-pub const BIFROST_GATE_REQUEST_DURATION_SECONDS: &str = "bifrost_gate_request_duration_seconds";
-/// Gate query-stream lifetime from dispatch through terminal consumption.
-pub const BIFROST_GATE_QUERY_STREAM_DURATION_SECONDS: &str =
-    "bifrost_gate_query_stream_duration_seconds";
-/// Scribe durable acknowledgement latency.
-pub const BIFROST_SCRIBE_ACK_SECONDS: &str = "bifrost_scribe_ack_seconds";
-/// Scribe ingress queue wait latency.
-pub const BIFROST_SCRIBE_QUEUE_WAIT_SECONDS: &str = "bifrost_scribe_queue_wait_seconds";
-/// Scribe execution-lane job latency.
-pub const BIFROST_SCRIBE_LANE_JOB_SECONDS: &str = "bifrost_scribe_lane_job_seconds";
-/// Scribe persistence publication latency.
-pub const BIFROST_SCRIBE_PERSISTENCE_PUBLICATION_SECONDS: &str =
-    "bifrost_scribe_persistence_publication_seconds";
-/// Scribe physical WAL append latency.
-pub const BIFROST_SCRIBE_WAL_APPEND_SECONDS: &str = "bifrost_scribe_wal_append_seconds";
-/// Scribe physical WAL fsync latency.
-pub const BIFROST_SCRIBE_WAL_FSYNC_SECONDS: &str = "bifrost_scribe_wal_fsync_seconds";
-/// One outbox write, from dispatch to settlement, labelled by `outbox`: the
-/// drain step of a tenant's backlog, since a tenant has one write in flight.
-pub const OUTBOX_WRITE_SECONDS: &str = "outbox_write_seconds";
-/// Wyrd PostgreSQL tenant-pool acquisition latency.
-pub const WYRD_POSTGRES_POOL_ACQUIRE_SECONDS: &str = "wyrd_postgres_pool_acquire_seconds";
-/// Vala PostgreSQL tenant-pool acquisition latency.
-pub const VALA_POSTGRES_POOL_ACQUIRE_SECONDS: &str = "vala_postgres_pool_acquire_seconds";
-/// Shared storage operation latency.
-pub const WYRD_STORAGE_OPERATION_DURATION_SECONDS: &str = "wyrd_storage_operation_duration_seconds";
-
-/// Non-terminal Verifier runs and Operator dispatches, by `queue` and `status`.
-pub const VERIFICATION_QUEUE_DEPTH: &str = "wyrd_verification_queue_depth";
-/// Verifier executions currently in flight in this process, by `mode`.
-pub const VERIFICATION_ACTIVE_RUNS: &str = "wyrd_verification_active_runs";
-/// Settled queued attempts and admitted direct executions, by `mode`; a
-/// deferred claim spends no attempt and is not counted.
-pub const VERIFICATION_RUN_ATTEMPTS_TOTAL: &str = "wyrd_verification_run_attempts_total";
-/// Unsuccessful execution outcomes, by `mode` and `outcome`; a
-/// completed failed judgment is not one.
-pub const VERIFICATION_RUN_FAILURES_TOTAL: &str = "wyrd_verification_run_failures_total";
-/// Queued claim-to-settlement or direct entry-to-result latency, by
-/// `mode` and `outcome`.
-pub const VERIFICATION_RUN_DURATION_SECONDS: &str = "wyrd_verification_run_duration_seconds";
-/// How long a claimed Verifier run had been claimable before its claim, as
-/// PostgreSQL measured it, by `origin`; recorded once per attempt, never for
-/// a deferred claim.
-pub const VERIFICATION_QUEUE_WAIT_SECONDS: &str = "wyrd_verification_queue_wait_seconds";
-/// Run creation to durable terminal settlement, by `origin` and
-/// terminal `outcome`; its `_count` is the settled terminal runs.
-pub const VERIFICATION_TRIGGER_TO_TERMINAL_SECONDS: &str =
-    "wyrd_verification_trigger_to_terminal_seconds";
-/// Overlapping phases of one execution, by `mode` and `phase`
-/// (`load`, `input_read`, `prepare`, `engine`, `settlement`).
-pub const VERIFICATION_PHASE_DURATION_SECONDS: &str = "wyrd_verification_phase_duration_seconds";
-/// The runtime's overhead of one execution: the whole execution (a direct
-/// request from its HTTP arrival, a queued attempt from its claim) less the
-/// union of the Verifier's own blocks, by `mode` and `outcome`; wall time.
-pub const VERIFICATION_OVERHEAD_SECONDS: &str = "wyrd_verification_overhead_seconds";
-/// The Verifier's own execution: the union of the actions and checks it ran
-/// in one execution, by `mode` and `outcome`; wall time.
-pub const VERIFICATION_VERIFIER_SECONDS: &str = "wyrd_verification_verifier_seconds";
-/// One background submission from its HTTP arrival until it is staged or
-/// refused, by `outcome`; wall time.
-pub const VERIFICATION_SUBMIT_SECONDS: &str = "wyrd_verification_submit_seconds";
-/// Scheduler occurrences processed, by `outcome`.
-pub const VERIFICATION_SCHEDULE_TICKS_TOTAL: &str = "wyrd_verification_schedule_ticks_total";
-/// One Verifier block attempt inside the engine, by `block` (`action`,
-/// `check`), `kind`, and `outcome` (`ok`, `error`); excludes permit waits.
-pub const VERIFICATION_BLOCK_DURATION_SECONDS: &str = vala_verify::blocks::BLOCK_DURATION_SECONDS;
-/// One verification queue or group-scheduling SQL operation, by `op` and
-/// `outcome` (`ok`, `error`).
-pub const VERIFICATION_STORE_DURATION_SECONDS: &str =
-    wyrd_sql::queries::verifier_executions::VERIFICATION_STORE_DURATION_SECONDS;
-/// One scheduler pass or group handoff, by `pass` (`cron`, `group`,
-/// `group_handoff`) and `outcome` (`ok`, `error`).
-pub const VERIFICATION_SCHEDULE_PASS_SECONDS: &str = "wyrd_verification_schedule_pass_seconds";
-/// The Bifrost read pinning one group snapshot, by `outcome` (`ok`, `error`).
-pub const VERIFICATION_GROUP_SNAPSHOT_SECONDS: &str = "wyrd_verification_group_snapshot_seconds";
-/// Source executions pinned by one complete group snapshot.
-pub const VERIFICATION_GROUP_SNAPSHOT_SOURCES: &str = "wyrd_verification_group_snapshot_sources";
-/// Group handoffs left pending by a Wyrd-side blockage, by `reason`
-/// (`no_owner_principal`, `no_system_principal`, `authority_unavailable`,
-/// `enqueue_refused`, `snapshot_read`, `snapshot_incomplete`).
-pub const VERIFICATION_GROUP_HANDOFFS_BLOCKED_TOTAL: &str =
-    "wyrd_verification_group_handoffs_blocked_total";
-/// Whether each verification runtime capability task is running, by `capability`.
-pub const VERIFICATION_CAPABILITY_UP: &str = "wyrd_verification_capability_up";
-/// Unexpected verification capability exits that were restarted, by `capability`.
-pub const VERIFICATION_CAPABILITY_RESTARTS_TOTAL: &str =
-    "wyrd_verification_capability_restarts_total";
-/// Citation Index lookups, by `outcome`: `memory_hit`, `storage_hit`, or
-/// `extracted`.
-pub const CITATION_INDEX_LOOKUPS_TOTAL: &str = "wyrd_citation_index_lookups_total";
-/// Operator deliveries currently holding an Operator permit in this process.
-pub const OPERATOR_ACTIVE_DISPATCHES: &str = "wyrd_operator_active_dispatches";
-/// Settled Operator delivery attempts, by `outcome`.
-pub const OPERATOR_DISPATCH_ATTEMPTS_TOTAL: &str = "wyrd_operator_dispatch_attempts_total";
-/// Claim-to-settlement latency of one Operator attempt, by `outcome`.
-pub const OPERATOR_DISPATCH_DURATION_SECONDS: &str = "wyrd_operator_dispatch_duration_seconds";
-
-/// The process resource plan every capacity owner sizes from, by `resource`
-/// (`effective_cpu`, `memory_limit_bytes`, `managed_memory_bytes`,
-/// `scratch_limit_bytes`); set once at boot.
-pub const PROCESS_RESOURCE_PLAN: &str = "wyrd_process_resource_plan";
-
-/// User plus system CPU seconds of every child the process has reaped, such
-/// as exited Python workers, as `getrusage(RUSAGE_CHILDREN)` reports it; set
-/// by each `bench` snapshot, so a benchmark window counts workers that exit
-/// inside it. Live workers are read from the OS by the benchmark itself.
-pub const PROCESS_REAPED_CHILDREN_CPU_SECONDS: &str = "wyrd_process_reaped_children_cpu_seconds";
-/// Hosted Python operations `active` from their admission until they end.
-pub const VERIFICATION_HOSTED_OPERATIONS: &str = "wyrd_verification_hosted_operations";
-/// The inputs active [`VERIFICATION_HOSTED_OPERATIONS`] retain, in bytes.
-pub const VERIFICATION_HOSTED_BYTES: &str = "wyrd_verification_hosted_bytes";
-/// Hosted Python operations refused by the process, by `reason`: `memory`
-/// (its retained inputs did not fit) or `expired` (the deadline passed while
-/// pressure or stale worker telemetry held it).
-pub const VERIFICATION_HOSTED_REFUSALS_TOTAL: &str = "wyrd_verification_hosted_refusals_total";
-/// How long one hosted Python operation waited for process admission, by
-/// `outcome` (`granted`, `expired`); a cancelled one records nothing.
-pub const VERIFICATION_HOSTED_WAIT_SECONDS: &str = "wyrd_verification_hosted_wait_seconds";
-/// Checked-out Python workers, by `state`: `runnable` while a turn runs,
-/// `suspended` while the program waits on its host or for a CPU lane.
-pub const VERIFICATION_PYTHON_WORKERS: &str = "wyrd_verification_python_workers";
-/// Python worker lifecycle events, by `event`: `spawn` (a new worker
-/// process tracked), `reset` (a worker returned for reuse), and `reap` (a
-/// gone worker's charge returned).
-pub const VERIFICATION_PYTHON_WORKER_EVENTS_TOTAL: &str =
-    "wyrd_verification_python_worker_events_total";
-
-/// A governed gateway call's arrival until its answer, or stream end, was
-/// handed to the response body.
-pub const GATEWAY_DURATION_SECONDS: &str = "wyrd_gateway_duration_seconds";
-/// [`GATEWAY_DURATION_SECONDS`] less the provider exchange time the call
-/// waited on: the server overhead of one call.
-pub const GATEWAY_OVERHEAD_SECONDS: &str = "wyrd_gateway_overhead_seconds";
-/// Provider exchange time one call waited on, summed across its attempts.
-pub const GATEWAY_UPSTREAM_SECONDS: &str = "wyrd_gateway_upstream_seconds";
-/// One request-path phase of a governed gateway call.
-pub const GATEWAY_PHASE_DURATION_SECONDS: &str = "wyrd_gateway_phase_duration_seconds";
-/// A governed call's receipt until its execution task settled it.
-pub const GATEWAY_REQUEST_DURATION_SECONDS: &str = "wyrd_gateway_request_duration_seconds";
-/// One provider attempt's wall-clock duration.
-pub const GATEWAY_ATTEMPT_DURATION_SECONDS: &str = "wyrd_gateway_attempt_duration_seconds";
-/// A governed call's receipt until its answer reached the caller.
-pub const GATEWAY_TIME_TO_FIRST_BYTE_SECONDS: &str = "wyrd_gateway_time_to_first_byte_seconds";
-/// A governed call's receipt until its execution task started.
-pub const GATEWAY_QUEUE_DELAY_SECONDS: &str = "wyrd_gateway_queue_delay_seconds";
-/// One controlled wait of a governed call, recorded only while
-/// benchmarking: its execution task's dispatch, the caller's resumption on
-/// its answer, or its provider header wait and body receipt.
-pub const GATEWAY_WAIT_SECONDS: &str = "wyrd_gateway_wait_seconds";
-/// One stage of a Scribe outbox write, by `stage`, recorded only while
-/// benchmarking: the write's row projection into frames (`frames`), and per
-/// chunk its delivery-permit wait (`permit`), blocking-pool start delay
-/// (`encode_queue`), encoding (`encode`), and each stream's submission until
-/// Scribe answers it (`submit`).
-pub const SCRIBE_OUTBOX_STAGE_SECONDS: &str = "wyrd_scribe_outbox_stage_seconds";
+use wyrd_server_foundation::metrics::{
+    BIFROST_DURATION_BUCKETS, REQUEST_DURATION_BUCKETS, VERIFICATION_DURATION_BUCKETS,
+    VERIFICATION_GROUP_SOURCE_BUCKETS,
+};
+use wyrd_server_foundation::metrics::{
+    BIFROST_FORGE_TASK_DURATION_SECONDS, BIFROST_GATE_QUERY_STREAM_DURATION_SECONDS,
+    BIFROST_GATE_REQUEST_DURATION_SECONDS, BIFROST_SCRIBE_ACK_SECONDS,
+    BIFROST_SCRIBE_LANE_JOB_SECONDS, BIFROST_SCRIBE_PERSISTENCE_PUBLICATION_SECONDS,
+    BIFROST_SCRIBE_QUEUE_WAIT_SECONDS, BIFROST_SCRIBE_WAL_APPEND_SECONDS,
+    BIFROST_SCRIBE_WAL_FSYNC_SECONDS, GATEWAY_ATTEMPT_DURATION_SECONDS, GATEWAY_DURATION_SECONDS,
+    GATEWAY_OVERHEAD_SECONDS, GATEWAY_PHASE_DURATION_SECONDS, GATEWAY_QUEUE_DELAY_SECONDS,
+    GATEWAY_REQUEST_DURATION_SECONDS, GATEWAY_TIME_TO_FIRST_BYTE_SECONDS, GATEWAY_UPSTREAM_SECONDS,
+    HTTP_REQUEST_DURATION_SECONDS, OPERATOR_DISPATCH_DURATION_SECONDS, OUTBOX_WRITE_SECONDS,
+    VALA_POSTGRES_POOL_ACQUIRE_SECONDS, VERIFICATION_BLOCK_DURATION_SECONDS,
+    VERIFICATION_GROUP_SNAPSHOT_SECONDS, VERIFICATION_GROUP_SNAPSHOT_SOURCES,
+    VERIFICATION_HOSTED_WAIT_SECONDS, VERIFICATION_OVERHEAD_SECONDS,
+    VERIFICATION_PHASE_DURATION_SECONDS, VERIFICATION_QUEUE_WAIT_SECONDS,
+    VERIFICATION_RUN_DURATION_SECONDS, VERIFICATION_SCHEDULE_PASS_SECONDS,
+    VERIFICATION_STORE_DURATION_SECONDS, VERIFICATION_SUBMIT_SECONDS,
+    VERIFICATION_TRIGGER_TO_TERMINAL_SECONDS, VERIFICATION_VERIFIER_SECONDS,
+    WYRD_POSTGRES_POOL_ACQUIRE_SECONDS, WYRD_STORAGE_OPERATION_DURATION_SECONDS,
+};
 
 /// Gateway latency families sharing [`VERIFICATION_DURATION_BUCKETS`], so a
 /// sub-millisecond overhead p99 is resolvable.
@@ -392,7 +224,7 @@ impl WyrdTelemetryRuntime {
 ///
 /// Returns [`TelemetryRuntimeError`] when either process-global backend cannot
 /// be installed.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn install_capture_runtime(
     config: TelemetryConfig,
 ) -> Result<(WyrdTelemetryRuntime, wyrd_telemetry::TestTraceCapture), TelemetryRuntimeError> {
@@ -545,13 +377,14 @@ fn benchmark_router() -> Router {
         )
 }
 
-/// Sets [`PROCESS_REAPED_CHILDREN_CPU_SECONDS`] for the snapshot about to be
+/// Sets the reaped-children CPU gauge for the snapshot about to be
 /// taken. An unreadable counter leaves the gauge unset, so the benchmark
 /// reports worker CPU unavailable rather than zero.
 #[cfg(feature = "bench")]
 fn record_reaped_children_cpu() {
     use nix::sys::resource::{UsageWho, getrusage};
     use nix::sys::time::TimeValLike as _;
+    use wyrd_server_foundation::metrics::PROCESS_REAPED_CHILDREN_CPU_SECONDS;
 
     match getrusage(UsageWho::RUSAGE_CHILDREN) {
         Ok(usage) => {
@@ -634,8 +467,9 @@ mod tests {
     use axum::routing::get;
     use metrics_exporter_prometheus::PrometheusHandle;
     use tower::ServiceExt;
+    use wyrd_server_foundation::metrics::HTTP_REQUESTS_TOTAL;
 
-    use crate::http::middleware::metrics::track_metrics;
+    use wyrd_server_http::middleware::metrics::track_metrics;
 
     fn get_handle() -> &'static PrometheusHandle {
         /// Holds the recorder shared by the metrics module's rendering tests.
@@ -829,6 +663,10 @@ mod tests {
     #[cfg(feature = "bench")]
     #[tokio::test]
     async fn benchmark_mode_installs_only_benchmark_recorder() {
+        use wyrd_server_foundation::metrics::{
+            PROCESS_REAPED_CHILDREN_CPU_SECONDS, VERIFICATION_ACTIVE_RUNS,
+        };
+
         let router = benchmark();
         assert!(wyrd_benchmark::enabled());
         assert!(MetricsBackend::Benchmark.prometheus().is_none());

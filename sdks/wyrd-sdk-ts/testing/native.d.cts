@@ -724,6 +724,11 @@ export interface NativeTestServerOptions {
 }
 
 /**
+ * Returns the smallest boot-valid Scribe outbox capacity accepted by the test server.
+ */
+export declare function minScribeOutboxCapacity(): number
+
+/**
  * Sign a browser in to tenant `tenant` at `server_base` as a local human
  * password User through `POST /auth/browser/password/login`.
  *

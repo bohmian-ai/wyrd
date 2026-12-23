@@ -17,7 +17,7 @@ use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use wyrd_client::WyrdClient;
 use wyrd_runtime::Permission;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdProblem;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass, QueryParam};
@@ -2833,7 +2833,7 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
         .ok_or("node 1 composes no Scribe")?
         .fragment_inspection()
         .1;
-    wyrd_server::oracle::reset_local_tail_captures_for_test();
+    wyrd_server_bifrost::oracle::reset_local_tail_captures_for_test();
     crate::distributed::append_live_row(&caller, &fqn, 4, None).await?;
     crate::distributed::append_live_row(&peer_writer, &fqn, 5, None).await?;
     expect_exact(
@@ -2841,7 +2841,7 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
         query_ids(&caller, &fqn, None).await?,
         &[1, 2, 3, 4, 5],
     )?;
-    if wyrd_server::oracle::reset_local_tail_captures_for_test() == 0 {
+    if wyrd_server_bifrost::oracle::reset_local_tail_captures_for_test() == 0 {
         return Err("the co-located Scribe was not captured in-process under TLS".into());
     }
     let peer_footers_after = peer
@@ -3005,8 +3005,8 @@ async fn prove_unvalidated_captures() -> Result<(), JourneyError> {
     captures_released(&cluster, "moved revision").await?;
 
     // A capture lost when its fragment opens fails the query before a row.
-    wyrd_server::oracle::arm_scribe_fragment_fault_for_test(
-        wyrd_server::oracle::ScribeFragmentFault::UnavailableBeforeRows,
+    wyrd_server_bifrost::oracle::arm_scribe_fragment_fault_for_test(
+        wyrd_server_bifrost::oracle::ScribeFragmentFault::UnavailableBeforeRows,
     );
     let lost = crate::distributed::observe_query(&reader, &sql).await?;
     crate::distributed::expect_failed("capture lost at open", &lost)?;

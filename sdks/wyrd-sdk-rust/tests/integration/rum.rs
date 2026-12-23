@@ -1020,7 +1020,7 @@ async fn shared_charts_run_as_each_viewer_and_platform_diagnostics_hold_no_brows
         .await
         .expect("the chart is visible without query read");
     assert!(
-        matches!(&denied.outcome, ExecutionOutcome::Denied { problem } if problem.code == "WYRD_VALA_403_QUERY_FORBIDDEN"),
+        matches!(&denied.outcome, ExecutionOutcome::Denied { problem } if problem.code == "WYRD_PERMISSION_403_DENIED_RBAC"),
         "{:?}",
         denied.outcome
     );

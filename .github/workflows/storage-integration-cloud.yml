@@ -112,7 +112,7 @@ jobs:
         run: |
           mise exec -- cargo nextest run --no-run --locked -p wyrd-sql --test integration
           mise exec -- cargo nextest run --no-run -p wyrd-storage --features emulator --test integration
-          mise exec -- cargo nextest run --no-run -p wyrd-server --features storage-emulator --test integration
+          mise exec -- cargo nextest run --no-run -p wyrd-testing --features storage-emulator --test server_registry
 
       - name: Authenticate to Azure (OIDC)
         uses: azure/login@v3

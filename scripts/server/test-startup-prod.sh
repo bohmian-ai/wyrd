@@ -59,7 +59,7 @@ expect_migrate_refusal() {
 
 sdk_phase() {
   SSL_CERT_FILE="$ca_cert" WYRD_SERVER_URL="$http" WYRD_API_KEY="$api_key" WYRD_STARTUP_STATE_DIR="$work" \
-    cargo nextest run --locked -p wyrd-client --test integration \
+    cargo nextest run --locked -p wyrd-testing --test server_transport \
     --run-ignored=only -E "test(=startup_image_journey::$1)"
 }
 

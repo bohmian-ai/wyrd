@@ -417,11 +417,18 @@ export function layoutDefinition(graph: DefinitionGraph, room = 0): LaidDefiniti
     }
     // Zero-length segments go, so corners are drawn only where the route turns.
     points = points.filter((point, index) => index === 0 || point[0] !== points[index - 1][0] || point[1] !== points[index - 1][1]);
-    // Each lane shows a label once: a fan-out on the shared stub, a fan-in on the shared final run.
+    // Each lane shows a label once visually: a fan-out on the shared stub, a fan-in on the shared final run.
+    // Every edge keeps its semantic label even when its visual label shares another edge's coordinates.
     const spot = `${edge.label}@${Math.round(labelAt.x)},${Math.round(labelAt.y)}`;
     const labelled = edge.label !== undefined && !seen.has(spot);
     seen.add(spot);
-    return { id, source: edge.source, target: edge.target, points, ...(labelled ? { label: edge.label, labelAt } : {}) };
+    return {
+      id,
+      source: edge.source,
+      target: edge.target,
+      points,
+      ...(edge.label !== undefined ? { label: edge.label, ...(labelled ? { labelAt } : {}) } : {}),
+    };
   });
 
   /* Normalise to the origin and leave the heading band above. */

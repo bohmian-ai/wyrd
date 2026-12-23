@@ -46,8 +46,7 @@ wyrd-utils = { workspace = true }
 [dev-dependencies]
 workspace-hack.workspace = true
 temp-env = { workspace = true, features = ["async_closure"] }
-wyrd-dev-fixtures = { path = "../../shared/wyrd-dev-fixtures", version = "0.4.2", features = ["pg"] }
-wyrd-testing = { path = "../wyrd-testing", version = "0.4.2" }
+wyrd-dev-fixtures = { workspace = true, features = ["pg", "tracing"] }
 wiremock = { workspace = true }
 
 [lints]

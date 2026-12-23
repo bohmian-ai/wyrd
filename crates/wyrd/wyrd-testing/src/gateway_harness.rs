@@ -250,9 +250,10 @@ impl Journey {
     /// # Panics
     /// Panics when the request cannot be sent.
     async fn try_put_as(&self, admin: &str, route: &str, body: Value) -> Response {
+        let tenant = crate::human_login::token_tenant(&self.http, &self.base, admin).await;
         self.http
             .put(format!(
-                "{}/v1/tenants/test-tenant-1/admin/gateway/{route}",
+                "{}/v1/tenants/{tenant}/admin/gateway/{route}",
                 self.base
             ))
             .header("x-wyrd-access-token", format!("Bearer {admin}"))

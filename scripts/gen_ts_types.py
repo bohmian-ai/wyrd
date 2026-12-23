@@ -234,6 +234,31 @@ class Lowering:
             raise SystemExit(
                 f"{name}: union variant sharing properties is not an inline object"
             )
+        base = self.referenced(schema)
+        base_variants = self.variants(schema) or self.variants(base)
+        if base_variants:
+            merged_shared = {
+                "properties": {
+                    **(shared or {}).get("properties", {}),
+                    **base.get("properties", {}),
+                    **schema.get("properties", {}),
+                },
+                "required": list(
+                    set((shared or {}).get("required", []))
+                    | set(base.get("required", []))
+                    | set(schema.get("required", []))
+                ),
+            }
+            name = self.fresh(name)
+            members = []
+            for index, variant in enumerate(base_variants, start=1):
+                keys = list(variant.get("properties", {}))
+                label = self.tag(variant) or (
+                    keys[0] if len(keys) == 1 else f"Variant{index}"
+                )
+                members.append(self.hoist(name + pascal(label), variant, merged_shared))
+            self.nodes[name] = ("alias", ("union", members), schema.get("description"))
+            return ("ref", name)
         name = self.fresh(name)
         self.nodes[name] = ("object", [], schema.get("description"))
         self.nodes[name] = (

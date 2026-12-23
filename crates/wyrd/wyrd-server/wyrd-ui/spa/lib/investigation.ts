@@ -1,0 +1,1286 @@
+/**
+ * Shareable investigation state: strict URL parsing for every investigation
+ * route, and the one lifecycle that applies filter edits and refreshes a live
+ * window.
+ *
+ * A parser never drops or repairs a malformed parameter. It returns the problem
+ * instead, so a page refuses to read anything rather than reading a different
+ * population than the link names. Parsed values are canonical and JSON-safe:
+ * parsing a parsed value returns it unchanged.
+ */
+import { useEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate } from '@tanstack/react-router';
+import {
+  hashKey,
+  useQueryClient,
+  type FetchQueryOptions,
+  type QueryClient,
+  type QueryKey,
+} from '@tanstack/react-query';
+import type {
+  ExecutionDetailTab,
+  ObserveFilter,
+  ObserveLogDetailRequest,
+  ObserveMetricAggregation,
+  ObserveMetricIdentity,
+  ObserveShortLinkState,
+  ObserveSortDirection,
+  ObserveTraceSortField,
+  RumExplorerTab,
+  TraceLogScope,
+  TraceOriginState,
+  TraceOriginTab,
+  TraceShortLinkState,
+  TraceViewKind,
+  VerifyFacetField,
+  VerifyFilter,
+  VerifyGroupBy,
+  VerifyShortLinkState,
+  VerifySortDirection,
+  VerifySortField,
+} from '@spa/generated/contracts';
+import { SpaHttpError, localFailureDisplay, type ShownProblem } from './problems';
+import { parseInstantNanos, presetRange, slideRangeToNow, validateUtcRange, type UtcRange } from './time';
+
+/* ── Parsing primitives ────────────────────────────────────────────────── */
+
+export type SearchResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly problem: ShownProblem };
+
+export type RawSearch = Readonly<Record<string, unknown>>;
+
+const MAX_PREDICATE_BYTES = 8_192;
+const TRACE_ID = /^[0-9a-f]{32}$/;
+const SPAN_ID = /^[0-9a-f]{16}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CURSOR = /^[A-Za-z0-9_-]{1,4096}$/;
+const LINK_ID = /^[A-Za-z0-9_-]{8,64}$/;
+
+class SearchError extends Error {
+  readonly problem: ShownProblem;
+
+  constructor(problem: ShownProblem) {
+    super(problem.title);
+    this.problem = problem;
+  }
+}
+
+function refuse(name: string, detail: string): never {
+  throw new SearchError({
+    code: 'WYRD_SPEC_400_VALIDATION',
+    status: 400,
+    title: 'Invalid link parameter',
+    detail: `\`${name}\` ${detail}`,
+  });
+}
+
+function attempt<T>(parse: () => T): SearchResult<T> {
+  try {
+    return { ok: true, value: parse() };
+  } catch (cause) {
+    if (cause instanceof SearchError) return { ok: false, problem: cause.problem };
+    throw cause;
+  }
+}
+
+/** Parse one URL value as JSON, refusing numbers a JavaScript number cannot represent exactly. */
+export function parseSearchValue(text: string): unknown {
+  const value: unknown = JSON.parse(text);
+  if (typeof value === 'number' && String(value) !== text) throw new SyntaxError('Inexact number');
+  return value;
+}
+
+function isRecord(value: unknown): value is RawSearch {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The router decodes `12` and `true` into primitives; both convert back to exactly the text supplied. */
+function scalarText(name: string, value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return refuse(name, 'must be a single value.');
+}
+
+/** A present value including the empty string, or `undefined` when absent. */
+function rawText(raw: RawSearch, name: string): string | undefined {
+  return raw[name] === undefined ? undefined : scalarText(name, raw[name]);
+}
+
+function text(raw: RawSearch, name: string): string | undefined {
+  const value = rawText(raw, name);
+  return value === '' ? refuse(name, 'must not be empty.') : value;
+}
+
+function matching(raw: RawSearch, name: string, pattern: RegExp, expected: string): string | undefined {
+  const value = text(raw, name);
+  return value !== undefined && !pattern.test(value) ? refuse(name, `must be ${expected}.`) : value;
+}
+
+const cursor = (raw: RawSearch, name: string) => matching(raw, name, CURSOR, 'a page cursor returned by Wyrd');
+const uuid = (raw: RawSearch, name: string) => matching(raw, name, UUID, 'a UUID');
+const traceId = (raw: RawSearch, name: string) =>
+  matching(raw, name, TRACE_ID, 'exactly 32 lowercase hexadecimal characters');
+const spanId = (raw: RawSearch, name: string) =>
+  matching(raw, name, SPAN_ID, 'exactly 16 lowercase hexadecimal characters');
+
+function choice<T extends string>(name: string, value: string, allowed: readonly T[]): T {
+  return allowed.find((each) => each === value) ?? refuse(name, `must be one of ${allowed.join(', ')}.`);
+}
+
+function oneOf<T extends string>(raw: RawSearch, name: string, allowed: readonly T[]): T | undefined {
+  const value = text(raw, name);
+  return value === undefined ? undefined : choice(name, value, allowed);
+}
+
+function integer(raw: RawSearch, name: string, minimum: number): number | undefined {
+  const value = text(raw, name);
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  return /^\d+$/.test(value) && Number.isSafeInteger(parsed) && parsed >= minimum
+    ? parsed
+    : refuse(name, `must be a whole number of at least ${minimum}.`);
+}
+
+function milliseconds(raw: RawSearch, name: string): number | undefined {
+  const value = text(raw, name);
+  if (value === undefined) return undefined;
+  const parsed = Number(value);
+  return /^\d+(\.\d+)?$/.test(value) && Number.isFinite(parsed)
+    ? parsed
+    : refuse(name, 'must be a non-negative number of milliseconds.');
+}
+
+/** Values in supplied order without repeats. One bare value is a list of one, commas included. */
+function orderedList(raw: RawSearch, name: string): string[] | undefined {
+  const value = raw[name];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    const single = text(raw, name);
+    return single === undefined ? undefined : [single];
+  }
+  return [...new Set(value.map((each) => scalarText(name, each)))];
+}
+
+/** An unordered selection: equal selections are equal arrays, and an empty one is absent. */
+function selection(raw: RawSearch, name: string): string[] | undefined {
+  const values = orderedList(raw, name);
+  return values?.length ? values.sort() : undefined;
+}
+
+function mapped(
+  raw: RawSearch,
+  name: string,
+  codes: Readonly<Record<string, string>>,
+): string[] | undefined {
+  const values = selection(raw, name)?.map((value) =>
+    Object.hasOwn(codes, value)
+      ? codes[value]
+      : refuse(name, `must be one of ${Object.keys(codes).join(', ')}.`),
+  );
+  return values && [...new Set(values)].sort();
+}
+
+/** An open-facet list, where `[]` (or an empty value) means every facet was deliberately closed. */
+function facetList<T extends string>(raw: RawSearch, name: string, allowed: readonly T[]): T[] | undefined {
+  if (raw[name] === '') return [];
+  return orderedList(raw, name)
+    ?.map((value) => choice(name, value, allowed))
+    .sort();
+}
+
+/** Only `0` is meaningful: an open rail is the absent default. */
+function closedFlag(raw: RawSearch, name: string): 0 | undefined {
+  const value = text(raw, name);
+  if (value === undefined || value === '1') return undefined;
+  return value === '0' ? 0 : refuse(name, 'must be 0 or 1.');
+}
+
+function setFlag(raw: RawSearch, name: string): 1 | undefined {
+  const value = text(raw, name);
+  if (value === undefined || value === '0') return undefined;
+  return value === '1' ? 1 : refuse(name, 'must be 0 or 1.');
+}
+
+function range(raw: RawSearch): Partial<UtcRange> {
+  const from = rawText(raw, 'from');
+  const to = rawText(raw, 'to');
+  if (from === undefined && to === undefined) return {};
+  const checked = validateUtcRange(from, to);
+  if (!checked.ok) throw new SearchError(checked.problem);
+  return checked.range;
+}
+
+/** The predicate exactly as written; its size is judged before anything is trimmed. */
+function predicate(raw: RawSearch, name: string): string | undefined {
+  const value = rawText(raw, name);
+  if (value === undefined) return undefined;
+  const bytes = new TextEncoder().encode(value).length;
+  if (bytes > MAX_PREDICATE_BYTES) {
+    throw new SearchError({
+      code: 'WYRD_VALA_400_QUERY_INVALID_SQL',
+      status: 400,
+      title: 'Invalid SQL predicate',
+      detail: `The predicate is ${bytes} bytes; the limit is ${MAX_PREDICATE_BYTES} raw UTF-8 bytes.`,
+    });
+  }
+  return value.trim() ? value : undefined;
+}
+
+/** Drop absent members, so a value's JSON is its identity. */
+function present<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, member]) => member !== undefined)) as T;
+}
+
+/** A nested object from the URL, refusing members it does not define. */
+function nested(raw: RawSearch, name: string, members: readonly string[]): RawSearch | undefined {
+  const value = raw[name];
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) return refuse(name, 'must be an object.');
+  const unknown = Object.keys(value).find((key) => !members.includes(key));
+  if (unknown !== undefined) return refuse(`${name}.${unknown}`, 'is not a known member.');
+  // A nullable wire member set to null means the same as leaving it out.
+  return Object.fromEntries(Object.entries(value).filter(([, member]) => member !== null));
+}
+
+function required<T>(name: string, value: T | undefined): T {
+  return value ?? refuse(name, 'is required.');
+}
+
+/** Fill an absent range once from the default window; an explicit range stays exactly as linked. */
+export function withDefaultRange<T extends Partial<UtcRange>>(
+  parsed: SearchResult<T>,
+  durationMs: number,
+): SearchResult<T & UtcRange> {
+  if (!parsed.ok) return parsed;
+  const { from, to } = parsed.value;
+  const bounds = from !== undefined && to !== undefined ? { from, to } : presetRange(durationMs);
+  return { ok: true, value: { ...bounds, ...parsed.value } };
+}
+
+/* ── Verify ────────────────────────────────────────────────────────────── */
+
+export const VERIFY_DEFAULT_RANGE_MS = 24 * 60 * 60_000;
+
+export const VERIFY_FACETS = [
+  'verdict',
+  'status',
+  'verifier_card_uid',
+  'service_name',
+  'subject_name',
+  'repository',
+  'run_id',
+  'group_id',
+  'pull_request',
+] as const satisfies readonly VerifyFacetField[];
+
+export const VERIFY_SORTS = [
+  'recorded_at',
+  'ended_at',
+  'started_at',
+  'duration_ms',
+  'status',
+  'verdict',
+  'subject_name',
+  'service_name',
+] as const satisfies readonly VerifySortField[];
+
+export const VERIFY_GROUPS = [
+  'subject_name',
+  'service_name',
+  'run_id',
+  'group_id',
+  'pull_request',
+] as const satisfies readonly VerifyGroupBy[];
+
+const DIRECTIONS = ['asc', 'desc'] as const satisfies readonly VerifySortDirection[];
+
+export type VerifySelectionKey =
+  | 'service'
+  | 'status'
+  | 'verdict'
+  | 'verifier'
+  | 'repository'
+  | 'subject'
+  | 'run'
+  | 'group'
+  | 'pr';
+
+export interface VerifySearch extends Partial<UtcRange>, Partial<Record<VerifySelectionKey, string[]>> {
+  where?: string;
+  sort?: VerifySortField;
+  dir?: VerifySortDirection;
+  groupBy?: VerifyGroupBy;
+  cursor?: string;
+  facets?: VerifyFacetField[];
+  facetOpen?: 0;
+}
+
+export function parseVerifySearch(raw: RawSearch): SearchResult<VerifySearch> {
+  return attempt(() =>
+    present<VerifySearch>({
+      ...range(raw),
+      where: predicate(raw, 'where'),
+      service: selection(raw, 'service'),
+      status: selection(raw, 'status'),
+      verdict: selection(raw, 'verdict'),
+      verifier: selection(raw, 'verifier'),
+      repository: selection(raw, 'repository'),
+      subject: selection(raw, 'subject'),
+      run: selection(raw, 'run'),
+      group: selection(raw, 'group'),
+      pr: selection(raw, 'pr'),
+      sort: oneOf(raw, 'sort', VERIFY_SORTS),
+      dir: oneOf(raw, 'dir', DIRECTIONS),
+      groupBy: oneOf(raw, 'groupBy', VERIFY_GROUPS),
+      cursor: cursor(raw, 'cursor'),
+      facets: facetList(raw, 'facets', VERIFY_FACETS),
+      facetOpen: closedFlag(raw, 'facetOpen'),
+    }),
+  );
+}
+
+export function verifyFilters(search: VerifySearch): VerifyFilter {
+  return present<VerifyFilter>({
+    service_names: search.service,
+    statuses: search.status,
+    verdicts: search.verdict,
+    verifier_card_uids: search.verifier,
+    repositories: search.repository,
+    subject_names: search.subject,
+    run_ids: search.run,
+    group_ids: search.group,
+    pull_requests: search.pr,
+    where_sql: search.where,
+  });
+}
+
+/** Shared links hold null for an unset member; the URL form leaves it out. */
+function unlinked(raw: RawSearch): RawSearch {
+  return Object.fromEntries(
+    Object.entries(raw).filter(([, value]) => value !== null && value !== undefined),
+  );
+}
+
+export function verifySearchFromLink(link: VerifyShortLinkState): SearchResult<VerifySearch> {
+  return parseVerifySearch(
+    unlinked({
+      from: link.from,
+      to: link.to,
+      where: link.where_sql,
+      service: link.service,
+      status: link.statuses,
+      verdict: link.verdicts,
+      verifier: link.verifiers,
+      repository: link.repositories,
+      subject: link.subjects,
+      run: link.runs,
+      group: link.groups,
+      pr: link.pull_requests,
+      sort: link.sort,
+      dir: link.dir,
+      groupBy: link.group_by,
+      facets: link.facets,
+      facetOpen: link.facet_open === false ? 0 : undefined,
+    }),
+  );
+}
+
+/* ── Observe ───────────────────────────────────────────────────────────── */
+
+export const OBSERVE_DEFAULT_RANGE_MS = 60 * 60_000;
+
+export const OBSERVE_TABS = ['overview', 'logs', 'traces', 'spans', 'metrics', 'rum'] as const;
+export type ObserveTab = (typeof OBSERVE_TABS)[number];
+
+export const LOG_FACETS = ['service_name', 'severity_text', 'deployment_environment'] as const;
+export const TRACE_FACETS = [
+  'service_name',
+  'status_code',
+  'kind',
+  'deployment_environment',
+  'gen_ai_request_model',
+  'http_request_method',
+] as const;
+export type ObserveFacet = (typeof LOG_FACETS)[number] | (typeof TRACE_FACETS)[number];
+const OBSERVE_FACETS: readonly ObserveFacet[] = ['severity_text', ...TRACE_FACETS];
+
+export const LOG_COLUMNS = ['time', 'severity', 'service', 'body', 'trace'] as const;
+export type LogColumn = (typeof LOG_COLUMNS)[number];
+
+export const TRACE_SORTS = ['start_time', 'duration'] as const satisfies readonly ObserveTraceSortField[];
+
+export const METRIC_AGGREGATIONS = [
+  'avg',
+  'sum',
+  'min',
+  'max',
+  'p50',
+  'p95',
+  'p99',
+] as const satisfies readonly ObserveMetricAggregation[];
+
+export const RUM_TABS = ['sessions', 'errors', 'performance'] as const satisfies readonly RumExplorerTab[];
+
+/** Facet values are codes, so a linked name selects the same value as its code. */
+const STATUS_CODES = { UNSET: '0', OK: '1', ERROR: '2', '0': '0', '1': '1', '2': '2' };
+const SPAN_KINDS = {
+  INTERNAL: '1',
+  SERVER: '2',
+  CLIENT: '3',
+  PRODUCER: '4',
+  CONSUMER: '5',
+  '1': '1',
+  '2': '2',
+  '3': '3',
+  '4': '4',
+  '5': '5',
+};
+
+export type ObserveSelectionKey = 'service' | 'env' | 'severity' | 'status' | 'kind' | 'model' | 'method';
+
+export interface ObserveSearch
+  extends Partial<UtcRange>,
+    Partial<Record<ObserveSelectionKey | 'operation', string[]>> {
+  tab?: ObserveTab;
+  where?: string;
+  traceId?: string;
+  spanId?: string;
+  minMs?: number;
+  maxMs?: number;
+  metric?: string;
+  identity?: ObserveMetricIdentity;
+  agg?: ObserveMetricAggregation;
+  groupBy?: string[];
+  sort?: ObserveTraceSortField;
+  dir?: ObserveSortDirection;
+  cursor?: string;
+  facets?: ObserveFacet[];
+  facetOpen?: 0;
+  cols?: LogColumn[];
+  wrap?: 1;
+  log?: ObserveLogDetailRequest;
+  rumApp?: string;
+  rumTab?: RumExplorerTab;
+  rumSession?: string;
+  rumError?: string;
+  rumErrorType?: string;
+  rumCursor?: string;
+  rumEventCursor?: string;
+  rumOccurrenceCursor?: string;
+}
+
+function severities(raw: RawSearch, name: string): string[] | undefined {
+  const values = selection(raw, name)?.map((value) =>
+    value.trim() ? value.toUpperCase() : refuse(name, 'must not contain a blank severity.'),
+  );
+  return values && [...new Set(values)].sort();
+}
+
+/** The structured selections shared by the Observe URL and a trace link's origin. */
+function observeSelections(raw: RawSearch) {
+  const minMs = milliseconds(raw, 'minMs');
+  const maxMs = milliseconds(raw, 'maxMs');
+  if (minMs !== undefined && maxMs !== undefined && minMs > maxMs) refuse('minMs', 'must not exceed `maxMs`.');
+  return {
+    where: predicate(raw, 'where'),
+    service: selection(raw, 'service'),
+    env: selection(raw, 'env'),
+    severity: severities(raw, 'severity'),
+    status: mapped(raw, 'status', STATUS_CODES),
+    kind: mapped(raw, 'kind', SPAN_KINDS),
+    model: selection(raw, 'model'),
+    method: selection(raw, 'method'),
+    operation: selection(raw, 'operation'),
+    traceId: traceId(raw, 'traceId'),
+    spanId: spanId(raw, 'spanId'),
+    minMs,
+    maxMs,
+  };
+}
+
+function logSelection(raw: RawSearch): ObserveLogDetailRequest | undefined {
+  const log = nested(raw, 'log', ['row_id', 'timestamp']);
+  if (!log) return undefined;
+  const timestamp = required('log.timestamp', text(log, 'timestamp'));
+  if (parseInstantNanos(timestamp) === null) refuse('log.timestamp', 'must be an RFC 3339 timestamp.');
+  return { row_id: required('log.row_id', text(log, 'row_id')), timestamp };
+}
+
+function metricIdentity(raw: RawSearch): ObserveMetricIdentity | undefined {
+  const identity = nested(raw, 'identity', ['metric_name', 'metric_type', 'unit', 'temporality', 'is_monotonic']);
+  if (!identity) return undefined;
+  const monotonic = identity.is_monotonic;
+  if (monotonic !== undefined && typeof monotonic !== 'boolean') {
+    return refuse('identity.is_monotonic', 'must be true or false.');
+  }
+  return present<ObserveMetricIdentity>({
+    metric_name: required('identity.metric_name', text(identity, 'metric_name')),
+    metric_type: required('identity.metric_type', text(identity, 'metric_type')),
+    unit: rawText(identity, 'unit'),
+    temporality: rawText(identity, 'temporality'),
+    is_monotonic: monotonic,
+  });
+}
+
+/** Browser RUM continuations, each refused without the selection it continues. */
+function rumSelection(raw: RawSearch) {
+  const rum = {
+    rumApp: text(raw, 'rumApp'),
+    rumTab: oneOf(raw, 'rumTab', RUM_TABS),
+    rumSession: text(raw, 'rumSession'),
+    rumError: rawText(raw, 'rumError'),
+    rumErrorType: rawText(raw, 'rumErrorType'),
+    rumCursor: cursor(raw, 'rumCursor'),
+    rumEventCursor: cursor(raw, 'rumEventCursor'),
+    rumOccurrenceCursor: cursor(raw, 'rumOccurrenceCursor'),
+  };
+  if (rum.rumCursor !== undefined && rum.rumTab === 'performance') {
+    refuse('rumCursor', 'continues only sessions or errors.');
+  }
+  if (rum.rumEventCursor !== undefined && rum.rumSession === undefined) {
+    refuse('rumEventCursor', 'needs `rumSession`.');
+  }
+  if ((rum.rumError === undefined) !== (rum.rumErrorType === undefined)) {
+    refuse('rumError', 'and `rumErrorType` must be given together.');
+  }
+  if (rum.rumOccurrenceCursor !== undefined && rum.rumError === undefined) {
+    refuse('rumOccurrenceCursor', 'needs `rumError` and `rumErrorType`.');
+  }
+  return rum;
+}
+
+export function parseObserveSearch(raw: RawSearch): SearchResult<ObserveSearch> {
+  return attempt(() => {
+    const tab = oneOf(raw, 'tab', OBSERVE_TABS);
+    const identity = metricIdentity(raw);
+    const metric = text(raw, 'metric') ?? identity?.metric_name;
+    if (identity && identity.metric_name !== metric) refuse('identity', 'must name the same metric as `metric`.');
+    const cols = orderedList(raw, 'cols')?.map((column) => choice('cols', column, LOG_COLUMNS));
+    const groupBy = orderedList(raw, 'groupBy');
+    const facets: readonly ObserveFacet[] =
+      tab === 'logs' ? LOG_FACETS : tab === 'traces' || tab === 'spans' ? TRACE_FACETS : OBSERVE_FACETS;
+    return present<ObserveSearch>({
+      tab,
+      ...range(raw),
+      ...observeSelections(raw),
+      metric,
+      identity,
+      agg: oneOf(raw, 'agg', METRIC_AGGREGATIONS),
+      groupBy: groupBy?.length ? groupBy : undefined,
+      sort: oneOf(raw, 'sort', TRACE_SORTS),
+      dir: oneOf(raw, 'dir', DIRECTIONS),
+      cursor: cursor(raw, 'cursor'),
+      facets: facetList(raw, 'facets', facets),
+      facetOpen: closedFlag(raw, 'facetOpen'),
+      cols: cols?.length ? cols : undefined,
+      wrap: setFlag(raw, 'wrap'),
+      log: logSelection(raw),
+      ...rumSelection(raw),
+    });
+  });
+}
+
+/** The committed filter one signal understands; a selection it cannot apply is never sent. */
+export function observeFilters(search: ObserveSearch, tab: ObserveTab): ObserveFilter {
+  const common = { services: search.service, environments: search.env };
+  if (tab === 'overview' || tab === 'rum') return present<ObserveFilter>(common);
+  if (tab === 'metrics') return present<ObserveFilter>({ ...common, where_sql: search.where });
+  const ids = { trace_id: search.traceId, span_id: search.spanId, where_sql: search.where };
+  if (tab === 'logs') return present<ObserveFilter>({ ...common, severities: search.severity, ...ids });
+  return present<ObserveFilter>({
+    ...common,
+    statuses: search.status,
+    span_kinds: search.kind,
+    gen_ai_models: search.model,
+    http_methods: search.method,
+    operations: search.operation,
+    min_duration_ms: search.minMs,
+    max_duration_ms: search.maxMs,
+    ...ids,
+  });
+}
+
+export function observeSearchFromLink(link: ObserveShortLinkState): SearchResult<ObserveSearch> {
+  return parseObserveSearch(
+    unlinked({
+      tab: link.tab,
+      from: link.from,
+      to: link.to,
+      where: link.where_sql,
+      service: link.services,
+      env: link.environments,
+      severity: link.severities,
+      status: link.statuses,
+      kind: link.kinds,
+      model: link.gen_ai_models,
+      method: link.http_methods,
+      operation: link.operations,
+      traceId: link.trace_id,
+      spanId: link.span_id,
+      minMs: link.min_duration_ms,
+      maxMs: link.max_duration_ms,
+      metric: link.metric,
+      identity: link.metric_identity,
+      agg: link.aggregation,
+      groupBy: link.group_by,
+      sort: link.sort,
+      dir: link.dir,
+      cursor: link.cursor,
+      facets: link.facets,
+      facetOpen: link.facet_open === false ? 0 : undefined,
+      cols: link.cols,
+      wrap: link.wrap ? 1 : undefined,
+      log: link.log,
+      rumApp: link.rum_app,
+      rumTab: link.rum_tab,
+      rumSession: link.rum_session,
+      rumError: link.rum_error,
+      rumErrorType: link.rum_error_type,
+      rumCursor: link.rum_cursor,
+      rumEventCursor: link.rum_event_cursor,
+      rumOccurrenceCursor: link.rum_occurrence_cursor,
+    }),
+  );
+}
+
+/* ── Trace ─────────────────────────────────────────────────────────────── */
+
+const TRACE_VIEWS = ['waterfall', 'tree', 'graph'] as const satisfies readonly TraceViewKind[];
+
+export interface TraceSearch {
+  span?: string;
+  view?: TraceViewKind;
+  origin?: TraceOriginState;
+  logScope?: TraceLogScope;
+  log?: ObserveLogDetailRequest;
+}
+
+export interface TraceSelection extends TraceSearch {
+  traceId: string;
+}
+
+const ORIGIN_FILTERS: Readonly<Record<keyof ObserveFilter, string>> = {
+  services: 'service',
+  environments: 'env',
+  severities: 'severity',
+  statuses: 'status',
+  span_kinds: 'kind',
+  gen_ai_models: 'model',
+  http_methods: 'method',
+  operations: 'operation',
+  trace_id: 'traceId',
+  span_id: 'spanId',
+  min_duration_ms: 'minMs',
+  max_duration_ms: 'maxMs',
+  where_sql: 'where',
+};
+
+function originState(raw: RawSearch): TraceOriginState | undefined {
+  const origin = nested(raw, 'origin', [
+    'tab',
+    'from',
+    'to',
+    'filters',
+    'sort',
+    'dir',
+    'cursor',
+    'facets',
+    'facet_open',
+  ]);
+  if (!origin) return undefined;
+  const tab = required('origin.tab', oneOf(origin, 'tab', ['traces', 'spans'] satisfies TraceOriginTab[]));
+  const bounds = range(origin);
+  const filters = required('origin.filters', nested(origin, 'filters', Object.keys(ORIGIN_FILTERS)));
+  const open = origin.facet_open;
+  if (open !== undefined && typeof open !== 'boolean') refuse('origin.facet_open', 'must be true or false.');
+  return present<TraceOriginState>({
+    tab,
+    from: required('origin.from', bounds.from),
+    to: required('origin.to', bounds.to),
+    filters: observeFilters(present(observeSelections(asObserveNames(filters))), tab),
+    sort: required('origin.sort', oneOf(origin, 'sort', TRACE_SORTS)),
+    dir: required('origin.dir', oneOf(origin, 'dir', DIRECTIONS)),
+    cursor: cursor(origin, 'cursor'),
+    facets: facetList(origin, 'facets', TRACE_FACETS),
+    facet_open: open === false ? false : undefined,
+  });
+}
+
+function asObserveNames(filters: ObserveFilter | RawSearch): RawSearch {
+  const values: RawSearch = { ...filters };
+  return unlinked(
+    Object.fromEntries(Object.entries(ORIGIN_FILTERS).map(([wire, name]) => [name, values[wire]])),
+  );
+}
+
+export function parseTraceSearch(params: RawSearch, raw: RawSearch): SearchResult<TraceSelection> {
+  return attempt(() => {
+    const span = spanId(raw, 'span');
+    const logScope = oneOf(raw, 'logScope', ['trace', 'span'] satisfies TraceLogScope[]);
+    if (logScope === 'span' && span === undefined) refuse('logScope', '`span` needs a selected `span`.');
+    return present<TraceSelection>({
+      traceId: required('traceId', traceId(params, 'traceId')),
+      span,
+      view: oneOf(raw, 'view', TRACE_VIEWS),
+      origin: originState(raw),
+      logScope,
+      log: logSelection(raw),
+    });
+  });
+}
+
+export function traceSearchFromLink(link: TraceShortLinkState): SearchResult<TraceSelection> {
+  return parseTraceSearch(
+    { traceId: link.trace_id },
+    unlinked({
+      span: link.span_id,
+      view: link.view,
+      origin: link.origin,
+      logScope: link.log_scope,
+      log: link.log,
+    }),
+  );
+}
+
+/** What a trace opened from this list must carry to return to it unchanged. */
+export function traceOrigin(search: ObserveSearch & UtcRange, tab: TraceOriginTab): TraceOriginState {
+  return present<TraceOriginState>({
+    tab,
+    from: search.from,
+    to: search.to,
+    filters: observeFilters(search, tab),
+    sort: search.sort ?? 'start_time',
+    dir: search.dir ?? 'desc',
+    cursor: search.cursor,
+    facets: search.facets?.filter((facet) => facet !== 'severity_text'),
+    facet_open: search.facetOpen === 0 ? false : undefined,
+  });
+}
+
+/** The Observe URL an origin came from. */
+export function observeSearchFromOrigin(origin: TraceOriginState): RawSearch {
+  return unlinked({
+    tab: origin.tab,
+    from: origin.from,
+    to: origin.to,
+    ...asObserveNames(origin.filters),
+    sort: origin.sort,
+    dir: origin.dir,
+    cursor: origin.cursor,
+    facets: origin.facets,
+    facetOpen: origin.facet_open === false ? 0 : undefined,
+  });
+}
+
+/* ── Remaining investigation routes ────────────────────────────────────── */
+
+/**
+ * These routes read their own flat search, so a valid one is returned as
+ * supplied and only its validity is decided here.
+ */
+function checked(raw: RawSearch, check: () => void): SearchResult<RawSearch> {
+  return attempt(() => {
+    check();
+    return raw;
+  });
+}
+
+const EXECUTION_TABS = [
+  'overview',
+  'invocations',
+  'publications',
+  'inputs',
+  'group',
+  'drift',
+  'review',
+] as const satisfies readonly ExecutionDetailTab[];
+
+export function parseExecutionSearch(params: RawSearch, raw: RawSearch): SearchResult<RawSearch> {
+  return checked(raw, () => {
+    uuid(params, 'executionId');
+    uuid(raw, 'result_id');
+    oneOf(raw, 'tab', EXECUTION_TABS);
+    for (const name of ['requirement', 'invStep', 'pubStep', 'pubName', 'pubPath', 'finding', 'slot']) {
+      text(raw, name);
+    }
+    for (const name of ['invItem', 'invIter', 'pubItem', 'pubIter', 'groupOffset']) integer(raw, name, 0);
+    for (const name of ['invAttempt', 'pubAttempt']) integer(raw, name, 1);
+    for (const name of ['invCursor', 'pubCursor', 'feedbackCursor']) cursor(raw, name);
+  });
+}
+
+export function parseQuerySearch(raw: RawSearch): SearchResult<RawSearch> {
+  return checked(raw, () => {
+    range(raw);
+    const sql = rawText(raw, 'sql');
+    const asset = uuid(raw, 'asset');
+    if (sql !== undefined && asset !== undefined) refuse('sql', 'and `asset` cannot both be given.');
+    if (integer(raw, 'revision', 1) !== undefined && asset === undefined) refuse('revision', 'needs `asset`.');
+    if (raw.params === undefined) return;
+    let values: unknown = raw.params;
+    if (typeof values === 'string') {
+      try {
+        values = JSON.parse(values);
+      } catch {
+        refuse('params', 'must be a JSON array.');
+      }
+    }
+    if (!Array.isArray(values) || values.some((value) => typeof value === 'object' && value !== null)) {
+      refuse('params', 'must be a JSON array of scalar values.');
+    }
+  });
+}
+
+export function parseDashboardSearch(params: RawSearch, raw: RawSearch): SearchResult<RawSearch> {
+  return checked(raw, () => {
+    uuid(params, 'dashboardId');
+    range(raw);
+    integer(raw, 'revision', 1);
+  });
+}
+
+export function parseHomeSearch(raw: RawSearch): SearchResult<RawSearch> {
+  return checked(raw, () => {
+    range(raw);
+    const dashboard = uuid(raw, 'dashboard');
+    if (integer(raw, 'revision', 1) !== undefined && dashboard === undefined) refuse('revision', 'needs `dashboard`.');
+  });
+}
+
+export function parseShortLinkRoute(params: RawSearch, raw: RawSearch): SearchResult<RawSearch> {
+  return checked(raw, () => {
+    matching(params, 'linkId', LINK_ID, 'a link identifier created by Wyrd');
+  });
+}
+
+/** `value` once it has stopped changing for 300ms, so typing sends one search. */
+export function useSettled(value: string): string {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const handle = window.setTimeout(() => setSettled(value), 300);
+    return () => window.clearTimeout(handle);
+  }, [value]);
+  return settled;
+}
+
+/* ── Lifecycle ─────────────────────────────────────────────────────────── */
+
+const LIVE_INTERVAL_MS = 10_000;
+
+/** What the reader is looking at while an edit is unapplied, in flight, or refused. */
+export type InvestigationPhase<TSearch> =
+  | { readonly status: 'applied'; readonly applied: TSearch }
+  | { readonly status: 'applying'; readonly applied: TSearch; readonly candidate: TSearch }
+  | { readonly status: 'rejected'; readonly applied: TSearch; readonly problem: ShownProblem };
+
+export type LiveState<TRow> =
+  | { readonly status: 'paused' }
+  | { readonly status: 'following' }
+  | { readonly status: 'held'; readonly rows: readonly TRow[]; readonly arrivals: ReadonlySet<string> };
+
+export type HoldSource = 'hover' | 'focus' | 'scroll' | 'detail';
+
+/** The key and reader of any Query options; result types stay with the page's own observers. */
+export type InvestigationRead = Pick<FetchQueryOptions<any, any, any, any>, 'queryKey' | 'queryFn'>;
+
+export interface InvestigationReads {
+  /** The page that proves a candidate valid, or null when nothing on the page depends on one read. */
+  readonly population: InvestigationRead | null;
+  readonly support: readonly InvestigationRead[];
+}
+
+type InvestigationSearch = UtcRange & { readonly where?: string; readonly cursor?: string };
+
+interface PopulationPage<TRow> {
+  readonly items: readonly TRow[];
+}
+
+export interface InvestigationOptions<TSearch extends InvestigationSearch, TRow> {
+  readonly applied: TSearch;
+  readonly path: string;
+  readonly parse: (raw: object) => SearchResult<TSearch>;
+  /** Built from the same Query options the page observes, so committing a candidate repeats no request. */
+  readonly reads: (search: TSearch) => InvestigationReads;
+  readonly rowIdentity: (row: TRow) => string;
+}
+
+type Pending<TSearch> =
+  | { readonly status: 'applying'; readonly candidate: TSearch }
+  | { readonly status: 'rejected'; readonly problem: ShownProblem };
+
+/** Stop unobserved reads; one still on screen belongs to its observer. */
+function cancelReads(client: QueryClient, keys: readonly QueryKey[]): void {
+  for (const queryKey of keys) void client.cancelQueries({ queryKey, exact: true, type: 'inactive' });
+}
+
+/** A page cursor continues one window, so no list keeps its place in a different one. */
+function withoutCursors(search: object): object {
+  return Object.fromEntries(Object.entries(search).filter(([name]) => !/cursor$/i.test(name)));
+}
+
+function readKeys({ population, support }: InvestigationReads): QueryKey[] {
+  return [...(population ? [population] : []), ...support].map((read) => read.queryKey);
+}
+
+function shownProblem(cause: unknown): ShownProblem {
+  return cause instanceof SpaHttpError ? cause.problem : localFailureDisplay('network');
+}
+
+/** Cursors of the pages passed on the way here, kept on the history entry so Back and reload restore them. */
+function cursorTrail(state: unknown): readonly (string | null)[] {
+  const trail = isRecord(state) ? state.cursorTrail : undefined;
+  return Array.isArray(trail) ? trail.filter((each) => each === null || typeof each === 'string') : [];
+}
+
+/**
+ * Own how one investigation page changes what it shows.
+ *
+ * An edit becomes a candidate that is read while the applied result stays on
+ * screen; only a successful population read commits it to the URL. Live slides
+ * one window for every affected read and never moves rows a reader is using.
+ * Mount it once per tenant and viewer (`key` the page): unmounting cancels
+ * everything it started.
+ */
+export function useInvestigationLifecycle<TSearch extends InvestigationSearch, TRow>(
+  options: InvestigationOptions<TSearch, TRow>,
+) {
+  const { applied } = options;
+  const client = useQueryClient();
+  const navigate = useNavigate();
+  const trail = cursorTrail(useLocation({ select: (location) => location.state }));
+
+  const [pending, setPendingState] = useState<Pending<TSearch> | null>(null);
+  const [live, setLiveState] = useState<LiveState<TRow>>({ status: 'paused' });
+  const [liveWindow, setLiveWindow] = useState<UtcRange | null>(null);
+  const [draft, setDraftState] = useState(applied.where ?? '');
+  const [zoomStack, setZoomStack] = useState<readonly UtcRange[]>([]);
+
+  const signature = JSON.stringify(applied);
+  const [seen, setSeen] = useState(signature);
+  /** The URL this hook last asked for; any other URL came from Back, Forward, or a link. */
+  const own = useRef({ search: applied, signature, keepsWindow: false });
+
+  const view: TSearch = liveWindow ? { ...applied, ...liveWindow, cursor: undefined } : applied;
+
+  // Callbacks and timers read the latest committed state through this ref.
+  const latest = useRef({ options, view, pending, live, draft });
+  latest.current = { options, view, pending, live, draft };
+
+  const candidateWork = useRef<{ controller: AbortController; keys: readonly QueryKey[] } | null>(null);
+  const holds = useRef(new Set<HoldSource>());
+  const cycle = useRef<{ keys: readonly QueryKey[] } | null>(null);
+  const heldWindow = useRef<UtcRange | null>(null);
+
+  function setPending(next: Pending<TSearch> | null) {
+    latest.current.pending = next;
+    setPendingState(next);
+  }
+  function setLive(next: LiveState<TRow>) {
+    latest.current.live = next;
+    setLiveState(next);
+  }
+
+  // Adjusted during render, so no observer ever reads the new URL through the old window.
+  if (seen !== signature) {
+    setSeen(signature);
+    const mine = own.current.signature === signature;
+    if (!mine || !own.current.keepsWindow) setLiveWindow(null);
+    if (!mine) {
+      setPendingState(null);
+      setLiveState({ status: 'paused' });
+      setDraftState(applied.where ?? '');
+      setZoomStack([]);
+    } else if (pending?.status === 'applying' && JSON.stringify(pending.candidate) === signature) {
+      setPendingState(null);
+    }
+  }
+
+  function cancelCandidate() {
+    const work = candidateWork.current;
+    candidateWork.current = null;
+    if (!work) return;
+    work.controller.abort();
+    cancelReads(client, work.keys);
+  }
+
+  function cancelCycle() {
+    const running = cycle.current;
+    cycle.current = null;
+    heldWindow.current = null;
+    if (running) cancelReads(client, running.keys);
+  }
+
+  // A navigation this hook did not ask for makes all of its running work obsolete.
+  useEffect(() => {
+    if (own.current.signature === signature) return;
+    own.current = { search: applied, signature, keepsWindow: false };
+    cancelCandidate();
+    cancelCycle();
+  }, [signature]);
+
+  useEffect(
+    () => () => {
+      cancelCandidate();
+      cancelCycle();
+    },
+    [client],
+  );
+
+  function go(
+    search: TSearch,
+    { replace = false, keepsWindow = false, nextTrail }: {
+      replace?: boolean;
+      keepsWindow?: boolean;
+      nextTrail?: readonly (string | null)[];
+    } = {},
+  ) {
+    own.current = { search, signature: JSON.stringify(search), keepsWindow };
+    void navigate({
+      to: latest.current.options.path as never,
+      search: search as never,
+      replace,
+      state: { cursorTrail: nextTrail ?? trail } as never,
+    });
+  }
+
+  /** Read `patch` over the view on screen, then commit it only if its population can be read. */
+  async function apply(
+    patch: Partial<TSearch>,
+    nextTrail: readonly (string | null)[] = [],
+    {
+      fresh = false,
+      nextZoomStack,
+    }: { readonly fresh?: boolean; readonly nextZoomStack?: readonly UtcRange[] } = {},
+  ): Promise<void> {
+    const now = latest.current;
+    const base = now.pending?.status === 'applying' ? now.pending.candidate : now.view;
+    cancelCandidate();
+    if (patch.from !== undefined || patch.cursor !== undefined) pause();
+    const parsed = now.options.parse({
+      ...(patch.from !== undefined ? withoutCursors(base) : base),
+      cursor: undefined,
+      ...patch,
+    });
+    if (!parsed.ok) {
+      setPending({ status: 'rejected', problem: parsed.problem });
+      return;
+    }
+
+    const reads = now.options.reads(parsed.value);
+    const shown = new Set(readKeys(now.options.reads(now.view)).map(hashKey));
+    // Support that does not depend on this edit is already on screen and is not read again.
+    const support = reads.support.filter((read) => !shown.has(hashKey(read.queryKey)));
+    const controller = new AbortController();
+    candidateWork.current = { controller, keys: readKeys({ ...reads, support }) };
+    setPending({ status: 'applying', candidate: parsed.value });
+    if (reads.population) {
+      for (const read of support) void client.prefetchQuery(read);
+      try {
+        await client.fetchQuery(fresh ? { ...reads.population, staleTime: 0 } : reads.population);
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        cancelCandidate();
+        setPending({ status: 'rejected', problem: shownProblem(cause) });
+        return;
+      }
+      if (controller.signal.aborted) return;
+    }
+
+    candidateWork.current = null;
+    const committed = latest.current.pending;
+    const next = committed?.status === 'applying' ? committed.candidate : parsed.value;
+    if (latest.current.live.status !== 'paused') {
+      cancelCycle();
+      holds.current.clear();
+      setLive({ status: 'following' });
+    }
+    if (nextZoomStack !== undefined) {
+      setZoomStack(nextZoomStack);
+    }
+    if (JSON.stringify(next) === JSON.stringify(latest.current.options.applied)) {
+      setLiveWindow(null);
+      setPending(null);
+      return;
+    }
+    go(next, { nextTrail });
+  }
+
+  /** Record a presentation choice in the URL. It changes no population, so rows and holds stay put. */
+  function show(patch: Partial<TSearch>): void {
+    const { options: current, pending: candidate } = latest.current;
+    // A choice made before the previous one reached the URL builds on it rather than undoing it.
+    const parsed = current.parse({ ...own.current.search, ...patch });
+    if (!parsed.ok) {
+      setPending({ status: 'rejected', problem: parsed.problem });
+      return;
+    }
+    if (candidate?.status === 'applying') {
+      const merged = current.parse({ ...candidate.candidate, ...patch });
+      if (merged.ok) setPending({ status: 'applying', candidate: merged.value });
+    }
+    go(parsed.value, { keepsWindow: true });
+  }
+
+  /** Move to another body of evidence, such as another signal, which loads on its own page. */
+  function visit(patch: Partial<TSearch>): void {
+    const { options: current, view: shown } = latest.current;
+    const parsed = current.parse({ ...shown, cursor: undefined, ...patch });
+    if (!parsed.ok) {
+      setPending({ status: 'rejected', problem: parsed.problem });
+      return;
+    }
+    cancelCandidate();
+    setPending(null);
+    pause();
+    go(parsed.value, { nextTrail: [] });
+  }
+
+  function displayedRows(): readonly TRow[] {
+    const { options: current, view: shown } = latest.current;
+    const { population } = current.reads(shown);
+    if (!population) return [];
+    return client.getQueryData<PopulationPage<TRow>>(population.queryKey)?.items ?? [];
+  }
+
+  function hold(source: HoldSource, on: boolean): void {
+    if (on) holds.current.add(source);
+    else holds.current.delete(source);
+    const state = latest.current.live;
+    if (state.status === 'following' && on) {
+      setLive({ status: 'held', rows: displayedRows(), arrivals: new Set() });
+    } else if (state.status === 'held' && holds.current.size === 0 && state.arrivals.size === 0) {
+      follow();
+    }
+  }
+
+  /** Reveal the newest page read while rows were held. */
+  function follow(): void {
+    if (heldWindow.current) setLiveWindow(heldWindow.current);
+    heldWindow.current = null;
+    setLive({ status: 'following' });
+  }
+
+  function resume(): void {
+    holds.current.clear();
+    follow();
+  }
+
+  function pause(): void {
+    if (latest.current.live.status === 'paused') return;
+    cancelCycle();
+    setLive({ status: 'paused' });
+  }
+
+  function toggleLive(on: boolean): void {
+    if (on) {
+      setLive(
+        holds.current.size > 0
+          ? { status: 'held', rows: displayedRows(), arrivals: new Set() }
+          : { status: 'following' },
+      );
+      if (latest.current.view.cursor !== undefined) void apply({}, [], { fresh: true });
+      return;
+    }
+    pause();
+    // The window on screen becomes the linked window, so pausing reads nothing.
+    if (liveWindow) go(present({ ...applied, ...liveWindow, cursor: undefined }), { replace: true, nextTrail: [] });
+  }
+
+  // One window per cycle, shared by the page and its support reads, and never two cycles at once.
+  const running = live.status !== 'paused';
+  useEffect(() => {
+    if (!running) return;
+    const tick = async () => {
+      const now = latest.current;
+      if (cycle.current || now.pending?.status === 'applying' || document.visibilityState === 'hidden') return;
+      // Sliding the window forward reports distinct new row identities not present in the held page.
+      const next = slideRangeToNow(heldWindow.current ?? now.view);
+      const { population, support } = now.options.reads({ ...now.view, ...next, cursor: undefined });
+      if (!population) return;
+      const work = { keys: readKeys({ population, support }) };
+      cycle.current = work;
+      const [page] = await Promise.allSettled([
+        client.fetchQuery({ ...population, staleTime: 0 }) as Promise<PopulationPage<TRow>>,
+        ...support.map((read) => client.fetchQuery({ ...read, staleTime: 0 })),
+      ]);
+      if (cycle.current !== work) return;
+      cycle.current = null;
+      // A failed refresh leaves the last good page; the next cycle tries again.
+      if (page.status === 'rejected') return;
+      const state = latest.current.live;
+      if (state.status === 'following') {
+        setLiveWindow({ from: next.from, to: next.to });
+      } else if (state.status === 'held') {
+        heldWindow.current = { from: next.from, to: next.to };
+        const identity = latest.current.options.rowIdentity;
+        const known = new Set(state.rows.map(identity));
+        const arrivals = new Set(state.arrivals);
+        for (const row of page.value.items) if (!known.has(identity(row))) arrivals.add(identity(row));
+        if (arrivals.size > state.arrivals.size) setLive({ ...state, arrivals });
+      }
+    };
+    const timer = window.setInterval(() => void tick(), LIVE_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [client, running]);
+
+  const phase: InvestigationPhase<TSearch> = pending
+    ? { ...pending, applied: view }
+    : { status: 'applied', applied: view };
+
+  return {
+    phase,
+    live,
+    /** The committed search with the live window laid over it: what every observer reads. */
+    view,
+    draft,
+    /** Track an edited predicate; whatever was being applied no longer matches the editor. */
+    setDraft(value: string) {
+      // The editor echoes programmatic updates, which are not edits.
+      if (value === latest.current.draft) return;
+      latest.current.draft = value;
+      setDraftState(value);
+      cancelCandidate();
+      if (latest.current.pending) setPending(null);
+    },
+    applyDraft(value: string) {
+      latest.current.draft = value;
+      setDraftState(value);
+      void apply({ where: value } as Partial<TSearch>);
+    },
+    apply: (patch: Partial<TSearch>) => void apply(patch),
+    show,
+    visit,
+    /** Narrow to a brushed range that `resetZoom` can undo. */
+    brush(from: string, to: string) {
+      const { from: previousFrom, to: previousTo } = latest.current.view;
+      void apply({ from, to } as Partial<TSearch>, [], {
+        nextZoomStack: [...zoomStack, { from: previousFrom, to: previousTo }],
+      });
+    },
+    canResetZoom: zoomStack.length > 0,
+    resetZoom() {
+      const previous = zoomStack.at(-1);
+      if (!previous) return;
+      void apply({ ...previous } as Partial<TSearch>, [], {
+        nextZoomStack: zoomStack.slice(0, -1),
+      });
+    },
+    older(next: string) {
+      void apply({ cursor: next } as Partial<TSearch>, [...trail, view.cursor ?? null]);
+    },
+    newer() {
+      const previous = trail.at(-1) ?? undefined;
+      pause();
+      void apply({ cursor: previous } as Partial<TSearch>, trail.slice(0, -1));
+    },
+    canGoNewer: view.cursor !== undefined,
+    setLive: toggleLive,
+    hold,
+    resume,
+  };
+}
+
+export type InvestigationLifecycle<TSearch extends InvestigationSearch, TRow> = ReturnType<
+  typeof useInvestigationLifecycle<TSearch, TRow>
+>;

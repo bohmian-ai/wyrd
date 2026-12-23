@@ -8,21 +8,24 @@
  * Shares the profile query with Account so cold Account executes exactly 1 profile read.
  */
 import { createContext, use, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { flushSync } from 'react-dom';
 import { Outlet, useLocation, useParams } from '@tanstack/react-router';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { Entry } from '@spa/components/onboarding';
 import { Button, Notice, ProblemNotice } from '@spa/components/ui/core';
 import { WorkspaceShell } from '@spa/components/WorkspaceShell';
 import type { BrowserSessionView } from '@spa/generated/contracts';
 import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
 import { profileQueryOptions, queryKeys, selectedSessionQueryOptions } from '@spa/lib/queries';
-import { consumePendingProviderLogin, type SessionController } from '@spa/lib/session';
+import { consumePendingProviderLogin, type RecentEntry, type SessionController } from '@spa/lib/session';
 import { isValidTenantKey } from '@spa/lib/tenant';
 
 type LogoutHandler = () => Promise<{ ok: true } | { ok: false; problem: ShownProblem }>;
+type RecordRecentHandler = (entry: RecentEntry) => void;
 
 const TenantSessionContext = createContext<BrowserSessionView | null>(null);
 const TenantLogoutContext = createContext<LogoutHandler | null>(null);
+const TenantRecordRecentContext = createContext<RecordRecentHandler>(() => {});
 
 export function useTenantSession(): BrowserSessionView {
   const session = use(TenantSessionContext);
@@ -37,11 +40,15 @@ export function useTenantLogout(): LogoutHandler {
   return logout;
 }
 
+/** Record one loaded record in the tab-local Recent list (max 5 distinct entries, zero reads, cleared on identity change). */
+export function useRecordRecent(): RecordRecentHandler {
+  return use(TenantRecordRecentContext);
+}
+
 export default function TenantLayout({ controller }: { controller: SessionController }) {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
   const { pathname, searchStr } = useLocation();
   const validTenant = isValidTenantKey(tenantKey);
-  const queryClient = useQueryClient();
   const version = useSyncExternalStore(
     (listener) => controller.subscribe(listener),
     () => controller.version,
@@ -170,6 +177,14 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     redirectToLogin(hadActiveSessionRef.current);
   }, [isUnauthenticated, redirectToLogin]);
 
+  // Any protected query returning confirmed 401 on the active QueryClient tears down the session.
+  useEffect(() => {
+    if (!validTenant) return;
+    return controller.onUnauthenticated(() => {
+      redirectToLogin(hadActiveSessionRef.current);
+    });
+  }, [controller, redirectToLogin, validTenant]);
+
   // Re-reconcile session after cross-tab reset notification (once per version, never after teardown or redirect).
   useEffect(() => {
     if (!validTenant || !activeRef.current || controller.redirecting || version === 0 || !hidden) return;
@@ -178,16 +193,24 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     void reconcileSession({ broadcastOnExpiry: false });
   }, [controller, hidden, reconcileSession, tenantKey, validTenant, version]);
 
-  // BFCache / history restoration: hide protected content until selected session reconciles.
+  // BFCache / history restoration: hide before the page is frozen, so Back never paints
+  // the previous session's content, then reveal only after the session reconciles.
   useEffect(() => {
     if (!validTenant) return;
+    function onPageHide(event: PageTransitionEvent) {
+      if (event.persisted) flushSync(() => controller.hideUntilReconciled());
+    }
     function onPageShow(event: PageTransitionEvent) {
       if (!event.persisted) return;
       controller.hideUntilReconciled();
       void reconcileSession({ broadcastOnExpiry: hadActiveSessionRef.current });
     }
+    window.addEventListener('pagehide', onPageHide);
     window.addEventListener('pageshow', onPageShow);
-    return () => window.removeEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', onPageShow);
+    };
   }, [controller, reconcileSession, validTenant]);
 
   // Shared profile query: identical queryOptions key as AccountPage so cold Account makes exactly 1 request.
@@ -196,15 +219,12 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     enabled: Boolean(session) && !hidden,
   });
 
-  // Resource refusal on profile evicts only the profile cache entry without signing out.
+  // Profile expiry ends the session; a refused profile is suppressed by the session's QueryClient.
   useEffect(() => {
-    if (!session || !(profileQuery.error instanceof SpaHttpError)) return;
-    if (profileQuery.error.kind === 'unauthenticated') {
+    if (profileQuery.error instanceof SpaHttpError && profileQuery.error.kind === 'unauthenticated') {
       redirectToLogin(true);
-    } else if (profileQuery.error.kind === 'refused') {
-      controller.evictQuery(profileQueryOptions(tenantKey, session.principal_id).queryKey);
     }
-  }, [controller, profileQuery.error, queryClient, redirectToLogin, session, tenantKey]);
+  }, [profileQuery.error, redirectToLogin]);
 
   const handleLogout: LogoutHandler = useCallback(async () => {
     setLogoutProblem(null);
@@ -224,6 +244,13 @@ export default function TenantLayout({ controller }: { controller: SessionContro
       }
     });
   }, [handleLogout]);
+
+  const recordRecent = useCallback(
+    (entry: RecentEntry) => {
+      controller.recordRecent(entry);
+    },
+    [controller],
+  );
 
   if (!validTenant) {
     return (
@@ -296,21 +323,23 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   return (
     <TenantSessionContext value={session}>
       <TenantLogoutContext value={handleLogout}>
-        <WorkspaceShell
-          tenantKey={session.tenant}
-          tenantName={session.tenant_name}
-          viewerName={viewerName}
-          viewerDetail={viewerDetail}
-          recent={recent}
-          onSignOut={handleShellSignOut}
-        >
-          {logoutProblem && (
-            <div className="px-6 pt-4">
-              <ProblemNotice problem={logoutProblem} />
-            </div>
-          )}
-          <Outlet />
-        </WorkspaceShell>
+        <TenantRecordRecentContext value={recordRecent}>
+          <WorkspaceShell
+            tenantKey={session.tenant}
+            tenantName={session.tenant_name}
+            viewerName={viewerName}
+            viewerDetail={viewerDetail}
+            recent={recent}
+            onSignOut={handleShellSignOut}
+          >
+            {logoutProblem && (
+              <div className="px-6 pt-4">
+                <ProblemNotice problem={logoutProblem} />
+              </div>
+            )}
+            <Outlet />
+          </WorkspaceShell>
+        </TenantRecordRecentContext>
       </TenantLogoutContext>
     </TenantSessionContext>
   );

@@ -905,6 +905,7 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
+ "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -2677,7 +2678,7 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 [[package]]
 name = "datafusion"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2730,7 +2731,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2754,7 +2755,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2777,7 +2778,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2804,7 +2805,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "futures",
  "log",
@@ -2814,7 +2815,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-compression",
@@ -2851,7 +2852,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-arrow"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2875,7 +2876,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-csv"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2898,7 +2899,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2921,7 +2922,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -2990,12 +2991,12 @@ dependencies = [
 [[package]]
 name = "datafusion-doc"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 
 [[package]]
 name = "datafusion-execution"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -3020,7 +3021,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -3045,7 +3046,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3056,7 +3057,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-buffer",
@@ -3088,7 +3089,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-select",
@@ -3110,7 +3111,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3121,7 +3122,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-ord",
@@ -3145,7 +3146,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "async-trait",
@@ -3162,7 +3163,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-variant"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "bohmian-parquet-variant",
@@ -3176,7 +3177,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3192,7 +3193,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -3201,7 +3202,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -3211,7 +3212,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "chrono",
@@ -3230,7 +3231,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -3255,7 +3256,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3269,7 +3270,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "chrono",
@@ -3287,7 +3288,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3307,7 +3308,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-data",
@@ -3346,7 +3347,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-catalog",
@@ -3372,7 +3373,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-common"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3382,7 +3383,7 @@ dependencies = [
 [[package]]
 name = "datafusion-proto-models"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -3392,7 +3393,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "datafusion-common",
@@ -3407,7 +3408,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow-schema",
  "async-trait",
@@ -3422,7 +3423,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825#95ef4d64504438dd8544b81df2b266b5d9ed9825"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b#0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b"
 dependencies = [
  "arrow",
  "arrow-schema",
@@ -6223,6 +6224,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "multer"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+dependencies = [
+ "bytes",
+ "encoding_rs",
+ "futures-util",
+ "http",
+ "httparse",
+ "memchr",
+ "mime",
+ "spin 0.9.8",
+ "version_check",
+]
+
+[[package]]
 name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6534,7 +6552,7 @@ version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.21.7",
  "chrono",
  "getrandom 0.2.17",
  "http",
@@ -7583,7 +7601,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -7604,7 +7622,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.118",
@@ -12110,7 +12128,6 @@ dependencies = [
  "aws-lc-sys",
  "axum",
  "axum-core",
- "base64 0.22.1",
  "base64 0.23.1",
  "bigdecimal",
  "bit-set",
@@ -12120,7 +12137,6 @@ dependencies = [
  "brotli 8.0.4",
  "brotli-decompressor 5.0.3",
  "bytemuck",
- "byteorder",
  "bytes",
  "cc",
  "chrono",
@@ -12149,7 +12165,6 @@ dependencies = [
  "datafusion-physical-plan",
  "digest 0.10.7",
  "digest 0.11.3",
- "either",
  "errno",
  "fastrand",
  "flatbuffers",
@@ -12238,7 +12253,6 @@ dependencies = [
  "serde_core",
  "serde_json",
  "sha2 0.10.9",
- "sha2 0.11.0",
  "signature",
  "simd-adler32",
  "simdutf8",
@@ -12247,9 +12261,6 @@ dependencies = [
  "smallvec",
  "socket2",
  "spin 0.9.8",
- "sqlx",
- "sqlx-core",
- "sqlx-postgres",
  "stable_deref_trait",
  "strum",
  "subtle",
@@ -12258,7 +12269,6 @@ dependencies = [
  "sync_wrapper",
  "sysinfo",
  "temp-env",
- "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-rustls",
@@ -12614,6 +12624,8 @@ dependencies = [
  "wyrd-runtime",
  "wyrd-semver",
  "wyrd-server",
+ "wyrd-server-outbox",
+ "wyrd-server-registry",
  "wyrd-spec",
  "wyrd-storage",
  "wyrd-testing",
@@ -12630,7 +12642,6 @@ dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.22.1",
- "bifrost-oracle",
  "blake3",
  "bytes",
  "chrono",
@@ -12669,6 +12680,7 @@ dependencies = [
  "workspace-hack",
  "wyrd-benchmark",
  "wyrd-cards",
+ "wyrd-dev-fixtures",
  "wyrd-loader",
  "wyrd-queue",
  "wyrd-runtime",
@@ -12676,7 +12688,6 @@ dependencies = [
  "wyrd-skald-prompt",
  "wyrd-skald-spec",
  "wyrd-spec",
- "wyrd-testing",
  "wyrd-tls",
  "wyrd-tonic",
  "wyrd-types",
@@ -12720,22 +12731,31 @@ name = "wyrd-dev-fixtures"
 version = "0.4.2"
 dependencies = [
  "async-stream",
+ "async-trait",
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "object_store",
+ "rcgen",
  "reqwest 0.13.4",
  "secrecy",
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "vala-sql",
+ "wiremock",
  "workspace-hack",
  "wyrd-benchmark",
+ "wyrd-kms",
  "wyrd-runtime",
  "wyrd-spec",
  "wyrd-sql",
@@ -12903,6 +12923,9 @@ dependencies = [
  "wyrd-client",
  "wyrd-runtime",
  "wyrd-server",
+ "wyrd-server-mcp",
+ "wyrd-server-outbox",
+ "wyrd-server-verification",
  "wyrd-spec",
  "wyrd-sql",
  "wyrd-telemetry",
@@ -13070,72 +13093,617 @@ version = "0.4.2"
 dependencies = [
  "arc-swap",
  "arrow",
- "async-stream",
  "async-trait",
  "axum",
- "base64 0.22.1",
  "bifrost-oracle",
- "blake3",
- "bohmian-code-review-pipeline",
  "bytes",
  "chrono",
  "clap",
- "crc32c",
- "datafusion",
- "flate2",
  "futures-util",
- "glob",
  "hex",
  "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
- "iceberg",
- "insta",
  "ipnet",
- "jsonschema",
  "jsonwebtoken",
  "libmimalloc-sys",
- "lru",
  "metrics",
  "metrics-exporter-prometheus",
  "mimalloc",
- "monty-pool",
- "monty-proto",
- "monty-types",
  "nix",
- "num-traits",
- "oauth2",
- "object_store",
  "opentelemetry",
- "rand 0.9.5",
  "rcgen",
- "regex",
  "reqwest 0.13.4",
  "rmcp",
  "rustix",
  "rustls",
- "schemars 1.2.1",
  "secrecy",
  "serde",
- "serde_jcs",
  "serde_json",
- "sha1 0.10.7",
  "sha2 0.10.9",
  "shellexpand",
  "sqlx",
- "subtle",
- "tar",
  "temp-env",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
- "tokio-stream",
  "tokio-util",
  "toml",
  "tower",
  "tower-http",
+ "tracing",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "vala-sql",
+ "wiremock",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-issue",
+ "wyrd-auth-oidc",
+ "wyrd-auth-verify",
+ "wyrd-benchmark",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-kms",
+ "wyrd-loader",
+ "wyrd-runtime",
+ "wyrd-server-analytics",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-gateway",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-mcp",
+ "wyrd-server-otlp-codec",
+ "wyrd-server-outbox",
+ "wyrd-server-platform",
+ "wyrd-server-registry",
+ "wyrd-server-verification",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tls",
+ "wyrd-tonic",
+ "wyrd-utils",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "wyrd-server-analytics"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-stream",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures-util",
+ "hex",
+ "http",
+ "http-body-util",
+ "jsonwebtoken",
+ "metrics",
+ "rmcp",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "vala-sql",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-verify",
+ "wyrd-benchmark",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-gateway",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-semver",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
+name = "wyrd-server-auth"
+version = "0.4.2"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "chrono",
+ "http",
+ "ipnet",
+ "jsonwebtoken",
+ "lru",
+ "metrics",
+ "secrecy",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "vala-sql",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-issue",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-kms",
+ "wyrd-runtime",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "zeroize",
+]
+
+[[package]]
+name = "wyrd-server-bifrost"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-stream",
+ "async-trait",
+ "bifrost-oracle",
+ "chrono",
+ "clap",
+ "datafusion",
+ "futures-util",
+ "iceberg",
+ "metrics",
+ "num-traits",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+ "workspace-hack",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-server-foundation",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
+name = "wyrd-server-foundation"
+version = "0.4.2"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
+ "vala-sql",
+ "vala-verify",
+ "workspace-hack",
+ "wyrd-auth-oidc",
+ "wyrd-kms",
+ "wyrd-spec",
+ "wyrd-sql",
+]
+
+[[package]]
+name = "wyrd-server-gateway"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "hex",
+ "http",
+ "jsonwebtoken",
+ "lru",
+ "metrics",
+ "reqwest 0.13.4",
+ "secrecy",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "wiremock",
+ "workspace-hack",
+ "wyrd-auth-verify",
+ "wyrd-benchmark",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-gateway",
+ "wyrd-kms",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-skald-providers",
+ "wyrd-skald-spec",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-github"
+version = "0.4.2"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bohmian-code-review-pipeline",
+ "chrono",
+ "futures-util",
+ "hex",
+ "jsonwebtoken",
+ "reqwest 0.13.4",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "vala-verify",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-oidc",
+ "wyrd-client",
+ "wyrd-crypt",
+ "wyrd-runtime",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-http"
+version = "0.4.2"
+dependencies = [
+ "axum",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "http",
+ "http-body-util",
+ "jsonwebtoken",
+ "metrics",
+ "rmcp",
+ "schemars 1.2.1",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-issue",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-runtime",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-spec",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-mcp"
+version = "0.4.2"
+dependencies = [
+ "axum",
+ "bifrost-oracle",
+ "rmcp",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "workspace-hack",
+ "wyrd-client",
+ "wyrd-runtime",
+ "wyrd-server-analytics",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-gateway",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-platform",
+ "wyrd-server-registry",
+ "wyrd-server-verification",
+ "wyrd-skald-tool",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-otlp-codec"
+version = "0.4.2"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "workspace-hack",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-outbox"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "hex",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "workspace-hack",
+ "wyrd-benchmark",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-server-foundation",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+]
+
+[[package]]
+name = "wyrd-server-platform"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "chrono",
+ "futures-util",
+ "hex",
+ "http",
+ "iceberg",
+ "jsonwebtoken",
+ "metrics",
+ "reqwest 0.13.4",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "vala-sql",
+ "wiremock",
+ "workspace-hack",
+ "wyrd-auth",
+ "wyrd-auth-issue",
+ "wyrd-auth-oidc",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-gateway",
+ "wyrd-kms",
+ "wyrd-runtime",
+ "wyrd-semver",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-gateway",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "zeroize",
+]
+
+[[package]]
+name = "wyrd-server-registry"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures-util",
+ "hex",
+ "http",
+ "metrics",
+ "rmcp",
+ "schemars 1.2.1",
+ "secrecy",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+ "workspace-hack",
+ "wyrd-auth-verify",
+ "wyrd-client",
+ "wyrd-dev-fixtures",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-semver",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-skald-spec",
+ "wyrd-spec",
+ "wyrd-sql",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
+name = "wyrd-server-verification"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bifrost-oracle",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "flate2",
+ "futures-util",
+ "glob",
+ "hex",
+ "http",
+ "jsonschema",
+ "jsonwebtoken",
+ "lru",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "monty-pool",
+ "monty-proto",
+ "monty-types",
+ "regex",
+ "reqwest 0.13.4",
+ "rmcp",
+ "rustix",
+ "secrecy",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "unicase",
@@ -13145,41 +13713,40 @@ dependencies = [
  "utoipa-axum",
  "uuid",
  "vala-drift",
- "vala-sql",
  "vala-verify",
  "wiremock",
  "workspace-hack",
  "wyrd-auth",
- "wyrd-auth-issue",
  "wyrd-auth-oidc",
  "wyrd-auth-verify",
  "wyrd-benchmark",
  "wyrd-client",
- "wyrd-crypt",
  "wyrd-dev-fixtures",
  "wyrd-extract",
  "wyrd-gateway",
  "wyrd-kms",
- "wyrd-loader",
  "wyrd-queue",
  "wyrd-runtime",
  "wyrd-semver",
+ "wyrd-server-analytics",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-gateway",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-outbox",
+ "wyrd-server-registry",
  "wyrd-skald-agent",
  "wyrd-skald-prompt",
  "wyrd-skald-providers",
- "wyrd-skald-runtime",
  "wyrd-skald-spec",
  "wyrd-skald-tool",
  "wyrd-spec",
  "wyrd-sql",
  "wyrd-storage",
  "wyrd-telemetry",
- "wyrd-testing",
- "wyrd-tls",
  "wyrd-tonic",
- "wyrd-types",
- "wyrd-utils",
- "zeroize",
  "zip",
 ]
 
@@ -13416,7 +13983,6 @@ dependencies = [
  "wyrd-runtime",
  "wyrd-spec",
  "wyrd-sql",
- "wyrd-testing",
  "wyrd-tls",
  "wyrd-utils",
 ]
@@ -13447,12 +14013,16 @@ dependencies = [
 name = "wyrd-testing"
 version = "0.4.2"
 dependencies = [
+ "arc-swap",
  "arrow",
+ "arrow-schema",
  "async-stream",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "bifrost-oracle",
+ "blake3",
+ "bohmian-code-review-pipeline",
  "bohmian-parquet-variant-compute",
  "bytes",
  "chrono",
@@ -13468,10 +14038,14 @@ dependencies = [
  "http-body",
  "http-body-util",
  "iceberg",
+ "jsonschema",
  "jsonwebtoken",
  "metrics",
  "metrics-exporter-prometheus",
+ "monty-pool",
+ "monty-types",
  "num-traits",
+ "oauth2",
  "object_store",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -13479,15 +14053,20 @@ dependencies = [
  "parquet",
  "rand 0.9.5",
  "rcgen",
+ "regex",
  "reqwest 0.13.4",
  "rmcp",
+ "schemars 1.2.1",
  "secrecy",
  "serde",
  "serde_jcs",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "sqlx",
  "sysinfo",
+ "tar",
+ "temp-env",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -13511,13 +14090,32 @@ dependencies = [
  "wyrd-client",
  "wyrd-crypt",
  "wyrd-dev-fixtures",
+ "wyrd-extract",
  "wyrd-gateway",
  "wyrd-kms",
+ "wyrd-loader",
  "wyrd-queue",
  "wyrd-runtime",
  "wyrd-semver",
  "wyrd-server",
+ "wyrd-server-analytics",
+ "wyrd-server-auth",
+ "wyrd-server-bifrost",
+ "wyrd-server-foundation",
+ "wyrd-server-gateway",
+ "wyrd-server-github",
+ "wyrd-server-http",
+ "wyrd-server-mcp",
+ "wyrd-server-outbox",
+ "wyrd-server-platform",
+ "wyrd-server-registry",
+ "wyrd-server-verification",
+ "wyrd-skald-agent",
+ "wyrd-skald-prompt",
  "wyrd-skald-providers",
+ "wyrd-skald-runtime",
+ "wyrd-skald-spec",
+ "wyrd-skald-tool",
  "wyrd-spec",
  "wyrd-sql",
  "wyrd-storage",
@@ -13525,6 +14123,7 @@ dependencies = [
  "wyrd-tls",
  "wyrd-tonic",
  "wyrd-types",
+ "zip",
 ]
 
 [[package]]

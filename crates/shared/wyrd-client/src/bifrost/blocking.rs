@@ -10,7 +10,7 @@
 use crate::WyrdClient;
 use arrow::record_batch::RecordBatch;
 use wyrd_spec::request_id::RequestId;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_spec::vala::api::{
     AlterTableRequest, BifrostTableDescription, BifrostTableEntry, CancelRunningQueryResponse,
@@ -19,7 +19,7 @@ use wyrd_spec::vala::api::{
 
 use crate::bifrost::facade::{BifrostOptions, QueryResult};
 use crate::bifrost::query::{BifrostClientError, QueryResultStream};
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use crate::bifrost::query::{CollectedQueryLimits, CollectedQueryResult};
 use crate::bifrost::table::{Correlation, TableConfig};
 
@@ -282,7 +282,7 @@ impl Bifrost {
     /// # Errors
     ///
     /// As [`crate::bifrost::Bifrost::query`].
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn query(
         &self,
         request: &BifrostQueryRequest,
@@ -301,7 +301,7 @@ impl Bifrost {
     /// # Errors
     ///
     /// As [`crate::bifrost::Bifrost::collect_bounded`].
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn collect_bounded(
         &self,
         request: &BifrostQueryRequest,
@@ -351,7 +351,7 @@ impl Bifrost {
 
     /// The async client underneath, for a caller that acquires a runtime later.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn into_async(self) -> crate::bifrost::Bifrost {
         self.inner
     }

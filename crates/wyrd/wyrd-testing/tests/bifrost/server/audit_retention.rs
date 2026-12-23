@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use bifrost_oracle::oracle::peer::PeerSecurityAudit;
 use wyrd_runtime::Permission;
 use wyrd_runtime::audit::AuditStage;
-use wyrd_server::oracle::PostgresPeerSecurityAudit;
+use wyrd_server_bifrost::oracle::PostgresPeerSecurityAudit;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PrincipalId, PrincipalKindTag, TokenAudience};
 use wyrd_spec::request_id::RequestId;

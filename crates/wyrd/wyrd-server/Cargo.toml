@@ -12,13 +12,21 @@ authors = { workspace = true }
 # every benchmark timing, the Scribe stage/publish control, and the sampled
 # heap profile. Only `bench:build` enables it; a build without it records only
 # operational metrics and refuses `metrics.benchmark_snapshot`.
-bench = ["wyrd-benchmark/bench", "dep:nix", "dep:iceberg"]
-cloud = ["wyrd-storage/cloud", "bifrost-oracle/cloud"]
+bench = ["wyrd-benchmark/bench", "wyrd-server-bifrost/bench", "wyrd-server-analytics/bench", "wyrd-server-gateway/bench", "wyrd-server-verification/bench", "wyrd-server-platform/bench", "dep:nix"]
+cloud = ["wyrd-storage/cloud", "bifrost-oracle/cloud", "wyrd-server-bifrost/cloud"]
 storage-emulator = ["cloud", "wyrd-storage/emulator"]
 test-support = [
-    "dep:iceberg",
     "bifrost-oracle/test-support",
     "wyrd-client/test-support",
+    "wyrd-server-analytics/test-support",
+    "wyrd-server-auth/test-support",
+    "wyrd-server-bifrost/test-support",
+    "wyrd-server-gateway/test-support",
+    "wyrd-server-mcp/test-support",
+    "wyrd-server-outbox/test-support",
+    "wyrd-server-platform/test-support",
+    "wyrd-server-registry/test-support",
+    "wyrd-server-verification/test-support",
     "wyrd-telemetry/test-support",
 ]
 
@@ -27,26 +35,19 @@ name = "wyrd-server"
 path = "src/main.rs"
 
 [dependencies]
-bohmian-code-review-pipeline = { workspace = true }
 wyrd-benchmark = { workspace = true }
 mimalloc = { workspace = true }
 # The binary's allocator commitment for process pressure sampling.
 libmimalloc-sys = { workspace = true, features = ["extended"] }
 # `bench` only: the snapshot route's reaped-worker CPU reading.
 nix = { workspace = true, optional = true }
-async-stream = { workspace = true }
 futures-util = { workspace = true }
 arc-swap = { workspace = true }
 arrow = { workspace = true }
 async-trait = { workspace = true }
-crc32c = { workspace = true }
-num-traits = { workspace = true }
-datafusion = { workspace = true }
-iceberg = { workspace = true, optional = true }
 hex = { workspace = true }
 clap = { workspace = true }
 wyrd-loader = { path = "../../shared/wyrd-loader", version = "0.4.2" }
-wyrd-extract = { workspace = true }
 wyrd-tonic = { workspace = true, features = ["server"] }
 shellexpand = { workspace = true }
 toml = { workspace = true }
@@ -70,59 +71,32 @@ rmcp = { workspace = true, features = [
     "transport-streamable-http-client-reqwest",
     "auth",
 ] }
-vala-drift = { workspace = true }
-vala-verify = { workspace = true }
-skald-agent = { workspace = true }
-skald-prompt = { workspace = true }
-skald-providers = { workspace = true }
-skald-runtime = { workspace = true }
-skald-spec = { workspace = true }
-skald-tool = { workspace = true }
 wyrd-telemetry = { workspace = true }
 # W3C `tracestate` parsing for inbound trace context.
 opentelemetry = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v7"] }
-base64 = { workspace = true }
-blake3 = { workspace = true }
 chrono = { workspace = true }
-flate2 = { workspace = true }
-glob = { workspace = true }
 jsonwebtoken = { workspace = true }
-lru = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
-rand = { workspace = true }
-regex = { workspace = true }
 rustix = { workspace = true, features = ["termios"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
-schemars = { workspace = true }
 serde_json = { workspace = true }
-serde_jcs = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 sqlx = { workspace = true }
-subtle = { workspace = true }
-tar = { workspace = true }
-unicase = { workspace = true }
-unicode-normalization = { workspace = true }
-monty-pool = { workspace = true }
-monty-proto = { workspace = true, features = ["worker-core"] }
-monty-types = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
 tracing = { workspace = true }
 reqwest = { workspace = true }
 vala-sql = { path = "../../vala/vala-sql", version = "0.4.2" }
 bifrost-oracle = { workspace = true }
-wyrd-queue = { workspace = true }
-wyrd-types = { workspace = true }
 wyrd-runtime = { workspace = true }
 wyrd-auth-issue = { workspace = true }
 wyrd-auth-oidc = { workspace = true }
 wyrd-auth-verify = { workspace = true }
 wyrd-auth = { workspace = true }
-wyrd-crypt = { workspace = true }
 wyrd-kms = { workspace = true }
 wyrd-sql = { path = "../wyrd-sql", version = "0.4.2" }
 tower = { workspace = true, features = ["util", "timeout", "limit", "load-shed"] }
@@ -130,9 +104,20 @@ tower-http = { workspace = true, features = ["trace", "catch-panic"] }
 http-body = { workspace = true }
 http-body-util = "0.1"
 wyrd-spec = { workspace = true, features = ["server"] }
-wyrd-semver = { workspace = true }
 wyrd-client = { path = "../../shared/wyrd-client", version = "0.4.2" }
-wyrd-gateway = { workspace = true }
+wyrd-server-analytics = { workspace = true }
+wyrd-server-auth = { workspace = true }
+wyrd-server-bifrost = { workspace = true }
+wyrd-server-foundation = { workspace = true }
+wyrd-server-gateway = { workspace = true }
+wyrd-server-github = { workspace = true }
+wyrd-server-http = { workspace = true }
+wyrd-server-mcp = { workspace = true }
+wyrd-server-otlp-codec = { workspace = true }
+wyrd-server-outbox = { workspace = true }
+wyrd-server-platform = { workspace = true }
+wyrd-server-registry = { workspace = true }
+wyrd-server-verification = { workspace = true }
 wyrd-storage = { workspace = true }
 wyrd-tls = { workspace = true }
 wyrd-utils = { workspace = true }
@@ -141,26 +126,30 @@ utoipa-axum = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
-bohmian-code-review-pipeline = { workspace = true, features = ["testing"] }
-sha1 = { workspace = true }
-object_store = { workspace = true }
+bifrost-oracle = { workspace = true, features = ["test-support", "cloud"] }
 workspace-hack.workspace = true
-tracing-subscriber = { workspace = true }
-insta = { workspace = true }
-jsonschema = { workspace = true }
-oauth2 = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
-wyrd-storage = { workspace = true }
 temp-env = { workspace = true }
-tokio-stream = "0.1"
 tower = { workspace = true, features = ["util"] }
 wiremock = { workspace = true }
-wyrd-dev-fixtures = { path = "../../shared/wyrd-dev-fixtures", version = "0.4.2", features = ["pg"] }
-wyrd-testing = { path = "../wyrd-testing", version = "0.4.2" }
+wyrd-client = { path = "../../shared/wyrd-client", version = "0.4.2", features = ["internal", "test-support"] }
+wyrd-dev-fixtures = { workspace = true, features = ["pg", "tracing", "peer-ca", "kms", "object-reads"] }
+wyrd-server-analytics = { workspace = true, features = ["test-support"] }
+wyrd-server-auth = { workspace = true, features = ["test-support"] }
+wyrd-server-bifrost = { workspace = true, features = ["test-support", "cloud"] }
+wyrd-server-gateway = { workspace = true, features = ["test-support"] }
+wyrd-server-mcp = { workspace = true, features = ["test-support"] }
+wyrd-server-otlp-codec = { workspace = true, features = ["test-support"] }
+wyrd-server-outbox = { workspace = true, features = ["test-support"] }
+wyrd-server-platform = { workspace = true, features = ["test-support"] }
+wyrd-server-registry = { workspace = true, features = ["test-support"] }
+wyrd-server-verification = { workspace = true, features = ["test-support"] }
+wyrd-spec = { workspace = true, features = ["test-utils"] }
+wyrd-storage = { workspace = true, features = ["cloud", "emulator"] }
+wyrd-telemetry = { workspace = true, features = ["test-support"] }
 wyrd-tonic = { workspace = true, features = ["client"] }
 wyrd-sql = { path = "../wyrd-sql", version = "0.4.2", features = ["test-support"] }
-vala-sql = { path = "../../vala/vala-sql", version = "0.4.2" }
 
 [lints]
 workspace = true

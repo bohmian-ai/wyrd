@@ -292,7 +292,7 @@ impl CapacityDesk {
     ///
     /// # Panics
     /// Panics when the server hosts no blocks.
-    fn blocks(&self) -> &wyrd_server::verification::hosted::blocks::HostedBlocks {
+    fn blocks(&self) -> &wyrd_server_verification::hosted::blocks::HostedBlocks {
         self.server
             .state()
             .verification
@@ -537,9 +537,9 @@ async fn direct_verification_runs_while_queued_capacity_is_held() {
         .to_string();
     assert_eq!(
         subjects.len(),
-        4,
-        "two model runs, the deferred writer's first turn, and its resumed \
-         retry turn: {subjects:?}"
+        5,
+        "two model runs, the deferred writer's one turn, and its two-turn \
+         retry: {subjects:?}"
     );
     assert!(
         subjects

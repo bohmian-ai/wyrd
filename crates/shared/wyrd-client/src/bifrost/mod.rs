@@ -51,7 +51,7 @@ pub use bulk::BulkLoadOptions;
 pub use facade::{Bifrost, BifrostOptions, QueryResult};
 /// Binding plumbing: the explicit-option client door and the shared register
 /// outcome spelling the Python and TypeScript bindings project.
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 pub use facade::{client_from_options, register_outcome_name};
 /// Raw ingest transport, exposed only to test harnesses that must submit exact
 /// sealed batches (replay and deduplication journeys) without the facade.
@@ -62,11 +62,11 @@ pub use query::{
     BifrostClientError, CollectedQueryLimits, CollectedQueryResult, QueryResultStream,
 };
 /// The producer-pool scope key, nameable only by internal consumers.
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 pub use scope::ClientScope;
 pub use scope::SinkKind;
 /// The owned-batch ingest seam, nameable only by internal test harnesses.
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 pub use sink::{BifrostIngestSink, IngestTransport};
 pub use table::{Correlation, ResolvedTable, TableConfig, WriterTable};
 /// The bounded producer-queue configuration a Bifrost writer is connected with.
@@ -114,10 +114,10 @@ mod sdk {
     use wyrd_spec::vala::ids::TableVersion;
 
     use crate::bifrost::handle::WriterPool;
+    use crate::bifrost::scope::ClientScope;
+    use crate::bifrost::sink::{BifrostIngestSink, IngestTransport};
     use crate::bifrost::table::WriterTable;
-    use crate::bifrost::{
-        Bifrost, BifrostIngestSink, ClientScope, Correlation, IngestTransport, TableConfig,
-    };
+    use crate::bifrost::{Bifrost, Correlation, TableConfig};
 
     fn config_with_key(url: &str, key: &str) -> ClientConfig {
         ClientConfig {

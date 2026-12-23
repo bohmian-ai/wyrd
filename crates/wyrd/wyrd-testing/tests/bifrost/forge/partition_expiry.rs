@@ -452,7 +452,7 @@ async fn tenant_horizon_expires_old_partitions_while_ingest_and_query_continue()
 async fn query_history_expires_after_the_configured_window() {
     use bifrost_oracle::tables::audit::stage_query_profile;
     use bifrost_oracle::tables::{DomainTable, QueryProfilesTable};
-    use wyrd_server::scribe_outbox::ScribeWrite;
+    use wyrd_server_outbox::scribe_outbox::ScribeWrite;
     use wyrd_spec::auth::Attribution;
     use wyrd_spec::request_id::RequestId;
     use wyrd_spec::vala::api::{QueryClass, QueryTerminalOutcome};
@@ -464,9 +464,9 @@ async fn query_history_expires_after_the_configured_window() {
 
     let window_days = 10;
     let spec = BifrostClusterSpec::one_mixed().with_oracle_runtime_for_test(
-        wyrd_server::config::OracleRuntimeConfig {
+        wyrd_server_bifrost::config::OracleRuntimeConfig {
             query_profile_retention_days: window_days,
-            ..wyrd_server::config::OracleRuntimeConfig::default()
+            ..wyrd_server_bifrost::config::OracleRuntimeConfig::default()
         },
     );
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(spec)
@@ -779,7 +779,7 @@ async fn record_usage(
     bytes: u64,
 ) {
     use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
-    use wyrd_server::components::usage::projector::ScribeUsageEmitter;
+    use wyrd_server_outbox::usage::ScribeUsageEmitter;
     use wyrd_spec::usage::{USAGE_METER_VERSION, UsageSource};
     let emitter = ScribeUsageEmitter::new(Arc::clone(server.state().bifrost.scribe_outbox()));
     let summary = UsageSummary {

@@ -808,7 +808,10 @@ fn storage_field_matches_exact(storage_field: &Field, required_field: &Field) ->
     }
     match (storage_field.data_type(), required_field.data_type()) {
         (left, right) if left == right => true,
-        (DataType::Utf8, DataType::Utf8View) | (DataType::Utf8View, DataType::Utf8) => true,
+        (DataType::Utf8, DataType::Utf8View)
+        | (DataType::Utf8View, DataType::Utf8)
+        | (DataType::Binary, DataType::BinaryView | DataType::FixedSizeBinary(_))
+        | (DataType::BinaryView, DataType::Binary) => true,
         _ => false,
     }
 }
@@ -824,6 +827,42 @@ pub fn exact_null_count(footer: &Footer, storage: &Schema, field: &Field) -> Opt
     let path = FieldPath::from_name(field.name().as_str());
     let count = exact_stat(footer, &path, Stat::NullCount)?;
     count.as_primitive_opt()?.typed_value::<u64>()
+}
+
+/// Exact `(min, max)` bounds `footer` records for `field` on one file,
+/// `(None, None)` unless the file is non-empty, `storage` holds a matching
+/// column with an exact non-all-null count, floating-point NaN count is zero,
+/// and the footer holds exact bounds representable in `field.data_type()`.
+#[must_use]
+pub fn exact_column_bounds(
+    footer: &Footer,
+    storage: &Schema,
+    field: &Field,
+) -> (Option<ScalarValue>, Option<ScalarValue>) {
+    let file_rows = footer.row_count();
+    if file_rows == 0 {
+        return (None, None);
+    }
+    let Some(file_nulls) = exact_null_count(footer, storage, field) else {
+        return (None, None);
+    };
+    if file_nulls == file_rows {
+        return (None, None);
+    }
+    let path = FieldPath::from_name(field.name().as_str());
+    if matches!(field.data_type(), DataType::Float32 | DataType::Float64) {
+        let nan_zero = exact_stat(footer, &path, Stat::NaNCount)
+            .and_then(|s| s.as_primitive_opt()?.typed_value::<u64>())
+            == Some(0);
+        if !nan_zero {
+            return (None, None);
+        }
+    }
+    let min = exact_stat(footer, &path, Stat::Min)
+        .and_then(|s| vortex_scalar_to_df_scalar(&s, field.data_type()));
+    let max = exact_stat(footer, &path, Stat::Max)
+        .and_then(|s| vortex_scalar_to_df_scalar(&s, field.data_type()));
+    (min, max)
 }
 
 /// Converts an exact Vortex [`Scalar`] into a `DataFusion` [`ScalarValue`]

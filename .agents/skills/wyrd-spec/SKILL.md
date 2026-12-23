@@ -18,6 +18,11 @@ change. Follow CodeGraph instructions before tracing repository behavior.
 Inspect existing owners, consumers and tests only far enough to distinguish
 current behavior from the agreed outcome and identify relevant constraints.
 
+Specify one [selected change](../../../changes/spec-driven-development.md#change-artifact-lifecycle).
+If handed only a roadmap, return to `$wyrd-design` for the next deliverable
+and its release boundary. Preserve shared architecture by reference. Do not
+import future features or silently narrow an existing approved revision.
+
 For a new change, consume finalized `changes/active/<slug>/design/notes.md` and
 its relevant supplements as the normal predecessor. If the solution has not
 been settled, return the missing material decision to `$wyrd-design` rather
@@ -96,6 +101,11 @@ and credible verification are clear. A conceivable failure mode alone does not
 authorize another requirement.
 
 ## Define falsifiable acceptance contracts
+
+Specify observable outcomes and required boundaries. Leave test counts, files
+and lane scheduling to the [testing policy](../../../TESTING.md#which-lane-do-i-run).
+Shared evidence may establish several obligations. Preserve explicitly agreed
+proof requirements.
 
 Within the existing acceptance observations, give each runtime obligation a
 testable expected outcome. Connect its conditions and trigger to the actual production

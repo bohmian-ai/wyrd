@@ -5,17 +5,42 @@
  * URL and unsaved form draft intact until explicit manual reload.
  * Router caching is disabled (`defaultStaleTime: 0`, `defaultGcTime: 0`) so
  * TanStack Query owns all remote data lifetime inside the active session's `QueryClient`.
+ * Every investigation route parses its URL strictly before its page mounts, so a
+ * malformed link shows its problem and starts no read.
  */
-import type { ComponentType } from 'react';
+import { useMemo, type ComponentType, type ReactNode } from 'react';
 import {
   Outlet,
   createRootRouteWithContext,
   createRoute,
   createRouter,
+  parseSearchWith,
   redirect,
+  stringifySearchWith,
+  useParams,
+  useSearch,
 } from '@tanstack/react-router';
+import { PageHeader, ProblemNotice } from './components/ui/core';
+import {
+  OBSERVE_DEFAULT_RANGE_MS,
+  VERIFY_DEFAULT_RANGE_MS,
+  parseDashboardSearch,
+  parseExecutionSearch,
+  parseHomeSearch,
+  parseObserveSearch,
+  parseQuerySearch,
+  parseSearchValue,
+  parseShortLinkRoute,
+  parseTraceSearch,
+  parseVerifySearch,
+  type ObserveSearch,
+  type RawSearch,
+  type SearchResult,
+  type VerifySearch,
+} from './lib/investigation';
 import { selectedSessionQueryOptions } from './lib/queries';
 import { isValidTenantKey, type SessionController } from './lib/session';
+import { presetRange, type UtcRange } from './lib/time';
 
 type ResolvedLocationLike = { pathname: string; search: Record<string, unknown>; hash: string };
 type RouteLoaderRef = { state: { resolvedLocation?: ResolvedLocationLike } };
@@ -83,6 +108,67 @@ function createGuardedLoader<P extends object>(
     },
   };
 }
+
+type SearchParser<T> = (params: RawSearch, search: RawSearch) => SearchResult<T>;
+
+/**
+ * Canonicalize a valid search in the URL and keep an invalid one exactly as
+ * linked, so `ValidatedSearch` can show what was refused.
+ */
+function canonicalSearch(parse: (search: RawSearch) => SearchResult<object>) {
+  return (search: Record<string, unknown>): Record<string, unknown> => {
+    const parsed = parse(search);
+    return parsed.ok ? { ...parsed.value } : search;
+  };
+}
+
+/** Keep the supplied search; `ValidatedSearch` decides whether the page may read it. */
+const suppliedSearch = (search: Record<string, unknown>): Record<string, unknown> => search;
+
+/** Replace a URL without a range by the same URL with the default window as absolute UTC bounds. */
+function resolveDefaultRange(
+  parse: (search: RawSearch) => SearchResult<Partial<UtcRange>>,
+  durationMs: number,
+  location: ResolvedLocationLike,
+): void {
+  const parsed = parse(location.search);
+  if (!parsed.ok || parsed.value.from !== undefined) return;
+  throw redirect({
+    to: location.pathname as never,
+    search: { ...presetRange(durationMs), ...parsed.value } as never,
+    hash: location.hash || undefined,
+    replace: true,
+  });
+}
+
+/** Mount an investigation page only for a URL it can honor; otherwise show why and read nothing. */
+function ValidatedSearch<T>({
+  title,
+  parse,
+  children,
+}: {
+  readonly title: string;
+  readonly parse: SearchParser<T>;
+  readonly children: (value: T) => ReactNode;
+}) {
+  const params: RawSearch = useParams({ strict: false });
+  const search: RawSearch = useSearch({ strict: false });
+  const parsed = useMemo(() => parse(params, search), [params, parse, search]);
+  if (parsed.ok) return children(parsed.value);
+  return (
+    <>
+      <PageHeader title={title} />
+      <div className="max-w-[640px] p-6">
+        <ProblemNotice problem={parsed.problem} />
+      </div>
+    </>
+  );
+}
+
+const verifySearch: SearchParser<VerifySearch> = (_params, search) => parseVerifySearch(search);
+const observeSearch: SearchParser<ObserveSearch> = (_params, search) => parseObserveSearch(search);
+const homeSearch: SearchParser<RawSearch> = (_params, search) => parseHomeSearch(search);
+const querySearch: SearchParser<RawSearch> = (_params, search) => parseQuerySearch(search);
 
 export type RouterContext = {
   controller: SessionController;
@@ -204,12 +290,114 @@ export function createSpaRouter(controller: SessionController) {
     component: () => tenantLayoutEntry.render({ controller }),
   });
 
-  const tenantHomeEntry = createGuardedLoader(() => import('./routes/tenant/TenantHomePage'), getRouter);
+  const tenantHomeEntry = createGuardedLoader(() => import('./features/home/HomePage'), getRouter);
   const tenantHomeRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
     path: '/',
+    validateSearch: suppliedSearch,
     beforeLoad: tenantHomeEntry.guard,
-    component: () => tenantHomeEntry.render({}),
+    component: () => (
+      <ValidatedSearch title="Home" parse={homeSearch}>
+        {() => tenantHomeEntry.render({})}
+      </ValidatedSearch>
+    ),
+  });
+
+  const verifyEntry = createGuardedLoader(() => import('./features/verify/VerifyPage'), getRouter);
+  const tenantVerifyRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/verify',
+    validateSearch: canonicalSearch(parseVerifySearch),
+    beforeLoad: ({ location }) => {
+      resolveDefaultRange(parseVerifySearch, VERIFY_DEFAULT_RANGE_MS, location);
+      return verifyEntry.guard();
+    },
+    component: () => (
+      <ValidatedSearch title="Verify" parse={verifySearch}>
+        {(search) => verifyEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const executionEntry = createGuardedLoader(() => import('./features/execution/ExecutionPage'), getRouter);
+  const tenantExecutionRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/verify/executions/$executionId',
+    validateSearch: suppliedSearch,
+    beforeLoad: executionEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Execution" parse={parseExecutionSearch}>
+        {() => executionEntry.render({})}
+      </ValidatedSearch>
+    ),
+  });
+
+  const observeEntry = createGuardedLoader(() => import('./features/observe/ObservePage'), getRouter);
+  const tenantObserveRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/observe',
+    validateSearch: canonicalSearch(parseObserveSearch),
+    beforeLoad: ({ location }) => {
+      resolveDefaultRange(parseObserveSearch, OBSERVE_DEFAULT_RANGE_MS, location);
+      return observeEntry.guard();
+    },
+    component: () => (
+      <ValidatedSearch title="Observe" parse={observeSearch}>
+        {(search) => observeEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const traceEntry = createGuardedLoader(() => import('./features/trace/TracePage'), getRouter);
+  const tenantTraceRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/observe/traces/$traceId',
+    validateSearch: suppliedSearch,
+    beforeLoad: traceEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Trace" parse={parseTraceSearch}>
+        {(selection) => traceEntry.render({ selection })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const queryEntry = createGuardedLoader(() => import('./features/query/QueryPage'), getRouter);
+  const tenantQueryRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/query',
+    validateSearch: suppliedSearch,
+    beforeLoad: queryEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Query" parse={querySearch}>
+        {() => queryEntry.render({})}
+      </ValidatedSearch>
+    ),
+  });
+
+  const dashboardEntry = createGuardedLoader(() => import('./features/dashboards/DashboardPage'), getRouter);
+  const tenantDashboardRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/dashboards/$dashboardId',
+    validateSearch: suppliedSearch,
+    beforeLoad: dashboardEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Dashboard" parse={parseDashboardSearch}>
+        {() => dashboardEntry.render({})}
+      </ValidatedSearch>
+    ),
+  });
+
+  const shortLinkEntry = createGuardedLoader(() => import('./features/shortlink/ShortLinkPage'), getRouter);
+  const tenantShortLinkRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/s/$linkId',
+    validateSearch: suppliedSearch,
+    beforeLoad: shortLinkEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Shared link" parse={parseShortLinkRoute}>
+        {() => shortLinkEntry.render({})}
+      </ValidatedSearch>
+    ),
   });
 
   const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
@@ -257,18 +445,24 @@ export function createSpaRouter(controller: SessionController) {
       tenantHomeRoute,
       tenantSettingsIndexRoute,
       tenantAccountRoute,
+      tenantVerifyRoute,
+      tenantExecutionRoute,
+      tenantObserveRoute,
+      tenantTraceRoute,
+      tenantQueryRoute,
+      tenantDashboardRoute,
+      tenantShortLinkRoute,
       placeholder('/cards', 'Registry'),
-      placeholder('/verify', 'Verify'),
       placeholder('/pulls', 'Review'),
-      placeholder('/observe', 'Observe'),
       placeholder('/settings/gateway', 'Gateway'),
-      placeholder('/query', 'Bifrost'),
     ]),
   ]);
 
   const router = createRouter({
     routeTree,
     context: { controller },
+    parseSearch: parseSearchWith(parseSearchValue),
+    stringifySearch: stringifySearchWith(JSON.stringify, parseSearchValue),
     defaultStaleTime: 0,
     defaultGcTime: 0,
     defaultPreloadStaleTime: 0,

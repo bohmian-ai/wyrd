@@ -860,16 +860,13 @@ async fn agent_publishes_file_directory_and_json() {
         wyrd_ai::RequirementOutcome::Passed,
         "{result:?}"
     );
+    let controls = ["wyrd_describe_tool", "wyrd_search_tools", "wyrd_tool"];
     let mut drafted = offered(&desk.requests("DRAFT:").await[0]);
     drafted.sort();
-    assert_eq!(drafted, ["code_run", "fs_read", "fs_write", "publish"]);
+    assert_eq!(drafted, controls);
     let mut consumed = offered(&desk.requests("CONSUME:").await[0]);
     consumed.sort();
-    assert_eq!(
-        consumed,
-        ["fs_list", "fs_read"],
-        "the consumer is offered no write tools"
-    );
+    assert_eq!(consumed, controls);
     let drafter = desk.results("DRAFT:").await;
     for (call, name, kind) in [
         ("p-report", "report", "file"),
@@ -901,11 +898,8 @@ async fn agent_publishes_file_directory_and_json() {
         assert_eq!(refusal(&drafter[call]), (INVALID, rule), "{call}");
     }
     assert_eq!(
-        (
-            drafter["x-name"]["code"].as_str(),
-            &drafter["x-name"]["details"]["field"]
-        ),
-        (Some(INVALID), &json!("name"))
+        drafter["x-name"]["code"], "SKALD_TOOL_422_INPUT",
+        "publish's schema refuses the name"
     );
     assert_eq!(
         drafter["x-forged"]["code"], "SKALD_TOOL_422_INPUT",

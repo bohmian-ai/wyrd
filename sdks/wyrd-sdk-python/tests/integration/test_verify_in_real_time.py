@@ -27,7 +27,7 @@ from wyrd.client import WyrdClient
 from wyrd.gateway_admin import Gateway
 from wyrd.operators import OperatorConnections
 from wyrd.state import WyrdState
-from wyrd.testing import WyrdTestServer
+from wyrd.testing import MIN_SCRIBE_OUTBOX_CAPACITY, WyrdTestServer
 
 from ..upstream import Receiver
 from .conftest import registered_assistant, serving
@@ -1028,10 +1028,18 @@ def test_grouped_conversations_coexist_with_drift(
         time.sleep(0.5)
 
 
-STAGING_CAPACITY = 30
-"""Scribe outbox capacity of the staging-pressure story: the smallest a server
-boots with. Its reserved three quarters, 20 writes, is what verifier calls may
-hold."""
+def _staging_capacity() -> int:
+    """Smallest boot-valid Scribe outbox capacity whose reserved share is even."""
+    capacity = MIN_SCRIBE_OUTBOX_CAPACITY
+    while (capacity * 3 // 4) % 2 != 0:
+        capacity += 1
+    return capacity
+
+
+STAGING_CAPACITY = _staging_capacity()
+"""Scribe outbox capacity of the staging-pressure story: the smallest
+boot-valid capacity whose reserved three-quarters share is even, so two-write
+verifier calls fill every reserved slot without remainder."""
 
 STAGING_BURST = STAGING_CAPACITY * 3 // 4 // 2
 """Direct judgments that hold the whole reserved share, an inputs and a result

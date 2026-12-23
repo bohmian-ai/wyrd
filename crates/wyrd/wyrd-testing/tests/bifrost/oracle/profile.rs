@@ -14,7 +14,7 @@ use std::time::Duration;
 use wyrd_client::Bifrost;
 use wyrd_client::bifrost::BifrostClientError;
 use wyrd_runtime::Permission;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass, QueryParam, QueryTerminalOutcome};
 use wyrd_spec::vala::query_profile::{

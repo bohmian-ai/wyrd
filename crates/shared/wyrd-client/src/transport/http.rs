@@ -1478,8 +1478,7 @@ mod tests {
     /// file fails closed instead of silently trusting only platform roots.
     #[test]
     fn ssl_cert_file_roots_load_or_fail_closed() {
-        let ca =
-            wyrd_testing::bifrost::peer_ca::BifrostPeerCa::generate("localhost").expect("test CA");
+        let ca = wyrd_dev_fixtures::peer_ca::BifrostPeerCa::generate("localhost").expect("test CA");
         let dir = tempfile::tempdir().expect("roots dir");
         let roots = dir.path().join("ca.pem");
         std::fs::write(&roots, ca.ca_certificate_pem()).expect("write roots");

@@ -128,9 +128,11 @@ async fn one_tls_listener_serves_http_and_grpc() {
 async fn prove_one_tls_listener() -> Result<(), ServerJourneyError> {
     let scratch = tempfile::tempdir()?;
     let public = BifrostPeerCa::generate(PUBLIC_NAME)?;
-    let public_tls = public.materialize(scratch.path(), "public")?;
-    let peer = BifrostPeerCa::generate(wyrd_server::config::PEER_SERVER_NAME)?;
-    let peer_tls = peer.materialize(scratch.path(), "peer")?;
+    let public_tls =
+        wyrd_testing::bifrost::peer_ca::materialize_peer_tls(&public, scratch.path(), "public")?;
+    let peer = BifrostPeerCa::generate(wyrd_server_foundation::PEER_SERVER_NAME)?;
+    let peer_tls =
+        wyrd_testing::bifrost::peer_ca::materialize_peer_tls(&peer, scratch.path(), "peer")?;
     let (http_bind, grpc_bind) = (reserve_loopback_addr()?, reserve_loopback_addr()?);
     let server = WyrdTestServer::builder()
         .with_bind_addrs_for_test(http_bind, grpc_bind)
@@ -291,7 +293,8 @@ async fn prove_public_tls_material() -> Result<(), ServerJourneyError> {
         .enumerate()
         .map(|(index, damage)| (format!("damaged-{index}"), damage))
     {
-        let tls = public.materialize(scratch.path(), &label)?;
+        let tls =
+            wyrd_testing::bifrost::peer_ca::materialize_peer_tls(&public, scratch.path(), &label)?;
         match damage {
             "missing-key" => std::fs::remove_file(&tls.private_key_path)?,
             "malformed-certificate" => std::fs::write(&tls.certificate_path, "not a certificate")?,
@@ -307,7 +310,8 @@ async fn prove_public_tls_material() -> Result<(), ServerJourneyError> {
         }
     }
 
-    let tls = public.materialize(scratch.path(), "rotating")?;
+    let tls =
+        wyrd_testing::bifrost::peer_ca::materialize_peer_tls(&public, scratch.path(), "rotating")?;
     let server = WyrdTestServer::builder()
         .with_server_tls_for_test(&tls)
         .start_bound()

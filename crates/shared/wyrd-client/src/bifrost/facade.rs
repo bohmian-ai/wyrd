@@ -12,13 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::WyrdClient;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use crate::config::ClientConfig;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use crate::environment::Environment;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use crate::error::WyrdClientError;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use crate::global_config::GlobalConfig;
 use arrow::datatypes::SchemaRef;
 use arrow::json::WriterBuilder;
@@ -40,13 +40,13 @@ use wyrd_spec::vala::ids::TraceId;
 use wyrd_spec::vala::query_profile::QueryProfileHistoryEntry;
 use wyrd_spec::vala::trace::SpanRecord;
 
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use crate::bifrost::BifrostMetrics;
 use crate::bifrost::bulk::{BulkLoadOptions, execute_bulk_load};
 use crate::bifrost::grpc::BifrostGrpcTransport;
 use crate::bifrost::handle::WriterPool;
 use crate::bifrost::query::{BifrostClientError, QueryClient, QueryResultStream};
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use crate::bifrost::query::{CollectedQueryLimits, CollectedQueryResult};
 use crate::bifrost::rows::{SPAN_COLUMNS, span_record};
 use crate::bifrost::scope::ClientScope;
@@ -181,7 +181,7 @@ impl Bifrost {
     /// * `sink` - The batch sink every pooled producer seals batches into.
     /// * `config` - Producer tuning; not validated by this constructor.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn with_sink(
         client: &WyrdClient,
         table: Option<TableConfig>,
@@ -201,7 +201,7 @@ impl Bifrost {
     /// # Arguments
     /// * `client` - The authenticated client the query plane uses.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn query_only(client: &WyrdClient) -> Self {
         Self::read_only(client)
     }
@@ -253,6 +253,21 @@ impl Bifrost {
     /// # Errors
     ///
     /// Returns a transport error when the ingest channel cannot be dialled.
+    /// Test-support entry point assembling a [`Bifrost`] facade directly over
+    /// an already-constructed [`WyrdClient`] and queue config for loopback gRPC
+    /// transport tests.
+    ///
+    /// # Errors
+    /// Returns a transport error when the ingest channel cannot be dialled.
+    #[cfg(feature = "test-support")]
+    pub async fn assemble_for_test(
+        client: &WyrdClient,
+        table: Option<TableConfig>,
+        config: QueueConfig,
+    ) -> Result<Self, BifrostClientError> {
+        Self::assemble(client, table, config).await
+    }
+
     pub(crate) async fn assemble(
         client: &WyrdClient,
         table: Option<TableConfig>,
@@ -490,7 +505,7 @@ impl Bifrost {
     /// # Panics
     ///
     /// Panics if the described-table lock is poisoned.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn writer_table(&self, fqn: &str) -> Result<WriterTable, BifrostClientError> {
         self.resolve_writer_table(fqn).await
     }
@@ -547,7 +562,7 @@ impl Bifrost {
     ///
     /// Panics if the described-table lock is poisoned.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn cached_writer_table(&self, fqn: &str) -> Option<WriterTable> {
         self.described_table(fqn)
     }
@@ -590,7 +605,7 @@ impl Bifrost {
     /// Returns [`BifrostClientError::Queue`] with `WYRD_CLIENT_429_QUEUE_FULL`
     /// when the producer channel, its staging ring, and the byte budget are all
     /// occupied.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn insert_into(
         &self,
         table: &WriterTable,
@@ -623,7 +638,7 @@ impl Bifrost {
     /// when the producer cannot admit every row now, and with
     /// `WYRD_CLIENT_413_PAYLOAD_TOO_LARGE` when the record has more rows than
     /// one producer can ever admit at once.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn insert_rows_into(
         &self,
         table: &WriterTable,
@@ -859,7 +874,7 @@ impl Bifrost {
     /// Returns [`BifrostClientError::Queue`] with backpressure or
     /// `WYRD_CLIENT_429_QUEUE_FULL` when the producer, channel, or byte
     /// envelope cannot admit the batch, or the client is shutting down.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn enqueue_batch(
         &self,
         table: &WriterTable,
@@ -1172,7 +1187,7 @@ impl Bifrost {
     ///
     /// Abandoning the future abandons the request; dropping the returned stream
     /// cancels response-body consumption.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn query(
         &self,
         request: &BifrostQueryRequest,
@@ -1195,7 +1210,7 @@ impl Bifrost {
     /// # Cancellation
     ///
     /// Abandoning the future drops the response stream and its HTTP body.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn collect_bounded(
         &self,
         request: &BifrostQueryRequest,
@@ -1440,7 +1455,7 @@ impl Bifrost {
 
     /// The client scope every pooled producer is keyed under.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn scope(&self) -> &ClientScope {
         self.writer.scope()
     }
@@ -1457,7 +1472,7 @@ impl Bifrost {
 
     /// Point-in-time bounded-ownership accounting for this client's producers.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn metrics(&self) -> BifrostMetrics {
         self.writer.metrics()
     }
@@ -1474,7 +1489,7 @@ impl Bifrost {
     /// # Arguments
     /// * `observer` - Callback receiving the row count of each settled loss; it
     ///   runs on the producer task and must not block.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn observe_losses(&self, observer: impl Fn(u64) + Send + Sync + 'static) {
         self.writer.observe_losses(observer);
     }
@@ -1605,7 +1620,7 @@ impl QueryResult {
 /// # Arguments
 /// * `outcome` - The wire outcome of one registration.
 #[must_use]
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 pub fn register_outcome_name(outcome: RegisterOutcome) -> &'static str {
     match outcome {
         RegisterOutcome::Created => "created",
@@ -1646,7 +1661,7 @@ pub fn register_outcome_name(outcome: RegisterOutcome) -> &'static str {
 /// be read or parsed, the stable no-credentials error when nothing in the chain
 /// yields a credential, or a transport error when the HTTP client cannot be
 /// built.
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 pub fn client_from_options(
     server_url: Option<&str>,
     credential: Option<&str>,
@@ -1672,7 +1687,7 @@ pub fn client_from_options(
 /// error when the global config file cannot be read or parsed, the stable
 /// no-credentials error when nothing yields a credential, or a transport
 /// error when the HTTP client cannot be built.
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 fn client_from_options_in(
     environment: Environment,
     server_url: Option<&str>,
@@ -1727,7 +1742,7 @@ impl BatchSink<ClientByteGuard> for QueryOnlySink {
     }
 }
 
-#[cfg(all(test, feature = "internal"))]
+#[cfg(test)]
 mod tests {
     use super::client_from_options_in;
     use crate::environment::Environment;

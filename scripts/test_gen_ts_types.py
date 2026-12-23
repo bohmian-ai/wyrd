@@ -131,13 +131,14 @@ def test_both_audiences_and_sdk_export_parity() -> None:
         "RegisteredCard",
         "RegisteredUntypedCard",
         "TypedCardKind",
+        "BifrostTableDescription",
     ):
         assert shared in spa_nodes
         assert shared in sdk_nodes
 
     for sdk_only in (
         "AlterTableRequest",
-        "BifrostTableDescription",
+        "RunningQuerySummary",
         "GatewayOverviewView",
         "UsageReport",
     ):

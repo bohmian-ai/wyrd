@@ -41,8 +41,6 @@ use crate::oracle::{
 };
 pub use crate::otlp_contract::{IngestOutcome, LogsOutcome, MetricsOutcome};
 use crate::tables::identity::logical_data_identity;
-use crate::tables::logs::LogInput;
-use crate::tables::traces::TraceInput;
 use crate::tables::{
     ApprovalsTable, CallsTable, DomainTable, EvidenceTable, ExecutionEventsTable,
     ExecutionInputsTable, ExecutionOutputsTable, ObjectsTable, PullRequestReviewsTable,
@@ -55,6 +53,8 @@ use wyrd_spec::ids::DataTenantId;
 use wyrd_spec::vala::api::{AuditDetail, AuditEvent, AuditOutcome, BifrostQueryRequest};
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::{SpanId, TableVersion, TraceId};
+use wyrd_tonic::otlp::logs_input::LogInput;
+use wyrd_tonic::otlp::traces_input::TraceInput;
 
 /// One OTLP export authorized, attributed, and projected, owning its batch.
 ///

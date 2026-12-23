@@ -19,9 +19,9 @@ use bifrost_oracle::usage::{UsageEmitter as _, UsageEntry, UsageSummary};
 use chrono::{DurationRound as _, Utc};
 use uuid::Uuid;
 use wyrd_client::usage::{Usage, UsageGranularity, UsageQuery, UsageReport, UsageSource};
-use wyrd_server::components::usage::projector::ScribeUsageEmitter;
-use wyrd_server::components::usage::service::UsageReports;
-use wyrd_server::config::BifrostRuntimeRole;
+use wyrd_server_analytics::usage::service::UsageReports;
+use wyrd_server_bifrost::config::BifrostRuntimeRole;
+use wyrd_server_outbox::usage::ScribeUsageEmitter;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::accounting::AccountingPeriod;
 use wyrd_spec::auth::Sha256Hex;
@@ -355,8 +355,8 @@ async fn record_objects(server: &WyrdTestServer, tenant: DataTenantId, count: us
             .await
             .expect("the object records");
     }
-    wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     )
     .tick()
@@ -872,7 +872,7 @@ async fn late_summaries_update_their_original_hours_and_days() {
         .published_hot_files_for_test(tenant, BifrostNamespace::Audit.as_str(), "usage_hourly")
         .await
         .expect("published usage files are inspectable");
-    let reports = UsageReports::new(server.state());
+    let reports = UsageReports::new(server.state().analytics());
     for (from, to) in [(yesterday, today), (before, today), (before, yesterday)] {
         let plan = reports
             .explain_ingress(tenant, from, to)
@@ -1243,8 +1243,8 @@ async fn storage_reconciler_heals_unrecorded_standalone_creates_and_deletes() {
     std::fs::create_dir_all(path.parent().expect("parent dir")).expect("creates parent dir");
     std::fs::write(&path, b"1234567890").expect("raw standalone write succeeds");
 
-    wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     )
     .tick()
@@ -1260,8 +1260,8 @@ async fn storage_reconciler_heals_unrecorded_standalone_creates_and_deletes() {
     );
 
     std::fs::remove_file(&path).expect("raw standalone delete succeeds");
-    wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     )
     .tick()
@@ -1575,7 +1575,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
     .await
     .expect("backdates ingress sync rows");
 
-    let reports = UsageReports::new(pod_b.state());
+    let reports = UsageReports::new(pod_b.state().analytics());
     let stale_snapshot = reports
         .measure(
             tenant_a,
@@ -1601,7 +1601,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
     );
 
     // Admission sees NotMeasured and increments staleness accounting on the stale snapshot.
-    let stale_budgets = wyrd_server::components::tenant_policy::TenantBudgets {
+    let stale_budgets = wyrd_server_auth::tenant_policy::TenantBudgets {
         revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
         tenant: rules.clone(),
         operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
@@ -1613,7 +1613,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
             wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress,
             Utc::now()
         ),
-        wyrd_server::components::tenant_policy::BudgetDecision::NotMeasured,
+        wyrd_server_auth::tenant_policy::BudgetDecision::NotMeasured,
         "stale ingress snapshot (>5 min) must expire to NotMeasured"
     );
 
@@ -1648,7 +1648,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
         "fresh sync restores recent measured_at: {:?}",
         fresh_day.measured_at
     );
-    let fresh_budgets = wyrd_server::components::tenant_policy::TenantBudgets {
+    let fresh_budgets = wyrd_server_auth::tenant_policy::TenantBudgets {
         revision: wyrd_spec::ids::TenantPolicyRevisionId::new(Uuid::now_v7()).expect("rev"),
         tenant: rules,
         operator: wyrd_spec::tenant_policy::TenantResourcePolicyV1::default(),
@@ -1660,7 +1660,7 @@ async fn ingress_budget_normal_sync_rejects_across_replicas_and_expires_on_sync_
             wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress,
             Utc::now()
         ),
-        wyrd_server::components::tenant_policy::BudgetDecision::Rejected,
+        wyrd_server_auth::tenant_policy::BudgetDecision::Rejected,
         "fresh sync restores Reject enforcement"
     );
 
@@ -1931,8 +1931,8 @@ async fn storage_reconciler_replaces_disappeared_origins_and_only_finalizes_comp
     else {
         panic!("test server must use local storage backend");
     };
-    let reconciler = wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    let reconciler = wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     );
 
@@ -2081,8 +2081,8 @@ async fn console_capacity_is_not_history() {
         .wait(Duration::from_secs(10))
         .await
         .expect("confirmed");
-    wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     )
     .reconcile_tenant(tenant, from, now)
@@ -2152,8 +2152,8 @@ async fn console_storage_lifetime() {
         .expect("creation")
         .duration_trunc(chrono::TimeDelta::hours(1))
         .expect("hour");
-    let reconciler = wyrd_server::components::storage::reconciler::StorageReconciler::new(
-        server.state().clone(),
+    let reconciler = wyrd_server_registry::storage::reconciler::StorageReconciler::new(
+        server.state().registry().clone(),
         server.operator_pool(),
     );
     for _ in 0..2 {

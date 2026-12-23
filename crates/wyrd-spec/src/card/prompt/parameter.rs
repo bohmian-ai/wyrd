@@ -43,14 +43,7 @@ impl fmt::Display for ParameterName {
 
 /// Returns true when `value` is a valid prompt parameter name.
 pub fn is_valid_parameter_name(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    crate::ids::is_ascii_identifier(value)
 }
 
 /// Returns the compiled text placeholder regex used by PromptCard validation.

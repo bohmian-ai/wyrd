@@ -72,6 +72,19 @@ wyrd-sql = { path = "crates/wyrd/wyrd-sql" }
 wyrd-gateway = { path = "crates/wyrd/wyrd-gateway", version = "0.4.2" }
 wyrd-kms = { path = "crates/wyrd/wyrd-kms" }
 wyrd-storage = { path = "crates/wyrd/wyrd-storage" }
+wyrd-server-foundation = { path = "crates/wyrd/wyrd-server-foundation" }
+wyrd-server-otlp-codec = { path = "crates/wyrd/wyrd-server-otlp-codec" }
+wyrd-server-outbox = { path = "crates/wyrd/wyrd-server-outbox" }
+wyrd-server-bifrost = { path = "crates/wyrd/wyrd-server-bifrost" }
+wyrd-server-auth = { path = "crates/wyrd/wyrd-server-auth" }
+wyrd-server-http = { path = "crates/wyrd/wyrd-server-http" }
+wyrd-server-github = { path = "crates/wyrd/wyrd-server-github" }
+wyrd-server-registry = { path = "crates/wyrd/wyrd-server-registry" }
+wyrd-server-analytics = { path = "crates/wyrd/wyrd-server-analytics" }
+wyrd-server-gateway = { path = "crates/wyrd/wyrd-server-gateway" }
+wyrd-server-verification = { path = "crates/wyrd/wyrd-server-verification" }
+wyrd-server-platform = { path = "crates/wyrd/wyrd-server-platform" }
+wyrd-server-mcp = { path = "crates/wyrd/wyrd-server-mcp" }
 wyrd-server = { path = "crates/wyrd/wyrd-server" }
 wyrd-capacity = { path = "crates/wyrd/wyrd-capacity" }
 wyrd-testing = { path = "crates/wyrd/wyrd-testing" }
@@ -214,7 +227,7 @@ syn = { version = "2", features = ["full", "extra-traits"] }
 quote = "1"
 proc-macro2 = "1"
 jsonwebtoken = "9"
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "macros", "migrate", "chrono", "uuid", "json"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "macros", "migrate", "chrono", "uuid", "json", "any"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["trace", "catch-panic"] }
 tracing = "0.1"
@@ -336,41 +349,41 @@ monty-proto = { git = "https://github.com/bohmian-ai/monty", rev = "d9ed13dc4e59
 monty-types = { git = "https://github.com/bohmian-ai/monty", rev = "d9ed13dc4e59f07ad36da416629cf844d6b1878f" }
 # Every DataFusion crate the graph resolves comes from one immutable revision of
 # the Wyrd DataFusion fork, so no registry copy sits beside a fork copy.
-datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-catalog = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-catalog-listing = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-common-runtime = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-datasource = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-datasource-arrow = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-datasource-csv = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-datasource-json = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-datasource-parquet = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-doc = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-execution = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-functions = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-functions-aggregate = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-functions-aggregate-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-functions-nested = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-functions-variant = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-functions-window = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-functions-window-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-macros = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-optimizer = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-physical-expr-adapter = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-physical-optimizer = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-proto = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-proto-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-proto-models = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-pruning = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-session = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
-datafusion-sql = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "95ef4d64504438dd8544b81df2b266b5d9ed9825" }
+datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-catalog = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-catalog-listing = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-common-runtime = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-datasource = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-datasource-arrow = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-datasource-csv = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-datasource-json = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-datasource-parquet = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-doc = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-execution = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-aggregate = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-aggregate-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-nested = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-variant = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-window = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-window-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-macros = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-optimizer = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-physical-expr-adapter = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-physical-optimizer = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-proto = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-proto-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-proto-models = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-pruning = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-session = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-sql = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
 # Arrow-rs 60.2.0 with the Wyrd fork patches (Variant shred/unshred buffer
 # presizing and ownership, path-only Variant validation, exact JSON integers,
 # IPC stream encoder context reuse and Parquet writer presizing); it replaces

@@ -81,7 +81,10 @@ TYPESCRIPT = re.compile(
 )
 # Non-package inputs of the environment-owning journeys; package changes reach
 # them through the closure.
-STORAGE = re.compile(r"^crates/wyrd/wyrd-storage/docker/")
+STORAGE = re.compile(
+    r"^crates/wyrd/(wyrd-storage/docker/"
+    r"|wyrd-testing/tests/server_registry/storage_e2e\.rs$)"
+)
 IDENTITY = re.compile(r"^(docker-compose\.yml|tests/fixtures/identity/)")
 # Paths owned by the Bifrost capability gate. A change made only of these runs
 # verify:bifrost; Bifrost plus other Rust takes the complete gate.
@@ -89,12 +92,14 @@ BIFROST_ONLY = re.compile(
     r"^(architecture/bifrost-design\.md"
     r"|\.agents/skills/wyrd-advise/references/(olap-serving|iceberg|datafusion|arrow-analytical-interop|analytical-operations-reliability)\.md"
     r"|crates/vala/bifrost-(storage|ingest|forge|execution|oracle)/"
-    r"|crates/shared/wyrd-client/(src/bifrost/|tests/integration/pg_bifrost_e2e\.rs)"
+    r"|crates/shared/wyrd-client/src/bifrost/"
     r"|crates/vala/vala-sql/(src/(queries|row_types)/(forge|oracle|file_list|maintenance|scribe)"
     r"|tests/(oracle_admission|pg_(file_list|forge|maintenance|olap|oracle|stream)))"
     r"|crates/wyrd/wyrd-testing/(src/bifrost/|tests/bifrost/)"
-    r"|crates/wyrd/wyrd-server/src/(bifrost/|oracle/|query/|grpc/(query|scribe_tail)\.rs)"
-    r"|crates/wyrd/wyrd-server/tests/(pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke)\.rs"
+    r"|crates/wyrd/wyrd-server-(outbox|bifrost)/"
+    r"|crates/wyrd/wyrd-server-analytics/src/(bifrost|query)/"
+    r"|crates/wyrd/wyrd-server/src/grpc/(query|scribe_tail)\.rs"
+    r"|crates/wyrd/wyrd-testing/tests/server_transport/(pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke)\.rs"
     r"|crates/wyrd/wyrd-mcp/(src/bifrost/|tests/bifrost/)"
     r"|crates/wyrd-spec/src/vala/(api|assignment_authority|error|ids|managed_columns)\.rs"
     r"|sdks/wyrd-sdk-python/(python/wyrd/bifrost/|tests/typecheck/bifrost_contracts\.py|tests/integration/(bifrost/|test_query_bifrost\.py))"
@@ -244,7 +249,7 @@ def ci_jobs(sel, outputs, root):
         lanes = ["check", "check:deps", *lanes]
     if sel.flags.get("identity"):
         lanes.append("test:identity:journey")
-    if sel.flags.get("storage"):
+    if sel.flags.get("storage") and "test:storage:matrix" not in lanes:
         lanes.append("test:storage:matrix")
     groups = []
     for shard, members in gate_shards(root).items():
@@ -444,7 +449,8 @@ def select(paths, root):
             sel.flag("package_server_debian", f"shared image/startup input {path}")
             sel.flag("package_server_rocky", f"shared image/startup input {path}")
         if STORAGE.match(path):
-            sel.flag("storage", f"storage environment input {path}")
+            sel.flag("storage", f"storage journey input {path}")
+            sel.lane("test:storage:matrix", f"storage journey input {path}")
         if IDENTITY.match(path):
             sel.flag("identity", f"identity environment input {path}")
             sel.lane("test:identity:ui", f"identity environment input {path}")

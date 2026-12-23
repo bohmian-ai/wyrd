@@ -1093,11 +1093,12 @@ struct SignedIn {
 async fn signed_in(deployment: &Deployment, username: &str, password: &str) -> SignedIn {
     use wyrd_testing::human_login::{FIXTURE_TENANT_SLUG, HumanSso};
 
-    let sso = HumanSso::new(
+    let sso = HumanSso::with_public_origin(
         deployment
             .server()
             .base_url()
             .expect("bound server has a URL"),
+        deployment.server().public_origin(),
     );
     let config = wyrd_testing::human_login::private_config_home();
     sso.save_local_login(config.path(), FIXTURE_TENANT_SLUG, username, password)

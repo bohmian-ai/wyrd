@@ -396,11 +396,11 @@ test('Account cold load overlaps session and route module, proves real cursor co
       forbiddenSubstrings: ['/principals/me', '/auth/browser/methods', '/auth/browser/session'],
     });
 
-    // Warm return Home -> Account reuses active selected session AND fresh Query cache (0 session, 0 product reads).
+    // Warm return Registry -> Account reuses active selected session AND fresh Query cache (0 session, 0 product reads).
     recorder.reset();
-    await page.getByRole('link', { name: 'Home', exact: true }).first().click();
-    await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenantA.key}`);
-    await page.getByRole('link', { name: 'Open Account', exact: true }).click();
+    await page.getByRole('link', { name: 'Registry', exact: true }).first().click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe(`/t/${tenantA.key}/cards`);
+    await page.getByRole('link', { name: 'Settings', exact: true }).first().click();
     await expect.poll(() => new URL(page.url()).pathname).toBe(accountA);
     await expect.poll(() => page.locator('main').innerText()).toContain(tenantA.username);
     const warmFirstUseful = recorder.markFirstUsefulRender();
@@ -995,10 +995,10 @@ test('Entry availability exhausts retries before manual Retry, preserves mounted
       await expect.poll(() => page.locator('h1').innerText()).toContain(heading);
     }
 
-    // Real NON-PLACEHOLDER lazy chunk failure (TenantHomePage-*.js) while a REAL Account form stays mounted with unsaved draft!
+    // Real NON-PLACEHOLDER lazy chunk failure (HomePage-*.js) while a REAL Account form stays mounted with unsaved draft!
     await signInOnPage(page, fixture.server, tenant.username, fixture.humanPassword, `/t/${tenant.key}/settings/account`);
     await page.getByPlaceholder('Filter…').fill('unsaved-sidebar-draft');
-    await page.route('**/assets/TenantHomePage-*.js', (route) => route.fulfill({ status: 404, body: 'missing chunk' }));
+    await page.route('**/assets/HomePage-*.js', (route) => route.fulfill({ status: 404, body: 'missing chunk' }));
     const initialHref = page.url();
     await page.getByRole('link', { name: 'Home', exact: true }).first().click();
     const banner = page.getByRole('region', { name: 'Application update available' });
@@ -1012,7 +1012,7 @@ test('Entry availability exhausts retries before manual Retry, preserves mounted
     // Re-trigger chunk failure, then explicitly click Reload and confirm recovery on the same Rust origin.
     await page.getByRole('link', { name: 'Home', exact: true }).first().click();
     await banner.waitFor();
-    await page.unroute('**/assets/TenantHomePage-*.js');
+    await page.unroute('**/assets/HomePage-*.js');
     await banner.getByRole('button', { name: 'Reload', exact: true }).click();
     await expect.poll(() => page.url()).toBe(initialHref);
     await expect.poll(() => page.locator('main').innerText()).toContain(tenant.username);
@@ -1104,7 +1104,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     // Switcher appears only in Account (never on Home).
     await tab1.getByRole('link', { name: 'Home', exact: true }).first().click();
     await expect.poll(() => new URL(tab1.url()).pathname).toBe(`/t/${tenantB.key}`);
-    await tab1.getByRole('link', { name: 'Open Account', exact: true }).waitFor();
+    await tab1.getByRole('heading', { name: 'Failed executions' }).waitFor();
     expect(await tab1.getByText('Switch workspace').count()).toBe(0);
 
     // Real cold-document `back_forward` restoration (Account -> / -> goBack; Chromium runs with
@@ -1295,7 +1295,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => new URL(tab2.url()).pathname).toBe(`/t/${tenantA.key}`);
     const [evictedRefresh] = await Promise.all([
       tab2.waitForResponse((res) => res.request().method() === 'GET' && /\/credentials\?limit=50$/.test(`${new URL(res.url()).pathname}${new URL(res.url()).search}`)),
-      tab2.getByRole('link', { name: 'Open Account', exact: true }).click(),
+      tab2.getByRole('link', { name: 'Settings', exact: true }).first().click(),
     ]);
     expect(evictedRefresh.status()).toBe(200);
     await expect.poll(() => tab2.locator('table[aria-label="API keys"] tbody tr').count()).toBeGreaterThan(0);
@@ -1399,7 +1399,7 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
       try {
         await lateTab.getByRole('link', { name: 'Home', exact: true }).first().click();
         await expect.poll(() => new URL(lateTab.url()).pathname).toBe(`/t/${tenantA.key}`);
-        await lateTab.getByRole('link', { name: 'Open Account', exact: true }).click();
+        await lateTab.getByRole('link', { name: 'Settings', exact: true }).first().click();
         await expect.poll(() => new URL(lateTab.url()).pathname).toBe(accountA);
         await expect.poll(() => lateTab.getByTestId('credential-name').allTextContents()).toContain(markerKeyName);
         expect(postReloginCredGets).toBe(0);

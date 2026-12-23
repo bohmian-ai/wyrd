@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Implement"
-  short_description: "Implement and test one complete Wyrd task"
-  default_prompt: "Use $wyrd-implement. Implement the whole task in focused test-first increments, preserve planned assertions and record evidence. Return without launching review."
+  short_description: "Implement a slice with focused verification"
+  default_prompt: "Use $wyrd-implement to implement the assigned slice or repair, reuse valid evidence and return the candidate for independent review."

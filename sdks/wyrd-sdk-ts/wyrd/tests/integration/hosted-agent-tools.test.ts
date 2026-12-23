@@ -226,6 +226,7 @@ function grants(toolScope: unknown): unknown[] {
   return [
     { resource: "verifier", action: "run", scope: "all" },
     { resource: "verifier", action: "read", scope: "all" },
+    { resource: "executions", action: "read", scope: "all" },
     { resource: "gateway", action: "invoke", scope: "all" },
     { resource: "tool", action: "invoke", scope: toolScope },
     { resource: "cards", action: "read", scope: "all" },

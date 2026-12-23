@@ -1,6 +1,8 @@
 import os
 from typing import Any, Literal
 
+MIN_SCRIBE_OUTBOX_CAPACITY: int
+
 class WyrdTestServer:
     """Wyrd in-process test server context manager (testing feature only).
 
@@ -780,4 +782,11 @@ class GithubBrowser:
         """
         ...
 
-__all__ = ["GithubAppMock", "GithubBrowser", "HeldMemory", "UnmigratedDatabase", "WyrdTestServer"]
+__all__ = [
+    "MIN_SCRIBE_OUTBOX_CAPACITY",
+    "GithubAppMock",
+    "GithubBrowser",
+    "HeldMemory",
+    "UnmigratedDatabase",
+    "WyrdTestServer",
+]

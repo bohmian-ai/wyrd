@@ -12,7 +12,7 @@ pub use wyrd_tonic::error;
 pub use wyrd_tonic::health::WyrdHealthSentinel;
 pub use wyrd_tonic::server::*;
 
-pub(crate) mod capture_peer;
+pub mod capture_peer;
 mod forge_peer;
 mod otlp;
 #[cfg(debug_assertions)]
@@ -48,10 +48,9 @@ use wyrd_tonic::tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use wyrd_tonic::tonic_health::pb::health_server::{Health, HealthServer};
 
 use crate::AppState;
-use crate::components::auth::token_extract::{
+use wyrd_server_auth::token::{
     WYRD_ACCESS_TOKEN_HEADER, WYRD_WORKLOAD_UID_HEADER, verify_access_token,
 };
-use crate::http::error::WyrdErrorResponse;
 
 /// Encoded bytes occupied by the gRPC compression flag and big-endian length.
 const GRPC_FRAME_HEADER_BYTES: usize = 5;
@@ -173,7 +172,7 @@ impl TransportPlane {
     /// The public plane has no transport identity to check. The peer listener's
     /// handshake has already verified the client leaf's chain to the dedicated
     /// cluster CA, its validity, and its usage; this narrows that leaf to the
-    /// fixed [`crate::config::PEER_SERVER_NAME`] identity, so another leaf the
+    /// fixed [`wyrd_server_foundation::PEER_SERVER_NAME`] identity, so another leaf the
     /// same CA issued never reaches a body. A request with no recorded peer
     /// certificate is refused, keeping the check fail-closed.
     fn admits<B>(self, request: &Request<B>) -> bool {
@@ -186,7 +185,10 @@ impl TransportPlane {
             .and_then(TlsConnectInfo::peer_certs)
             .is_some_and(|chain| {
                 chain.first().is_some_and(|leaf| {
-                    wyrd_tls::certificate_has_dns_name(leaf, crate::config::PEER_SERVER_NAME)
+                    wyrd_tls::certificate_has_dns_name(
+                        leaf,
+                        wyrd_server_foundation::PEER_SERVER_NAME,
+                    )
                 })
             })
     }
@@ -196,7 +198,7 @@ impl TransportPlane {
     /// The counter exists only in test-support builds; a production binary
     /// keeps this a no-op so the private path pays nothing for the evidence.
     fn record_body_poll(self) {
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if self == Self::Peer {
             PEER_BODY_POLLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
@@ -204,7 +206,7 @@ impl TransportPlane {
 }
 
 /// Request bodies the private peer plane has polled since process start.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 static PEER_BODY_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Reads how many request bodies this process's peer plane has polled.
@@ -213,7 +215,7 @@ static PEER_BODY_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// request must leave this unchanged while an admitted one advances it. A
 /// multi-process journey reads it to prove that ordering from outside the
 /// process rather than by inspecting the layer stack.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn peer_body_polls() -> u64 {
     PEER_BODY_POLLS.load(std::sync::atomic::Ordering::Acquire)
@@ -333,9 +335,9 @@ where
 ///
 /// Native and OTLP gRPC ingest both authorize through here, and from here
 /// through the same
-/// [`authorize`](crate::components::auth::token_extract::VerifiedBearer::authorize)
+/// [`authorize`](wyrd_server_auth::token::VerifiedBearer::authorize)
 /// and
-/// [`select_root`](crate::components::auth::AuthenticatedPrincipal::select_root)
+/// [`select_root`](wyrd_server_auth::AuthenticatedPrincipal::select_root)
 /// every HTTP bearer ingress uses: signature checks stay store-free, current
 /// grants come from the process authority cache, a bearer already signing
 /// `root` is returned without a store read, and a rootless bearer is narrowed
@@ -357,11 +359,11 @@ async fn authorize_bearer(
         token,
         wyrd_auth_verify::TokenAudience::Bifrost,
     )
-    .map_err(|WyrdErrorResponse(error)| status(error))?
-    .authorize(state)
+    .map_err(status)?
+    .authorize(&state.auth.authority, state.postgres.wyrd())
     .await
     .map_err(status)?
-    .select_root(state, root)
+    .select_root(&state.auth.authority, state.postgres.wyrd(), root)
     .await
     .map_err(status)?
     .into_verified())
@@ -613,7 +615,7 @@ pub fn build_peer_grpc(
     // capability is absent fails closed instead.
     let router = wyrd_tonic::server::mutual_tls_server(tls)?.add_service(
         GrpcTransportAdmissionService::new_peer(
-            crate::oracle::OraclePeerGrpc::new(
+            wyrd_server_bifrost::oracle::OraclePeerGrpc::new(
                 Arc::clone(&state.bifrost),
                 state.shutdown_token.clone(),
             )
@@ -674,7 +676,7 @@ pub fn build_peer_grpc(
     };
     let router = match state.bifrost_query() {
         Some(query) => router.add_service(GrpcTransportAdmissionService::new_peer(
-            crate::oracle::OracleLifecycleGrpc::new(Arc::clone(query)).into_server(),
+            wyrd_server_bifrost::oracle::OracleLifecycleGrpc::new(Arc::clone(query)).into_server(),
             transport,
         )),
         None => router,

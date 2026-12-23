@@ -197,15 +197,18 @@ Details: `agent_docs/rust.md`, `agent_docs/errors.md`,
   TypeScript; never emulate either in Rust.
 - Debug with tracing on (`WYRD_LOG=info,<crate>=debug`) and read the trace
   before diagnosing. Never generate synthetic host load.
-- Run the narrowest lanes for what you changed, plus the exact nextest command
-  for every test you name. `gate` only for broad, CI, or release changes.
+- Follow [verification scope](TESTING.md#which-lane-do-i-run). Run the
+  smallest set covering affected behavior and required gates. Reuse valid
+  results, including named tests demonstrably covered by a required lane.
+  Reserve `gate` for broad, CI or release work.
 - Benchmarks require an explicit maintainer request for the current change.
   Do not add them to tasks, remediation, or review gates merely because code
   touches a hot path or inherited generic instructions mention benchmarks.
   Continue source-based hot-path wait audits and focused functional checks.
 - Never circumvent a gate: no `#[allow]`, `#[ignore]`, deleted or weakened
-  tests, or widened boundary globs. A red gate is yours to fix whoever turned
-  it red; don't spend effort proving a failure predates you.
+  tests, or widened boundary globs. Resolve required gate failures at their
+  owner. Report unrelated failures outside the required checks separately
+  without expanding the task or claiming the failed check passed.
 - A test must protect behavior a user or caller depends on, at the cheapest
   tier that catches the failure. Shared machinery is tested once, at its
   owner; its callers test only their own behavior. Do not re-prove a
@@ -236,13 +239,18 @@ Planning lives in `changes/`; the workflow is
 
 | Skill | Use |
 |---|---|
-| `$wyrd-design` | explore a change with a design partner; record the problem, outcome, evidence, and simplest implementation proposal before spec |
+| `$wyrd-design` | scope initiatives and features, agree on shared architecture and select the next deliverable change |
 | `$wyrd-spec` | fix intent and expensive decisions; only human approval makes a spec authoritative |
-| `$wyrd-plan` | split an approved spec into outcome-complete tasks |
+| `$wyrd-plan` | plan small, independently testable vertical slices of an approved change |
 | `$wyrd-implement` | implement one task with evidence (add `wyrd-ui` in the UI tree) |
-| `$wyrd-task-review` | independent review of one task; writes remediation if needed |
+| `$wyrd-task-review` | review one slice independently and record any required fixes in place |
 | `$wyrd-change-review` | final integrated review; `PASS` runs `$wyrd-complete` |
 | `$wyrd-advise` | design questions across Wyrd, Vala, and Bifrost |
+
+Keep the unit of review small. Verify and review the first working slice
+before extending its architecture. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence)
+and [remediation limit](changes/spec-driven-development.md#review-and-remediation).
+After two unsuccessful remediation rounds stop for a maintainer decision.
 
 A change is done when it matches the owner's local patterns, has tests at the
 right tier, regenerates contracts cleanly, and passes format, lints, and the

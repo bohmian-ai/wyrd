@@ -14,12 +14,9 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use wyrd_client::WyrdClient;
-use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::config::ClientConfig;
 use wyrd_client::storage::{DownloadProgressSink, StorageClientError, WyrdStorageClient};
-use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;
-use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_spec::storage::{HeaderPair, UploadId, UploadPlan};
 
 /// One HTTP request captured by [`TestServer`], including headers, for protocol assertions.
@@ -282,22 +279,16 @@ fn stored_response() -> Response {
 
 /// Build a bearer-authenticated [`WyrdClient`] pointed at `base_url` without network IO.
 fn client(base_url: impl Into<String>) -> WyrdClient {
-    let base_url = base_url.into();
     let config = ClientConfig {
         http: HttpConfig {
-            base_url: base_url.clone(),
+            base_url: base_url.into(),
             ..HttpConfig::default()
         },
         tenant: Some("acme".to_owned()),
+        credential: Some("test-bearer".to_owned().into()),
         ..ClientConfig::default()
     };
-    let auth = AuthMiddleware::new(
-        &config,
-        ResolvedCredential::BearerToken("test-bearer".to_owned().into()),
-    )
-    .expect("test auth builds");
-    let transport = HttpTransport::new(&config.http, Arc::clone(&auth)).expect("transport builds");
-    WyrdClient::from_parts(auth, transport, config.grpc)
+    WyrdClient::with_config(config).expect("client builds")
 }
 
 /// Single-PUT and local-filesystem plans upload through the facade with exact-length bodies.

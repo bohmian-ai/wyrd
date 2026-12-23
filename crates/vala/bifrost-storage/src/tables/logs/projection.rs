@@ -18,20 +18,21 @@ use wyrd_queue::variant::VariantColumnEncoder;
 use wyrd_spec::vala::logs::record::{MAX_LOG_ATTRIBUTES_BYTES, MAX_LOG_BODY_BYTES};
 use wyrd_tonic::otlp::logs::v1::ResourceLogs;
 
-use super::input::{LogInput, RecordInput};
 use super::records::LOG_FIELDS;
 use crate::otlp_contract::LogsOutcome;
 use crate::tables::TableError;
 use crate::tables::fields::canonical_arrow_fields;
 use crate::tables::signal::{
-    Attributes, Context, ExceptionPromotions, OutputBudget, RecordCorrelation, ResourceEnvelope,
-    ResourcePromotionColumns, RowEnvelopes, ScopeEnvelope, ValueRef, append_attributes,
-    append_value, bool_column, checked_i64, fixed_binary_opt_column, fixed_row_bytes, i32_column,
+    Context, ExceptionPromotions, OutputBudget, RecordCorrelation, ResourceEnvelope,
+    ResourcePromotionColumns, RowEnvelopes, ScopeEnvelope, append_attributes, append_value,
+    bool_column, checked_i64, fixed_binary_opt_column, fixed_row_bytes, i32_column,
     otlp_instant_column, projected_signal_schema, refuse_forged, span_id_bytes, stored_attributes,
     stored_text, trace_id_bytes, u32_as_i64_column, utf8_column, utf8_opt_column,
 };
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::vala::BifrostError;
+use wyrd_tonic::otlp::input::{Attributes, ValueRef};
+use wyrd_tonic::otlp::logs_input::{LogInput, RecordInput};
 
 /// Refuse a native canonical log batch whose derived columns differ from
 /// what [`project_resource_logs`] derives from the same source fields, or

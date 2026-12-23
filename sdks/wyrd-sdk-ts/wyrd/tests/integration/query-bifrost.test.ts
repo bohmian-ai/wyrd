@@ -133,7 +133,8 @@ test("profiled stream reports and reopens its own execution", async ({ server, b
     outcome: "success",
     coverage: { metrics: "complete" },
   });
-  expect(profile?.nodes.some((node) => node.operator === "AggregateExec")).toBe(true);
+  const AGGREGATE_OPERATORS = new Set(["AggregateExec", "VortexAggregateExec", "FusedDictGroupExec"]);
+  expect(profile?.nodes.some((node) => AGGREGATE_OPERATORS.has(node.operator))).toBe(true);
   expect(JSON.stringify(profile)).not.toContain("secret_bind_value");
   expect(await reopened(bifrost, stream.requestId)).toEqual(profile);
 
@@ -189,7 +190,7 @@ test("caller without bifrost read is refused", async ({ server }) => {
   });
 
   await expect(denied.sql(`SELECT id FROM ${QUERY_ROWS}`)).rejects.toMatchObject({
-    code: "WYRD_VALA_403_QUERY_FORBIDDEN",
+    code: "WYRD_PERMISSION_403_DENIED_RBAC",
   });
 });
 

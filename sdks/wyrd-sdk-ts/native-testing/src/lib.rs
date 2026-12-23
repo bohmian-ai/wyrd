@@ -18,7 +18,9 @@ use wyrd_spec::error::WyrdError;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::github::GithubAppMock;
 use wyrd_testing::human_login::HumanSso;
-use wyrd_testing::server::{OccupiedForTest, WyrdTestServer, WyrdTestServerError};
+use wyrd_testing::server::{
+    OccupiedForTest, WyrdTestServer, WyrdTestServerBuilder, WyrdTestServerError,
+};
 
 pub mod cli;
 /// Test-tier napi projection of the loopback GitHub App and its browser.
@@ -958,6 +960,17 @@ pub struct NativeTestServerOptions {
     /// read, as `WYRD_PLATFORM_METRICS_URL` does; omitted, metrics are
     /// unconfigured.
     pub platform_metrics_url: Option<String>,
+}
+
+/// Returns the smallest boot-valid Scribe outbox capacity accepted by the test server.
+///
+/// # Panics
+/// Panics if [`WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY`] exceeds `u32::MAX`.
+#[napi]
+#[must_use]
+pub fn min_scribe_outbox_capacity() -> u32 {
+    u32::try_from(WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY)
+        .expect("minimum Scribe outbox capacity fits in u32")
 }
 
 /// Starts a real bound Wyrd test server and mints an admin access token.

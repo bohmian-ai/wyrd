@@ -105,6 +105,6 @@ print(json.dumps({
 }))
 ' "$http" "$api_key" "$app" "$forwarder" "$forwarder_image" "$forward_js" "$image")"
 SSL_CERT_FILE="$ca_cert" WYRD_UI_JOURNEY="$journey_json" \
-  cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture \
+  cargo nextest run --locked -p wyrd-testing --test server_platform --run-ignored=all --no-capture \
   -E 'test(=identity_ui_e2e::production_ui_container_journey)'
 echo "identity UI container lane: PASS (image $image)"

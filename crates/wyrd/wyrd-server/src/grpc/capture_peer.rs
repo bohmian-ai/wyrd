@@ -27,8 +27,8 @@ use wyrd_tonic::wyrd::v1::scribe_capture_peer_service_server::{
 };
 use wyrd_tonic::wyrd::v1::{IngestCaptureRequest, IngestCaptureResponse};
 
-use crate::components::platform::telemetry::admits_diagnostic_frame;
-use crate::scribe_outbox::{FramePayload, ScribeBatch, ScribeTable};
+use wyrd_server_outbox::scribe_outbox::{FramePayload, ScribeBatch, ScribeTable};
+use wyrd_server_platform::platform::telemetry::admits_diagnostic_frame;
 
 /// Private gRPC adapter writing peer-submitted capture into this pod's Scribe.
 pub struct ScribeCapturePeerGrpc {
@@ -158,7 +158,7 @@ mod tests {
     use wyrd_tonic::wyrd::v1::scribe_capture_peer_service_server::ScribeCapturePeerService;
 
     use super::ScribeCapturePeerGrpc;
-    use crate::components::gateway::recording::RecordingScribe;
+    use wyrd_server_outbox::recording::RecordingScribe;
 
     /// A well-formed request for `tenant` naming `table`.
     fn request(tenant: DataTenantId, table: &str) -> IngestCaptureRequest {
@@ -287,7 +287,7 @@ mod tests {
             schema_url: String::new(),
         };
         change(&mut spans);
-        ipc(&crate::scribe_outbox::project_spans(&spans).expect("the span projects"))
+        ipc(&wyrd_server_outbox::scribe_outbox::project_spans(&spans).expect("the span projects"))
     }
 
     /// `batch` as one Arrow IPC stream.

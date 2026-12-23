@@ -10,6 +10,8 @@
 use std::time::Duration;
 
 use arrow::array::AsArray as _;
+use bifrost_oracle::catalog::TableRef;
+use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{TimeDelta, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -20,6 +22,7 @@ use wyrd_client::platform::{
     MetricPanel, MetricsQueryRequest, PanelOutcome, PanelRead, Platform, ServerTraceDetail,
     TraceSearchRequest,
 };
+use wyrd_server_platform::platform::telemetry::trace_search_under;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::platform_telemetry::{
@@ -545,6 +548,46 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         );
     }
 
+    // The production search holds only the span table's grant: under an
+    // authority without it Oracle refuses, the platform answers its one
+    // unavailable error, and one denied decision is retained.
+    let owner = DataTenantId::SYSTEM_OWNER;
+    let window = TraceSearchRequest::default();
+    let platform_state = server.state().platform_state();
+    let (ungranted, authority) = server
+        .system_read_authority_for_test(
+            owner,
+            &[TableRef::new(BifrostNamespace::Audit, "audit_log")],
+        )
+        .await?;
+    let refused = trace_search_under(platform_state, authority, &window)
+        .await
+        .expect_err("an ungranted trace search is refused");
+    assert_eq!(
+        refused.code(),
+        "WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE"
+    );
+    server.settle_bifrost_outbox().await?;
+    let decisions = stored_system_rows(&server, "audit_log")?
+        .into_iter()
+        .filter(|row| row.contains(&ungranted.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(decisions.len(), 1, "one decision: {decisions:?}");
+    for cell in ["vala.query.sync", "bifrost_query:read", "denied"] {
+        assert!(
+            decisions[0].iter().any(|text| text == cell),
+            "the decision records {cell}: {decisions:?}"
+        );
+    }
+    let (_, authority) = server
+        .system_read_authority_for_test(owner, &[TableRef::new(BifrostNamespace::Traces, "spans")])
+        .await?;
+    let found = trace_search_under(platform_state, authority, &window).await?;
+    assert!(
+        found.iter().any(|batch| batch.num_rows() > 0),
+        "a granted trace search finds the stored traces"
+    );
+
     // Reading diagnostics stores nothing of the reads, their HTTP request
     // edges included, while unrelated tenant work is still collected.
     server.settle_bifrost_outbox().await?;
@@ -647,8 +690,8 @@ async fn tenant_work_reads_back_as_a_safe_platform_trace() -> Result<(), ServerJ
         .into_iter()
         .next()
         .ok_or("the deployment has its root administrator")?;
-    let plans = wyrd_server::components::platform::telemetry::explain_trace_search(
-        server.state(),
+    let plans = wyrd_server_platform::platform::telemetry::explain_trace_search(
+        server.state().platform_state(),
         root.principal_id,
         &TraceSearchRequest {
             subsystem: Some(Subsystem::Bifrost),

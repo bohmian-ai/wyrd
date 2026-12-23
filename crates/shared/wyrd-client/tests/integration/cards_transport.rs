@@ -9,12 +9,9 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use wyrd_client::WyrdClient;
-use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::cards::{CardSelector, Cards};
 use wyrd_client::config::ClientConfig;
-use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;
-use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::registry::ListCardsRequest;
@@ -158,24 +155,11 @@ fn json_response(status: u16, body: Value) -> Response {
 
 /// Build a bearer-authenticated [`WyrdClient`] pointed at `base_url` without network IO.
 fn client(base_url: impl Into<String>) -> WyrdClient {
-    let base_url = base_url.into();
     let mut config = ClientConfig::default();
-    config.http.base_url.clone_from(&base_url);
+    config.http.base_url = base_url.into();
     config.tenant = Some("acme".to_owned());
-    let auth = AuthMiddleware::new(
-        &config,
-        ResolvedCredential::BearerToken(SecretString::from("test-bearer")),
-    )
-    .expect("auth builds");
-    let transport = HttpTransport::new(
-        &HttpConfig {
-            base_url,
-            ..HttpConfig::default()
-        },
-        Arc::clone(&auth),
-    )
-    .expect("transport builds");
-    WyrdClient::from_parts(auth, transport, config.grpc)
+    config.credential = Some(SecretString::from("test-bearer"));
+    WyrdClient::with_config(config).expect("client builds")
 }
 
 /// A fixed valid Card UID for request-shape assertions.

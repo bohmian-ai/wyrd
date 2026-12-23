@@ -68,7 +68,7 @@ check_selection "shared crate includes transitive consumers" \
   "full_gate=false rust_packages~wyrd-skald-runtime rust_packages~wyrd-skald-agent rust_packages~wyrd rust_packages~wyrd-server ci_lanes~test:skald ci_lanes~test:wyrd ci_lanes~test:vala" \
   "crates/skald/skald-cache/src/lib.rs"
 check_selection "dev-dependency consumers are tested but not propagated" \
-  "full_gate=false rust_packages~wyrd-cli rust_packages~wyrd-server rust_packages!wyrd-sdk-ts" \
+  "full_gate=false rust_packages~wyrd-cli rust_packages~wyrd-mcp rust_packages!wyrd-server rust_packages!wyrd-sdk-ts" \
   "crates/wyrd/wyrd-testing/src/lib.rs"
 check_selection "rename inside one crate keeps its closure" \
   "full_gate=false changed_packages=wyrd rust_packages=wyrd ci_lanes~test:wyrd" \
@@ -139,6 +139,9 @@ check_selection "auth crate selects the identity journey" \
 check_selection "storage crate selects the storage matrix" \
   "full_gate=false storage=true" \
   "crates/wyrd/wyrd-storage/src/lib.rs"
+check_selection "the storage journey selects the storage matrix" \
+  "full_gate=false storage=true ci_lanes~test:storage:matrix" \
+  "crates/wyrd/wyrd-testing/tests/server_registry/storage_e2e.rs"
 check_selection "client storage selects storage" "storage=true" \
   "crates/shared/wyrd-client/src/storage/mod.rs"
 check_selection "Rust-only leaf skips SDK platforms and unrelated journeys" \
@@ -149,7 +152,7 @@ check_selection "Bifrost-only runs the capability gate" \
   "crates/vala/bifrost-forge/src/forge/worker.rs"
 check_selection "Bifrost cross-crate change stays Bifrost-only" "bifrost_only=true full_gate=false" \
   "crates/vala/bifrost-forge/src/forge/worker.rs" \
-  "crates/wyrd/wyrd-server/src/oracle/peer_service.rs"
+  "crates/wyrd/wyrd-server-bifrost/src/oracle/peer_service.rs"
 check_selection "mixed Bifrost and Rust takes the full gate" "bifrost_only=false full_gate=true rust_packages= ci_lanes=" \
   "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/skald/skald-agent/src/lib.rs"

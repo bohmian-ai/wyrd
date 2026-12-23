@@ -39,13 +39,13 @@ export default function LoginPage({ controller }: { controller: SessionControlle
 
   const methodsQuery = useQuery({
     ...methodsQueryOptions(tenantKey),
-    enabled: validTenant,
+    enabled: validTenant && !controller.redirecting,
   });
 
   // Only check an existing session when `?next=` does not request re-authentication.
   const sessionQuery = useQuery({
     ...selectedSessionQueryOptions(tenantKey),
-    enabled: validTenant && !next,
+    enabled: validTenant && !next && !controller.redirecting,
     retry: false,
   });
 
@@ -77,6 +77,8 @@ export default function LoginPage({ controller }: { controller: SessionControlle
     setActionProblem(null);
     try {
       await postPasswordLogin({ tenant: tenantKey, username, password });
+      // Prevent re-fetching login methods on the fresh QueryClient while navigating away.
+      controller.markRedirecting();
       // Dispose any prior session cache/Recent before entering the new session.
       controller.resetForIdentityChange({ tenant: tenantKey, event: 'login', broadcast: true });
       window.location.assign(next ?? base);

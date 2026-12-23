@@ -40,18 +40,104 @@ deny 'wyrd-testing|wyrd-capacity|wyrd-bench|mockall|wiremock|mockito' --workspac
 # The out-of-process capacity benchmark driver never depends on the server or
 # Bifrost engine crates, so `bench:build` compiles `wyrd-server` and `capacity`
 # in one uniform build without unifying test-support features.
-deny 'wyrd-server|bifrost-.*|wyrd-gateway|wyrd-auth' -p wyrd-capacity
+deny 'wyrd-server(-.*)?|bifrost-.*|wyrd-gateway|wyrd-auth' -p wyrd-capacity
 
 # Client tier: contracts, clients, CLI, and SDKs stay free of server,
 # database, engine, and cloud crates.
 deny 'utoipa|sqlx|axum|opentelemetry|reqwest|tokio' -p wyrd-spec --no-default-features
 deny 'sqlx' -p wyrd-auth-verify --all-features
-deny 'sqlx|tokio-postgres|postgres|deltalake|datafusion|axum|kube|aws-sdk-.*|azure_.*|google-cloud-.*|opendal|rdkafka|lapin|redis|deadpool-.*|vala-.*|wyrd-server|wyrd-sql' \
+deny 'sqlx|tokio-postgres|postgres|deltalake|datafusion|axum|kube|aws-sdk-.*|azure_.*|google-cloud-.*|opendal|rdkafka|lapin|redis|deadpool-.*|vala-.*|wyrd-server(-.*)?|wyrd-sql' \
   -p wyrd-client --all-features
-deny 'sqlx|datafusion|bifrost-.*|vala-sql|axum' -p wyrd-mcp --all-features
-deny 'sqlx|wyrd-sql|vala-sql|wyrd-auth-issue|wyrd-server|wyrd-dev-fixtures' -p wyrd-cli -p wyrd-sdk-python
+deny 'sqlx|datafusion|bifrost-.*|vala-sql|axum|wyrd-server(-.*)?' -p wyrd-mcp --all-features
+deny 'sqlx|wyrd-sql|vala-sql|wyrd-auth-issue|wyrd-server(-.*)?|wyrd-dev-fixtures' -p wyrd-cli -p wyrd-sdk-python
 deny 'wyrd-sdk-python|wyrd-sdk-ts' -p wyrd-ai
-deny 'wyrd-server' -p wyrd-dev-fixtures --all-features
+deny 'wyrd-server(-.*)?' -p wyrd-dev-fixtures --all-features
+# Every SDK as it ships, the Python wheel with its `python` feature.
+deny 'wyrd-server(-.*)?' -p wyrd-ai
+deny 'wyrd-server(-.*)?' -p wyrd-sdk-ts
+deny 'wyrd-server(-.*)?' -p wyrd-sdk-python --features python
+
+# Extracted server-tier crate DAG (§5.3): no extracted owner may depend on the
+# composition root (`wyrd-server`), each owner's direct normal server-tier edges
+# stay strictly within its §5.3 table row, and its transitive normal server-tier
+# cone stays within its approved transitive closure.
+allowed_direct_server_deps() {
+  case "$1" in
+    wyrd-server-foundation)   echo "" ;;
+    wyrd-server-otlp-codec)   echo "" ;;
+    wyrd-server-outbox)       echo "wyrd-server-foundation" ;;
+    wyrd-server-bifrost)      echo "wyrd-server-foundation|wyrd-server-outbox" ;;
+    wyrd-server-auth)         echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost" ;;
+    wyrd-server-http)         echo "wyrd-server-foundation|wyrd-server-auth" ;;
+    wyrd-server-github)       echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-auth|wyrd-server-http" ;;
+    wyrd-server-registry)     echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http|wyrd-server-github" ;;
+    wyrd-server-analytics)    echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http" ;;
+    wyrd-server-gateway)      echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http" ;;
+    wyrd-server-verification) echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http|wyrd-server-github|wyrd-server-registry|wyrd-server-analytics|wyrd-server-gateway" ;;
+    wyrd-server-platform)     echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http|wyrd-server-registry|wyrd-server-gateway" ;;
+    wyrd-server-mcp)          echo "wyrd-server-foundation|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http|wyrd-server-github|wyrd-server-registry|wyrd-server-analytics|wyrd-server-gateway|wyrd-server-verification|wyrd-server-platform" ;;
+    *)
+      echo "FAIL: unknown extracted server crate '$1' — add its DAG rule to scripts/checks/deps.sh" >&2
+      exit 1
+      ;;
+  esac
+}
+
+allowed_transitive_server_deps() {
+  case "$1" in
+    wyrd-server-foundation)   echo "" ;;
+    wyrd-server-otlp-codec)   echo "" ;;
+    wyrd-server-outbox)       echo "wyrd-server-foundation" ;;
+    wyrd-server-bifrost)      echo "wyrd-server-foundation|wyrd-server-outbox" ;;
+    wyrd-server-auth)         echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost" ;;
+    wyrd-server-http)         echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth" ;;
+    wyrd-server-github)       echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http" ;;
+    wyrd-server-registry)     echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http|wyrd-server-github" ;;
+    wyrd-server-analytics)    echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http" ;;
+    wyrd-server-gateway)      echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http" ;;
+    wyrd-server-verification) echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http|wyrd-server-github|wyrd-server-registry|wyrd-server-analytics|wyrd-server-gateway" ;;
+    wyrd-server-platform)     echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http|wyrd-server-github|wyrd-server-registry|wyrd-server-gateway" ;;
+    wyrd-server-mcp)          echo "wyrd-server-foundation|wyrd-server-outbox|wyrd-server-bifrost|wyrd-server-auth|wyrd-server-http|wyrd-server-github|wyrd-server-registry|wyrd-server-analytics|wyrd-server-gateway|wyrd-server-verification|wyrd-server-platform" ;;
+    *)
+      echo "FAIL: unknown extracted server crate '$1' — add its DAG rule to scripts/checks/deps.sh" >&2
+      exit 1
+      ;;
+  esac
+}
+
+for crate_dir in crates/wyrd/wyrd-server-*/; do
+  [[ -d "$crate_dir" ]] || continue
+  crate=$(basename "$crate_dir")
+  allowed_direct=$(allowed_direct_server_deps "$crate")
+  direct_graph=$(cargo tree --locked -p "$crate" -e normal --depth 1 --prefix none)
+  if [[ -n "$allowed_direct" ]]; then
+    direct_hits=$(rg '^wyrd-server(-[^ ]*)? ' <<<"$direct_graph" |
+      rg -v "^(${crate}|${allowed_direct}) " | sort -u || true)
+  else
+    direct_hits=$(rg '^wyrd-server(-[^ ]*)? ' <<<"$direct_graph" |
+      rg -v "^${crate} " | sort -u || true)
+  fi
+  if [[ -n "$direct_hits" ]]; then
+    echo "FAIL: $crate declares disallowed direct server-tier dependencies:"
+    echo "$direct_hits"
+    exit 1
+  fi
+
+  allowed=$(allowed_transitive_server_deps "$crate")
+  graph=$(cargo tree --locked -p "$crate" -e normal --prefix none)
+  if [[ -n "$allowed" ]]; then
+    hits=$(rg '^wyrd-server(-[^ ]*)? ' <<<"$graph" |
+      rg -v "^(${crate}|${allowed}) " | sort -u || true)
+  else
+    hits=$(rg '^wyrd-server(-[^ ]*)? ' <<<"$graph" |
+      rg -v "^${crate} " | sort -u || true)
+  fi
+  if [[ -n "$hits" ]]; then
+    echo "FAIL: $crate reaches disallowed server-tier crates:"
+    echo "$hits"
+    exit 1
+  fi
+done
 
 # Vala's durable layer never reaches the Skald engine; skald-spec arrives only
 # through wyrd-spec.
@@ -116,13 +202,59 @@ fi
 # or SecretRef::Inline; those exist only behind test-support / test-utils.
 for features in '' cloud; do
   seams=$(cargo tree --locked -p wyrd-server --features "$features" -e features,normal,build \
-    --prefix none | rg -o '\S+ feature "test-(support|utils)"' | sort -u || true)
+    --prefix none | rg -o '(\S+ feature "test-(support|utils)"|wyrd-storage feature "emulator")' | sort -u || true)
   if [[ -n "$seams" ]]; then
-    echo "FAIL: wyrd-server (features: ${features:-default}) enables test seams:"
+    echo "FAIL: wyrd-server (features: ${features:-default}) enables test/emulator seams:"
     echo "$seams"
     exit 1
   fi
 done
+
+# OTLP codec tests share workspace-hack for third-party unification and must
+# stay completely free of SQL/Postgres crates across both normal and dev edges.
+otlp_sql=$(cargo tree --locked -p wyrd-server-otlp-codec --prefix none |
+  rg '^(sqlx|sqlx-core|sqlx-postgres|wyrd-sql|vala-sql) ' | sort -u || true)
+if [[ -n "$otlp_sql" ]]; then
+  echo "FAIL: wyrd-server-otlp-codec reaches SQL crates:"
+  echo "$otlp_sql"
+  exit 1
+fi
+
+# Canonical server-tier dev feature parity: every Bifrost-consuming extracted
+# server crate, the composition root, and wyrd-testing (ordinary and emulator)
+# must resolve the exact same workspace feature set on the shared stack so
+# per-owner tests and journeys reuse one compiled Bifrost/Spec/SQL graph.
+canonical_server_dev_features() {
+  cargo tree --locked -e features --prefix none "$@" |
+    rg '^(wyrd-spec|wyrd-sql|wyrd-storage|wyrd-telemetry|wyrd-tonic|bifrost-storage|bifrost-ingest|bifrost-forge|bifrost-execution|bifrost-oracle) feature "' |
+    sed 's/ (\*)$//' | sort -u
+}
+expected_server_dev=$(canonical_server_dev_features -p wyrd-testing)
+for pkg in \
+  wyrd-server-outbox wyrd-server-bifrost wyrd-server-auth wyrd-server-http \
+  wyrd-server-github wyrd-server-registry wyrd-server-analytics wyrd-server-gateway \
+  wyrd-server-verification wyrd-server-platform wyrd-server-mcp wyrd-server
+do
+  actual_server_dev=$(canonical_server_dev_features -p "$pkg")
+  if [[ "$actual_server_dev" != "$expected_server_dev" ]]; then
+    echo "FAIL: $pkg dev feature graph diverges from canonical wyrd-testing stack:"
+    diff -u <(printf '%s\n' "$expected_server_dev") <(printf '%s\n' "$actual_server_dev") || true
+    exit 1
+  fi
+done
+emulator_server_dev=$(canonical_server_dev_features -p wyrd-testing --features storage-emulator)
+if [[ "$emulator_server_dev" != "$expected_server_dev" ]]; then
+  echo "FAIL: wyrd-testing --features storage-emulator diverges from canonical wyrd-testing stack:"
+  diff -u <(printf '%s\n' "$expected_server_dev") <(printf '%s\n' "$emulator_server_dev") || true
+  exit 1
+fi
+expected_foundation_dev=$(printf '%s\n' "$expected_server_dev" | rg '^(wyrd-spec|wyrd-sql) feature "')
+actual_foundation_dev=$(canonical_server_dev_features -p wyrd-server-foundation | rg '^(wyrd-spec|wyrd-sql) feature "')
+if [[ "$actual_foundation_dev" != "$expected_foundation_dev" ]]; then
+  echo "FAIL: wyrd-server-foundation dev feature graph diverges from canonical Spec/SQL stack:"
+  diff -u <(printf '%s\n' "$expected_foundation_dev") <(printf '%s\n' "$actual_foundation_dev") || true
+  exit 1
+fi
 
 # Benchmark recording exists only in bench builds: no production server,
 # client, or SDK graph enables wyrd-benchmark's `bench` feature, which alone

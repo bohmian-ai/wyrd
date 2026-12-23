@@ -617,7 +617,19 @@ async fn run_multi_key_ingest(
     let comp = rb.composite.as_ref().ok_or_else(|| {
         DataFusionError::Internal("multi-key FrontLight requires composite schema".to_owned())
     })?;
-    let key_scan_cols: Vec<usize> = comp.str_cols.iter().map(|c| c.proj_col).collect();
+    let key_scan_cols: Vec<usize> = comp
+        .str_cols
+        .iter()
+        .map(|c| {
+            spec.needed_scan_cols.get(c.proj_col).copied().ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "multi-key FrontLight proj_col {} out of bounds for needed_scan_cols (len {})",
+                    c.proj_col,
+                    spec.needed_scan_cols.len()
+                ))
+            })
+        })
+        .collect::<DataFusionResult<Vec<_>>>()?;
     let key_fields: Vec<_> = comp
         .str_cols
         .iter()

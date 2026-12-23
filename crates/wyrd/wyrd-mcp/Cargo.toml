@@ -46,7 +46,10 @@ bifrost-oracle = { workspace = true, features = ["test-support"] }
 wyrd-sql = { workspace = true }
 arrow = { workspace = true }
 wyrd-server = { workspace = true, features = ["test-support"] }
-wyrd-spec = { path = "../../wyrd-spec" }
+wyrd-server-mcp = { workspace = true, features = ["test-support"] }
+wyrd-server-outbox = { workspace = true, features = ["test-support"] }
+wyrd-server-verification = { workspace = true, features = ["test-support"] }
+wyrd-spec = { workspace = true }
 wyrd-runtime = { path = "../../shared/wyrd-runtime" }
 tokio = { workspace = true }
 serde_json = { workspace = true }

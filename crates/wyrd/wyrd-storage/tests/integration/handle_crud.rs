@@ -183,7 +183,7 @@ async fn run_create_only(handle: &StorageHandle) {
 /// `kind`, or the handle cannot be built.
 async fn configured_handle(kind: StorageBackendKind) -> Arc<StorageHandle> {
     // An earlier handle in the same process may already have installed it.
-    let _ = wyrd_testing::capacity::install_tracing();
+    let _ = wyrd_dev_fixtures::logs::install_tracing();
     let settings = settings::from_env().expect("WYRD_STORAGE_URL configures storage");
     assert_eq!(
         settings.backend.kind(),

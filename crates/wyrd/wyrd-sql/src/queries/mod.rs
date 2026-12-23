@@ -26,6 +26,8 @@ pub mod operator_dispatches;
 pub mod platform;
 /// Browser RUM applications, event receipts, and the source-artifact index.
 pub mod rum;
+/// Tenant-scoped investigation short links in `wyrd.short_links`.
+pub mod short_links;
 pub mod storage;
 /// Tenant resource policy revisions, refresh scheduling and pricing revisions.
 pub mod tenant_policies;

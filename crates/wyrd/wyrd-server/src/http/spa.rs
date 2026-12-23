@@ -80,10 +80,26 @@ impl SpaAssets {
                 get(serve_tenant_document),
             )
             .route("/t/{tenantKey}/verify", get(serve_tenant_document))
+            .route(
+                "/t/{tenantKey}/verify/executions/{executionId}",
+                get(serve_tenant_resource_document),
+            )
             .route("/t/{tenantKey}/pulls", get(serve_tenant_document))
             .route("/t/{tenantKey}/observe", get(serve_tenant_document))
+            .route(
+                "/t/{tenantKey}/observe/traces/{traceId}",
+                get(serve_tenant_resource_document),
+            )
             .route("/t/{tenantKey}/cards", get(serve_tenant_document))
             .route("/t/{tenantKey}/query", get(serve_tenant_document))
+            .route(
+                "/t/{tenantKey}/dashboards/{dashboardId}",
+                get(serve_tenant_resource_document),
+            )
+            .route(
+                "/t/{tenantKey}/s/{linkId}",
+                get(serve_tenant_resource_document),
+            )
             .with_state(self)
     }
 
@@ -312,6 +328,19 @@ async fn serve_tenant_document(
     headers: HeaderMap,
 ) -> Response {
     if TenantSlug::new(tenant_key).is_err() {
+        return plain_text(StatusCode::NOT_FOUND, "page not found");
+    }
+    assets.document_response(&headers)
+}
+
+/// Serve the anonymous SPA HTML shell for validated `/t/{tenantKey}/.../{id}`
+/// detail and short-link page routes.
+async fn serve_tenant_resource_document(
+    State(assets): State<SpaAssets>,
+    Path((tenant_key, resource_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if TenantSlug::new(tenant_key).is_err() || !is_safe_asset_path(&resource_id) {
         return plain_text(StatusCode::NOT_FOUND, "page not found");
     }
     assets.document_response(&headers)

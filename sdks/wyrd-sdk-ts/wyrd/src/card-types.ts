@@ -2857,6 +2857,12 @@ export interface DashboardPanel {
 }
 
 /**
+ * Named built-in dashboard presets executed by Rust without sending raw SQL
+ * from the browser.
+ */
+export type DashboardPreset = "home_starters";
+
+/**
  * One dashboard-level scalar variable whose selection binds every panel
  * parameter of the same name.
  */
@@ -3771,7 +3777,8 @@ export interface ExecuteAnalyticsRequest {
 }
 
 /**
- * Execute one unsaved dashboard definition's panels.
+ * Execute one unsaved dashboard definition's panels, or one named Rust-owned
+ * built-in [`DashboardPreset`].
  *
  * The definition is validated and run, never stored, as a page runs its
  * built-in or Card-declared charts in one request.
@@ -3786,8 +3793,9 @@ export interface ExecuteDashboardDefinitionRequest {
   readonly batches?: readonly DashboardDefinition[];
   /**
    * The dashboard run; its saved panel pins are read-checked for the caller.
+   * Required unless `preset` is set.
    */
-  readonly definition: DashboardDefinition;
+  readonly definition?: DashboardDefinition | null;
   /**
    * Run as the Service family `selections.service` names, with no
    * `selections.scope`: restrict every scan of every definition to rows
@@ -3796,6 +3804,11 @@ export interface ExecuteDashboardDefinitionRequest {
    * Every read shares one deduplication and concurrency bound.
    */
   readonly family?: boolean;
+  /**
+   * Named Rust-owned built-in preset to execute instead of an authored
+   * `definition`.
+   */
+  readonly preset?: DashboardPreset | null;
   /**
    * Common selections.
    */
@@ -14938,9 +14951,18 @@ export interface VerificationExecutionState {
    */
   readonly result?: VerificationResult | null;
   /**
+   * Selected result identifier when a result has been recorded and verified
+   * against Bifrost's retained selection.
+   */
+  readonly result_id?: string | null;
+  /**
    * Lifecycle status, independent of the verdict.
    */
   readonly status: VerificationExecutionStatus;
+  /**
+   * Trusted Verifier Card UID for this execution when authorized.
+   */
+  readonly verifier_card_uid?: CardUid | null;
   /**
    * The deferred inputs a `waiting` execution is parked for; empty
    * otherwise.

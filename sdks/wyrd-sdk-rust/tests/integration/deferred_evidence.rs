@@ -426,10 +426,27 @@ mod pg_tests {
                 .await,
         )
         .await;
-        let unseen = verifier_only
+        let denied = verifier_only
             .status()
             .await
-            .expect_err("the execution is unseen");
+            .expect_err("a caller without executions:read is refused");
+        assert_eq!(denied.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+        let mut wrong_parent_exec = on_verifier.to_vec();
+        wrong_parent_exec.push(serde_json::json!({
+            "resource": "executions",
+            "action": "read",
+            "scope": family("Verifier", "signoff"),
+        }));
+        let wrong_parent = connect(
+            deployment
+                .granted_key("signoff_wrong_parent", &wrong_parent_exec)
+                .await,
+        )
+        .await;
+        let unseen = wrong_parent
+            .status()
+            .await
+            .expect_err("the execution is unseen outside its parent scope");
         assert_eq!(unseen.code(), "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
         let refused = verifier_only
             .decide(approval, ApprovalDecision::Approved, None)

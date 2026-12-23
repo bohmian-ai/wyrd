@@ -2502,7 +2502,7 @@ test(
       );
       await j.page.locator('section[aria-label="Session"] button:not([aria-current="true"])', { hasNotText: 'Sign out' }).first().click();
       await expect.poll(() => j.location().pathname).toMatch(new RegExp(`^/t/${apiB.tenant.key}(/|$)`));
-      await waitVisible(j.page.getByTestId('sidebar-recent'));
+      await waitVisible(j.page.getByRole('navigation', { name: 'Products' }));
       // Switching replaces the document, separately from the cancellation above.
       expect(await sameDocument()).toBe(false);
 

@@ -2,6 +2,7 @@
  * Approved console shell matching `design/new_style/shells`:
  * - 56px full-height plum product rail with Settings and the viewer at the bottom
  * - 208px collapsible and resizable sidebar: Jump to…, the product's sections, tab-local Recent, page extras
+ * - Home's sidebar holds only the product links, matching `design/new_style/home`
  * - 48px top bar: sidebar toggle, breadcrumb, page actions, account menu
  * - 24px status bar
  * - Narrow (<1280px): rail and sidebar move into a drawer that closes on Escape and on desktop resize
@@ -26,6 +27,7 @@ import {
   ChartLine,
   ChevronRight,
   Database,
+  GitBranch,
   GitPullRequest,
   History,
   House,
@@ -66,6 +68,10 @@ type ShellSection = {
   readonly icon: LucideIcon;
   /** Observe keeps its sections in one route's `tab` search value. */
   readonly tab?: ObserveTab;
+  /** Fixed search for a section that is a filtered view of another product's route. */
+  readonly search?: Readonly<Record<string, string>>;
+  /** Breadcrumb text, when it differs from `label`. */
+  readonly crumb?: string;
 };
 
 export type RailProduct = {
@@ -81,8 +87,26 @@ export type RailProduct = {
 export const RAIL_PRODUCTS: readonly RailProduct[] = [
   { id: 'home', label: 'Home', suffix: '', icon: House, sections: [{ label: 'Home', suffix: '', icon: House }] },
   { id: 'registry', label: 'Registry', suffix: '/cards', icon: Boxes, sections: [{ label: 'Cards', suffix: '/cards', icon: Boxes }] },
-  { id: 'verify', label: 'Verify', suffix: '/verify', icon: ShieldCheck, sections: [{ label: 'Executions', suffix: '/verify', icon: ListChecks }] },
-  { id: 'review', label: 'Review', suffix: '/pulls', icon: GitPullRequest, sections: [{ label: 'Pull requests', suffix: '/pulls', icon: GitPullRequest }] },
+  {
+    id: 'verify',
+    label: 'Verify',
+    suffix: '/verify',
+    icon: ShieldCheck,
+    sections: [
+      { label: 'Executions', suffix: '/verify', icon: ListChecks },
+      { label: 'Verifiers', suffix: '/cards', icon: ShieldCheck, search: { kind: 'verifier' } },
+    ],
+  },
+  {
+    id: 'review',
+    label: 'Review',
+    suffix: '/pulls',
+    icon: GitPullRequest,
+    sections: [
+      { label: 'Pull requests', suffix: '/pulls', icon: GitPullRequest },
+      { label: 'Repositories', suffix: '/cards', icon: GitBranch, search: { kind: 'repository' } },
+    ],
+  },
   {
     id: 'observe',
     label: 'Observe',
@@ -91,15 +115,21 @@ export const RAIL_PRODUCTS: readonly RailProduct[] = [
     icon: Activity,
     sections: [
       { label: 'Overview', suffix: '/observe', icon: LayoutGrid, tab: 'overview' },
-      { label: 'Logs', suffix: '/observe', icon: ScrollText, tab: 'logs' },
       { label: 'Traces', suffix: '/observe', icon: Waypoints, tab: 'traces' },
       { label: 'Spans', suffix: '/observe', icon: Workflow, tab: 'spans' },
+      { label: 'Logs', suffix: '/observe', icon: ScrollText, tab: 'logs' },
       { label: 'Metrics', suffix: '/observe', icon: ChartLine, tab: 'metrics' },
       { label: 'Browser', suffix: '/observe', icon: PanelTop, tab: 'rum' },
     ],
   },
-  { id: 'gateway', label: 'Gateway', suffix: '/settings/gateway', icon: Waypoints, sections: [{ label: 'Gateway', suffix: '/settings/gateway', icon: Waypoints }] },
-  { id: 'bifrost', label: 'Bifrost', suffix: '/query', icon: Database, sections: [{ label: 'Query', suffix: '/query', icon: SquareTerminal }] },
+  {
+    id: 'gateway',
+    label: 'Gateway',
+    suffix: '/settings/gateway',
+    icon: Waypoints,
+    sections: [{ label: 'Gateway', suffix: '/settings/gateway', icon: Waypoints, crumb: 'Overview' }],
+  },
+  { id: 'bifrost', label: 'Bifrost', suffix: '/query', icon: Database, sections: [{ label: 'SQL Workbench', suffix: '/query', icon: SquareTerminal }] },
   {
     id: 'settings',
     label: 'Settings',
@@ -125,6 +155,15 @@ function sectionAt(product: RailProduct | undefined, path: string, tab: unknown)
   return product.sections.find((section) => section.tab === shown);
 }
 
+/** Breadcrumb text for the page inside its product; undefined when an Observe link names no known tab. */
+function pageCrumb(product: RailProduct | undefined, section: ShellSection | undefined, path: string): string | undefined {
+  if (!product) return 'Shared link';
+  if (under(path, '/verify/executions')) return 'Execution';
+  if (under(path, '/observe/traces')) return 'Trace';
+  if (under(path, '/dashboards')) return 'Dashboard';
+  return section?.crumb ?? section?.label;
+}
+
 const DESKTOP = '(min-width: 1280px)';
 
 function subscribeDesktop(listener: () => void): () => void {
@@ -147,6 +186,8 @@ const SIDEBAR_LINK = cn(
   FOCUS,
   'focus-visible:-outline-offset-2',
 );
+/** Product and section links are 14px; Recent entries stay at 13px. */
+const SIDEBAR_SECTION = cn(SIDEBAR_LINK, 'text-[14px] font-[450] tracking-[-0.012em]');
 const MENU_ITEM = cn(
   'flex h-8 w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-2.5 text-left text-[14px] text-[var(--text)] no-underline hover:bg-[var(--declare-soft)] hover:text-[var(--declare)]',
   FOCUS,
@@ -181,8 +222,9 @@ export function WorkspaceShell({
   const base = `/t/${encodeURIComponent(tenantKey)}`;
   const path = pathname.startsWith(base) ? pathname.slice(base.length) : '';
   const product = productAt(path);
+  const onHome = product?.id === 'home';
   const section = sectionAt(product, path, (search as { tab?: unknown }).tab);
-  const sectionLabel = section?.label ?? (product ? 'Dashboard' : 'Shared link');
+  const crumb = pageCrumb(product, section, path);
 
   const desktop = useSyncExternalStore(subscribeDesktop, readDesktop, () => true);
   const [dark, setDark] = useState(isDarkTheme);
@@ -223,6 +265,8 @@ export function WorkspaceShell({
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.defaultPrevented || event.key.toLowerCase() !== 'k' || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      // Home has no jump input to focus.
+      if (onHome) return;
       // Leave the shortcut alone while a page dialog owns the keyboard.
       if (!drawerOpen && document.querySelector('[role="dialog"]')) return;
       event.preventDefault();
@@ -277,7 +321,7 @@ export function WorkspaceShell({
 
   /** Switching Observe sections keeps the time range being investigated. */
   function sectionSearch(item: ShellSection): Record<string, unknown> {
-    if (!item.tab) return {};
+    if (!item.tab) return { ...item.search };
     const { from, to } = under(path, '/observe') ? (search as { from?: unknown; to?: unknown }) : {};
     return { tab: item.tab, ...(from !== undefined && to !== undefined && { from, to }) };
   }
@@ -340,16 +384,29 @@ export function WorkspaceShell({
     </aside>
   );
 
-  const sidebar = (
-    <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-[var(--nav-surface)] px-2.5 pb-2.5">
-      <div className="flex h-12 shrink-0 items-center gap-1.5 px-1 text-[14px] font-medium" title={tenantKey}>
-        <span className="font-[family-name:var(--font-wordmark)] text-[21px] leading-none tracking-[-0.04em] text-[var(--declare)]">Wyrd</span>
-        <span aria-hidden="true" className="text-[var(--muted)]">
-          /
-        </span>
-        <span className="truncate">{tenantName}</span>
-      </div>
-
+  const sidebarBody = onHome ? (
+    <nav aria-label="Products" className="shrink-0">
+      <ul className="m-0 list-none p-0">
+        {RAIL_PRODUCTS.filter((each) => each.id !== 'home' && each.id !== 'settings').map((each) => {
+          const Icon = each.icon;
+          return (
+            <li key={each.id}>
+              <Link
+                to={`${base}${each.suffix}`}
+                activeOptions={{ exact: true }}
+                onClick={closeDrawer}
+                className={SIDEBAR_SECTION}
+              >
+                <Icon size={16} aria-hidden="true" className="shrink-0" />
+                <span className="truncate">{each.label}</span>
+              </Link>
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
+  ) : (
+    <>
       <label className="relative mt-1.5 flex shrink-0 items-center text-[var(--muted)]">
         <span className="sr-only">Jump to a page or recent item</span>
         <Search size={16} aria-hidden="true" className="pointer-events-none absolute left-1.5" />
@@ -373,7 +430,7 @@ export function WorkspaceShell({
       <nav aria-label="Sections" className="shrink-0">
         {groups.map((group) => (
           <div key={group.id}>
-            <h2 className={SIDEBAR_HEADING}>{group.id === 'home' ? 'Workspace' : group.label}</h2>
+            <h2 className={SIDEBAR_HEADING}>{group.label}</h2>
             <ul className="m-0 list-none p-0">
               {group.sections.map((item) => {
                 const Icon = item.icon;
@@ -386,7 +443,7 @@ export function WorkspaceShell({
                       activeOptions={{ exact: true }}
                       onClick={closeDrawer}
                       aria-current={active ? 'page' : undefined}
-                      className={cn(SIDEBAR_LINK, active && 'bg-[var(--declare-soft)] text-[14px] font-semibold text-[var(--declare)]')}
+                      className={cn(SIDEBAR_SECTION, active && 'bg-[var(--declare-soft)] font-semibold text-[var(--declare)]')}
                     >
                       <Icon size={16} aria-hidden="true" className="shrink-0" />
                       <span className="truncate">{item.label}</span>
@@ -422,6 +479,20 @@ export function WorkspaceShell({
       </div>
 
       <div ref={sidebarExtraRef} className="mt-4 shrink-0 border-t border-[var(--border)] pt-2 empty:hidden" />
+    </>
+  );
+
+  const sidebar = (
+    <div className="flex h-full min-h-0 flex-col overflow-y-auto bg-[var(--nav-surface)] px-2.5 pb-2.5">
+      <div className="flex h-12 shrink-0 items-center gap-1.5 px-1 text-[14px] font-medium" title={tenantKey}>
+        <span className="font-[family-name:var(--font-wordmark)] text-[21px] leading-none tracking-[-0.04em] text-[var(--declare)]">Wyrd</span>
+        <span aria-hidden="true" className="text-[var(--muted)]">
+          /
+        </span>
+        <span className="truncate">{tenantName}</span>
+      </div>
+
+      {sidebarBody}
     </div>
   );
 
@@ -501,11 +572,13 @@ export function WorkspaceShell({
               </Button>
               <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
                 <ol className="m-0 flex list-none items-center gap-[7px] p-0 text-[14px]">
-                  <li className="min-w-0 truncate text-[var(--muted)]">{tenantName}</li>
-                  <li className="flex shrink-0 items-center gap-[7px]" aria-current="page">
-                    <ChevronRight size={16} aria-hidden="true" className="text-[var(--muted)]" />
-                    {sectionLabel}
-                  </li>
+                  <li className="min-w-0 truncate text-[var(--muted)]">{product && !onHome ? product.label : tenantName}</li>
+                  {crumb && (
+                    <li className="flex shrink-0 items-center gap-[7px] font-semibold" aria-current="page">
+                      <ChevronRight size={16} aria-hidden="true" className="text-[var(--muted)]" />
+                      {crumb}
+                    </li>
+                  )}
                 </ol>
               </nav>
               <div ref={topBarActionsRef} className="flex min-w-0 items-center gap-2 empty:hidden" />

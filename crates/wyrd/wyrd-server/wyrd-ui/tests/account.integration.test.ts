@@ -1095,9 +1095,10 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => new URL(tab1.url()).pathname).toBe(`/t/${tenantB.key}`);
     await delayControl(fixture, 'release');
     await delayControl(fixture, 'reset');
-    expect(await tab1.getByTestId('sidebar-recent').innerText()).toContain('No recent items');
     await tab1.goto(new URL(accountB, fixture.server).href);
     await expect.poll(() => tab1.locator('main').innerText()).toContain(tenantB.username);
+    // The switch lands on Home, whose sidebar has no Recent list, so check it on Account.
+    expect(await tab1.getByTestId('sidebar-recent').innerText()).toContain('No recent items');
     expect(await tab2.getByPlaceholder('Filter…').inputValue()).toBe('tab2-draft');
     expect(await tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
 

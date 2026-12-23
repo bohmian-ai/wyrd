@@ -1327,6 +1327,8 @@ impl AppState {
         config: &WyrdServerConfig,
         inputs: StartInputs,
     ) -> Result<BootedServer, ServerBootError> {
+        let protected_verifiers =
+            crate::components::protected::ProtectedVerifiers::load(&config.protected_verifiers)?;
         let StartInputs {
             dependencies,
             signing_key,
@@ -1466,6 +1468,8 @@ impl AppState {
             }
         };
         let state = Self::assembled(crate::state::AppStateInner {
+            protected_verifiers,
+            allow_requirement_writes: config.allow_requirement_writes,
             settings: ServerSettings {
                 deployment_profile: config.deployment_profile,
                 role: config.role,

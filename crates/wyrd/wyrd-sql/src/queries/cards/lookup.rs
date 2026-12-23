@@ -60,11 +60,58 @@ pub async fn lookup_cards(
     inbound: bool,
     visible: Option<&[CardPermissionScope]>,
 ) -> Result<Vec<CardLookupRow>, WyrdError> {
-    lookup_statement("", refs, uids, inbound, visible)
+    lookup_statement("", refs, uids, inbound, visible, false, None)
         .build_query_as::<CardLookupRow>()
         .fetch_all(&mut **conn.transaction())
         .await
         .map_err(registry_db_error)
+}
+
+/// Read retained Card identities for authorized historical results. Deleted
+/// Cards remain available to this internal lookup through the same visibility
+/// predicate as live Cards.
+///
+/// # Errors
+/// Returns a registry error if the lookup fails.
+pub async fn lookup_historical_cards(
+    conn: &mut TenantConn<'_>,
+    refs: &[CardRef],
+    visible: Option<&[CardPermissionScope]>,
+) -> Result<Vec<CardLookupRow>, WyrdError> {
+    lookup_statement("", refs, &[], false, visible, true, None)
+        .build_query_as::<CardLookupRow>()
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .map_err(registry_db_error)
+}
+
+/// Read requirement dependencies while bounding the total set members returned.
+///
+/// An over-budget selection returns no rows. The caller must reject incomplete
+/// selections. This keeps complete set bodies out of the client on overflow.
+///
+/// # Errors
+/// Returns a registry error if the lookup fails.
+pub async fn lookup_requirement_cards(
+    conn: &mut TenantConn<'_>,
+    refs: &[CardRef],
+    visible: Option<&[CardPermissionScope]>,
+    historical: bool,
+    max_set_members: i64,
+) -> Result<Vec<CardLookupRow>, WyrdError> {
+    lookup_statement(
+        "",
+        refs,
+        &[],
+        false,
+        visible,
+        historical,
+        Some(max_set_members),
+    )
+    .build_query_as::<CardLookupRow>()
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .map_err(registry_db_error)
 }
 
 /// The [`lookup_cards`] statement, after `prefix` (empty, or `EXPLAIN`).
@@ -74,6 +121,8 @@ fn lookup_statement(
     uids: &[CardUid],
     inbound: bool,
     visible: Option<&[CardPermissionScope]>,
+    historical: bool,
+    max_set_members: Option<i64>,
 ) -> QueryBuilder<Postgres> {
     let kinds: Vec<String> = refs
         .iter()
@@ -103,18 +152,51 @@ fn lookup_statement(
         .push("::uuid[]) AS wanted(kind, name, version, uid) ")
         .push(
             "CROSS JOIN LATERAL (SELECT card_uid FROM wyrd.cards \
-             WHERE kind = wanted.kind AND name = wanted.name AND version = wanted.version \
-             AND status NOT IN ('deleted', 'failed', 'expired') LIMIT 1) c \
-             WHERE wanted.uid IS NULL OR c.card_uid = wanted.uid \
-             UNION SELECT card_uid FROM wyrd.cards \
-             WHERE status NOT IN ('deleted', 'failed', 'expired') AND card_uid = ANY(",
+             WHERE kind = wanted.kind AND name = wanted.name AND version = wanted.version AND ",
         )
+        .push(if historical {
+            "status IN ('active', 'deprecated', 'deleted')"
+        } else {
+            "status NOT IN ('deleted', 'failed', 'expired')"
+        })
+        .push(if historical {
+            " AND (wanted.uid IS NULL OR card_uid = wanted.uid)"
+        } else {
+            ""
+        })
+        .push(if historical {
+            " ORDER BY (status = 'active') DESC, created_at DESC"
+        } else {
+            ""
+        })
+        .push(
+            " LIMIT 1) c WHERE wanted.uid IS NULL OR c.card_uid = wanted.uid \
+             UNION SELECT card_uid FROM wyrd.cards WHERE ",
+        )
+        .push(if historical {
+            "status IN ('active', 'deprecated', 'deleted')"
+        } else {
+            "status NOT IN ('deleted', 'failed', 'expired')"
+        })
+        .push(" AND card_uid = ANY(")
         .push_bind(uids)
         .push("::uuid[])) ");
     push_card_columns(&mut qb, inbound, visible);
     qb.push(" FROM hit JOIN wyrd.cards card USING (card_uid) WHERE TRUE");
     if let Some(visible) = visible {
         push_visible(&mut qb, visible);
+    }
+    if let Some(limit) = max_set_members {
+        qb.push(
+            " AND (SELECT coalesce(sum(CASE WHEN jsonb_typeof(budget.spec -> 'members') = 'array' \
+                 THEN jsonb_array_length(budget.spec -> 'members') ELSE 0 END), 0) \
+                 FROM hit JOIN wyrd.cards budget USING (card_uid) \
+                 WHERE budget.kind = 'RequirementSet'",
+        );
+        if let Some(visible) = visible {
+            push_visible_as(&mut qb, "budget.", visible);
+        }
+        qb.push(") <= ").push_bind(limit);
     }
     qb.push(" ORDER BY kind, name, version");
     qb
@@ -471,7 +553,7 @@ pub(super) mod pg_tests {
 
     use super::{
         InboundSource, RelatedQuery, RepositoryListQuery, list_repositories, lookup_cards,
-        lookup_statement, related_cards, related_statement,
+        lookup_historical_cards, lookup_statement, related_cards, related_statement,
     };
     use crate::tenant_conn::TenantConn;
 
@@ -751,6 +833,48 @@ pub(super) mod pg_tests {
             .map(|source| source.3)
             .collect();
         assert_eq!(sources, vec![agent, spy]);
+    }
+
+    /// Historical pins distinguish a tombstone from a later identity reuse.
+    #[tokio::test]
+    async fn historical_lookup_preserves_the_exact_uid() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let old = seed(
+            &fixture,
+            "Service",
+            "reused",
+            "1.0.0",
+            "deleted",
+            serde_json::json!({}),
+        )
+        .await;
+        let active = seed(
+            &fixture,
+            "Service",
+            "reused",
+            "1.0.0",
+            "active",
+            serde_json::json!({}),
+        )
+        .await;
+        let reference = |uid| CardRef {
+            uid: Some(CardUid::from_uuid(uid).expect("UID")),
+            ..card_ref(CardKind::Service, "reused", "1.0.0")
+        };
+        let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
+            .await
+            .expect("tenant");
+        let (rows, statements) = capture(lookup_historical_cards(
+            &mut conn,
+            &[reference(old), reference(active)],
+            None,
+        ))
+        .await;
+        assert_eq!(statements.len(), 1, "{statements:?}");
+        let rows = rows.expect("historical lookup");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|row| row.card.card_uid == old));
+        assert!(rows.iter().any(|row| row.card.card_uid == active));
     }
 
     /// Seed `count` active Cards of `kind` named `{prefix}-0000` onward, each
@@ -1089,12 +1213,19 @@ pub(super) mod pg_tests {
         let mut conn = TenantConn::acquire(fixture.app_pool(), fixture.data_tenant_id())
             .await
             .expect("tenant connection");
-        let (Json(plan),): (Json<Value>,) =
-            lookup_statement("EXPLAIN (FORMAT JSON) ", &refs, &uids, true, None)
-                .build_query_as()
-                .fetch_one(&mut **conn.transaction())
-                .await
-                .expect("lookup explains");
+        let (Json(plan),): (Json<Value>,) = lookup_statement(
+            "EXPLAIN (FORMAT JSON) ",
+            &refs,
+            &uids,
+            true,
+            None,
+            false,
+            None,
+        )
+        .build_query_as()
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("lookup explains");
         let nodes = nodes(&plan);
         assert!(
             !nodes

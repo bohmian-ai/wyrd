@@ -705,9 +705,13 @@ impl VerifierRunner {
         deadline: tokio::time::Instant,
         lease: &HeldLease,
     ) -> Result<RunState, Transition> {
-        let (revision, accepted) = self
+        let (revision, mut accepted) = self
             .accepted(tenant, run, system, Some(&run.authority))
             .await?;
+        // Every revision can contain rule data or downstream echoes, even
+        // before a requirement has produced a result. Preserve the marker
+        // when recovering an already accepted revision.
+        accepted.registered_requirements |= verifier.spec.has_requirement_references();
         Ok(RunState::at(
             self.state.resources.workloads().clone(),
             Arc::clone(&self.outbox),
@@ -796,22 +800,69 @@ impl VerifierRunner {
             {
                 return outcome;
             }
-            let prepared = match self
-                .prepare(tenant, run, &verifier.spec, system, telemetry)
-                .await
+            let caller = Caller::accepted(&run.authority, system);
+            let compiled = match crate::components::cards::requirements::compile_for_execution(
+                &self.state,
+                &caller,
+                &verifier.spec,
+            )
+            .await
             {
+                Ok(compiled) => compiled,
+                Err(error) if error.status() >= 500 => {
+                    return EngineOutcome::Deferred(failure(
+                        VERIFIER_UNAVAILABLE,
+                        "the selected requirements cannot be read now",
+                    ));
+                }
+                Err(_) => {
+                    return EngineOutcome::Terminal(
+                        TerminalStatus::Errored,
+                        failure(
+                            VERIFIER_UNAVAILABLE,
+                            "the selected requirements are unavailable",
+                        ),
+                    );
+                }
+            };
+            let spec = compiled
+                .as_ref()
+                .map_or_else(|| Arc::clone(&verifier.spec), |c| Arc::new(c.spec.clone()));
+            let prepared = match self.prepare(tenant, run, &spec, system, telemetry).await {
                 Ok(mut prepared) => self
-                    .deferred(tenant, run, &verifier.spec, system, state, &mut prepared.1)
+                    .deferred(tenant, run, &spec, system, state, &mut prepared.1)
                     .await
                     .map(|()| prepared),
                 Err(outcome) => Err(outcome),
             };
             match prepared {
                 Ok(prepared) => {
-                    self.dispatch(
-                        tenant, run, verifier, system, state, telemetry, &work, prepared,
-                    )
-                    .await
+                    let routes = prepared.2.clone();
+                    let mut outcome = self
+                        .dispatch(
+                            tenant, run, verifier, &spec, system, state, telemetry, &work, prepared,
+                        )
+                        .await;
+                    if let EngineOutcome::Completed(retained) = &mut outcome
+                        && crate::components::cards::requirements::attach_lineage(
+                            &mut retained.value,
+                            compiled.as_ref(),
+                            &verifier.verifier,
+                            Some(&verifier.subject),
+                            run.lease.execution_id,
+                            &routes,
+                        )
+                        .is_err()
+                    {
+                        return EngineOutcome::Terminal(
+                            TerminalStatus::Errored,
+                            failure(
+                                VERIFIER_UNAVAILABLE,
+                                "the requirement lineage cannot be recorded",
+                            ),
+                        );
+                    }
+                    outcome
                 }
                 Err(outcome) => outcome,
             }
@@ -989,6 +1040,7 @@ impl VerifierRunner {
         tenant: DataTenantId,
         run: &ClaimedExecution,
         verifier: &Target,
+        spec: &Arc<VerifierSpec>,
         system: PrincipalId,
         state: &Arc<RunState>,
         telemetry: &ExecutionTelemetry,
@@ -1005,6 +1057,7 @@ impl VerifierRunner {
             self.blocks.engine(
                 &self.state,
                 Execution {
+                    suppress_gateway_payload: verifier.spec.has_requirement_references(),
                     caller: &caller,
                     verifier: &verifier_scope,
                     routes: &routes,
@@ -1045,7 +1098,7 @@ impl VerifierRunner {
             .with_approvals(decisions)
             .with_host_work(work.clone());
         match engine
-            .run(Arc::clone(&verifier.spec), evidence, state.deadline())
+            .run(Arc::clone(spec), evidence, state.deadline())
             .await
         {
             Ok(outcome) => EngineOutcome::Completed(outcome),

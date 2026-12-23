@@ -16,11 +16,15 @@ use wyrd_loader::{
     load_with_repository as load_tree,
 };
 use wyrd_semver::VersionBlock;
+use wyrd_spec::card::requirement::RequirementSelection;
 use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::WyrdError;
+use wyrd_spec::ids::ExecutionId;
+use wyrd_spec::protected::{ProtectedExecutionRequest, ProtectedVerifierSelection};
 use wyrd_spec::query::MetadataQuery;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{CardLifecycleStatus, ListCardsRequest, ListCardsResponse};
+use wyrd_spec::verification::execution::RequirementHistoryRequest;
 
 use crate::error::WyrdCliError;
 
@@ -49,6 +53,147 @@ pub struct ConnectionArgs {
     /// Wyrd HTTP server base URL.
     #[arg(long, value_name = "URL", env = "WYRD_SERVER_URL")]
     pub server: Option<String>,
+}
+
+/// Arguments for `wyrd resolve-requirements`.
+#[derive(Debug, Args)]
+pub struct ResolveRequirementsArgs {
+    /// YAML or JSON file containing exact requirement selections.
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+    /// Wyrd server and credential options.
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+}
+
+/// Arguments for a JSON or YAML request sent to a Card operation.
+#[derive(Debug, Args)]
+pub struct CardRequestArgs {
+    /// Request document.
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+    /// Wyrd server and credential options.
+    #[command(flatten)]
+    pub connection: ConnectionArgs,
+}
+
+/// Protected Verifier operations.
+#[derive(Debug, Subcommand)]
+pub enum ProtectedCommand {
+    /// Publish an operator configured Verifier from a selection document.
+    Publish(CardRequestArgs),
+    /// Revoke a published Verifier from a selection document.
+    Revoke(CardRequestArgs),
+    /// Inspect a private Verifier with operator authorization.
+    Inspect(CardRequestArgs),
+    /// Execute a published Verifier from an evidence request document.
+    Execute(CardRequestArgs),
+    /// Read an approved execution projection.
+    Result {
+        /// Public execution ID.
+        execution_id: ExecutionId,
+        /// Wyrd server and credential options.
+        #[command(flatten)]
+        connection: ConnectionArgs,
+    },
+}
+
+/// Read a typed request document before connecting to the server.
+fn read_request<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, WyrdCliError> {
+    let input = std::fs::read_to_string(path).map_err(|source| WyrdCliError::Io { source })?;
+    serde_yaml::from_str(&input).map_err(|error| {
+        invalid_argument("request", &path.display().to_string(), &error.to_string())
+    })
+}
+
+/// Query the server for executed requirement invocations.
+///
+/// # Errors
+/// Returns request parsing, connection, or server errors.
+pub async fn dispatch_requirement_history(args: CardRequestArgs) -> Result<ExitCode, WyrdCliError> {
+    let request: RequirementHistoryRequest = read_request(&args.path)?;
+    let cards = build_cards(args.connection.server.as_deref()).await?;
+    let page = cards
+        .requirement_history(&request)
+        .await
+        .map_err(|source| WyrdCliError::Server { source })?;
+    print_json(&page)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Run a protected operation through the shared client.
+///
+/// # Errors
+/// Returns request parsing, connection, or server errors.
+pub async fn dispatch_protected(command: ProtectedCommand) -> Result<ExitCode, WyrdCliError> {
+    let publish = matches!(&command, ProtectedCommand::Publish(_));
+    match command {
+        ProtectedCommand::Publish(args) | ProtectedCommand::Revoke(args) => {
+            let request: ProtectedVerifierSelection = read_request(&args.path)?;
+            let cards = build_cards(args.connection.server.as_deref()).await?;
+            let result = if publish {
+                cards.publish_protected(&request.verifier).await
+            } else {
+                cards.revoke_protected(&request.verifier).await
+            };
+            result.map_err(|source| WyrdCliError::Server { source })?;
+        }
+        ProtectedCommand::Inspect(args) => {
+            let request: ProtectedVerifierSelection = read_request(&args.path)?;
+            let cards = build_cards(args.connection.server.as_deref()).await?;
+            let result = cards
+                .inspect_protected(&request.verifier)
+                .await
+                .map_err(|source| WyrdCliError::Server { source })?;
+            print_json(&result)?;
+        }
+        ProtectedCommand::Execute(args) => {
+            let request: ProtectedExecutionRequest = read_request(&args.path)?;
+            let cards = build_cards(args.connection.server.as_deref()).await?;
+            let result = cards
+                .execute_protected(&request)
+                .await
+                .map_err(|source| WyrdCliError::Server { source })?;
+            print_json(&result)?;
+        }
+        ProtectedCommand::Result {
+            execution_id,
+            connection,
+        } => {
+            let cards = build_cards(connection.server.as_deref()).await?;
+            let result = cards
+                .protected_result(execution_id)
+                .await
+                .map_err(|source| WyrdCliError::Server { source })?;
+            print_json(&result)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Resolve a selection on the server and print its manifest as JSON.
+///
+/// # Errors
+/// Returns an IO, selection parsing, connection, or server error.
+pub async fn dispatch_resolve_requirements(
+    args: ResolveRequirementsArgs,
+) -> Result<ExitCode, WyrdCliError> {
+    let input =
+        std::fs::read_to_string(&args.path).map_err(|source| WyrdCliError::Io { source })?;
+    let selection: RequirementSelection = serde_yaml::from_str(&input).map_err(|error| {
+        invalid_argument(
+            "selection",
+            &args.path.display().to_string(),
+            &error.to_string(),
+        )
+    })?;
+    let cards = build_cards(args.connection.server.as_deref()).await?;
+    let manifest = cards
+        .resolve_requirements(&selection)
+        .await
+        .map_err(|source| WyrdCliError::Server { source })?;
+    print_json(&manifest)?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Selector fields shared by get, pull, and delete.
@@ -496,9 +641,7 @@ pub fn declare_check(path: impl AsRef<Path>) -> Result<CheckReport, WyrdError> {
 /// Returns `WyrdCliError::CardLoad` when loading or local declaration-input
 /// construction fails.
 fn check_tree(path: &Path, repository: Option<&str>) -> Result<CheckReport, WyrdCliError> {
-    let tree = load_tree(path, repository).map_err(WyrdCliError::CardLoad)?;
-    let diagnostics = tree.diagnostics.clone();
-    let input = build_declaration_input(tree).map_err(WyrdCliError::CardLoad)?;
+    let (input, diagnostics) = load_declaration(path, repository)?;
     let mut deferred = Vec::new();
     if input.repository.is_some() {
         deferred.push("repository_identity");
@@ -514,6 +657,23 @@ fn check_tree(path: &Path, repository: Option<&str>) -> Result<CheckReport, Wyrd
         diagnostics,
         deferred,
     })
+}
+
+/// Load either a pulled root or an authored tree before resolving credentials.
+fn load_declaration(
+    path: &Path,
+    repository: Option<&str>,
+) -> Result<(DeclarationInput, Vec<Diagnostic>), WyrdCliError> {
+    if repository.is_none()
+        && let Some(input) = wyrd_client::cards::load_pulled_bundle(path)
+            .map_err(|source| WyrdCliError::Server { source })?
+    {
+        return Ok((input, Vec::new()));
+    }
+    let tree = load_tree(path, repository).map_err(WyrdCliError::CardLoad)?;
+    let diagnostics = tree.diagnostics.clone();
+    let input = build_declaration_input(tree).map_err(WyrdCliError::CardLoad)?;
+    Ok((input, diagnostics))
 }
 
 /// Render `wyrd declare --check` over [`check_tree`].
@@ -593,8 +753,7 @@ async fn declare_tree(
     repository: Option<&str>,
     connect: impl FnOnce() -> Result<WyrdClient, WyrdCliError>,
 ) -> Result<DeclarationReceipt, WyrdCliError> {
-    let tree = load_tree(path, repository).map_err(WyrdCliError::CardLoad)?;
-    let input = build_declaration_input(tree).map_err(WyrdCliError::CardLoad)?;
+    let (input, _) = load_declaration(path, repository)?;
     Cards::connect_with(&connect()?)
         .await?
         .declare(&input)

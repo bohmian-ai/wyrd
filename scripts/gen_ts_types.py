@@ -42,6 +42,8 @@ SUPPORTED_KINDS = [
     "Trigger",
     "Operator",
     "Repository",
+    "Requirement",
+    "RequirementSet",
 ]
 
 # Bundle roots, by Rust type name, whose wire contracts the SDK exposes. Each
@@ -57,6 +59,15 @@ WIRE_ROOTS = [
     "CardInventoryResponse",
     "CardLookupRequest",
     "CardLookupResponse",
+    "GetCardResponse",
+    "RequirementSelection",
+    "RequirementManifest",
+    "RequirementHistoryRequest",
+    "RequirementHistoryPage",
+    "ProtectedVerifierSelection",
+    "ProtectedExecutionRequest",
+    "ProtectedExecutionReceipt",
+    "ProtectedExecutionResult",
     "RelatedCardsRequest",
     "RelatedCardsResponse",
     "ListRepositoriesRequest",
@@ -221,6 +232,10 @@ REQUEST_ROOTS = {
     "BifrostQueryRequest",
     "CardFilePreviewRequest",
     "CardLookupRequest",
+    "RequirementSelection",
+    "RequirementHistoryRequest",
+    "ProtectedVerifierSelection",
+    "ProtectedExecutionRequest",
     "CreateOperatorConnectionRequest",
     "CreateServicePrincipalRequest",
     "CredentialListQuery",
@@ -493,13 +508,32 @@ class Lowering:
         if variants:
             shared = schema if "properties" in schema else None
             members = []
+            # Requirements select exactly one source, including for values
+            # passed through variables. Keep existing union shapes unchanged
+            # so consumers can continue narrowing them with `in`.
+            exclusive = (
+                owner == "Requirement"
+                and shared is None
+                and all(self.is_object(v) and v.get("additionalProperties") is False for v in variants)
+                and all(self.tag(v) is None for v in variants)
+            )
+            variant_keys = set().union(*(set(v.get("properties", {})) for v in variants)) if exclusive else set()
             for index, variant in enumerate(variants, start=1):
                 if shared is not None or self.is_object(variant):
                     keys = list(variant.get("properties", {}))
                     label = self.tag(variant) or (
                         keys[0] if len(keys) == 1 else f"Variant{index}"
                     )
-                    members.append(self.hoist(owner + pascal(label), variant, shared))
+                    member = self.hoist(owner + pascal(label), variant, shared)
+                    if exclusive:
+                        node = self.nodes[member[1]]
+                        absent = variant_keys - set(variant.get("properties", {}))
+                        self.nodes[member[1]] = (
+                            node[0],
+                            sorted(node[1] + [(key, ("prim", "never"), False, None) for key in absent]),
+                            node[2],
+                        )
+                    members.append(member)
                 else:
                     members.append(self.expr(f"{owner}Variant{index}", variant))
             return ("union", members)
@@ -508,6 +542,12 @@ class Lowering:
         if "enum" in schema:
             return ("union", [("lit", value) for value in schema["enum"]])
         kinds = schema.get("type")
+        if (
+            kinds == "integer"
+            and "minimum" in schema
+            and schema["minimum"] == schema.get("maximum")
+        ):
+            return ("lit", schema["minimum"])
         if isinstance(kinds, list):
             return (
                 "union",
@@ -555,6 +595,7 @@ class TypeScript:
         "number": "number",
         "boolean": "boolean",
         "null": "null",
+        "never": "never",
         "any": "JsonValue",
     }
 

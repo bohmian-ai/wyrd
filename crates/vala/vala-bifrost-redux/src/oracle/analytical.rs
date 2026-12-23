@@ -489,6 +489,8 @@ impl WorkerSessionBuilder for AnalyticalSessionBuilder {
         &self,
         ctx: WorkerQueryContext,
     ) -> Result<SessionState, DataFusionError> {
+        use datafusion::logical_expr::registry::FunctionRegistry as _;
+
         let key = AnalyticalGraphKey::from_headers(&ctx.headers).map_err(|error| {
             DataFusionError::Execution(format!(
                 "Oracle analytical stage carries no graph identity: {error}"
@@ -548,9 +550,11 @@ impl WorkerSessionBuilder for AnalyticalSessionBuilder {
         ));
         config.set_extension(Arc::clone(&self.detached_local_worker));
         builder = builder.with_config(config);
-        Ok(builder
+        let mut state = builder
             .with_runtime_env(Arc::clone(graph.runtime()))
-            .build())
+            .build();
+        state.register_udf(super::registered_output::udf())?;
+        Ok(state)
     }
 }
 
@@ -6992,6 +6996,7 @@ impl AnalyticalExecutionHandle {
         // an extra entry shifts every position past it and the follower
         // refuses the plan with "Can't find required codec in codec list".
         let state = datafusion::execution::session_state::SessionStateBuilder::new()
+            .with_scalar_functions(vec![super::registered_output::udf()])
             .with_default_features()
             .with_config(config)
             .with_runtime_env(Arc::clone(runtime.runtime()))

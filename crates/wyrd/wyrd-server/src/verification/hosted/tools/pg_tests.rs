@@ -1421,6 +1421,7 @@ fn with_judge<T>(
         let engine = blocks.engine(
             &state,
             Execution {
+                suppress_gateway_payload: false,
                 caller: &caller,
                 verifier: &scope,
                 routes: &BTreeMap::new(),

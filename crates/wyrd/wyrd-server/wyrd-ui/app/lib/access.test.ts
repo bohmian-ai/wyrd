@@ -1,5 +1,10 @@
 import { expect, test } from 'vitest';
-import { accessRequest, operationName, requestable, scopeLabel } from './access';
+import { accessRequest, CARD_KINDS, OPERATION_NAMES, operationName, requestable, scopeLabel } from './access';
+
+test('requirement kinds can be selected for scoped grants', () => {
+  expect(CARD_KINDS).toContain('Requirement');
+  expect(CARD_KINDS).toContain('RequirementSet');
+});
 
 test('a copied access request holds the account, tenant, action and supplied link, and nothing else', () => {
   expect(accessRequest({ identity: 'alice', tenant: 'acme', action: 'Read this Repository', target: 'https://wyrd.example/t/acme/repositories/ledger?version=1.0.0' })).toBe(
@@ -24,6 +29,7 @@ test('a family scope says it covers future versions and an exact version names i
 
 test('an operation reads resource:action and the tenant-wide bundle reads *', () => {
   expect(operationName({ resource: 'cards', action: 'read' })).toBe('cards:read');
+  expect(OPERATION_NAMES).toContain('protected_results:read');
   expect(operationName({ resource: 'wildcard', action: 'wildcard' })).toBe('*');
 });
 

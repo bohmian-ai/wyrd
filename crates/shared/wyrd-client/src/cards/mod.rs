@@ -18,10 +18,17 @@ pub use handle::{CardSelector, Cards, Declarable};
 pub use progress::{DeclarationPhase, DeclarationProgressEvent, DeclarationProgressSink};
 pub use pull::{
     BundleArtifactManifest, BundleCardManifest, BundleManifest, BundleMode, CardGraphPuller,
-    PullSummary,
+    PullSummary, pulled_input as load_pulled_bundle,
 };
 pub use wyrd_spec::card::artifact::ArtifactSpec;
+pub use wyrd_spec::card::requirement::{
+    RequirementManifest, RequirementSelection, ResolvedRequirement,
+};
 pub use wyrd_spec::envelope::{CardKind, Metadata};
+pub use wyrd_spec::protected::{
+    ProtectedExecutionReceipt, ProtectedExecutionRequest, ProtectedExecutionResult,
+    ProtectedRequirementResult, ProtectedVerifierSelection,
+};
 pub use wyrd_spec::reference::CardRef;
 pub use wyrd_spec::registry::{
     ArtifactInventoryResponse, CardInventoryResponse, CardKindCount, CardLookupItem,
@@ -29,6 +36,10 @@ pub use wyrd_spec::registry::{
     ListCardsResponse, ListRepositoriesRequest, ListRepositoriesResponse, RelatedCardsRequest,
     RelatedCardsResponse, RelatedDirection, RepositoryEntry, RepositoryReadiness, RepositoryShow,
     StoredArtifactEntry,
+};
+pub use wyrd_spec::verification::execution::{
+    RequirementHistoryEntry, RequirementHistoryPage, RequirementHistoryPosition,
+    RequirementHistoryRequest,
 };
 
 /// Public surface shape of the `cards` module.

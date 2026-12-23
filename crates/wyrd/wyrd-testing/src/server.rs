@@ -471,6 +471,10 @@ enum Mode {
     reason = "each flag is one independent builder opt-in"
 )]
 pub struct WyrdTestServerBuilder {
+    /// Enable requirement registration for this fixture.
+    allow_requirement_writes: bool,
+    /// Operator bindings installed on this server for protected execution journeys.
+    protected_verifiers: Vec<wyrd_server::config::ProtectedVerifierConfig>,
     storage_settings: Option<StorageSettings>,
     /// Prebuilt storage handle to share instead of constructing one from
     /// `storage_settings`.
@@ -681,6 +685,8 @@ impl Default for WyrdTestServerBuilder {
     /// A builder with every test hook off.
     fn default() -> Self {
         Self {
+            allow_requirement_writes: false,
+            protected_verifiers: Vec::new(),
             storage_settings: None,
             storage_handle: None,
             access_ttl: None,
@@ -4124,7 +4130,16 @@ impl WyrdTestServer {
         };
         let mut conn = self.tenant_conn().await?;
         grant_role(&mut conn, id, table, role).await?;
-        conn.commit().await.map_err(sql)
+        let revision = wyrd_sql::queries::auth::current_authorization_revision(&mut conn)
+            .await
+            .map_err(sql)?;
+        conn.commit().await.map_err(sql)?;
+        self.inner
+            .state
+            .auth
+            .authority
+            .observe(self.data_tenant_id(), revision);
+        Ok(())
     }
 
     /// Bind a role to a bootstrapped principal at `scope`, advancing the
@@ -4144,7 +4159,16 @@ impl WyrdTestServer {
         };
         let mut conn = self.tenant_conn().await?;
         bind_role(&mut conn, id, table, role, scope).await?;
-        conn.commit().await.map_err(sql)
+        let revision = wyrd_sql::queries::auth::current_authorization_revision(&mut conn)
+            .await
+            .map_err(sql)?;
+        conn.commit().await.map_err(sql)?;
+        self.inner
+            .state
+            .auth
+            .authority
+            .observe(self.data_tenant_id(), revision);
+        Ok(())
     }
 
     /// Revoke a role, and every part role it was seeded as, from a
@@ -4175,10 +4199,16 @@ impl WyrdTestServer {
                     .map_err(sql)?;
             }
         }
-        advance_authorization_revision(&mut conn)
+        let revision = advance_authorization_revision(&mut conn)
             .await
             .map_err(sql)?;
-        conn.commit().await.map_err(sql)
+        conn.commit().await.map_err(sql)?;
+        self.inner
+            .state
+            .auth
+            .authority
+            .observe(self.data_tenant_id(), revision);
+        Ok(())
     }
 
     /// Exchange an API key through the real `/auth/token` route.
@@ -4980,6 +5010,22 @@ impl Drop for WyrdTestServer {
 }
 
 impl WyrdTestServerBuilder {
+    /// Enable registration of Requirement Cards in this test deployment.
+    #[must_use]
+    pub fn with_requirement_writes(mut self) -> Self {
+        self.allow_requirement_writes = true;
+        self
+    }
+
+    /// Configure isolated operator bindings on a test server or replica.
+    #[must_use]
+    pub fn with_protected_verifiers(
+        mut self,
+        configs: Vec<wyrd_server::config::ProtectedVerifierConfig>,
+    ) -> Self {
+        self.protected_verifiers = configs;
+        self
+    }
     /// Selects an explicit role heartbeat cadence for this test server only.
     #[must_use]
     pub fn with_role_timing_for_test(mut self, timing: RoleTiming) -> Self {
@@ -5986,6 +6032,8 @@ impl WyrdTestServerBuilder {
             bifrost: bifrost_config,
             ..WyrdServerConfig::default()
         };
+        config.protected_verifiers = self.protected_verifiers;
+        config.allow_requirement_writes = self.allow_requirement_writes;
         config.forge = ForgeRuntimeConfig {
             maintenance_interval_secs: Some(self.forge_interval.as_secs()),
             ..ForgeRuntimeConfig::default()

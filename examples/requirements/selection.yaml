@@ -1,0 +1,5 @@
+requirement_sets:
+  - {kind: RequirementSet, name: core-answers, version: 1.0.0}
+  - {kind: RequirementSet, name: reviewed-answers, version: 1.0.0}
+requirements:
+  - {kind: Requirement, name: answer-is-one, version: 1.0.0}

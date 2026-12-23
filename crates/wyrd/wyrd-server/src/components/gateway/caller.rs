@@ -58,6 +58,8 @@ pub(crate) struct ServerWyrdGatewayCaller {
     lane: Option<(&'static str, Arc<Semaphore>)>,
     /// The execution's record of model-call time.
     envelopes: Envelopes,
+    /// Referenced rules must not enter tenant readable gateway payload capture.
+    suppress_payload: bool,
 }
 
 impl ServerWyrdGatewayCaller {
@@ -70,6 +72,7 @@ impl ServerWyrdGatewayCaller {
             subject: None,
             lane: None,
             envelopes: Envelopes::default(),
+            suppress_payload: false,
         }
     }
 
@@ -77,6 +80,12 @@ impl ServerWyrdGatewayCaller {
     /// originating execution's record, while benchmarking.
     pub(crate) fn timed(mut self, envelopes: Envelopes) -> Self {
         self.envelopes = envelopes;
+        self
+    }
+
+    /// Suppress content capture for model calls containing referenced rules.
+    pub(crate) fn without_payload(mut self) -> Self {
+        self.suppress_payload = true;
         self
     }
 
@@ -199,6 +208,11 @@ impl WyrdGatewayCaller for ServerWyrdGatewayCaller {
         // An Agent model call is verification work of its tenant.
         let invocation = GatewayInvocation::new(&self.state)
             .nested(wyrd_runtime::resources::Workload::Verification);
+        let invocation = if self.suppress_payload {
+            invocation.without_payload()
+        } else {
+            invocation
+        };
         let invocation = match deadline {
             Some(deadline) => invocation.bounded(deadline),
             None => invocation,

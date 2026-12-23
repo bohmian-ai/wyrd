@@ -2380,6 +2380,10 @@ pub(crate) fn bind_object_inventory(
 
 /// The complete owners [`AppState`] shares.
 pub struct AppStateInner {
+    /// Operator bindings to isolated Verifier deployments; empty by default.
+    pub protected_verifiers: crate::components::protected::ProtectedVerifiers,
+    /// Deployment gate for introducing requirement Cards into the registry.
+    pub allow_requirement_writes: bool,
     /// Values the server runs under: profile, role, and HTTP limits.
     pub settings: ServerSettings,
     /// Composed production Postgres handle. Single DB access path for all routes.

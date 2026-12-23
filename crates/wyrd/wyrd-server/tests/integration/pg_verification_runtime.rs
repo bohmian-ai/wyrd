@@ -713,6 +713,7 @@ fn drift_outcome(
         verdict,
         requirements: vec![ExecutedRequirement {
             result: RequirementResult {
+                lineage: None,
                 id: drift_requirement(),
                 step: None,
                 item_index: None,
@@ -3587,12 +3588,11 @@ impl Harness {
     fn scheduler(&self) -> VerificationScheduler {
         let state = self.server.state();
         VerificationScheduler::new(
-            state.postgres.wyrd().clone(),
+            state.clone(),
             self.server.operator_pool(),
             VerifierExecutionQueue::default(),
             BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
             DriftEngine::new(state.clone(), Duration::from_secs(30)),
-            Arc::clone(&state.tenant_policies),
             Duration::from_secs(1),
         )
     }
@@ -7321,12 +7321,11 @@ async fn accepted_origins_run_without_local_notification() {
 
     let submitted = enqueue(producer, &jwt, (&assertion, &subject)).await;
     let scheduler = VerificationScheduler::new(
-        state.postgres.wyrd().clone(),
+        state.clone(),
         producer.operator_pool(),
         VerifierExecutionQueue::default(),
         BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
         DriftEngine::new(state.clone(), Duration::from_secs(30)),
-        Arc::clone(&state.tenant_policies),
         Duration::from_secs(1),
     )
     .with_groups(
@@ -7380,4 +7379,159 @@ async fn accepted_origins_run_without_local_notification() {
         "the polling pod ran each once"
     );
     runtime.stop().await;
+}
+
+/// A lost Scribe acknowledgement must replay the same result without duplicating
+/// its independently indexed requirement occurrences.
+///
+/// # Panics
+/// Panics if the native run, delivery replay, or lineage assertion fails.
+#[tokio::test]
+async fn requirement_lineage_survives_lost_ack() {
+    let server = WyrdTestServer::builder()
+        .with_requirement_writes()
+        .start_bound()
+        .await
+        .expect("bound server starts");
+    let seed = server.verification_fixture().await.expect("fixture");
+    let rule_uid = seed
+        .declare(
+            "Requirement",
+            "delivery-rule",
+            &serde_json::json!({"statement":"An answer exists."}),
+        )
+        .await
+        .expect("rule");
+    let rule = serde_json::json!({
+        "kind":"Requirement", "name":"delivery-rule", "version":"1.0.0", "uid":rule_uid
+    });
+    let set_uid = seed
+        .declare(
+            "RequirementSet",
+            "delivery-set",
+            &serde_json::json!({"members":[rule]}),
+        )
+        .await
+        .expect("set");
+    let wyrd_testing::Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("delivery-author", &["editor"])
+        .await
+        .expect("author")
+    else {
+        panic!("expected user");
+    };
+    let declaration = serde_json::json!({"submissions":[{
+        "apiVersion":"wyrd/v1", "kind":"Verifier",
+        "metadata":{"name":"delivery-verifier", "version":"1.0.0"},
+        "spec":{
+                "inputs":{"answer":{"type":"json"}},
+                "requirement_bindings":{
+                    "requirement_sets":[{"kind":"RequirementSet","name":"delivery-set","version":"1.0.0","uid":set_uid}],
+                    "requirements":[rule],
+                    "checks":[{"id":"check","requirement":rule,
+                        "check":{"kind":"assert","path":"inputs.answer","operator":"is_not_null"}}]
+                }
+        }
+    }]});
+    let response = server
+        .oneshot_authenticated(
+            &jwt,
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/cards")
+                .header("content-type", "application/json")
+                .header("idempotency-key", "delivery-verifier")
+                .body(axum::body::Body::from(declaration.to_string()))
+                .expect("request"),
+        )
+        .await
+        .expect("declaration response");
+    let declaration_status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4 << 20)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("declaration");
+    assert!(declaration_status.is_success(), "{body}");
+    let verifier: CardUid =
+        serde_json::from_value(body["outcomes"][0]["card_ref"]["uid"].clone()).expect("UID");
+    let (subject, _) = seed.service("delivery-subject").await.expect("subject");
+    let assertion = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("assertion pool");
+    let fault = PublicationFault::default();
+    fault.lose_ack_next(RESULTS);
+    let runtime = RunningRuntime::spawn(
+        VerificationRuntime::builder(server.state())
+            .limits(Harness::limits())
+            .publication_fault(fault.clone())
+            .build()
+            .expect("runtime composes"),
+    );
+    let response = server
+        .oneshot_authenticated(
+            &jwt,
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/verification/enqueue")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({
+                        "verifier_card_uid":verifier, "card_uid":subject,
+                        "inputs":{"answer":{"kind":"json", "value":1}}
+                    })
+                    .to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("enqueue response");
+    let status_code = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 4 << 20)
+        .await
+        .expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("enqueue");
+    assert!(status_code.is_success(), "{body}");
+    let run: ExecutionId =
+        serde_json::from_value(body["execution_id"].clone()).expect("execution ID");
+    let row = wait_execution_in(&seed, run, status("completed")).await;
+    assert_eq!(row.attempts, 1);
+    assert!(row.result_id.is_some());
+    let summaries = sent_to(&fault, RESULTS).await;
+    assert_eq!(summaries.len(), 2);
+    assert_eq!(summaries[0], summaries[1], "identical result replay");
+    let outputs = sent_to(&fault, OUTPUTS).await;
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0], outputs[1], "identical output replay");
+    runtime.stop().await;
+    server.flush_bifrost().await.expect("flush results");
+    let entries: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT entry FROM wyrd.requirement_history WHERE data_tenant_id = $1 AND execution_id = $2",
+    )
+    .bind(seed.tenant().as_uuid())
+    .bind(run.as_uuid())
+    .fetch_all(&assertion)
+    .await
+    .expect("indexed occurrences");
+    assert_eq!(entries.len(), 1, "replay indexes one occurrence");
+    let entry = &entries[0];
+    assert_eq!(entry["id"], "check");
+    assert_eq!(entry["lineage"]["rule"]["uid"], serde_json::json!(rule_uid));
+    assert_eq!(
+        entry["lineage"]["set_refs"][0]["uid"],
+        serde_json::json!(set_uid)
+    );
+    assert_eq!(entry["lineage"]["direct"], true);
+    let harness = Harness {
+        server,
+        seed,
+        subject,
+        verifier,
+        assertion,
+        fault,
+    };
+    let rows = harness.durable_rows().await;
+    assert_eq!(rows.get(RESULTS), Some(&1));
+    assert_eq!(rows.get(OUTPUTS), Some(&1));
+    harness.server.shutdown().await.expect("server shuts down");
 }

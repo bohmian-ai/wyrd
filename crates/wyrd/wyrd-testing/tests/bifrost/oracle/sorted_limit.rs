@@ -501,6 +501,7 @@ impl SeedWriter<'_> {
             verdict: VerificationVerdict::Passed,
             requirements: vec![ExecutedRequirement {
                 result: RequirementResult {
+                    lineage: None,
                     id: TaskId::new("review")?,
                     step: None,
                     item_index: None,

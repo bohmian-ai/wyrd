@@ -3681,6 +3681,7 @@ async fn concurrent_settlements_release_their_hosted_dependent() {
             .engine(
                 leased.server.state(),
                 Execution {
+                    suppress_gateway_payload: false,
                     caller: &caller,
                     verifier: &verifier,
                     routes: &routes,

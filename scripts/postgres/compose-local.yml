@@ -1,0 +1,11 @@
+# Local serial integration tests on a 24 GiB workstation.
+services:
+  postgres:
+    extends:
+      file: ../../docker-compose.yml
+      service: postgres
+    command: [postgres, -c, "max_connections=80", -c, "shared_buffers=128MB"]
+  mailpit:
+    extends:
+      file: ../../docker-compose.yml
+      service: mailpit

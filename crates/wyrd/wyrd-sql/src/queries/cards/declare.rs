@@ -1,6 +1,8 @@
 //! Composite card-declaration persistence primitives.
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
 use sqlx::QueryBuilder;
@@ -504,20 +506,30 @@ pub async fn select_card_uids_by_ref_batch(
         .fetch_all(&mut **conn.transaction())
         .await
         .map_err(registry_db_error)?;
+    let by_identity: HashMap<_, _> = refs
+        .iter()
+        // Preserve the first authored reference when identities repeat.
+        .rev()
+        .map(|reference| {
+            (
+                (
+                    reference.kind.wire_name(),
+                    reference.name.as_str(),
+                    reference.version.as_str(),
+                ),
+                reference,
+            )
+        })
+        .collect();
     rows.into_iter()
         .filter_map(|(kind, name, version, uid)| {
             uid.map(|uid| {
-                let card_ref = refs
-                    .iter()
-                    .find(|item| {
-                        item.kind.wire_name() == kind
-                            && item.name.as_str() == name
-                            && item.version.as_str() == version
-                    })
-                    .cloned()
+                let card_ref = by_identity
+                    .get(&(kind.as_str(), name.as_str(), version.as_str()))
+                    .copied()
                     .ok_or_else(|| WyrdError::registry_unavailable("card registry unavailable"))?;
                 let card_uid = CardUid::from_uuid(uid).map_err(WyrdError::from_card_uid_error)?;
-                Ok((card_ref, card_uid))
+                Ok((card_ref.clone(), card_uid))
             })
         })
         .collect()

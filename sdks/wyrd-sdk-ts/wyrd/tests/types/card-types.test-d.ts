@@ -5,6 +5,7 @@ import type {
   AgentCard,
   CardKind,
   CardRef,
+  Cards,
   CardDeclarationOutcome,
   CardSummary,
   CardTypes,
@@ -19,6 +20,22 @@ import type {
   VerificationResult,
   WyrdState,
 } from "wyrd-ai";
+
+// The manifest is versioned and protected execution returns a separate receipt.
+expectTypeOf<CardTypes.RequirementManifest["schema_version"]>().toEqualTypeOf<1>();
+expectTypeOf<CardTypes.ProtectedExecutionReceipt["execution_id"]>().toEqualTypeOf<string>();
+expectTypeOf<CardTypes.ResolvedRequirement["set_refs"]>().toEqualTypeOf<readonly CardRef[]>();
+type RequirementBase = { id: CardTypes.TaskId; check: CardTypes.Check };
+expectTypeOf<RequirementBase & { statement: string }>().toExtend<CardTypes.Requirement>();
+expectTypeOf<RequirementBase & { requirement: CardTypes.Ref }>().toExtend<CardTypes.Requirement>();
+expectTypeOf<RequirementBase>().not.toExtend<CardTypes.Requirement>();
+expectTypeOf<
+  RequirementBase & { statement: string; requirement: CardTypes.Ref }
+>().not.toExtend<CardTypes.Requirement>();
+expectTypeOf<RequirementBase & { requirement: null }>().not.toExtend<CardTypes.Requirement>();
+declare const cards: Cards;
+expectTypeOf(cards.resolveRequirements({})).toEqualTypeOf<Promise<CardTypes.RequirementManifest>>();
+expectTypeOf(cards.protectedResult("id")).toEqualTypeOf<Promise<CardTypes.ProtectedExecutionResult>>();
 
 // Narrowing a declared envelope by `kind` reaches the Verifier's typed baseline state.
 expectTypeOf<

@@ -160,6 +160,7 @@ pub(super) fn operations() -> &'static Catalog<Operation> {
         let all = read(bifrost::descriptors())
             .chain(read(principals::descriptors_unscoped()))
             .chain(read(cards::descriptors()))
+            .chain(read(cards::protected_read_descriptors()))
             .chain(read(verification::descriptors_unscoped()))
             .chain(read(experiments::descriptors_unscoped()))
             .chain(read(operators::descriptors_unscoped()))
@@ -167,6 +168,11 @@ pub(super) fn operations() -> &'static Catalog<Operation> {
             .chain(read(super::analytics::descriptors()))
             .chain(read(super::usage::descriptors()))
             .chain(read(vec![guide::descriptor()]))
+            .chain(write(
+                cards::protected_write_descriptors(),
+                cards::may_change_protected,
+                &[&["cards:write"], &["verifier:run"]],
+            ))
             .chain(write(
                 principals::write_descriptors(),
                 principals::may_administer,

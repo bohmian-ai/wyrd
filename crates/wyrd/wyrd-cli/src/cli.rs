@@ -5,7 +5,8 @@ use clap::{Parser, Subcommand};
 use crate::analytics::AnalyticsCommand;
 use crate::auth::AuthCommand;
 use crate::card::{
-    ArtifactCommand, DeclareArgs, DeleteArgs, GetArgs, LatestArgs, ListArgs, PullArgs,
+    ArtifactCommand, CardRequestArgs, DeclareArgs, DeleteArgs, GetArgs, LatestArgs, ListArgs,
+    ProtectedCommand, PullArgs, ResolveRequirementsArgs,
 };
 use crate::evidence::EvidenceCommand;
 use crate::execution::ExecutionCommand;
@@ -54,6 +55,15 @@ impl Cli {
             Command::Pull(args) => crate::card::dispatch_pull(args).await.map_err(Into::into),
             Command::Latest(args) => crate::card::dispatch_latest(args).await.map_err(Into::into),
             Command::List(args) => crate::card::dispatch_list(args).await.map_err(Into::into),
+            Command::ResolveRequirements(args) => crate::card::dispatch_resolve_requirements(args)
+                .await
+                .map_err(Into::into),
+            Command::RequirementHistory(args) => crate::card::dispatch_requirement_history(args)
+                .await
+                .map_err(Into::into),
+            Command::Protected(command) => crate::card::dispatch_protected(command)
+                .await
+                .map_err(Into::into),
             Command::Delete(args) => crate::card::dispatch_delete(args).await.map_err(Into::into),
             Command::Artifact(command) => crate::card::dispatch_artifact(command)
                 .await
@@ -95,6 +105,13 @@ impl Cli {
 /// Top-level CLI verbs.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Resolve exact requirements and sets into a manifest.
+    ResolveRequirements(ResolveRequirementsArgs),
+    /// Page the executed history of an exact Requirement.
+    RequirementHistory(CardRequestArgs),
+    /// Manage and execute protected Verifiers.
+    #[command(subcommand)]
+    Protected(ProtectedCommand),
     /// Declare a local Card tree and run its artifact lifecycle; --check
     /// validates the local files without contacting a server.
     Declare(DeclareArgs),

@@ -35,6 +35,7 @@ use crate::verification::{ComparisonOperator, JsonPath, TaskId};
 pub mod extract;
 pub mod pull_request;
 pub mod reference;
+mod requirements;
 mod schema_path;
 pub mod transform;
 mod validate;
@@ -43,6 +44,7 @@ pub use reference::{
     OrderBy, PathSegment, Reference, ReferenceError, ReferenceRoot, SourceField, SourceReference,
     SourceText, VerdictField,
 };
+pub use requirements::{CompiledRequirements, MAX_REQUIREMENT_CHECKS, RequirementLineage};
 pub use transform::{
     AgentCheck, AllTransform, ChoiceTransform, LeafTransform, ProbabilityTransform, ScoreTransform,
     VerdictTransform,
@@ -71,6 +73,9 @@ pub struct VerifierSpec {
     /// Whole-Verifier requirements, judged after every step finishes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<Requirement>,
+    /// Optional selection and checks for registered rules at this scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_bindings: Option<RequirementBindings>,
     /// How requirement outcomes combine into the verdict.
     #[serde(default, skip_serializing_if = "Decide::is_all")]
     pub decide: Decide,
@@ -129,12 +134,21 @@ impl VerifierSpec {
         /// Push each Agent check under `prefix`.
         fn checks<'a>(
             requirements: &'a [Requirement],
+            bindings: Option<&'a RequirementBindings>,
             prefix: &str,
+            binding_prefix: &str,
             calls: &mut Vec<(String, &'a AgentCall)>,
         ) {
             for (i, requirement) in requirements.iter().enumerate() {
                 if let Check::Agent(check) = &requirement.check {
                     calls.push((format!("{prefix}[{i}].check"), &check.call));
+                }
+            }
+            if let Some(bindings) = bindings {
+                for (i, binding) in bindings.checks.iter().enumerate() {
+                    if let Check::Agent(check) = &binding.check {
+                        calls.push((format!("{binding_prefix}.checks[{i}].check"), &check.call));
+                    }
                 }
             }
         }
@@ -145,11 +159,19 @@ impl VerifierSpec {
             }
             checks(
                 &step.requirements,
+                step.requirement_bindings.as_ref(),
                 &format!("spec.steps[{i}].requirements"),
+                &format!("spec.steps[{i}].requirement_bindings"),
                 &mut calls,
             );
         }
-        checks(&self.requirements, "spec.requirements", &mut calls);
+        checks(
+            &self.requirements,
+            self.requirement_bindings.as_ref(),
+            "spec.requirements",
+            "spec.requirement_bindings",
+            &mut calls,
+        );
         calls
     }
 
@@ -165,11 +187,33 @@ impl VerifierSpec {
     /// Returns every drift check with its requirement ID; the ID keys the
     /// check's fitted baseline.
     pub fn drift_checks(&self) -> impl Iterator<Item = (&TaskId, &DriftCheck)> {
-        self.all_requirements()
-            .filter_map(|requirement| match &requirement.check {
-                Check::Drift(drift) => Some((&requirement.id, drift)),
+        self.declared_checks()
+            .filter_map(|(id, check)| match check {
+                Check::Drift(drift) => Some((id, drift)),
                 _ => None,
             })
+    }
+
+    /// Return checks from both authored forms in execution order.
+    pub fn declared_checks(&self) -> impl Iterator<Item = (&TaskId, &Check)> {
+        fn scope<'a>(
+            requirements: &'a [Requirement],
+            bindings: Option<&'a RequirementBindings>,
+        ) -> impl Iterator<Item = (&'a TaskId, &'a Check)> {
+            requirements.iter().map(|r| (&r.id, &r.check)).chain(
+                bindings
+                    .into_iter()
+                    .flat_map(|b| &b.checks)
+                    .map(|b| (&b.id, &b.check)),
+            )
+        }
+        self.steps
+            .iter()
+            .flat_map(|s| scope(&s.requirements, s.requirement_bindings.as_ref()))
+            .chain(scope(
+                &self.requirements,
+                self.requirement_bindings.as_ref(),
+            ))
     }
 }
 
@@ -431,6 +475,9 @@ pub struct Step {
     /// Requirements judged after the action, before dependents start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<Requirement>,
+    /// Optional selection and checks for registered rules on this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_bindings: Option<RequirementBindings>,
     /// Per-attempt timeout in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u32>,
@@ -803,15 +850,171 @@ pub enum CodeSource {
 }
 
 /// One declared requirement, producing exactly one verdict.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Requirement {
     /// Verifier-unique block ID.
     pub id: TaskId,
     /// The claim the check judges, readable as `requirement.statement`.
     pub statement: String,
+    /// An exact rule reference in place of an inline statement.
+    pub requirement: Option<Ref>,
     /// The verdict-producing check.
+    pub check: Check,
+}
+
+/// The mutually exclusive wire forms of a requirement occurrence.
+#[allow(dead_code, reason = "Used by schema generators")]
+#[derive(JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(untagged, deny_unknown_fields)]
+enum RequirementWire {
+    /// An inline statement.
+    Inline {
+        /// Verifier-unique block ID.
+        id: TaskId,
+        /// The claim to judge.
+        statement: String,
+        /// The evaluator.
+        check: Check,
+    },
+    /// A registered rule.
+    Referenced {
+        /// Verifier-unique block ID.
+        id: TaskId,
+        /// The pinned rule.
+        requirement: Ref,
+        /// The evaluator.
+        check: Check,
+    },
+}
+
+impl JsonSchema for Requirement {
+    /// Name the public occurrence schema.
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "Requirement".into()
+    }
+
+    /// Describe the same exclusive forms accepted by the decoder.
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        RequirementWire::json_schema(generator)
+    }
+}
+
+#[cfg(feature = "server")]
+impl utoipa::PartialSchema for Requirement {
+    /// Describe the exclusive occurrence forms.
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        <RequirementWire as utoipa::PartialSchema>::schema()
+    }
+}
+
+#[cfg(feature = "server")]
+impl utoipa::ToSchema for Requirement {
+    /// Include the schemas referenced by both forms.
+    fn schemas(
+        schemas: &mut Vec<(
+            String,
+            utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+        )>,
+    ) {
+        <RequirementWire as utoipa::ToSchema>::schemas(schemas);
+    }
+}
+
+impl Serialize for Requirement {
+    /// Preserve the inline wire form while omitting statements for references.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut value = serializer.serialize_struct("Requirement", 3)?;
+        value.serialize_field("id", &self.id)?;
+        if let Some(reference) = &self.requirement {
+            value.serialize_field("requirement", reference)?;
+        } else {
+            value.serialize_field("statement", &self.statement)?;
+        }
+        value.serialize_field("check", &self.check)?;
+        value.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Requirement {
+    /// Decode exactly one of an inline statement and a rule reference.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            id: TaskId,
+            #[serde(default, deserialize_with = "present")]
+            statement: Option<String>,
+            #[serde(default, deserialize_with = "present")]
+            requirement: Option<Ref>,
+            check: Check,
+        }
+        // A present null must fail just like any other value of the wrong type.
+        fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+            deserializer: D,
+        ) -> Result<Option<T>, D::Error> {
+            T::deserialize(deserializer).map(Some)
+        }
+        let Fields {
+            id,
+            statement,
+            requirement,
+            check,
+        } = Fields::deserialize(deserializer)?;
+        let statement = match (statement, requirement.as_ref()) {
+            (Some(statement), None) => statement,
+            (None, Some(_)) => String::new(),
+            _ => {
+                return Err(D::Error::custom(
+                    "expected exactly one of statement or requirement",
+                ));
+            }
+        };
+        if let Some(reference) = &requirement
+            && reference
+                .target()
+                .is_some_and(|r| r.kind != crate::envelope::CardKind::Requirement)
+        {
+            return Err(D::Error::custom(
+                "requirement must reference a Requirement Card",
+            ));
+        }
+        Ok(Self {
+            id,
+            statement,
+            requirement,
+            check,
+        })
+    }
+}
+
+/// Rules selected at one Verifier or step scope and their explicit checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RequirementBindings {
+    /// Sets expanded in order before direct selections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirement_sets: Vec<Ref>,
+    /// Additional directly selected rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<Ref>,
+    /// Checks appended after ordinary requirements in this order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<RequirementBinding>,
+}
+
+/// One check applied to a selected rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RequirementBinding {
+    /// Verifier-unique block ID.
+    pub id: TaskId,
+    /// The selected rule this check judges.
+    pub requirement: Ref,
+    /// The ordinary check for this occurrence.
     pub check: Check,
 }
 

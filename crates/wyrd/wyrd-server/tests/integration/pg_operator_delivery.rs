@@ -575,6 +575,7 @@ fn failing_script(runs: usize) -> EngineScript {
         verdict: VerificationVerdict::Failed,
         requirements: vec![ExecutedRequirement {
             result: RequirementResult {
+                lineage: None,
                 id: TaskId::new("drift").expect("task id"),
                 step: None,
                 item_index: None,

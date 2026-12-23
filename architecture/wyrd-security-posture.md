@@ -29,6 +29,11 @@ controls required to operate those boundaries.
 
 ## Trust boundaries
 
+The optional [protected execution boundary](protected-execution.md) isolates
+operator Card graphs on a separate deployment. Public servers authorize the
+tenant subject and store only approved projections; publisher and inspector
+allowlists are controlled by the deployment operator.
+
 | Boundary | Required control |
 |---|---|
 | Client or agent to gateway | TLS, verified Wyrd token, typed permission, request bounds |

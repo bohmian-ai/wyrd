@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "requirement_sets": [
+    {"kind": "RequirementSet", "name": "core-answers", "version": "1.0.0", "uid": "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b02"},
+    {"kind": "RequirementSet", "name": "reviewed-answers", "version": "1.0.0", "uid": "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b03"}
+  ],
+  "requirements": [
+    {
+      "ref": {"kind": "Requirement", "name": "answer-is-one", "version": "1.0.0", "uid": "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b01"},
+      "statement": "The answer equals one.",
+      "title": "Answer is one",
+      "set_refs": [
+        {"kind": "RequirementSet", "name": "core-answers", "version": "1.0.0", "uid": "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b02"},
+        {"kind": "RequirementSet", "name": "reviewed-answers", "version": "1.0.0", "uid": "01890f28-7c4a-7cc3-98e7-4f4a3c2d1b03"}
+      ],
+      "direct": true
+    }
+  ]
+}

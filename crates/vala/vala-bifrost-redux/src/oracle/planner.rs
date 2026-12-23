@@ -200,6 +200,8 @@ impl ServicePopulationScope {
 /// providers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct OptimizedLogicalPlanCacheKey {
+    /// SYSTEM readers bypass the registered-output filter.
+    pub(super) system_reader: bool,
     /// Authenticated tenant isolating every cache lookup.
     pub(super) tenant_id: DataTenantId,
     /// Validated SQL text.
@@ -227,6 +229,8 @@ pub(super) struct OptimizedLogicalPlanCacheKey {
 /// or tenant difference misses the cache.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct PhysicalPlanCacheKey {
+    /// SYSTEM readers bypass the registered-output filter.
+    pub(super) system_reader: bool,
     /// Authenticated tenant isolating every cache lookup.
     pub(super) tenant_id: DataTenantId,
     /// Validated SQL text.
@@ -1477,6 +1481,7 @@ mod tests {
         let sql = "SELECT * FROM bifrost.verification.results".to_owned();
         let table_uid = verification_cut.table_uid;
         let opt_key = |verification_scope| OptimizedLogicalPlanCacheKey {
+            system_reader: false,
             tenant_id: tenant,
             sql: sql.clone(),
             params: Vec::new(),
@@ -1498,6 +1503,15 @@ mod tests {
                 .get_optimized_logical_plan(&opt_key(scope_wide.clone()))
                 .is_some()
         );
+        let system_opt_key = OptimizedLogicalPlanCacheKey {
+            system_reader: true,
+            ..opt_key(scope_wide.clone())
+        };
+        assert!(
+            planner
+                .get_optimized_logical_plan(&system_opt_key)
+                .is_none()
+        );
         assert!(
             planner
                 .get_optimized_logical_plan(&opt_key(scope_family.clone()))
@@ -1518,6 +1532,7 @@ mod tests {
         );
 
         let phys_key = |verification_scope| PhysicalPlanCacheKey {
+            system_reader: false,
             tenant_id: tenant,
             sql: sql.clone(),
             params: Vec::new(),
@@ -1542,6 +1557,11 @@ mod tests {
                 touches_gateway_payload: false,
             },
         );
+        let system_phys_key = PhysicalPlanCacheKey {
+            system_reader: true,
+            ..phys_key(scope_wide.clone())
+        };
+        assert!(planner.get_physical_plan(&system_phys_key).is_none());
         assert!(planner.get_physical_plan(&phys_key(scope_wide)).is_some());
         assert!(
             planner.get_physical_plan(&phys_key(scope_family)).is_none(),
@@ -1616,6 +1636,7 @@ mod tests {
         );
 
         let opt_key = OptimizedLogicalPlanCacheKey {
+            system_reader: false,
             tenant_id: DataTenantId::new_v7(),
             sql: "SELECT repeat('x', 34603008)".to_owned(),
             params: Vec::new(),
@@ -1653,6 +1674,7 @@ mod tests {
             touches_gateway_payload: false,
         };
         let phys_key = PhysicalPlanCacheKey {
+            system_reader: false,
             tenant_id: DataTenantId::new_v7(),
             sql: "SELECT repeat('x', 34603008)".to_owned(),
             params: Vec::new(),

@@ -480,6 +480,36 @@ mod tests {
             vec![Permission::gateway_invoke_any().at(gateway)]
         );
     }
+
+    /// Card reads retain ordinary execution inheritance without granting access
+    /// to protected projections. A separately assigned role can grant those.
+    #[test]
+    fn protected_results_are_not_inherited_from_card_reads() {
+        let scope = payments();
+        let inherited = compile_binding(&[op(Resource::Cards, Action::Read)], &scope)
+            .expect("card read applies");
+        assert_eq!(
+            inherited,
+            vec![
+                Permission::card_read().at(scope.clone()),
+                Permission::executions_read_any().at(scope.clone())
+            ]
+        );
+        let protected = compile_binding(&[op(Resource::ProtectedResults, Action::Read)], &scope)
+            .expect("protected read applies");
+        assert_eq!(
+            protected,
+            vec![Permission::protected_results_read_any().at(scope)]
+        );
+        assert_eq!(
+            compile_binding(
+                &[op(Resource::ProtectedResults, Action::Read)],
+                &PermissionScope::All
+            )
+            .expect("tenant scope"),
+            vec![Permission::protected_results_read_any()]
+        );
+    }
 }
 
 /// Empty input of the read-only MCP group listing.

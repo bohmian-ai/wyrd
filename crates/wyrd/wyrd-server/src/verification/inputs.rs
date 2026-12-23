@@ -698,6 +698,7 @@ impl<'q> InputResolver<'q> {
         let Value::Object(fields) = &mut outcome else {
             return Err(invalid("output is not an object".to_owned()));
         };
+        fields.remove("registered_requirements");
         if let Some(added) = fields.remove("evidence") {
             let added: BTreeMap<SlotName, InputDeclaration> = decode(added)?;
             for (slot, original) in added {

@@ -43,7 +43,8 @@ use wyrd_spec::vala::managed_columns::{
 };
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{
-    ExecutedOutcome, ExecutedRequirement, InputDeclaration, PullRequestActivation, StepResult,
+    ExecutedOutcome, ExecutedRequirement, InputDeclaration, PullRequestActivation,
+    RequirementHistoryEntry, StepResult,
 };
 use wyrd_spec::verification::{DriftWindow, FrozenTarget, VerificationVerdict};
 use wyrd_sql::queries::verifier_executions::Submission;
@@ -157,9 +158,44 @@ pub struct ResultPayload {
     verdict: VerificationVerdict,
     /// The output record, then the summary.
     rows: Vec<ResultRow>,
+    /// Registered rule occurrences indexed after Scribe acknowledges the result.
+    history: Vec<RequirementHistoryEntry>,
 }
 
 impl ResultPayload {
+    /// The exact registered occurrences in this result.
+    #[must_use]
+    pub fn history(&self) -> &[RequirementHistoryEntry] {
+        &self.history
+    }
+    /// Estimate the owned history memory charged to the Scribe outbox.
+    /// Count serialized bytes without allocating a second copy of free text.
+    #[must_use]
+    pub fn history_weight(&self) -> usize {
+        struct ByteCount(usize);
+        impl std::io::Write for ByteCount {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        if self.history.is_empty() {
+            return 0;
+        }
+        let mut count = ByteCount(0);
+        if serde_json::to_writer(&mut count, &self.history).is_err() {
+            return usize::MAX;
+        }
+        count.0.saturating_mul(2).saturating_add(
+            self.history
+                .len()
+                .saturating_mul(std::mem::size_of::<RequirementHistoryEntry>()),
+        )
+    }
+
     /// The result identity the execution completes with.
     #[must_use]
     pub fn result_id(&self) -> VerificationResultId {
@@ -185,6 +221,10 @@ impl ResultPayload {
 /// record stores.
 #[derive(Serialize)]
 struct StoredOutput<'a> {
+    /// Registered checks require current source authorization on inspection.
+    /// Ordinary output records retain their existing wire shape.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    registered_requirements: bool,
     /// Every requirement, step requirements included.
     requirements: &'a [ExecutedRequirement],
     /// Every step in plan order.
@@ -334,10 +374,18 @@ impl<'a> ResultPayloadBuilder<'a> {
         result_id: VerificationResultId,
         outcome: &ExecutedOutcome,
     ) -> Result<ResultPayload, ResultPayloadError> {
+        let registered_requirements = outcome
+            .requirements
+            .iter()
+            .any(|item| item.result.lineage.is_some());
+        let public_output = registered_requirements
+            .then(|| crate::components::cards::requirements::retained_output(outcome));
+        let public_output = public_output.as_ref().unwrap_or(outcome);
         let output = StoredOutput {
-            requirements: &outcome.requirements,
-            steps: &outcome.steps,
-            evidence: &outcome.evidence,
+            registered_requirements,
+            requirements: &public_output.requirements,
+            steps: &public_output.steps,
+            evidence: &public_output.evidence,
         };
         let rows = vec![
             self.finish::<ExecutionOutputsTable>(vec![
@@ -355,6 +403,31 @@ impl<'a> ResultPayloadBuilder<'a> {
             result_id,
             verdict: outcome.verdict,
             rows,
+            history: outcome
+                .requirements
+                .iter()
+                .filter_map(|item| {
+                    let result = &item.result;
+                    result
+                        .lineage
+                        .clone()
+                        .map(|lineage| RequirementHistoryEntry {
+                            result_id,
+                            id: result.id.clone(),
+                            step: result.step.clone(),
+                            item_index: result.item_index,
+                            iteration_index: result.iteration_index,
+                            lineage,
+                            outcome: result.outcome,
+                            reason: result.reason.clone(),
+                            evidence_slots: result
+                                .citations
+                                .iter()
+                                .map(|citation| citation.slot.clone())
+                                .collect(),
+                        })
+                })
+                .collect(),
         })
     }
 
@@ -765,6 +838,7 @@ mod tests {
         };
         let requirement = |id: &str, detail| ExecutedRequirement {
             result: RequirementResult {
+                lineage: None,
                 id: TaskId::new(id).expect("valid task id"),
                 step: None,
                 item_index: None,
@@ -804,6 +878,25 @@ mod tests {
             steps: Vec::new(),
             evidence: BTreeMap::new(),
         }
+    }
+
+    /// The retained projection agrees with the direct redaction while avoiding
+    /// copies of discarded captured values.
+    #[test]
+    fn registered_retained_projection_matches_redaction() {
+        let mut native = outcome();
+        let rule = serde_json::json!({"kind":"Requirement", "name":"rule", "version":"1.0.0", "uid":uid()});
+        let verifier = serde_json::json!({"kind":"Verifier", "name":"verifier", "version":"1.0.0", "uid":uid()});
+        native.requirements[0].result.lineage = Some(
+            serde_json::from_value(serde_json::json!({
+                "rule":rule, "set_refs":[], "direct":true, "verifier":verifier,
+                "subject":null, "execution_id":ExecutionId::new_v7()
+            }))
+            .expect("lineage"),
+        );
+        let projection = crate::components::cards::requirements::retained_output(&native);
+        crate::components::cards::requirements::redact_output(&mut native);
+        assert_eq!(projection, native);
     }
 
     /// The one-row batch `row` builds into.

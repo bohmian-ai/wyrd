@@ -111,6 +111,9 @@ pub struct Sandbox {
     /// so a test holding it keeps operations counted as waiting.
     #[cfg(feature = "test-support")]
     admission_gate: Arc<tokio::sync::Semaphore>,
+    /// Return one transient failure from code containing this test marker.
+    #[cfg(feature = "test-support")]
+    retry_code: Mutex<Option<&'static str>>,
     /// One-shot callback invoked inside Monty's blocking mount job right
     /// before host filesystem IO, taken out of the mutex before running so no
     /// lock is held while blocked.
@@ -178,6 +181,8 @@ impl Sandbox {
             #[cfg(feature = "test-support")]
             admission_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(feature = "test-support")]
+            retry_code: Mutex::new(None),
+            #[cfg(feature = "test-support")]
             mount_entry: Mutex::new(None),
         })
     }
@@ -241,6 +246,15 @@ impl Sandbox {
     #[cfg(feature = "test-support")]
     pub fn hold_admission_for_test(&self) -> tokio::sync::OwnedSemaphorePermit {
         super::hold_all(&self.admission_gate)
+    }
+
+    /// Make the next code block containing `marker` report a transient failure once.
+    #[cfg(feature = "test-support")]
+    pub fn retry_code_for_test(&self, marker: &'static str) {
+        *self
+            .retry_code
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(marker);
     }
 
     /// Install a one-shot callback invoked inside the next Monty blocking
@@ -365,6 +379,17 @@ impl Sandbox {
         mounts: Vec<MountSpec>,
         deadline: Instant,
     ) -> Result<CodeRun, BlockError> {
+        #[cfg(feature = "test-support")]
+        {
+            let mut fault = self
+                .retry_code
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if fault.is_some_and(|marker| source.contains(marker)) {
+                *fault = None;
+                return Err(retryable("injected transient sandbox failure".to_owned()));
+            }
+        }
         if entrypoint.is_empty()
             || entrypoint.starts_with(|c: char| c.is_ascii_digit())
             || !entrypoint

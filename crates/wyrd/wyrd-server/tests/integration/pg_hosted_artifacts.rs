@@ -2017,6 +2017,7 @@ async fn artifact_evidence_is_admitted_against_its_slot_and_the_combined_limit()
                 .engine(
                     state,
                     Execution {
+                        suppress_gateway_payload: false,
                         caller,
                         verifier: &verifier,
                         routes: &routes,

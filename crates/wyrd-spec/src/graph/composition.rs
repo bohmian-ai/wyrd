@@ -319,6 +319,8 @@ impl Spec {
                 }
             }
             Self::Data(_)
+            | Self::Requirement(_)
+            | Self::RequirementSet(_)
             | Self::Model(_)
             | Self::Prompt(_)
             | Self::Mcp(_)
@@ -380,6 +382,8 @@ fn is_peer_only_component(kind: &CardKind) -> bool {
     matches!(
         kind,
         CardKind::Verifier
+            | CardKind::Requirement
+            | CardKind::RequirementSet
             | CardKind::Trigger
             | CardKind::Operator
             | CardKind::Audit

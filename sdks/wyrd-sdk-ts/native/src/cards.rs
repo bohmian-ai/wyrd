@@ -15,7 +15,7 @@ use serde::Serialize;
 use wyrd_benchmark::{Cohort, Observation};
 use wyrd_client::cards::{
     BundleMode, CardKind, CardLookupRequest, CardSelector, Cards, Declarable, ListCardsRequest,
-    ListRepositoriesRequest, RelatedCardsRequest,
+    ListRepositoriesRequest, RelatedCardsRequest, RequirementSelection,
 };
 use wyrd_client::observe::Run;
 use wyrd_client::state::{ConfigureOptions, DeclareOptions, TelemetryFlushFailure, WyrdState};
@@ -23,7 +23,10 @@ use wyrd_client::verify::Submission;
 use wyrd_spec::envelope::Card;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardName;
+use wyrd_spec::ids::ExecutionId;
+use wyrd_spec::protected::{ProtectedExecutionRequest, ProtectedVerifierSelection};
 use wyrd_spec::reference::{CardRef, CardRefParseError};
+use wyrd_spec::verification::execution::RequirementHistoryRequest;
 use wyrd_spec::{Prompt, ResponseType};
 
 /// The benchmark boundary of one `verify` through this addon: from the napi
@@ -46,6 +49,14 @@ use crate::{NativeAbort, NativeLifecycleResult, NativeTableConfig, NativeWyrdErr
 pub struct NativeCards {
     /// Shared registry handle owning transport, authentication, and storage.
     cards: Cards,
+}
+
+/// Parse a typed request without exposing deserialization errors as transport failures.
+fn protected_request<T: serde::de::DeserializeOwned>(value: &str) -> StdResult<T, WyrdError> {
+    serde_json::from_str(value).map_err(|error| WyrdError::Validation {
+        message: error.to_string(),
+        details: serde_json::json!({"field": "request"}),
+    })
 }
 
 /// Closed result of connecting one Card registry handle: the handle or a
@@ -371,6 +382,119 @@ impl NativeCards {
                 Err(error) => Err(WyrdError::Validation {
                     message: error.to_string(),
                     details: serde_json::json!({ "field": "request" }),
+                }),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Resolves an exact requirement selection through the shared client.
+    ///
+    /// # Errors
+    /// Returns a napi error if the result cannot be projected.
+    #[napi]
+    pub fn resolve_requirements<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match serde_json::from_str::<RequirementSelection>(&request_json) {
+                Ok(request) => cards.resolve_requirements(&request).await,
+                Err(error) => Err(WyrdError::Validation {
+                    message: error.to_string(),
+                    details: serde_json::json!({ "field": "request" }),
+                }),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Read a page of actual rule invocations.
+    #[napi]
+    pub fn requirement_history<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match protected_request::<RequirementHistoryRequest>(&request_json) {
+                Ok(request) => cards.requirement_history(&request).await,
+                Err(error) => Err(error),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Publish or revoke a protected Verifier.
+    #[napi]
+    pub fn change_protected<'env>(
+        &self,
+        env: &'env Env,
+        selection_json: String,
+        publish: bool,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match protected_request::<ProtectedVerifierSelection>(&selection_json) {
+                Ok(selection) if publish => cards.publish_protected(&selection.verifier).await,
+                Ok(selection) => cards.revoke_protected(&selection.verifier).await,
+                Err(error) => Err(error),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Inspect the private root with an explicit inspector grant.
+    #[napi]
+    pub fn inspect_protected<'env>(
+        &self,
+        env: &'env Env,
+        selection_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match protected_request::<ProtectedVerifierSelection>(&selection_json) {
+                Ok(selection) => cards.inspect_protected(&selection.verifier).await,
+                Err(error) => Err(error),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Execute a protected Verifier using inline evidence.
+    #[napi]
+    pub fn execute_protected<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match protected_request::<ProtectedExecutionRequest>(&request_json) {
+                Ok(request) => cards.execute_protected(&request).await,
+                Err(error) => Err(error),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Read an approved protected result under current grants.
+    #[napi]
+    pub fn protected_result<'env>(
+        &self,
+        env: &'env Env,
+        execution_id: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match execution_id.parse::<ExecutionId>() {
+                Ok(id) => cards.protected_result(id).await,
+                Err(error) => Err(WyrdError::Validation {
+                    message: error.to_string(),
+                    details: serde_json::json!({"field":"execution_id"}),
                 }),
             };
             NativeLifecycleResult::outcome(result)

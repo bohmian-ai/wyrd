@@ -20,6 +20,7 @@ use crate::card::operator::OperatorSpec;
 use crate::card::policy::PolicySpec;
 use crate::card::prompt::PromptSpec;
 use crate::card::repository::RepositorySpec;
+use crate::card::requirement::{RequirementSetSpec, RequirementSpec};
 use crate::card::service::ServiceSpec;
 use crate::card::source::SourceSpec;
 use crate::card::trigger::TriggerSpec;
@@ -235,6 +236,10 @@ pub enum Spec {
     Agent(AgentSpec),
     /// Verifier card spec.
     Verifier(VerifierSpec),
+    /// Independently versioned rule.
+    Requirement(RequirementSpec),
+    /// Ordered set of independently versioned rules.
+    RequirementSet(RequirementSetSpec),
     /// Service card spec.
     Service(ServiceSpec),
     /// Policy card spec.
@@ -267,6 +272,8 @@ impl utoipa::PartialSchema for Spec {
             .item(<PromptSpec as utoipa::PartialSchema>::schema())
             .item(<AgentSpec as utoipa::PartialSchema>::schema())
             .item(<VerifierSpec as utoipa::PartialSchema>::schema())
+            .item(<RequirementSpec as utoipa::PartialSchema>::schema())
+            .item(<RequirementSetSpec as utoipa::PartialSchema>::schema())
             .item(<ServiceSpec as utoipa::PartialSchema>::schema())
             .item(<PolicySpec as utoipa::PartialSchema>::schema())
             .item(<McpSpec as utoipa::PartialSchema>::schema())
@@ -309,6 +316,8 @@ impl utoipa::ToSchema for Spec {
         add_schema!(PromptSpec);
         add_schema!(AgentSpec);
         add_schema!(VerifierSpec);
+        add_schema!(RequirementSpec);
+        add_schema!(RequirementSetSpec);
         add_schema!(ServiceSpec);
         add_schema!(PolicySpec);
         add_schema!(McpSpec);
@@ -330,7 +339,7 @@ impl schemars::JsonSchema for Spec {
         "Spec".into()
     }
 
-    /// `anyOf` the fifteen typed Card spec schemas, each registered in
+    /// `anyOf` the typed Card spec schemas, each registered in
     /// `generator`'s definitions. Exactly one variant matches the Card's
     /// `kind`, but an object may also match others, so schema consumers such
     /// as MCP clients validating `cards.get` must accept any match; `kind`,
@@ -343,6 +352,8 @@ impl schemars::JsonSchema for Spec {
             generator.subschema_for::<PromptSpec>(),
             generator.subschema_for::<AgentSpec>(),
             generator.subschema_for::<VerifierSpec>(),
+            generator.subschema_for::<RequirementSpec>(),
+            generator.subschema_for::<RequirementSetSpec>(),
             generator.subschema_for::<ServiceSpec>(),
             generator.subschema_for::<PolicySpec>(),
             generator.subschema_for::<McpSpec>(),
@@ -372,6 +383,8 @@ impl Spec {
             Self::Prompt(_) => CardKind::Prompt,
             Self::Agent(_) => CardKind::Agent,
             Self::Verifier(_) => CardKind::Verifier,
+            Self::Requirement(_) => CardKind::Requirement,
+            Self::RequirementSet(_) => CardKind::RequirementSet,
             Self::Service(_) => CardKind::Service,
             Self::Policy(_) => CardKind::Policy,
             Self::Mcp(_) => CardKind::Mcp,
@@ -521,6 +534,10 @@ pub enum CardKind {
     Agent,
     /// Verifier Card.
     Verifier,
+    /// Independently versioned rule.
+    Requirement,
+    /// Ordered set of rules.
+    RequirementSet,
     /// Service Card.
     Service,
     /// Policy Card.
@@ -547,9 +564,9 @@ pub enum CardKind {
 
 impl CardKind {
     /// Total v1 Card kind count including `External`.
-    pub const NATIVE_COUNT: usize = 16;
+    pub const NATIVE_COUNT: usize = 18;
     /// Registrable v1 Card kind count (excludes `External`).
-    pub const REGISTRABLE_COUNT: usize = 15;
+    pub const REGISTRABLE_COUNT: usize = 17;
 
     /// Return every native kind including [`CardKind::External`].
     #[must_use]
@@ -561,6 +578,8 @@ impl CardKind {
             Self::Prompt,
             Self::Agent,
             Self::Verifier,
+            Self::Requirement,
+            Self::RequirementSet,
             Self::Service,
             Self::Policy,
             Self::Mcp,
@@ -584,6 +603,8 @@ impl CardKind {
             Self::Prompt,
             Self::Agent,
             Self::Verifier,
+            Self::Requirement,
+            Self::RequirementSet,
             Self::Service,
             Self::Policy,
             Self::Mcp,
@@ -606,6 +627,8 @@ impl CardKind {
             Self::Prompt => "Prompt",
             Self::Agent => "Agent",
             Self::Verifier => "Verifier",
+            Self::Requirement => "Requirement",
+            Self::RequirementSet => "RequirementSet",
             Self::Service => "Service",
             Self::Policy => "Policy",
             Self::Mcp => "Mcp",
@@ -636,6 +659,8 @@ impl CardKind {
             Self::Prompt => "Prompt",
             Self::Agent => "Agent",
             Self::Verifier => "Verifier",
+            Self::Requirement => "Requirement",
+            Self::RequirementSet => "RequirementSet",
             Self::Service => "Service",
             Self::Policy => "Policy",
             Self::Mcp => "Mcp",
@@ -667,6 +692,8 @@ impl CardKind {
             | Self::Operator
             | Self::Trigger
             | Self::Verifier
+            | Self::Requirement
+            | Self::RequirementSet
             | Self::Repository
             | Self::External => false,
         }
@@ -694,6 +721,8 @@ fn native_from_str(value: &str) -> Option<CardKind> {
         "Prompt" => CardKind::Prompt,
         "Agent" => CardKind::Agent,
         "Verifier" => CardKind::Verifier,
+        "Requirement" => CardKind::Requirement,
+        "RequirementSet" => CardKind::RequirementSet,
         "Service" => CardKind::Service,
         "Policy" => CardKind::Policy,
         "Mcp" => CardKind::Mcp,
@@ -736,6 +765,8 @@ impl Serialize for Spec {
             Self::Prompt(s) => s.serialize(serializer),
             Self::Agent(s) => s.serialize(serializer),
             Self::Verifier(s) => s.serialize(serializer),
+            Self::Requirement(s) => s.serialize(serializer),
+            Self::RequirementSet(s) => s.serialize(serializer),
             Self::Service(s) => s.serialize(serializer),
             Self::Policy(s) => s.serialize(serializer),
             Self::Mcp(s) => s.serialize(serializer),
@@ -832,6 +863,8 @@ fn spec_from_kind_value(kind: &CardKind, mut value: serde_json::Value) -> Result
                 .map_err(|error| error.to_string())
         }),
         CardKind::Verifier => decode(value).map(Spec::Verifier),
+        CardKind::Requirement => decode(value).map(Spec::Requirement),
+        CardKind::RequirementSet => decode(value).map(Spec::RequirementSet),
         CardKind::Service => decode(value).map(Spec::Service),
         CardKind::Policy => decode(value).map(Spec::Policy),
         CardKind::Mcp => decode(value).map(Spec::Mcp),

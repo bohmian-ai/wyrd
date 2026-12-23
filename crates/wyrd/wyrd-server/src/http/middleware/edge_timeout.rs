@@ -2,12 +2,12 @@
 //! longer deadline.
 //!
 //! Every protected request is bounded by `LimitsConfig::timeout` while it holds
-//! a concurrency slot. `POST /v1/query` and `POST /v1/verification/execute` are
-//! staged: body collection, authentication, and admission stay under that
+//! a concurrency slot. Query and verification execution routes are staged:
+//! body collection, authentication, and admission stay under that
 //! generic timer, but once the handler hands the request to the work that
 //! carries its own deadline — Oracle dispatch for a query, the Verifier engine
-//! for a direct execution — the generic timer stops racing it. That deadline
-//! then owns the rest of the request's timing and cleanup.
+//! for a direct execution or the isolated protected execution — the generic
+//! timer stops racing it. The handler's deadline then owns timing and cleanup.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -27,6 +27,9 @@ const QUERY_PATH: &str = "/v1/query";
 /// deadline.
 const EXECUTE_PATH: &str = "/v1/verification/execute";
 
+/// Path of the protected route, which calls an isolated verification server.
+const PROTECTED_EXECUTE_PATH: &str = "/v1/protected/verifiers/execute";
+
 /// Path of the queued verification route, whose runner owns admission.
 const ENQUEUE_PATH: &str = "/v1/verification/enqueue";
 
@@ -45,10 +48,11 @@ pub(crate) fn owns_admission<B>(request: &Request<B>) -> bool {
         || is_post_to(request, ENQUEUE_PATH)
 }
 
-/// Reports whether `request`'s edge timer is staged: the public query or a
-/// direct verification execution.
+/// Reports whether `request`'s edge timer is staged for query or execution.
 fn is_staged<B>(request: &Request<B>) -> bool {
-    is_post_to(request, QUERY_PATH) || is_post_to(request, EXECUTE_PATH)
+    is_post_to(request, QUERY_PATH)
+        || is_post_to(request, EXECUTE_PATH)
+        || is_post_to(request, PROTECTED_EXECUTE_PATH)
 }
 
 /// Request extension that ends the generic edge timer for one staged request.

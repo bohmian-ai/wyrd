@@ -25,6 +25,74 @@ use crate::InMemoryTraceSource;
 use crate::blocks::{ToolLimits, ToolSession};
 use wyrd_spec::verification::state::InvocationRecord;
 
+mod protected_execution;
+
+/// A referenced rule retains the native judgment for dependent checks.
+#[test]
+fn referenced_requirement_preserves_native_reason() {
+    let spec: VerifierSpec = serde_json::from_value(json!({
+        "requirements": [{
+            "id": "judge",
+            "requirement": {"kind":"Requirement", "name":"rule", "version":"1.0.0"},
+            "check": {"kind":"assert", "path":"inputs.answer", "operator":"is_not_null"}
+        }],
+        "inputs":{"answer":{"type":"json"}}
+    }))
+    .expect("verifier");
+    let judgment = Judged::bare(RequirementOutcome::Failed, "native explanation".into()).report(
+        &spec,
+        (None, 0),
+        (None, None),
+    );
+    assert_eq!(judgment.result.reason, "native explanation");
+}
+
+/// A downstream check sees the same reason for an inline and a pinned rule.
+#[tokio::test]
+async fn referenced_verdict_matches_inline() {
+    let body = json!({
+        "inputs":{"answer":{"type":"json"}},
+        "steps":[
+            {"id":"draft", "action":code_action(json!({})),
+             "requirements":[{"id":"first", "statement":"Answer is one",
+                "check":{"kind":"assert", "path":"inputs.answer", "operator":"equals", "expected":1}}]},
+            {"id":"review", "depends_on":["draft"], "action":code_action(json!({"reason":"steps.draft.requirements.first.reason"})),
+             "requirements":[{"id":"second", "statement":"Reason is preserved",
+                "check":{"kind":"assert", "path":"steps.review.output", "operator":"is_not_null"}}]}
+        ]
+    });
+    let script = Arc::new(Script::default());
+    let engine = engine(&script, InMemoryTraceSource::new(), 1);
+    let inline = verifier(body);
+    let mut pinned = (*inline).clone();
+    pinned.steps[0].requirements[0].requirement = Some(
+        serde_json::from_value(json!({
+            "kind":"Requirement", "name":"answer-rule", "version":"1.0.0"
+        }))
+        .expect("rule reference"),
+    );
+    let a = run(&engine, &inline, json!({"answer":1}))
+        .await
+        .expect("inline");
+    let inline_mount = script.mounts.lock().expect("mounts")["review"].clone();
+    let b = run(&engine, &Arc::new(pinned), json!({"answer":1}))
+        .await
+        .expect("pinned");
+    assert_eq!(
+        inline_mount,
+        script.mounts.lock().expect("mounts")["review"]
+    );
+    assert_eq!(outcomes(&a.value), outcomes(&b.value));
+    assert_eq!(
+        requirement(&b.value, "second").outcome,
+        RequirementOutcome::Passed
+    );
+    assert_eq!(
+        requirement(&a.value, "first").reason,
+        requirement(&b.value, "first").reason
+    );
+}
+
 /// One finished one-second span named `name` in `trace`.
 ///
 /// Rebuilds a complete [`SpanRecord`] fixed at 2026-06-10 12:00:00-12:00:01
@@ -1356,6 +1424,7 @@ fn decide_rules_count_inconclusive_requirements() {
         (rate(0.75), vec![P, P, F, F], Failed),
         (rate(0.75), vec![P, P, I, F], Inconclusive),
         (rate(0.5), vec![P, F, N, N], Passed),
+        (rate(0.5), vec![P, I], Passed),
         (rate(1.0), vec![P, P, N], Passed),
         (rate(0.5), one_of_ten.clone(), Inconclusive),
         (rate(0.1), one_of_ten, Passed),

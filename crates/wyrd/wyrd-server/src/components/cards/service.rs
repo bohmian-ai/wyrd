@@ -1,6 +1,6 @@
 //! Card declaration service orchestration.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -90,11 +90,12 @@ use crate::components::auth::Caller;
 use crate::components::cards::mapping::{
     existing_row_to_response, lifecycle_status, outcome_row_to_response,
 };
+use crate::components::cards::requirements::{RequirementCards, declaration_cards, normalize_set};
 use crate::components::cards::resolve::{
     EffectiveSpecs, GroupSite, ResolvedRefs, ambiguous_source, bind_card_references,
     sibling_identities, site_subjects, source_binding, validate_and_collect_refs,
 };
-use crate::components::cards::routes::authorize_card_at;
+use crate::components::cards::routes::{authorize_card_at, authorize_card_objects};
 use crate::components::github::service::GithubConnections;
 use crate::components::storage::routes::storage_caller;
 use crate::state::{AppState, registry_db_error};
@@ -825,6 +826,23 @@ pub async fn declare_card(
         if let Some(replayed) = replay(state, caller, idempotency_key, &request_hash).await? {
             replayed
         } else {
+            if !state.allow_requirement_writes
+                && request.submissions.iter().any(|submission| {
+                    matches!(
+                        submission.kind,
+                        CardKind::Requirement | CardKind::RequirementSet
+                    ) || (submission.kind == CardKind::Verifier
+                        && serde_json::from_value::<wyrd_spec::card::verifier::VerifierSpec>(
+                            submission.spec.clone(),
+                        )
+                        .is_ok_and(|spec| spec.has_requirement_references()))
+                })
+            {
+                return Err(WyrdError::ServiceUnavailable {
+                    message: "requirement registration is disabled for this deployment".into(),
+                    details: serde_json::json!({}),
+                });
+            }
             // A new declaration stores Card envelopes and attached files:
             // standalone objects, never Bifrost ingress.
             state
@@ -1573,6 +1591,34 @@ async fn resolve_external(
     submissions: &[CardSubmission],
 ) -> Result<ResolvedRefs, WyrdError> {
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
+    let mut rules = Vec::new();
+    for submission in submissions {
+        if !matches!(
+            submission.kind,
+            CardKind::Verifier | CardKind::RequirementSet
+        ) {
+            continue;
+        }
+        let spec = Spec::from_kind_and_value(&submission.kind, submission.spec.clone())
+            .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?;
+        if matches!(&spec, Spec::Verifier(verifier) if !verifier.has_requirement_references()) {
+            continue;
+        }
+        let references = scope_child_card_refs(&spec);
+        rules.extend(
+            references
+                .into_iter()
+                .filter(|r| matches!(r.kind, CardKind::Requirement | CardKind::RequirementSet)),
+        );
+    }
+    let visible = if rules.is_empty() {
+        None
+    } else {
+        authorize_card_objects(state, caller, "card.dependency.resolve", "dependencies")?
+    };
+    if !rules.is_empty() {
+        RequirementCards::load(&mut conn, &rules, visible.as_deref(), &HashSet::new()).await?;
+    }
     let resolved = EffectiveSpecs::resolve(&mut conn, submissions).await?;
     conn.commit().await.map_err(registry_db_error)?;
     Ok(resolved)
@@ -1698,6 +1744,19 @@ impl DeclarationWriter<'_> {
             )
             .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?;
             bind_card_references(&mut spec, &plan.external_refs, &registered)?;
+            let pending = registered
+                .values()
+                .filter_map(|r: &CardRef| r.uid.clone())
+                .collect::<HashSet<_>>();
+            let mut compiled = None;
+            match &mut spec {
+                Spec::Requirement(rule) => rule.validate()?,
+                Spec::RequirementSet(set) => {
+                    normalize_set(set)?;
+                    declaration_cards(&mut conn, self.state, self.caller, &spec, &pending).await?;
+                }
+                _ => {}
+            }
             // A selected version can make a sibling and an external target
             // the same exact Card, so bindings are validated again by the
             // identities they now persist.
@@ -1705,8 +1764,22 @@ impl DeclarationWriter<'_> {
                 return Err(error);
             }
             if let Spec::Verifier(verifier) = &mut spec {
-                verifier.queue_only = queue_only(&mut conn, verifier).await?;
-                validate_registered_transforms(&mut conn, verifier).await?;
+                if verifier.has_requirement_references() {
+                    let cards = declaration_cards(
+                        &mut conn,
+                        self.state,
+                        self.caller,
+                        &Spec::Verifier(verifier.clone()),
+                        &pending,
+                    )
+                    .await?;
+                    compiled = Some(cards.compile(verifier)?.spec);
+                }
+                let effective = compiled.as_ref().unwrap_or(verifier);
+                effective.validate()?;
+                let derived_queue_only = queue_only(&mut conn, effective).await?;
+                validate_registered_transforms(&mut conn, effective).await?;
+                verifier.queue_only = derived_queue_only;
             }
             if let Spec::Agent(agent) = &mut spec
                 && let InlineableRef::Inline(prompt) = &agent.prompt
@@ -1719,6 +1792,7 @@ impl DeclarationWriter<'_> {
                     self.caller,
                     operation_id,
                     &mut prompt_submission,
+                    None,
                 )
                 .await?;
                 agent.prompt = InlineableRef::Ref(outcome.card_ref.clone());
@@ -1737,6 +1811,7 @@ impl DeclarationWriter<'_> {
                 self.caller,
                 operation_id,
                 &mut submission,
+                compiled.as_ref(),
             )
             .await?;
             if outcome.card_ref.uid.is_none() {
@@ -1805,6 +1880,7 @@ async fn persist_node(
     caller: &Caller,
     operation_id: DeclarationOperationId,
     submission: &mut CardSubmission,
+    compiled: Option<&VerifierSpec>,
 ) -> Result<CardDeclarationOutcome, WyrdError> {
     let mut card = submission_card(submission)?;
     let outbound_refs = scope_child_card_refs(&card.spec);
@@ -1822,15 +1898,31 @@ async fn persist_node(
         hold_pending_member(conn, &pinned.card_uid).await?;
     }
     lock_version_line(conn, card.kind.clone(), &card.metadata.name).await?;
-    if let Some(existing) = resolve_existing(
+    let existing = resolve_existing(
         conn,
         operation_id,
         &mut card,
         spec_hash.as_str(),
         artifact_hash.as_deref(),
     )
-    .await?
+    .await?;
+    // Publication and ordinary declarations share the Card version-line lock.
+    // A protected identity remains reserved even after its revocation.
+    if card.kind == CardKind::Verifier
+        && let Some(version) = existing
+            .as_ref()
+            .map(|node| &node.row.version)
+            .or_else(|| card.metadata.resolved_pin())
+        && wyrd_sql::queries::protected::reserved(conn, &card.metadata.name, version)
+            .await
+            .map_err(registry_db_error)?
     {
+        return Err(WyrdError::Validation {
+            message: "the Verifier identity is reserved".into(),
+            details: serde_json::json!({"rule": "verifier_identity"}),
+        });
+    }
+    if let Some(existing) = existing {
         if !repository && existing.row.status == CardStatus::Pending {
             hold_pending_member(conn, &existing.row.card_uid).await?;
         }
@@ -1866,7 +1958,8 @@ async fn persist_node(
             .project(&row.card_uid, &card.kind, &card.spec)
             .await?;
     }
-    if let Spec::Verifier(verifier) = &card.spec {
+    if let Spec::Verifier(stored) = &card.spec {
+        let verifier = compiled.unwrap_or(stored);
         for (requirement, check) in verifier.drift_checks() {
             if let DriftSignal::Distribution { baseline_ref, .. } = &check.spec.signal {
                 let data_card_uid = pinned_uid(baseline_ref.as_card_ref())?;
@@ -2366,7 +2459,11 @@ fn validate_request(request: &DeclareCardRequest) -> Result<(), WyrdError> {
             return Err(error);
         }
         match &spec {
-            Spec::Verifier(verifier) => verifier.validate()?,
+            Spec::Verifier(verifier) if !verifier.has_requirement_references() => {
+                verifier.validate()?;
+            }
+            Spec::Requirement(rule) => rule.validate()?,
+            Spec::RequirementSet(set) => set.validate()?,
             Spec::Artifact(artifact) => artifact.validate()?,
             Spec::Service(service) => service.validate_charts()?,
             _ => {}

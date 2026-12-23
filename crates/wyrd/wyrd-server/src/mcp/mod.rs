@@ -459,6 +459,30 @@ impl WyrdMcpHandler {
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
+            cards::RESOLVE_REQUIREMENTS => {
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_resolve_requirements(caller, arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
+            cards::REQUIREMENT_HISTORY => {
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_requirement_history(caller, arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
+            cards::PROTECTED_PUBLISH
+            | cards::PROTECTED_REVOKE
+            | cards::PROTECTED_INSPECT
+            | cards::PROTECTED_EXECUTE
+            | cards::PROTECTED_RESULT => {
+                let (authenticated, request_id) =
+                    Self::request_context(context).map_err(wyrd_error_to_mcp)?;
+                let caller = Caller::from_authenticated(&authenticated, request_id);
+                self.mcp_protected(name, caller, authenticated, arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
             cards::REPOSITORIES => {
                 let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 self.mcp_list_repositories(caller, arguments)
@@ -498,9 +522,11 @@ impl WyrdMcpHandler {
             | verification::ENQUEUE
             | verification::CANCEL
             | verification::DECIDE_APPROVAL) => {
-                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                let (authenticated, request_id) =
+                    Self::request_context(context).map_err(wyrd_error_to_mcp)?;
+                let caller = Caller::from_authenticated(&authenticated, request_id);
                 // Authorized and audited by the operation, like revocation.
-                self.mcp_verification_write(name, caller, arguments)
+                self.mcp_verification_write(name, caller, authenticated, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }

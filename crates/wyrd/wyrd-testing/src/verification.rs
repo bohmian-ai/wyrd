@@ -322,7 +322,11 @@ impl VerificationFixture {
             }],
         }))
         .map_err(|error| failed(error.to_string()))?;
-        let principal = granted(&self.actor, Permission::card_write());
+        // The fixture authors graphs that can reference existing Cards.
+        let principal = granted(
+            &granted(&self.actor, Permission::card_write()),
+            Permission::card_read(),
+        );
         let caller = Caller {
             data_tenant_id: self.tenant,
             principal,

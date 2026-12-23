@@ -2260,7 +2260,27 @@ impl VerificationEngine {
             ),
         };
         timer.finish(ok);
-        Ok(judged?)
+        let mut judged = judged?;
+        if requirement.requirement.is_some() {
+            // Keep only host resolved original slot identities. Quotes and
+            // locators can contain source text and must not enter history.
+            let mut slots = sources;
+            slots.extend(
+                judged
+                    .citations
+                    .iter()
+                    .map(|citation| citation.slot.clone()),
+            );
+            judged.citations = slots
+                .into_iter()
+                .map(|slot| Citation {
+                    slot,
+                    locator: None,
+                    quote: None,
+                })
+                .collect();
+        }
+        Ok(judged)
     }
 
     /// Compare the selected span value of the declared trace.
@@ -3101,11 +3121,16 @@ impl Judged {
         let requirement = requirement_at(spec, key);
         RequirementDetails {
             result: RequirementResult {
+                lineage: None,
                 id: requirement.id.clone(),
                 step: key.0.map(|index| spec.steps[index].id.clone()),
                 item_index,
                 iteration_index,
-                statement: requirement.statement.clone(),
+                statement: if requirement.requirement.is_some() {
+                    String::new()
+                } else {
+                    requirement.statement.clone()
+                },
                 outcome: self.outcome,
                 reason: self.reason,
                 actual: self.actual,

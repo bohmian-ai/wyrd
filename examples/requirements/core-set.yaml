@@ -1,0 +1,8 @@
+apiVersion: wyrd/v1
+kind: RequirementSet
+metadata:
+  name: core-answers
+  version: 1.0.0
+spec:
+  members:
+    - ./answer-rule.yaml

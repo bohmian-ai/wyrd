@@ -1722,22 +1722,28 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
     let card = &document["components"]["schemas"]["Card"];
     let required = card["required"].as_array().expect("Card required fields");
     assert!(required.iter().any(|field| field == "apiVersion"));
+    let schemas = &document["components"]["schemas"];
+    let alternatives = schemas["Spec"]["oneOf"]
+        .as_array()
+        .expect("typed spec alternatives");
     assert_eq!(
-        document["components"]["schemas"]["Spec"]["oneOf"]
-            .as_array()
-            .expect("typed spec alternatives")
-            .len(),
-        15,
+        alternatives.len(),
+        wyrd_spec::envelope::CardKind::REGISTRABLE_COUNT,
         "one typed spec per registrable native Card kind"
     );
-    assert!(
-        document["components"]["schemas"]["CardKind"]["enum"]
-            .as_array()
-            .expect("Card kinds")
-            .iter()
-            .any(|kind| kind == "Repository"),
-        "Repository is a native Card kind"
-    );
+    let kinds = schemas["CardKind"]["enum"].as_array().expect("Card kinds");
+    for kind in ["Repository", "Requirement", "RequirementSet"] {
+        assert!(kinds.iter().any(|value| value == kind), "{kind}");
+    }
+    for name in ["RequirementSpec", "RequirementSetSpec"] {
+        assert!(schemas[name].is_object(), "{name}");
+        assert!(
+            alternatives
+                .iter()
+                .any(|item| resolve_schema(&document, item) == &schemas[name]),
+            "missing {name} alternative"
+        );
+    }
 
     let status = resolve_schema(&document, &card["properties"]["status"]);
     let verification = resolve_schema(&document, &status["properties"]["verification"]);

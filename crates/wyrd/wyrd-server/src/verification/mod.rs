@@ -516,7 +516,7 @@ impl VerificationRuntimeBuilder<'_> {
         let queue = VerifierExecutionQueue::default();
         let capacity = Arc::new(Semaphore::new(self.limits.execution_slots.max(1)));
         let scheduler = VerificationScheduler::new(
-            postgres.clone(),
+            self.state.clone(),
             operator.clone(),
             queue,
             BackgroundAuthority::new(
@@ -525,7 +525,6 @@ impl VerificationRuntimeBuilder<'_> {
                     .tenant_issuer(self.state.bifrost.scribe_outbox()),
             ),
             DriftEngine::new(self.state.clone(), self.limits.execution_timeout),
-            Arc::clone(&self.state.tenant_policies),
             self.limits.poll_interval,
         );
         let scheduler = match self.state.verification.blocks() {

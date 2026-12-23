@@ -5457,7 +5457,7 @@ fn sibling_service(name: &str, components: &[(&str, &str, &str, &str)]) -> Value
 /// # Panics
 /// Panics when the in-process server does not answer the request or the
 /// response body is not JSON.
-async fn submit(
+pub(super) async fn submit(
     server: &WyrdTestServer,
     jwt: &str,
     idempotency_key: &str,

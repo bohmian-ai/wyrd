@@ -46,7 +46,51 @@ const alertWith = (j: Journey, text: string | RegExp) => j.page.getByRole('alert
 const button = (j: Journey, name: string) => j.page.getByRole('button', { name, exact: true });
 const facet = (j: Journey, field: string) => j.page.locator(`[data-facet-field="${field}"]`);
 const editor = (j: Journey, label: string) => j.page.locator(`textarea[aria-label="${label}"]`);
-const plot = (j: Journey, label: string) => j.page.locator(`svg[aria-label="${label}"]`);
+const plot = (j: Journey, label: string) => j.page.locator(`[role="img"][aria-label="${label}"]`);
+const readouts = (j: Journey) => j.page.locator('[data-plot-readout]:visible');
+
+interface Sample {
+  readonly atMs: number;
+  readonly values: Readonly<Record<string, number | null>>;
+}
+
+/** Every sample a chart draws, read as a keyboard user reads it: one tooltip per arrow press, until it stops moving. */
+async function readSamples(chart: Locator): Promise<Sample[]> {
+  if ((await chart.count()) === 0) return [];
+  const page = chart.page();
+  await chart.locator('xpath=..').focus();
+  const samples: Sample[] = [];
+  let previous = '';
+  for (;;) {
+    await page.keyboard.press('ArrowRight');
+    const [sample] = await page.locator('[data-plot-readout]:visible').evaluateAll((all) =>
+      all.map((each) => ({
+        html: each.outerHTML,
+        atMs: Number(each.getAttribute('data-at')),
+        values: [...each.querySelectorAll('[data-series-key]')].map((row) => [
+          row.getAttribute('data-series-key') ?? '',
+          row.getAttribute('data-value') ?? '',
+        ]),
+      })),
+    );
+    if (!sample || sample.html === previous) break;
+    previous = sample.html;
+    samples.push({
+      atMs: sample.atMs,
+      values: Object.fromEntries(sample.values.map(([key, value]) => [key, value === '' ? null : Number(value)])),
+    });
+  }
+  await page.keyboard.press('Escape');
+  return samples;
+}
+
+/** Every value a chart draws, sample by sample; gaps are left out. */
+const drawnNumbers = async (chart: Locator) =>
+  (await readSamples(chart)).flatMap(({ values }) => Object.values(values)).filter((value) => value !== null);
+/** One series of samples already read, with its gaps. */
+const seriesValues = (samples: readonly Sample[], key: string) => samples.map(({ values }) => values[key] ?? null);
+/** The keys of the series a chart names in its legend. */
+const legendKeys = (chart: Locator) => attributes(chart.locator('xpath=../..').locator('[data-legend-series]'), 'data-legend-series');
 
 async function expectVerifyIds(j: Journey, expected: readonly string[]): Promise<void> {
   await expect.poll(() => verifyIds(j), { timeout: 15_000 }).toEqual(expected);
@@ -589,8 +633,7 @@ test(
       await waitVisible(j.page.getByText('chart · rev 2'));
       expect(await j.page.getByLabel('Unit').inputValue()).toBe('ms');
       await button(j, 'Preview chart').click();
-      const bars = j.page.locator('[data-series-key="v"][data-value]');
-      await expect.poll(() => attributes(bars, 'data-value')).toEqual(['42', '99']);
+      await expect.poll(() => drawnNumbers(j.page.locator('[role="group"] > [role="img"]'))).toEqual([42, 99]);
 
       // A draft keeps the statement's own row order, and saving it never runs it.
       await j.open(consolePath(tenant, '/query', { sql: pairs(42) }));
@@ -934,7 +977,7 @@ test(
 
       j.recorder.reset();
       await section('Observed services').getByRole('button', { name: 'Retry' }).click();
-      await waitVisible(j.page.locator(`svg[aria-label="${service} spans over time"]`));
+      await waitVisible(plot(j, `${service} spans over time`));
       expect(j.analytical().map((each) => each.path.split('?')[0])).toEqual([api.path('/analytics/home/services')]);
       inventory.release();
       await expect.poll(() => j.page.getByText('Loading registered Cards…').count()).toBe(0);
@@ -1939,10 +1982,6 @@ function overviewSpans(startMs: number): SpanSeed[] {
   });
 }
 
-const markValues = async (series: Locator) =>
-  (await attributes(series.locator('[data-value]'), 'data-value')).map(Number);
-const seriesOf = (chart: Locator, key: string) => chart.locator(`g[data-series-key=${JSON.stringify(key)}]`);
-
 test(
   'Overview filtered analytical quantities',
   async () => {
@@ -1979,8 +2018,9 @@ test(
       for (const body of bodies) expect(body, body.section).toMatchObject({ ...bounds, filters });
       expect(j.requests('POST', '/observe/overview/selectors')).toEqual([]);
 
-      const succeeded = await markValues(seriesOf(volume, 'succeeded'));
-      const errors = await markValues(seriesOf(volume, 'errors'));
+      const requests = await readSamples(volume);
+      const succeeded = seriesValues(requests, 'succeeded');
+      const errors = seriesValues(requests, 'errors');
       expect(succeeded.filter((value) => value !== 0)).toEqual([45, 45]);
       expect(errors.filter((value) => value !== 0)).toEqual([5, 5]);
       // Empty buckets count zero requests but have no rate and no latency.
@@ -1989,11 +2029,12 @@ test(
         ['Error rate', 'error_rate', 10],
         ['Latency', 'p95', 250],
       ] as const) {
-        const series = seriesOf(plot(j, title), key);
-        const values = await markValues(series);
+        const series = seriesValues(await readSamples(plot(j, title)), key);
+        const values = series.filter((each) => each !== null);
         expect(values, title).toHaveLength(2);
         for (const each of values) expect(each, title).toBeCloseTo(value, 0);
-        expect((await series.locator('path').getAttribute('d'))?.match(/M/g), title).toHaveLength(2);
+        const [first, last] = [series.indexOf(values[0]), series.lastIndexOf(values[1])];
+        expect(series.slice(first + 1, last), title).toContain(null);
       }
       for (const text of ['100 spans · 10 errors', '3 errors']) await waitVisible(j.page.getByText(text, { exact: true }));
       for (const [label, value] of [['Traces', '12'], ['Logs', '37'], ['Services', '1']] as const) {
@@ -2076,8 +2117,8 @@ const seriesPath = '/observe/metrics/series';
 
 /** The group values of every drawn series. */
 const drawnGroups = async (j: Journey, metric: string) =>
-  (await attributes(metricChart(j, metric).locator('g[data-series-key]'), 'data-series-key')).map((key) => JSON.parse(key) as unknown);
-const drawnValues = (j: Journey, metric: string) => markValues(metricChart(j, metric));
+  (await legendKeys(metricChart(j, metric))).map((key) => JSON.parse(key) as unknown);
+const drawnValues = (j: Journey, metric: string) => drawnNumbers(metricChart(j, metric));
 
 async function metricReadable(api: TenantApi, bounds: Bounds, service: string, metric: string, points: number): Promise<void> {
   await expect
@@ -2290,35 +2331,53 @@ test(
       await j.signIn(admin.username, consolePath(api.tenant.key, `/dashboards/${id}`, bounds));
       const lines = plot(j, 'Two measures');
       await waitVisible(lines);
-      expect(await attributes(lines.locator('g[data-series-key]'), 'data-series-key')).toEqual(['a', 'b']);
-      expect(await attributes(panel(j, 'lines').locator('[data-legend-series]'), 'data-legend-series')).toEqual(['a', 'b']);
-      expect(await markValues(seriesOf(lines, 'a'))).toEqual([10, 30]);
-      expect(await markValues(seriesOf(lines, 'b'))).toEqual([1, 2, 3]);
-      const drawnAt = (await attributes(seriesOf(lines, 'b').locator('[data-at]'), 'data-at')).map((at) => Date.parse(at));
-      expect(drawnAt).toEqual(instants.map((at) => Date.parse(at)));
-      const strokes = async (key: string) => (await seriesOf(lines, key).locator('path').getAttribute('d'))?.match(/M/g)?.length;
-      expect([await strokes('a'), await strokes('b')]).toEqual([2, 1]);
+      expect(await legendKeys(lines)).toEqual(['a', 'b']);
+      const samples = await readSamples(lines);
+      expect(seriesValues(samples, 'a')).toEqual([10, null, 30]);
+      expect(seriesValues(samples, 'b')).toEqual([1, 2, 3]);
+      expect(samples.map(({ atMs }) => atMs)).toEqual(instants.map((at) => Date.parse(at)));
 
       const groups = plot(j, 'Grouped measure');
-      const keys = await attributes(groups.locator('g[data-series-key]'), 'data-series-key');
-      expect(keys.map((key) => JSON.parse(key) as unknown)).toEqual([['east', 'n'], ['west', 'n']]);
-      expect(await markValues(groups)).toEqual([5, 6]);
-      const bars = panel(j, 'bars').locator('[data-series-key][data-value]');
-      expect(await attributes(bars, 'data-value')).toEqual(['4', '-2']);
+      expect((await legendKeys(groups)).map((key) => JSON.parse(key) as unknown)).toEqual([['east', 'n'], ['west', 'n']]);
+      expect(await drawnNumbers(groups)).toEqual([5, 6]);
+      expect((await readSamples(plot(j, 'Categories'))).map(({ values }) => values)).toEqual([{ a: 4 }, { b: -2 }]);
 
       // The null sample reads as a dash beside its sibling's value.
       await lines.scrollIntoViewIfNeeded();
       const box = await lines.boundingBox();
       if (!box) throw new Error('the authored chart is not laid out');
-      await j.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      await expect.poll(() => panel(j, 'lines').locator('[data-plot-readout]').textContent()).toMatch(/a — · b 2$/);
+      const [middle, across] = [box.x + box.width / 2, box.y + box.height / 2];
+      const readout = readouts(j);
+      await j.page.mouse.move(middle, across);
+      await expect.poll(() => readout.textContent()).toMatch(/a—b2$/);
+
+      // A drag in progress shows only its range, and Escape abandons it without a read.
+      j.recorder.reset();
+      await j.page.mouse.down();
+      await j.page.mouse.move(middle + 60, across, { steps: 3 });
+      await expect.poll(() => readout.count()).toBe(0);
+      await j.page.keyboard.press('Escape');
+      await j.page.mouse.up();
+      await j.page.mouse.move(0, 0);
+      expect(j.requests('POST', execute)).toHaveLength(0);
+
+      // The keyboard reads the same samples; a stack adds its total.
+      const placed = await panelLayout(j, 'groups');
+      await panel(j, 'groups').getByRole('group', { name: /^Grouped measure/ }).focus();
+      await j.page.keyboard.press('ArrowRight');
+      await expect.poll(() => readout.textContent()).toMatch(/east5west—Total5$/);
+      await j.page.keyboard.press('ArrowRight');
+      await expect.poll(() => readout.textContent()).toMatch(/east—west6Total6$/);
+      expect(await panelLayout(j, 'groups')).toBe(placed);
+      await j.page.keyboard.press('Escape');
+      await expect.poll(() => readout.count()).toBe(0);
 
       j.recorder.reset();
       await j.brush(lines, 0.4, 0.6);
       await expect.poll(() => j.requests('POST', execute).length).toBe(1);
       const range = bodies.at(-1)?.selections.range ?? { from: '', to: '' };
       expect((Date.parse(range.to) - Date.parse(range.from)) / (6 * hour)).toBeCloseTo(0.2, 1);
-      await expect.poll(() => markValues(seriesOf(plot(j, 'Two measures'), 'b'))).toEqual([2]);
+      await expect.poll(async () => seriesValues(await readSamples(plot(j, 'Two measures')), 'b')).toEqual([2]);
     });
   },
   CASE_TIMEOUT,
@@ -2512,7 +2571,7 @@ test(
       await waitVisible(j.page.getByText('Loading metrics…'));
       const text = await j.page.content();
       for (const fromA of [regional.metric, regional.service, 'us-east', 'eu-west', 'A only query']) expect(text).not.toContain(fromA);
-      expect(await j.page.locator('g[data-series-key]').count()).toBe(0);
+      expect(await j.page.locator('[data-legend-series]').count()).toBe(0);
       expect(await j.page.getByTestId('sidebar-recent').textContent()).toContain('No recent items');
 
       namesB.release();
@@ -2789,7 +2848,7 @@ test(
 
       // Support for a brushed window that arrives after Reset cannot replace the original.
       const original = [j.param('from'), j.param('to')];
-      const drawn = await markValues(timeline);
+      const drawn = await readSamples(timeline);
       const late = await holdResponse(j.page, requestTo('POST', summary));
       await j.brush(timeline, 0.2, 0.5);
       expect((await late.fetched).status).toBe(200);
@@ -2800,7 +2859,7 @@ test(
       await late.outcome;
       await j.recorder.waitForSettled();
       expect([j.param('from'), j.param('to')]).toEqual(original);
-      expect(await markValues(timeline)).toEqual(drawn);
+      expect(await readSamples(timeline)).toEqual(drawn);
       expect(await verifyIds(j)).toEqual(newest);
 
       // Six visits and one return keep five distinct entries, newest first, without a single read of their own.

@@ -272,10 +272,10 @@ verification, a clean diff audit, and recorded bounded corrections.
 
 Return the base, candidate, evidence and any constraint on safe deployment
 to the caller. Follow the [delivery sequence](spec-driven-development.md#delivery-sequence)
-for independent review and a short-lived PR to `main`. The caller can run
-an authorized sequence in one session. Confirm integration on `main` before
-dependent work. The implementer never accepts its own work. A diagnostician
-reports causes and fix sites only.
+for local independent review before pushing or opening a PR to `main`.
+In an authorized sequence `$wyrd-deliver` routes fixes to the same implementer
+and confirms integration on `main` before dependent work. The implementer
+never accepts its own work. A diagnostician reports causes and fix sites only.
 
 `SPEC_REVISION_REQUIRED` means approved behavior needs clarification or
 correctness requires a new material decision. Name the contract or boundary

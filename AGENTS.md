@@ -242,14 +242,16 @@ Planning lives in `changes/`; the workflow is
 | `$wyrd-design` | scope initiatives and features, agree on shared architecture and select the next deliverable change |
 | `$wyrd-spec` | fix intent and expensive decisions; only human approval makes a spec authoritative |
 | `$wyrd-plan` | plan independently mergeable vertical slices of an approved change |
+| `$wyrd-deliver` | coordinate or resume approved slices through local review, bounded repairs and authorized PR merges to `main` |
 | `$wyrd-implement` | implement one task with evidence (add `wyrd-ui` in the UI tree) |
 | `$wyrd-task-review` | review one slice independently and record any required fixes in place |
 | `$wyrd-change-review` | final integrated review; `PASS` runs `$wyrd-complete` |
 | `$wyrd-advise` | design questions across Wyrd, Vala, and Bifrost |
 
 Use trunk-based development. Default to one short-lived branch and PR to
-`main` per safe slice. Keep `main` buildable and safe to deploy. Verify,
-review and merge the first working slice before dependent rollout. Feature
+`main` per safe slice. Keep `main` buildable and safe to deploy. Obtain independent
+local PASS before pushing a slice or publishing a repair. Verify and merge
+the first working slice before dependent rollout. Feature
 acceptance and release are separate. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence)
 and [remediation limit](changes/spec-driven-development.md#review-and-remediation).
 After two unsuccessful remediation rounds stop for a maintainer decision.

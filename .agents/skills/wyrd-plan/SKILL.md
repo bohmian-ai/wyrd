@@ -162,6 +162,8 @@ Repair explanations without expanding approved semantics. Planning never
 edits production code, merges or grants readiness.
 Hand the proposed tasks to the caller. If requested, `$wyrd-task-review`
 checks readiness against the approved spec and actual dependencies.
+For authorized delivery of ready slices, hand the selected scope to
+[wyrd-deliver](../wyrd-deliver/SKILL.md).
 
 Return `TASKS_PROPOSED`, `PLAN_BLOCKED`, or `SPEC_REVISION_REQUIRED`, followed by
 task paths and a short summary of the work, verification, and any material

@@ -73,7 +73,8 @@ instructions when tracing source. Build a compact navigation map of owners,
 changed symbols, callers, consumers, and tests; it is a starting point, not a
 coverage claim or a conclusion.
 
-For a slice PR pin the target `main` revision and PR head. Inspect
+Pin the `main` base and local candidate before publication. An open PR
+is unnecessary. For PR updates identify the previous head too. Inspect
 `git diff <base>...<candidate>` and, for a repair,
 `git diff <prior-candidate> <candidate>`. For working trees include untracked
 content. Keep cumulative context available and establish patch correspondence
@@ -90,6 +91,9 @@ state would work.
 Use fresh reviewers independent of implementation. The caller coordinates
 and never validates its own work. Supply the immutable subject, assigned
 obligations, relevant authority and evidence without suggesting a verdict.
+Under [wyrd-deliver](../wyrd-deliver/SKILL.md) the coordinator assigns each
+role directly and records the result. Assigned reviewers stay read-only,
+perform only their role and return to the caller without delegating.
 
 - First review uses one primary reviewer and one independent validator. The
   primary traces behavior, architecture and proof. The validator independently

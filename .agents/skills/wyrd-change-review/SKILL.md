@@ -8,7 +8,11 @@ description: Independently audit an immutable integrated Wyrd change against its
 Determine whether the immutable integrated repository satisfies the approved
 specification exactly. Review remains read-only; completion is a separate
 automatic handoff.
-The maintainer initiates this review; implementation does not launch it.
+The maintainer authorizes final review directly or through
+[wyrd-deliver](../wyrd-deliver/SKILL.md). In a coordinated sequence the
+coordinator assigns reviewers and handles the verdict and completion
+handoff. Assigned reviewers return their assessment without delegating
+or editing the packet.
 
 ## Establish the subject
 
@@ -122,9 +126,9 @@ an assignment. Preserve the count through combined review.
 - `BLOCKED` identifies the missing subject, authority, review or evidence.
   After two unsuccessful repairs, include the independent diagnosis and
   options. Wait for a maintainer decision.
-- `PASS` immediately invokes `$wyrd-complete` with the pinned target,
+- On `PASS` the caller immediately invokes `$wyrd-complete` with the pinned target,
   reviewed PRs and base revisions, verified merge results where landed,
-  acceptance matrix, task closure and completion evidence. Identify any
+  acceptance matrix, task closure, round and completion evidence. Identify any
   pending merge explicitly.
 
 Lead with the verdict and list only material findings and verification limits.

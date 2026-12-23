@@ -24,10 +24,12 @@ features. A roadmap does not authorize implementation. A paused packet does
 not establish completion.
 
 `$wyrd-spec` records one change for human approval. `$wyrd-plan` defines
-small independently testable tasks. `$wyrd-implement` adds evidence to each
-task's acceptance entries. `$wyrd-task-review` updates the current verdict
-and any required corrections in place. Follow the [delivery sequence](spec-driven-development.md#delivery-sequence)
-for independent review, the two-repair limit and authorized Git operations.
+small independently testable tasks. Use [`$wyrd-deliver`](../.agents/skills/wyrd-deliver/SKILL.md)
+to start or resume the [delivery sequence](spec-driven-development.md#delivery-sequence)
+for a change or named tasks. One `$wyrd-implement` writer owns the slice,
+evidence and fixes. Independent `$wyrd-task-review` runs locally before push.
+The coordinator records the verdict, enforces the two-repair limit and
+handles authorized Git and PR operations.
 `$wyrd-change-review` checks the immutable integration, combining review for
 a single task where eligible. Existing approved packets retain their explicit
 requirements and can use their existing review locations.

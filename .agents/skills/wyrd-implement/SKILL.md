@@ -210,14 +210,13 @@ A different conventional implementation is not itself a defect, and convention
 does not override an explicit Wyrd requirement. Route an actual conflict through
 the shared task/spec correction rules; do not invent another obligation.
 
-## Delegate by acceptance scenario
+## Own the assigned slice
 
-Only delegate implementation when authorized and the
-[delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence)
-permits independent work. Give each worker its task, isolated owner, relevant
-rules and verification. Inspect returned assertions and evidence. Keep each
-independent slice in its own worktree and PR. Never collect worker branches
-on a feature branch for their first review.
+Keep one writer through implementation and ordinary repairs. Under
+[wyrd-deliver](../wyrd-deliver/SKILL.md), return any need for a diagnostician
+to the coordinator with the trace, command and diff. The coordinator assigns
+independent slices and read-only roles. Never fan out within the slice.
+On repair, check sibling transitions and callers before handing back the fix.
 
 ## Verify and record evidence
 
@@ -265,6 +264,6 @@ Name the open requirements and impediment. Return `SPEC_REVISION_REQUIRED`
 under the stop rule in Implement. Include the task path, behavioral results,
 material risks and diff or commit reference. Identify the base, what can
 safely run after merge and any remaining exposure or release constraint.
-Use this handoff as the PR summary. The caller handles authorized Git and
-PR actions and can start independent review alongside PR checks.
+The caller uses this handoff for local independent review and handles
+authorized Git and PR actions. Publish only after independent PASS.
 Implementation alone never grants approval, merge or deployment authority.

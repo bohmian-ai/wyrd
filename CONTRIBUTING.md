@@ -166,9 +166,11 @@ each restart; the harness waits and registers the repository again.
 3. Run the [affected checks and mandatory gates](TESTING.md#which-lane-do-i-run)
    from the repository root. Include the results and relevant constraints
    in the existing task evidence or PR description.
-4. Open a PR to `main` when the slice is ready. Independent review and PR
-   checks can run together. Address findings on that PR. Merge only after
-   the applicable checks and approvals pass for the final revision.
+4. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence).
+   Obtain independent local review and PASS before pushing and opening
+   a PR to `main`. Verify and review repairs locally before updating the PR.
+   Merge only after the applicable checks and approvals pass for the final
+   revision.
 5. Start dependent work from the merged result. Independent slices can
    proceed in separate branches. A feature may span several PRs before
    [integrated acceptance](changes/spec-driven-development.md#final-change-verification)

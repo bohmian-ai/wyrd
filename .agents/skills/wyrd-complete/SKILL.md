@@ -16,12 +16,12 @@ including the pinned target, reviewed base revisions, the complete
 `changes/active/<slug>` packet, task-review closure, acceptance matrix,
 completion payload and any verified merge references. For merged work,
 require the reviewed `main` revision containing the accepted slices. For
-combined review use the pinned candidate before the PR merges.
+combined review use the pinned local candidate before publication.
 
 Read `AGENTS.md` and
 [spec-driven development](../../../changes/spec-driven-development.md).
 Read the active spec's materially relevant architecture links. Work on
-the reviewed PR branch or a separate completion worktree at the pinned
+the reviewed slice branch or a separate completion worktree at the pinned
 trunk commit. Require `HEAD` and the active packet to match the reviewed
 target before writing. Leave the caller's `main` checkout alone. Do not
 reinterpret the spec or repeat final review.
@@ -46,8 +46,9 @@ tasks and evidence, and the change-review completion payload. Use proportionate
 Markdown containing:
 
 1. change ID, completion date, reviewed target and actual merged PRs with
-   their resulting commits. For a pending merge record the candidate and PR
-   reference if known. Never infer a merge, deployment or release from PASS.
+   their resulting commits. For a pending merge record the candidate,
+   review round and PR reference if known. Never infer a merge, deployment
+   or release from PASS.
 2. intent and user or operator value;
 3. accepted externally observable behavior and remaining release conditions;
 4. lasting invariants and constraints;
@@ -91,8 +92,9 @@ staged, unstaged, or untracked change at either path returns `BLOCKED`.
 Run `git diff --check`, inspect the complete completion diff, verify that the
 completed record exists and the exact active packet does not, and confirm that
 all repository-relative links resolve. Create a commit only when requested.
-Return the edits for review in the same open PR or, after integration,
-a small documentation PR based on the reviewed `main` revision. Use the
+Return the edits for review in the same slice before publication. After
+integration use a small documentation PR based on the reviewed `main`
+revision. Follow the
 [delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence)
 without reopening product acceptance for record-only edits. Do not retire
 any other active packet.

@@ -16,6 +16,7 @@ change, proceed from design to specification, planning and verified delivery.
 | `wyrd-design` | User intent and repository evidence | Identify scope, settle shared decisions and select a deliverable change. |
 | `wyrd-spec` | Finalized design and supplements | Record the agreement as a concise behavioral contract for human approval. |
 | `wyrd-plan` | Approved spec and finalized design | Carry the agreed approach into cohesive tasks with real inputs, outputs, dependencies and proof. |
+| `wyrd-deliver` | Approved change and planned slices | Coordinate authorized implementation, local review, repairs and integration on `main`. |
 
 Each stage preserves its predecessor's agreement and adds only the detail
 needed for its responsibility. Surface missing material decisions in the
@@ -282,8 +283,12 @@ integration branch. Preserve explicit existing delivery constraints. Resolve
 an incompatible cutover in design before changing the approved sequence.
 Do not migrate existing branches or rewrite history implicitly.
 
-One request can authorize a bounded sequence across named tasks. The caller
-coordinates implementation, verification, independent review and repairs.
+Use [`$wyrd-deliver`](../.agents/skills/wyrd-deliver/SKILL.md) to coordinate
+a change or named subset. The coordinator is the caller for the sequence.
+It assigns one writer per slice, retains that writer for ordinary fixes and
+assigns independent read-only reviewers. Workers return to the coordinator
+without launching other workers. Resume from existing verdicts, task evidence,
+Git and PR state. A status request is read-only.
 Staging, commits, pushes, PR creation or updates, merges and deployment
 each need authorization, which can be given together. Honor the stopping
 point without asking again for covered actions. Implementation alone ends
@@ -293,18 +298,20 @@ at evidence handoff. Report pending actions when authority ends.
    predecessors actually landed and their outputs still work at the starting
    revision. Identify the owner, consumers and proof. Land the first working
    consumer of a shared design before dependent rollout.
-2. **Verify the slice.** Implement and run the affected checks. Hand off an
-   immutable candidate. Open the PR against `main` as soon as authorized
-   and ready for review. Link the task and existing proof when present.
-   Independent review and PR checks can run concurrently.
-   Keep bounded repairs on the same PR. Use [combined review](#final-change-verification)
-   for an eligible single-task change. Without a committed candidate use
-   standalone task review.
-3. **Record the decision.** After standalone PASS, include the [review entry](#record-the-verdict-before-handoff)
-   in the slice PR. For a working-tree review, verify the committed patch
-   matches the reviewed source. For a committed candidate, preserve the
-   reviewed commit reference when appending evidence. Combined PASS uses
-   the completion payload instead.
+2. **Review locally before pushing.** Run the affected checks and commit the
+   verified slice when authorized. Run `$wyrd-task-review` on that immutable
+   candidate. Use [combined review](#final-change-verification) for an eligible
+   single-task change. Without a commit, use standalone working-tree review.
+   [Record the verdict](#record-the-verdict-before-handoff) before handoff.
+   Resolve blockers locally under the [repair limit](#review-and-remediation).
+3. **Publish only after PASS.** Commit the standalone review entry with the
+   reviewed source reference. For a working-tree PASS verify the committed
+   patch matches the reviewed source. Combined PASS uses the completion
+   payload instead. Inspect record-only edits and confirm the source still
+   matches before pushing. Open one PR to `main` linking the task and proof.
+   For a repair after publication, run affected checks and independent closure
+   review locally before updating that PR. Apply the same rule when a new
+   trunk revision changes the patch or invalidates its assumptions.
 4. **Merge the reviewed result.** Require independent PASS, all applicable
    checks green on the final PR revision and repository approvals. Compare
    the proposed merge with the reviewed patch and current `main`. If the
@@ -327,10 +334,11 @@ write sets, independent fixtures and checks, and isolated worktrees. Each
 gets its own PR. Serialize coupled changes, shared packet updates and Cargo
 commands sharing a target. Re-evaluate dependencies as other PRs land.
 
-Stop at missing authority, unresolved dependencies, required redesign or the
-remediation limit. Explain the failed assumption, evidence and options before
-changing approach. A new design needs maintainer direction and any material
-spec change needs renewed approval. Never self-approve.
+Stop the affected slice and its dependents at missing authority, unresolved
+dependencies, required redesign or the remediation limit. Continue other
+independent work within the authorized scope. Explain the failed assumption,
+evidence and options before changing approach. A new design needs maintainer
+direction and any material spec change needs renewed approval. Never self-approve.
 
 To assess delivery, use existing PR, review, Git and CI timestamps to track
 first commit to PR, PR to merge, check duration, first-pass rate, repair
@@ -664,10 +672,13 @@ of the same handoff.
 
 **Stop after two unsuccessful remediation rounds.** Initial discovery is
 round zero. Each reviewed repair increments the count for that task or
-integrated review, even if a different symptom appears. After the second
-unsuccessful repair return `BLOCKED` with open findings. No automatic third
-attempt, scope reset or PASS. The independent validator traces the shared
-cause against the agreed architecture, distinguishing missed defects,
+integrated review, even if a different symptom appears. Local PASS preserves
+the count. If required CI exposes a confirmed defect in that candidate,
+reopen the same entry at its recorded round. A failed check alone consumes
+no round. If the second repair fails review or its PASS is invalidated,
+return `BLOCKED` with open findings before assigning any further fix.
+No automatic third attempt or scope reset. The independent validator
+traces the shared cause against the agreed architecture, distinguishing missed defects,
 regressions, missing proof and scope drift. Report what failed, why and the
 smallest viable options. Wait for the maintainer's decision before further
 repairs or redesign. Record the decision and any newly authorized scope
@@ -677,11 +688,18 @@ with the disposition. A material contract change still requires
 ## Final change verification
 
 For one task covering the complete change, combine task and change review
-on the pinned PR candidate before merge when final review is authorized.
+on the pinned local candidate before publication when final review is authorized.
 Require a committed candidate, independent validation and applicable
 integrated checks. Return both decisions together. If task review already
 passed, reuse it and check the remaining obligations. A task-only PASS never
 authorizes completion.
+
+If changed source or a confirmed CI defect invalidates combined PASS before
+merge, restore the active packet locally from the reviewed commit, even if
+the PR head is unchanged. Withdraw only the matching pending completion
+edits. Reopen the integrated entry with its finding history and the last
+reviewed round. Apply the repair limit before assigning work. Repeat affected
+review and completion before publishing a corrected candidate.
 
 For a change already integrated, pin a `main` commit containing all slices
 and the active packet. Trace each task from its reviewed revision through

@@ -28,7 +28,7 @@ expect() {
     case "$token" in
       *~*) name="${token%%~*}"; value="${token#*~}" ;;
       *!*) name="${token%%!*}"; value="${token#*!}" ;;
-      *) grep -qx -- "$token" "$outputs" || { echo "missing $token in: $(tr '\n' ' ' < "$outputs")"; return; }; continue ;;
+      *) grep -Fqx -- "$token" "$outputs" || { echo "missing $token in: $(tr '\n' ' ' < "$outputs")"; return; }; continue ;;
     esac
     got=" $(grep -m1 "^$name=" "$outputs" | cut -d= -f2-) "
     if [[ "$token" == *~* && "$got" != *" $value "* ]]; then
@@ -163,6 +163,12 @@ check_selection "unclassified path takes the full gate" "full_gate=true" \
 check_selection "planning-only change selects nothing" \
   "any=true full_gate=false ci_lanes= rust_client=false python=false typescript=false docs=false" \
   "changes/active/example/spec.md" "README.md"
+check_selection "skill instructions and metadata alone need no product jobs" \
+  "full_gate=false ci_jobs=[] ui=false package_server=false typescript=false python=false" \
+  ".agents/skills/wyrd-implement/SKILL.md" ".agents/skills/wyrd-ui/agents/openai.yaml" \
+  ".agents/skills/wyrd-ui/references/wyrd-testing-verification.md"
+check_selection "unknown skill tooling still takes the full gate" \
+  "full_gate=true" ".agents/skills/wyrd-implement/scripts/run.py"
 check_selection "docs-only change runs docs checks" \
   "full_gate=false docs=true ui=false ci_lanes= rust_client=false identity=false" \
   "docs/src/index.mdx"
@@ -268,6 +274,14 @@ expect_jobs "Bifrost-only change runs the Bifrost gate, which saves the test cac
   "bifrost: verify:bifrost (cache test, saves cache)" \
   "$(jobs_for crates/vala/bifrost-forge/src/forge/worker.rs)"
 
+expect_jobs "SPA edit with review notes keeps both browser suites without workspace Rust checks" \
+  "rust:journeys: test:identity:ui test:board:ui (cache journeys-typescript, saves cache, on RunsOn)" \
+  "$(jobs_for crates/wyrd/wyrd-server/wyrd-ui/spa/features/dashboards/DashboardPage.tsx changes/active/example/review.md)"
+expect_jobs "SPA plus Rust retains workspace checks and owning family" \
+  "checks: check check:deps (cache clippy, saves cache)
+rust:families: test:wyrd (cache test, saves cache)
+rust:journeys: test:identity:ui test:board:ui (cache journeys-typescript, saves cache, on RunsOn)" \
+  "$(jobs_for crates/wyrd/wyrd-server/wyrd-ui/spa/router.tsx crates/wyrd/wyrd/src/lib.rs)"
 expect_jobs "Rust-only leaf runs no RunsOn job" \
   "checks: check check:deps (cache clippy, saves cache)
 rust:families: test:wyrd (cache test, saves cache)" \

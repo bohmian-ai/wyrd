@@ -15,9 +15,11 @@ An implementation request alone ends at handoff. Never approve your own work.
 Read the approved spec, the original task, and applicable repository authority.
 For remediation, read the relevant `changes/active/<slug>/review.md` entry
 or the existing packet's verdict and remediation task. Respect the
-[repair limit](../../../changes/spec-driven-development.md#review-and-remediation)
-before editing. For integrated findings follow the linked tasks and preserve
-the integrated round count through handoff. The approved spec and governing
+[repair limit](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
+before editing. Check the latest recorded verdict, including integrated
+findings. Return an exhausted repair to the maintainer without edits unless
+their decision authorizes further work. For integrated findings follow
+the linked tasks and preserve the round count through handoff. The approved spec and governing
 authority define behavior. The task and validated findings identify work and
 proof gaps within it. Preserve portions already satisfying the contract.
 

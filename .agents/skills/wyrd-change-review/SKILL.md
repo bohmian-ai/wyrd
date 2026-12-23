@@ -19,6 +19,12 @@ and affected architecture and testing references. Follow CodeGraph instructions.
 Inspect `git diff <base>...<target>` and surrounding code directly. Do not
 persist copies of source or patches.
 
+For a previously reviewed task, verify the standalone verdict is in the
+target and matches the accepted source. If it exists only in the worktree,
+return the pending evidence integration to the caller. Do not discard that
+verdict or restart discovery. An evidence-only commit preserves source
+approval when the reviewed inputs are unchanged.
+
 For a single task covering that exact range without prior PASS, conduct
 [combined review](../../../changes/spec-driven-development.md#final-change-verification).
 Use `$wyrd-task-review` requirements with one independent primary and validator
@@ -93,10 +99,13 @@ contract. A different conventional implementation alone is not a defect.
 
 Return `PASS`, `FIX_REQUIRED`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
 
+After the read-only assessment, the caller [records every non-passing verdict](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
+in the integrated entry before returning, including the exhausted round count,
+open findings and required decision. On resume check this entry before issuing
+an assignment. Preserve the count through combined review.
+
 - `FIX_REQUIRED` returns a bounded assignment under the
   [review rules](../../../changes/spec-driven-development.md#review-and-remediation).
-  The caller updates the integrated entry in `review.md` after review.
-  Keep the count across handoffs, including combined review.
 - `SPEC_REVISION_REQUIRED` routes material decisions to human approval.
 - `BLOCKED` identifies the missing subject, authority, review or evidence.
   After two unsuccessful repairs, include the independent diagnosis and

@@ -39,7 +39,10 @@ GLOBAL = re.compile(
     r"^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|mise\.toml|\.github/)"
 )
 # Paths that select no verification of their own.
-UNVERIFIED = re.compile(r"^(changes/|architecture/|\.agents/skills/wyrd-advise/references/|[^/]+\.md$)")
+UNVERIFIED = re.compile(
+    r"^(changes/|architecture/|[^/]+\.md$"
+    r"|\.agents/skills/wyrd-[a-z-]+/(SKILL\.md|agents/openai\.yaml|references/[^/]+\.md)$)"
+)
 # The docs diagram test reads the wyrd-spec contract bundle, and the error
 # reference is generated from every `#[wyrd_error]` under crate and SDK `src/`
 # trees (docs/scripts/generate_api_docs.py), so those sources are docs inputs
@@ -245,7 +248,9 @@ def ci_jobs(sel, outputs, root):
     if outputs.get("bifrost_only"):
         return plan_jobs([("verify:bifrost", "bifrost", ["verify:bifrost"])])
     lanes = list(sel.lanes)
-    if lanes:
+    # UI inputs have a dedicated type and component job. Browser journeys
+    # build the embedded server, but no Rust sources changed in a UI-only diff.
+    if lanes and not outputs.get("ui_only"):
         lanes = ["check", "check:deps", *lanes]
     if sel.flags.get("identity"):
         lanes.append("test:identity:journey")
@@ -370,6 +375,10 @@ def select(paths, root):
             sel.full_gate(f"global input {path}")
     bifrost = [p for p in paths if BIFROST_ONLY.match(p)]
     bifrost_only = bool(bifrost) and len(bifrost) == len(paths)
+    # A task's review notes do not turn a UI edit into a Rust change.
+    outputs["ui_only"] = not bifrost and all(
+        UI.match(path) or UNVERIFIED.match(path) for path in paths
+    )
 
     try:
         workspace = Workspace(read_metadata(root))

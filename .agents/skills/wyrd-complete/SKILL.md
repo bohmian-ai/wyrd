@@ -27,8 +27,8 @@ Stop with `BLOCKED` if the review did not return `PASS`, the reviewed target
 changed, the active packet is incomplete, the completion payload lacks credible
 evidence, or lasting behavior is missing from or contradicts current
 architecture authority. Missing required architecture or product documentation
-is a `MISSING` implementation finding requiring a review-produced remediation
-task, not completion cleanup.
+is a `MISSING` implementation finding. Return it to the caller for the
+integrated review entry.
 
 Derive `<slug>` from the single reviewed directory entry under
 `changes/active/`, not from unchecked caller text. Accept only a lowercase

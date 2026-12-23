@@ -275,11 +275,15 @@ Do not ask again for steps already authorized.
    path below instead of running two reviews. It requires a candidate commit
    on the change branch, existing or explicitly authorized before review.
    Never merge unreviewed work. Without a commit, use task review alone.
-3. After PASS, commit the reviewed slice and integrate it into the change
-   branch when authorized. Check that the reviewed patch survived integration.
-   Use Git ranges for the next review. If commits are outside scope, return
-   the pinned candidate without accumulating dependent work in a dirty tree.
-   Do not recommit a candidate already reviewed by commit ID.
+3. After standalone task PASS, the caller records the verdict against the
+   pinned source. For a working-tree review, verify that source is unchanged
+   and include the review entry with the slice in one authorized commit.
+   For an already committed slice, include only the new review evidence in
+   an authorized follow-up commit or integration commit. Preserve the reviewed
+   source commit ID. Verify the integrated target contains both the accepted
+   patch and its evidence before starting dependent work or final review.
+   If Git actions are outside scope, leave the entry in place and report the
+   pending handoff. Combined review uses the final payload instead.
 4. Start dependent work from the accepted integration. Parallel implementation
    requires disjoint owners, contracts and write sets, independent fixtures
    and verification, and isolated worktrees. Serialize shared foundations,
@@ -583,6 +587,23 @@ return to integrated review after the affected work is verified. Do not add
 requirements or repeat settled acceptance text. Resolve ambiguity through
 design and spec approval.
 
+### Record the verdict before handoff
+
+After review, the caller updates the same task or integrated entry in
+`review.md` before returning, delegating a fix or changing sessions. In a
+standalone invocation the invoking agent is the caller. Persist every verdict,
+including `BLOCKED` and `SPEC_REVISION_REQUIRED`, with the reviewed revision,
+round, open finding IDs and any decision needed to resume. Keep shared repair
+history in one entry across task and integrated handoffs. The sole exception
+is final PASS, which passes the verdict directly to completion without editing
+the reviewed packet. If recording fails, stop and report the missing handoff.
+
+On resume read the latest entry before acting. A stale committed verdict must
+not override a newer local decision. Reconcile conflicting or missing repair
+history before continuing. A blocked repair stays blocked until the maintainer
+decides how to proceed. Never start a new round for a status check or retry
+of the same handoff.
+
 **Stop after two unsuccessful remediation rounds.** Initial discovery is
 round zero. Each reviewed repair increments the count for that task or
 integrated review, even if a different symptom appears. After the second
@@ -612,10 +633,10 @@ Use specialists for concrete cross-boundary risks. Both review levels return
 same remediation limit. Preserve the count across combined and separate
 reviews of the same repair.
 
-Final review never edits its subject. On failure, return the current assignment
-for the caller to record after review. A final PASS immediately hands the
-validated payload to `$wyrd-complete`. Completion grants no Git or deployment
-authority.
+Final review never edits its subject. The caller
+[records non-passing outcomes](#record-the-verdict-before-handoff) after review.
+A final PASS immediately hands the validated payload to `$wyrd-complete`.
+Completion grants no Git or deployment authority.
 
 ## Primary grounding
 

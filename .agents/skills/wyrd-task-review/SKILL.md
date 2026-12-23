@@ -230,12 +230,11 @@ workarounds. No third assignment without a maintainer decision.
 
 ## Verdict and remediation assignment
 
-Return one verdict for the caller to record in the task's section of
-`changes/active/<slug>/review.md`. For standalone task review, write that
-entry after inspecting the pinned candidate. Record the reviewed range, spec revision, round, verdict,
-evidence references, limitations and remaining findings. Preserve explicit
-existing packet locations when required. In combined review return this
-information in the final payload and leave the target untouched.
+Return one verdict with the reviewed range, spec revision, evidence, limits
+and remaining findings. The caller [records it before handoff](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
+and follows the [commit sequence](../../../changes/spec-driven-development.md#delivery-sequence).
+Keep explicit packet locations. In combined review use the integrated entry
+for non-passing outcomes and the completion payload for final PASS.
 
 - `PASS` requires credible proof of all assigned obligations, independent
   coverage and no unresolved blocker.

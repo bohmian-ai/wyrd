@@ -247,7 +247,7 @@ can span many tasks and PRs. Skills live in `.agents/skills`
 | `$wyrd-plan` | plan independently mergeable vertical slices of an approved change |
 | `$wyrd-deliver` | coordinate the whole packet or a named subset through reviewed PRs to `main` |
 | `$wyrd-implement` | implement one task with evidence (add `wyrd-ui` in the UI tree) |
-| `$wyrd-task-review` | review one slice independently and record any required fixes in place |
+| `$wyrd-task-review` | review one slice independently and report findings to the caller |
 | `$wyrd-change-review` | verify the merged change on `main` and run `$wyrd-complete` on PASS |
 | `$wyrd-advise` | design questions across Wyrd, Vala, and Bifrost |
 

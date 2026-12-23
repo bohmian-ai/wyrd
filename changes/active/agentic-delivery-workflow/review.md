@@ -1,6 +1,12 @@
 # TASK-001 review
 
-Revision 1 received `FIX_REQUIRED` on `9f7de7197`. F-001 concerned retiring
-the packet before merge. Revision 2 keeps it active through integration.
-Reuse the unaffected evidence for REQ-002 through REQ-004. Independent
-review of the revised workflow is pending.
+**PASS** for revision 2 on `dded7bc72` plus the reviewed clarification
+of the reviewer's role in `AGENTS.md`. Base `a02f50470`.
+
+Independent review confirmed REQ-001 across the contributor guidance and
+skills. F-001 is resolved because the packet stays active through merge and
+integrated acceptance. The existing evidence for REQ-002 through REQ-004
+remains valid. No open findings.
+
+Publication, PR checks, human approval, merge and integrated acceptance
+remain pending.

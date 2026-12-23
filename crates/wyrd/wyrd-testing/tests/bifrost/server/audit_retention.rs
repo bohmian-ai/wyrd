@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use bifrost_oracle::oracle::peer::PeerSecurityAudit;
 use wyrd_runtime::Permission;
 use wyrd_runtime::audit::AuditStage;
-use wyrd_server::oracle::PostgresPeerSecurityAudit;
+use wyrd_server_bifrost::oracle::PostgresPeerSecurityAudit;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PrincipalId, PrincipalKindTag, TokenAudience};
 use wyrd_spec::request_id::RequestId;
@@ -204,7 +204,9 @@ async fn subject_actor_decisions_preserve_trusted_identity() -> Result<(), Serve
     let card = uuid::Uuid::now_v7();
     let read = async |token: Option<&str>| -> Result<StatusCode, ServerJourneyError> {
         let request = Request::builder()
-            .uri(format!("/v1/cards/by-uid/Service/{card}"))
+            .uri(format!(
+                "/v1/tenants/test-tenant-1/cards/by-uid/Service/{card}"
+            ))
             .body(Body::empty())?;
         Ok(match token {
             Some(token) => server.oneshot_authenticated(token, request).await?,
@@ -324,7 +326,10 @@ async fn issued_key_audit_keeps_delegation() -> Result<(), ServerJourneyError> {
                 token,
                 Request::builder()
                     .method("POST")
-                    .uri(format!("/v1/principals/{}/credentials", target.id()))
+                    .uri(format!(
+                        "/v1/tenants/test-tenant-1/principals/{}/credentials",
+                        target.id()
+                    ))
                     .body(Body::empty())?,
             )
             .await?;

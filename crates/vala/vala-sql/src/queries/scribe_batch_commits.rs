@@ -496,7 +496,11 @@ pub async fn receipt_streams(
 /// candidate replaced by a later acceptance of the same identity elsewhere is
 /// never removed. Its cost is one index walk of `history.newest` entries per
 /// table plus the shard's receipts, and does not depend on table statistics.
-/// Deleting a receipt removes no accepted row and no other custody.
+/// Deleting a receipt removes no accepted row and no other custody. The
+/// tenant's usage-table receipts are never candidates while it has an
+/// unresolved usage delivery: a retry or takeover resends that delivery
+/// under the same batch ids, and only their receipts make the resend a
+/// duplicate rather than a second count.
 ///
 /// # Errors
 ///

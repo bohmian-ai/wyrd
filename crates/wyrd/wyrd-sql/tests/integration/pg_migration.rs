@@ -1033,6 +1033,12 @@ mod pg_tests {
             &["gateway_batch_files", "gateway_batches"],
         )
         .await;
+        assert_rls_metadata(
+            pool,
+            "verification_finding_%",
+            &["verification_finding_feedback"],
+        )
+        .await;
     }
 
     #[tokio::test]

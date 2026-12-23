@@ -138,7 +138,12 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
         let fqn = format!("bifrost.{}.{}", definition.namespace, definition.name);
         let (column, transform, lookup) =
             builtin_layout_ledger(definition.namespace, definition.name, &fqn);
-        let audit = definition.name == "audit_log";
+        let usage = definition.name == "usage_hourly";
+        let storage_hourly = definition.name == "storage_hourly";
+        let audit = matches!(definition.name, "audit_log" | "query_profiles");
+        // Tracking sorts and Blooms are their own approved layouts, pinned
+        // by `tables::experiments`' layout test.
+        let tracking = definition.namespace == "experiments";
         let declared = (definition.physical_layout)();
         assert_eq!(declared.time_column.as_deref(), Some(column), "{fqn}");
         assert_eq!(
@@ -146,7 +151,19 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
             vec![PartitionFieldWire::new(column, transform)],
             "{fqn} partitions only on its time column"
         );
-        let sort = if audit {
+        let sort = if usage {
+            vec![sort_asc(column), sort_asc("source")]
+        } else if storage_hourly {
+            vec![sort_asc(column), sort_asc("origin")]
+        } else if definition.namespace == "github" {
+            vec![
+                sort_asc("host"),
+                sort_asc("repository_id"),
+                sort_asc("pr_number"),
+                sort_desc(column),
+                sort_desc("generation"),
+            ]
+        } else if audit {
             vec![sort_desc(column)]
         } else {
             vec![
@@ -156,8 +173,12 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
                 sort_desc(column),
             ]
         };
-        assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
-        let blooms: Vec<&str> = if audit {
+        if !tracking {
+            assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
+        }
+        let blooms: Vec<&str> = if usage || storage_hourly || definition.name == "query_profiles" {
+            lookup.to_vec()
+        } else if audit {
             vec![
                 "sub_principal_id",
                 "act_principal_id",
@@ -167,9 +188,23 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
         } else {
             ATTRIBUTION.iter().chain(lookup).copied().collect()
         };
-        assert_eq!(declared.bloom_columns, blooms, "{fqn} Bloom defaults");
+        if !tracking {
+            assert_eq!(declared.bloom_columns, blooms, "{fqn} Bloom defaults");
+        }
         let schema = (definition.schema)();
-        assert_shared_dimensions(&schema, &fqn);
+        if usage || storage_hourly {
+            for dimension in SHARED_DIMENSIONS {
+                assert!(
+                    schema
+                        .fields()
+                        .iter()
+                        .all(|field| field.name() != dimension),
+                    "{fqn} declares no {dimension}"
+                );
+            }
+        } else {
+            assert_shared_dimensions(&schema, &fqn);
+        }
         let field = schema
             .field_with_name(column)
             .unwrap_or_else(|_| panic!("{fqn} has its time column {column}"));
@@ -191,94 +226,7 @@ fn every_builtin_partitions_and_sorts_on_its_time_column() {
     }
 }
 
-/// The storage ledger's pinned time column, partition transform, and
-/// lookup Bloom columns for the built-in `namespace`.`name`.
-///
-/// # Panics
-///
-/// Panics when the built-in has no ledger row; `fqn` names it.
-fn builtin_layout_ledger(
-    namespace: &str,
-    name: &str,
-    fqn: &str,
-) -> (
-    &'static str,
-    PartitionTransformWire,
-    &'static [&'static str],
-) {
-    match (namespace, name) {
-        ("traces", "spans") => (
-            "start_time_unix_nano",
-            PartitionTransformWire::Hour,
-            &["trace_id"],
-        ),
-        ("logs", "records") => (
-            "time_unix_nano",
-            PartitionTransformWire::Hour,
-            &["trace_id"],
-        ),
-        ("metrics", "points") => (
-            "time_unix_nano",
-            PartitionTransformWire::Hour,
-            &["metric_name", "series_id"],
-        ),
-        ("metrics", "series") => (
-            "hour_unix_nano",
-            PartitionTransformWire::Hour,
-            &["series_id", "metric_name"],
-        ),
-        ("gateway", "calls") => ("started_at", PartitionTransformWire::Hour, &["call_id"]),
-        ("drift", "observations") => ("created_at", PartitionTransformWire::Day, &["series"]),
-        ("verification", "results") => (
-            "ended_at",
-            PartitionTransformWire::Day,
-            &[
-                "result_id",
-                "execution_id",
-                "verifier_card_uid",
-                "binding_id",
-                "group_id",
-            ],
-        ),
-        ("verification", "execution_inputs") => (
-            "recorded_at",
-            PartitionTransformWire::Day,
-            &[
-                "execution_id",
-                "verifier_card_uid",
-                "binding_id",
-                "group_id",
-            ],
-        ),
-        ("verification", "execution_outputs") => (
-            "ended_at",
-            PartitionTransformWire::Day,
-            &["result_id", "execution_id"],
-        ),
-        ("verification", "execution_events") => (
-            "occurred_at",
-            PartitionTransformWire::Day,
-            &["event_id", "execution_id", "verifier_card_uid"],
-        ),
-        ("verification", "evidence") => (
-            "recorded_at",
-            PartitionTransformWire::Day,
-            &["evidence_id", "commit", "verifier_card_uid"],
-        ),
-        ("verification", "approvals") => (
-            "decided_at",
-            PartitionTransformWire::Day,
-            &["approval_id", "execution_id"],
-        ),
-        ("storage", "objects") => (
-            "recorded_at",
-            PartitionTransformWire::Day,
-            &["storage_path", "sha256"],
-        ),
-        ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
-        _ => panic!("{fqn} declares no pinned time column"),
-    }
-}
+use super::expiration_tests::builtin_layout_ledger;
 
 /// Asserts `schema` declares each shared dimension exactly once as a
 /// nullable `Utf8` column.
@@ -595,6 +543,11 @@ fn verification_managed_envelope() -> Vec<Field> {
         utf8(ACT_PRINCIPAL_ID, false),
         utf8(wyrd_spec::vala::WYRD_REQUEST_ID, false),
         ts_us_utc(WYRD_INGESTED_AT, false),
+        Field::new(
+            wyrd_spec::vala::WYRD_ROW_ID,
+            DataType::FixedSizeBinary(16),
+            false,
+        ),
     ]
 }
 
@@ -1004,9 +957,9 @@ fn resource_promotions_preserve_final_typed_values() {
     assert_resource_promotions(&metrics, "metrics");
 
     for (fields, width) in [
-        (traces::spans::SPAN_FIELDS, 65),
-        (logs::records::LOG_FIELDS, 46),
-        (metrics::points::METRIC_FIELDS, 59),
+        (traces::spans::SPAN_FIELDS, 66),
+        (logs::records::LOG_FIELDS, 47),
+        (metrics::points::METRIC_FIELDS, 60),
     ] {
         assert_eq!(
             managed_columns::canonical_physical_fields(fields).len(),

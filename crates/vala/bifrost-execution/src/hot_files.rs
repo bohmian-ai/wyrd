@@ -167,10 +167,12 @@ fn build_partitioned_file(
 ) -> DataFusionResult<PartitionedFile> {
     let footer = hints.footers.get(idx).and_then(Option::as_deref);
     let row_ranges = hints.row_ranges.get(idx).and_then(Option::as_deref);
-    let statistics = with_zero_null_proofs(
-        file.statistics(schema, time_column),
+    let footer_pair =
+        footer.map(|footer| (footer.file().footer(), footer.storage_schema().as_ref()));
+    let statistics = with_footer_column_bounds(
+        with_zero_null_proofs(file.statistics(schema, time_column), schema, footer_pair),
         schema,
-        footer.map(|footer| (footer.file().footer(), footer.storage_schema().as_ref())),
+        footer_pair,
     );
     let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
     let path = match objects {
@@ -240,6 +242,59 @@ pub fn with_zero_null_proofs(
             let base = statistics.get_or_insert_with(|| Statistics::new_unknown(schema));
             if let Some(column) = base.column_statistics.get_mut(idx) {
                 column.null_count = Precision::Exact(0);
+            }
+        }
+    }
+    statistics
+}
+
+/// Fills absent per-column `min_value`/`max_value` bounds on `statistics` from
+/// a tenant-proved Vortex `footer` so `DataFusion`'s `FilePruner` can skip
+/// disjoint files under static or join-pushed dynamic predicates before opening
+/// them.
+///
+/// Only `min_value` and `max_value` are populated, leaving `num_rows` and
+/// `null_count` untouched; merged scan statistics stay inexact under
+/// [`hot_file_scan_with_statistics`] unless the caller explicitly proved exact
+/// table-level statistics.
+fn with_footer_column_bounds(
+    mut statistics: Option<Statistics>,
+    schema: &Schema,
+    footer: Option<(&vortex::file::Footer, &Schema)>,
+) -> Option<Statistics> {
+    let Some((footer, storage_schema)) = footer else {
+        return statistics;
+    };
+    if footer.row_count() == 0 {
+        return statistics;
+    }
+    for (idx, field) in schema.fields().iter().enumerate() {
+        let already_bounded = statistics
+            .as_ref()
+            .and_then(|stats| stats.column_statistics.get(idx))
+            .is_some_and(|col| {
+                !matches!(col.min_value, Precision::Absent)
+                    && !matches!(col.max_value, Precision::Absent)
+            });
+        if already_bounded {
+            continue;
+        }
+        let (min, max) =
+            crate::vortex::evidence::exact_column_bounds(footer, storage_schema, field);
+        if min.is_none() && max.is_none() {
+            continue;
+        }
+        let base = statistics.get_or_insert_with(|| Statistics::new_unknown(schema));
+        if let Some(column) = base.column_statistics.get_mut(idx) {
+            if matches!(column.min_value, Precision::Absent)
+                && let Some(min) = min
+            {
+                column.min_value = Precision::Exact(min);
+            }
+            if matches!(column.max_value, Precision::Absent)
+                && let Some(max) = max
+            {
+                column.max_value = Precision::Exact(max);
             }
         }
     }
@@ -442,6 +497,9 @@ pub fn set_time_bounds_checked(
     let column = &mut statistics.column_statistics[index];
     column.min_value = Precision::Exact(scalar(min));
     column.max_value = Precision::Exact(scalar(max));
+    if !schema.field(index).is_nullable() && min != max {
+        column.null_count = Precision::Exact(0);
+    }
     true
 }
 

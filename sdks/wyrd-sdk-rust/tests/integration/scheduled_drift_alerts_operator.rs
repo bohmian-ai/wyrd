@@ -496,13 +496,7 @@ async fn scheduled_binding_rejects_redundant_inputs() {
         ),
     ] {
         let response = reqwest::Client::new()
-            .post(format!(
-                "{}/v1/cards",
-                deployment
-                    .server()
-                    .base_url()
-                    .expect("bound server has a URL")
-            ))
+            .post(deployment.tenant_url("/cards"))
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .header("idempotency-key", name)
             .json(&json!({ "submissions": [{

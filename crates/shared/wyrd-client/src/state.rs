@@ -30,7 +30,7 @@ use wyrd_spec::ids::CardUid;
 use wyrd_spec::reference::{
     CardRef, registration_only_sibling_refs, scope_child_card_refs, unresolved_card_ref_paths,
 };
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use wyrd_spec::registry::{
     ArtifactManifestEntry, RelativeArtifactPath, canonical_artifact_manifest_hash,
 };
@@ -47,13 +47,13 @@ struct HydratedArtifact {
     /// Canonical absolute path to the verified local payload.
     local_path: PathBuf,
     /// Server-declared base64-encoded SHA-256 digest.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     sha256: String,
     /// Verified payload byte length.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     size_bytes: u64,
     /// Optional server-declared MIME type.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     content_type: Option<String>,
 }
 
@@ -203,13 +203,13 @@ struct HydratedStateIndex {
     /// Persisted aliases mapped to canonical exact-reference keys.
     aliases: BTreeMap<String, String>,
     /// Sorted aliases grouped by canonical exact-reference key.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     aliases_by_ref: BTreeMap<String, Vec<String>>,
     /// Verified artifact metadata grouped by canonical exact-reference key.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     artifacts_by_ref: BTreeMap<String, Vec<HydratedArtifact>>,
     /// Confined artifact directories grouped by canonical exact-reference key.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     artifact_dirs_by_ref: BTreeMap<String, PathBuf>,
     /// Native typed Card holders grouped by canonical exact-reference key.
     typed: TypedCards,
@@ -234,18 +234,18 @@ impl HydratedStateIndex {
         let root_key = root_ref.to_string();
         let mut cards_by_ref = BTreeMap::new();
         let mut refs_by_key = BTreeMap::new();
-        #[cfg(feature = "internal")]
+        #[cfg(any(test, feature = "internal"))]
         let mut aliases_by_ref = BTreeMap::<String, Vec<String>>::new();
-        #[cfg(feature = "internal")]
+        #[cfg(any(test, feature = "internal"))]
         let mut artifacts_by_ref = BTreeMap::new();
-        #[cfg(feature = "internal")]
+        #[cfg(any(test, feature = "internal"))]
         let mut artifact_dirs_by_ref = BTreeMap::new();
 
         for item in loaded {
             let key = item.key;
             refs_by_key.insert(key.clone(), item.card_ref);
             cards_by_ref.insert(key.clone(), Arc::new(item.card));
-            #[cfg(feature = "internal")]
+            #[cfg(any(test, feature = "internal"))]
             {
                 let mut item_aliases = item.aliases;
                 item_aliases.sort();
@@ -269,11 +269,11 @@ impl HydratedStateIndex {
             cards_by_ref,
             refs_by_key,
             aliases,
-            #[cfg(feature = "internal")]
+            #[cfg(any(test, feature = "internal"))]
             aliases_by_ref,
-            #[cfg(feature = "internal")]
+            #[cfg(any(test, feature = "internal"))]
             artifacts_by_ref,
-            #[cfg(feature = "internal")]
+            #[cfg(any(test, feature = "internal"))]
             artifact_dirs_by_ref,
             typed,
         })
@@ -333,7 +333,7 @@ impl HydratedStateIndex {
     ///
     /// Returns an invalid-state-bundle error when the key is absent from the
     /// validated alias map.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     fn aliases_by_key(&self, key: &str) -> Result<&[String], WyrdError> {
         self.aliases_by_ref
             .get(key)
@@ -352,7 +352,7 @@ impl HydratedStateIndex {
     ///
     /// Returns an invalid-state-bundle error when the key is absent from the
     /// validated artifact map.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     fn artifacts_by_key(&self, key: &str) -> Result<&[HydratedArtifact], WyrdError> {
         self.artifacts_by_ref
             .get(key)
@@ -371,7 +371,7 @@ impl HydratedStateIndex {
     ///
     /// Returns an invalid-state-bundle error when the key is absent from the
     /// validated reference map.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     fn artifact_dir_by_key(&self, key: &str) -> Result<Option<&Path>, WyrdError> {
         if !self.refs_by_key.contains_key(key) {
             return Err(state_bundle_error(
@@ -393,7 +393,7 @@ impl HydratedStateIndex {
     /// Returns an invalid-state-bundle error when the exact Card key is absent
     /// or an artifact path is not a valid wire path, and propagates
     /// canonicalization failures from `wyrd-spec`.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     fn artifact_manifest_hash_by_key(&self, key: &str) -> Result<Option<String>, WyrdError> {
         let manifest = self
             .artifacts_by_key(key)?
@@ -1188,7 +1188,7 @@ impl WyrdState {
     /// # Errors
     /// Returns `WYRD_SDK_409_BIFROST_CLOSED` after shutdown; `None` means no
     /// writer has started.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn bifrost_metrics(&self) -> Result<Option<crate::bifrost::BifrostMetrics>, WyrdError> {
         Ok(self
             .running_bifrost()?
@@ -1265,7 +1265,7 @@ impl WyrdState {
     ///
     /// Returns an invalid-state-bundle error when the reference is not present
     /// in the validated graph indexes.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn aliases_for(&self, card_ref: &CardRef) -> Result<&[String], WyrdError> {
         let key = card_ref.to_string();
         self.index.aliases_by_key(&key).map_err(|_| {
@@ -1285,7 +1285,7 @@ impl WyrdState {
     ///
     /// Returns `WYRD_SDK_404_UNKNOWN_ALIAS` for an unknown alias or an
     /// invalid-state-bundle error if the artifact index is inconsistent.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn artifact_dir(&self, alias: &str) -> Result<Option<&Path>, WyrdError> {
         let key = self.index.resolve_key(alias)?;
         self.artifact_dir_by_key(key)
@@ -1466,7 +1466,7 @@ impl WyrdState {
     ///
     /// Each Card is the state's shared envelope, so an adapter projection
     /// can retain it without copying.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn cards(&self) -> impl Iterator<Item = (&str, &Arc<Card>)> {
         self.index
             .cards_by_ref
@@ -1478,7 +1478,7 @@ impl WyrdState {
     ///
     /// # Arguments
     /// * `kind` - The Card kind to keep.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn cards_of_kind(&self, kind: CardKind) -> impl Iterator<Item = (&str, &Arc<Card>)> {
         self.index
             .cards_by_ref
@@ -1496,7 +1496,7 @@ impl WyrdState {
     ///
     /// Returns an invalid-state-bundle error when the key is absent from the
     /// validated Card index.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn card_ref_by_key(&self, key: &str) -> Result<&CardRef, WyrdError> {
         self.index.card_ref_by_key(key)
     }
@@ -1510,7 +1510,7 @@ impl WyrdState {
     ///
     /// Returns an invalid-state-bundle error when the key is absent from the
     /// validated alias index.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn aliases_by_key(&self, key: &str) -> Result<&[String], WyrdError> {
         self.index.aliases_by_key(key)
     }
@@ -1524,7 +1524,7 @@ impl WyrdState {
     ///
     /// Returns an invalid-state-bundle error when the key is absent from the
     /// validated graph indexes.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn artifact_dir_by_key(&self, key: &str) -> Result<Option<&Path>, WyrdError> {
         self.index.artifact_dir_by_key(key)
     }
@@ -1542,7 +1542,7 @@ impl WyrdState {
     ///
     /// Returns an invalid-state-bundle or canonicalization error when the
     /// validated index cannot reproduce the Card artifact manifest.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn artifact_manifest_hash_by_key(&self, key: &str) -> Result<Option<String>, WyrdError> {
         self.index.artifact_manifest_hash_by_key(key)
     }
@@ -1737,16 +1737,16 @@ impl BundleReader<'_> {
 
         // The directory and artifacts are validated above either way; only
         // the `internal` introspection surface retains them.
-        #[cfg(not(feature = "internal"))]
+        #[cfg(not(any(test, feature = "internal")))]
         let _ = (artifact_dir, artifacts);
         Ok(LoadedManifestCard {
             key: card_ref.to_string(),
             card_ref,
             card,
             aliases: entry.aliases.clone(),
-            #[cfg(feature = "internal")]
+            #[cfg(any(test, feature = "internal"))]
             artifacts,
-            #[cfg(feature = "internal")]
+            #[cfg(any(test, feature = "internal"))]
             artifact_dir,
         })
     }
@@ -1890,11 +1890,11 @@ impl BundleReader<'_> {
         Ok(HydratedArtifact {
             relative_path: entry.relative_path.clone(),
             local_path: payload,
-            #[cfg(feature = "internal")]
+            #[cfg(any(test, feature = "internal"))]
             sha256: entry.sha256.clone(),
-            #[cfg(feature = "internal")]
+            #[cfg(any(test, feature = "internal"))]
             size_bytes: expected_size,
-            #[cfg(feature = "internal")]
+            #[cfg(any(test, feature = "internal"))]
             content_type: entry.content_type.clone(),
         })
     }
@@ -2407,10 +2407,10 @@ struct LoadedManifestCard {
     /// Manifest aliases validated against their projection files.
     aliases: Vec<String>,
     /// Verified artifacts owned by this Card.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     artifacts: Vec<HydratedArtifact>,
     /// Canonical artifact directory when the Card has artifacts.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     artifact_dir: Option<PathBuf>,
 }
 
@@ -2876,23 +2876,27 @@ pub(crate) mod tests {
             use wyrd_spec::verification::TaskId;
 
             let verifier_ref = test_ref(CardKind::Verifier, "judge", 4);
-            let check = Check::Agent(AgentCall {
-                agent: InlineableRef::Inline(Box::new(AgentSpec {
-                    prompt: if sibling {
-                        InlineableRef::Sibling {
-                            sibling: (&prompt_ref).into(),
-                        }
-                    } else {
-                        InlineableRef::Ref(prompt_ref)
-                    },
-                    execution_route: wyrd_spec::ExecutionRoute::Native {},
-                    tool_names: Vec::new(),
-                    run_config: AgentRunConfigSpec::default(),
-                    verified_by: Vec::new(),
-                })),
-                inputs: BTreeMap::new(),
-                workspace: BTreeMap::new(),
-            });
+            let check = Check::Agent(
+                AgentCall {
+                    agent: InlineableRef::Inline(Box::new(AgentSpec {
+                        prompt: if sibling {
+                            InlineableRef::Sibling {
+                                sibling: (&prompt_ref).into(),
+                            }
+                        } else {
+                            InlineableRef::Ref(prompt_ref)
+                        },
+                        execution_route: wyrd_spec::ExecutionRoute::Native {},
+                        tool_names: Vec::new(),
+                        tool_sources: Vec::new(),
+                        run_config: AgentRunConfigSpec::default(),
+                        verified_by: Vec::new(),
+                    })),
+                    inputs: BTreeMap::new(),
+                    workspace: BTreeMap::new(),
+                }
+                .into(),
+            );
             let verifier = VerifierSpec {
                 requirements: vec![Requirement {
                     id: TaskId::new("judge").expect("fixture requirement id is valid"),
@@ -3235,6 +3239,7 @@ pub(crate) mod tests {
             prompt: InlineableRef::Ref(prompt_ref.clone()),
             execution_route: wyrd_spec::ExecutionRoute::Native {},
             tool_names: Vec::new(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         })

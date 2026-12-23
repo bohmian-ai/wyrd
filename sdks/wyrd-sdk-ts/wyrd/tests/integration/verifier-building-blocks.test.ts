@@ -15,8 +15,9 @@
 // reads twenty notes from one program per Agent. Scripted answer
 // texts also fail the reader's provider, schema, and deadline and the code step
 // and check; scoped and delegated principals exercise every tool grant.
-// `handbook-desk`'s judges mount an uploaded, extracted Artifact and cite the
-// line `fs.read` returned.
+// `handbook-desk`'s judges mount an uploaded Artifact's original and cite the
+// line `fs.read` returned; `raw-pdf-desk`'s judge searches and reads a raw
+// mounted PDF and cites the page it found.
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -31,8 +32,11 @@ import {
   Bifrost,
   Cards,
   type CardTypes,
+  type ExternalTool,
   Principals,
   type RequirementResult,
+  type ToolId,
+  type ToolSource,
   verify,
   type VerificationResult,
   type VerifierInputs,
@@ -54,6 +58,7 @@ import {
   rooted,
   runtimeAccount,
   serverTest,
+  tenantUrl,
   timeline,
 } from "../support/server.js";
 
@@ -87,15 +92,11 @@ const READER_FAILURES: ReadonlyArray<readonly [string, Reply]> = [
 /** The three built-ins the investigator calls, in call order. */
 const TOOLS = ["cards.get", "bifrost.query", "code.run"] as const;
 
+/** The only tools a hosted Agent with a selection offers its model, in order. */
+const CONTROLS = ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"];
+
 /** The stable code of a permission denial, carried by every denied tool call's error. */
 const DENIED = "WYRD_PERMISSION_403_DENIED_RBAC";
-
-/**
- * The stable code of a query the caller may make but whose table no grant
- * covers: Card read admits the query surface for managed verification rows,
- * and an ordinary telemetry table still needs its own query grant.
- */
-const QUERY_FORBIDDEN = "WYRD_VALA_403_QUERY_FORBIDDEN";
 
 /** The permissions every `tool-review` principal holds: run any Verifier and invoke the gateway its investigator calls the model through. */
 const VERIFIES = ["verifier:run", "gateway:invoke"];
@@ -122,8 +123,8 @@ const NESTED = readFileSync(fixture("cards/verifier_building_blocks/programs/nes
 
 /**
  * The Python a `CODE` `evidence-reduction` Agent runs through `code.run`: it
- * lists the notes, reads each one, and searches the note over the limit, then
- * prints only the hits and the search's match count.
+ * lists the notes, reads each one, and searches the note over the limit's
+ * evidence, then prints only the hits, the match count, and their references.
  */
 const REDUCE = readFileSync(fixture("cards/verifier_building_blocks/programs/reduce-notes.py"), "utf8");
 
@@ -134,22 +135,28 @@ const OVER = "n07";
 const NOTES_CITED = [{ slot: "notes", locator: { json_pointer: `/${OVER}` } }];
 
 /**
- * Each `evidence-reduction` Agent's answer once its program returned: the
- * step's hits, and the check's failed Verdict citing the note over the limit
- * with the same hits as data.
+ * Each `evidence-reduction` Agent's answer once `body` carries its program's
+ * result: the step's hits, and the check's failed Verdict citing, by the
+ * references the program printed, the note over the limit, with the same hits
+ * as data.
  */
-const REDUCED: ReadonlyArray<readonly [string, string]> = [
-  ["REDUCE-STEP", JSON.stringify({ hits: [OVER] })],
-  [
-    "REDUCE-CHECK",
-    JSON.stringify({
-      outcome: "failed",
-      reason: "one note is over the limit",
-      citations: NOTES_CITED,
-      data: { hits: [OVER] },
-    }),
-  ],
-];
+function reduced(marker: string, body: string): string {
+  if (marker === "REDUCE-STEP") {
+    return JSON.stringify({ hits: [OVER] });
+  }
+  const messages = (JSON.parse(body) as { messages: { role: string; content: string }[] }).messages;
+  const ran = messages.find((message) => message.role === "tool");
+  const printed = JSON.parse((JSON.parse(ran?.content ?? "{}") as { output: string }).output) as {
+    hits: string[];
+    references: string[];
+  };
+  return JSON.stringify({
+    outcome: "failed",
+    reason: "one note is over the limit",
+    citations: printed.references.map((reference) => ({ reference, quote: null })),
+    data: { hits: printed.hits },
+  });
+}
 
 /** The `scored-judge`'s custom data for an answer naming no scripted case. */
 const SCORED = { score: 0.9, category: "refund" };
@@ -166,8 +173,16 @@ const POLICY = resolve(import.meta.dirname, "../../../../../examples/support-des
  * answers no Verdict until it is asked to correct its reply.
  */
 function upstream(request: ReceivedRequest): Reply {
+  if (request.path === "/mcp") {
+    return mlflow(request);
+  }
   const body = request.body;
   const toolResults = /"role"\s*:\s*"tool"/.test(body);
+  if (body.includes("MLFLOW JUDGE")) {
+    return toolResults
+      ? judgeReply(UNCITED)
+      : toolTurn([toolCall("search-0", "mlflow.search_runs", { experiment: "churn" })]);
+  }
   if (body.includes("REFUND RULES")) {
     const failure = READER_FAILURES.find(([marker]) => body.includes(marker));
     if (failure !== undefined) {
@@ -183,12 +198,17 @@ function upstream(request: ReceivedRequest): Reply {
   if (body.includes("HANDBOOK JUDGE")) {
     return toolResults ? judgeReply(handbookVerdict(body)) : toolTurn(READ_HANDBOOK);
   }
+  if (body.includes("FS JUDGE")) {
+    return rawPdfJudge(body);
+  }
   if (body.includes("INVESTIGATE: NESTED")) {
     return toolResults ? judgeReply('{"done":true}') : toolTurn([toolCall("call-code", TOOLS[2], { source: NESTED })]);
   }
-  const reduced = REDUCED.find(([marker]) => body.includes(`${marker}: CODE`));
-  if (reduced !== undefined) {
-    return toolResults ? judgeReply(reduced[1]) : toolTurn([toolCall("call-code", TOOLS[2], { source: REDUCE })]);
+  const reduction = ["REDUCE-STEP", "REDUCE-CHECK"].find((marker) => body.includes(`${marker}: CODE`));
+  if (reduction !== undefined) {
+    return toolResults
+      ? judgeReply(reduced(reduction, body))
+      : toolTurn([toolCall("call-code", TOOLS[2], { source: REDUCE })]);
   }
   if (body.includes("INVESTIGATE")) {
     return toolResults ? judgeReply('{"done":true}') : toolTurn(INVESTIGATION);
@@ -199,10 +219,18 @@ function upstream(request: ReceivedRequest): Reply {
       : body.includes("HUGE-DATA")
         ? { score: 0.9, category: "x".repeat(70_000) }
         : SCORED;
-    return judgeReply(JSON.stringify({ outcome: "passed", reason: "scored", citations: ANSWER_TEXT, data }));
+    return judgeReply(
+      JSON.stringify({
+        outcome: "passed",
+        reason: "scored",
+        citations: ANSWER_TEXT.map((cited) => ({ ...cited, quote: null })),
+        data,
+      }),
+    );
   }
   if (body.includes("Judge whether")) {
-    return judgeReply(FOLLOWS);
+    // The built-in verdict format requires every citation to carry `quote`.
+    return judgeReply(FOLLOWS.replace("}]}", ',"quote":null}]}'));
   }
   for (const [marker, verdict] of [
     ["REFUSE-POLICY", BREAKS],
@@ -219,20 +247,64 @@ function upstream(request: ReceivedRequest): Reply {
   return { status: 404 };
 }
 
-/** The handbook judge's first turn: read its mounted handbook. */
-const READ_HANDBOOK = [toolCall("call-handbook", "fs.read", { path: "/inputs/handbook.json" })];
+/** What the local `mlflow` MCP server returns from `search_runs`. */
+const MLFLOW_RUNS = { cells: [["remote-mlflow-fixture", 0.91]] };
+
+/**
+ * The local `mlflow` MCP server at the upstream's `/mcp`: one tool,
+ * `search_runs`, answered with {@link MLFLOW_RUNS}. It speaks the `initialize`
+ * handshake only and refuses any other method as unknown, which is how a
+ * client recognizes a server that predates `server/discover`; it offers no
+ * event stream and accepts a notification with no answer.
+ */
+function mlflow(request: ReceivedRequest): Reply {
+  if (request.method !== "POST") {
+    return { status: 405 };
+  }
+  const call = JSON.parse(request.body) as { id?: number; method: string; params?: { protocolVersion?: string } };
+  if (call.id === undefined) {
+    return { status: 202 };
+  }
+  const results: Record<string, unknown> = {
+    initialize: {
+      protocolVersion: call.params?.protocolVersion,
+      capabilities: { tools: {} },
+      serverInfo: { name: "mlflow", version: "1.0.0" },
+    },
+    "tools/list": {
+      tools: [
+        {
+          name: "search_runs",
+          description: "Search an experiment's runs.",
+          inputSchema: { type: "object", properties: { experiment: { type: "string" } }, required: ["experiment"] },
+        },
+      ],
+    },
+    "tools/call": {
+      content: [{ type: "text", text: JSON.stringify(MLFLOW_RUNS) }],
+      structuredContent: MLFLOW_RUNS,
+    },
+  };
+  const answer =
+    call.method in results
+      ? { result: results[call.method] }
+      : { error: { code: -32601, message: "Method not found" } };
+  return { status: 200, body: { jsonrpc: "2.0", id: call.id, ...answer } };
+}
+
+/** The handbook judge's first turn: read its mounted handbook's evidence view. */
+const READ_HANDBOOK = [toolCall("call-handbook", "fs.read", { path: "/inputs/handbook.md", view: "evidence" })];
 
 /**
  * The handbook judge's Verdict once `body` carries its `fs.read` result: a
- * pass citing the one read line holding a `MARKER-` on the slot the read
- * named. A failed read, a wrong call ID or path, or no single marked line
+ * pass citing, by its issued reference, the one unit holding a `MARKER-`. A failed read, a wrong call ID or path, or no single marked line
  * answers no Verdict.
  */
 function handbookVerdict(body: string): string {
   const messages = (JSON.parse(body) as { messages: { role: string; content: string; tool_call_id?: string }[] })
     .messages;
   const read = messages.find((message) => message.role === "tool");
-  let output: { path?: string; sources?: string[]; units?: { text: string; locator: unknown }[] };
+  let output: { path?: string; units?: { text: string; reference: string }[] };
   try {
     output = JSON.parse(read?.content ?? "") as typeof output;
   } catch {
@@ -242,7 +314,7 @@ function handbookVerdict(body: string): string {
   const [unit] = marked;
   if (
     read?.tool_call_id !== "call-handbook" ||
-    output.path !== "/inputs/handbook.json" ||
+    output.path !== "/inputs/handbook.md" ||
     marked.length !== 1 ||
     unit === undefined
   ) {
@@ -252,8 +324,68 @@ function handbookVerdict(body: string): string {
   return JSON.stringify({
     outcome: "passed",
     reason: `the handbook names ${marker}`,
-    citations: [{ slot: output.sources?.[0], locator: unit.locator }],
+    citations: [{ reference: unit.reference, quote: null }],
   });
+}
+
+const RAW_READ = { path: "/inputs/policy.pdf", view: "evidence" };
+const RAW_SEARCH = { ...RAW_READ, query: "escalate" };
+const RAW_CALLS = [
+  { tool: "fs.search", arguments: RAW_SEARCH },
+  { tool: "fs.read", arguments: RAW_READ },
+];
+
+/** The program returns only read units that the search located. */
+const NESTED_EVIDENCE = `import json
+found = await call_tool("fs.search", ${JSON.stringify(RAW_SEARCH)})
+read = await call_tool("fs.read", ${JSON.stringify(RAW_READ)})
+pages = [hit["source"] for hit in found["matches"]]
+print(json.dumps([unit for unit in read["units"] if unit["source"] in pages]))`;
+
+type PdfUnit = { text: string; reference: string; source: { locator: { page: number } } };
+type PdfResult = {
+  matches?: (PdfUnit & { path: string })[];
+  units?: PdfUnit[];
+  output?: string;
+  code?: string;
+  details?: { rule?: string };
+};
+
+/** Read the mock upstream's chat turn, including each structured tool response. */
+function pdfTurn(body: string) {
+  const { messages, tools } = JSON.parse(body) as {
+    messages: { role: string; content: string }[];
+    tools: { function: { name: string } }[];
+  };
+  const prompt = messages.find((message) => message.role === "user")?.content ?? "";
+  const judge = JSON.parse(prompt.split("FS JUDGE: ")[1]) as {
+    calls: { tool: string; arguments: unknown }[];
+    reference?: string;
+  };
+  const returned = messages
+    .filter((message) => message.role === "tool")
+    .map((message) => JSON.parse(message.content) as PdfResult);
+  return { judge, returned, tools };
+}
+
+/** Play the judge's calls one per turn, then quote the read page located by search. */
+function rawPdfJudge(body: string): Reply {
+  const { judge, returned } = pdfTurn(body);
+  const next = judge.calls[returned.length];
+  if (next !== undefined) {
+    return toolTurn([toolCall(`call-${returned.length}`, next.tool, next.arguments)]);
+  }
+  const [search, read] = returned;
+  const page = search?.matches?.[0]?.source.locator.page;
+  const selected =
+    search?.output === undefined
+      ? (read?.units?.filter((unit) => unit.source.locator.page === page) ?? [])
+      : (JSON.parse(search.output) as PdfUnit[]);
+  const citations =
+    judge.reference === undefined
+      ? selected.map((unit) => ({ reference: unit.reference, quote: unit.text }))
+      : [{ reference: judge.reference, quote: null }];
+  return judgeReply(JSON.stringify({ outcome: "passed", reason: "the policy says so", citations }));
 }
 
 /** The `policy-review` inputs: an answer with `text` offering `refund` dollars, the policy, and its trace when there is one. */
@@ -402,7 +534,7 @@ async function assertTools(
     question,
   ).toEqual([...TOOLS]);
   for (const call of calls) {
-    if (allowed.includes(call.tool)) {
+    if (typeof call.tool === "string" && allowed.includes(call.tool)) {
       expect(call.error ?? null, `${question} ${call.tool}`).toBeNull();
       expect(call.output_sha256, `${question} ${call.tool}`).toBeTruthy();
       expect(call.returned_bytes, `${question} ${call.tool}`).toBeGreaterThan(0);
@@ -581,7 +713,6 @@ test("benchmark heap capture holds real conversion work", async ({ desk }) => {
     "refund-within-limit",
   );
 });
-
 test("judge verdict fails the agent check", async ({ desk }) => {
   const result = await reviewNow(desk, review("REFUSE-POLICY: no refunds, policy or not.", 50));
 
@@ -789,7 +920,7 @@ test("file inputs use shared uploads", async ({ server, desk }) => {
 
   const token = await WyrdClient.connect().accessToken();
   for (const content of [readFileSync(path), inMemory]) {
-    const response = await fetch(`${server.baseUrl}/v1/verification/evidence`, {
+    const response = await fetch(`${tenantUrl(server)}/verification/evidence`, {
       method: "POST",
       headers: { "x-wyrd-access-token": `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({
@@ -903,14 +1034,24 @@ test("trace check judges span order and attributes", async ({ server, desk }) =>
 });
 
 test("invalid judge verdicts are inconclusive", async ({ desk }) => {
-  for (const marker of ["JUDGE-MALFORMED", "JUDGE-FOREIGN-CITE"]) {
-    const result = await reviewNow(desk, review(`${marker}: refunds follow our policy.`, 50));
+  const result = await reviewNow(desk, review("JUDGE-MALFORMED: refunds follow our policy.", 50));
+  const judged = requirement(result, "follows-policy");
+  expect(judged.outcome, JSON.stringify(judged)).toBe("inconclusive");
+  expect(judged.reason, "it says why").not.toBe("");
+  expect(result.outcome.verdict).toBe("inconclusive");
+});
 
-    const judged = requirement(result, "follows-policy");
-    expect(judged.outcome, `${marker}: ${JSON.stringify(judged)}`).toBe("inconclusive");
-    expect(judged.reason, `${marker}: it says why`).not.toBe("");
-    expect(result.outcome.verdict, marker).toBe("inconclusive");
-  }
+test("a citation the answer lacks is rejected without changing the judgment", async ({ desk }) => {
+  const result = await reviewNow(desk, review("JUDGE-FOREIGN-CITE: refunds follow our policy.", 50));
+
+  const judged = requirement(result, "follows-policy");
+  expect([judged.outcome, judged.citations ?? []]).toEqual(["passed", []]);
+  expect(judged.rejected_citations).toEqual([
+    {
+      citation: { slot: "answer", locator: { json_pointer: "/note" } },
+      reason: 'slot answer has no location {"json_pointer":"/note"}',
+    },
+  ]);
 });
 
 test("code check fails with citations and is inconclusive otherwise", async ({ desk }) => {
@@ -919,7 +1060,12 @@ test("code check fails with citations and is inconclusive otherwise", async ({ d
   const named = requirement(failed, "names-the-policy");
   expect([named.outcome, named.citations]).toEqual(["failed", ANSWER_TEXT]);
   expect(failed.outcome.verdict).toBe("failed");
-  for (const text of ["CODE-MALFORMED", "CODE-FOREIGN-CITE", "CODE-FORBIDDEN", "CODE-SPIN"]) {
+  const foreign = requirement(await reviewNow(desk, review("CODE-FOREIGN-CITE", 50)), "names-the-policy");
+  expect([foreign.outcome, foreign.citations ?? []]).toEqual(["passed", []]);
+  expect(foreign.rejected_citations?.map((rejected) => rejected.reason)).toEqual([
+    "slot receipt is not evidence this check reaches",
+  ]);
+  for (const text of ["CODE-MALFORMED", "CODE-FORBIDDEN", "CODE-SPIN"]) {
     const result = await reviewNow(desk, review(text, 50));
 
     const judged = requirement(result, "names-the-policy");
@@ -933,7 +1079,7 @@ test("hosted tools need the tool and domain grants", async ({ server, provider, 
   for (const [name, extra, allowed, queryDenial] of [
     ["all_tools", ["tool:invoke", "cards:read", "bifrost_query:read"], TOOLS, DENIED],
     ["no_tool_grant", ["cards:read", "bifrost_query:read"], [], DENIED],
-    ["no_domain_grant", ["tool:invoke", "cards:read"], [TOOLS[0], TOOLS[2]], QUERY_FORBIDDEN],
+    ["no_domain_grant", ["tool:invoke", "cards:read"], [TOOLS[0], TOOLS[2]], DENIED],
   ] as const) {
     const credential = server.scopedApiKey(name, [...VERIFIES, ...extra]);
 
@@ -985,7 +1131,7 @@ function notes(): Record<string, string> {
 const Hits = z.object({ hits: z.array(z.string()) }).strict();
 
 /** Each of `calls` as its recipient and tool, in start order. */
-function recipients(calls: readonly CardTypes.ToolCallRecord[] | undefined): [string, string][] {
+function recipients(calls: readonly CardTypes.ToolCallRecord[] | undefined): [string, CardTypes.ToolId][] {
   return (calls ?? []).map((call) => [call.recipient, call.tool]);
 }
 
@@ -1010,9 +1156,9 @@ async function assertReduced(result: VerificationResult<unknown>): Promise<void>
   for (const calls of [prepared?.tool_calls, checked?.tool_calls]) {
     expect(recipients(calls)).toEqual(expected);
     for (const call of calls ?? []) {
-      expect(call.error ?? null, call.tool).toBeNull();
-      expect(call.output_sha256, call.tool).toMatch(/^[0-9a-f]{64}$/);
-      expect(call.returned_bytes, call.tool).toBeGreaterThanOrEqual(call.tool === "fs.read" ? 4096 : 1);
+      expect(call.error ?? null, JSON.stringify(call.tool)).toBeNull();
+      expect(call.output_sha256, JSON.stringify(call.tool)).toMatch(/^[0-9a-f]{64}$/);
+      expect(call.returned_bytes, JSON.stringify(call.tool)).toBeGreaterThanOrEqual(call.tool === "fs.read" ? 4096 : 1);
     }
   }
 }
@@ -1021,6 +1167,7 @@ test("code_mode_reduces_evidence_and_preserves_citations", async ({ server, prov
   const credential = server.scopedApiKey("code_reducer", [
     ...VERIFIES,
     "verifier:read",
+    "executions:read",
     "tool:invoke",
     "cards:read",
     "bifrost_query:read",
@@ -1066,7 +1213,7 @@ test("code_mode_reduces_evidence_and_preserves_citations", async ({ server, prov
         [TOOLS[1], false],
         [TOOLS[0], true],
       ],
-      `query ${QUERY_FORBIDDEN} repaired True`,
+      `query ${DENIED} repaired True`,
     ],
     [
       "NESTED all_tools",
@@ -1090,7 +1237,7 @@ test("code_mode_reduces_evidence_and_preserves_citations", async ({ server, prov
       name,
     ).toEqual([["model", TOOLS[2], true], ...children.map(([tool, allowed]) => ["code", tool, allowed])]);
     for (const call of calls.filter((each) => each.error != null)) {
-      expect(call.error, name).toContain(QUERY_FORBIDDEN);
+      expect(call.error, name).toContain(DENIED);
       expect([call.output_sha256 ?? null, call.returned_bytes], name).toEqual([null, 0]);
     }
     const turn = provider.received.find(
@@ -1315,6 +1462,86 @@ test("typed_verdict_data_mismatch_keeps_original_result", async ({ provider, des
   expect(scoredCalls(), "nothing is judged again").toBe(judged);
 });
 
+// An authored Agent selects a registered MCP server and its call reads back
+// typed. The administrator registers the upstream's `/mcp` as the `mlflow`
+// Mcp Card and declares a judge selecting its `search_runs`. A caller granted
+// that exact Card UID and tool reaches the server: the model receives its
+// runs and the record names the UID, the upstream tool and the Card version.
+// A caller granted another tool of the same Card is refused before anything
+// reaches the server.
+test("agent calls a registered mcp server by its exact identity", async ({ server, provider }) => {
+  await configureGateway(WyrdClient.connect());
+  const cards = await Cards.connect();
+  const registered = await cards.declare(
+    new verify.Mcp("mlflow", { version: "1.0.0", transport: "http", url: `${provider.url}/mcp` }),
+  );
+  const uid = declared(registered).uid;
+  const source: ToolSource = { kind: "mcp", name: "mlflow", version: "1.0.0", only: ["search_runs"] };
+  const judge = new verify.Agent("mlflow-judge", {
+    execution_route: { kind: "wyrd_gateway", deployment: "openai" },
+    prompt: {
+      provider: "openai",
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "MLFLOW JUDGE. Answer: {{answer}}" }],
+      response_format: "verdict",
+    },
+  }).addToolSource(source);
+  const verifier = new verify.Verifier("mlflow-judged", {
+    inputs: { answer: { type: "string" } },
+    requirements: [
+      new verify.Requirement(
+        "agrees",
+        "The answer agrees with the tracked runs.",
+        verify.Check.agent(judge).inputs({ answer: "inputs.answer" }),
+      ),
+    ],
+  });
+  const receipt = await cards.declare(new verify.Service("mlflow-desk", { version: "1.0.0" }).verifiedBy([verifier]));
+  const bundle = mkdtempSync(join(tmpdir(), "wyrd-ts-mlflow-desk-"));
+  await cards.pull(receipt.root, bundle);
+
+  /** Judge as a new key `name` granted `tool` of the Card; return the call's record, what the model was last sent, and how many calls reached the server. */
+  async function judged(name: string, tool: string): Promise<[CardTypes.ToolCallRecord, string, number]> {
+    const granted: ExternalTool = { mcp_card_uid: uid, tool };
+    const credential = server.scopedApiKey(name, grants({ tool: granted }));
+    const asked = provider.received.length;
+    const state = WyrdState.fromPath(bundle, { client: WyrdClient.connect({ credential }) });
+    const result = await state.run().observe.verify("mlflow-judged", { answer: "yes" });
+    const [checked] = (await details(result.execution_id)).outcome.requirements;
+    expect(checked?.tool_calls, JSON.stringify(checked)).toHaveLength(1);
+    const [record] = checked?.tool_calls ?? [];
+    const since = provider.received.slice(asked);
+    const last = since.filter((request) => request.path === "/v1/chat/completions").at(-1)?.body ?? "";
+    const offered = (JSON.parse(last) as { tools: { function: { name: string } }[] }).tools;
+    expect(offered.map((each) => each.function.name)).toEqual(CONTROLS);
+    const reached = since.filter((request) => request.path === "/mcp" && request.body.includes('"tools/call"'));
+    return [record as CardTypes.ToolCallRecord, last, reached.length];
+  }
+
+  /** The exact Card UID and upstream tool `id` names; a built-in is a test failure. */
+  function external(id: ToolId): ExternalTool {
+    if (typeof id === "string") {
+      throw new Error(`${id} is a built-in`);
+    }
+    return id;
+  }
+
+  const [record, sent, reached] = await judged("mlflow_exact", "search_runs");
+  expect(reached).toBe(1);
+  expect(external(record.tool)).toEqual({ mcp_card_uid: uid, tool: "search_runs" });
+  expect(record.mcp_card).toEqual({ kind: "Mcp", name: "mlflow", version: "1.0.0", uid });
+  expect(record.error ?? null, JSON.stringify(record)).toBeNull();
+  expect(record.returned_bytes).toBeGreaterThan(0);
+  expect(sent).toContain("remote-mlflow-fixture");
+
+  const [refused, kept, served] = await judged("mlflow_other", "delete_run");
+  expect(served, "a refused call never reaches the server").toBe(0);
+  expect(external(refused.tool)).toEqual({ mcp_card_uid: uid, tool: "search_runs" });
+  expect(refused.error).toContain(DENIED);
+  expect(refused.returned_bytes).toBe(0);
+  expect(kept).not.toContain("remote-mlflow-fixture");
+});
+
 test("uploaded artifacts are reused by service judges", async ({ server, provider }) => {
   const marker = `MARKER-${randomBytes(8).toString("hex")}`;
   const source = mkdtempSync(join(tmpdir(), "wyrd-ts-handbook-"));
@@ -1324,10 +1551,12 @@ test("uploaded artifacts are reused by service judges", async ({ server, provide
   const cards = await Cards.connect();
   const handbook = await cards.uploadArtifact(source, {
     metadata: { name: "staff-handbook", version: "1.0.0" },
-    extract: true,
   });
   const files = await cards.listArtifacts(handbook);
-  expect(files.artifacts.map((file) => file.relative_path)).toContain("extracted/handbook.md.json");
+  expect(
+    files.artifacts.map((file) => file.relative_path),
+    "only the originals are published",
+  ).toEqual(["handbook.md", "rota.txt"]);
   const receipt = await cards.declareFromPath(fixture("cards/uploaded_artifacts/handbook-desk.yaml"));
   const bundle = mkdtempSync(join(tmpdir(), "wyrd-ts-handbook-desk-"));
   await cards.pull(receipt.root, bundle);
@@ -1349,8 +1578,141 @@ test("uploaded artifacts are reused by service judges", async ({ server, provide
   expect(judges).toHaveLength(4);
   for (const request of judges) {
     const body = JSON.parse(request.body) as { tools: { function: { name: string } }[]; messages: unknown[] };
-    expect(body.tools.map((tool) => tool.function.name)).toEqual(["fs_read"]);
+    expect(body.tools.map((tool) => tool.function.name)).toEqual(CONTROLS);
     expect(JSON.stringify(body.messages[0])).not.toContain(marker);
     expect(request.body).not.toContain("rota");
+  }
+});
+
+test("raw pdf is searched read and cited without extraction", async ({ server, provider }) => {
+  const marker = `MARKER-${randomBytes(8).toString("hex")}`;
+  const pdf = readFileSync(fixture("cards/artifact_workspaces/marked-policy.pdf"), "latin1").replace(
+    "MARKER-0000000000000000",
+    marker,
+  );
+  const source = mkdtempSync(join(tmpdir(), "wyrd-ts-raw-pdf-"));
+  const file = join(source, "policy.pdf");
+  writeFileSync(file, pdf, "latin1");
+  await configureGateway(WyrdClient.connect());
+  const cards = await Cards.connect();
+  const policy = await cards.uploadArtifact(source, {
+    metadata: { name: "raw-policy", version: "2.3.1" },
+    spec: { artifact_kind: "file", metadata: { source: { type: "str", value: "policy.pdf" } } },
+  });
+  expect(policy.version).toBe("2.3.1");
+  const registered = await cards.get(policy);
+  expect(registered.metadata.version).toBe("2.3.1");
+  expect(registered.spec).toMatchObject({ artifact_kind: "file" });
+  expect(registered.spec).toHaveProperty("metadata", { source: { type: "str", value: "policy.pdf" } });
+  const files = await cards.listArtifacts(policy);
+  expect(
+    files.artifacts.map((each) => [each.relative_path, each.size_bytes]),
+    "only the original",
+  ).toEqual([["policy.pdf", pdf.length]]);
+  const receipt = await cards.declareFromPath(fixture("cards/artifact_workspaces/raw-pdf-desk.yaml"));
+  const bundle = mkdtempSync(join(tmpdir(), "wyrd-ts-raw-pdf-desk-"));
+  await cards.pull(receipt.root, bundle);
+  const stateFor = (role: string, scope: unknown) =>
+    WyrdState.fromPath(bundle, {
+      client: WyrdClient.connect({ credential: server.scopedApiKey(role, grants(scope)) }),
+    });
+  const judge = stateFor("raw_pdf_judge", "all");
+  const artifact = new verify.ArtifactRef(policy);
+  const cited = [{ slot: "policy", locator: { page: 2 }, quote: `Outages escalate with code ${marker}.` }];
+  for (const input of [artifact, artifact, verify.File.path(file)]) {
+    const asked = provider.received.length;
+    const result = await judge
+      .run()
+      .observe.verify("raw-pdf-desk-check", { judge: { calls: RAW_CALLS }, policy: input });
+    const judged = requirement(result, "supported");
+    expect(result.outcome.verdict, JSON.stringify(result)).toBe("passed");
+    expect(judged.citations).toEqual(cited);
+    expect(judged.rejected_citations ?? []).toEqual([]);
+    const checked = (await details(result.execution_id)).outcome.requirements.find((each) => each.id === "supported");
+    expect(checked?.tool_calls?.map((call) => call.tool)).toEqual(["fs.search", "fs.read"]);
+    const requests = provider.received.slice(asked);
+    const [first, searched, read] = requests;
+    expect(first.body, "only a tool shows the marker").not.toContain(marker);
+    expect(pdfTurn(first.body).tools.map((tool) => tool.function.name)).toEqual(CONTROLS);
+    expect(pdfTurn(searched.body).returned[0].matches).toEqual([
+      expect.objectContaining({
+        path: "/inputs/policy.pdf",
+        source: { slot: "policy", locator: { page: 2 } },
+        text: expect.stringContaining(marker),
+      }),
+    ]);
+    expect(pdfTurn(read.body).returned[1].units?.map((unit) => unit.source.locator.page)).toEqual([1, 2]);
+    for (const request of requests) {
+      expect(request.body, "no extraction tool is offered or called").not.toContain("fs.extract");
+    }
+  }
+  expect((await cards.listArtifacts(policy)).artifacts).toEqual(files.artifacts);
+
+  const asked = provider.received.length;
+  const coded = await judge.run().observe.verify("raw-pdf-desk-code", {
+    judge: { calls: [{ tool: "code.run", arguments: { source: NESTED_EVIDENCE } }] },
+    policy: artifact,
+  });
+  expect(coded.outcome.verdict, JSON.stringify(coded)).toBe("passed");
+  expect(requirement(coded, "supported").citations).toEqual(cited);
+  const checked = (await details(coded.execution_id)).outcome.requirements.find((each) => each.id === "supported");
+  expect(recipients(checked?.tool_calls)).toEqual([
+    ["model", "code.run"],
+    ["code", "fs.search"],
+    ["code", "fs.read"],
+  ]);
+  for (const call of checked?.tool_calls ?? []) {
+    expect(call.error ?? null).toBeNull();
+  }
+  for (const request of provider.received.slice(asked)) {
+    expect(request.body).not.toContain("fs.extract");
+  }
+
+  const denied = stateFor("raw_pdf_denied", { tool: "fs.list" });
+  const missing = { path: "/inputs/missing.pdf", view: "evidence" };
+  const unavailable = ["WYRD_SPEC_400_VALIDATION", "workspace_missing"];
+  const refusals = [
+    [
+      denied,
+      { calls: RAW_CALLS },
+      [
+        [DENIED, undefined],
+        [DENIED, undefined],
+      ],
+    ],
+    [
+      judge,
+      {
+        calls: [
+          { tool: "fs.search", arguments: { ...RAW_SEARCH, ...missing } },
+          { tool: "fs.read", arguments: missing },
+        ],
+      },
+      [unavailable, unavailable],
+    ],
+    [
+      judge,
+      { calls: [{ tool: "fs.extract", arguments: { path: RAW_READ.path, output_path: "/work/policy.json" } }] },
+      [["WYRD_AGENT_404_TOOL_NOT_IN_AGENT", undefined]],
+    ],
+    [judge, { calls: [], reference: "ref-0000000000000000-1" }, []],
+  ] as const;
+  for (const [state, script, expected] of refusals) {
+    const before = provider.received.length;
+    const refused = await state.run().observe.verify("raw-pdf-desk-check", {
+      judge: script,
+      policy: verify.File.path(file),
+    });
+    const judged = requirement(refused, "supported");
+    expect(refused.outcome.verdict).toBe("inconclusive");
+    expect(judged.outcome).toBe("inconclusive");
+    expect(judged.citations ?? []).toEqual([]);
+    expect(JSON.stringify(judged)).not.toContain(marker);
+    const requests = provider.received.slice(before);
+    const { returned } = pdfTurn(requests.at(-1)?.body ?? "");
+    expect(returned.map((result) => [result.code, result.details?.rule])).toEqual(expected);
+    for (const request of requests) {
+      expect(request.body, "no refused path hands the marker to the model").not.toContain(marker);
+    }
   }
 });

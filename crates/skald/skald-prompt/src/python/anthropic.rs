@@ -371,7 +371,7 @@ impl PyAnthropicContentBlock {
     /// The block `type`.
     ///
     /// One of `"text"`, `"image"`, `"document"`, `"thinking"`, `"redacted_thinking"`, `"tool_use"`,
-    /// or `"tool_result"`.
+    /// `"tool_result"`, or `"compaction"`.
     #[getter]
     fn kind(&self) -> &'static str {
         match self.b() {
@@ -382,6 +382,7 @@ impl PyAnthropicContentBlock {
             AnthropicContentBlock::RedactedThinking { .. } => "redacted_thinking",
             AnthropicContentBlock::ToolUse { .. } => "tool_use",
             AnthropicContentBlock::ToolResult { .. } => "tool_result",
+            AnthropicContentBlock::Compaction { .. } => "compaction",
         }
     }
     /// Return the `text` of a `"text"` block.

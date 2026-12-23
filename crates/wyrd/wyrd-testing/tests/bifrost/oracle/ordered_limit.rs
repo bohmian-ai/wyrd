@@ -15,7 +15,7 @@ use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::oracle::inspect_persisted_vortex_dict_values;
 use futures_util::TryStreamExt as _;
 use wyrd_client::WyrdClient;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::vala::api::{
     BifrostQueryRequest, NullOrderWire, QueryClass, SortDirectionWire, SortKeyWire,
 };
@@ -171,6 +171,8 @@ async fn run_ordered_limit_query(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(30_000),
+            row_limit: None,
+            profile: false,
         })
         .await?;
     let mut batches = Vec::new();

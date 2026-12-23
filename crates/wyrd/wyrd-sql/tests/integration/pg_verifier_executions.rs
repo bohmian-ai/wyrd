@@ -49,9 +49,10 @@ use wyrd_sql::queries::verifier_executions::{
     Admitted, CancelledExecution, Cause, ClaimedExecution, Completion, DueSettlement,
     EnqueueOutcome, EnqueueRefusal, ExecutionAuthority, ExecutionInput, ExecutionLease,
     ExecutionOrigin, ExecutionStatus, GroupActivity, GroupSelection, PinnedGroup, Prepared,
-    PullRequestBaseline, PullRequestEnd, PullRequestHistory, PullRequestKey, PullRequestTarget,
-    QueueCounts, RetryOutcome, ScheduleOutcome, ScheduleSkip, ScheduleTick, ScheduledAdmission,
-    Settlement, Submission, SubmissionOutcome, TerminalStatus, VerifierExecutionQueue,
+    PullRequestBaseline, PullRequestCause, PullRequestEnd, PullRequestHistory, PullRequestKey,
+    PullRequestPins, PullRequestTarget, QueueCounts, RetryOutcome, ScheduleOutcome, ScheduleSkip,
+    ScheduleTick, ScheduledAdmission, Settlement, Submission, SubmissionOutcome, TerminalStatus,
+    VerifierExecutionQueue,
 };
 use wyrd_sql::row_types::cards::CardStatus;
 
@@ -1197,6 +1198,7 @@ async fn revocation_and_admission_order_on_the_principal() {
                 verifier_card_uid: custom.clone(),
                 card_uid: first_card.clone(),
                 attribution: late.authority.attribution(),
+                error: Some(revoked()),
             }],
         },
         "the admission returns what its fence cancelled"
@@ -1236,6 +1238,7 @@ async fn revocation_and_admission_order_on_the_principal() {
             verifier_card_uid: custom,
             card_uid: second_card,
             attribution: early.authority.attribution(),
+            error: Some(revoked()),
         }],
         "the revocation cancels the admitted execution"
     );
@@ -1321,6 +1324,7 @@ async fn background_admission_of_a_revoked_owner_is_cancelled() {
             verifier_card_uid: verifier,
             card_uid: owner,
             attribution: authority.attribution(),
+            error: Some(revoked()),
         }],
         "the admission returns what its fence cancelled"
     );
@@ -3846,7 +3850,7 @@ async fn scheduled_candidate(
         .expect("the binding is due");
     let authority = background(conn, owner).await;
     match queue
-        .settle_due(conn, due, Some(authority))
+        .settle_due(conn, due, Ok(authority))
         .await
         .expect("due binding settles")
     {
@@ -4361,24 +4365,28 @@ async fn repository_with_bindings(
 ///
 /// # Panics
 /// Panics when the fixed repository id is rejected.
-fn pins(head: &str) -> PullRequestActivation {
-    PullRequestActivation {
-        host: "github.com".to_owned(),
-        repository_id: RepositoryId::new("42").expect("valid repository id"),
-        number: 7,
-        base: PullRequestRef {
-            ref_name: "main".to_owned(),
-            sha: "b".repeat(40),
+fn pins(head: &str) -> PullRequestPins {
+    PullRequestPins {
+        source: PullRequestActivation {
+            host: "github.com".to_owned(),
+            repository_id: RepositoryId::new("42").expect("valid repository id"),
+            number: 7,
+            base: PullRequestRef {
+                ref_name: "main".to_owned(),
+                sha: "b".repeat(40),
+            },
+            head: PullRequestRef {
+                ref_name: "feature".to_owned(),
+                sha: head.repeat(40),
+            },
+            head_repository_id: Some(RepositoryId::new("42").expect("valid repository id")),
         },
-        head: PullRequestRef {
-            ref_name: "feature".to_owned(),
-            sha: head.repeat(40),
-        },
-        head_repository_id: Some(RepositoryId::new("42").expect("valid repository id")),
         delivery_id: Some(Uuid::now_v7().to_string()),
         request_key: None,
         generation: Uuid::now_v7(),
-        members: Vec::new(),
+        cause: PullRequestCause::Synchronize,
+        title: "Add a feature".to_owned(),
+        full_name: "acme/app".to_owned(),
     }
 }
 
@@ -4388,6 +4396,14 @@ fn pr_key(repository: &RepositoryId) -> PullRequestKey<'_> {
         host: "github.com",
         repository_id: repository,
         number: 7,
+    }
+}
+
+/// The error a principal revocation or admission fence records.
+fn revoked() -> VerificationError {
+    VerificationError {
+        code: "principal_revoked".to_owned(),
+        message: "the principal the execution acts for was revoked".to_owned(),
     }
 }
 
@@ -4409,6 +4425,7 @@ async fn stored_cancellations(
             verifier_card_uid: stored.verifier_card_uid,
             card_uid: stored.card_uid,
             attribution: stored.attribution,
+            error: stored.state.error,
         });
     }
     expected.sort_by_key(|cancelled| cancelled.execution_id);
@@ -4475,10 +4492,6 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
         .expect("generation reserves")
         .outcome;
     assert_eq!((a.len(), superseded.len()), (2, 0));
-    let first = PullRequestActivation {
-        members: a.clone(),
-        ..first
-    };
     assert!(
         queue
             .claim(&mut conn, Duration::minutes(5), Duration::minutes(5), 10)
@@ -4489,14 +4502,44 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
     );
     let state = status(&queue, &mut conn, a[0]).await.state;
     assert_eq!(state.status, VerificationExecutionStatus::Pending);
-    assert_eq!(state.pull_request.as_ref(), Some(&first));
+    assert_eq!(state.pull_request.as_ref(), Some(&first.source));
 
     let history = queue
         .lock_pull_request(&mut conn, pr_key(&repository_id))
         .await
         .expect("PR locks");
     let current = history.current.clone().expect("a current generation");
-    assert!(current.reviews(&first) && !current.deactivated);
+    assert!(current.reviews(&first.source) && !current.deactivated);
+    assert_eq!(current.pins, first, "the generation keeps what admitted it");
+    sqlx::query("UPDATE wyrd.cards SET name = 'edited' WHERE card_uid = $1")
+        .bind(repository.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await
+        .expect("the Repository Card is edited");
+    let frozen = queue
+        .lock_pull_request(&mut conn, pr_key(&repository_id))
+        .await
+        .expect("PR locks")
+        .current
+        .expect("a current generation");
+    assert_eq!(
+        (
+            frozen.repository.kind,
+            frozen.repository.name.as_str(),
+            frozen.repository.uid.as_ref()
+        ),
+        (CardKind::Repository, "acme-api", Some(&repository)),
+        "the Repository ref is frozen at admission"
+    );
+    assert_eq!(
+        frozen
+            .executions
+            .iter()
+            .map(|execution| execution.verifier.name.as_str())
+            .collect::<Vec<_>>(),
+        ["review-0", "review-1"],
+        "each member keeps its Verifier ref"
+    );
     assert!(
         current
             .executions
@@ -4533,7 +4576,7 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
     assert_eq!(
         running.input,
         ExecutionInput::PullRequest {
-            pull_request: Box::new(first.clone())
+            pull_request: Box::new(first.source.clone())
         }
     );
     assert_eq!(running.origin, ExecutionOrigin::PullRequest);
@@ -4560,7 +4603,11 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
             state.error.map(|error| error.code).as_deref(),
             Some("pull_request_superseded")
         );
-        assert_eq!(state.pull_request.as_ref(), Some(&first), "pins are kept");
+        assert_eq!(
+            state.pull_request.as_ref(),
+            Some(&first.source),
+            "pins are kept"
+        );
     }
     assert_eq!(
         queue
@@ -4583,7 +4630,7 @@ async fn pull_request_generations_reserve_activate_and_supersede() {
         history.obsolete(t1),
         "an observation older than B is obsolete"
     );
-    assert!(history.current.expect("current").reviews(&second));
+    assert!(history.current.expect("current").reviews(&second.source));
 }
 
 /// A PR generation reserved for a Repository owner revoked after its

@@ -57,6 +57,8 @@ pub struct ClaimRuns {
     rows: u64,
     /// Union of the members' WAL ranges, which the objects make retirable.
     wal: StagedLsnRange,
+    /// Combined metered ingress across the claim's members, if any were metered.
+    usage: Option<crate::usage::UsageSummary>,
 }
 
 impl ClaimRuns {
@@ -76,6 +78,12 @@ impl ClaimRuns {
     #[must_use]
     pub const fn wal(&self) -> StagedLsnRange {
         self.wal
+    }
+
+    /// Returns the claim's combined metered ingress, if any member was metered.
+    #[must_use]
+    pub const fn usage(&self) -> Option<&crate::usage::UsageSummary> {
+        self.usage.as_ref()
     }
 }
 
@@ -159,6 +167,7 @@ impl ClaimAssembler {
         let mut runs = Vec::new();
         let mut wal: Option<StagedLsnRange> = None;
         let mut members = Vec::with_capacity(claim.members().len());
+        let mut member_usages = Vec::new();
         for member in claim.members() {
             let staged = self
                 .stage
@@ -178,6 +187,9 @@ impl ClaimAssembler {
                     max: span.max.max(member_wal.max),
                 }),
             );
+            if let Some(usage) = staged.usage() {
+                member_usages.push(usage.clone());
+            }
             runs.extend_from_slice(staged.run_paths());
             members.push(member.id());
         }
@@ -189,6 +201,17 @@ impl ClaimAssembler {
         let wal = wal.ok_or_else(|| ScribeError::Internal {
             detail: "a claim named no members to assemble".to_owned(),
         })?;
+        let usage = if member_usages.is_empty() {
+            None
+        } else {
+            Some(
+                crate::usage::UsageSummary::combine(member_usages.iter()).map_err(|error| {
+                    ScribeError::Internal {
+                        detail: format!("combine the claim's usage summaries: {error}"),
+                    }
+                })?,
+            )
+        };
         self.stage
             .form_claim(claim.key(), claim.id(), &members, None)
             .await
@@ -200,6 +223,7 @@ impl ClaimAssembler {
             runs,
             rows: claim.rows(),
             wal,
+            usage,
         })
     }
 
@@ -295,11 +319,14 @@ mod tests {
 
     /// Physical schema the fixtures stage, merge, and assemble under.
     fn assembly_schema() -> Arc<Schema> {
-        Arc::new(Schema::new(vec![Field::new(
-            "event_time",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-            false,
-        )]))
+        Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                false,
+            ),
+            crate::tables::fields::ts_us_utc(wyrd_spec::vala::WYRD_INGESTED_AT, false),
+        ]))
     }
 
     /// Freezes one member whose rows interleave with the other member's rows.
@@ -314,10 +341,11 @@ mod tests {
     /// schema.
     fn frozen_member(tenant: DataTenantId, rows: i64, offset: i64, batch: u8) -> FrozenMemtable {
         let schema = assembly_schema();
-        let times =
+        let times: arrow::array::ArrayRef = Arc::new(
             TimestampMicrosecondArray::from_iter_values((0..rows).map(|row| row * 2 + offset))
-                .with_timezone("+00:00");
-        let record = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(times)])
+                .with_timezone("+00:00"),
+        );
+        let record = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&times), times])
             .expect("fixture member batch");
         let arrow_bytes = crate::scribe::memory::retained_arrow_bytes(&record);
         FrozenMemtable {
@@ -336,6 +364,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         }
     }
 

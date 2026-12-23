@@ -12,9 +12,17 @@ use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
+use datafusion::common::tree_node::{Transformed, TreeNode as _};
+use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::context::SessionConfig;
-use datafusion::execution::{SessionState, TaskContext};
+use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::coop::CooperativeExec;
+use datafusion::physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, SortMergeJoinExec, SymmetricHashJoinExec,
+};
 
 use crate::resources::OracleExecution;
 
@@ -157,19 +165,25 @@ impl CatalogProviderList for QueryCatalogList {
 }
 
 /// The process-wide template; it holds no tables and never changes.
-static SHARED: LazyLock<OracleSessionTemplate> = LazyLock::new(|| OracleSessionTemplate {
-    template: bifrost_storage::scan_sizing::default_session_state(),
+static SHARED: LazyLock<OracleSessionTemplate> = LazyLock::new(|| {
+    let base = bifrost_storage::scan_sizing::default_session_state().clone();
+    let template = super::live::LiveUnionBoundary::install(
+        SessionStateBuilder::new_from_existing(base)
+            .with_physical_optimizer_rule(Arc::new(YieldingJoins)),
+    )
+    .build();
+    OracleSessionTemplate { template }
 });
 
 /// A default-featured session state every Oracle session is cloned from.
 #[derive(Debug)]
 pub(crate) struct OracleSessionTemplate {
-    /// `DataFusion`'s default features, shared with wire-scope decoding and
-    /// built once per process in `bifrost-storage`.
+    /// `DataFusion`'s default features plus Oracle's live-union boundary and
+    /// yielding-join rules, built once per process.
     ///
     /// It is never wrapped in a context and never holds a table: its catalog
     /// list is replaced in every session built from it.
-    template: &'static SessionState,
+    template: SessionState,
 }
 
 impl OracleSessionTemplate {
@@ -257,6 +271,45 @@ impl OracleSessionTemplate {
             std::collections::HashMap::new(),
             Arc::clone(execution.runtime()),
         ))
+    }
+}
+
+/// Makes every join in an Oracle plan spend the task's cooperative budget.
+#[derive(Debug)]
+struct YieldingJoins;
+
+impl PhysicalOptimizerRule for YieldingJoins {
+    /// Wraps each join node in a [`CooperativeExec`].
+    ///
+    /// # Errors
+    ///
+    /// Never fails; the signature is the rule trait's.
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|node| {
+            let join = node.downcast_ref::<CrossJoinExec>().is_some()
+                || node.downcast_ref::<NestedLoopJoinExec>().is_some()
+                || node.downcast_ref::<HashJoinExec>().is_some()
+                || node.downcast_ref::<SortMergeJoinExec>().is_some()
+                || node.downcast_ref::<SymmetricHashJoinExec>().is_some();
+            Ok(if join {
+                Transformed::yes(Arc::new(CooperativeExec::new(node)) as Arc<dyn ExecutionPlan>)
+            } else {
+                Transformed::no(node)
+            })
+        })
+        .map(|transformed| transformed.data)
+    }
+
+    fn name(&self) -> &'static str {
+        "wyrd_yielding_joins"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
     }
 }
 
@@ -416,5 +469,48 @@ mod tests {
             ORACLE_BATCH_SIZE,
             "batch size is the fixed Oracle default, not a grant-derived value"
         );
+    }
+
+    /// A query whose join never runs out of rows still yields: a short
+    /// timeout around it elapses instead of the run holding its thread.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the table cannot be registered or the query cannot be
+    /// planned, or when the run is still holding its thread after the
+    /// timeout.
+    #[test]
+    fn an_endless_join_yields_to_a_timeout() {
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("runtime builds");
+            let elapsed = runtime.block_on(async {
+                let context = SessionContext::new_with_state(
+                    OracleSessionTemplate::shared().session(SessionConfig::new()),
+                );
+                let joined = (0..14)
+                    .map(|at| format!("t t{at}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let frame = context
+                    .sql(&format!(
+                        "WITH t(v) AS (VALUES (1), (2), (3), (4), (5), (6)) \
+                         SELECT sum(t0.v) FROM {joined}"
+                    ))
+                    .await
+                    .expect("query plans");
+                tokio::time::timeout(std::time::Duration::from_millis(200), frame.collect())
+                    .await
+                    .is_err()
+            });
+            let _ = sent.send(elapsed);
+        });
+        let elapsed = received
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the join held its thread past the timeout");
+        assert!(elapsed, "the endless join finished");
     }
 }

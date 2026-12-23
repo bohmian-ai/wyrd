@@ -116,34 +116,7 @@ async fn timed_shutdown_phase<T>(
 }
 
 #[cfg(test)]
-mod shutdown_tests {
-    use super::*;
-    use std::time::Duration;
-
-    /// Proves a stalled Scribe phase returns exactly at the caller-owned deadline.
-    #[tokio::test]
-    async fn stalled_shutdown_phase_obeys_caller_deadline() {
-        let deadline = std::time::Instant::now() + Duration::from_millis(10);
-        let completed = await_shutdown_phase(deadline, std::future::pending::<()>()).await;
-
-        assert!(!completed);
-        assert!(std::time::Instant::now() >= deadline);
-    }
-
-    /// Proves an expired budget skips a later Scribe phase without polling it.
-    #[tokio::test]
-    async fn expired_shutdown_phase_is_not_polled() {
-        let polled = Arc::new(AtomicBool::new(false));
-        let probe = Arc::clone(&polled);
-        let completed = await_shutdown_phase(std::time::Instant::now(), async move {
-            probe.store(true, Ordering::Release);
-        })
-        .await;
-
-        assert!(!completed);
-        assert!(!polled.load(Ordering::Acquire));
-    }
-}
+mod lifecycle_tests;
 
 /// Build a test-tier `DataFusion` pool with an explicit bounded ceiling.
 #[cfg(any(test, feature = "test-support"))]
@@ -241,6 +214,13 @@ struct PersistenceDependencies {
     hot_sources: Arc<hot_source::ScribeHotSourceRegistry>,
     /// Catalog holding the retained revisions staged members are written under.
     catalog: Option<Arc<BifrostCatalog>>,
+    /// Late-bound emitter that writes published `UsageSummary` rows directly
+    /// to `bifrost.system.usage_hourly` before retiring staged records.
+    usage_emitter: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+    /// Late-bound in-memory observer reconciled on the persistence CPU lane
+    /// when canonical [`crate::usage::meter_rows`] refines an append-time
+    /// estimate.
+    ingress_observer: Arc<std::sync::OnceLock<Arc<dyn crate::usage::IngressBudgetObserver>>>,
     /// This Scribe's advisory Variant layouts, shared with its shards.
     variant_layouts: Arc<layout_cache::VariantLayoutCache>,
 }
@@ -309,6 +289,12 @@ pub struct ScribeImpl {
     shutdown_state: std::sync::atomic::AtomicU8,
     /// Wakes callers waiting for the shutdown owner to finish.
     shutdown_notify: tokio::sync::Notify,
+    /// Late-bound emitter that writes published `UsageSummary` rows directly
+    /// to `bifrost.system.usage_hourly` before retiring staged records.
+    usage_emitter: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+    /// Late-bound in-memory observer updated on first durable commit of
+    /// metered tenant batches for real-time `bifrost_ingress` budgets.
+    ingress_observer: Arc<std::sync::OnceLock<Arc<dyn crate::usage::IngressBudgetObserver>>>,
     /// Wakes test-tier observers after the owner enters draining.
     #[cfg(any(test, feature = "test-support"))]
     shutdown_draining_notify: tokio::sync::Notify,
@@ -1128,6 +1114,8 @@ impl ScribeImpl {
             geometry,
             hot_sources,
             catalog,
+            usage_emitter,
+            ingress_observer,
             variant_layouts,
         } = dependencies;
         persistence::PersistenceRuntime::start(
@@ -1142,6 +1130,8 @@ impl ScribeImpl {
                 geometry,
                 hot_sources,
                 catalog,
+                usage_emitter,
+                ingress_observer,
                 variant_layouts,
                 #[cfg(any(test, feature = "test-support"))]
                 faults,
@@ -1185,6 +1175,8 @@ impl ScribeImpl {
     fn persistence_dependencies(
         config: &ScribeBuildConfig,
         shards: &shards::ScribeShardStartConfig,
+        usage_emitter: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+        ingress_observer: Arc<std::sync::OnceLock<Arc<dyn crate::usage::IngressBudgetObserver>>>,
     ) -> PersistenceDependencies {
         PersistenceDependencies {
             operator: Arc::clone(&config.operator),
@@ -1196,14 +1188,38 @@ impl ScribeImpl {
             geometry: config.geometry,
             hot_sources: Arc::clone(&shards.hot_sources),
             catalog: config.catalog.clone(),
+            usage_emitter,
+            ingress_observer,
             variant_layouts: Arc::clone(&shards.variant_layouts),
         }
     }
 
-    /// Builds the complete Scribe ownership graph from server-provisioned dependencies.
-    ///
-    /// This is the single internal construction path used by production and
-    /// embedded factories. It creates persistence before the fixed shard
+    /// Attaches memory workloads and encoder retention to `config.execution_pools`,
+    /// and initializes receipt cleanup health and admission control for `config`.
+    fn prepare_runtime_components(
+        config: &mut ScribeBuildConfig,
+        memory: &crate::resources::ScribeResources,
+    ) -> (
+        Option<Arc<receipt_cleaner::CleanupHealth>>,
+        AdmissionController,
+    ) {
+        let cleanup = config
+            .persistence
+            .as_ref()
+            .is_some_and(|persistence| persistence.operator_pool.is_some())
+            .then(|| Arc::new(receipt_cleaner::CleanupHealth::default()));
+        let admission =
+            AdmissionController::with_cleanup(config.admission, memory.clone(), cleanup.clone());
+        let pools = &mut config.execution_pools;
+        pools.ingress_cpu.join_lanes(memory.workloads());
+        pools
+            .ingress_cpu
+            .retain_encoders(memory.clone(), config.ingest_limits.max_frame_bytes);
+        pools.persistence_cpu.join_lanes(memory.workloads());
+        (cleanup, admission)
+    }
+
+    /// Builds a [`Scribe`] from its validated dependencies and runtime
     /// owners so every child receives the same lanes, WAL identity, memory
     /// ledger, and coordination runtime.
     ///
@@ -1215,26 +1231,21 @@ impl ScribeImpl {
         let memory = config.resources.clone();
         let memory_ownership =
             memory::ScribeOwnership::new(&memory).expect("zero-sized root ownership must be valid");
-        let cleanup = config
-            .persistence
-            .as_ref()
-            .is_some_and(|persistence| persistence.operator_pool.is_some())
-            .then(|| Arc::new(receipt_cleaner::CleanupHealth::default()));
         let freeze_limit_bytes = config.admission.immutable_limit_bytes;
-        let admission =
-            AdmissionController::with_cleanup(config.admission, memory.clone(), cleanup.clone());
-        let pools = &mut config.execution_pools;
-        pools.ingress_cpu.join_lanes(memory.workloads());
-        pools
-            .ingress_cpu
-            .retain_encoders(memory.clone(), config.ingest_limits.max_frame_bytes);
-        pools.persistence_cpu.join_lanes(memory.workloads());
+        let (cleanup, admission) = Self::prepare_runtime_components(&mut config, &memory);
         let mut shard_config =
             Self::shard_start_config(&config, memory_ownership, freeze_limit_bytes);
+        let usage_emitter = Arc::new(std::sync::RwLock::new(None));
+        let ingress_observer = Arc::new(std::sync::OnceLock::new());
         let persistence = config.persistence.take().map(|persistence| {
             Self::start_persistence(
                 persistence,
-                Self::persistence_dependencies(&config, &shard_config),
+                Self::persistence_dependencies(
+                    &config,
+                    &shard_config,
+                    Arc::clone(&usage_emitter),
+                    Arc::clone(&ingress_observer),
+                ),
                 &config.coordination_runtime,
             )
         });
@@ -1290,6 +1301,8 @@ impl ScribeImpl {
             closed: AtomicBool::new(false),
             shutdown_state: std::sync::atomic::AtomicU8::new(SHUTDOWN_RUNNING),
             shutdown_notify: tokio::sync::Notify::new(),
+            usage_emitter,
+            ingress_observer,
             #[cfg(any(test, feature = "test-support"))]
             shutdown_draining_notify: tokio::sync::Notify::new(),
             #[cfg(any(test, feature = "test-support"))]
@@ -1310,6 +1323,46 @@ impl ScribeImpl {
             decoded_request_limit_for_test: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             receipt_offset_micros_for_test: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    /// Returns this Scribe pod's node UUID.
+    #[must_use]
+    pub fn node_id_uuid(&self) -> uuid::Uuid {
+        self.stream.node_id.as_uuid()
+    }
+
+    /// Binds the emitter that writes published `UsageSummary` rows directly to
+    /// `bifrost.system.usage_hourly` before retiring staged records.
+    pub fn set_usage_emitter(&self, emitter: Arc<dyn crate::usage::UsageEmitter>) {
+        *self
+            .usage_emitter
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(emitter);
+    }
+
+    /// Binds the in-memory observer invoked on Scribe's first durable commit
+    /// of a metered tenant batch for real-time `bifrost_ingress` budgets.
+    pub fn set_ingress_observer(&self, observer: Arc<dyn crate::usage::IngressBudgetObserver>) {
+        let _ = self.ingress_observer.set(observer);
+    }
+
+    /// Oldest unemitted usage instant on this pod, or `None` when no active
+    /// memtable or unretired staged record holds unemitted usage.
+    #[must_use]
+    pub fn oldest_unemitted_usage_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let memtable_oldest = self
+            .aggregate_memtable_stats()
+            .ok()
+            .and_then(|stats| stats.oldest_unemitted_usage_at);
+        let staging_oldest = self
+            .persistence
+            .as_ref()
+            .and_then(|p| p.oldest_unemitted_usage_at());
+        match (memtable_oldest, staging_oldest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
         }
     }
 
@@ -2078,32 +2131,26 @@ impl Scribe for ScribeImpl {
             record_scribe_rejection("closed");
             return Err(ScribeError::IngressClosed);
         }
-        let admission = self
-            .prepare_and_dispatch(frame)
-            .await
-            .inspect_err(|error| {
-                let reason = match error {
-                    ScribeError::UnsupportedWalVersion { .. } | ScribeError::WalDiskFull => {
-                        Some("wal")
-                    }
-                    ScribeError::PayloadTooLarge { .. }
-                    | ScribeError::DecodedPayloadTooLarge { .. }
-                    | ScribeError::InvalidFrame
-                    | ScribeError::ContractViolation(_)
-                    | ScribeError::FingerprintMismatch { .. }
-                    | ScribeError::TableNotFound { .. }
-                    | ScribeError::CardScopeDenied
-                    | ScribeError::StreamMismatch { .. }
-                    | ScribeError::BatchConflict => Some("invalid"),
-                    ScribeError::IngressClosed
-                    | ScribeError::IngestBusy { .. }
-                    | ScribeError::Internal { .. } => None,
-                };
-                if let Some(reason) = reason {
-                    record_scribe_rejection(reason);
-                }
-            })?;
-        Ok(admission)
+        self.prepare_and_dispatch(frame).await.inspect_err(|error| {
+            let reason = match error {
+                ScribeError::UnsupportedWalVersion { .. } | ScribeError::WalDiskFull => Some("wal"),
+                ScribeError::PayloadTooLarge { .. }
+                | ScribeError::DecodedPayloadTooLarge { .. }
+                | ScribeError::InvalidFrame
+                | ScribeError::ContractViolation(_)
+                | ScribeError::FingerprintMismatch { .. }
+                | ScribeError::TableNotFound { .. }
+                | ScribeError::CardScopeDenied
+                | ScribeError::StreamMismatch { .. }
+                | ScribeError::BatchConflict => Some("invalid"),
+                ScribeError::IngressClosed
+                | ScribeError::IngestBusy { .. }
+                | ScribeError::Internal { .. } => None,
+            };
+            if let Some(reason) = reason {
+                record_scribe_rejection(reason);
+            }
+        })
     }
 }
 
@@ -2154,790 +2201,4 @@ impl Drop for ScribeIngressTelemetryGuard {
     }
 }
 
-#[cfg(test)]
-mod pressure_config_tests {
-    use super::ScribePressureConfig;
-    use std::time::Duration;
-
-    /// The D83 defaults are the locked 75/50/600 s triple that T40 reads.
-    #[test]
-    fn default_is_the_locked_d83_triple() {
-        let config = ScribePressureConfig::default();
-        assert_eq!(config.ingress_high_water_percent, 75);
-        assert_eq!(config.ingress_low_water_percent, 50);
-        assert_eq!(config.seal_max_age, Duration::from_mins(10));
-    }
-
-    /// A low-water at or above high-water is clamped strictly below it, so the
-    /// hysteresis invariant `low < high` can never be inverted by config.
-    #[test]
-    fn new_clamps_low_water_strictly_below_high_water() {
-        let inverted = ScribePressureConfig::new(60, 90, Duration::from_secs(5));
-        assert_eq!(inverted.ingress_high_water_percent, 60);
-        assert_eq!(inverted.ingress_low_water_percent, 59);
-        assert!(inverted.ingress_low_water_percent < inverted.ingress_high_water_percent);
-
-        let equal = ScribePressureConfig::new(75, 75, Duration::from_secs(5));
-        assert_eq!(equal.ingress_low_water_percent, 74);
-    }
-}
-
-#[cfg(test)]
-mod constructor_rotation_tests {
-    use super::*;
-
-    /// Embedded construction preserves production-selected WAL, memtable, and
-    /// age thresholds when no test-only override is supplied.
-    #[tokio::test]
-    async fn embedded_constructor_preserves_selected_wal_rotation_target() {
-        let segment_bytes = 37 * 1024 * 1024;
-        let wal_root = tempfile::tempdir().expect("WAL root");
-        let wal = Arc::new(
-            wal::WalWriter::new(
-                wal_root.path(),
-                *uuid::Uuid::now_v7().as_bytes(),
-                1,
-                wal::WalConfig::new(segment_bytes).expect("nondefault WAL config"),
-            )
-            .expect("nondefault WAL writer"),
-        );
-        let operator = Arc::new(object_store::memory::InMemory::new());
-        let scribe = ScribeImpl::try_new_for_embedded_with_wal_sync_delay_and_admission(
-            operator,
-            Arc::clone(&wal),
-            &uuid::Uuid::now_v7().to_string(),
-            1,
-            Duration::ZERO,
-            AdmissionConfig::default(),
-        )
-        .expect("embedded Scribe");
-        assert_eq!(wal.segment_bytes(), segment_bytes);
-        assert_eq!(
-            scribe.pressure_config.seal_max_age,
-            ScribePressureConfig::default().seal_max_age
-        );
-        scribe
-            .shutdown(std::time::Instant::now() + Duration::from_secs(1))
-            .await;
-    }
-
-    /// Embedded construction applies every explicitly selected test-tier
-    /// threshold to the same shard-owner graph used by production boot.
-    #[tokio::test]
-    async fn embedded_constructor_applies_geometry_for_test_override() {
-        let segment_bytes = 41 * 1024 * 1024;
-        let memtable_bytes = 23 * 1024 * 1024;
-        let max_age = Duration::from_secs(7);
-        let scaled_target_bytes = 3 * 1024 * 1024;
-        let wal_root = tempfile::tempdir().expect("WAL root");
-        let wal = Arc::new(
-            wal::WalWriter::new(
-                wal_root.path(),
-                *uuid::Uuid::now_v7().as_bytes(),
-                1,
-                wal::WalConfig::new(segment_bytes).expect("nondefault WAL config"),
-            )
-            .expect("nondefault WAL writer"),
-        );
-        let operator = Arc::new(object_store::memory::InMemory::new());
-        let admission = AdmissionConfig::default();
-        let configured_request_bytes = 201 * 1024 * 1024;
-        let defaults = crate::limits::IngestLimits::default();
-        let ingest_limits = crate::limits::IngestLimits {
-            max_frame_bytes: configured_request_bytes,
-            otlp: crate::limits::OtlpWireLimits {
-                request_bytes: configured_request_bytes,
-                ..defaults.otlp
-            },
-            ..defaults
-        };
-        let resources = embedded_scribe_resources(admission);
-        let scribe = ScribeImpl::new_for_embedded_with_runtime_config_and_admission_and_memory(
-            operator,
-            wal,
-            &uuid::Uuid::now_v7().to_string(),
-            1,
-            ScribeEmbeddedConfig {
-                catalog: None,
-                lane_config: ScribeLaneConfig::for_resources(&resources),
-                admission,
-                coordination_runtime: Handle::current(),
-                persistence: None,
-                resources,
-                staging_file_publisher: None,
-                geometry_for_test: Some(
-                    geometry::ScribeGeometry::for_memtable_budget(
-                        segment_bytes,
-                        memtable_bytes,
-                        max_age,
-                        scaled_target_bytes,
-                    )
-                    .expect("nondefault geometry"),
-                ),
-            },
-        )
-        .with_ingest_limits_for_test(ingest_limits);
-
-        assert_eq!(
-            scribe.geometry_for_test().wal_segment_bytes(),
-            segment_bytes
-        );
-        assert_eq!(scribe.pressure_config.seal_max_age, max_age);
-        assert_eq!(
-            scribe.geometry_for_test().staging_target_file_size_bytes(),
-            scaled_target_bytes,
-            "the scaled assembled-object target reaches the running Scribe"
-        );
-        assert_eq!(scribe.ingest_limits, ingest_limits);
-        scribe
-            .shutdown(std::time::Instant::now() + Duration::from_secs(1))
-            .await;
-    }
-}
-
-#[cfg(test)]
-mod telemetry_tests {
-    /// Decode scratch remains charged during construction and settles separately.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the production-equivalent root cannot reserve, split, or
-    /// release the exact decode capacities.
-    #[tokio::test]
-    async fn otlp_decode_scratch_split_settles_exactly_once() {
-        let scribe = super::ScribeImpl::default();
-        let baseline = scribe
-            .memory
-            .snapshot()
-            .expect("baseline resource snapshot")
-            .scribe_memory_used_bytes;
-        let mut owner =
-            <super::ScribeImpl as crate::contracts::Scribe>::reserve_otlp_decode(&scribe, 1024)
-                .expect("decode owner reservation");
-        assert_eq!(
-            scribe
-                .memory
-                .snapshot()
-                .expect("reserved resource snapshot")
-                .scribe_memory_used_bytes,
-            baseline + 1024
-        );
-
-        let scratch = owner.split_scratch(256).expect("scratch split");
-        assert_eq!(
-            scribe
-                .memory
-                .snapshot()
-                .expect("split resource snapshot")
-                .scribe_memory_used_bytes,
-            baseline + 1024
-        );
-        drop(scratch);
-        assert_eq!(
-            scribe
-                .memory
-                .snapshot()
-                .expect("scratch release snapshot")
-                .scribe_memory_used_bytes,
-            baseline + 768
-        );
-        let decoded = crate::contracts::DecodedOtlp::new((), 1, owner);
-        assert_eq!(decoded.decode_bytes, 768);
-        drop(decoded);
-        assert_eq!(
-            scribe
-                .memory
-                .snapshot()
-                .expect("terminal resource snapshot")
-                .scribe_memory_used_bytes,
-            baseline
-        );
-    }
-
-    /// The steady-state age path emits only root-owned capacity metric families.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the embedded production-equivalent Scribe cannot emit its
-    /// root snapshot or when a legacy competing capacity family is observed.
-    #[tokio::test]
-    async fn root_resource_metrics_replace_legacy_capacity_families() {
-        let recorder = wyrd_bench::BenchmarkRecorder::default();
-        metrics::with_local_recorder(&recorder, || {
-            super::ScribeImpl::default().check_age(std::time::Instant::now());
-        });
-        let snapshot = recorder.snapshot();
-        assert!(
-            snapshot
-                .gauges
-                .keys()
-                .any(|key| key.starts_with("bifrost_resource_memory_bytes{"))
-        );
-        assert!(
-            snapshot
-                .gauges
-                .keys()
-                .any(|key| key.starts_with("bifrost_resource_scratch_bytes{"))
-        );
-        assert!(snapshot.gauges.keys().all(|key| {
-            !key.starts_with("bifrost_memory_reserved_bytes")
-                && !key.starts_with("bifrost_memory_limit_bytes")
-        }));
-    }
-
-    /// Dropping the ingress owner drains its exact active gauge without identity labels.
-    #[test]
-    fn ingress_telemetry_guard_cancellation_drains_active_zero() {
-        let recorder = wyrd_bench::BenchmarkRecorder::default();
-        metrics::with_local_recorder(&recorder, || {
-            let active = metrics::gauge!("bifrost_scribe_ingress_active");
-            active.increment(1.0);
-            drop(super::ScribeIngressTelemetryGuard(active));
-        });
-        let snapshot = recorder.snapshot();
-        assert!(
-            snapshot
-                .gauges
-                .get("bifrost_scribe_ingress_active")
-                .is_some_and(|value| value.abs() <= f64::EPSILON)
-        );
-        assert!(!snapshot.gauges.keys().any(|key| {
-            ["tenant", "table", "path", "request", "node", "error", "sql"]
-                .iter()
-                .any(|forbidden| key.contains(forbidden))
-        }));
-    }
-
-    /// Every ceiling rejection reason is a closed `snake_case` label with no identity.
-    ///
-    /// Emitting all five D84 ceilings through
-    /// [`super::record_scribe_ceiling_rejection`] proves the write-path rejection
-    /// counter labels the ceiling that tripped and never widens the label set
-    /// with tenant, table, path, request, node, error, or sql identity.
-    #[test]
-    fn write_path_metrics_carry_no_tenant_or_table_label() {
-        use super::ScribeRejectionCeiling;
-        let recorder = wyrd_bench::BenchmarkRecorder::default();
-        metrics::with_local_recorder(&recorder, || {
-            for ceiling in [
-                ScribeRejectionCeiling::ProcessMemory,
-                ScribeRejectionCeiling::ScribeChild,
-                ScribeRejectionCeiling::IngressSublimit,
-                ScribeRejectionCeiling::BifrostParent,
-            ] {
-                super::record_scribe_ceiling_rejection(ceiling);
-            }
-        });
-        let snapshot = recorder.snapshot();
-        for reason in [
-            "process_memory",
-            "scribe_child",
-            "ingress_sublimit",
-            "bifrost_parent",
-        ] {
-            let key = format!("bifrost_scribe_rejections_total{{reason=\"{reason}\"}}");
-            assert_eq!(
-                snapshot.counters.get(&key).copied(),
-                Some(1),
-                "missing ceiling rejection {key}"
-            );
-        }
-        assert!(!snapshot.counters.keys().any(|key| {
-            ["tenant", "table", "path", "request", "node", "error", "sql"]
-                .iter()
-                .any(|forbidden| key.contains(forbidden))
-        }));
-    }
-}
-
-impl ScribeImpl {
-    /// Reports the staged backlog of one logical table, or of the whole pod
-    /// when `table_name` is `None`, from the staging owner.
-    ///
-    /// Live members are every durable staged member not yet retired, ready
-    /// or claimed; outstanding claims are taken and not yet settled. A pod
-    /// without staging reports the empty backlog. Read-only.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when the staging assembler lock is
-    /// poisoned.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn staging_backlog_for_test(
-        &self,
-        table_name: Option<&str>,
-    ) -> Result<StagingBacklog, ScribeError> {
-        self.persistence
-            .as_ref()
-            .map_or(Ok(StagingBacklog::default()), |persistence| {
-                persistence.staging_backlog_for_test(table_name)
-            })
-    }
-
-    /// Install a one-shot test barrier at the public write seam.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn stall_next_ingest_for_test(&self) -> Arc<IngestStall> {
-        self.stall_ingest_for_test(IngestStall::default())
-    }
-
-    /// Install a one-shot test barrier holding the next write into `table`,
-    /// a fully qualified table name, and passing every other write.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn stall_next_ingest_into_for_test(&self, table: &str) -> Arc<IngestStall> {
-        self.stall_ingest_for_test(IngestStall {
-            table: Some(table.to_owned()),
-            ..IngestStall::default()
-        })
-    }
-
-    /// Arm `stall` as the one-shot barrier at the public write seam.
-    #[cfg(any(test, feature = "test-support"))]
-    fn stall_ingest_for_test(&self, stall: IngestStall) -> Arc<IngestStall> {
-        let stall = Arc::new(stall);
-        if let Ok(mut current) = self.ingest_stall.lock() {
-            *current = Some(Arc::clone(&stall));
-        }
-        stall
-    }
-    /// Aggregate per-shard memtable state into one pod-level snapshot.
-    ///
-    /// Pure read: it sums every shard's writable and immutable counters without
-    /// touching admission or emitting telemetry, so both the admission-syncing
-    /// [`Self::memtable_stats`] and the emission-only age scanner
-    /// (`Scribe::check_age`) can share one aggregation without one path forcing
-    /// the other's side effects.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError`] when a shard memtable snapshot cannot be read.
-    fn aggregate_memtable_stats(&self) -> Result<memtable::MemtableStats, ScribeError> {
-        let mut stats = memtable::MemtableStats::default();
-        for owner in self.shards.memtable_snapshots()? {
-            stats.writable_rows += owner.stats.writable_rows;
-            stats.writable_bytes += owner.stats.writable_bytes;
-            stats.immutable_rows += owner.stats.immutable_rows;
-            stats.immutable_bytes += owner.stats.immutable_bytes;
-            stats.immutable_generations += owner.stats.immutable_generations;
-            stats.pending_generations += owner.stats.pending_generations;
-            stats.writable_buckets += owner.stats.writable_buckets;
-            stats.immutable_buckets += owner.stats.immutable_buckets;
-        }
-        Ok(stats)
-    }
-
-    /// Return aggregate writable and immutable memtable state.
-    ///
-    /// This is a pure read. Admission's active counter also holds reservations
-    /// for WAL-durable slices that are not yet in a memtable, so overwriting it
-    /// from memtable totals here would erase those reservations and make their
-    /// later release underflow. Only WAL recovery, before admission opens,
-    /// reconciles the counters with memtable state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError`] when a shard memtable snapshot cannot be read.
-    pub fn memtable_stats(&self) -> Result<memtable::MemtableStats, ScribeError> {
-        let stats = self.aggregate_memtable_stats()?;
-        emit_memtable_gauges(&stats);
-        Ok(stats)
-    }
-
-    /// Return the current pod-global admission counters.
-    #[must_use]
-    pub fn admission_snapshot(&self) -> admission::AdmissionSnapshot {
-        self.admission.snapshot()
-    }
-
-    /// Return pod-global Bifrost memory accounting.
-    #[must_use]
-    pub fn memory_snapshot(&self) -> crate::resources::scribe_memory::MemorySnapshot {
-        self.memory.memory_snapshot()
-    }
-
-    /// Return the bounded setup and ownership snapshot used by test harnesses.
-    ///
-    /// Governor totals are authoritative. Bucket and transient-shard
-    /// attribution is retried for coherence, but under uninterrupted writes the
-    /// method returns the latest independently sampled attribution rather than
-    /// failing an otherwise valid operational inspection.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError`] when memtable statistics or per-shard owner
-    /// snapshots cannot be collected.
-    pub fn inspection_snapshot(&self) -> Result<ScribeInspectionSnapshot, ScribeError> {
-        let stats = self.memtable_stats()?;
-        let mut coherent = None;
-        let mut latest = None;
-        for _ in 0..64 {
-            let before = self.memory.memory_snapshot();
-            let owner_snapshots = self.shards.memtable_snapshots()?;
-            let transient_by_shard = self.memory.shard_snapshot(self.shards.shard_count());
-            let encoder_memory = self.ingress_cpu.encoders().charged_bytes();
-            let memory = self.memory.memory_snapshot().with_ingress_watermarks(
-                self.pressure_config.ingress_high_water_percent,
-                self.pressure_config.ingress_low_water_percent,
-            );
-            let bucket_total = owner_snapshots
-                .iter()
-                .flat_map(|snapshot| &snapshot.bucket_memory)
-                .map(|bucket| bucket.writable_bytes.saturating_add(bucket.immutable_bytes))
-                .sum::<usize>();
-            let transient_total = transient_by_shard.iter().sum::<usize>();
-            latest = Some((
-                memory,
-                owner_snapshots.clone(),
-                transient_by_shard.clone(),
-                encoder_memory,
-            ));
-            if before.total_bytes() == memory.total_bytes()
-                && bucket_total
-                    .saturating_add(transient_total)
-                    .saturating_add(encoder_memory)
-                    == memory.total_bytes()
-            {
-                coherent = Some((memory, owner_snapshots, transient_by_shard, encoder_memory));
-                break;
-            }
-            std::hint::spin_loop();
-        }
-        let (memory, owner_snapshots, transient_by_shard, encoder_memory) =
-            coherent.or(latest).ok_or_else(|| ScribeError::Internal {
-                detail: "inspection could not read bucket and shard ownership".to_owned(),
-            })?;
-        let mut memory_by_shard = vec![0_usize; self.shards.shard_count()];
-        let mut memory_by_bucket = Vec::new();
-        for (shard, snapshot) in owner_snapshots.into_iter().enumerate() {
-            for bucket in snapshot.bucket_memory {
-                let bytes = bucket.writable_bytes.saturating_add(bucket.immutable_bytes);
-                memory_by_shard[shard] = memory_by_shard[shard].saturating_add(bytes);
-                memory_by_bucket.push(ScribeBucketMemorySnapshot {
-                    seal_key: bucket.seal_key,
-                    writable_bytes: bucket.writable_bytes,
-                    immutable_bytes: bucket.immutable_bytes,
-                });
-            }
-        }
-        for (shard, bytes) in transient_by_shard.iter().enumerate() {
-            memory_by_shard[shard] = memory_by_shard[shard].saturating_add(*bytes);
-        }
-        Ok(ScribeInspectionSnapshot {
-            shard_task_count: self.shards.shard_count(),
-            shard_channel_count: self.shards.shard_count(),
-            open_wal_stream_count: self.wal.open_stream_count(),
-            queued_items: self.shards.pending_items(),
-            writable_bucket_count: stats.writable_buckets,
-            immutable_bucket_count: stats.immutable_buckets,
-            memory_by_category: memory.categories,
-            memory_by_shard,
-            transient_memory_by_shard: transient_by_shard,
-            encoder_memory,
-            memory_by_bucket,
-            total_accounted_memory: memory.total_bytes(),
-            parent_used_memory: memory.bifrost_total_bytes,
-            parent_memory_limit: memory.bifrost_limit_bytes,
-            scribe_used_memory: memory.scribe_total_bytes,
-            scribe_memory_limit: memory.scribe_limit_bytes,
-            ingress_used_memory: memory.ingress_occupancy_bytes,
-            ingress_memory_limit: memory.ingress_limit_bytes,
-            ingress_high_water_memory: memory.ingress_high_water_bytes,
-            ingress_low_water_memory: memory.ingress_low_water_bytes,
-        })
-    }
-
-    /// Makes the WAL's device report no physical free space for test probes.
-    ///
-    /// Every new WAL or stage growth is then refused by the volume governor's
-    /// real admission check, before WAL mutation and without ACK, until
-    /// [`Self::clear_wal_disk_full_injection_for_test`] returns the space.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn trip_wal_disk_full_for_test(&self) {
-        self.wal.set_device_full_for_test(true);
-    }
-
-    /// Returns the injected device's free space so admission resumes.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn clear_wal_disk_full_injection_for_test(&self) {
-        self.wal.set_device_full_for_test(false);
-    }
-
-    /// Fails the next WAL sync after its record bytes are written.
-    ///
-    /// Durability of those bytes is then unknown, so the WAL faults: the
-    /// write gets no ACK and Scribe stays unready until restart replay.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn trip_wal_sync_fault_for_test(&self) {
-        self.wal.trip_sync_failure_for_test();
-    }
-
-    /// Returns the bounded CPU pool used by Scribe's ingest materialization.
-    #[must_use]
-    pub fn ingress_cpu_pool(&self) -> ScribeIngressCpuPool {
-        self.ingress_cpu.clone()
-    }
-
-    /// Row count in the writable bucket for `key` on this pod; 0 if no bucket.
-    #[must_use]
-    pub fn memtable_row_count(&self, key: &MemtableKey) -> usize {
-        self.shards
-            .memtable_snapshots()
-            .ok()
-            .into_iter()
-            .flatten()
-            .flat_map(|snapshot| snapshot.bucket_memory)
-            .find(|bucket| bucket.seal_key == *key)
-            .map_or(0, |bucket| bucket.row_count)
-    }
-
-    /// Freezes every active bucket and waits until each is a durable staged member.
-    ///
-    /// This is the freeze of [`Self::flush_staged`] taken on its own, under a
-    /// staging hold ([`crate::scribe::staging_runtime::ScribeStagingRuntime::hold_staging`]):
-    /// every generation it freezes stages as a member, even one at or above
-    /// the direct-publication floor, so it publishes nothing and a caller can
-    /// read rows served by staged runs before anything publishes them. Shards
-    /// freeze one after another, so only rows acknowledged before the call are
-    /// guaranteed to move. Returns the writable rows it froze.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError`] when a shard cannot freeze its writable
-    /// generations; those rows stay appendable and WAL-authoritative.
-    pub async fn stage_writable(&self) -> Result<usize, ScribeError> {
-        let staging = self
-            .persistence
-            .as_ref()
-            .and_then(|persistence| persistence.staging_runtime());
-        let _held = staging.as_deref().map(|staging| staging.hold_staging());
-        self.freeze_writable().await
-    }
-
-    /// Freezes every active bucket and waits until each is durable: a staged
-    /// member, or a direct claim once it reaches the direct floor.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError`] when a shard cannot freeze its writable
-    /// generations; those rows stay appendable and WAL-authoritative.
-    async fn freeze_writable(&self) -> Result<usize, ScribeError> {
-        let rows = self.shards.flush_all().await?;
-        self.shards.drain().await;
-        if let Some(persistence) = &self.persistence {
-            persistence.drain().await;
-        }
-        Ok(rows)
-    }
-
-    /// Flushes every active bucket through the staged and claim lifecycle.
-    ///
-    /// This is the one flush: it drives the same path a full pod does, so what
-    /// it produces is what production produces. Every active bucket freezes
-    /// into its shard's persistence queue, the accepted generations become
-    /// durable staged members, and the ready members that target and dwell
-    /// would still hold publish as residue claims.
-    ///
-    /// The flush finishes the lifecycle it started: once the claims are
-    /// published it retires the committed generations, so ownership of their
-    /// Arrow copies is released before it returns rather than on the next age
-    /// tick.
-    ///
-    /// Returns the number of claims published, which is zero for a pod with
-    /// nothing staged rather than an error.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError`] when a shard cannot flush, when a residue claim
-    /// cannot be taken, merged, or published, or when a shard cannot run the
-    /// retirement pass. Members that did not publish stay durable and staged
-    /// and the WAL stays authoritative for their rows, so the caller may retry.
-    pub async fn flush_staged(&self) -> Result<usize, ScribeError> {
-        self.freeze_writable().await?;
-        let Some(persistence) = &self.persistence else {
-            return Ok(0);
-        };
-        let published = persistence
-            .publish_residue(crate::scribe::assembly::ClaimCause::Drain)
-            .await?;
-        self.shards.drain().await;
-        // Publication makes the rows readable from parquet; it does not release
-        // the Arrow copy the shard still owns. That release is otherwise driven
-        // by the coalescing age tick, so a flush that stopped here would return
-        // with its own generations still owning immutable memory until an
-        // unrelated timer fired. Retire them on the flush that published them.
-        self.shards.retire_committed().await?;
-        Ok(published)
-    }
-
-    /// Replays eligible WAL sequentially through the bounded filesystem lane.
-    ///
-    /// Readiness remains false until every restored shard result, manifest
-    /// advance, and WAL retirement settles. Receipt cleanup does not gate it:
-    /// the background cleaner's first completed sweep admits fresh writes, so
-    /// a blocked sweep leaves writes busy while recovered rows are served.
-    /// Shutdown requests cancellation
-    /// between records; an already-started shard settlement completes first.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError`] for bounded discovery or admission refusal,
-    /// corrupt or contradictory WAL, cancellation, shard restoration failure,
-    /// manifest advancement failure, or WAL retirement failure.
-    pub async fn replay_wal_async(&self) -> Result<usize, ScribeError> {
-        let started = std::time::Instant::now();
-        self.recovery_ready.store(false, Ordering::Release);
-        if self.recovery_cancelled.load(Ordering::Acquire) {
-            return Err(ScribeError::Internal {
-                detail: "WAL replay cancelled".to_owned(),
-            });
-        }
-        if let Some(persistence) = &self.persistence {
-            self.restore_staging_before_replay(persistence).await?;
-        }
-        let result = self
-            .wal_io
-            .submit(
-                crate::scribe::execution_lanes::ScribeWalIoOp::ReplayDirectoryStream {
-                    path: self.wal.base_dir().to_path_buf(),
-                    wal: Arc::clone(&self.wal),
-                    recovery_stream: self.stream,
-                    shard_senders: self.shards.replay_senders(),
-                    memory: self.memory.clone(),
-                    cancelled: Arc::clone(&self.recovery_cancelled),
-                    fences: self.fence_operator.as_ref().map(|operator| {
-                        crate::scribe::replay::ReplayFences::new(
-                            operator.clone(),
-                            tokio::runtime::Handle::current(),
-                        )
-                    }),
-                },
-            )
-            .await;
-        let result = self.settle_replay(result);
-        if result.is_ok() {
-            self.recovery_ready.store(true, Ordering::Release);
-            metrics::histogram!("bifrost_scribe_replay_seconds")
-                .record(started.elapsed().as_secs_f64());
-        }
-        result
-    }
-
-    /// Settles persistence state WAL replay depends on: reconciles staged
-    /// publications, restores staged members, restores publication
-    /// revisions, and resumes durable staging claims, in that order.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first reconciliation, restoration, or resumption failure.
-    async fn restore_staging_before_replay(
-        &self,
-        persistence: &persistence::PersistenceRuntime,
-    ) -> Result<(), ScribeError> {
-        let _reconciled = self.restore_staged_members(persistence).await?;
-        persistence.restore_publication_revisions().await?;
-        let resumed = persistence.resume_staging_claims().await?;
-        tracing::debug!(
-            resumed,
-            stream = %self.stream,
-            "Scribe durable claims resumed before WAL replay"
-        );
-        Ok(())
-    }
-
-    /// Reconciles staged publications, then restores the staged members the
-    /// reconciliation leaves to WAL replay, returning the reconciled set so
-    /// the caller preserves its drop lifetime across subsequent recovery steps.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reconciliation or restoration failure.
-    async fn restore_staged_members(
-        &self,
-        persistence: &persistence::PersistenceRuntime,
-    ) -> Result<std::collections::HashSet<String>, ScribeError> {
-        // Publications reconcile first: a direct claim that crashed after
-        // its manifest became durable is settled by whether that
-        // publication committed, which staging recovery must know before
-        // it decides the claim's WAL range.
-        let reconciled = persistence.recover_staged_publications().await?;
-        tracing::debug!(
-            recovered = reconciled.len(),
-            stream = %self.stream,
-            "Scribe staged publications reconciled before WAL replay"
-        );
-        let restored = persistence.restore_staging(&reconciled).await?;
-        tracing::debug!(
-            restored,
-            stream = %self.stream,
-            "Scribe staged members restored before WAL replay"
-        );
-        Ok(reconciled)
-    }
-
-    /// Projects the WAL I/O lane's replay result onto the rows restored,
-    /// logging recovery completion or failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns the lane's replay error, an internal error for a result of the
-    /// wrong kind, and a memtable statistics failure.
-    fn settle_replay(
-        &self,
-        result: Result<crate::scribe::execution_lanes::ScribeWalIoResult, ScribeError>,
-    ) -> Result<usize, ScribeError> {
-        match result {
-            Ok(crate::scribe::execution_lanes::ScribeWalIoResult::ReplayStreamCompleted {
-                restored,
-                retirement_high_water,
-            }) => {
-                self.memtable_stats()?;
-                tracing::info!(
-                    restored,
-                    retirement_high_water,
-                    stream = %self.stream,
-                    "Scribe WAL recovery completed"
-                );
-                Ok(restored)
-            }
-            Ok(_) => Err(ScribeError::Internal {
-                detail: "WAL IO lane returned the wrong replay result".to_owned(),
-            }),
-            Err(error) => {
-                let memory = self.memory.memory_snapshot();
-                tracing::error!(
-                    stage = "replay_stream",
-                    purpose = "scribe_replay",
-                    error = %error,
-                    scribe_current_bytes = memory.scribe_total_bytes,
-                    scribe_limit_bytes = memory.scribe_limit_bytes,
-                    bifrost_current_bytes = memory.bifrost_total_bytes,
-                    bifrost_limit_bytes = memory.bifrost_limit_bytes,
-                    "Scribe WAL recovery failed"
-                );
-                Err(error)
-            }
-        }
-    }
-
-    /// Construct the pod-local typed tail reader.
-    ///
-    /// Every reader shares this Scribe's retained captures.
-    ///
-    /// # Errors
-    /// Returns [`ScribeError::Internal`] when the node id is not a UUID.
-    pub fn tail_service(&self) -> Result<FetchLiveTailService, ScribeError> {
-        let node_id =
-            uuid::Uuid::parse_str(&self.node_id).map_err(|error| ScribeError::Internal {
-                detail: format!("invalid Scribe node_id: {error}"),
-            })?;
-        let stream = stream_identity::StreamIdentity::new(
-            stream_identity::NodeId::new(node_id),
-            stream_identity::WriterEpoch::new(self.writer_epoch),
-        );
-        Ok(FetchLiveTailService::with_runtime(
-            stream,
-            Arc::clone(&self.shards),
-            Arc::clone(&self.hot_sources),
-            Arc::clone(&self.tail_captures),
-        ))
-    }
-}
+mod inspection;

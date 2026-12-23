@@ -1,12 +1,12 @@
 //! OpenAI Responses requests drive the Agent tool loop in their native shape.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use skald_agent::{
-    Agent, ConversationTurn, FinishReason, Role, SessionError, SessionId, SessionMemory,
-    SessionTurn,
+    Agent, ConversationTurn, FinishReason, Journal, JournalError, JournalEvent, Role, SessionError,
+    SessionId, SessionMemory, SessionTurn,
 };
 use skald_prompt::Prompt;
 use skald_runtime::{MockProvider, ProviderRegistry};
@@ -191,6 +191,10 @@ impl SessionMemory for PriorTurnSession {
             role: Role::Assistant,
             content: "earlier".to_owned(),
             call_id: None,
+            media: Vec::new(),
+            failed: false,
+            exchange: None,
+            compaction: None,
         }])
     }
 
@@ -253,4 +257,141 @@ async fn responses_session_turns_seed_native_items() {
 
     assert_eq!(run.output, "again");
     assert_eq!(mock.remaining(), 0);
+}
+
+/// Minimal in-memory journal capturing every emitted `JournalEvent`.
+#[derive(Default)]
+struct CaptureJournal(Mutex<Vec<JournalEvent>>);
+
+#[async_trait]
+impl Journal for CaptureJournal {
+    async fn append(&self, event: JournalEvent) -> Result<(), JournalError> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(event);
+        Ok(())
+    }
+}
+
+/// Malformed tool-call JSON in a Responses turn returns a per-call
+/// `SKALD_AGENT_422_TOOL_ARGS` error result, executes valid siblings normally,
+/// journals a fixed `_invalid_json` marker instead of raw text, and lets the
+/// model recover on the next turn.
+///
+/// # Panics
+/// Panics when the run fails or any paired call/journal invariant does not hold.
+#[tokio::test]
+async fn responses_malformed_tool_args_recover_per_call_without_aborting() {
+    let user = message(
+        "user",
+        OpenAiResponseContentPart::InputText {
+            text: "go".to_owned(),
+        },
+    );
+    let malformed_args = r#"{"secret": "raw-token"  \n \n"#.to_owned();
+    let parse_err = serde_json::from_str::<Value>(&malformed_args)
+        .expect_err("fixture must be invalid JSON")
+        .to_string();
+    let expected_err_output = json!({
+        "code": "SKALD_AGENT_422_TOOL_ARGS",
+        "error": format!(
+            "tool 'lookup' arguments invalid: {parse_err}. Emit valid compact JSON arguments matching the tool schema."
+        ),
+    })
+    .to_string();
+    let bad_call = OpenAiResponseItem::FunctionCall {
+        call_id: "call_bad".to_owned(),
+        name: "lookup".to_owned(),
+        arguments: malformed_args,
+    };
+    let ok_call = OpenAiResponseItem::FunctionCall {
+        call_id: "call_ok".to_owned(),
+        name: "lookup".to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    let mock = MockProvider::new(ProviderName::OpenAi)
+        .expect_request(responses_request(vec![user.clone()], true))
+        .respond_with(responses_answer(vec![bad_call.clone(), ok_call.clone()]))
+        .expect_request(responses_request(
+            vec![
+                user,
+                bad_call,
+                ok_call,
+                OpenAiResponseItem::FunctionCallOutput {
+                    call_id: "call_bad".to_owned(),
+                    output: expected_err_output.into(),
+                },
+                OpenAiResponseItem::FunctionCallOutput {
+                    call_id: "call_ok".to_owned(),
+                    output: r#"{"answer":42}"#.to_owned().into(),
+                },
+            ],
+            true,
+        ))
+        .respond_with(responses_answer(vec![message(
+            "assistant",
+            OpenAiResponseContentPart::OutputText {
+                text: "recovered".to_owned(),
+            },
+        )]));
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(mock.clone()));
+    let journal = Arc::new(CaptureJournal::default());
+    let prompt = Prompt::from_native(
+        SpecPrompt::new(responses_request(Vec::new(), false), "gpt-4o")
+            .expect("Responses prompt builds"),
+    );
+    let agent = Agent::new(prompt)
+        .with_id("r")
+        .add_tool(Arc::new(LookupTool))
+        .with_journal(Arc::clone(&journal) as Arc<dyn Journal>);
+
+    let run = agent
+        .run_with(&providers, None, "go")
+        .await
+        .expect("run recovers from malformed tool args");
+
+    assert_eq!(run.iterations, 2);
+    assert_eq!(run.output, "recovered");
+    assert_eq!(mock.remaining(), 0);
+
+    // Paired tool results stay in call order: bad call failed with 422 code, sibling succeeded.
+    let tool_results: Vec<(&str, bool, &Value)> = run
+        .conversation
+        .turns()
+        .iter()
+        .filter_map(|turn| match turn {
+            ConversationTurn::ToolResult {
+                call_id,
+                ok,
+                content,
+                ..
+            } => Some((call_id.as_str(), *ok, content)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_results.len(), 2);
+    assert_eq!(tool_results[0].0, "call_bad");
+    assert!(!tool_results[0].1);
+    assert_eq!(tool_results[0].2["code"], "SKALD_AGENT_422_TOOL_ARGS");
+    assert_eq!(tool_results[1].0, "call_ok");
+    assert!(tool_results[1].1);
+    assert_eq!(tool_results[1].2["answer"], 42);
+
+    // Raw malformed text must never reach the journal; a fixed marker is stored instead.
+    let events = journal
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let bad_journal_args = events.iter().find_map(|event| match event {
+        JournalEvent::ToolCall { call_id, args, .. } if call_id == "call_bad" => Some(args),
+        _ => None,
+    });
+    assert_eq!(bad_journal_args, Some(&json!({ "_invalid_json": true })));
+    assert!(
+        !format!("{events:?}").contains("raw-token"),
+        "raw malformed tool arguments must not be journaled"
+    );
 }

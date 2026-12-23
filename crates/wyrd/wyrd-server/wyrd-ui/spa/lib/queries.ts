@@ -1,0 +1,1232 @@
+/**
+ * Shared TanStack Query keys, options, invalidation prefixes, and Account
+ * credential mutations. Route loaders and components share these exact option
+ * objects so preloads and re-renders never trigger duplicate requests.
+ */
+import { infiniteQueryOptions, queryOptions, type QueryClient } from '@tanstack/react-query';
+import type {
+  AnalyticsAsset,
+  AnalyticsAssetKind,
+  AnalyticsAssetList,
+  AnalyticsExecution,
+  AnalyticsHome,
+  BifrostTableDescription,
+  BifrostTableEntry,
+  BrowserSessionView,
+  CardInventoryResponse,
+  CreateUserCredentialRequest,
+  CredentialListResponse,
+  CurrentUserProfile,
+  DashboardDefinition,
+  DashboardExecution,
+  DiscoveryPage,
+  ExecuteAnalyticsRequest,
+  ExecuteDashboardDefinitionRequest,
+  ExecutionDriftHistoryResponse,
+  ExecutionDriftQuery,
+  ExecutionGroupMemberPage,
+  ExecutionGroupMembersQuery,
+  ExecutionInputSlotResponse,
+  ExecutionInspectionQuery,
+  ExecutionPageQuery,
+  ExecutionPublicationTextResponse,
+  ExecutionReviewAssociationResponse,
+  ExecutionSelections,
+  FindingFeedbackPage,
+  FindingFeedbackQuery,
+  GetCardResponse,
+  HomeServicesRequest,
+  HomeServicesResponse,
+  InvocationPage,
+  IssuedCredential,
+  LoginMethodsResponse,
+  ObserveAttributeKeysRequest,
+  ObserveAttributeKeysResponse,
+  ObserveFilter,
+  ObserveLogDetailRequest,
+  ObserveLogDetailResponse,
+  ObserveLogsSearchRequest,
+  ObserveLogsSearchResponse,
+  ObserveLogsTimelineRequest,
+  ObserveLogsTimelineResponse,
+  ObserveMetricGroupKeysRequest,
+  ObserveMetricGroupKeysResponse,
+  ObserveMetricNamesRequest,
+  ObserveMetricNamesResponse,
+  ObserveMetricPointsRequest,
+  ObserveMetricPointsResponse,
+  ObserveMetricSeriesRequest,
+  ObserveMetricSeriesResponse,
+  ObserveOverviewSectionRequest,
+  ObserveOverviewSectionResponse,
+  ObserveOverviewSelectorsRequest,
+  ObserveOverviewSelectorsResponse,
+  ObserveSignalKind,
+  ObserveSpansSearchRequest,
+  ObserveSpansSearchResponse,
+  ObserveTracesSearchRequest,
+  ObserveTracesSearchResponse,
+  ObserveTracesSummaryRequest,
+  ObserveTracesSummaryResponse,
+  PanelChart,
+  Publication,
+  PublicationPage,
+  PublicationSelector,
+  ResolvedShortLink,
+  RumExplorer,
+  RumExplorerQuery,
+  SignupProofResponse,
+  TraceSpanDetailResponse,
+  TraceSpansPageResponse,
+  VerificationDetails,
+  VerificationExecutionState,
+  VerifyFacetField,
+  VerifyFilter,
+  VerifySearchRequest,
+  VerifySearchResponse,
+  VerifySummaryRequest,
+  VerifySummaryResponse,
+  WyrdProblem,
+} from '@spa/generated/contracts';
+import {
+  deleteUserCredential,
+  describeBifrostTable,
+  getAnalyticsAsset,
+  getAnalyticsHome,
+  getBrowserSessions,
+  getCardByUid,
+  getCardInventory,
+  getCurrentUserProfile,
+  getExecutionDetails,
+  getExecutionDrift,
+  getExecutionFeedback,
+  getExecutionGroupMembers,
+  getExecutionInputSlot,
+  getExecutionInvocations,
+  getExecutionPublication,
+  getExecutionPublications,
+  getExecutionPublicationText,
+  getExecutionReview,
+  getExecutionState,
+  getLoginMethods,
+  getRumExplorer,
+  getShortLink,
+  getTraceSpanDetail,
+  listAnalyticsAssets,
+  listBifrostTables,
+  listPrincipalCredentials,
+  postCreateUserCredential,
+  postExecuteAnalytics,
+  postExecuteDashboard,
+  postExecuteDashboardDefinition,
+  postHomeServices,
+  postObserveAttributeKeys,
+  postObserveValues,
+  postObserveLogDetail,
+  postObserveLogsSearch,
+  postObserveLogsTimeline,
+  postObserveMetricGroupKeys,
+  postObserveMetricNames,
+  postObserveMetricPoints,
+  postObserveMetricSeries,
+  postObserveOverviewSection,
+  postObserveOverviewSelectors,
+  postObserveSpansSearch,
+  postObserveTracesSearch,
+  postObserveTracesSummary,
+  postTraceSpansPage,
+  postVerifySearch,
+  postVerifySummary,
+  postVerifyValues,
+} from './http';
+import { fetchDiscoveryPage, fetchSignupProof } from './onboarding';
+import { classifyHttpError, localFailureDisplay, SpaHttpError } from './problems';
+import { CACHE_TIERS } from './query';
+
+/** Highlight context a trace view carries from the search it was opened from. */
+export interface TraceSpansParams {
+  readonly highlight_from?: string;
+  readonly highlight_to?: string;
+  readonly highlight_filters?: ObserveFilter;
+}
+
+const TRACE_SPANS_PAGE_LIMIT = 10_000;
+
+/** One facet field's population. Pass the complete committed `filters`; the key drops the field's own selection. */
+export type FacetKeyInput = {
+  readonly domain: 'verify' | 'observe';
+  readonly signal?: ObserveSignalKind;
+  readonly field: string;
+  readonly from: string;
+  readonly to: string;
+  readonly filters: VerifyFilter | ObserveFilter;
+  readonly search: string;
+  readonly limit: number;
+  readonly cursor: string | null;
+};
+
+/** A facet input reduced to what decides its values. */
+type FacetPopulationKey = Omit<FacetKeyInput, 'filters'> & {
+  readonly filters: Readonly<Record<string, unknown>>;
+};
+
+/** One facet field's counted values, common to Verify and Observe. */
+export interface FacetSection {
+  readonly field: string;
+  readonly values: readonly {
+    readonly value: string;
+    readonly count: number;
+    readonly label?: string | null;
+  }[];
+  readonly next_cursor?: string | null;
+}
+
+/** Everything that decides a dashboard's results. Layout, titles and descriptions never do. */
+export interface DashboardRunIdentity {
+  readonly dashboardId: string;
+  readonly panels: readonly { readonly id: string; readonly chart: PanelChart }[];
+  readonly variables: DashboardDefinition['variables'];
+  readonly selections: ExecutionSelections;
+  readonly variableText: Readonly<Record<string, string>>;
+}
+
+/** Order panels by id and drop anything beyond the declared identity, so equivalent runs share one key. */
+function canonicalizeRunIdentity(run: DashboardRunIdentity): DashboardRunIdentity {
+  return {
+    dashboardId: run.dashboardId,
+    panels: run.panels
+      .map(({ id, chart }) => ({ id, chart }))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+    variables: run.variables ?? [],
+    selections: run.selections,
+    variableText: run.variableText,
+  };
+}
+
+/** Normalized query keys and invalidation prefixes: always scoped by tenant, viewer (when known), operation, and normalized inputs. */
+export const queryKeys = {
+  session: (tenantKey: string) => ['session', tenantKey] as const,
+  sessionList: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'session-list'] as const,
+  methods: (tenantKey: string | null) => ['methods', tenantKey ?? '__root__'] as const,
+  signupProof: () => ['signup', 'proof'] as const,
+  discoveryPage: (cursor: string) => ['workspaces', 'discovery', cursor] as const,
+  profile: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'profile'] as const,
+  credentialsPrefix: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'credentials'] as const,
+  credentials: (tenantKey: string, viewerId: string, after: string | null) =>
+    ['tenant', tenantKey, viewerId, 'credentials', after ?? ''] as const,
+  // Verify & Execution
+  verifySearch: (tenantKey: string, viewerId: string, req: VerifySearchRequest) =>
+    ['tenant', tenantKey, viewerId, 'verify', 'search', req] as const,
+  verifySummary: (tenantKey: string, viewerId: string, req: VerifySummaryRequest) =>
+    ['tenant', tenantKey, viewerId, 'verify', 'summary', req] as const,
+  executionState: (tenantKey: string, viewerId: string, executionId: string, resultId: string | null) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'state', resultId ?? ''] as const,
+  executionDetails: (tenantKey: string, viewerId: string, executionId: string, resultId: string | null) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'details', resultId ?? ''] as const,
+  executionInvocations: (tenantKey: string, viewerId: string, executionId: string, query: ExecutionPageQuery) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'invocations', query] as const,
+  executionPublications: (tenantKey: string, viewerId: string, executionId: string, query: ExecutionPageQuery) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'publications', query] as const,
+  executionPublication: (
+    tenantKey: string,
+    viewerId: string,
+    executionId: string,
+    stepId: string,
+    name: string,
+    selector: PublicationSelector,
+  ) => ['tenant', tenantKey, viewerId, 'execution', executionId, 'publication', stepId, name, selector] as const,
+  executionFeedback: (
+    tenantKey: string,
+    viewerId: string,
+    executionId: string,
+    resultId: string | null,
+    query: FindingFeedbackQuery,
+  ) => ['tenant', tenantKey, viewerId, 'execution', executionId, 'feedback', resultId ?? '', query] as const,
+  executionInputSlot: (tenantKey: string, viewerId: string, executionId: string, slot: string) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'input', slot] as const,
+  executionGroupMembers: (tenantKey: string, viewerId: string, executionId: string, query: ExecutionGroupMembersQuery) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'group-members', query] as const,
+  executionDrift: (tenantKey: string, viewerId: string, executionId: string, query: ExecutionDriftQuery) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'drift', query] as const,
+  executionReview: (tenantKey: string, viewerId: string, executionId: string) =>
+    ['tenant', tenantKey, viewerId, 'execution', executionId, 'review'] as const,
+  executionPublicationText: (
+    tenantKey: string,
+    viewerId: string,
+    executionId: string,
+    stepId: string,
+    name: string,
+    query: PublicationSelector,
+  ) => ['tenant', tenantKey, viewerId, 'execution', executionId, 'pub-text', stepId, name, query] as const,
+  facet: (tenantKey: string, viewerId: string, normalizedInput: FacetPopulationKey) =>
+    ['tenant', tenantKey, viewerId, 'facet', normalizedInput] as const,
+  // Observe & Trace
+  observeOverviewSection: (tenantKey: string, viewerId: string, req: ObserveOverviewSectionRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'overview', req.section, req] as const,
+  observeOverviewSelectors: (tenantKey: string, viewerId: string, req: ObserveOverviewSelectorsRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'overview', 'selectors', req] as const,
+  observeLogsSearch: (tenantKey: string, viewerId: string, req: ObserveLogsSearchRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'logs', 'search', req] as const,
+  observeLogsTimeline: (tenantKey: string, viewerId: string, req: ObserveLogsTimelineRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'logs', 'timeline', req] as const,
+  observeLogDetail: (tenantKey: string, viewerId: string, req: ObserveLogDetailRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'logs', 'detail', req] as const,
+  observeTracesSearch: (tenantKey: string, viewerId: string, req: ObserveTracesSearchRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'traces', 'search', req] as const,
+  observeSpansSearch: (tenantKey: string, viewerId: string, req: ObserveSpansSearchRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'spans', 'search', req] as const,
+  observeTracesSummary: (tenantKey: string, viewerId: string, req: ObserveTracesSummaryRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'traces', 'summary', req] as const,
+  observeAttributeKeys: (tenantKey: string, viewerId: string, req: ObserveAttributeKeysRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'attributes', req] as const,
+  observeMetricNames: (tenantKey: string, viewerId: string, req: ObserveMetricNamesRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'metrics', 'names', req] as const,
+  observeMetricPoints: (tenantKey: string, viewerId: string, req: ObserveMetricPointsRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'metrics', 'points', req] as const,
+  observeMetricSeries: (tenantKey: string, viewerId: string, req: ObserveMetricSeriesRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'metrics', 'series', req] as const,
+  observeMetricGroupKeys: (tenantKey: string, viewerId: string, req: ObserveMetricGroupKeysRequest) =>
+    ['tenant', tenantKey, viewerId, 'observe', 'metrics', 'group-keys', req] as const,
+  traceSpans: (tenantKey: string, viewerId: string, traceId: string, params: TraceSpansParams) =>
+    [
+      'tenant',
+      tenantKey,
+      viewerId,
+      'trace',
+      traceId,
+      'spans',
+      {
+        limit: TRACE_SPANS_PAGE_LIMIT,
+        highlight_from: params.highlight_from ?? null,
+        highlight_to: params.highlight_to ?? null,
+        highlight_filters: params.highlight_filters ?? {},
+      },
+    ] as const,
+  traceSpanDetail: (tenantKey: string, viewerId: string, traceId: string, spanId: string) =>
+    ['tenant', tenantKey, viewerId, 'trace', traceId, 'span', spanId] as const,
+  rumExplorer: (tenantKey: string, viewerId: string, query: RumExplorerQuery) =>
+    ['tenant', tenantKey, viewerId, 'rum', 'explorer', query] as const,
+  // Home, Analytics, Dashboards, Bifrost, Cards, Short Links
+  homeSelection: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'home', 'selection'] as const,
+  homeServices: (tenantKey: string, viewerId: string, req: HomeServicesRequest) =>
+    ['tenant', tenantKey, viewerId, 'home', 'services', req] as const,
+  cardInventory: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'cards', 'inventory'] as const,
+  cardByUid: (tenantKey: string, viewerId: string, kind: string, cardUid: string) =>
+    ['tenant', tenantKey, viewerId, 'cards', 'by-uid', kind, cardUid] as const,
+  analyticsAssetsPrefix: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'analytics', 'assets'] as const,
+  analyticsAssets: (tenantKey: string, viewerId: string, kind: AnalyticsAssetKind | 'all', cursor: string | null) =>
+    ['tenant', tenantKey, viewerId, 'analytics', 'assets', kind, cursor ?? ''] as const,
+  analyticsAsset: (tenantKey: string, viewerId: string, id: string, revision: number | null = null) =>
+    ['tenant', tenantKey, viewerId, 'analytics', 'asset', id, revision ?? 'latest'] as const,
+  analyticsRun: (tenantKey: string, viewerId: string, runId: number, req: ExecuteAnalyticsRequest) =>
+    ['tenant', tenantKey, viewerId, 'analytics', 'run', runId, req] as const,
+  dashboardExec: (tenantKey: string, viewerId: string, runIdentity: DashboardRunIdentity) =>
+    ['tenant', tenantKey, viewerId, 'analytics', 'dashboard-exec', canonicalizeRunIdentity(runIdentity)] as const,
+  dashboardDefinitionExecution: (tenantKey: string, viewerId: string, req: ExecuteDashboardDefinitionRequest) =>
+    ['tenant', tenantKey, viewerId, 'analytics', 'dashboard-def-exec', req] as const,
+  bifrostTables: (tenantKey: string, viewerId: string) =>
+    ['tenant', tenantKey, viewerId, 'bifrost', 'tables'] as const,
+  bifrostTableDescription: (tenantKey: string, viewerId: string, tableName: string) =>
+    ['tenant', tenantKey, viewerId, 'bifrost', 'table', tableName] as const,
+  shortLink: (tenantKey: string, viewerId: string, linkId: string) =>
+    ['tenant', tenantKey, viewerId, 'short-link', linkId] as const,
+};
+
+/** Selected workspace session (`GET /auth/browser/session?tenant=<key>`). */
+export function selectedSessionQueryOptions(tenantKey: string) {
+  return queryOptions({
+    queryKey: queryKeys.session(tenantKey),
+    queryFn: async ({ signal }): Promise<BrowserSessionView | null> => {
+      const result = await getBrowserSessions({ tenant: tenantKey }, signal);
+      return result.sessions.find((session) => session.tenant === tenantKey) ?? null;
+    },
+    staleTime: 0,
+    // Keep the loader's in-flight/just-settled promise alive until TenantLayout mounts,
+    // without retaining stale sessions across identity resets (which discard the QueryClient).
+    gcTime: 5_000,
+  });
+}
+
+/** Advertised authentication methods (`GET /auth/browser/methods[?tenant=<key>]`). */
+export function methodsQueryOptions(tenantKey: string | null) {
+  return queryOptions({
+    queryKey: queryKeys.methods(tenantKey),
+    queryFn: ({ signal }): Promise<LoginMethodsResponse> =>
+      getLoginMethods(tenantKey === null ? {} : { tenant: tenantKey }, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Live signup proof metadata (`GET /auth/signup/proof`) with cancellation and transient retry. */
+export function signupProofQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.signupProof(),
+    queryFn: ({ signal }): Promise<SignupProofResponse> => fetchSignupProof(signal),
+    staleTime: 0,
+    gcTime: 0,
+  });
+}
+
+/** Next page of workspace discovery (`GET /auth/browser/workspaces?cursor=...`) with cancellation and bounded retries. */
+export function discoveryPageQueryOptions(cursor: string) {
+  return queryOptions({
+    queryKey: queryKeys.discoveryPage(cursor),
+    queryFn: ({ signal }): Promise<DiscoveryPage> => fetchDiscoveryPage(cursor, signal),
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: 300_000,
+  });
+}
+
+/** Authenticated viewer's profile (`GET /v1/tenants/{tenantKey}/principals/me`). Shared by shell and Account. */
+export function profileQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.profile(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<CurrentUserProfile> => getCurrentUserProfile(tenantKey, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** One page of the viewer's own personal API keys (`GET /v1/tenants/{tenantKey}/principals/{viewerId}/credentials`). */
+export function credentialsQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
+  return queryOptions({
+    queryKey: queryKeys.credentials(tenantKey, viewerId, after),
+    queryFn: ({ signal }): Promise<CredentialListResponse> =>
+      listPrincipalCredentials(
+        tenantKey,
+        viewerId,
+        after ? { limit: 50, cursor: after } : { limit: 50 },
+        signal,
+      ),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Live session enumeration for Account's workspace switcher (`GET /auth/browser/session`). */
+export function sessionListQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.sessionList(tenantKey, viewerId),
+    queryFn: async ({ signal }): Promise<readonly BrowserSessionView[]> => {
+      const result = await getBrowserSessions({}, signal);
+      return result.sessions;
+    },
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/** Invalidate only the specified viewer's personal credential pages without touching profile, sessions, or other viewers. */
+export function invalidateViewerCredentials(
+  queryClient: QueryClient,
+  tenantKey: string,
+  viewerId: string,
+): Promise<void> {
+  return queryClient.invalidateQueries({
+    queryKey: queryKeys.credentialsPrefix(tenantKey, viewerId),
+  });
+}
+
+/** Issue a personal API key through the single HTTP owner and invalidate only that viewer's credential pages. */
+export async function issueViewerCredential(
+  queryClient: QueryClient,
+  tenantKey: string,
+  viewerId: string,
+  body: CreateUserCredentialRequest,
+): Promise<IssuedCredential> {
+  const issued = await postCreateUserCredential(tenantKey, viewerId, body);
+  await invalidateViewerCredentials(queryClient, tenantKey, viewerId);
+  return issued;
+}
+
+/** Revoke a personal API key through the single HTTP owner and invalidate only that viewer's credential pages. */
+export async function revokeViewerCredential(
+  queryClient: QueryClient,
+  tenantKey: string,
+  viewerId: string,
+  credentialId: string,
+): Promise<void> {
+  await deleteUserCredential(tenantKey, viewerId, credentialId);
+  await invalidateViewerCredentials(queryClient, tenantKey, viewerId);
+}
+
+/* ── Verify & Execution Query Options ──────────────────────────────────── */
+
+export function verifySearchQueryOptions(tenantKey: string, viewerId: string, req: VerifySearchRequest) {
+  return queryOptions({
+    queryKey: queryKeys.verifySearch(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<VerifySearchResponse> => postVerifySearch(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function verifySummaryQueryOptions(tenantKey: string, viewerId: string, req: VerifySummaryRequest) {
+  return queryOptions({
+    queryKey: queryKeys.verifySummary(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<VerifySummaryResponse> => postVerifySummary(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/* ── Facets ────────────────────────────────────────────────────────────── */
+
+const VERIFY_FACET_FILTERS: Readonly<Record<VerifyFacetField, keyof VerifyFilter>> = {
+  status: 'statuses',
+  verdict: 'verdicts',
+  verifier_card_uid: 'verifier_card_uids',
+  repository: 'repositories',
+  service_name: 'service_names',
+  subject_name: 'subject_names',
+  run_id: 'run_ids',
+  group_id: 'group_ids',
+  pull_request: 'pull_requests',
+};
+
+const OBSERVE_FACET_FILTERS: Readonly<Record<string, keyof ObserveFilter | undefined>> = {
+  service_name: 'services',
+  deployment_environment: 'environments',
+  severity_text: 'severities',
+  status_code: 'statuses',
+  name: 'operations',
+  kind: 'span_kinds',
+  gen_ai_request_model: 'gen_ai_models',
+  http_request_method: 'http_methods',
+};
+
+/** Distinct fields one facet request may name. */
+const MAX_FACET_FIELDS = 9;
+
+function isVerifyFacetField(field: string): field is VerifyFacetField {
+  return Object.hasOwn(VERIFY_FACET_FILTERS, field);
+}
+
+/** `input` as its cache key: no absent, empty or own-field selections, and multi-values in one order. */
+function normalizeFacetInput(input: FacetKeyInput): FacetPopulationKey {
+  const own =
+    input.domain === 'verify'
+      ? isVerifyFacetField(input.field)
+        ? VERIFY_FACET_FILTERS[input.field]
+        : undefined
+      : OBSERVE_FACET_FILTERS[input.field];
+  return { ...input, filters: normalizeFilters(input.filters, own) };
+}
+
+function normalizeFilters(filters: VerifyFilter | ObserveFilter, omit?: string): Readonly<Record<string, unknown>> {
+  const entries: [string, unknown][] = Object.entries(filters);
+  return Object.fromEntries(
+    entries
+      .filter(
+        ([name, value]) =>
+          name !== omit &&
+          value !== undefined &&
+          value !== null &&
+          value !== '' &&
+          !(Array.isArray(value) && value.length === 0),
+      )
+      .map(([name, value]): [string, unknown] => [
+        name,
+        Array.isArray(value) ? [...new Set<unknown>(value)].sort() : value,
+      ])
+      .sort(([a], [b]) => (a < b ? -1 : 1)),
+  );
+}
+
+function problemError(problem: WyrdProblem): SpaHttpError {
+  return new SpaHttpError(problem.status, problem, classifyHttpError(problem.status, problem), problem);
+}
+
+function abortedError(): SpaHttpError {
+  return new SpaHttpError(0, localFailureDisplay('aborted'), 'aborted');
+}
+
+/** Read `fields` of one population; the server omits each field's own selection itself. */
+async function readFacets(
+  tenantKey: string,
+  input: FacetKeyInput,
+  fields: readonly string[],
+  signal: AbortSignal,
+): Promise<readonly (FacetSection & { readonly problem?: WyrdProblem | null })[]> {
+  const common = {
+    from: input.from,
+    to: input.to,
+    filters: input.filters,
+    limit: input.limit,
+    ...(input.search ? { search: input.search } : {}),
+    ...(input.cursor !== null ? { cursors: { [input.field]: input.cursor } } : {}),
+  };
+  if (input.domain === 'verify') {
+    return (await postVerifyValues(tenantKey, { ...common, fields: fields.filter(isVerifyFacetField) }, signal))
+      .facets;
+  }
+  if (!input.signal) throw new Error('An Observe facet read names its signal.');
+  return (await postObserveValues(tenantKey, { ...common, fields, signal: input.signal }, signal)).facets;
+}
+
+/** One field's own section, or that field's own problem. */
+function facetSection(
+  sections: readonly (FacetSection & { readonly problem?: WyrdProblem | null })[],
+  field: string,
+): FacetSection {
+  const section = sections.find((each) => each.field === field);
+  if (!section) throw new SpaHttpError(200, localFailureDisplay('malformed'), 'malformed');
+  if (section.problem) throw problemError(section.problem);
+  return section;
+}
+
+interface FacetConsumer {
+  readonly field: string;
+  readonly signal: AbortSignal;
+  readonly resolve: (section: FacetSection) => void;
+  readonly reject: (cause: unknown) => void;
+}
+
+/** Facet misses collected until the current microtask checkpoint, by shared population. */
+const pendingFacets = new Map<string, FacetConsumer[]>();
+
+/** Send one request for `consumers`; it is aborted only once every one of them has left. */
+async function dispatchFacets(
+  tenantKey: string,
+  input: FacetKeyInput,
+  fields: readonly string[],
+  consumers: readonly FacetConsumer[],
+): Promise<void> {
+  const transport = new AbortController();
+  let waiting = consumers.length;
+  for (const consumer of consumers) {
+    consumer.signal.addEventListener(
+      'abort',
+      () => {
+        waiting -= 1;
+        if (waiting === 0) transport.abort();
+      },
+      { once: true },
+    );
+  }
+  try {
+    const sections = await readFacets(tenantKey, input, fields, transport.signal);
+    for (const consumer of consumers) {
+      try {
+        consumer.resolve(facetSection(sections, consumer.field));
+      } catch (cause) {
+        consumer.reject(cause);
+      }
+    }
+  } catch (cause) {
+    for (const consumer of consumers) consumer.reject(cause);
+  }
+}
+
+function batchFacetRead(
+  tenantKey: string,
+  viewerId: string,
+  input: FacetKeyInput,
+  signal: AbortSignal,
+): Promise<FacetSection> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(abortedError());
+      return;
+    }
+    signal.addEventListener('abort', () => reject(abortedError()), { once: true });
+    const population = JSON.stringify([
+      tenantKey,
+      viewerId,
+      input.domain,
+      input.signal ?? null,
+      input.from,
+      input.to,
+      normalizeFilters(input.filters),
+      input.search,
+      input.limit,
+    ]);
+    const consumer = { field: input.field, signal, resolve, reject };
+    const open = pendingFacets.get(population);
+    if (open) {
+      open.push(consumer);
+      return;
+    }
+    const batch = [consumer];
+    pendingFacets.set(population, batch);
+    queueMicrotask(() => {
+      pendingFacets.delete(population);
+      const live = batch.filter((each) => !each.signal.aborted);
+      const fields = [...new Set(live.map((each) => each.field))];
+      for (let start = 0; start < fields.length; start += MAX_FACET_FIELDS) {
+        const slice = fields.slice(start, start + MAX_FACET_FIELDS);
+        void dispatchFacets(
+          tenantKey,
+          input,
+          slice,
+          live.filter((each) => slice.includes(each.field)),
+        );
+      }
+    });
+  });
+}
+
+/**
+ * One facet field's values, cached on its own. Fields of one population that
+ * miss together share a request; a continuation page is always its own request.
+ */
+export function facetFieldQueryOptions(tenantKey: string, viewerId: string, input: FacetKeyInput) {
+  return queryOptions({
+    queryKey: queryKeys.facet(tenantKey, viewerId, normalizeFacetInput(input)),
+    queryFn: async ({ signal }): Promise<FacetSection> =>
+      input.cursor === null
+        ? batchFacetRead(tenantKey, viewerId, input, signal)
+        : facetSection(await readFacets(tenantKey, input, [input.field], signal), input.field),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/** Shared by Home, Verify, and Execution detail so navigating while a read is pending joins one single read. */
+export function executionStateQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  resultId: string | null = null,
+) {
+  const query: ExecutionInspectionQuery = resultId ? { result_id: resultId } : {};
+  return queryOptions({
+    queryKey: queryKeys.executionState(tenantKey, viewerId, executionId, resultId),
+    queryFn: ({ signal }): Promise<VerificationExecutionState> =>
+      getExecutionState(tenantKey, executionId, query, signal),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+export function executionDetailsQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  resultId: string | null = null,
+) {
+  const query: ExecutionInspectionQuery = resultId ? { result_id: resultId } : {};
+  return queryOptions({
+    queryKey: queryKeys.executionDetails(tenantKey, viewerId, executionId, resultId),
+    queryFn: ({ signal }): Promise<VerificationDetails> =>
+      getExecutionDetails(tenantKey, executionId, query, signal),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+export function executionInvocationsQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  query: ExecutionPageQuery,
+) {
+  return queryOptions({
+    queryKey: queryKeys.executionInvocations(tenantKey, viewerId, executionId, query),
+    queryFn: ({ signal }): Promise<InvocationPage> =>
+      getExecutionInvocations(tenantKey, executionId, query, signal),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+export function executionPublicationsQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  query: ExecutionPageQuery,
+) {
+  return queryOptions({
+    queryKey: queryKeys.executionPublications(tenantKey, viewerId, executionId, query),
+    queryFn: ({ signal }): Promise<PublicationPage> =>
+      getExecutionPublications(tenantKey, executionId, query, signal),
+    ...CACHE_TIERS.progress,
+  });
+}
+
+export function executionPublicationQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  stepId: string,
+  name: string,
+  selector: PublicationSelector,
+) {
+  return queryOptions({
+    queryKey: queryKeys.executionPublication(tenantKey, viewerId, executionId, stepId, name, selector),
+    queryFn: ({ signal }): Promise<Publication> =>
+      getExecutionPublication(tenantKey, executionId, stepId, name, selector, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function executionFeedbackQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  resultId: string | null,
+  query: FindingFeedbackQuery,
+) {
+  return queryOptions({
+    queryKey: queryKeys.executionFeedback(tenantKey, viewerId, executionId, resultId, query),
+    queryFn: ({ signal }): Promise<FindingFeedbackPage> =>
+      getExecutionFeedback(tenantKey, executionId, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function executionInputSlotQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  slot: string,
+) {
+  return queryOptions({
+    queryKey: queryKeys.executionInputSlot(tenantKey, viewerId, executionId, slot),
+    queryFn: ({ signal }): Promise<ExecutionInputSlotResponse> =>
+      getExecutionInputSlot(tenantKey, executionId, slot, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function executionGroupMembersQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  query: ExecutionGroupMembersQuery,
+) {
+  return queryOptions({
+    queryKey: queryKeys.executionGroupMembers(tenantKey, viewerId, executionId, query),
+    queryFn: ({ signal }): Promise<ExecutionGroupMemberPage> =>
+      getExecutionGroupMembers(tenantKey, executionId, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function executionDriftQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  query: ExecutionDriftQuery,
+) {
+  return queryOptions({
+    queryKey: queryKeys.executionDrift(tenantKey, viewerId, executionId, query),
+    queryFn: ({ signal }): Promise<ExecutionDriftHistoryResponse> =>
+      getExecutionDrift(tenantKey, executionId, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function executionReviewQueryOptions(tenantKey: string, viewerId: string, executionId: string) {
+  return queryOptions({
+    queryKey: queryKeys.executionReview(tenantKey, viewerId, executionId),
+    queryFn: ({ signal }): Promise<ExecutionReviewAssociationResponse> =>
+      getExecutionReview(tenantKey, executionId, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function executionPublicationTextQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  executionId: string,
+  stepId: string,
+  name: string,
+  query: PublicationSelector,
+) {
+  return queryOptions({
+    queryKey: queryKeys.executionPublicationText(tenantKey, viewerId, executionId, stepId, name, query),
+    queryFn: ({ signal }): Promise<ExecutionPublicationTextResponse> =>
+      getExecutionPublicationText(tenantKey, executionId, stepId, name, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/* ── Observe, Trace, and Browser RUM Query Options ─────────────────────── */
+
+export function observeOverviewSectionQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveOverviewSectionRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeOverviewSection(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveOverviewSectionResponse> =>
+      postObserveOverviewSection(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeOverviewSelectorsQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveOverviewSelectorsRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeOverviewSelectors(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveOverviewSelectorsResponse> =>
+      postObserveOverviewSelectors(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeLogsSearchQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveLogsSearchRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeLogsSearch(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveLogsSearchResponse> => postObserveLogsSearch(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeLogsTimelineQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveLogsTimelineRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeLogsTimeline(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveLogsTimelineResponse> =>
+      postObserveLogsTimeline(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeLogDetailQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveLogDetailRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeLogDetail(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveLogDetailResponse> => postObserveLogDetail(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeTracesSearchQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveTracesSearchRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeTracesSearch(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveTracesSearchResponse> =>
+      postObserveTracesSearch(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeSpansSearchQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveSpansSearchRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeSpansSearch(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveSpansSearchResponse> =>
+      postObserveSpansSearch(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeTracesSummaryQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveTracesSummaryRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeTracesSummary(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveTracesSummaryResponse> =>
+      postObserveTracesSummary(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeAttributeKeysQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveAttributeKeysRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeAttributeKeys(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveAttributeKeysResponse> =>
+      postObserveAttributeKeys(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeMetricNamesQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveMetricNamesRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeMetricNames(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveMetricNamesResponse> =>
+      postObserveMetricNames(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeMetricPointsQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveMetricPointsRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeMetricPoints(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveMetricPointsResponse> =>
+      postObserveMetricPoints(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeMetricSeriesQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveMetricSeriesRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeMetricSeries(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveMetricSeriesResponse> =>
+      postObserveMetricSeries(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function observeMetricGroupKeysQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ObserveMetricGroupKeysRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.observeMetricGroupKeys(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<ObserveMetricGroupKeysResponse> =>
+      postObserveMetricGroupKeys(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function traceSpansInfiniteQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  traceId: string,
+  params: TraceSpansParams,
+) {
+  return infiniteQueryOptions({
+    queryKey: queryKeys.traceSpans(tenantKey, viewerId, traceId, params),
+    queryFn: ({ pageParam, signal }): Promise<TraceSpansPageResponse> =>
+      postTraceSpansPage(
+        tenantKey,
+        traceId,
+        {
+          limit: TRACE_SPANS_PAGE_LIMIT,
+          ...(pageParam ? { cursor: pageParam } : {}),
+          ...(params.highlight_from ? { highlight_from: params.highlight_from } : {}),
+          ...(params.highlight_to ? { highlight_to: params.highlight_to } : {}),
+          ...(params.highlight_filters ? { highlight_filters: params.highlight_filters } : {}),
+        },
+        signal,
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function traceSpanDetailQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  traceId: string,
+  spanId: string,
+) {
+  return queryOptions({
+    queryKey: queryKeys.traceSpanDetail(tenantKey, viewerId, traceId, spanId),
+    queryFn: ({ signal }): Promise<TraceSpanDetailResponse> =>
+      getTraceSpanDetail(tenantKey, traceId, spanId, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function rumExplorerQueryOptions(tenantKey: string, viewerId: string, query: RumExplorerQuery) {
+  return queryOptions({
+    queryKey: queryKeys.rumExplorer(tenantKey, viewerId, query),
+    queryFn: ({ signal }): Promise<RumExplorer> => getRumExplorer(tenantKey, query, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+/* ── Home, Dashboards, Analytics, Bifrost, Cards, Short Links ──────────── */
+
+export function homeSelectionQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.homeSelection(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<AnalyticsHome> => getAnalyticsHome(tenantKey, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+export function homeServicesQueryOptions(tenantKey: string, viewerId: string, req: HomeServicesRequest) {
+  return queryOptions({
+    queryKey: queryKeys.homeServices(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<HomeServicesResponse> => postHomeServices(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function cardInventoryQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.cardInventory(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<CardInventoryResponse> => getCardInventory(tenantKey, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function analyticsAssetsQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  kind?: AnalyticsAssetKind,
+  cursor?: string,
+) {
+  return queryOptions({
+    queryKey: queryKeys.analyticsAssets(tenantKey, viewerId, kind ?? 'all', cursor ?? null),
+    queryFn: ({ signal }): Promise<AnalyticsAssetList> => listAnalyticsAssets(tenantKey, kind, cursor, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+export function cardByUidQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  kind: string,
+  cardUid: string,
+) {
+  return queryOptions({
+    queryKey: queryKeys.cardByUid(tenantKey, viewerId, kind, cardUid),
+    queryFn: ({ signal }): Promise<GetCardResponse> => getCardByUid(tenantKey, kind, cardUid, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+export function analyticsAssetQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  id: string,
+  revision: number | null = null,
+) {
+  return queryOptions({
+    queryKey: queryKeys.analyticsAsset(tenantKey, viewerId, id, revision),
+    queryFn: ({ signal }): Promise<AnalyticsAsset> => getAnalyticsAsset(tenantKey, id, revision, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+/**
+ * Publish one saved revision. Its own revision entry is immutable, so older
+ * revisions are never touched; the latest entry only moves forward.
+ */
+export function publishSavedAsset(
+  client: QueryClient,
+  tenantKey: string,
+  viewerId: string,
+  updated: AnalyticsAsset,
+): void {
+  const id = updated.summary.id;
+  const latestKey = queryKeys.analyticsAsset(tenantKey, viewerId, id, null);
+  // Cancelling restores the pre-fetch state synchronously, so it must precede the writes.
+  void client.cancelQueries({ queryKey: latestKey, exact: true });
+  client.setQueryData(queryKeys.analyticsAsset(tenantKey, viewerId, id, updated.revision), updated);
+  const existing = client.getQueryData<AnalyticsAsset>(latestKey);
+  if (!existing || updated.revision >= existing.revision) client.setQueryData(latestKey, updated);
+  void client.invalidateQueries({ queryKey: queryKeys.analyticsAssetsPrefix(tenantKey, viewerId) });
+  void client.invalidateQueries({ queryKey: queryKeys.homeSelection(tenantKey, viewerId) });
+}
+
+/** One explicit Workbench run. Each run is its own entry, so starting another or leaving aborts it. */
+export function analyticsRunQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  runId: number,
+  req: ExecuteAnalyticsRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.analyticsRun(tenantKey, viewerId, runId, req),
+    queryFn: ({ signal }): Promise<AnalyticsExecution> => postExecuteAnalytics(tenantKey, req, signal),
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: 0,
+    retry: false,
+  });
+}
+
+/**
+ * One dashboard's results, keyed by what decides them. `displayedRevision` is
+ * only what a new request names: a save that changes layout alone keeps the
+ * same entry, whatever state its run is in.
+ */
+export function dashboardExecQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  runIdentity: DashboardRunIdentity,
+  displayedRevision: number,
+) {
+  return queryOptions({
+    queryKey: queryKeys.dashboardExec(tenantKey, viewerId, runIdentity),
+    queryFn: ({ signal }): Promise<DashboardExecution> =>
+      postExecuteDashboard(
+        tenantKey,
+        runIdentity.dashboardId,
+        {
+          revision: displayedRevision,
+          selections: runIdentity.selections,
+          ...(Object.keys(runIdentity.variableText).length > 0
+            ? { variable_text: runIdentity.variableText }
+            : {}),
+        },
+        signal,
+      ),
+    retryOnMount: false,
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function dashboardDefinitionExecutionQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  req: ExecuteDashboardDefinitionRequest,
+) {
+  return queryOptions({
+    queryKey: queryKeys.dashboardDefinitionExecution(tenantKey, viewerId, req),
+    queryFn: ({ signal }): Promise<DashboardExecution> =>
+      postExecuteDashboardDefinition(tenantKey, req, signal),
+    ...CACHE_TIERS.analytical,
+  });
+}
+
+export function bifrostTablesQueryOptions(tenantKey: string, viewerId: string) {
+  return queryOptions({
+    queryKey: queryKeys.bifrostTables(tenantKey, viewerId),
+    queryFn: ({ signal }): Promise<BifrostTableEntry[]> => listBifrostTables(tenantKey, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+export function bifrostTableDescriptionQueryOptions(
+  tenantKey: string,
+  viewerId: string,
+  tableName: string,
+) {
+  return queryOptions({
+    queryKey: queryKeys.bifrostTableDescription(tenantKey, viewerId, tableName),
+    queryFn: ({ signal }): Promise<BifrostTableDescription> =>
+      describeBifrostTable(tenantKey, tableName, signal),
+    ...CACHE_TIERS.settings,
+  });
+}
+
+export function shortLinkQueryOptions(tenantKey: string, viewerId: string, linkId: string) {
+  return queryOptions({
+    queryKey: queryKeys.shortLink(tenantKey, viewerId, linkId),
+    queryFn: ({ signal }): Promise<ResolvedShortLink> => getShortLink(tenantKey, linkId, signal),
+    staleTime: 0,
+    gcTime: 0,
+  });
+}

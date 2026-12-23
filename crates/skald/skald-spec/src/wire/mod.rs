@@ -2,6 +2,7 @@ pub mod anthropic_citation;
 pub mod anthropic_messages;
 pub mod borrowed;
 pub mod common;
+pub mod google_decisions;
 pub mod google_embeddings;
 pub mod google_generate;
 pub mod jev;

@@ -70,6 +70,7 @@ pub(in crate::oracle) fn hot_parquet_scan(
 pub(in crate::oracle) async fn published_files(
     scan: &IcebergTableScan,
     concurrency: usize,
+    time_column: &str,
 ) -> DataFusionResult<Vec<HotFileSource>> {
     // A scan of a table with no snapshot plans no file.
     if scan.snapshot_id().is_none() && scan.table().metadata().current_snapshot().is_none() {
@@ -108,15 +109,31 @@ pub(in crate::oracle) async fn published_files(
             "a published snapshot carries delete files, which Oracle does not apply".to_owned(),
         ));
     }
+    let time_field = scan
+        .table()
+        .metadata()
+        .current_schema()
+        .field_by_name(time_column)
+        .map(|field| field.id);
     Ok(tasks
         .into_iter()
-        .map(|task| HotFileSource {
-            location: task.data_file_path,
-            size_bytes: usize::try_from(task.file_size_in_bytes).unwrap_or(usize::MAX),
-            row_count: task.record_count,
-            event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
-                crate::catalog::event_time::EventTimeBoundsDefect::Missing,
-            ),
+        .map(|task| {
+            let event_time = match (time_field, &task.partition_spec, &task.partition) {
+                (Some(field_id), Some(spec), Some(partition)) => {
+                    crate::catalog::event_time::EventTimeStatistics::from_partition(
+                        spec, partition, field_id,
+                    )
+                }
+                _ => crate::catalog::event_time::EventTimeStatistics::Unusable(
+                    crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                ),
+            };
+            HotFileSource {
+                location: task.data_file_path,
+                size_bytes: usize::try_from(task.file_size_in_bytes).unwrap_or(usize::MAX),
+                row_count: task.record_count,
+                event_time,
+            }
         })
         .collect())
 }

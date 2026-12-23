@@ -1,0 +1,10 @@
+aside .link,.rPin a{text-decoration:none}
+.repoAccess,.rPin a{display:inline-flex;gap:5px;align-items:center}
+.rPin a{color:var(--accent);font-weight:500}
+.rPin a:hover{text-decoration:underline}
+.rReviews+.rPolicy{border-top:1px solid var(--edge);margin-top:12px}
+.repo .rHeading{gap:10px}
+.rMeta{flex-wrap:wrap}
+.repo .rLine[aria-expanded] span:first-child{font-weight:500;color:var(--accent)}
+.repo .rCount{font-weight:500}
+@container(max-width:650px){.repo .rIdentity .grow{display:none}.repo .rIdentity{gap:10px}.repo .rSelection{width:100%}.repo .rHeading{gap:5px}}

@@ -382,12 +382,15 @@ struct RepositoryStatusRow {
     selected: bool,
     /// The family's selected version, if any.
     selected_version: Option<String>,
+    /// Bindings the selected version's spec declares; 0 when none is selected.
+    selected_bindings: i32,
     /// The connected `owner/name` for the Repository's id, if reachable.
     full_name: Option<String>,
 }
 
-/// Read the server-managed selection view of a Card version; `None` for a
-/// Card that is not a Repository.
+/// Read the server-managed selection view of a Card version, with the
+/// selected version's binding count, in one statement; `None` for a Card
+/// that is not a Repository.
 ///
 /// `full_name` is what the tenant's connection last reported for the
 /// Repository's id, and `None` once the connection no longer reaches it.
@@ -402,6 +405,7 @@ pub async fn repository_status(
 ) -> Result<Option<RepositoryStatus>, WyrdError> {
     let row: Option<RepositoryStatusRow> = sqlx::query_as(
         "SELECT c.selected_at IS NOT NULL AS selected, s.version AS selected_version,
+                coalesce(jsonb_array_length(coalesce(s.spec->'verified_by', '[]'::jsonb)), 0) AS selected_bindings,
                 (SELECT r->>'full_name'
                    FROM wyrd.github_installations g,
                         jsonb_array_elements(g.repositories) r
@@ -424,6 +428,7 @@ pub async fn repository_status(
                 .map(VersionBlock::parse)
                 .transpose()
                 .map_err(|e| WyrdError::registry_invalid_version_block(e.to_string()))?,
+            selected_bindings: u32::try_from(row.selected_bindings).unwrap_or_default(),
             full_name: row.full_name,
         })
     })

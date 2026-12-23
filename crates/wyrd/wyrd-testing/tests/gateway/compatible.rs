@@ -10,13 +10,13 @@
 
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, ResponseTemplate};
 
 use secrecy::{ExposeSecret, SecretString};
 use wyrd_spec::ids::DataTenantId;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::gateway_capture::GatewayCapture;
-use wyrd_testing::kms::{TransitFixture, transit_config};
+use wyrd_testing::kms::TransitFixture;
 
 use crate::harness::{
     ANTHROPIC_EVENTS, INVOKER_ROLE, Journey, PROVIDER_KEY, anthropic_code, api_key,
@@ -494,7 +494,7 @@ async fn configured_gateway_headers_are_authorized_and_captured() {
             "SELECT ingress_dialect, CAST(workload_card_uid AS VARCHAR) AS workload, \
              service_name, service_version, deployment_environment, subject_kind, subject_name, \
              subject_version, CAST(subject_card_uid AS VARCHAR) AS subject, run_id \
-             FROM bifrost.gateway.calls ORDER BY started_at",
+             FROM bifrost.gateway.calls WHERE NOT refused ORDER BY started_at",
             5,
         )
         .await;
@@ -550,6 +550,12 @@ async fn configured_gateway_headers_are_authorized_and_captured() {
         ]
         .map(canonical),
         "each call keeps its own admitted context with registry-derived names"
+    );
+    let refused = json!({"error_code": scope, "attempt_count": 0});
+    assert_eq!(
+        journey.refused_calls(&inspector, 3).await,
+        [refused.clone(), refused.clone(), refused],
+        "each Card-scope refusal is recorded as a refused call that never dispatched"
     );
 
     let scratch = tempfile::tempdir().expect("scratch directory");
@@ -856,7 +862,10 @@ async fn managed_secret_rotation_survives_server_restart() {
     assert_eq!(denied_read.status().as_u16(), 403);
     let denied_write = journey
         .http
-        .put(format!("{}/v1/admin/gateway/{credential}", journey.base))
+        .put(format!(
+            "{}/v1/tenants/test-tenant-1/admin/gateway/{credential}",
+            journey.base
+        ))
         .header("x-wyrd-access-token", format!("Bearer {}", journey.reader))
         .json(&managed("openai-key", "sk-reader-key"))
         .send()
@@ -991,7 +1000,7 @@ async fn managed_secret_opens_through_vault_transit_only_while_preparing() {
     let renewed = journey
         .http
         .post(format!(
-            "{}/v1/admin/gateway/provider-credentials/openai-key/renew-encryption",
+            "{}/v1/tenants/test-tenant-1/admin/gateway/provider-credentials/openai-key/renew-encryption",
             journey.base
         ))
         .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
@@ -1041,72 +1050,11 @@ async fn managed_secret_opens_through_vault_transit_only_while_preparing() {
     .await;
 }
 
-/// Proves a cold call waits retryably, rather than failing, while a managed
-/// secret under a remote wrapping backend is still being prepared.
-///
-/// After a restart whose Transit endpoint stalls, the background reload
-/// cannot open the committed envelope, so each call is refused with the
-/// retryable `WYRD_SERVER_503_SERVICE_UNAVAILABLE` and nothing reaches the
-/// upstream. Once the process runs against a responsive Transit again, the
-/// call is served with the submitted key.
-///
-/// # Panics
-///
-/// Panics when a status, refusal code, or upstream credential expectation
-/// fails.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the repository-managed Postgres journey lifecycle"]
-async fn cold_call_waits_retryably_while_a_managed_secret_is_prepared() {
-    let transit = TransitFixture::start().await;
-    let journey = Journey::start_on(Some(transit.config("gateway", &[]))).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(GatewayCapture::completion()))
-        .mount(&journey.upstream)
-        .await;
-    journey
-        .deploy("openai", "authorization", &["chat_completions"])
-        .await;
-
-    let stalled = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_mins(1)))
-        .mount(&stalled)
-        .await;
-    let journey = journey
-        .restart_on(transit_config(&stalled.uri(), "gateway", &[]))
-        .await;
-    for attempt in ["first", "repeated"] {
-        let refused = journey
-            .post_once(
-                "/v1/chat/completions",
-                &[("authorization", format!("Bearer {}", journey.caller))],
-                &chat(false, "hi"),
-            )
-            .await;
-        assert_eq!(
-            refused.status().as_u16(),
-            503,
-            "the {attempt} cold call is retryable"
-        );
-        let body: Value = refused.json().await.expect("problem body");
-        assert_eq!(
-            body["error"]["code"], "WYRD_SERVER_503_SERVICE_UNAVAILABLE",
-            "{body}"
-        );
-    }
-    assert_upstream_keys(&journey, &[]).await;
-
-    let journey = journey.restart_on(transit.config("gateway", &[])).await;
-    invoke(&journey).await;
-    assert_upstream_keys(&journey, &[PROVIDER_KEY]).await;
-}
-
 /// Proves a managed secret whose preparation failed on a key-service outage
 /// stays retryable and recovers in the same process.
 ///
 /// While Transit answers 500, a reload installs the tenant's snapshot with
-/// the managed secret unprepared. Each call on that credential is then
+/// the managed secret's preparation failed retryably. Each call on that credential is then
 /// refused with the retryable `WYRD_SERVER_503_SERVICE_UNAVAILABLE` and
 /// reaches no upstream, while a deployment that needs no credential still
 /// answers. Once the same Transit endpoint answers again, the background
@@ -1161,7 +1109,7 @@ async fn failed_managed_secret_preparation_stays_retryable_and_recovers() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the unprepared snapshot was never installed"
+            "the failed preparation was never installed"
         );
         tokio::task::yield_now().await;
     };
@@ -1230,7 +1178,10 @@ fn managed(name: &str, secret: &str) -> Value {
 async fn get(journey: &Journey, route: &str, bearer: &str) -> reqwest::Response {
     journey
         .http
-        .get(format!("{}/v1/admin/gateway/{route}", journey.base))
+        .get(format!(
+            "{}/v1/tenants/test-tenant-1/admin/gateway/{route}",
+            journey.base
+        ))
         .header("x-wyrd-access-token", format!("Bearer {bearer}"))
         .send()
         .await

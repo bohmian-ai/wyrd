@@ -1,0 +1,34 @@
+# Mounts all of evidence-docs 1.0.0 for a file probe and, separately, for a judge that cites what its tools found.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: evidence-desk-check
+  version: 1.0.0
+spec:
+  inputs:
+    script: {type: json, schema: {type: array}}
+    judge: {type: json, schema: {type: object}}
+  steps:
+    - id: probe
+      action:
+        kind: agent
+        agent: ./file-probe.yaml
+        inputs: {script: inputs.script}
+        workspace:
+          /inputs/docs:
+            artifact:
+              card: {kind: Artifact, name: evidence-docs, version: 1.0.0}
+  requirements:
+    - id: probed
+      statement: The probe played its script
+      check: {kind: assert, path: steps.probe.output.done, operator: equals, expected: true}
+    - id: supported
+      statement: The policy supports the claim
+      check:
+        kind: agent
+        agent: ./evidence-judge.yaml
+        inputs: {judge: inputs.judge}
+        workspace:
+          /inputs/docs:
+            artifact:
+              card: {kind: Artifact, name: evidence-docs, version: 1.0.0}

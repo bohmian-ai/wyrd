@@ -13,7 +13,10 @@ use napi::bindgen_prelude::PromiseRaw;
 use napi_derive::napi;
 use serde::Serialize;
 use wyrd_benchmark::{Cohort, Observation};
-use wyrd_client::cards::{BundleMode, CardKind, CardSelector, Cards, Declarable, ListCardsRequest};
+use wyrd_client::cards::{
+    BundleMode, CardKind, CardLookupRequest, CardSelector, Cards, Declarable, ListCardsRequest,
+    ListRepositoriesRequest, RelatedCardsRequest,
+};
 use wyrd_client::observe::Run;
 use wyrd_client::state::{ConfigureOptions, DeclareOptions, TelemetryFlushFailure, WyrdState};
 use wyrd_client::verify::Submission;
@@ -296,7 +299,6 @@ impl NativeCards {
     /// * `source` - The regular file or directory to publish.
     /// * `metadata_json` - The serialized Card `Metadata`.
     /// * `spec_json` - The serialized `ArtifactSpec`.
-    /// * `extract` - Prepare extraction outputs before declaring.
     ///
     /// # Errors
     ///
@@ -310,7 +312,6 @@ impl NativeCards {
         source: String,
         metadata_json: String,
         spec_json: String,
-        extract: bool,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let cards = self.cards.clone();
         crate::trace::spawn(env, async move {
@@ -324,9 +325,106 @@ impl NativeCards {
             );
             let result = match parsed {
                 (Ok(metadata), Ok(spec)) => {
-                    Box::pin(cards.upload_artifact(&source, metadata, spec, extract)).await
+                    Box::pin(cards.upload_artifact(&source, metadata, spec)).await
                 }
                 (Err(error), _) | (_, Err(error)) => Err(error),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Counts the caller's readable Card versions per kind and returns the
+    /// newest registrations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the inventory cannot be serialized; an
+    /// authorization or registry failure is returned in the result.
+    #[napi]
+    pub fn inventory<'env>(
+        &self,
+        env: &'env Env,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            NativeLifecycleResult::outcome(cards.inventory().await)
+        })
+    }
+
+    /// Reads many Cards by exact ref or UID in one request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the response cannot be serialized; a
+    /// malformed request, authorization or registry failure is returned in
+    /// the result.
+    #[napi]
+    pub fn lookup<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match serde_json::from_str::<CardLookupRequest>(&request_json) {
+                Ok(request) => cards.lookup(&request).await,
+                Err(error) => Err(WyrdError::Validation {
+                    message: error.to_string(),
+                    details: serde_json::json!({ "field": "request" }),
+                }),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Reads one page of the Cards related to one exact Card.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the page cannot be serialized; a
+    /// malformed request, authorization or registry failure is returned in
+    /// the result.
+    #[napi]
+    pub fn related<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match serde_json::from_str::<RelatedCardsRequest>(&request_json) {
+                Ok(request) => cards.related(&request).await,
+                Err(error) => Err(WyrdError::Validation {
+                    message: error.to_string(),
+                    details: serde_json::json!({ "field": "request" }),
+                }),
+            };
+            NativeLifecycleResult::outcome(result)
+        })
+    }
+
+    /// Lists one page of Repository families with their selection, access
+    /// and binding count.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the page cannot be serialized; a
+    /// malformed request, authorization or registry failure is returned in
+    /// the result.
+    #[napi]
+    pub fn repositories<'env>(
+        &self,
+        env: &'env Env,
+        request_json: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let cards = self.cards.clone();
+        crate::trace::spawn(env, async move {
+            let result = match serde_json::from_str::<ListRepositoriesRequest>(&request_json) {
+                Ok(request) => cards.repositories(&request).await,
+                Err(error) => Err(WyrdError::Validation {
+                    message: error.to_string(),
+                    details: serde_json::json!({ "field": "request" }),
+                }),
             };
             NativeLifecycleResult::outcome(result)
         })

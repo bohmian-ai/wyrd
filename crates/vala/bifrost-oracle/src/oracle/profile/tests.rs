@@ -16,8 +16,10 @@ use crate::profile::ProfileValue;
 #[tokio::test]
 async fn profile_folds_oracle_steps_and_executed_operators() {
     let profile = QueryProfile::with_enabled(true);
-    let step = profile.cut_read.timer();
-    step.done();
+    profile
+        .cut_read
+        .record_duration(std::time::Duration::from_micros(5));
+    profile.selection_retries.add(1);
 
     let empty = Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![Field::new(
         "a",
@@ -34,12 +36,15 @@ async fn profile_folds_oracle_steps_and_executed_operators() {
     profile.fold_root(root.as_ref());
     let events = profile.events();
 
-    assert!(
-        matches!(
-            events.get("Oracle.cut_read"),
-            Some(ProfileValue::Nanoseconds(_))
-        ),
-        "Oracle step missing: {events:?}"
+    assert_eq!(
+        events.get("Oracle.cut_read"),
+        Some(&ProfileValue::Nanoseconds(5_000)),
+        "Oracle step duration must convert microseconds to exact nanoseconds: {events:?}"
+    );
+    assert_eq!(
+        events.get("Oracle.selection_retries"),
+        Some(&ProfileValue::Count(1)),
+        "Oracle selection retry count missing: {events:?}"
     );
     assert!(
         matches!(

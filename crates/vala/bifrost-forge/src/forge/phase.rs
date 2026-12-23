@@ -21,7 +21,8 @@ pub(super) const fn admits_new_effect(strategy: ForgeTaskStrategy) -> bool {
         | ForgeTaskStrategy::SnapshotExpiry
         | ForgeTaskStrategy::ExpiredCleanup
         | ForgeTaskStrategy::OrphanCleanup
-        | ForgeTaskStrategy::ManifestRewrite => true,
+        | ForgeTaskStrategy::ManifestRewrite
+        | ForgeTaskStrategy::PartitionExpiry => true,
     }
 }
 
@@ -43,5 +44,6 @@ mod tests {
         assert!(admits_new_effect(ForgeTaskStrategy::ExpiredCleanup));
         assert!(admits_new_effect(ForgeTaskStrategy::OrphanCleanup));
         assert!(admits_new_effect(ForgeTaskStrategy::ManifestRewrite));
+        assert!(admits_new_effect(ForgeTaskStrategy::PartitionExpiry));
     }
 }

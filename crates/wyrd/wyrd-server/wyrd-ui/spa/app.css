@@ -1,0 +1,75 @@
+@import "tailwindcss";
+@source "./components";
+@source "./features";
+@source "./lib";
+@source "./routes";
+/* Every color, font, and both modes, generated from brand/palette.json. No color is defined here. */
+@import "../brand/theme.css";
+
+/* Host aliases derived from palette tokens. Surfaces are flat; only overlays cast a shadow. */
+:root {
+  --selected: var(--declare-soft);
+  --card-shadow: none;
+  --overlay-shadow: 0 14px 40px color-mix(in srgb, var(--evidence-ink) 16%, transparent);
+}
+
+/* Defaults only: in the base layer, so any utility a component sets still wins. */
+@layer base {
+  html,
+  body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+  }
+
+  /* The interface face from the document root, so every surface (portals and controls included) inherits it.
+     The root keeps the browser's 16px size: rem-based utilities keep their pixel geometry, and the body sets 14px text. */
+  html {
+    font-family: var(--font-sans);
+    line-height: 1.45;
+    letter-spacing: -0.012em;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    font-size: 14px;
+  }
+
+  /* Machine-shaped values (IDs, SQL, timestamps) set in IBM Plex Mono keep its own spacing. */
+  code,
+  kbd,
+  samp,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+    letter-spacing: 0;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--declare);
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background: var(--observe-soft);
+    color: var(--text);
+  }
+
+  /* Data tables: 34px headings and 36px rows. */
+  th {
+    height: 34px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted);
+    text-align: left;
+  }
+
+  td {
+    height: 36px;
+  }
+
+  * {
+    scrollbar-width: thin;
+  }
+}

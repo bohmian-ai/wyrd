@@ -407,14 +407,17 @@ impl<S: OutboxSink> Outbox<S> {
     /// lost with [`LossReason::Shed`] and recorded by [`Self::shed`]. Once
     /// shutdown has begun, or if the writer is gone, the item is counted lost
     /// with [`LossReason::Shutdown`] and logged.
-    pub fn stage(&self, tenant: DataTenantId, item: impl Into<S::Item>) {
+    ///
+    /// Returns whether the item was queued, so a producer that reports its
+    /// own recording health can count the loss under its own owner.
+    pub fn stage(&self, tenant: DataTenantId, item: impl Into<S::Item>) -> bool {
         let item = item.into();
         let bytes = S::weight(&item);
         let queue = self.queue.read().unwrap_or_else(PoisonError::into_inner);
         let Some(sender) = queue.as_ref() else {
             drop(queue);
             lose_late::<S>(tenant);
-            return;
+            return false;
         };
         let admission = &self.admission;
         if admit(
@@ -426,17 +429,17 @@ impl<S: OutboxSink> Outbox<S> {
         {
             drop(queue);
             self.shed(tenant);
-            return;
+            return false;
         }
         let byte_limit = self.limits.bytes - self.reservable_bytes();
         if admit(&admission.unreserved_bytes, bytes, byte_limit).is_err() {
             admission.unreserved.fetch_sub(1, Ordering::AcqRel);
             drop(queue);
             self.shed(tenant);
-            return;
+            return false;
         }
         admission.charge(bytes, None);
-        self.enqueue(sender, tenant, item, Load::one(false, bytes));
+        self.enqueue(sender, tenant, item, Load::one(false, bytes))
     }
 
     /// Counts one shed item of `tenant` and writes a shed record when the
@@ -623,8 +626,14 @@ impl<S: OutboxSink> Outbox<S> {
     ///
     /// Called under the queue's read lock. If the writer is gone, the item is
     /// released from its shares, counted lost with [`LossReason::Shutdown`],
-    /// and logged.
-    fn enqueue(&self, sender: &QueueSender<S>, tenant: DataTenantId, item: S::Item, load: Load) {
+    /// and logged. Returns whether the writer took the item.
+    fn enqueue(
+        &self,
+        sender: &QueueSender<S>,
+        tenant: DataTenantId,
+        item: S::Item,
+        load: Load,
+    ) -> bool {
         let gauge = metrics::gauge!("outbox_pending", "outbox" => S::NAME);
         self.pending.fetch_add(1, Ordering::AcqRel);
         self.admission
@@ -632,7 +641,7 @@ impl<S: OutboxSink> Outbox<S> {
             .fetch_add(load.reserved, Ordering::AcqRel);
         gauge.increment(1.0);
         if sender.send((tenant, item, load)).is_ok() {
-            return;
+            return true;
         }
         self.pending.fetch_sub(1, Ordering::AcqRel);
         self.admission
@@ -641,6 +650,7 @@ impl<S: OutboxSink> Outbox<S> {
         gauge.decrement(1.0);
         self.admission.release(load);
         lose_late::<S>(tenant);
+        false
     }
 
     /// Returns the number of items not yet written.
@@ -2620,7 +2630,8 @@ mod tests {
     ///
     /// # Panics
     /// Panics when an item is admitted past an unreserved byte limit, shed
-    /// within it, counted under another reason, or a reservation is admitted
+    /// within it, its staging misreports whether it was queued, counted
+    /// under another reason, or a reservation is admitted
     /// or refused against the wrong byte share.
     #[tokio::test(flavor = "current_thread")]
     async fn large_items_shed_on_bytes_before_items() {
@@ -2640,14 +2651,17 @@ mod tests {
         let tenant = DataTenantId::new_v7();
         state.lock().expect("unpoisoned").hanging.insert(tenant);
 
-        outbox.stage(tenant, 60_u32);
-        outbox.stage(tenant, 60_u32);
+        assert!(outbox.stage(tenant, 60_u32), "the first item is queued");
+        assert!(
+            !outbox.stage(tenant, 60_u32),
+            "staging reports the shed item"
+        );
         assert_eq!(
             outbox.pending(),
             1,
             "the second large item is shed on bytes"
         );
-        outbox.stage(tenant, 40_u32);
+        assert!(outbox.stage(tenant, 40_u32));
         assert_eq!(outbox.pending(), 2, "a small item fits the bytes left");
         assert_eq!(metrics.counter("outbox_events_lost_total{reason=shed}"), 1);
 

@@ -51,9 +51,9 @@ mod approvals;
 mod pull_requests;
 
 pub use pull_requests::{
-    PullRequestBaseline, PullRequestBinding, PullRequestEnd, PullRequestExecution,
-    PullRequestGeneration, PullRequestHistory, PullRequestKey, PullRequestTarget, access_lost,
-    superseded,
+    PullRequestBaseline, PullRequestBinding, PullRequestCause, PullRequestEnd,
+    PullRequestExecution, PullRequestGeneration, PullRequestHistory, PullRequestKey,
+    PullRequestPins, PullRequestTarget, access_lost, superseded,
 };
 
 /// Resolve a binding target's frozen identities and readiness.
@@ -204,9 +204,11 @@ const SCHEDULE_CLAIM_DELAY: Duration = Duration::seconds(30);
 /// and the next cursor on the same delayed clock that decides dueness.
 /// Bindings in `$2`, whose candidates this process is already handing off,
 /// are passed over.
-const DUE_BINDING_SQL: &str = r"
-    SELECT binding_id, verifier_card_uid, card_uid, schedule_cron, schedule_tz, next_run_at,
-           statement_timestamp() - ($1::bigint * INTERVAL '1 millisecond') AS schedule_clock
+const DUE_BINDING_SQL: &str = concat!(
+    "SELECT binding_id, verifier_card_uid, card_uid, schedule_cron, schedule_tz, next_run_at,
+            statement_timestamp() - ($1::bigint * INTERVAL '1 millisecond') AS schedule_clock, ",
+    subject_columns!("verification_bindings"),
+    "
       FROM wyrd.verification_bindings
      WHERE activation = 'schedule'
        AND next_run_at + ($1::bigint * INTERVAL '1 millisecond') <= statement_timestamp()
@@ -214,7 +216,8 @@ const DUE_BINDING_SQL: &str = r"
      ORDER BY next_run_at, binding_id
      LIMIT 1
        FOR UPDATE SKIP LOCKED
-";
+"
+);
 
 /// Record acknowledged source activity of grouped items: every `group_end`
 /// binding of the recorded owner with a source slot for the item's exact
@@ -265,11 +268,11 @@ const DUE_GROUP_SQL: &str = r"
 
 /// Read a pending group's binding owner, frozen `group_end` settings, group
 /// Verifier, and subject.
-const GROUP_BINDING_SQL: &str = r"
-    SELECT owner_card_uid, group_end, verifier_card_uid, card_uid
-      FROM wyrd.verification_bindings
-     WHERE binding_id = $1
-";
+const GROUP_BINDING_SQL: &str = concat!(
+    "SELECT owner_card_uid, group_end, verifier_card_uid, card_uid, ",
+    subject_columns!("verification_bindings"),
+    " FROM wyrd.verification_bindings WHERE binding_id = $1"
+);
 
 /// Consume a claimed pending group.
 const CONSUME_GROUP_SQL: &str = r"
@@ -628,7 +631,7 @@ const CANCEL_PRINCIPAL_SQL: &str = r"
            updated_at = statement_timestamp()
      WHERE (sub_principal_id = $1 OR act_principal_id = $1)
        AND status IN ('pending', 'retrying', 'running')
-    RETURNING execution_id, verifier_card_uid, card_uid, sub_principal_id, act_principal_id
+    RETURNING execution_id, verifier_card_uid, card_uid, sub_principal_id, act_principal_id, error
 ";
 
 /// Which of principals `$1` are no longer active, read once every listed
@@ -854,7 +857,7 @@ async fn insert_dispatches(
 pub enum ExecutionOrigin {
     /// A due cron occurrence of a scheduled binding.
     Schedule,
-    /// A caller's `POST /v1/verification/enqueue` submission.
+    /// A caller's `POST /v1/tenants/{tenantKey}/verification/enqueue` submission.
     Manual,
     /// A `group_end` binding's judgment of one pinned group snapshot.
     Group,
@@ -1021,6 +1024,9 @@ pub struct CancelledExecution {
     pub card_uid: CardUid,
     /// Its subject and accepting actor.
     pub attribution: Attribution,
+    /// The sanitized error the cancellation recorded on the queue row;
+    /// `None` for a row the statement touched without cancelling it.
+    pub error: Option<VerificationError>,
 }
 
 /// The executions cancelled by one [`CANCEL_PRINCIPAL_SQL`] statement.
@@ -1036,6 +1042,8 @@ struct CancelledRow {
     sub_principal_id: Uuid,
     /// Accepting actor.
     act_principal_id: Uuid,
+    /// The stored terminal error.
+    error: Option<Json<VerificationError>>,
 }
 
 impl CancelledRow {
@@ -1052,6 +1060,7 @@ impl CancelledRow {
                 PrincipalId::new(self.sub_principal_id),
                 PrincipalId::new(self.act_principal_id),
             ),
+            error: self.error.map(|Json(error)| error),
         })
     }
 }
@@ -1400,6 +1409,9 @@ pub enum ScheduleSkip {
     Refused(EnqueueRefusal),
     /// The stored schedule no longer parses; the cursor was disarmed.
     InvalidSchedule,
+    /// An exhausted tenant resource budget with an explicit `reject` refused
+    /// the occurrence's new work.
+    BudgetRejected,
 }
 
 /// What a claimed due occurrence calls for, decided before any authority is
@@ -1446,6 +1458,9 @@ pub struct DueBinding {
     pub verifier_card_uid: CardUid,
     /// The Card the binding verifies, whose observations a run judges.
     pub card_uid: CardUid,
+    /// That Card's exact registered scope, its executions' retained read
+    /// parent; `None` once the Card is gone.
+    pub subject: Option<CardPermissionScope>,
     /// What the occurrence calls for.
     decision: DueDecision,
 }
@@ -1517,6 +1532,9 @@ pub struct DueGroup {
     pub verifier_card_uid: CardUid,
     /// The Card the group Verifier verifies.
     pub card_uid: CardUid,
+    /// That Card's exact registered scope, its executions' retained read
+    /// parent; `None` once the Card is gone.
+    pub subject: Option<CardPermissionScope>,
     /// The pinned Trigger duration and source bindings.
     pub settings: GroupEndSettings,
     /// The owner family's runtime account, whatever its status; `None` when
@@ -2424,6 +2442,7 @@ impl VerifierExecutionQueue {
             let binding_id = stored(BindingId::new(due.binding_id))?;
             let verifier_card_uid = stored(CardUid::from_uuid(due.verifier_card_uid))?;
             let card_uid = stored(CardUid::from_uuid(due.card_uid))?;
+            let subject = subject_scope(&card_uid, due.subject_kind, due.subject_name)?;
             let occurrence = match BindingSchedule::parse(
                 &due.schedule_cron,
                 due.schedule_tz.as_deref(),
@@ -2438,6 +2457,7 @@ impl VerifierExecutionQueue {
                         due_at,
                         verifier_card_uid,
                         card_uid,
+                        subject,
                         decision: DueDecision::InvalidSchedule,
                     }));
                 }
@@ -2465,6 +2485,7 @@ impl VerifierExecutionQueue {
                 due_at,
                 verifier_card_uid,
                 card_uid,
+                subject,
                 decision,
             }))
         })
@@ -2478,10 +2499,12 @@ impl VerifierExecutionQueue {
     /// `authority`, the owner's resolved authority with the SYSTEM actor, and
     /// returned as [`DueSettlement::Candidate`] without any write: its cursor
     /// moves only when [`Self::accept_scheduled`] admits it after Scribe
-    /// acknowledges its input record. Every other tick settles here: without
-    /// `authority` the occurrence is skipped as
-    /// [`ScheduleSkip::AuthorityUnavailable`] rather than run under any other
-    /// identity, and inactive, unready, missed, and already-executed
+    /// acknowledges its input record. Every other tick settles here: when
+    /// `authority` is the skip the caller decided instead, such as
+    /// [`ScheduleSkip::AuthorityUnavailable`] or
+    /// [`ScheduleSkip::BudgetRejected`], an occurrence that would run is
+    /// skipped with it rather than run under any other identity, and
+    /// inactive, unready, missed, and already-executed
     /// occurrences are skipped without backfill. Each such tick moves the
     /// cursor to the first boundary strictly after the schedule clock in the
     /// same transaction, and an unparseable schedule is disarmed. The caller
@@ -2494,7 +2517,7 @@ impl VerifierExecutionQueue {
         &self,
         conn: &mut TenantConn<'_>,
         due: DueBinding,
-        authority: Option<ExecutionAuthority>,
+        authority: Result<ExecutionAuthority, ScheduleSkip>,
     ) -> Result<DueSettlement, SqlxError> {
         timed("schedule_due", async {
             let (outcome, next_run_at) = match due.decision {
@@ -2511,8 +2534,8 @@ impl VerifierExecutionQueue {
                     ..
                 } => {
                     let outcome = match authority {
-                        None => ScheduleOutcome::Skipped(ScheduleSkip::AuthorityUnavailable),
-                        Some(authority) => match self
+                        Err(skip) => ScheduleOutcome::Skipped(skip),
+                        Ok(authority) => match self
                             .prepare_scheduled(
                                 conn,
                                 due.binding_id,
@@ -2559,6 +2582,7 @@ impl VerifierExecutionQueue {
         due: DueBinding,
         authority: Option<ExecutionAuthority>,
     ) -> Result<Admitted<ScheduleTick>, SqlxError> {
+        let authority = authority.ok_or(ScheduleSkip::AuthorityUnavailable);
         let admission = match self.settle_due(conn, due, authority).await? {
             DueSettlement::Settled(tick) => return Ok(Admitted::settled(tick)),
             DueSettlement::Candidate(admission) => admission,
@@ -2677,25 +2701,22 @@ impl VerifierExecutionQueue {
             let Some((binding_id, group_id, due_at, overdue, generation)) = due else {
                 return Ok(None);
             };
-            let (owner, Json(settings), verifier, subject): (
-                Uuid,
-                Json<GroupEndSettings>,
-                Uuid,
-                Uuid,
-            ) = sqlx::query_as(GROUP_BINDING_SQL)
+            let binding: GroupBindingRow = sqlx::query_as(GROUP_BINDING_SQL)
                 .bind(binding_id)
                 .fetch_one(&mut **conn.transaction())
                 .await?;
+            let card_uid = stored(CardUid::from_uuid(binding.card_uid))?;
             let binding_id = stored(BindingId::new(binding_id))?;
             let activity = binding_activity(conn, binding_id, self.inactivity).await?;
             Ok(Some(DueGroup {
                 binding_id,
                 group_id: stored(GroupId::new(group_id))?,
                 due_at,
-                owner_card_uid: stored(CardUid::from_uuid(owner))?,
-                verifier_card_uid: stored(CardUid::from_uuid(verifier))?,
-                card_uid: stored(CardUid::from_uuid(subject))?,
-                settings,
+                owner_card_uid: stored(CardUid::from_uuid(binding.owner_card_uid))?,
+                verifier_card_uid: stored(CardUid::from_uuid(binding.verifier_card_uid))?,
+                subject: subject_scope(&card_uid, binding.subject_kind, binding.subject_name)?,
+                card_uid,
+                settings: binding.group_end.0,
                 owner: activity.as_ref().and_then(|activity| activity.principal_id),
                 active: activity.is_some_and(|activity| activity.active),
                 overdue,
@@ -3384,9 +3405,12 @@ impl VerifierExecutionQueue {
                 .bind(execution_id.as_uuid())
                 .fetch_all(&mut **conn.transaction())
                 .await?;
+            let verifier_uid = stored(CardUid::from_uuid(row.verifier_card_uid))?;
             Ok(Some(ExecutionStatus {
                 state: VerificationExecutionState {
                     execution_id: stored(ExecutionId::new(row.execution_id))?,
+                    result_id: None,
+                    verifier_card_uid: Some(verifier_uid.clone()),
                     status: stored(row.status.parse())?,
                     error: row.error.map(|Json(error)| error),
                     result: None,
@@ -3403,16 +3427,17 @@ impl VerifierExecutionQueue {
                         .map(|uid| stored(CardUid::from_uuid(uid)))
                         .transpose()?,
                     group: None,
-                    pull_request: row.pull_request.map(|Json(pull_request)| pull_request),
+                    pull_request: row.pull_request.map(|Json(pins)| pins.source),
                     waiting: std::collections::BTreeSet::new(),
                     approvals: Vec::new(),
+                    input_waits: Vec::new(),
                     github_delivery: None,
                 },
                 attribution: Attribution::new(
                     PrincipalId::new(row.sub_principal_id),
                     PrincipalId::new(row.act_principal_id),
                 ),
-                verifier_card_uid: stored(CardUid::from_uuid(row.verifier_card_uid))?,
+                verifier_card_uid: verifier_uid,
                 card_uid: stored(CardUid::from_uuid(row.card_uid))?,
                 verifier_scope: row.verifier_scope.map(|Json(scope)| scope),
                 card_scope: row.card_scope.map(|Json(scope)| scope),
@@ -3750,7 +3775,7 @@ struct ClaimedRow {
     /// Accepted deployment environment tag.
     deployment_environment: Option<String>,
     /// Admitted pull request pins of a `pull_request` execution.
-    pull_request: Option<Json<PullRequestActivation>>,
+    pull_request: Option<Json<PullRequestPins>>,
     /// Milliseconds the execution was claimable before this claim.
     queue_wait_ms: i64,
     /// Milliseconds since the execution was admitted.
@@ -3772,11 +3797,11 @@ fn frozen_input(
     start: Option<DateTime<Utc>>,
     end: Option<DateTime<Utc>>,
     run_id: Option<String>,
-    pull_request: Option<Json<PullRequestActivation>>,
+    pull_request: Option<Json<PullRequestPins>>,
 ) -> Result<ExecutionInput, SqlxError> {
-    if let (ExecutionOrigin::PullRequest, Some(Json(pull_request))) = (origin, pull_request) {
+    if let (ExecutionOrigin::PullRequest, Some(Json(pins))) = (origin, pull_request) {
         return Ok(ExecutionInput::PullRequest {
-            pull_request: Box::new(pull_request),
+            pull_request: Box::new(pins.source),
         });
     }
     match (origin, start, end) {
@@ -3890,6 +3915,10 @@ struct DueBindingRow {
     verifier_card_uid: Uuid,
     /// The Card the binding verifies.
     card_uid: Uuid,
+    /// That Card's registered kind; `None` once it is gone.
+    subject_kind: Option<String>,
+    /// That Card's registered name; `None` once it is gone.
+    subject_name: Option<String>,
     /// Stored cron expression.
     schedule_cron: String,
     /// Stored IANA time zone, when the schedule names one.
@@ -3901,6 +3930,23 @@ struct DueBindingRow {
     /// tick is made at, so a boundary counts as passed only once its own
     /// occurrence would be claimable.
     schedule_clock: DateTime<Utc>,
+}
+
+/// A `group_end` binding as [`GROUP_BINDING_SQL`] reads it.
+#[derive(sqlx::FromRow)]
+struct GroupBindingRow {
+    /// Binding owner.
+    owner_card_uid: Uuid,
+    /// The pinned Trigger duration and source bindings.
+    group_end: Json<GroupEndSettings>,
+    /// The group Verifier.
+    verifier_card_uid: Uuid,
+    /// The Card it verifies.
+    card_uid: Uuid,
+    /// That Card's registered kind; `None` once it is gone.
+    subject_kind: Option<String>,
+    /// That Card's registered name; `None` once it is gone.
+    subject_name: Option<String>,
 }
 
 /// An execution status row from [`STATUS_SQL`].
@@ -3929,7 +3975,7 @@ struct StatusRow {
     /// Deployment environment tag supplied at acceptance.
     deployment_environment: Option<String>,
     /// Admitted pull request pins of a `pull_request` execution.
-    pull_request: Option<Json<PullRequestActivation>>,
+    pull_request: Option<Json<PullRequestPins>>,
     /// Whether any claim ever set the lease token.
     claimed: bool,
     /// The Verifier's exact registered scope; `None` once its Card is gone.
@@ -4002,6 +4048,41 @@ fn fixed_width<const N: usize>(bytes: Vec<u8>) -> Result<[u8; N], SqlxError> {
 ///
 /// # Errors
 /// Returns [`SqlxError::Decode`] wrapping `value`'s error.
+/// The exact registered scope of subject `uid` from its Card's `kind` and
+/// `name`, read beside the row that names it; `None` once the Card is gone.
+///
+/// # Errors
+/// Returns [`SqlxError::Decode`] when the stored kind or name is malformed.
+pub(crate) fn subject_scope(
+    uid: &CardUid,
+    kind: Option<String>,
+    name: Option<String>,
+) -> Result<Option<CardPermissionScope>, SqlxError> {
+    let (Some(kind), Some(name)) = (kind, name) else {
+        return Ok(None);
+    };
+    Ok(Some(CardPermissionScope::version(
+        stored(serde_json::from_value(Value::String(kind)))?,
+        stored(wyrd_spec::ids::CardName::new(name))?,
+        uid.clone(),
+    )))
+}
+
+/// The registry columns naming a row's subject Card, `card_uid`, for
+/// [`subject_scope`].
+macro_rules! subject_columns {
+    ($table:literal) => {
+        concat!(
+            "(SELECT s.kind FROM wyrd.cards s WHERE s.card_uid = ",
+            $table,
+            ".card_uid) AS subject_kind, (SELECT s.name FROM wyrd.cards s WHERE s.card_uid = ",
+            $table,
+            ".card_uid) AS subject_name"
+        )
+    };
+}
+pub(crate) use subject_columns;
+
 pub(crate) fn stored<T, E>(value: Result<T, E>) -> Result<T, SqlxError>
 where
     E: StdError + Send + Sync + 'static,

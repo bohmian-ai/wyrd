@@ -8,14 +8,14 @@ use std::sync::{Condvar, Mutex, PoisonError};
 
 use arrow::record_batch::RecordBatch;
 use arrow_schema::SchemaRef;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use wyrd_queue::ClientByteMetrics;
 use wyrd_queue::{
-    BatchSink, ClientByteBudget, ClientByteGuard, Producer, QueueConfig, SealedBatchSender,
-    WyrdQueueError,
+    BatchSink, ClientByteBudget, ClientByteGuard, DurableBatchAck, Producer, QueueConfig,
+    SealedBatchSender, WyrdQueueError,
 };
 use wyrd_spec::ids::CardUid;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::ids::{RunId, TableVersion};
 
@@ -100,7 +100,7 @@ impl WriterPool {
 
     /// The scope every producer in this handle is keyed under.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub(crate) fn scope(&self) -> &ClientScope {
         &self.scope
     }
@@ -123,7 +123,7 @@ impl WriterPool {
     /// Panics if the producer pool mutex is poisoned, which indicates an
     /// invariant-breaking panic in another handle operation.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub(crate) fn metrics(&self) -> BifrostMetrics {
         let ClientByteMetrics {
             owned_bytes,
@@ -149,7 +149,7 @@ impl WriterPool {
 
     /// Registers the observer told the row count of every loss this handle's
     /// producers settle; see [`ClientByteBudget::observe_losses`].
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub(crate) fn observe_losses(&self, observer: impl Fn(u64) + Send + Sync + 'static) {
         self.budget.observe_losses(observer);
     }
@@ -231,7 +231,7 @@ impl WriterPool {
     /// Returns [`WyrdQueueError::QueueFull`] when the pool has closed or the
     /// producer channel is full, and [`WyrdQueueError::Backpressure`] when the
     /// producer ceiling or handle byte budget cannot admit the batch.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub(crate) fn enqueue_batch(
         &self,
         table: &WriterTable,
@@ -284,6 +284,36 @@ impl WriterPool {
             .send(table.fqn(), table.table_version(), batch)
             .await
             .map(|_| ())
+    }
+
+    /// Send the longest leading slice of `batch` that fits one frame as its
+    /// own durable batch, returning its acknowledgement.
+    ///
+    /// The bounded counterpart of [`Self::write_batch`], admitted, charged
+    /// and settled the same way; the acknowledged `rows` tell the caller how
+    /// far through `batch` it has advanced.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_batch`], with the errors of
+    /// [`SealedBatchSender::send_leading`].
+    ///
+    /// # Cancellation
+    ///
+    /// As [`Self::write_batch`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the producer pool or direct-send mutex is poisoned.
+    pub(crate) async fn write_leading(
+        &self,
+        table: &WriterTable,
+        batch: &RecordBatch,
+    ) -> Result<DurableBatchAck, WyrdQueueError> {
+        let _admitted = DirectSendPermit::admit(self)?;
+        SealedBatchSender::new(Arc::clone(&self.sink), self.budget.clone(), self.config)
+            .send_leading(table.fqn(), table.table_version(), batch)
+            .await
     }
 
     /// Flush every pooled producer and wait for each sink acknowledgement.
@@ -600,6 +630,14 @@ mod tests {
             .expect("admitted send acknowledged");
         assert!(matches!(
             pool.write_batch(
+                &WriterTable::new("late", Arc::clone(&schema), TableVersion::INITIAL),
+                &batch
+            )
+            .await,
+            Err(WyrdQueueError::QueueFull)
+        ));
+        assert!(matches!(
+            pool.write_leading(
                 &WriterTable::new("late", Arc::clone(&schema), TableVersion::INITIAL),
                 &batch
             )

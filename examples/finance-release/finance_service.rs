@@ -58,10 +58,9 @@ pub struct Release {
 /// # Errors
 /// Returns the policy judge's Prompt or route refusal.
 pub fn service() -> Result<Service, Box<dyn Error>> {
-    // The company sharing policy, uploaded from this directory with its
-    // text extracted so the judge can read it.
-    let policy = Artifact::from_path("company-sharing-policy", None, "company-sharing-policy.pdf")
-        .extract(true);
+    // The company sharing policy, uploaded from this directory as is; the
+    // server reads the PDF's pages for the judge.
+    let policy = Artifact::from_path("company-sharing-policy", None, "company-sharing-policy.pdf");
     Ok(Service::new("finance-release", None).verified_by([release_check(&policy)?]))
 }
 
@@ -77,8 +76,8 @@ fn release_check(policy: &Artifact) -> Result<Verifier, Box<dyn Error>> {
         ("recipient", "inputs.recipient"),
     ]);
     follows_policy.add_workspace(
-        "/inputs/company-sharing-policy.pdf.json",
-        policy.file("extracted/company-sharing-policy.pdf.json"),
+        "/inputs/company-sharing-policy.pdf",
+        policy.file("company-sharing-policy.pdf"),
     );
 
     // ANCHOR: verifier
@@ -123,7 +122,7 @@ fn policy_judge() -> Result<Agent, Box<dyn Error>> {
         "gpt-4o",
         OpenAiChatOptions {
             messages: vec![
-                "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing \
+                "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing \
                  policy permits sharing this report with this recipient for this purpose, \
                  citing the report and the policy line you apply. Purpose: {{purpose}} \
                  Report: {{report}} Recipient: {{recipient}}"

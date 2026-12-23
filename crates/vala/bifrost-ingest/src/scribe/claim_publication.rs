@@ -13,14 +13,16 @@
 //! members' staged bytes.
 
 use crate::scribe::hot_stage::HotStageError;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use crate::catalog::TenantTableBinding;
 use crate::contracts::ScribeError;
 use crate::parquet::published_object::VerifiedParquetObject;
 use crate::scribe::assembly::{ScribeAssemblyKey, StagedMemberId, StagingClaim};
 use crate::scribe::file_list_writer::{self, FileListCommitKey};
-use crate::scribe::hot_stage::{ClaimCommit, DirectMember, ScribeHotStage, StagedLsnRange};
+use crate::scribe::hot_stage::{
+    ClaimCommit, DirectMember, PendingDirectUsage, ScribeHotStage, StagedLsnRange,
+};
 use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::persistence::{
     ScribePublicationOutcome, ScribePublicationReconciler, ScribeStageMover,
@@ -51,6 +53,8 @@ pub struct PublishClaimRequest<'a> {
     /// the rows: a replacement pod publishes members it replayed under an
     /// earlier epoch.
     pub actor_stream: StreamIdentity,
+    /// Combined metered ingress across the claim's members, if any were metered.
+    pub usage: Option<&'a crate::usage::UsageSummary>,
 }
 
 /// What one committed claim publication left behind.
@@ -71,6 +75,59 @@ pub struct PublishedClaim {
     /// settled. It is carried as the detail rather than the error so a
     /// published claim stays cloneable.
     pub unacknowledged: Option<String>,
+    /// Deferred direct-claim usage obligation retained durably on disk when
+    /// immediate usage emission could not complete (for example because the
+    /// usage emitter is not yet bound or memtable pressure deferred emission
+    /// so the direct generation's immutable memory could release immediately).
+    pub pending_usage: Option<PendingDirectUsage>,
+}
+
+/// Typed failure returned by [`ClaimPublisher::publish`] distinguishing a
+/// post-commit `usage_hourly` emission refusal from pre-commit failures.
+#[derive(Debug)]
+pub struct ClaimPublishError {
+    /// Underlying Scribe error surfaced to the caller.
+    error: ScribeError,
+    /// True when the claim's `file_list` commit has already landed and only
+    /// `usage_hourly` emission failed.
+    post_commit_usage_failure: bool,
+}
+
+impl ClaimPublishError {
+    /// Wraps a non-usage or pre-commit publication failure.
+    const fn other(error: ScribeError) -> Self {
+        Self {
+            error,
+            post_commit_usage_failure: false,
+        }
+    }
+
+    /// Wraps a post-commit `usage_hourly` emission failure.
+    const fn post_commit_usage(error: ScribeError) -> Self {
+        Self {
+            error,
+            post_commit_usage_failure: true,
+        }
+    }
+
+    /// Returns whether the claim already committed to `file_list` and failed
+    /// solely during `usage_hourly` emission.
+    #[must_use]
+    pub const fn is_post_commit_usage_failure(&self) -> bool {
+        self.post_commit_usage_failure
+    }
+
+    /// Unwraps the underlying [`ScribeError`].
+    #[must_use]
+    pub fn into_scribe_error(self) -> ScribeError {
+        self.error
+    }
+}
+
+impl From<ScribeError> for ClaimPublishError {
+    fn from(error: ScribeError) -> Self {
+        Self::other(error)
+    }
 }
 
 /// Publishes assembled claims and retires the members they replace.
@@ -83,12 +140,19 @@ pub struct ClaimPublisher {
     reconciler: ScribePublicationReconciler,
     /// Pod authority registry whose leases cleanup waits on, when one is owned.
     hot_sources: Option<Arc<crate::scribe::hot_source::ScribeHotSourceRegistry>>,
+    /// Late-bound emitter that writes published `UsageSummary` rows directly
+    /// to `bifrost.system.usage_hourly` before retiring staged records.
+    usage_emitter: Arc<RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+    /// When true, retiring a metered claim fails closed if `usage_emitter` is
+    /// still unbound (prevents startup recovery from dropping usage before the
+    /// process outbox emitter is attached).
+    require_usage_emitter: bool,
 }
 
 impl ClaimPublisher {
     /// Binds the publisher to the staged namespace and fenced owner.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         stage: Arc<ScribeHotStage>,
         mover: ScribeStageMover,
         reconciler: ScribePublicationReconciler,
@@ -98,7 +162,21 @@ impl ClaimPublisher {
             mover,
             reconciler,
             hot_sources: None,
+            usage_emitter: Arc::new(RwLock::new(None)),
+            require_usage_emitter: false,
         }
+    }
+
+    /// Shares `emitter` so [`Self::retire_members`] writes published usage
+    /// summaries directly to `bifrost.system.usage_hourly` before retiring
+    /// staged records.
+    pub fn set_usage_emitter_slot(
+        &mut self,
+        emitter: Arc<RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+        require: bool,
+    ) {
+        self.usage_emitter = emitter;
+        self.require_usage_emitter = require;
     }
 
     /// Returns the object storage this publisher's final objects stream into.
@@ -361,6 +439,51 @@ impl ClaimPublisher {
             })
     }
 
+    /// Emits `combined` under the deterministic delivery id derived from
+    /// `(tenant, node_id, writer_epoch, wal_lsn_min, wal_lsn_max)` through the
+    /// bound usage emitter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the emitter rejects the delivery
+    /// or when `require_usage_emitter` is set and no emitter is bound yet.
+    pub(crate) async fn emit_usage(
+        &self,
+        key: &ScribeAssemblyKey,
+        wal_lsn_min: i64,
+        wal_lsn_max: i64,
+        claim: crate::scribe::assembly::StagingClaimId,
+        combined: &crate::usage::UsageSummary,
+    ) -> Result<(), ScribeError> {
+        let emitter = self
+            .usage_emitter
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(emitter) = emitter {
+            let delivery_id = crate::usage::usage_delivery_id(
+                key.tenant(),
+                key.node_id().as_uuid(),
+                key.writer_epoch().as_i64(),
+                wal_lsn_min,
+                wal_lsn_max,
+            );
+            emitter
+                .emit(key.tenant(), delivery_id, combined)
+                .await
+                .map_err(|error| ScribeError::Internal {
+                    detail: format!("emit usage delivery {delivery_id} for claim {claim}: {error}"),
+                })?;
+        } else if self.require_usage_emitter {
+            return Err(ScribeError::Internal {
+                detail: format!(
+                    "usage emitter is not bound yet; deferring retirement of claim {claim}"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Publishes one assembled claim and retires its contributing members.
     ///
     /// Every step before the fenced commit is repeatable: the objects were
@@ -398,7 +521,7 @@ impl ClaimPublisher {
     pub async fn publish(
         &self,
         request: PublishClaimRequest<'_>,
-    ) -> Result<PublishedClaim, ScribeError> {
+    ) -> Result<PublishedClaim, ClaimPublishError> {
         let rows = file_list_writer::build_claim_inserts(
             request.claim.key(),
             request.artifacts,
@@ -408,6 +531,7 @@ impl ClaimPublisher {
         )?;
         let verified = ScribeStageMover::streamed_objects(request.artifacts)?;
         validate_promotion_records(&rows, &verified)?;
+        let usage = request.usage;
         // The manifest records the stream that produced the rows, not the pod
         // writing it. They are the same stream for a publication this pod also
         // ingested, and they differ for members a replacement pod restored from
@@ -422,14 +546,15 @@ impl ClaimPublisher {
                     request.claim.key().writer_epoch(),
                 ),
                 &rows,
+                usage,
             )
             .await?;
         self.mark_publication(&request, true)?;
-        let (outcome, ambiguity) = match self.reconciler.publish(&rows).await {
+        let (outcome, ambiguity) = match self.reconciler.publish(&rows, usage).await {
             ScribePublicationOutcome::Committed(outcome) => (outcome, None),
             ScribePublicationOutcome::KnownNotCommitted(error) => {
                 self.mark_publication(&request, false)?;
-                return Err(error);
+                return Err(ClaimPublishError::other(error));
             }
             ScribePublicationOutcome::UnknownCommitOutcome(error) => {
                 // The transaction may already hold these rows. Leaving that
@@ -441,20 +566,23 @@ impl ClaimPublisher {
                 // rows, so running it once more settles the fact rather than
                 // guessing it. The caller still learns the publication was
                 // uncertain; only the pod's own state stops being uncertain.
-                match self.reconciler.publish(&rows).await {
+                match self.reconciler.publish(&rows, usage).await {
                     ScribePublicationOutcome::Committed(outcome) => {
                         (outcome, Some(error.to_string()))
                     }
                     // The retry is replay-exact, so its refusal settles
                     // nothing about the first attempt: the mark stays.
                     ScribePublicationOutcome::UnknownCommitOutcome(_)
-                    | ScribePublicationOutcome::KnownNotCommitted(_) => return Err(error),
+                    | ScribePublicationOutcome::KnownNotCommitted(_) => {
+                        return Err(ClaimPublishError::other(error));
+                    }
                 }
             }
         };
         let object_identities: Vec<String> = rows.iter().map(|row| row.file_path.clone()).collect();
         self.advance_published(&request, &object_identities, outcome.publication_revision)?;
-        self.retire_members(&request, &outcome.commit_key, &object_identities)
+        let pending_usage = self
+            .retire_members(&request, &outcome.commit_key, &object_identities)
             .await?;
         self.mover.cleanup_published(request.object_base).await?;
         Ok(PublishedClaim {
@@ -462,6 +590,7 @@ impl ClaimPublisher {
             object_identities,
             released_bytes: request.claim.encoded_bytes(),
             unacknowledged: ambiguity,
+            pending_usage,
         })
     }
 
@@ -476,6 +605,12 @@ impl ClaimPublisher {
     /// its Arrow copy is still in the memtable, which releases the authority
     /// when it retires that copy, so no reader sees the rows from both.
     ///
+    /// For a direct claim whose usage emission cannot complete immediately, the
+    /// claim record is persisted with `usage_pending = true` (after folding the
+    /// WAL floor) and returned as `Some(PendingDirectUsage)` so the caller can
+    /// release immutable memtable memory immediately and retry emission through
+    /// the background lifecycle without violating the memtable ceiling.
+    ///
     /// # Errors
     ///
     /// Returns [`ScribeError::Internal`] when the commit cannot be recorded, a
@@ -486,9 +621,45 @@ impl ClaimPublisher {
         request: &PublishClaimRequest<'_>,
         commit_key: &FileListCommitKey,
         object_identities: &[String],
-    ) -> Result<(), ScribeError> {
+    ) -> Result<Option<PendingDirectUsage>, ClaimPublishError> {
         let key = request.claim.key();
         let claim = request.claim.id();
+        if let Some(combined) = request.usage.filter(|summary| !summary.is_empty())
+            && let Err(error) = self
+                .emit_usage(
+                    key,
+                    commit_key.wal_lsn_min,
+                    commit_key.wal_lsn_max,
+                    claim,
+                    combined,
+                )
+                .await
+        {
+            if let Some(direct) = request.direct {
+                tracing::warn!(
+                    %claim,
+                    %error,
+                    "deferring direct-claim usage emission to durable pending custody"
+                );
+                self.stage
+                    .mark_direct_usage_pending(key, claim, direct)
+                    .await
+                    .map_err(|stage_err| {
+                        ClaimPublishError::other(ScribeError::Internal {
+                            detail: format!(
+                                "persist pending usage for direct claim {claim}: {stage_err}"
+                            ),
+                        })
+                    })?;
+                return Ok(Some(PendingDirectUsage {
+                    key: key.clone(),
+                    claim,
+                    direct: direct.clone(),
+                    usage: combined.clone(),
+                }));
+            }
+            return Err(ClaimPublishError::post_commit_usage(error));
+        }
         let members: Vec<_> = request
             .claim
             .members()
@@ -515,11 +686,11 @@ impl ClaimPublisher {
             })?;
         #[cfg(any(test, feature = "test-support"))]
         if self.reconciler.fail_claim_retirement(&key.table().name) {
-            return Err(ScribeError::Internal {
+            return Err(ClaimPublishError::other(ScribeError::Internal {
                 detail: format!(
                     "test failure retiring claim {claim} after its record named the commit"
                 ),
-            });
+            }));
         }
         for member in &members {
             self.await_lease_drain(key, *member).await?;
@@ -531,12 +702,12 @@ impl ClaimPublisher {
                 detail: format!("retire the published staged members of claim {claim}: {error}"),
             })?;
         if request.direct.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         for member in members {
             self.release_authority(key, member)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Finishes one outstanding claim whose fenced commit already landed.

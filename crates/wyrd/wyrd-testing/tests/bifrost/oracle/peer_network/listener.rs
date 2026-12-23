@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use sha2::{Digest as _, Sha256};
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::bifrost::peer_ca::BifrostPeerCa;
@@ -219,7 +219,8 @@ async fn incomplete_peer_material_refuses_to_start(
         ("probe-missing-cert", "tls.crt"),
         ("probe-missing-key", "tls.key"),
     ] {
-        let tls = authority.materialize(scratch.path(), label)?;
+        let tls =
+            wyrd_testing::bifrost::peer_ca::materialize_peer_tls(authority, scratch.path(), label)?;
         std::fs::remove_file(tls.dir.join(missing))?;
         let started = WyrdTestServer::builder()
             .with_bifrost_target_for_test(ServerTarget::BifrostQuery)
@@ -652,8 +653,9 @@ async fn scribe_identity_is_coupled_to_its_volume() -> Result<(), PeerJourneyErr
     let scratch = tempfile::tempdir()?;
     let volume = scratch.path().join("volume");
     std::fs::create_dir_all(&volume)?;
-    let authority = BifrostPeerCa::generate(wyrd_server::config::PEER_SERVER_NAME)?;
-    let tls = authority.materialize(scratch.path(), "scribe")?;
+    let authority = BifrostPeerCa::generate(wyrd_server_foundation::PEER_SERVER_NAME)?;
+    let tls =
+        wyrd_testing::bifrost::peer_ca::materialize_peer_tls(&authority, scratch.path(), "scribe")?;
     let start = || {
         WyrdTestServer::builder()
             .with_bifrost_target_for_test(ServerTarget::BifrostIngest)
@@ -794,6 +796,8 @@ async fn coordinate_public_query(
             params: Vec::new(),
             sql: format!("SELECT id FROM bifrost.bifrost.{table} ORDER BY id"),
             deadline_ms: None,
+            profile: false,
+            row_limit: None,
         })
         .await?;
     while stream.next_batch().await?.is_some() {}

@@ -1,0 +1,21 @@
+.savedView #matches{display:flex;flex-direction:column;flex:1;min-height:0}
+.savedView .top{gap:10px}.savedView .top strong{font-weight:550}
+.savedView .resultTable :is(td,th){height:36px;padding-inline:20px}
+.savedView .resultTable th{height:33px}.savedView th:first-child{width:35%}
+.savedView .resultTable th svg{vertical-align:middle;color:var(--accent)}
+.savedView .resultTable td:nth-child(n+3){color:var(--muted)}
+.savedView .boardlink small{color:var(--muted);border:1px solid var(--edge);border-radius:4px;padding:1px 4px}
+.sideTools{display:grid;gap:9px;padding:6px 4px 10px;grid-template-columns:100%}
+.sideTools .segments button{flex:1;justify-content:center}.sideTools .findDashboard{flex:auto}
+.sideTools .wbTime,.savedView .wbTime{display:flex;color:var(--muted);gap:5px;white-space:nowrap}
+.sideTools input,.savedView input{accent-color:var(--accent)}
+.sideTools select,.savedView select{color:var(--fg);font:inherit;font-size:13px;background:var(--bg)}
+aside #matches{flex:1 1 auto;min-height:120px;overflow:auto;padding-bottom:8px;border-bottom:1px solid var(--edge)}
+aside #matches button{width:100%;min-height:32px}
+aside .draftLink i{height:6px;width:6px;border-radius:50%;background:var(--accent);margin-left:auto}
+.schemaToggle{margin-top:12px}.noMatch{padding:12px;color:var(--muted)}.noMatch button{color:var(--accent)}
+.standby{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--muted);font-size:13px;border-top:1px solid var(--edge)}
+.standby strong{font-size:15px;font-weight:550;color:var(--fg)}.standby svg{color:var(--accent)}
+.savedView .wbChart span{width:145px}.savedView .wbLine button{height:28px}
+@media(max-width:850px){#study{overflow:auto;flex-wrap:nowrap}#study button{flex:none}.savedView .controls{flex-wrap:wrap}.savedView .findDashboard{flex-basis:100%}.savedView .top .muted,.savedView .top .muted+svg{display:none}.savedView .top{font-size:13px;gap:4px}.savedView .top .btn{padding:0 7px}.savedView .top .wbTime{display:none}}
+@media(max-width:740px){.savedView.discovery .resultTable :is(th,td){padding:0 6px}.savedView.discovery th:first-child{width:43%}.savedView.discovery th:nth-child(2){width:28%}.savedView .assoc svg{display:none}.savedView .boardlink{max-width:100%;gap:5px}.savedView .controls .segments{margin-left:0}.savedView .wbLine{padding-inline:8px;gap:5px}.savedView .wbLine strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.savedView .wbLine button{flex:none}}

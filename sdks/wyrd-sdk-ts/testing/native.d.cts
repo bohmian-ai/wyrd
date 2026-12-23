@@ -15,6 +15,17 @@ export declare class NativeGithubAppMock {
   /** Make the install page select installation `id`. */
   installTarget(id: number): void
   /**
+   * Serve retained PR source from an installation repository's exact
+   * `GET` path, including its query, with a successful response.
+   *
+   * This projects the shared GitHub fixture's existing source reader;
+   * the bytes may contain JSON, a raw blob, or a repository archive.
+   *
+   * # Panics
+   * Panics only if the invariant HTTP success status cannot be represented.
+   */
+  serveRepository(repository: number, path: string, body: Buffer): void
+  /**
    * Make pull request `number` of `repository` open on `main` at
    * `base_sha` with head `head_sha` from the same repository, or a draft
    * or closed one, replacing any earlier state.
@@ -34,6 +45,27 @@ export declare class NativeGithubAppMock {
    * Panics when the mock holds no such pull request.
    */
   deliverPullRequest(serverBase: string, installation: number, repository: number, number: number, action: string): number
+  /**
+   * Answer the next Check run or review request whose method and path
+   * start with `request`, such as `POST /check-runs`, with `fault`:
+   * `refuse` answers `422` and applies nothing; `lose_answer` applies the
+   * write, then answers `504`, as when GitHub's answer never reaches Wyrd.
+   *
+   * # Errors
+   *
+   * Returns a napi error for any other `fault`.
+   */
+  failNextDeliveryRequest(request: string, fault: string): void
+  /**
+   * Hold the next Check run or review request starting with `request`
+   * until released, then answer it `502 Bad Gateway`.
+   */
+  stallNextDeliveryRequest(request: string): NativeHeldAnswer
+  /**
+   * Every Check run and review request GitHub received, as its method and
+   * path, in arrival order.
+   */
+  deliveryRequests(): Array<string>
   /** Every code, token and secret the mock issued, for leak assertions. */
   secrets(): Array<string>
 }
@@ -54,6 +86,14 @@ export declare class NativeGithubBrowser {
   open(url: string): NativeBrowserAnswer
 }
 
+/** One GitHub answer the mock holds until the journey releases it. */
+export declare class NativeHeldAnswer {
+  /** Resolve once the held request has arrived and its answer is fixed. */
+  arrived(): Promise<void>
+  /** Let the held answer go. */
+  release(): void
+}
+
 /**
  * Process memory a journey holds on its test server; `release` returns it,
  * and so does garbage collection of the handle.
@@ -66,11 +106,18 @@ export declare class NativeHeldMemory {
 /**
  * In-process server handle used only by TypeScript integration tests.
  *
- * Journeys steer the server through exactly seven test controls, each backed
+ * Journeys steer the server through exactly eight test controls, each backed
  * by the production code path: `flushBifrost`, `waitForBaseline`,
- * `makeBindingDue`, `holdPublications`, `staleConsoleProof`, and, for
- * contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`. The remaining members
- * start, address, or credential the server.
+ * `makeBindingDue`, `holdPublications`, `staleConsoleProof`,
+ * `withdrawPlatformPermission`, and, for
+ * contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
+ * One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
+ * coordination state, which no production owner performs yet, and
+ * `backdateUsagePricing` for the passage of the months a pricing revision
+ * waits before it applies. One probe,
+ * `bifrostReadDecisionCount`, reads the audited Bifrost reads so a page
+ * journey asserts how many queries it ran. The remaining members start,
+ * address, or credential the server.
  */
 export declare class NativeWyrdTestServer {
   /** Returns the bound HTTP base URL. */
@@ -111,6 +158,47 @@ export declare class NativeWyrdTestServer {
    */
   flushBifrost(): void
   /**
+   * Count retained Bifrost read decisions, one per query the server read,
+   * after every staged decision is retained: the fixture tenant's, or
+   * tenant `tenant_id`'s when given, such as one from [`Self::seed_tenant`].
+   *
+   * The count is cumulative, so a before/after pair measures the reads
+   * between them.
+   *
+   * # Errors
+   *
+   * Returns a napi error when `tenant_id` is not a tenant ID; throws a
+   * `WyrdError`-shaped error when the harness is closed or the retained
+   * history cannot be read.
+   */
+  bifrostReadDecisionCount(tenantId?: string | undefined | null): number
+  /**
+   * Publish every accepted row and record its usage, so a following usage
+   * read reports it.
+   *
+   * Runs the production usage projector, which the pod otherwise runs every
+   * minute, until every published summary is recorded.
+   *
+   * # Errors
+   *
+   * Throws a `WyrdError`-shaped error when the harness is closed, the rows
+   * cannot publish, or a summary is still unrecorded after the harness
+   * bound.
+   */
+  projectUsage(): void
+  /**
+   * Move every usage pricing revision of tenant `tenant_id` back `months`
+   * UTC calendar months, as if the operator had written it that much
+   * earlier, so a journey can read a month it prices.
+   *
+   * # Errors
+   *
+   * Returns a napi error when `tenant_id` is not a tenant ID; throws a
+   * `WyrdError`-shaped error when the harness is closed or the update
+   * fails.
+   */
+  backdateUsagePricing(tenantId: string, months: number): void
+  /**
    * Bring binding `binding_id`'s schedule cursor to database time, so the
    * verification runtime schedules its next occurrence now.
    *
@@ -120,6 +208,17 @@ export declare class NativeWyrdTestServer {
    * `binding_id` is not a binding ID, or the update fails.
    */
   makeBindingDue(bindingId: string): void
+  /**
+   * Remove settled execution `execution_id`'s scheduling row, so a journey
+   * reads the execution from its retained records alone.
+   *
+   * # Errors
+   *
+   * Throws a `WyrdError`-shaped error when the harness is closed,
+   * `execution_id` is not an execution ID, the execution has no settled
+   * row, or the delete fails.
+   */
+  removeSettledExecutionRow(executionId: string): void
   /**
    * Wait until Drift Verifier `verifier`'s fitted baseline is ready.
    *
@@ -186,6 +285,16 @@ export declare class NativeWyrdTestServer {
    * Returns a napi error when the harness is closed or the update fails.
    */
   staleConsoleProof(): void
+  /**
+   * Withdraw platform resource `resource` (for example
+   * `platform_telemetry`) from every platform administrator's grant, so a
+   * live console session is refused that capability on its next read.
+   *
+   * # Errors
+   *
+   * Returns a napi error when the harness is closed or the update fails.
+   */
+  withdrawPlatformPermission(resource: string): void
   /**
    * The loopback GitHub App this server is configured against.
    *
@@ -269,6 +378,27 @@ export declare class NativeWyrdTestServer {
    * Returns a napi error when the harness is closed or a route refuses.
    */
   bootstrapUserKey(roles: Array<string>, name: string, ceiling: Array<string>): Array<string>
+  /**
+   * Create a local password User `name` holding the built-in `roles`, sign
+   * them in, and create one of their own keys limited to `ceiling` through
+   * the production routes; returns `[principalId, password, key]`.
+   *
+   * # Errors
+   *
+   * Returns a napi error when the harness is closed or a route refuses.
+   */
+  bootstrapPasswordUserKey(roles: Array<string>, name: string, ceiling: Array<string>): Array<string>
+  /**
+   * Create a local password User `name` in tenant `tenant_id` (route slug
+   * `slug`) holding `roles`, sign them in, and create one of their own keys
+   * limited to `ceiling`; returns `[principalId, password, key]`.
+   *
+   * # Errors
+   *
+   * Returns a napi error when `tenant_id` is not a tenant ID, the harness
+   * is closed, or a route refuses.
+   */
+  bootstrapPasswordUserKeyInTenant(tenantId: string, slug: string, roles: Array<string>, name: string, ceiling: Array<string>): Array<string>
   /**
    * Store `count` valid keys for User `user` sharing one creation time, so
    * their listing pages across timestamp ties; returns their ids.
@@ -580,18 +710,34 @@ export interface NativeTestServerOptions {
    * Google; omitted keeps the real provider.
    */
   googleIssuer?: string
+  /**
+   * `true` makes the server self-collect its safe diagnostics, as
+   * `WYRD_SELF_COLLECT_SERVER_TRACES` does; omitted, it collects none.
+   */
+  selfCollectServerTraces?: boolean
+  /**
+   * The Prometheus-compatible HTTP API base the platform metric panels
+   * read, as `WYRD_PLATFORM_METRICS_URL` does; omitted, metrics are
+   * unconfigured.
+   */
+  platformMetricsUrl?: string
 }
 
 /**
- * Sign a browser in to tenant `tenant` at `server_base` with `api_key`
- * through the production browser API-key sign-in.
+ * Returns the smallest boot-valid Scribe outbox capacity accepted by the test server.
+ */
+export declare function minScribeOutboxCapacity(): number
+
+/**
+ * Sign a browser in to tenant `tenant` at `server_base` as a local human
+ * password User through `POST /auth/browser/password/login`.
  *
  * # Errors
  *
  * Returns a napi error when sign-in refuses, sets no session cookie, or
  * cannot be sent.
  */
-export declare function signInGithubBrowser(serverBase: string, tenant: string, apiKey: string): NativeGithubBrowser
+export declare function signInGithubBrowser(serverBase: string, tenant: string, username: string, password: string): NativeGithubBrowser
 
 /**
  * Starts a real bound Wyrd test server and mints an admin access token.

@@ -32,10 +32,11 @@ controls required to operate those boundaries.
 | Boundary | Required control |
 |---|---|
 | Client or agent to gateway | TLS, verified Wyrd token, typed permission, request bounds |
-| Gateway to `wyrd-server` | Authenticated transport; original credentials preserved; gateway metadata is never tenant authority |
+| Gateway to `wyrd-server` | Authenticated encrypted transport except [trusted local loopback](operations/deployment-and-release.md#network-and-tls-boundaries). Original credentials preserved, gateway metadata is never tenant authority |
 | `wyrd-server` replica to replica | Mutual TLS from one dedicated cluster CA with the fixed `wyrd-peer` identity; the receiver checks every operation's context against its own state |
 | Application to Postgres | Tenant traffic runs under RLS through `TenantConn` or the named single-statement owners; the operator pool is excluded from handlers by construction. Operators supply the logins; boot refuses superuser and `BYPASSRLS` logins. Production uses a separate tenant login that does not own Wyrd's objects, so RLS confines it even if compromised. One ordinary login (local and small self-hosted) keeps RLS per pool, but a process compromise could set the operator flag and reach every tenant |
 | Application to object storage | Workload identity or short-lived credentials; tenant-qualified prefixes; encryption in transit and at rest |
+| `wyrd-server` to the price catalog | One operator-configured URL (`[gateway.price_catalog]`) fetched in the background over TLS, bounded in size and time, validated before it is stored or activated, and never fetched on a request path; no tenant data is sent, and a revision is deployment-wide reference data, not tenant authority |
 | GitHub to `wyrd-server` | Webhooks are accepted only with a valid `X-Hub-Signature-256` HMAC over the raw body under the deployment's webhook secret, and name a tenant only through the one SECURITY DEFINER installation-to-tenant lookup; setup and callback parameters are hints that never confer tenant rights until GitHub confirms the installation and the authorizing user's access |
 
 ## Principal and credential lifecycle
@@ -88,8 +89,8 @@ row's verified pair or the invocation caller in audit. Gate refuses every
 public write to `bifrost.gateway.calls` and `bifrost.storage.objects`. A pod without Scribe sends its outbox
 writes over the peer plane's capture RPC, admitted by `wyrd-peer` mTLS alone.
 Each request's rows carry the subject/actor pairs the local writer would
-stamp, and the RPC accepts only the seven server-internal destinations: retained audit history, the two capture tables,
-the three Verifier result tables, and the storage object inventory. Only audit history may name the reserved
+stamp, and the RPC accepts only the six server-internal destinations: retained audit history, the two capture tables,
+verification history and discovery, and the storage object inventory. Only audit history may name the reserved
 system tenant; an audit row keeps its decision pair as content. Card file
 reads consult that inventory only after the caller's Card decision, as the
 tenant's `System` principal granted that one table, so they neither need nor
@@ -97,7 +98,7 @@ widen a caller's Bifrost query permission and never cross tenants. A compromised
 member, already out of scope, is the only caller that could misuse it.
 
 Registering a Service or Agent Card creates Card versions only, never a
-principal, role grant, or credential. `POST /v1/principals` creates a Service
+principal, role grant, or credential. `POST /v1/tenants/{tenantKey}/principals` creates a Service
 account atomically with its scoped role bindings, optional `workload_restriction`, and first
 credential, returned once; failure creates nothing. A restriction is
 `{"mode":"unrestricted"}` (the default) or
@@ -106,7 +107,7 @@ limits Card-attributed emission to that family's roots and
 makes the account the family's unique scheduled runtime account; a second live
 account for the family conflicts with `WYRD_AUTH_409_WORKLOAD_BINDING_CONFLICT`.
 Creating or replacing a family restriction
-(`PUT /v1/principals/{id}/workload-restriction`) additionally requires the
+(`PUT /v1/tenants/{tenantKey}/principals/{id}/workload-restriction`) additionally requires the
 tenant-administrative wildcard permission, audited as
 `auth.principal.workload_restriction.set`; the replacement is idempotent,
 atomic, Service-only, and changes no id, role, or credential. A rootless
@@ -141,9 +142,10 @@ internal capture writer submits to Scribe like gateway capture, without a
 token or Gate; Gate refuses every public write to the result tables. It
 performs a Verifier's agent-check calls, which the gateway authorizes against
 the execution's accepted authority, never SYSTEM's. And it carries a tokenless
-`bifrost_query:read` authority scoped by table UID to exactly the input table
-a scheduled window Verifier reads (`bifrost.drift.observations`), recorded for the
-execution's subject. That read
+`bifrost_query:read` authority scoped by table UID and operation. Scheduled
+window reads use only `bifrost.drift.observations`, recorded for the
+execution's subject. Dedicated verification reads use only the fixed sources
+and parent checks described below. That read
 authority is not a general Bifrost grant and is never inferred from the
 subject, and Oracle authorizes and audits every read under it like any
 caller's. The server never fabricates a user or other identity for its own
@@ -172,8 +174,10 @@ when the run is accepted; a missing, inactive, or foreign owner, or a tenant
 without SYSTEM, accepts no run and nothing falls back to another identity or
 SYSTEM. The accepted authority is stored server-side with no credential,
 survives claim, retry, and restart as identity, attribution and a frozen permission
-ceiling. Later grants cannot widen it; every protected downstream action checks
-current account and delegation-participant grants within that accepted ceiling. A tool call that an Agent's `code.run` Python makes through
+ceiling. Later grants cannot widen it. Authorization is checked when the run is
+accepted: every protected downstream action, including a hosted Agent's tool
+call, checks that accepted authority, and a revoked grant takes effect at the
+next accepted run while the running execution stays bounded by its deadline. A tool call that an Agent's `code.run` Python makes through
 `call_tool` is such an action: it uses the same accepted authority and the
 same exact `tool:invoke` and capability checks and non-blocking audit as the
 model's direct call, and nothing in the program can select or widen the
@@ -207,7 +211,7 @@ identity by itself, and coexists with any human administrator the tenant later
 adds. A platform administrator is created once, during deployment
 initialization, and administration of the platform plane is available through
 its credential whether or not a platform OIDC connection exists. This bootstrap/global
-administrative key is CLI/API break-glass only and never enters a browser or Node.
+administrative key is CLI/API break-glass only and never enters a browser.
 Human console operators use pre-registered platform `user` principals with the
 platform OIDC connection, or platform-user passwords for installs without an IdP.
 Password verifiers/revisions belong to the platform credential owner and share
@@ -227,8 +231,8 @@ credential.
   credentials.
 - The server generates a 256-bit secret and returns the plaintext once, in the
   response that created it. It stores only the secret's SHA-256 verifier and
-  non-secret lookup and lifecycle metadata. API keys default to a 365-day
-  lifetime.
+  non-secret lookup and lifecycle metadata. Keys without an explicit expiry default to 365 days.
+  Account proposes 30 days for personal keys and sends an explicit 1–365 day term.
 - A credential's non-secret prefix resolves its owning principal before
   verification — `wyrd_global_...` at platform scope, `wyrd_sk_<tenant>_...`
   within a tenant, the latter entering a tenant-scoped transaction first. Every
@@ -263,8 +267,8 @@ credential.
   `personal_credentials:write` revokes only the caller's own keys, both
   derived from the verified caller rather than a submitted principal;
   Service principals hold neither. Creation additionally requires a browser
-  or SSO session created by a human login within five minutes; API-key
-  recovery is not such proof. A restricted key needs the matching ceiling to
+  or SSO session created by a human login within five minutes. An API key
+  cannot prove a human login. A restricted key needs the matching ceiling to
   list or revoke. Credential lists page at 50 by default, at most 100, with an
   opaque cursor. Other-User issuance still needs tenant administration.
 
@@ -313,14 +317,19 @@ credential.
 - Dedicated execution status/progress/publication reads authorize and audit current
   read access on the trusted retained parent, with sensitive-content checks.
   Repository-owned data needs no separate referenced-Verifier read grant.
-  Execution reads use accepted/recovered Bifrost state through fixed
-  tenant/execution-scoped statements under the same narrow SYSTEM read authority for
-  registered `bifrost.verification.execution_inputs`, `results`, `execution_outputs` and
-  `execution_events`. Retained identity and full metadata do not require a leftover
-  execution row or fetching a deleted Card. Historical accepted authority is provenance,
-  not a grant to the requesting caller. Ordinary public Bifrost SQL retains caller source and managed-row
-  permissions; no caller SQL runs under internal authority.
-  Accepted publication mounts/download/local-content select the exact private
+  Fixed tenant/execution-scoped statements use narrow SYSTEM authority for
+  `bifrost.verification.execution_history` and `bifrost.verification.executions`.
+  Use the queue-selected pair for live reads and the published terminal anchor
+  after retirement. No unselected branch is visible. A proven retained parent
+  and surviving current grant suffice after Card deletion. Hide unprovable
+  parents even from administrators. Historical authority is provenance only.
+  Public SQL uses separate input, event, output and summary permissions and
+  managed-row filtering before caller expressions on every tier. Direct input
+  and detail follow delivery. Queued input requires published activation,
+  progress requires terminal selection and detail requires a winning result.
+  Reading a granted output does not grant its underlying private events.
+  Never execute arbitrary caller SQL under SYSTEM or grant raw candidate access.
+  Accepted mounts, downloads and local reads select the exact private
   verified File association retained in run state from acceptance onward and
   validate its tenant, producer, path, digest and length through existing storage
   owners. Do not rediscover by global digest or accept a caller storage path.
@@ -329,8 +338,8 @@ credential.
   original evidence retention and independent delivery/replay authority. There
   is no active-Postgres descriptor custody or later reference transfer. Required
   unavailable state is not absence and cannot authorize duplicate execution.
-  Checkpoint acceptance preserves current execution authority and rejects stale
-  writers, including during WAL recovery; historical authority remains provenance.
+  Queue selection enforces current writer authority after durable append.
+  WAL replay alone cannot authorize a stale continuation.
 - Revoking a credential, suspending or deleting a principal, suspending a
   tenant, or changing grants refuses the next issuance immediately. A tenant
   token already issued uses current cached account authority under the freshness
@@ -360,7 +369,7 @@ credential.
   compatibility aliases or replacement client registration are introduced.
 - `wyrd-cli` is the public client used by CLI/SDK login. The first-party web
   app is not a separate OAuth client: Rust owns its browser-session boundary.
-  A Node client secret or UI cookie-encryption key is not provisioned. Public
+  A browser client secret or UI cookie-encryption key is not provisioned. Public
   OAuth grant, client identification, redirect and refresh rules remain
   explicit for their actual machine-client consumers; browser login does not
   introduce a replacement OAuth client or relax exact provider callbacks.
@@ -521,7 +530,7 @@ signup refuses.
 
 Linking requires fresh proof of the User's current allowed method within five
 minutes plus proof of the new identity in the same bound transaction. An old
-cookie or recovery session alone is insufficient. Attach only to that same User;
+cookie alone is insufficient. Attach only to that same User;
 refuse another User's identity, with one winner under concurrency. Same-User
 repeat linking may succeed idempotently. Preserve principal ID, grants, groups
 and keys; never merge existing duplicates. Linking company SSO applies only that
@@ -561,11 +570,18 @@ Successful completion retry returns the same tenant, not another creation. Setup
 requires a named local human admin before claim, using a hidden password prompt
 or stdin; optional email remains unverified. Keep separate automation/recovery
 credentials and safe reruns without password reset/duplicate admin. Machine-only
-administrative tenant creation may omit human-admin input. Invitation links remain
+administrative tenant creation may omit human-admin input. Console provisioning
+reserves the workspace key and binds first-owner enrollment to the same attempt.
+Activate once on acceptance. Retry, replacement and manual handoff expose
+no bootstrap key or operator membership. Create a local platform administrator,
+password and grant atomically. Pre-register platform OIDC identities. Invitation links remain
 bearer enrollment authority, never verified-contact proof.
 
-Authenticated fresh allowed-method contact verification is tenant/User/purpose-bound;
-it atomically replaces contact and revision plus directory-update intent, notifies
+Contact verification requires configured delivery and a permitted human login
+within five minutes. Bind the single-use proof to the initiating browser,
+tenant, User and purpose for fifteen minutes. Keep it out of URL queries,
+logs and persisted client state. On successful redemption,
+Rust atomically replaces contact and revision plus directory-update intent, notifies
 the old verified address and invalidates old-contact reset proofs. Duplicate
 addresses remain permitted within/across tenants, distinct from profile or
 invitation metadata. Normalize whitespace/domain, preserve local-part case and
@@ -622,20 +638,15 @@ gateway, Oracle or Scribe hot-path wait; audit delivery remains nonblocking.
 
 ### First-party browser sessions
 
-- Rust owns the complete browser-session lifecycle in the existing auth and
-  SQL owners. Node renders pages and forwards the selected plane's cookie
-  and trusted public-origin context; it owns no durable session, OAuth code
-  exchange, refresh token, API key or credential encryption. The existing
-  database is the shared replica authority, with no additional secret/env
-  configuration, Redis, session service or sticky routing.
-- `POST /auth/browser/login` starts a tenant provider login and
-  `POST /auth/browser/api-key` verifies a recovery key before creating a
-  browser session. The existing provider callback finishes the exact bound
+- Rust serves an anonymous SPA and owns browser sessions in the existing
+  auth and SQL owners. Shared Postgres requires no sticky routing.
+  `POST /auth/browser/login` starts provider login. No key or bootstrap token
+  establishes a browser session. The provider callback finishes the exact bound
   login transaction. State, nonce, PKCE, issuer, connection revision, public
   origin and one-use completion remain validated by the same Rust owners as
   device and connection-test login. Browser transaction cookies are opaque
   bindings; signup pre-proof state may use an authenticated sealed HttpOnly cookie,
-  never a plaintext PKCE verifier exposed to Node or script storage. Login
+  never a plaintext PKCE verifier exposed to script storage. Login
   transactions expire within five minutes. Post-login redirection is to the
   resolved tenant's fixed signed-in path, never an arbitrary return URL.
 - Tenant session identifiers use cryptographic randomness and are regenerated at
@@ -646,9 +657,8 @@ gateway, Oracle or Scribe hot-path wait; audit delivery remains nonblocking.
   metadata, URLs, logs or traces. The record stores a one-way digest, tenant,
   principal, twelve-hour absolute expiry, revocation and exactly one anchor:
   the exact company-connection revision of an SSO session, the social
-  provider ID/revision and linked-identity reference of a social session, the originating
-  credential reference of a recovery session, or the local User's password
-  revision of a password session. There is
+  provider ID/revision and linked identity of a social session, or the local
+  User's password revision of a password session. There is
   no sliding renewal and no recoverable credential vault. Database-owned
   timestamps and tenant RLS govern the record; existing auth maintenance owns
   expiry cleanup.
@@ -661,12 +671,11 @@ gateway, Oracle or Scribe hot-path wait; audit delivery remains nonblocking.
   Cookie names and readable labels are never trusted as membership. No-session and invalid/expired/
   revoked session is an authentication refusal, distinct from store
   unavailability. `POST /auth/browser/logout` revokes only the selected tenant
-  session and clears its cookie. Recovery logout never revokes the API key or
-  other browser sessions; logout does not end the IdP session.
+  session and clears its cookie. Other sessions, keys and IdP login survive.
 - Local password login (`POST /auth/browser/password/login`), invitation
   signup, password change and code reset run in Rust. Passwords are 15–128
   Unicode characters after NFC normalization, blocklist-checked, stored only as an
-  Argon2id verifier, and never logged, echoed or relayed through Node storage.
+  Argon2id verifier, and never logged, echoed or persisted in browser storage.
   One validator governs setup, direct/local creation, invitation, change, reset
   and password-add. No truncation, composition rules or periodic rotation; allow
   paste/password managers. Local signup requires completed email proof and creates
@@ -688,11 +697,9 @@ gateway, Oracle or Scribe hot-path wait; audit delivery remains nonblocking.
   Company SSO sessions require the exact Active connection revision; social
   sessions require the enabled provider revision and live linked identity.
   Password sessions require the User's current password revision. These human
-  method sessions obey current login policy and operator method availability. API-key-backed
-  sessions require a still-valid originating credential and preserve all its
-  effective-permission restrictions. Existing grant resolution, credential
-  attribution, permission checks and non-blocking audit are reused; no Node
-  role mapping, durable credential cache or fallback authority exists. Tenant
+  method sessions obey current login policy and operator method availability.
+  Reuse grant resolution, credential attribution, permission checks and
+  non-blocking audit. The browser cannot supply fallback authority. Tenant
   signature verification remains local and synchronous; bearer and browser
   requests use the same cached current grants and restrictive ceilings.
 - The existing protected tenant `/v1` HTTP APIs explicitly accept cookie
@@ -700,18 +707,17 @@ gateway, Oracle or Scribe hot-path wait; audit delivery remains nonblocking.
   accept only their separately scoped platform browser session described below,
   never a tenant cookie. MCP, OTLP, gateway and gRPC routes do not inherit cookie
   authentication.
-  Tenant API cookie authentication requires exactly one selected session;
-  ambiguous multiple session cookies are refused, never first-cookie-wins.
+  For `/v1/tenants/{tenantKey}/` resolve the tenant and select exactly one
+  matching cookie. Ignore unrelated workspace cookies. Refuse ambiguous
+  matches or a session bound to a different tenant, including on downloads.
   Only the session-metadata enumeration accepts multiple tenant sessions.
   When `X-Wyrd-Access-Token` is present, existing bearer rules always apply;
   refusal never falls back to a cookie. Every cookie-authenticated mutation,
   including login, recovery and logout, requires exact trusted public Origin;
   missing or mismatched Origin is refused. The provider callback instead
-  requires its bound one-use transaction. Node validates incoming form/action
-  origin before forwarding and cannot replace a hostile or missing Origin
-  with trusted authority. SameSite and SvelteKit checks supplement, rather
-  than replace, Rust enforcement. Read-only GETs never mutate settings or log
-  out a session.
+  requires its bound one-use transaction. Rust compares Origin against
+  `WYRD_PUBLIC_URL`. Never derive authority from forwarded headers or replace
+  a missing Origin. GET cannot mutate settings or log out.
 - Session metadata and credential-bearing responses use
   `Cache-Control: no-store`. The one browser-visible secret is a personal key
   shown once from its authenticated no-store POST action result; it is never
@@ -748,10 +754,9 @@ eight hours absolute; activity never extends the latter.
 
 Every request checks the live platform principal and original anchor; suspension,
 password invalidation or connection replacement refuses the session. Logout
-revokes the selected session. Node forwards only the selected platform cookie to
-Rust platform operations and safe metadata back to pages. It neither exchanges
-codes nor stores credentials. Tenant sessions are refused by platform handlers;
-platform cookies are never forwarded to or accepted on tenant routes/enumeration
+revokes the selected session. Rust selects only the platform cookie
+under `/platform`. Tenant sessions are refused by platform handlers.
+Platform cookies are never forwarded to or accepted on tenant routes/enumeration
 or other protocols. Cookie path scoping is additional to these server checks.
 Origin/CSRF, fixed redirects, no-store, secret redaction, fail-closed storage and
 nonblocking audit follow the shared browser machinery.
@@ -762,7 +767,39 @@ re-authentication within the existing five-minute human-proof window. OIDC reque
 fresh IdP authentication; an existing Wyrd cookie alone cannot satisfy it. Stale,
 tenant, different-operator or break-glass proof cannot authorize the mutation.
 CLI/API credentials remain their separate authorization channel; the global key
-is never sent to Node or a browser. No platform refresh-token flow is added.
+is never sent to a browser. No platform refresh-token flow is added.
+
+### Platform telemetry
+
+Platform administrators read fleet metrics and the server's own sampled
+diagnostics under `platform_telemetry:read`, part of the built-in platform
+administrator set. It is a platform-plane permission: it grants no tenant
+read, Observe, Query or archival access, and no tenant token, tenant session or
+tenant grant reaches its routes. Each of the four routes (`GET
+/platform/telemetry/status`, `POST /platform/telemetry/metrics/query`, `POST
+/platform/telemetry/traces/search`, `GET /platform/telemetry/traces/{trace_id}`)
+authenticates a platform session, rechecks the live principal and grant, and
+stages its allow or deny decision before any backend call, so a withdrawn grant
+is refused even when the metric answer is cached. One metrics query carries
+every panel a view shows (at most 16) over one window, so a page read stages
+one decision; the server fans the panels out within its four-call backend bound
+and one deadline, and a failed panel answers its own problem.
+
+No request names an owner, table, SQL or PromQL. Metric panels are fixed
+server-owned queries against the deployment-configured Prometheus-compatible
+backend; its URL and bearer token are operator configuration that never reaches
+a response or a browser, and only closed dimensions (`replica`, `role` and each
+panel's declared labels) leave the adapter. Trace reads are fixed queries over
+the system owner's `bifrost.traces.spans` under a SYSTEM read authority whose
+only grant is that table, revalidated row by row through the closed diagnostic
+policy in `wyrd-spec`. Self-collected diagnostics are a closed projection built
+from registered static operations and trusted numeric and categorical fields;
+they never copy tenant identifiers, payloads, names, paths, SQL, exceptions,
+headers, baggage, trace state or credentials. Peer-submitted diagnostic frames
+are revalidated against the same policy before Scribe admits them under the
+system owner. Diagnostic reads and writes run inside trusted diagnostic work and
+are never themselves projected; no request header can select that exclusion.
+Platform trace policy is deployment configuration, never tenant-writable.
 
 ### Delegation and federation
 
@@ -923,6 +960,20 @@ Direct/group grants are additive and absence denies. There is no explicit deny,
 policy language, mandatory group, ownership grant or nested/group-sync mechanism.
 Provider mapping replaces only its own source-qualified bindings.
 
+The shared operation catalog at `GET /v1/access/permissions` describes scope
+compatibility and custom-role eligibility without conveying grants. Refuse
+empty assignments. `cards:read` covers definitions and bindings. It never
+implies `executions:read`, even workspace-wide. Require explicit execution
+access on the recorded parent before exposing results, reviews, counts,
+facets, downloads or analytical rows. Apply this to built-ins, restricted
+keys and direct Bifrost queries. Preserve separate `audit:read`.
+
+Inline activation uses scoped `cards:write`. Destinations have read, write
+and invoke operations. Connections have read, write and use. Grant each at
+workspace or resource scope. Creation needs workspace write. Attaching a
+connection requires destination write and connection use. Invoking a saved
+destination grants no credential access and needs no separate connection grant.
+
 PermissionScope is a closed domain-tagged union:
 
 - `All` covers the operation's objects within the verified tenant only.
@@ -935,8 +986,40 @@ PermissionScope is a closed domain-tagged union:
   table UID scope for `bifrost_query:read`, including validated identifier segments.
 - `Gateway(GatewayAccess)` retains deployment/model scope and explicit `granted`
   deployment semantics. Broad grants never erase required explicit grants.
+- A destination or connection scope covers only its exact tenant resource.
 - `GithubConnection(GithubConnectionId)` addresses connection configuration.
-- `Tool(BuiltinTool)` addresses one exact built-in tool.
+- `Tool(ToolId)` is valid only on `tool` `invoke`. Its typed identity
+  distinguishes a built-in tool from an external tool identified by its
+  tenant-local exact Mcp Card UID and upstream tool name. An exact scope covers
+  only that identity; it does not follow a new Mcp version or cover another
+  discovered tool. `All` on `tool:invoke` covers built-in and external tools,
+  including tools discovered in later invocations.
+
+Catalog selection and metadata readability grant no invocation authority.
+Every call checks the exact tool permission against the accepted invocation
+authority and stages the ordinary non-blocking audit decision. Before sending
+arguments to an external tool, enforce current source availability/revocation,
+destination policy and call limits. Denial or source revocation sends no upstream
+tool request and returns no source content. Binding definitions never cache an
+authorization bypass. Accepted identities and the permission ceiling remain
+fixed for the run; each protected action checks that accepted authority through
+the common PermissionCheck. Later grants cannot widen it, and a revoked grant
+takes effect at the next accepted run. Source revocation remains an independent
+check. External calls use integration credentials, never forwarded Wyrd caller
+credentials.
+
+`usage:read` is `All`-scoped within the verified tenant and reads only that
+tenant's accepted-ingress totals, freshness, stored bytes and storage
+accrued over the range. Each check is
+audited; it never reads another tenant's usage or the delivery queues.
+
+`storage:delete` is explicit-only and `All`-scoped within the verified tenant:
+only a grant that names `storage` and `delete` satisfies it. The built-in
+admin wildcard, any `storage:*` or `*:delete` wildcard, and `verifier:run`
+never do, and delegation never mints it from a wildcard. It authorizes
+`DELETE /v1/tenants/{tenantKey}/storage/files/{upload_id}` for a completed File bound to no Card;
+another tenant's File is not found and a Card-owned File is refused. Each
+check is audited.
 
 Bindings apply only to compatible operations at that scope or its applicable
 descendants. Reject unknown, cross-tenant and wholly inapplicable assignments;
@@ -1009,6 +1092,20 @@ Verifier read or GitHub configuration is unnecessary. Opening another Card's
 definition checks that Card independently. Starting work, authoring policy and
 approval require their distinct operations; approval also requires parent read.
 
+Finding-feedback reads follow the same `executions:read` trusted-parent and
+sensitive-content boundary. A write additionally requires `executions:write`
+on that parent, including the retained Repository for PR work; it never requires
+read of the referenced Verifier definition or GitHub configuration. Only the
+subject principal can create or revise its assessment, including for admin
+callers; callers cannot nominate another author. Preserve actor/delegation and
+User/Service kind attribution through normal authorization and nonblocking audit.
+Apply forced tenant RLS to `wyrd.verification_finding_feedback` and visibility
+before feedback lists, counts or pagination. Feedback survives queue cleanup and
+author deactivation without granting orphan records independent read authority.
+Matching authorized saves are no-ops; stale value-changing saves refuse before
+mutation. Report availability/identity validation and author checks still apply
+to retries. No new UI role, implicit grant or authorization preflight is added.
+
 Point reads, downloads, lists, search, counts and pagination apply visibility
 before returning or aggregating results. Unknown/inaccessible exact objects are
 indistinguishable. Unprovable parents remain hidden even from admins. Public SQL
@@ -1017,6 +1114,26 @@ source, peer, query reuse or pagination cannot widen it. Ordinary user tables an
 unattributed telemetry stay table-scoped; captured gateway payloads need separate
 permission even in predicates, and audit history needs explicit tenant audit read.
 See [Bifrost public surface](bifrost-design.md#public-surface) for source enforcement.
+
+Browser RUM keeps three separate authorities. A RUM application is
+configuration on its Service family: writing one needs `cards:write` on that
+family. Ingest is a relay, never the browser: it needs `bifrost_record:write`
+and a credential rooted at the application's Service, so the tenant, Service,
+release and environment come from the credential and the stored application,
+never from browser JSON or Origin; another Service's root is refused with
+`WYRD_VALA_403_BIFROST_CARD_SCOPE` and a rootless runtime credential with
+`WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED`. Reading events needs `cards:read`
+on the Service family and `bifrost_query:read`. Uploading or deleting a private
+source map needs `rum_source:write`; seeing its original frames or listing artifacts needs
+`rum_source:read`, which event read never implies. Browser records are tenant
+data and never enter platform diagnostics.
+
+A retained query profile reopens only for its creator or a holder of tenant
+`audit:read`, and only while the reader currently holds every source
+permission the profiled execution recorded, respecting key ceilings; losing
+either refuses with `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN`. The profile row
+itself is read as SYSTEM, so `bifrost.system.query_profiles` grants no query
+access to any tenant principal.
 
 ### Access administration
 
@@ -1045,6 +1162,55 @@ admin responds with an ordinary binding; current sessions benefit after normal
 propagation. Help reveals no hidden target, owner, admin roster or installation
 inventory. There is no persisted request queue, notification or message sending.
 
+Administration reads are bounded. `GET /v1/tenants/{tenantKey}/access/roles` answers 50 Roles by
+name (reading 51) with `next_cursor`, optionally only names starting with the
+literal, case-insensitive `q`, or exactly the Role `name` (exclusive of `q`
+and `after`); holder counts are read for the shown Roles only, and Role
+pickers load pages on demand, never assuming one page is every Role.
+`GET /v1/tenants/{tenantKey}/principals/{id}/access` answers the account's complete combined
+`permissions` beside one 50-grant provenance page (`after`, `next_cursor`) in
+three targeted reads. HTTP/UI-only `GET /v1/tenants/{tenantKey}/access/counts` answers People and
+Service-account counts by status and the Role total.
+Tenant connection lists, `/v1/tenants/{tenantKey}/admin/trusted-issuers`, `/platform/tenants`
+and `/platform/admins` take optional `limit` (1–200) and `after` and answer a
+page object with `next`; without `limit` they answer the complete list, which
+the client, CLI and MCP keep. Issuer and connection lists carry no secret
+material. HTTP/UI-only `GET /platform/overview` answers deployment totals and
+login settings, each figure under its own permission decision, with no
+directory rows.
+
+### Saved analytics access
+
+Definition access and data access are separate. Definition access to a saved
+query, chart or dashboard comes from its maintainer, explicit grants (role
+bindings at the `analytics:<asset id>` scope), tenant-scope `analytics:*`, or,
+for a Service-associated asset, that Service family's Card authority: family
+read reads it, family write edits it, and an exact-version reader reads it
+only when viewing that version. Built-in asset roles are `analytics_reader`
+(read), `analytics_editor` (read, save revisions) and `analytics_manager`
+(read, save, manage access). The maintainer is an account, not an owner;
+`creator` is history. Deactivating the creator leaves grants, pins and the
+maintainer unchanged; an admin reassigns the maintainer.
+
+Every save requires `bifrost_query:read`; associating requires the family's
+Card write. Sharing an asset whose pinned dependencies (walked transitively)
+include an unassociated one the recipient neither maintains nor holds a grant
+on is refused with `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` and grants nothing,
+unless the request sets `include_dependencies`; then the sharer must manage
+each such dependency, and the recipient gets read on it. An unreadable asset is `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`,
+indistinguishable from a missing one; reference listings apply that
+visibility before paging and count unreadable reference entries without naming
+them. Execution never borrows definition authority:
+it reads as the viewer under their own table grants, verification row
+visibility and, when Service-scoped, the Oracle population restriction. A
+family-mode run needs Card read on the whole Service family; an exact-version
+grant does not widen to it, and without it the run is
+`WYRD_REGISTRY_404_CARD_NOT_FOUND`. A personal Home selection is the caller's
+own pointer: selecting grants nothing on the dashboard, every read of it
+reauthorizes, and losing access refuses it rather than showing defaults. Every
+decision is audited with resource `analytics/<id>`; SQL text and parameter
+values never enter audit.
+
 ### Auth crate boundaries
 
 ```text
@@ -1058,7 +1224,7 @@ wyrd-server       ingress composition, credential writes, audit staging and erro
 ```
 
 Shared auth shells remain SQL-free. Rust owns durable behavior; SDKs project the
-wire contracts and Node renders/forwards. Existing owners are extended rather
+wire contracts and the SPA renders them. Existing owners are extended rather
 than adding a policy service, parallel grant store or alternate checker.
 
 ### Production composition
@@ -1107,10 +1273,10 @@ and opens no private listener.
 
 ## Outbound credentials and SSRF defense
 
-Operator Cards carry a tenant Operator-connection name;
-the server opens its Postgres credential through `WyrdKms` under the exact
+Workspace destinations reference a tenant connection by name.
+The server opens its Postgres credential through `WyrdKms` under the exact
 tenant, provider, HTTP origin, and auth authority immediately before delivery.
-Multi-tenant Operator credentials never use process environment selectors.
+Workspace connection credentials never use process environment selectors.
 Secret values are redacted in diagnostics and are not persisted in Card specs
 or observations. Rotation changes the connection secret without changing the
 Card contract.
@@ -1132,13 +1298,26 @@ Before fetching any user- or tenant-supplied URL, the server must:
 3. Reject the request if any resolved address violates the deployment network
    policy. Cloud-metadata and link-local ranges are always rejected;
    loopback, private, carrier-grade NAT, and unique-local ranges are rejected
-   in production profiles.
+   in production profiles, except an external MCP connection may use a private
+   origin explicitly allowlisted by the operator. That exception is identical
+   for startup and runtime registrations; runtime Card authors cannot widen it.
+   Metadata/link-local denial and screened, pinned connection requirements remain.
 4. Connect to the screened address without re-resolution while preserving the
    intended TLS server name and certificate verification.
 5. Re-run the full procedure for each permitted redirect. Redirects cannot
    change to a disallowed scheme, credential authority, or network class.
 6. Apply connection, read, body-size, decompression, and total-operation
    bounds, then release all resources on cancellation.
+
+External MCP uses the official SDK's standard HTTP authorization, including
+protected-resource/authorization-server discovery and applicable client registration,
+identification, acquisition and refresh. Tokens/client secrets stay in existing
+secure tenant-bound credential storage; Card specs, model arguments and diagnostics
+never contain them. Enforce standard resource/audience rules and never forward a
+Wyrd caller credential. Production MCP endpoints require HTTPS. Automatic MCP
+transport redirects are disabled; standard authorization redirects remain supported
+and undergo the same destination validation. Unauthenticated servers also work;
+no Wyrd-specific API-key-header or credential-binding protocol substitutes for MCP.
 
 A string allowlist without resolved-address validation and connection pinning
 is not an SSRF control.
@@ -1151,6 +1330,23 @@ is not an SSRF control.
 - `OperatorPool` is restricted to named platform operations whose owner checks
   tenant equality, lease generation, and fence before mutation. It is not a
   generic query escape hatch.
+- Table expiration policies are tenant state under forced RLS. Only
+  `table_expiration:write`, held by the tenant `admin` role, sets or clears
+  one, and `table_expiration:read` lists them; each decision is audited. A
+  tenant credential can name only its own registered tables, receives the
+  tenant-scoped *not found* for any other, and cannot change a
+  deployment-configured horizon. Forge alone enumerates policies across
+  tenants, through one named `OperatorPool` read, and re-reads a table's
+  policy under its claim before removing data.
+- Tenant resource policy is tenant state under forced RLS. `policy:read` and
+  `policy:write`, held by the tenant `admin` role, read the effective policy
+  and replace only the tenant's own resource rules at an expected revision.
+  The operator's rules, retention ceilings included, and resource pricing are
+  written only on the platform plane under `/platform/tenants/{tenant_id}`,
+  in an operator session; protect triggers refuse a tenant session that
+  tries. Each plane refuses the other's credential. The background refresh
+  and the replica cache read across tenants only through named
+  `OperatorPool` operations fenced by lease and revision.
 - Bifrost object keys, Iceberg namespaces, WAL, staged runs, Scribe objects,
   Oracle spill, caches, and telemetry are tenant-qualified.
 - Encryption keys are scoped so compromise or erasure of one tenant does not
@@ -1207,10 +1403,16 @@ CREATE POLICY tenant_isolation ON wyrd.example
 ```
 
 Every table also carries an `operator_access` policy that targets only the
-login that ran the migrations and admits sessions with `app.operator=on`.
+login that ran the migrations and admits sessions with `app.operator=on`
+through `wyrd.operator_session()` in both `USING` and `WITH CHECK`.
 Platform and catalog pools set that flag; tenant pools never do, and a separate
 tenant login gains nothing by setting it because the policy does not apply to
-it.
+it. `platform.tenants` and `platform.principals`, read page by page on the
+operator session, write `USING` as `((SELECT wyrd.operator_session()))`: the
+same check evaluated once per statement, so a directory page walks its
+ordering index instead of sorting the table. Readiness accepts that form only
+on a table without the `tenant_isolation` policy; every other expression,
+and any additional permissive policy, fails it.
 
 `TenantConn` binds the verified tenant and opens the transaction in one round
 trip, and is the only code that builds this statement or issues raw
@@ -1319,7 +1521,7 @@ Retained audit history lives in the tenant-qualified Bifrost
 `bifrost.system.audit_log` table, written only through Scribe, never through Gate.
 Audit frames are submitted under the platform audit principal, the one
 principal Scribe admits for the reserved system owner's audit history. A row
-carries only decision content (request, trace, operation, resource, audit Card,
+carries only decision content (request, trace, operation, resource, recorded Card identity when present,
 the decision's verified subject and its kind, its actor, permission, outcome,
 detail, and credential id) with
 `created_at` set to the decision time; there is no chain, sequence, or
@@ -1351,9 +1553,17 @@ itself audited and never rewrites the retained event.
 
 ### Stored secrets
 
+Workspace administrators may add or replace their resource credentials in
+the console with the owning permission. Never return stored plaintext.
+The deployment owns wrapping keys. Rust refuses browser key maintenance
+and emergency tenant credential recovery even after platform reauthentication.
+These require separately authorized headless operations. Ordinary platform
+administration cannot grant itself those powers or read workspace captures,
+operational content, secrets or evidence.
+
 - Every recoverable stored secret — tenant auth-provider and workload-issuer
   client secrets, the platform OIDC client secret, gateway `managed_secret`
-  provider keys, Operator connection secrets, and any future owner's — is
+  provider keys, workspace connection secrets, and any future owner's — is
   sealed and opened only through the shared `WyrdKms` facade (`wyrd-kms`),
   which server composition builds once. The facade generates a fresh
   OS-random 32-byte data-encryption key (DEK) per stored value, encrypts the

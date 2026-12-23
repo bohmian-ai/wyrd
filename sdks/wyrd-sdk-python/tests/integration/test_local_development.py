@@ -51,8 +51,8 @@ from wyrd.observe import Run
 from wyrd.state import WyrdState
 from wyrd.testing import UnmigratedDatabase, WyrdTestServer, cli
 
-from .gateway.support import Upstream
-from .support import Receiver, declare, hydrated, pull
+from ..upstream import Receiver, Upstream, upstream
+from .support import declare, hydrated, pull
 
 pytestmark = pytest.mark.integration
 
@@ -73,20 +73,16 @@ class Worked:
 
 def local_server(access_ttl_seconds: int | None = None) -> Iterator[WyrdTestServer]:
     """A server that verifies in real time and routes the Gateway to a local upstream answering ``hi``."""
-    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
-    recorded = Receiver(url=f"http://127.0.0.1:{upstream.server_address[1]}")
-    upstream.RequestHandlerClass = type("LocalUpstream", (Upstream,), {"upstream": recorded})
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    try:
-        with WyrdTestServer(
+    with (
+        upstream() as recorded,
+        WyrdTestServer(
             mutate_env=False,
             verification_runtime=True,
             provider_base_url=recorded.url,
             access_ttl_seconds=access_ttl_seconds,
-        ) as server:
-            yield server
-    finally:
-        upstream.shutdown()
+        ) as server,
+    ):
+        yield server
 
 
 def work(client: WyrdClient, bundle_home: Path) -> Worked:
@@ -381,10 +377,10 @@ def wait_for_local_cli(
     """Assert readiness, or the first-setup offer's outcome, without exposing credentials.
 
     ``decline`` answers the offer, ``interrupt`` interrupts the CLI at it, and
-    ``exit`` terminates only the UI child while it is unanswered, after which
-    the CLI must settle its server too. ``restart`` requires readiness with no
-    offer. Every listener in ``binds`` is free once an interrupted or failed
-    CLI has exited.
+    ``exit`` terminates the owned server child while it is unanswered, after
+    which the CLI must exit cleanly and release its listener. ``restart``
+    requires readiness with no offer. Every listener in ``binds`` is free once
+    an interrupted or failed CLI has exited.
     """
     assert child.stdout is not None
     if not terminal:
@@ -422,10 +418,10 @@ def wait_for_local_cli(
                 elif terminal == "interrupt":
                     child.send_signal(signal.SIGINT)
                 else:
-                    ui = subprocess.check_output(
-                        ["pgrep", "-P", str(child.pid), "-f", "ui/build/index.js"], text=True
+                    server = subprocess.check_output(
+                        ["pgrep", "-P", str(child.pid), "-x", "wyrd-server"], text=True
                     )
-                    for pid in ui.split():
+                    for pid in server.split():
                         os.kill(int(pid), signal.SIGTERM)
             if not chunk:
                 assert terminal in ("interrupt", "exit") and asked
@@ -472,7 +468,7 @@ def local_deployment() -> Generator[tuple[Path, dict[str, str]]]:
     The database outlives every CLI and SDK process started for this
     deployment, so restarts reuse its database, configuration, and warehouse.
     The CLI migrates it and issues credentials; this fixture never does. The
-    release's ``ui/`` is the checkout's production UI build.
+    release binary embeds the compiled SPA directly.
     """
     root = Path(__file__).resolve().parents[4]
     version = subprocess.check_output(
@@ -488,9 +484,6 @@ def local_deployment() -> Generator[tuple[Path, dict[str, str]]]:
         config.mkdir(mode=0o700)
         release.mkdir(parents=True)
         shutil.copy2(root / "target/debug/wyrd-server", release / "wyrd-server")
-        ui = root / "crates/wyrd/wyrd-server/wyrd-ui"
-        assert (ui / "build/index.js").is_file(), "build the production UI through mise first"
-        (release / "ui").symlink_to(ui)
         (config / "server/current").symlink_to(Path("versions") / version)
         env = dict(os.environ)
         for name in (
@@ -514,7 +507,6 @@ def local_deployment() -> Generator[tuple[Path, dict[str, str]]]:
             WYRD_SERVER_BIND=local_listener(),
             WYRD_GRPC_BIND=local_listener(),
             WYRD_BIFROST_PEER_BIND_ADDR=local_listener(),
-            WYRD_UI_BIND=local_listener(),
             WYRD_METRICS_BIND="127.0.0.1:0",
             WYRD_LOCAL_DEV_CONFIG_HOME=str(config),
         )
@@ -557,9 +549,7 @@ def installed_local_cli(
             os.close(slave)
         try:
             try:
-                wait_for_local_cli(
-                    child, master, terminal, (env["WYRD_SERVER_BIND"], env["WYRD_UI_BIND"])
-                )
+                wait_for_local_cli(child, master, terminal, (env["WYRD_SERVER_BIND"],))
                 errors.seek(0)
                 failure = errors.read()
                 assert "wyrd_sk_" not in failure and "wyrd_global_" not in failure
@@ -719,7 +709,10 @@ class LosingProxy(BaseHTTPRequestHandler):
             payload = answer.read()
         finally:
             upstream.close()
-        if self.command == "POST" and target.path == "/v1/admin/gateway/provider-deployments":
+        if (
+            self.command == "POST"
+            and target.path == "/v1/tenants/acme/admin/gateway/provider-deployments"
+        ):
             self.close_connection = True
             return
         self.send_response(answer.status)
@@ -1307,10 +1300,10 @@ def test_guided_manual_setup(language: str, tmp_path: Path) -> None:
     sql = (root / "examples/finance-release/stored-verdicts.sql").read_text()
     assert sql.splitlines()[-1] == prompt.split("```sql\n", 1)[1].split("```", 1)[0].strip()
     docs = root / "docs/src/content/docs/get-started"
-    quickstart = (docs / "quickstart.md").read_text()
+    quickstart = (docs / "quickstart.mdx").read_text()
     assert QUERY_VERDICTS in quickstart
     assert 'file="examples/finance-release/stored-verdicts.sql"' in quickstart
-    assert 'file="examples/setup-check/check.py"' in (docs / "setup.md").read_text()
+    assert 'file="examples/setup-check/check.py"' in (docs / "setup.mdx").read_text()
     with local_deployment() as (home, env), installed_local_cli(cli_path, home, env, ""):
         ran = subprocess.run(
             SETUP_CHECK_RUNNERS[language](root), cwd=reader, env=env, capture_output=True, text=True
@@ -1348,11 +1341,10 @@ def record_slow_requests(reader: Path, env: dict[str, str], runtime_key: str) ->
 
 DISPATCHES_RUNNERS = {
     "python": [sys.executable, "dispatches.py"],
-    # The Rust program reads no local file; it builds with the repository's toolchain.
+    # The Rust program reads no local file. test:local-dev:journey builds it before
+    # the test, so compiling it never delays the start past the recorded minute.
     "rust": [
-        *("mise", "-C", str(Path(__file__).resolve().parents[4]), "exec", "--"),
-        *("cargo", "run", "--locked", "-q", "-p", "wyrd-rust-examples"),
-        *("--bin", "failed_verification_dispatches"),
+        str(Path(__file__).resolve().parents[4] / "target/debug/failed_verification_dispatches")
     ],
     # Node resolves wyrd-ai and zod from the examples package beside the file.
     "typescript": [

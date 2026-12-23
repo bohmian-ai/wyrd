@@ -12,6 +12,6 @@
 
 pub mod capacity;
 pub mod experiment;
-pub mod gateway_upstream;
+pub use wyrd_dev_fixtures::gateway_upstream;
 pub mod profile;
 pub mod release_server;

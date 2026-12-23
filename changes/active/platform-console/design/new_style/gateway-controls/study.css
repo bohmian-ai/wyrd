@@ -1,0 +1,68 @@
+.controlK{font-size:13px;--dim:var(--muted);--shade:color-mix(in srgb,var(--sub) 58%,var(--bg))}
+.controlK :is(h2,h3,p){margin:0}
+.controlK h3{font-size:14px;font-weight:600}
+.bodyK{overflow:auto;flex:1;min-height:0}
+.controlK :is(.btn,.hintK,.sectionK,.introK,.saveK,.modeK,.choiceK,.privacyK,.flagsK,.candidateK,.editK,.actionsK,.tabsK,.moneyK>div:first-child){display:flex;align-items:center;gap:8px}
+.controlK .btn{justify-content:center;min-height:31px;font-size:13px;line-height:18px;white-space:nowrap}
+.controlK .btn:disabled{opacity:.48;cursor:default}
+.hintK,.introK,.saveK,.controlK p,.sectionK>span,.controlK small{color:var(--dim)}
+.hintK{padding:15px 22px;font-size:12px;border-bottom:1px solid var(--edge)}
+.panelK{border-bottom:1px solid var(--edge)}
+.sectionK{width:100%;min-height:59px;padding:0 22px;border-radius:0;text-align:left}
+.sectionK strong{font-size:15px;font-weight:600}
+.sectionK>svg:first-child,.editK,.tabsK button.activeK{color:var(--accent)}
+.sectionK>span,.sectionK em{font-size:12px}
+.sectionK em{color:var(--warning);font-style:normal}
+.sectionK>svg:last-child{margin-left:10px;color:var(--muted)}
+.variantK-c .showK .sectionK{background:var(--soft);box-shadow:inset 3px 0 var(--accent);min-height:50px}
+.introK{padding:11px 22px;min-height:45px}
+.tableK{overflow:auto}
+.controlK table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap}
+.controlK :is(th,td){padding:0 18px;height:56px;border-bottom:1px solid var(--edge)}
+.controlK :is(th,td):first-child{padding-left:22px}
+.controlK :is(th,td):last-child{text-align:right;padding-right:22px}
+.controlK th{font-weight:500;font-size:12px;background:var(--sub);border-top:1px solid var(--edge);height:34px;color:var(--dim)}
+.controlK :is(td b,strong){font-weight:550}
+.controlK small{display:block;font-size:12px;margin-top:2px}
+.limitsK :is(th,td):nth-child(n+3),.budgetK :is(th,td):nth-child(3){text-align:right}
+.controlK .limitsK td{height:44px}
+.controlK td .editK{margin-left:auto}
+.editK,.removeK{font-size:13px;font-weight:500;padding:4px 0}
+.editK:hover,.removeK:hover{background:none;text-decoration:underline}
+.removeK{color:var(--bad)}
+.moneyK{max-width:210px;min-width:135px}
+.moneyK>div:first-child{justify-content:space-between}
+.trackK{height:5px;background:var(--edge);border-radius:3px;margin-top:5px;overflow:hidden}
+.trackK i{display:block;height:100%;background:var(--bar);border-radius:3px}
+.modeK svg{color:var(--accent)}
+.costK,.captureK,.ruleK{padding:18px 22px}
+.captureK{padding-top:4px}
+.controlK p{line-height:1.55;margin-top:5px}
+.choiceK,.flagsK label{cursor:pointer}
+.controlK .choiceK{margin-top:11px;align-items:flex-start}
+.controlK input:is([type=radio],[type=checkbox]){width:15px;height:15px;margin:2px 2px 0 0;accent-color:var(--accent)}
+.saveK{background:var(--shade);border-top:1px solid var(--edge);padding:10px 22px;font-size:12px}
+.controlK .tabsK{gap:23px;padding:0 22px;border-bottom:1px solid var(--edge);overflow:auto;flex:none}
+.tabsK button{border-radius:0;min-height:44px;padding:0 2px;color:var(--dim);border-bottom:2px solid transparent;font-weight:500}
+.tabsK .activeK{border-color:var(--accent)}
+.ruleK{display:grid;grid-template-columns:minmax(210px, .85fr) 1.3fr;gap:30px;border-top:1px solid var(--edge)}
+.ruleK h3{margin-bottom:12px}
+.ruleK .removeK{display:block;margin-top:10px}
+.controlK select,.controlK input[type=number]{font:13px Inter;color:var(--fg);background:var(--bg);height:34px;padding:0 9px;border:1px solid var(--edge);border-radius:5px;width:100%;min-width:0}
+.candidateK{margin:7px 0}
+.candidateK span{min-width:22px;height:22px;background:var(--soft);border-radius:50%;color:var(--accent);display:grid;place-items:center;font-size:12px}
+.candidateK :is(button,i){width:28px;min-width:28px}
+.ruleK .editK{margin-left:30px}
+.controlK .flagsK{padding:15px 25px;gap:20px}
+.flagsK label{display:flex;align-items:center;gap:6px}
+.controlK .privacyK{border-top:1px solid var(--edge);padding-top:15px;margin-top:16px}
+#formK{width:min(430px,96%);padding:22px;background:var(--bg);color:var(--fg);border:1px solid var(--edge);border-radius:9px;box-shadow:0 12px 45px #190d2022}
+#formK::backdrop{background:#190d2055}
+#formK label{display:grid;gap:6px;margin:15px 0;font-weight:500}
+#formK h2{font-size:17px}
+#formK p{font-size:12px}
+.actionsK{margin-top:22px}
+#errorK{color:var(--bad);margin-top:8px}
+.emptyK{padding:14px 22px}
+@container(max-width:910px){.controlK :is(th,td){padding:0 9px}.controlK .ruleK{grid-template-columns:1fr;gap:14px}.controlK .moneyK{min-width:115px}}
+@container(max-width:760px){.controlK .budgetK :is(tbody,tr){display:block}.controlK .budgetK thead{display:none}.controlK .budgetK tr{display:grid;grid-template-columns:1fr 1fr auto;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--edge)}.controlK .budgetK td{border:0;padding:0;height:auto;text-align:left}.budgetK td:nth-child(3)::before{content:'Budget ';color:var(--dim)}.budgetK td:nth-child(4)::before{content:'Known cost';color:var(--dim);font-size:12px}.controlK .sectionK{flex-wrap:wrap;padding-block:10px}.controlK .introK,.controlK .saveK{flex-wrap:wrap}.ruleK>div{min-width:0}}

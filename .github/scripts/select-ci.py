@@ -18,12 +18,12 @@ workspace graph, selects the complete gate rather than a smaller plan.
 WYRD_CARGO_METADATA names a prepared `cargo metadata` document for self-tests.
 
 `ci_jobs` is the JSON matrix of the Linux `ci` job: one entry per parallel job,
-each running its space-separated `lanes` and restoring the Rust cache named by
-`cache`. The complete gate runs one job per `gate:*` shard listed in mise.toml,
-so every lane runs exactly once; a partial run groups its selected lanes into
-the same shards, so its jobs run in parallel as the gate's do. The `deps` job builds the workspace tests and
-saves their dependencies as the shared `test` cache before any shard starts; `save` marks the one shard that refreshes
-each other cache from main.
+each running its space-separated `lanes` in order and restoring the Rust cache
+named by `cache`. The complete gate runs one job per `gate:*` shard listed in
+mise.toml, so every lane runs exactly once; a partial run groups its selected
+lanes into the same shards, so its jobs run in parallel as the gate's do. The
+RUNS_ON shards share one job, marked `runs_on`, on a RunsOn runner. `save`
+marks the first job of each cache, which refreshes it from main.
 """
 
 import json
@@ -39,7 +39,10 @@ GLOBAL = re.compile(
     r"^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|deny\.toml|mise\.toml|\.github/)"
 )
 # Paths that select no verification of their own.
-UNVERIFIED = re.compile(r"^(changes/|architecture/|\.agents/skills/wyrd-advise/references/|[^/]+\.md$)")
+UNVERIFIED = re.compile(
+    r"^(changes/|architecture/|[^/]+\.md$"
+    r"|\.agents/skills/wyrd-[a-z-]+/(SKILL\.md|agents/openai\.yaml|references/[^/]+\.md)$)"
+)
 # The docs diagram test reads the wyrd-spec contract bundle, and the error
 # reference is generated from every `#[wyrd_error]` under crate and SDK `src/`
 # trees (docs/scripts/generate_api_docs.py), so those sources are docs inputs
@@ -48,11 +51,30 @@ DOCS = re.compile(
     r"^(docs/|openapi\.yaml|crates/wyrd-spec/(src|examples)/|examples/"
     r"|(crates|sdks)/.+/src/.+\.rs$)"
 )
-# UI also covers the generated token targets so the token drift check fires on a
-# hand-edit to any of them. The UI is bundled beside the server binary, not
-# compiled into it, so it does not select the server's Rust closure.
+# UI covers the SPA application, brand tokens, tests, and generated token targets.
+# Shipped SPA inputs are compiled into wyrd-server at build time, so they also
+# select browser journeys and server packaging.
 UI = re.compile(
-    r"^(crates/wyrd/wyrd-server/wyrd-ui/|docs/src/styles/wyrd-tokens\.css)"
+    r"^(crates/wyrd/wyrd-server/wyrd-ui/|docs/src/styles/wyrd-tokens\.css$)"
+)
+UI_SHIPPED = re.compile(
+    r"^crates/wyrd/wyrd-server/wyrd-ui/"
+    r"(spa/|brand/|package\.json$|pnpm-lock\.yaml$|vite\.config\.ts$|tsconfig\.json$)"
+)
+UI_GENERATED_CONTRACTS = re.compile(
+    r"^crates/wyrd/wyrd-server/wyrd-ui/spa/generated/contracts\.ts$"
+)
+UI_TOKENS = re.compile(
+    r"^(crates/wyrd/wyrd-server/wyrd-ui/brand/|docs/src/styles/wyrd-tokens\.css$)"
+)
+CODEGEN_SCRIPTS = re.compile(r"^scripts/(gen_ts_types|test_gen_ts_types)\.py$")
+BUNDLE_SCRIPTS = re.compile(r"^scripts/build\.sh$")
+IMAGE_DEBIAN = re.compile(r"^docker/official/debian/")
+IMAGE_ROCKY = re.compile(r"^docker/official/rocky/")
+IMAGE_SHARED = re.compile(
+    r"^(docker/official/extras/"
+    r"|scripts/server/(startup-common|test-startup-(dev|prod|identity))\.sh$"
+    r"|\.dockerignore$)"
 )
 # A docs example (examples/<guide>/) is run by every SDK's journeys, so its
 # Card files select both language lanes as well as its program.
@@ -62,7 +84,10 @@ TYPESCRIPT = re.compile(
 )
 # Non-package inputs of the environment-owning journeys; package changes reach
 # them through the closure.
-STORAGE = re.compile(r"^crates/wyrd/wyrd-storage/docker/")
+STORAGE = re.compile(
+    r"^crates/wyrd/(wyrd-storage/docker/"
+    r"|wyrd-testing/tests/server_registry/storage_e2e\.rs$)"
+)
 IDENTITY = re.compile(r"^(docker-compose\.yml|tests/fixtures/identity/)")
 # Paths owned by the Bifrost capability gate. A change made only of these runs
 # verify:bifrost; Bifrost plus other Rust takes the complete gate.
@@ -70,12 +95,14 @@ BIFROST_ONLY = re.compile(
     r"^(architecture/bifrost-design\.md"
     r"|\.agents/skills/wyrd-advise/references/(olap-serving|iceberg|datafusion|arrow-analytical-interop|analytical-operations-reliability)\.md"
     r"|crates/vala/bifrost-(storage|ingest|forge|execution|oracle)/"
-    r"|crates/shared/wyrd-client/(src/bifrost/|tests/integration/pg_bifrost_e2e\.rs)"
+    r"|crates/shared/wyrd-client/src/bifrost/"
     r"|crates/vala/vala-sql/(src/(queries|row_types)/(forge|oracle|file_list|maintenance|scribe)"
     r"|tests/(oracle_admission|pg_(file_list|forge|maintenance|olap|oracle|stream)))"
     r"|crates/wyrd/wyrd-testing/(src/bifrost/|tests/bifrost/)"
-    r"|crates/wyrd/wyrd-server/src/(bifrost/|oracle/|query/|grpc/(query|scribe_tail)\.rs)"
-    r"|crates/wyrd/wyrd-server/tests/(pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke)\.rs"
+    r"|crates/wyrd/wyrd-server-(outbox|bifrost)/"
+    r"|crates/wyrd/wyrd-server-analytics/src/(bifrost|query)/"
+    r"|crates/wyrd/wyrd-server/src/grpc/(query|scribe_tail)\.rs"
+    r"|crates/wyrd/wyrd-testing/tests/server_transport/(pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke)\.rs"
     r"|crates/wyrd/wyrd-mcp/(src/bifrost/|tests/bifrost/)"
     r"|crates/wyrd-spec/src/vala/(api|assignment_authority|error|ids|managed_columns)\.rs"
     r"|sdks/wyrd-sdk-python/(python/wyrd/bifrost/|tests/typecheck/bifrost_contracts\.py|tests/integration/(bifrost/|test_query_bifrost\.py))"
@@ -116,6 +143,18 @@ IDENTITY_PACKAGES = {
     "wyrd-sdk-ts",
     "wyrd-sdk-ts-testing",
 }
+# Server/auth packages whose changes require the SPA identity browser suite
+# alongside the protocol/SDK identity journey. SDK-only changes run
+# `test:identity:journey` without indirectly triggering the SPA identity suite.
+SPA_IDENTITY_PACKAGES = {
+    "wyrd-auth",
+    "wyrd-auth-check",
+    "wyrd-auth-issue",
+    "wyrd-auth-oidc",
+    "wyrd-auth-verify",
+    "wyrd-server",
+    "wyrd-testing",
+}
 CODEGEN_PACKAGES = {"wyrd-spec", "wyrd-client", "wyrd-sdk-python"}
 RUST_CLIENT_PACKAGES = {"wyrd-client", "wyrd-ai"}
 # The Rust SDK package whose story journeys test:rust-sdk:journey runs.
@@ -144,8 +183,13 @@ def read_families(workspace):
 
 
 # Gate shards whose builds differ from the shared Rust test graph keep their own
-# cache: Clippy's check-only artifacts and the napi addons' --target tree.
-SHARD_CACHE = {"gate:checks": "clippy", "gate:typescript": "napi"}
+# cache: Clippy's check-only artifacts.
+SHARD_CACHE = {"gate:checks": "clippy"}
+# Shards whose GitHub-hosted runner lost communication. They run in this order
+# in one RunsOn job, sharing one checkout and target directory and one cache of
+# the test and napi --target trees they build.
+RUNS_ON = ("gate:typescript", "gate:rust:journeys")
+RUNS_ON_CACHE = "journeys-typescript"
 
 
 def gate_shards(root):
@@ -155,16 +199,42 @@ def gate_shards(root):
     return {shard: tasks[shard]["depends"] for shard in tasks["gate"]["depends"]}
 
 
-def gate_jobs(root):
-    """Return one ci job per `gate:*` shard, in mise.toml's gate order."""
-    shards = gate_shards(root)
+def plan_jobs(groups):
+    """Return the ci matrix for (shard, name, lanes) groups in gate order.
+
+    Every group is its own job except the RUNS_ON groups, which merge into one
+    job after the others. The first job of each cache saves it.
+    """
+    hosted = [group for group in groups if group[0] not in RUNS_ON]
+    runs_on = sorted(
+        (group for group in groups if group[0] in RUNS_ON),
+        key=lambda group: RUNS_ON.index(group[0]),
+    )
     jobs = [
-        {"name": shard, "lanes": shard, "cache": SHARD_CACHE.get(shard, "test")}
-        for shard in shards
+        {
+            "name": name,
+            "lanes": " ".join(lanes),
+            "cache": SHARD_CACHE.get(shard, "test"),
+        }
+        for shard, name, lanes in hosted
     ]
-    for cache in {job["cache"] for job in jobs} - {"test"}:
+    if runs_on:
+        jobs.append(
+            {
+                "name": "+".join(name for _, name, _ in runs_on),
+                "lanes": " ".join(lane for *_, lanes in runs_on for lane in lanes),
+                "cache": RUNS_ON_CACHE,
+                "runs_on": True,
+            }
+        )
+    for cache in dict.fromkeys(job["cache"] for job in jobs):
         next(job for job in jobs if job["cache"] == cache)["save"] = True
     return jobs
+
+
+def gate_jobs(root):
+    """Return the complete gate's ci matrix: each `gate:*` shard as one lane."""
+    return plan_jobs([(shard, shard, [shard]) for shard in gate_shards(root)])
 
 
 def ci_jobs(sel, outputs, root):
@@ -176,28 +246,24 @@ def ci_jobs(sel, outputs, root):
     lanes; a lane no shard lists runs as its own job.
     """
     if outputs.get("bifrost_only"):
-        return [{"name": "bifrost", "lanes": "verify:bifrost", "cache": "test"}]
+        return plan_jobs([("verify:bifrost", "bifrost", ["verify:bifrost"])])
     lanes = list(sel.lanes)
-    if lanes:
+    # UI inputs have a dedicated type and component job. Browser journeys
+    # build the embedded server, but no Rust sources changed in a UI-only diff.
+    if lanes and not outputs.get("ui_only"):
         lanes = ["check", "check:deps", *lanes]
     if sel.flags.get("identity"):
         lanes.append("test:identity:journey")
-    if sel.flags.get("storage"):
+    if sel.flags.get("storage") and "test:storage:matrix" not in lanes:
         lanes.append("test:storage:matrix")
-    jobs = []
+    groups = []
     for shard, members in gate_shards(root).items():
         chosen = [lane for lane in members if lane in lanes]
         if chosen:
-            jobs.append(
-                {
-                    "name": shard.removeprefix("gate:"),
-                    "lanes": " ".join(chosen),
-                    "cache": SHARD_CACHE.get(shard, "test"),
-                }
-            )
+            groups.append((shard, shard.removeprefix("gate:"), chosen))
         lanes = [lane for lane in lanes if lane not in members]
-    jobs.extend({"name": lane, "lanes": lane, "cache": "test"} for lane in lanes)
-    return jobs
+    groups.extend((lane, lane, [lane]) for lane in lanes)
+    return plan_jobs(groups)
 
 
 def read_metadata(root):
@@ -309,6 +375,10 @@ def select(paths, root):
             sel.full_gate(f"global input {path}")
     bifrost = [p for p in paths if BIFROST_ONLY.match(p)]
     bifrost_only = bool(bifrost) and len(bifrost) == len(paths)
+    # A task's review notes do not turn a UI edit into a Rust change.
+    outputs["ui_only"] = not bifrost and all(
+        UI.match(path) or UNVERIFIED.match(path) for path in paths
+    )
 
     try:
         workspace = Workspace(read_metadata(root))
@@ -331,6 +401,11 @@ def select(paths, root):
             or UNVERIFIED.match(path)
             or DOCS.match(path)
             or UI.match(path)
+            or CODEGEN_SCRIPTS.match(path)
+            or BUNDLE_SCRIPTS.match(path)
+            or IMAGE_DEBIAN.match(path)
+            or IMAGE_ROCKY.match(path)
+            or IMAGE_SHARED.match(path)
             or PYTHON.match(path)
             or TYPESCRIPT.match(path)
             or STORAGE.match(path)
@@ -344,10 +419,50 @@ def select(paths, root):
             sel.flag("docs", f"docs input {path}")
         if UI.match(path):
             sel.flag("ui", f"UI input {path}")
+            sel.lane("test:board:ui", f"browser board suite covers {path}")
+            sel.lane("test:identity:ui", f"browser identity suite covers {path}")
+        if UI_SHIPPED.match(path):
+            sel.flag("package_server", f"embedded SPA input {path}")
+            sel.flag("package_server_debian", f"embedded SPA input {path}")
+            sel.flag("package_server_rocky", f"embedded SPA input {path}")
+        if UI_GENERATED_CONTRACTS.match(path) or UI_TOKENS.match(path):
+            sel.lane("codegen:check", f"generated UI contract/token input {path}")
+        if CODEGEN_SCRIPTS.match(path):
+            sel.lane("codegen:check", f"contract generator input {path}")
+            sel.flag("docs", f"contract generator input {path}")
+            sel.flag("typescript", f"contract generator input {path}")
+            sel.lane("ts:napi:check", f"contract generator input {path}")
+            sel.lane("ts:test:integration", f"contract generator input {path}")
+            sel.flag("ui", f"contract generator input {path}")
+            sel.lane("test:board:ui", f"contract generator input {path}")
+            sel.lane("test:identity:ui", f"contract generator input {path}")
+            sel.flag("package_server", f"contract generator input {path}")
+            sel.flag("package_server_debian", f"contract generator input {path}")
+            sel.flag("package_server_rocky", f"contract generator input {path}")
+        if BUNDLE_SCRIPTS.match(path):
+            changed.setdefault("wyrd-cli", path)
+            changed.setdefault("wyrd-server", path)
+            sel.lane("test:wyrd", f"server bundle script {path}")
+            sel.lane("test:local-dev:journey", f"server bundle script {path}")
+            sel.flag("package_server", f"server bundle script {path}")
+            sel.flag("package_server_debian", f"server bundle script {path}")
+            sel.flag("package_server_rocky", f"server bundle script {path}")
+        if IMAGE_DEBIAN.match(path):
+            sel.flag("package_server", f"Debian image input {path}")
+            sel.flag("package_server_debian", f"Debian image input {path}")
+        if IMAGE_ROCKY.match(path):
+            sel.flag("package_server", f"Rocky image input {path}")
+            sel.flag("package_server_rocky", f"Rocky image input {path}")
+        if IMAGE_SHARED.match(path):
+            sel.flag("package_server", f"shared image/startup input {path}")
+            sel.flag("package_server_debian", f"shared image/startup input {path}")
+            sel.flag("package_server_rocky", f"shared image/startup input {path}")
         if STORAGE.match(path):
-            sel.flag("storage", f"storage environment input {path}")
+            sel.flag("storage", f"storage journey input {path}")
+            sel.lane("test:storage:matrix", f"storage journey input {path}")
         if IDENTITY.match(path):
             sel.flag("identity", f"identity environment input {path}")
+            sel.lane("test:identity:ui", f"identity environment input {path}")
 
     if bifrost_only:
         sel.notes.append(
@@ -390,12 +505,20 @@ def select(paths, root):
             else f"TypeScript input {typescript[0]}"
         )
         sel.flag("typescript", why)
-        sel.flag("ui", why)
         sel.lane("ts:napi:check", why)
         sel.lane("ts:test:integration", why)
         sel.flag("identity", why)
     if hits := sorted(shipped & CODEGEN_PACKAGES) or typescript:
         sel.lane("codegen:check", f"generated contracts derive from {hits[0]}")
+    if "wyrd-spec" in shipped:
+        sel.flag("ui", "SPA browser contracts derive from wyrd-spec")
+        sel.lane("test:board:ui", "SPA browser contracts derive from wyrd-spec")
+        sel.lane("test:identity:ui", "SPA browser contracts derive from wyrd-spec")
+    if "wyrd-cli" in affected:
+        sel.lane("test:local-dev:journey", "wyrd-cli owns local-dev and installer flows")
+        sel.flag("package_server", "wyrd-cli owns server bundle verification")
+        sel.flag("package_server_debian", "wyrd-cli owns server bundle verification")
+        sel.flag("package_server_rocky", "wyrd-cli owns server bundle verification")
     if hits := sorted(affected.keys() & BIFROST_JOURNEY):
         sel.lane("test:bifrost:gate", f"Bifrost journeys exercise {hits[0]}")
     if hits := sorted(affected.keys() & GATEWAY_JOURNEY):
@@ -414,9 +537,13 @@ def select(paths, root):
         sel.flag("storage", f"{hits[0]} is on the storage server boundary")
     if hits := sorted(affected.keys() & IDENTITY_PACKAGES):
         sel.flag("identity", f"{hits[0]} is on the identity server boundary")
+    if hits := sorted(affected.keys() & SPA_IDENTITY_PACKAGES):
+        sel.lane("test:identity:ui", f"{hits[0]} is on the SPA identity boundary")
 
     if "wyrd-server" in shipped:
         sel.flag("package_server", "the server binary is affected")
+        sel.flag("package_server_debian", "the server binary is affected")
+        sel.flag("package_server_rocky", "the server binary is affected")
     return sel, outputs
 
 
@@ -453,6 +580,8 @@ def main():
         "storage",
         "identity",
         "package_server",
+        "package_server_debian",
+        "package_server_rocky",
     ]
     result = {
         "any": str(bool(paths)).lower(),

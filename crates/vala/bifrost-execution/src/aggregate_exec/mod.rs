@@ -178,7 +178,11 @@ impl ValidatedFrontLight {
         if total_words > 64 {
             return None;
         }
-        let key_scan_cols = comp.str_cols.iter().map(|c| c.proj_col).collect();
+        let key_scan_cols = comp
+            .str_cols
+            .iter()
+            .map(|c| spec.needed_scan_cols[c.proj_col])
+            .collect();
         let key_fields = comp
             .str_cols
             .iter()

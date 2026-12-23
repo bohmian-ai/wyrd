@@ -23,7 +23,7 @@ use url::Url;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_runtime::Permission;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::GatewayAccess;
 use wyrd_spec::error::WyrdError;
@@ -44,7 +44,9 @@ use crate::harness::{PROVIDER_KEY, api_key, exchange};
 /// Panics when the request fails or is refused.
 async fn put(http: &reqwest::Client, base: &str, admin: &str, route: &str, body: Value) {
     let response = http
-        .put(format!("{base}/v1/admin/gateway/{route}"))
+        .put(format!(
+            "{base}/v1/tenants/test-tenant-1/admin/gateway/{route}"
+        ))
         .header("x-wyrd-access-token", format!("Bearer {admin}"))
         .json(&body)
         .send()
@@ -103,8 +105,9 @@ async fn strings(
 /// Submits one `bifrost.gateway.calls` row whose present `resolved_model` lacks
 /// its `model` child to `scribe`'s capture peer RPC, as a cluster member.
 ///
-/// The row is otherwise a valid capture, so the refusal can come only from
-/// the partial Struct. Returns the row's call id and the stable error the
+/// The row is otherwise a valid capture, every required column present
+/// including its timing and attempts, so the refusal can come only from the
+/// partial Struct. Returns the row's call id and the stable error the
 /// peer plane answered with.
 ///
 /// # Errors
@@ -125,6 +128,7 @@ async fn submit_partial_resolved_model(
         "operation": "chat_completions",
         "ingress_dialect": "openai",
         "requested_model": {"deployment": "openai", "model": "gpt-4o"},
+        "requested_deployment": "openai",
         "resolved_model": {"deployment": "openai", "model": null},
         "streaming": false,
         "started_at": now,
@@ -134,6 +138,10 @@ async fn submit_partial_resolved_model(
         "pricing_versions": [],
         "capture_policy_version": 1,
         "payload_object_refs": [],
+        "refused": false,
+        "timing": {"admission_ms": 0, "provider_wait_ms": 0, "first_content_ms": null, "generation_ms": 0},
+        "attempts": [],
+        "budget_pricing_versions": [],
     });
     let schema = Arc::new(Schema::new(CallsTable::arrow_fields()));
     let batch = ReaderBuilder::new(Arc::clone(&schema))

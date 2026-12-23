@@ -1,0 +1,15 @@
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: mlflow-pinned-agent
+  version: 1.0.0
+spec:
+  prompt: ./judge-prompt.yaml
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  tool_names: [cards.get, mlflow.search_runs]
+  tool_sources:
+    - kind: mcp
+      name: mlflow
+      version: 1.0.0
+      only: [search_runs]
+  run_config: {max_iterations: 3}

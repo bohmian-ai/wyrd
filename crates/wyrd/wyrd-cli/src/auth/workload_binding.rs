@@ -14,11 +14,11 @@ const WORKLOAD_BINDINGS_PATH: &str = "/v1/admin/workload-bindings";
 /// Subcommands of `wyrd auth workload-binding`.
 #[derive(Debug, Subcommand)]
 pub enum WorkloadBindingCommand {
-    /// Create a workload binding (POST /v1/admin/workload-bindings).
+    /// Create a workload binding (POST /v1/tenants/{tenantKey}/admin/workload-bindings).
     Add(AddArgs),
-    /// List workload bindings (GET /v1/admin/workload-bindings).
+    /// List workload bindings (GET /v1/tenants/{tenantKey}/admin/workload-bindings).
     List(ListArgs),
-    /// Remove a workload binding (DELETE /v1/admin/workload-bindings).
+    /// Remove a workload binding (DELETE /v1/tenants/{tenantKey}/admin/workload-bindings).
     Rm(RmArgs),
 }
 

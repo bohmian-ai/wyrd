@@ -1,0 +1,8 @@
+{
+  "AGENTS.md": "98b3a85b9dcf51661ce5d826360bd135904430b210737530b58f5a9785647d88",
+  "sdks/wyrd-sdk-python/AGENTS.md": "eba201314bf81edb6b0930e2439ca9712a2265d088862e4d4fa4f90a5eff4c87",
+  "changes/active/verification-agent-evidence-context/spec.md": "36d99f7e2a9c770cf4fc57ac7e98b9f5ea565fd66df469804ceda10e41f49348",
+  "changes/active/verification-agent-evidence-context/tasks/TASK-004A-standard-sdk-projections.md": "70020a98d4e6505410e0e6b9e384a9036ce3d03d802634477675fb6b7f49374b",
+  "changes/active/verification-agent-evidence-context/review/task-004a-08b8c340c-20261123/TASK-004A-R1-preserve-mappings-and-prove-limitations.md": "6c5aadd036b5abd5e58c9863f8cad90c141912cb8162f20aba4e2af92fec8d9e",
+  "architecture/wyrd-security-posture.md": "fd1c79d3ffd0c8997b56bca08c56d476a696997a61f84a24a434d45165ecec20"
+}

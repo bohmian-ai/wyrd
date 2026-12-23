@@ -8,7 +8,7 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 use wyrd_spec::auth::{
     ClaimMappingPayload, ClientAuthKind, CreateTrustedIssuerRequest, IssuerTokenPolicy, IssuerUrl,
-    ReplaceTrustedIssuerSecretRequest, SecretBearer, TrustedIssuerView,
+    ReplaceTrustedIssuerSecretRequest, SecretBearer, TrustedIssuerPage, TrustedIssuerView,
 };
 
 use crate::error::WyrdCliError;
@@ -19,17 +19,17 @@ const TRUSTED_ISSUERS_PATH: &str = "/v1/admin/trusted-issuers";
 /// Subcommands of `wyrd auth trusted-issuer`.
 #[derive(Debug, Subcommand)]
 pub enum TrustedIssuerCommand {
-    /// Register a trusted OIDC issuer (POST /v1/admin/trusted-issuers).
+    /// Register a trusted OIDC issuer (POST /v1/tenants/{tenantKey}/admin/trusted-issuers).
     Add(Box<AddArgs>),
-    /// List trusted OIDC issuers (GET /v1/admin/trusted-issuers).
+    /// List trusted OIDC issuers (GET /v1/tenants/{tenantKey}/admin/trusted-issuers).
     List(ListArgs),
-    /// Remove a trusted OIDC issuer (DELETE /v1/admin/trusted-issuers?issuer=&cascade=).
+    /// Remove a trusted OIDC issuer (DELETE /v1/tenants/{tenantKey}/admin/trusted-issuers?issuer=&cascade=).
     Rm(RmArgs),
     /// Reseal an issuer's unchanged client secret under a fresh data key
-    /// (POST /v1/admin/trusted-issuers/renew-encryption?issuer=).
+    /// (POST /v1/tenants/{tenantKey}/admin/trusted-issuers/renew-encryption?issuer=).
     RenewEncryption(RenewArgs),
     /// Replace an issuer's client secret in place, keeping its bindings
-    /// (PUT /v1/admin/trusted-issuers/client-secret?issuer=).
+    /// (PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret?issuer=).
     ReplaceSecret(ReplaceSecretArgs),
 }
 
@@ -76,7 +76,7 @@ pub struct AddArgs {
     pub group_roles: Vec<String>,
     /// Principal kind the issuer's tokens represent. Only `Workload` is
     /// accepted: human sign-in is configured through the tenant connection API
-    /// (`/v1/identity/oidc/candidate`), so `Human` is refused before any IO.
+    /// (`/v1/tenants/{tenantKey}/identity/oidc/candidate`), so `Human` is refused before any IO.
     #[arg(long, value_name = "KIND")]
     pub principal_kind: String,
     /// JWKS key-cache TTL override in seconds.
@@ -223,12 +223,12 @@ async fn add(args: AddArgs) -> Result<ExitCode, WyrdCliError> {
 /// Returns a client-construction error for a rejected endpoint and the server's
 /// stable Wyrd error when the caller is unauthorized or the read fails.
 async fn list(args: ListArgs) -> Result<ExitCode, WyrdCliError> {
-    let views: Vec<TrustedIssuerView> = crate::client::from_global(Some(args.server.as_str()))?
+    let page: TrustedIssuerPage = crate::client::from_global(Some(args.server.as_str()))?
         .request_json::<(), _>(Method::GET, TRUSTED_ISSUERS_PATH, None)
         .await
         .map_err(|source| WyrdCliError::Server { source })?;
 
-    for view in &views {
+    for view in &page.issuers {
         println!("{} ({})", view.issuer, view.principal_kind);
     }
 

@@ -41,6 +41,7 @@ url = { workspace = true }
 uuid = { workspace = true, features = ["v4", "v7"] }
 wyrd-benchmark = { workspace = true, features = ["bench"] }
 wyrd-client = { workspace = true, features = ["internal"] }
+wyrd-dev-fixtures = { workspace = true, features = ["gateway-upstream", "bench"] }
 wyrd-queue = { workspace = true }
 wyrd-spec = { workspace = true }
 wyrd-tls = { workspace = true }

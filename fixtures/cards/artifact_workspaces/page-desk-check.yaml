@@ -1,0 +1,18 @@
+# Mounts a declared PDF for a judge that extracts it and cites the pages its tools returned.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: page-desk-check
+  version: 1.0.0
+spec:
+  inputs:
+    judge: {type: json, schema: {type: object}}
+    policy: {type: media, formats: [pdf], max_bytes: 65536}
+  requirements:
+    - id: supported
+      statement: The policy supports the claim
+      check:
+        kind: agent
+        agent: ./evidence-judge.yaml
+        inputs: {judge: inputs.judge}
+        workspace: {/inputs/policy.pdf: inputs.policy}

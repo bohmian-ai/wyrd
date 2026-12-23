@@ -27,10 +27,10 @@ use wyrd_tonic::otlp::metrics_service::ExportMetricsServiceRequest;
 
 use super::auth::AuthContext;
 use super::error::IngestError;
-use crate::tables::logs::LogInput;
 use crate::tables::signal::card_uid_text;
-use crate::tables::traces::TraceInput;
 use crate::tables::{CardDescriptor, FrameDimensions};
+use wyrd_tonic::otlp::logs_input::LogInput;
+use wyrd_tonic::otlp::traces_input::TraceInput;
 
 /// Most distinct Cards one frame may attribute to through registry
 /// resolution.

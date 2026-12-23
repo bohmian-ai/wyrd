@@ -1,102 +1,514 @@
-//! Persistence worker executing member staging and claim publication jobs.
-
-use std::sync::{Arc, Mutex};
-
-use tokio::sync::oneshot;
-use tracing::Instrument;
-use vala_sql::OperatorPool;
-
-use crate::catalog::TenantTableBinding;
-use crate::contracts::ScribeError;
-use crate::maintenance::StagingFilePublisher;
-use crate::resources::ScribeResources;
-use crate::scribe::assembly::StagingClaim;
-use crate::scribe::claim_assembly::{AssembledClaim, ClaimRuns};
-use crate::scribe::execution_lanes::{
-    ScribePersistenceCpuOp, ScribePersistenceCpuPool, ScribePersistenceCpuResult,
-};
-use crate::scribe::memtable::{DurableEvidence, FrozenMemtable};
-use crate::scribe::staging_runtime::{ClaimTakeError, DrivenClaim, ScribeStagingRuntime};
-use crate::stream_identity::StreamIdentity;
-
 #[cfg(any(test, feature = "test-support"))]
 use super::PersistenceFaults;
 use super::{
-    ImmutableGeneration, PersistenceCompletion, PersistenceJob, PersistenceRuntimeContext,
-    StagingOrder, VisibilityPublishGuard, finish_visibility_publication, record_persist_stage,
-    record_staged_bytes, send_persistence_completion, staged_origin,
+    Arc, AssembledClaim, BoundedParquetArtifactSet, ClaimRuns, ClaimSlotWait, ClaimTakeError,
+    Digest, DrivenClaim, DurableEvidence, FrozenMemtable, Handle, HashSet, ImmutableGeneration,
+    Instrument, MemoryCategory, Mutex, ObjectStore, OperatorPool, PARQUET_TRANSFER_BUFFER_BYTES,
+    ParquetObjectIdentity, Path, PersistenceCompletion, PersistenceJob, PersistenceRuntimeContext,
+    PersistenceWorker, RecoveredPublication, ScribeError, ScribePersistenceCpuOp,
+    ScribePersistenceCpuPool, ScribePersistenceCpuResult, ScribeResources, ScribeStaging,
+    ScribeStagingRuntime, Sha256, Span, StagingClaim, StagingOrder, StreamIdentity,
+    TenantTableBinding, VerifiedParquetObject, file_list_writer, merge_lane_threads, oneshot,
+    record_persist_stage, record_staged_bytes, send_persistence_completion, staged_origin,
+    verify_published,
 };
 
-/// Sizes the claim-merge lane from the CPUs the persistence lane leaves free.
+/// Scribe publication owner for streamed objects, their manifests, and restart recovery.
 ///
-/// Member encoding on the persistence lane and claim merges run at the same
-/// time, so giving merges every effective CPU would oversubscribe the pod by
-/// the persistence lane's width. The lane keeps at least one thread so claims
-/// always progress, and never more than `claim_budget`, since no more merges
-/// can be outstanding at once.
-pub(super) fn merge_lane_threads(
-    effective_cpu: usize,
-    persistence_threads: usize,
-    claim_budget: usize,
-) -> usize {
-    effective_cpu
-        .saturating_sub(persistence_threads)
-        .max(1)
-        .min(claim_budget.max(1))
+/// It owns no catalog decision: the fenced reconciler commits, and this owner
+/// only records what an attempt uploaded and settles it at restart.
+pub struct ScribeStageMover {
+    /// Durable local namespace holding publication manifests.
+    pub(super) staging: ScribeStaging,
+    /// Store final objects stream into and recovery reads back from.
+    pub(super) objects: Arc<dyn ObjectStore>,
 }
 
-/// How a publisher reacts when every claim slot is held and it has no claim
-/// of its own in flight.
-#[derive(Debug, Clone, Copy)]
-enum ClaimSlotWait {
-    /// End the pass; a periodic caller takes the remaining work next time.
-    Yield,
-    /// Wait for every claim another publisher drives to settle or become
-    /// retryable before ending.
-    Await,
+impl ScribeStageMover {
+    /// Builds the mover over the WAL-root stage namespace and durable object store.
+    #[must_use]
+    pub fn new(wal_root: &Path, operator: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            staging: ScribeStaging::new(wal_root),
+            objects: operator,
+        }
+    }
+
+    /// Returns the object storage final objects stream into, driven on the
+    /// current runtime.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
+    #[must_use]
+    pub(crate) fn remote_objects(&self) -> crate::scribe::parquet_writer::RemoteObjects {
+        crate::scribe::parquet_writer::RemoteObjects {
+            objects: Arc::clone(&self.objects),
+            runtime: Handle::current(),
+        }
+    }
+
+    /// Describes each streamed artifact as the object its upload confirmed.
+    ///
+    /// Streaming already completed every upload and checked its stored
+    /// length, so this reads nothing remote.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when an artifact was written locally rather
+    /// than streamed, or its identity or checksum is malformed.
+    pub(crate) fn streamed_objects(
+        artifacts: &BoundedParquetArtifactSet,
+    ) -> Result<Vec<VerifiedParquetObject>, ScribeError> {
+        artifacts
+            .iter()
+            .map(|artifact| {
+                if artifact.local_path.is_some() {
+                    return Err(ScribeError::Internal {
+                        detail: format!(
+                            "Scribe object {} was written locally, not streamed",
+                            artifact.object_identity
+                        ),
+                    });
+                }
+                let identity = ParquetObjectIdentity::new(artifact.object_identity.clone())
+                    .map_err(|error| ScribeError::Internal {
+                        detail: format!("invalid deterministic Scribe object identity: {error}"),
+                    })?;
+                let mut sha256 = [0_u8; 32];
+                hex::decode_to_slice(&artifact.checksum, &mut sha256).map_err(|error| {
+                    ScribeError::Internal {
+                        detail: format!("invalid streamed Parquet SHA-256: {error}"),
+                    }
+                })?;
+                Ok(VerifiedParquetObject {
+                    identity,
+                    sha256,
+                    length: artifact.file_size,
+                })
+            })
+            .collect()
+    }
+
+    /// Persists one complete publication manifest after every object uploaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when the rows contradict their identity or
+    /// the manifest cannot be made durable.
+    pub(crate) async fn persist_publication(
+        &self,
+        object_base: &str,
+        actor_stream: StreamIdentity,
+        rows: &[file_list_writer::FileListArtifactInsert],
+        usage: Option<&crate::usage::UsageSummary>,
+    ) -> Result<(), ScribeError> {
+        self.staging
+            .persist_publication(
+                &Self::publication_identity(object_base),
+                actor_stream,
+                rows,
+                usage,
+            )
+            .await
+    }
+
+    /// Derives the stable local publication-manifest identity for one member.
+    pub(crate) fn publication_identity(object_base: &str) -> String {
+        format!(
+            "publication-{}",
+            hex::encode(Sha256::digest(object_base.as_bytes()))
+        )
+    }
+
+    /// Removes the publication manifest once its rows are committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when the removal cannot be fsynced.
+    pub(crate) async fn cleanup_published(&self, object_base: &str) -> Result<(), ScribeError> {
+        self.staging
+            .cleanup_publication(&Self::publication_identity(object_base))
+            .await
+    }
+
+    /// Settles every durable publication manifest before WAL replay/readiness
+    /// and returns the identity of every publication it committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when manifest validation, remote verification,
+    /// fenced SQL convergence, or manifest cleanup fails.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancellation stops at the current publication. Already settled
+    /// publications remain valid and the rest are retried on startup.
+    #[cfg(test)]
+    pub(super) async fn recover_publications(
+        &self,
+        reconciler: &ScribePublicationReconciler,
+        memory: &ScribeResources,
+    ) -> Result<HashSet<String>, ScribeError> {
+        self.recover_publications_inner(reconciler, memory, false)
+            .await
+    }
+
+    /// Settles every durable publication manifest while retaining committed
+    /// manifests on disk until [`ScribeStagingRuntime::restore`] has durably
+    /// persisted `usage_pending` (or retired the claim), then deleted via
+    /// [`Self::cleanup_reconciled_publications`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the first validation, verification, or reconciliation refusal.
+    pub(crate) async fn recover_publications_retaining_committed(
+        &self,
+        reconciler: &ScribePublicationReconciler,
+        memory: &ScribeResources,
+    ) -> Result<HashSet<String>, ScribeError> {
+        self.recover_publications_inner(reconciler, memory, true)
+            .await
+    }
+
+    /// Removes durable publication manifests whose identities were reconciled
+    /// and handed off to staging restoration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when a manifest removal cannot be
+    /// fsynced.
+    pub(crate) async fn cleanup_reconciled_publications(
+        &self,
+        reconciled: &HashSet<String>,
+    ) -> Result<(), ScribeError> {
+        for identity in reconciled {
+            self.staging.cleanup_publication(identity).await?;
+        }
+        Ok(())
+    }
+
+    async fn recover_publications_inner(
+        &self,
+        reconciler: &ScribePublicationReconciler,
+        memory: &ScribeResources,
+        retain_committed: bool,
+    ) -> Result<HashSet<String>, ScribeError> {
+        let _transfer_owner = memory
+            .try_reserve_maintenance(MemoryCategory::Persistence, PARQUET_TRANSFER_BUFFER_BYTES)?;
+        let mut recovered = HashSet::new();
+        let mut chunk = vec![0_u8; PARQUET_TRANSFER_BUFFER_BYTES];
+        let publications = self.staging.recover_publications().await?;
+        for publication in publications {
+            let identity = publication.logical_identity.clone();
+            if self
+                .recover_publication(reconciler, publication, &mut chunk, retain_committed)
+                .await?
+            {
+                recovered.insert(identity);
+            }
+        }
+        Ok(recovered)
+    }
+
+    /// Settles one validated durable publication; returns whether it committed.
+    ///
+    /// `vala.file_list` is read first:
+    ///
+    /// - a committed set has its objects read back, then the identical
+    ///   publication replays and its manifest is removed;
+    /// - an absent set is discarded: its objects are unpublished, and the
+    ///   claim resumes from its staged runs or retained WAL, which stayed
+    ///   authoritative, and writes them again;
+    /// - a partial or contradicting set fails closed, leaving the manifest
+    ///   for an operator.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when the publication state cannot be read or
+    /// conflicts, a committed object fails verification, the replay is not
+    /// known committed, or the manifest cannot be removed.
+    ///
+    /// # Cancellation
+    ///
+    /// Cancellation leaves the manifest for the next startup attempt.
+    pub(super) async fn recover_publication(
+        &self,
+        reconciler: &ScribePublicationReconciler,
+        publication: RecoveredPublication,
+        chunk: &mut [u8],
+        retain_committed: bool,
+    ) -> Result<bool, ScribeError> {
+        tracing::debug!(
+            source_stream = %publication.actor_stream,
+            recovery_actor = %reconciler.actor_stream,
+            publication = %publication.logical_identity,
+            "settling a durable Scribe publication under the active replacement fence"
+        );
+        match reconciler.publication_state(&publication.rows).await? {
+            file_list_writer::ArtifactSetPublication::Conflict => Err(ScribeError::Internal {
+                detail: "recovered Scribe publication contradicts the file list".to_owned(),
+            }),
+            file_list_writer::ArtifactSetPublication::Absent => {
+                self.staging
+                    .cleanup_publication(&publication.logical_identity)
+                    .await?;
+                Ok(false)
+            }
+            file_list_writer::ArtifactSetPublication::Committed => {
+                for row in &publication.rows {
+                    let identity =
+                        ParquetObjectIdentity::new(row.file_path.clone()).map_err(|error| {
+                            ScribeError::Internal {
+                                detail: format!(
+                                    "invalid recovered Scribe object identity: {error}"
+                                ),
+                            }
+                        })?;
+                    let mut sha256 = [0_u8; 32];
+                    hex::decode_to_slice(&row.file_checksum, &mut sha256).map_err(|error| {
+                        ScribeError::Internal {
+                            detail: format!("invalid recovered Scribe checksum: {error}"),
+                        }
+                    })?;
+                    let length =
+                        u64::try_from(row.file_size).map_err(|_| ScribeError::Internal {
+                            detail: "recovered Scribe object size is negative".to_owned(),
+                        })?;
+                    verify_published(self.objects.as_ref(), &identity, sha256, length, chunk)
+                        .await
+                        .map_err(|error| ScribeError::Internal {
+                            detail: format!("recovered Scribe object failed verification: {error}"),
+                        })?;
+                }
+                match reconciler
+                    .publish(&publication.rows, publication.usage.as_ref())
+                    .await
+                {
+                    ScribePublicationOutcome::Committed(_) => {
+                        if !retain_committed {
+                            self.staging
+                                .cleanup_publication(&publication.logical_identity)
+                                .await?;
+                        }
+                        Ok(true)
+                    }
+                    ScribePublicationOutcome::KnownNotCommitted(error)
+                    | ScribePublicationOutcome::UnknownCommitOutcome(error) => Err(error),
+                }
+            }
+        }
+    }
 }
 
-/// Owns the dependencies and durable workflow for one persistence worker.
-///
-/// Workers share the bounded queue but keep all object-store, SQL, WAL, memory,
-/// retry-fault, and manifest-ordering state behind this concrete owner. The
-/// manifest mutex serializes publication while independent workers may encode
-/// and upload different generations.
+/// Move-owned terminal guard for one durable Scribe visibility publication.
+#[derive(Debug)]
+pub(crate) struct VisibilityPublishGuard {
+    /// Production span retained until the durable lifecycle reaches one terminal.
+    pub(super) span: tracing::Span,
+    /// Fallback terminal recorded when the owner is dropped before explicit completion.
+    pub(super) drop_outcome: &'static str,
+    /// Whether an explicit terminal has already been recorded.
+    pub(super) terminal: bool,
+}
+
+impl VisibilityPublishGuard {
+    /// Starts one production visibility publication with failure as the pre-commit fallback.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            span: tracing::info_span!(
+                "bifrost.scribe.visibility.publish",
+                tenant = tracing::field::Empty,
+                table = tracing::field::Empty,
+                shard_id = tracing::field::Empty,
+                generation = tracing::field::Empty,
+                outcome = tracing::field::Empty
+            ),
+            drop_outcome: "failed",
+            terminal: false,
+        }
+    }
+
+    /// Records the generation this publication persists on its span.
+    ///
+    /// The scrubbed tenant/table pair, shard, and member generation correlate
+    /// the publication with the write trace and the durable staged member.
+    pub(super) fn correlate(&self, generation: &ImmutableGeneration) {
+        self.span
+            .record("tenant", tracing::field::display(&generation.table_key.0));
+        self.span
+            .record("table", tracing::field::display(&generation.table_key.1));
+        self.span.record("shard_id", generation.shard_id);
+        self.span.record("generation", generation.generation_id.0);
+    }
+
+    /// Returns the publication span so persistence work runs inside it.
+    pub(super) fn span(&self) -> &Span {
+        &self.span
+    }
+
+    /// Changes abandonment after successful pre-commit into cancellation.
+    pub(crate) fn arm_cancellation(&mut self) {
+        self.drop_outcome = "cancelled";
+    }
+
+    /// Records the exact successful lifecycle terminal once.
+    pub(crate) fn succeed(&mut self) {
+        self.finish("success");
+    }
+
+    /// Records the exact failed lifecycle terminal once.
+    pub(crate) fn fail(&mut self) {
+        self.finish("failed");
+    }
+
+    /// Records the exact cancelled lifecycle terminal once.
+    pub(crate) fn cancel(&mut self) {
+        self.finish("cancelled");
+    }
+
+    /// Records one terminal outcome while preventing double terminalization.
+    pub(super) fn finish(&mut self, outcome: &'static str) {
+        if !self.terminal {
+            self.span.record("outcome", outcome);
+            self.terminal = true;
+        }
+    }
+}
+
+impl Drop for VisibilityPublishGuard {
+    /// Records abandonment or task cancellation before closing the production span.
+    fn drop(&mut self) {
+        if !self.terminal {
+            self.span.record("outcome", self.drop_outcome);
+            self.terminal = true;
+        }
+    }
+}
+
+/// Closed publication classification controlling cleanup and WAL authority.
+#[derive(Debug)]
+pub enum ScribePublicationOutcome {
+    /// The complete artifact set committed or replayed exactly.
+    Committed(file_list_writer::FileListArtifactSetOutcome),
+    /// Failure occurred before the first COMMIT attempt and exact uploads may be removed.
+    KnownNotCommitted(ScribeError),
+    /// A COMMIT-capable transaction returned an error and all authority must be retained.
+    UnknownCommitOutcome(ScribeError),
+}
+
+/// Concrete owner that retries the identical fenced full-set transaction.
 #[derive(Clone)]
-pub(super) struct PersistenceWorker {
-    /// Audited operator pool for atomically fenced publication.
-    pub(super) operator_pool: Option<OperatorPool>,
-    /// Catalog holding the retained revision each member is written under.
-    catalog: Option<Arc<crate::catalog::BifrostCatalog>>,
-    /// Shared durable failure ledger consumed by startup recovery.
-    failures: Arc<Mutex<Vec<String>>>,
-    /// Replacement actor identity used only for publication authority.
-    actor_stream: StreamIdentity,
-    /// Bounded CPU lane used for Parquet encoding.
-    persistence_cpu: ScribePersistenceCpuPool,
-    /// Dedicated lane that runs claim merges.
-    ///
-    /// A merge can take tens of seconds; on its own threads it never queues
-    /// generation staging, so ingest and shutdown's final flush do not wait on
-    /// it. It admits every claim the budget lets publish at once and merges as
-    /// many together as the pod has effective CPUs.
-    assembly_cpu: ScribePersistenceCpuPool,
-    /// Claims this worker publishes at once: the assembler's claim budget, so
-    /// every claim slot it hands out has a publication driving it.
-    claim_budget: usize,
-    /// Scribe memory budget for persistence workspace reservations.
-    memory: ScribeResources,
-    /// Optional local wake-up publisher used after confirmed file-list commits.
-    staging_file_publisher: Option<StagingFilePublisher>,
-    /// Test-only fault points for deterministic persistence-path coverage.
+pub struct ScribePublicationReconciler {
+    /// Existing audited operator capability used for every retry.
+    pub(super) operator_pool: OperatorPool,
+    /// Replacement actor whose membership fence authorizes publication.
+    pub(super) actor_stream: StreamIdentity,
+    /// Deterministic post-COMMIT response fault used by integration proofs.
     #[cfg(any(test, feature = "test-support"))]
-    faults: PersistenceFaults,
-    /// Pod-level owner of staged members and their assembly claims.
+    pub(super) faults: PersistenceFaults,
+}
+
+impl ScribePublicationReconciler {
+    /// Constructs the sole publication reconciler for one persistence worker.
+    #[must_use]
+    pub(crate) fn new(
+        operator_pool: OperatorPool,
+        actor_stream: StreamIdentity,
+        #[cfg(any(test, feature = "test-support"))] faults: PersistenceFaults,
+    ) -> Self {
+        Self {
+            operator_pool,
+            actor_stream,
+            #[cfg(any(test, feature = "test-support"))]
+            faults,
+        }
+    }
+
+    /// Reads every table publication revision this node has committed.
     ///
-    /// `None` only when this pod was provisioned without a staging volume or
-    /// without the operator capability publication requires; such a worker
-    /// refuses durable work rather than persisting through a second path.
-    pub(super) staging: Option<Arc<ScribeStagingRuntime>>,
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when the read fails.
+    pub(crate) async fn node_publication_revisions(
+        &self,
+    ) -> Result<Vec<((wyrd_spec::DataTenantId, crate::catalog::TableRef), i64)>, ScribeError> {
+        file_list_writer::node_publication_revisions(
+            &self.operator_pool,
+            self.actor_stream.node_id.as_uuid(),
+        )
+        .await
+        .map_err(ScribeError::from)
+    }
+
+    /// Reports whether the test fault injector refuses the next claim
+    /// retirement after its commit landed.
+    ///
+    /// Compiled only for tests and `test-support`; production has no injector.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn fail_claim_retirement(&self, table_name: &str) -> bool {
+        self.faults.take_claim_retirement(table_name)
+    }
+
+    /// Reads what `vala.file_list` already records for one full set,
+    /// without writing or fencing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an internal error when the set is malformed or the read fails.
+    pub(crate) async fn publication_state(
+        &self,
+        rows: &[file_list_writer::FileListArtifactInsert],
+    ) -> Result<file_list_writer::ArtifactSetPublication, ScribeError> {
+        file_list_writer::artifact_set_publication(&self.operator_pool, rows)
+            .await
+            .map_err(ScribeError::from)
+    }
+
+    /// Attempts or reconciles one exact full-set publication and its usage
+    /// contribution.
+    ///
+    /// Any error is conservatively unknown because the SQL owner crosses the
+    /// COMMIT boundary internally; callers retain objects and WAL authority.
+    pub(crate) async fn publish(
+        &self,
+        rows: &[file_list_writer::FileListArtifactInsert],
+        usage: Option<&crate::usage::UsageSummary>,
+    ) -> ScribePublicationOutcome {
+        #[cfg(any(test, feature = "test-support"))]
+        let publication_barrier = self.faults.take_publication_barrier(rows);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(barrier) = &publication_barrier {
+            barrier.pause_before_publication().await;
+        }
+        match file_list_writer::insert_artifact_set_fenced(
+            &self.operator_pool,
+            self.actor_stream,
+            rows,
+            usage,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(barrier) = &publication_barrier {
+                    barrier.pause_after_publication().await;
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                if self
+                    .faults
+                    .take_post_commit_client_error(rows.first().map_or("", |row| &row.table_name))
+                {
+                    return ScribePublicationOutcome::UnknownCommitOutcome(ScribeError::Internal {
+                        detail: "test client lost the committed publication response".to_owned(),
+                    });
+                }
+                ScribePublicationOutcome::Committed(outcome)
+            }
+            Err(error) => ScribePublicationOutcome::UnknownCommitOutcome(ScribeError::from(error)),
+        }
+    }
 }
 
 impl PersistenceWorker {
@@ -105,7 +517,7 @@ impl PersistenceWorker {
     /// Compiled only for tests and `test-support`; production has no injector.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    fn fail_before_sql_commit(&self) -> bool {
+    pub(super) fn fail_before_sql_commit(&self) -> bool {
         self.faults.take_sql_commit()
     }
 
@@ -141,6 +553,7 @@ impl PersistenceWorker {
             assembly_cpu: ScribePersistenceCpuPool::new_with_capacity(merge_threads, claim_budget),
             claim_budget,
             memory: context.memory,
+            geometry: context.geometry,
             staging_file_publisher: context.staging_file_publisher,
             #[cfg(any(test, feature = "test-support"))]
             faults: context.faults,
@@ -246,7 +659,7 @@ impl PersistenceWorker {
     /// # Errors
     ///
     /// Returns [`ScribeError`] for any persistence-stage failure.
-    async fn persist_generation(
+    pub(super) async fn persist_generation(
         &self,
         generation: &Arc<ImmutableGeneration>,
         job: &PersistenceJob,
@@ -263,7 +676,7 @@ impl PersistenceWorker {
     /// the dropped-completion counter and warns, because the owning shard can no
     /// longer retire the generation; the visibility span is then failed or
     /// cancelled by [`finish_visibility_publication`].
-    async fn deliver_completion(
+    pub(super) async fn deliver_completion(
         &self,
         mut job: PersistenceJob,
         completion: PersistenceCompletion,
@@ -328,7 +741,7 @@ impl PersistenceWorker {
     /// Cancellation before the staged record leaves a member directory that
     /// startup cleanup removes. Cancellation after it leaves a durable member
     /// that a later claim publishes.
-    async fn persist_once(
+    pub(super) async fn persist_once(
         &self,
         generation: &Arc<ImmutableGeneration>,
         binding: &TenantTableBinding,
@@ -337,7 +750,15 @@ impl PersistenceWorker {
         let generation_id = generation.generation_id.0;
         let frozen = generation.frozen_snapshot();
         let staging = self.staging()?;
-        let evidence = if staging.publishes_directly(&frozen) {
+        let writable = self
+            .memory
+            .category_bytes(MemoryCategory::Active)
+            .saturating_add(self.memory.category_bytes(MemoryCategory::Immutable));
+        let under_pressure = self
+            .geometry
+            .memtable_pressure_release_bytes(writable)
+            .is_some();
+        let evidence = if staging.publishes_directly(&frozen, under_pressure) {
             self.publish_direct(&staging, generation, binding, &frozen, order.predecessor)
                 .await?;
             DurableEvidence::Published
@@ -361,7 +782,7 @@ impl PersistenceWorker {
     ///
     /// Returns [`ScribeError`] when the operator capability is absent or the
     /// recipe cannot be resolved.
-    async fn resolve_recipe(
+    pub(super) async fn resolve_recipe(
         &self,
         generation: &ImmutableGeneration,
         binding: &TenantTableBinding,
@@ -407,7 +828,7 @@ impl PersistenceWorker {
     /// record survives a failure, and a retry of the generation re-forms the
     /// same claim, so an uncertain publication is reconciled rather than
     /// published as a new claim.
-    async fn publish_direct(
+    pub(super) async fn publish_direct(
         &self,
         staging: &Arc<ScribeStagingRuntime>,
         generation: &ImmutableGeneration,
@@ -416,27 +837,37 @@ impl PersistenceWorker {
         predecessor: Option<oneshot::Receiver<()>>,
     ) -> Result<(), ScribeError> {
         let recipe = self.resolve_recipe(generation, binding, frozen).await?;
-        let context = crate::scribe::staging_runtime::ClaimContext {
-            schema: Arc::clone(&frozen.schema),
-            layout: (*recipe.layout).clone(),
-            sort_order_id: recipe.sort_order_id,
-            binding: binding.clone(),
+        let prepared = self
+            .persistence_cpu
+            .submit(ScribePersistenceCpuOp::PrepareDirectClaim(Box::new(
+                crate::scribe::execution_lanes::PrepareDirectClaimOp {
+                    frozen: Box::new(frozen.clone()),
+                    binding: binding.clone(),
+                    recipe,
+                    origin: staged_origin(generation)?,
+                    memory: self.memory.clone(),
+                    staging: Arc::clone(staging),
+                },
+            )))
+            .await;
+        let direct = match prepared? {
+            ScribePersistenceCpuResult::DirectClaimPrepared(direct) => *direct,
+            _ => {
+                return Err(ScribeError::Internal {
+                    detail: "persistence lane returned the wrong direct claim result".to_owned(),
+                });
+            }
         };
-        let direct = staging.direct_claim(
-            &crate::scribe::member_stager::StageMemberRequest {
-                frozen,
-                binding,
-                layout: &recipe.layout,
-                origin: staged_origin(generation)?,
-                memory: self.memory.clone(),
-                ready_at: chrono::Utc::now(),
-            },
-            context,
-        )?;
         if staging.form_direct(&direct).await? {
             return staging.finish_direct(&direct).await;
         }
         let claim = direct.claim();
+        #[cfg(any(test, feature = "test-support"))]
+        if self.faults.take_object_write(&claim.key().table().name) {
+            return Err(ScribeError::Internal {
+                detail: "test direct object-store write failure after direct claim prep".to_owned(),
+            });
+        }
         tracing::debug!(claim = %claim.id(), stage = "encode_direct", "persist stage start");
         let encode_started = std::time::Instant::now();
         let encoded = self
@@ -499,7 +930,7 @@ impl PersistenceWorker {
     /// failed (its link dropped unfired), when the staging capability or the
     /// write recipe is unavailable, when the sorted candidate cannot be charged, when the lane returns the wrong result, or when the runs
     /// or their record cannot be made durable.
-    async fn stage_member(
+    pub(super) async fn stage_member(
         &self,
         generation: &Arc<ImmutableGeneration>,
         binding: &TenantTableBinding,
@@ -536,6 +967,7 @@ impl PersistenceWorker {
         {
             ScribePersistenceCpuResult::MemberStaged(staged) => *staged,
             ScribePersistenceCpuResult::ClaimAssembled(_)
+            | ScribePersistenceCpuResult::DirectClaimPrepared(_)
             | ScribePersistenceCpuResult::DirectEncoded(_)
             | ScribePersistenceCpuResult::ReplayRestored(_) => {
                 return Err(ScribeError::Internal {
@@ -555,6 +987,15 @@ impl PersistenceWorker {
                 detail: "the previous generation of this seal key failed to stage".to_owned(),
             })?;
             record_persist_stage("predecessor_wait", wait_started);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .faults
+            .take_stage_register(&generation.seal_key.table.name)
+        {
+            return Err(ScribeError::Internal {
+                detail: "test stage registration failure after member encode".to_owned(),
+            });
         }
         let register_started = std::time::Instant::now();
         staging.register_member(staged).await?;
@@ -583,10 +1024,13 @@ impl PersistenceWorker {
     /// durable, so the next tick retries it rather than losing rows.
     pub(super) async fn publish_due_claims(&self) -> Result<usize, ScribeError> {
         let staging = self.staging()?;
-        self.publish_claims(&staging, ClaimSlotWait::Yield, || {
-            staging.take_claim(chrono::Utc::now())
-        })
-        .await
+        let published = self
+            .publish_claims(&staging, ClaimSlotWait::Yield, || {
+                staging.take_claim(chrono::Utc::now())
+            })
+            .await?;
+        staging.flush_pending_direct_usage().await?;
+        Ok(published)
     }
 
     /// Publishes every retryable claim and every claim `next` hands out, up to
@@ -626,7 +1070,7 @@ impl PersistenceWorker {
     /// Dropping the future drops every in-flight publication and releases its
     /// drive; each converges on retry like a single interrupted claim, and the
     /// WAL stays authoritative for its rows.
-    async fn publish_claims(
+    pub(super) async fn publish_claims(
         &self,
         staging: &Arc<ScribeStagingRuntime>,
         slots: ClaimSlotWait,
@@ -646,25 +1090,34 @@ impl PersistenceWorker {
         let mut in_flight = futures_util::stream::FuturesUnordered::new();
         let mut published = 0_usize;
         let mut failure = None;
+        let mut retried_once = false;
+        let mut take_failed = false;
         loop {
             // Registered before any claim is asked for, so a drive that ends
             // while this pass runs still wakes a waiting publisher.
             let mut released = std::pin::pin!(staging.claim_released());
             let mut exhausted = None;
-            if failure.is_none() {
+            if !retried_once {
+                retried_once = true;
                 match staging.retryable_claims() {
                     Ok(claims) => {
                         in_flight.extend(claims.into_iter().map(|claim| drive(claim, true)));
                     }
-                    Err(error) => failure = Some(error),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        take_failed = true;
+                    }
                 }
             }
-            while failure.is_none() && exhausted.is_none() && in_flight.len() < self.claim_budget {
+            while !take_failed && exhausted.is_none() && in_flight.len() < self.claim_budget {
                 match next() {
                     Ok(Some(claim)) => in_flight.push(drive(claim, false)),
                     Ok(None) => break,
                     Err(ClaimTakeError::BudgetExhausted { budget }) => exhausted = Some(budget),
-                    Err(ClaimTakeError::Failed(error)) => failure = Some(error),
+                    Err(ClaimTakeError::Failed(error)) => {
+                        failure.get_or_insert(error);
+                        take_failed = true;
+                    }
                 }
             }
             if in_flight.is_empty() {
@@ -733,16 +1186,19 @@ impl PersistenceWorker {
         // to the claim budget.
         let mut keys = staging.ready_keys()?.into_iter();
         let mut key = keys.next();
-        self.publish_claims(&staging, ClaimSlotWait::Await, || {
-            while let Some(current) = &key {
-                if let Some(claim) = staging.take_residue(current, cause)? {
-                    return Ok(Some(claim));
+        let published = self
+            .publish_claims(&staging, ClaimSlotWait::Await, || {
+                while let Some(current) = &key {
+                    if let Some(claim) = staging.take_residue(current, cause)? {
+                        return Ok(Some(claim));
+                    }
+                    key = keys.next();
                 }
-                key = keys.next();
-            }
-            Ok(None)
-        })
-        .await
+                Ok(None)
+            })
+            .await?;
+        staging.flush_pending_direct_usage().await?;
+        Ok(published)
     }
 
     /// Publishes only the residue of the assembly keys owning one partition.
@@ -833,7 +1289,7 @@ impl PersistenceWorker {
     /// records, when a merged batch or upload part buffers cannot be charged to
     /// the shared root, when an object upload fails, when the lane returns the
     /// wrong result, or when the fenced publication is refused or uncertain.
-    async fn publish_claim(
+    pub(super) async fn publish_claim(
         &self,
         staging: &Arc<ScribeStagingRuntime>,
         claim: &DrivenClaim,
@@ -881,7 +1337,7 @@ impl PersistenceWorker {
     /// Returns [`ScribeError::Internal`] when a test fault seam is armed, when
     /// the persistence lane rejects the assembly, or when the lane returns a
     /// result that does not belong to claim assembly.
-    async fn assemble_claim_output(
+    pub(super) async fn assemble_claim_output(
         &self,
         staging: &Arc<ScribeStagingRuntime>,
         claim: &StagingClaim,
@@ -916,6 +1372,7 @@ impl PersistenceWorker {
         {
             ScribePersistenceCpuResult::ClaimAssembled(assembled) => *assembled,
             ScribePersistenceCpuResult::MemberStaged(_)
+            | ScribePersistenceCpuResult::DirectClaimPrepared(_)
             | ScribePersistenceCpuResult::DirectEncoded(_)
             | ScribePersistenceCpuResult::ReplayRestored(_) => {
                 return Err(ScribeError::Internal {
@@ -934,7 +1391,7 @@ impl PersistenceWorker {
     /// Returns [`ScribeError::Internal`] when the pod was provisioned without a
     /// staging volume or without the operator capability publication requires.
     /// Refusing is the conservative outcome: the WAL stays authoritative.
-    fn staging(&self) -> Result<Arc<ScribeStagingRuntime>, ScribeError> {
+    pub(super) fn staging(&self) -> Result<Arc<ScribeStagingRuntime>, ScribeError> {
         self.staging.clone().ok_or_else(|| ScribeError::Internal {
             detail: "Scribe staging requires a staging volume and the operator capability"
                 .to_owned(),
@@ -942,7 +1399,7 @@ impl PersistenceWorker {
     }
 
     /// Publishes the best-effort local wake-up after the durable SQL commit.
-    fn publish_staging_hint(&self, key: &crate::scribe::assembly::ScribeAssemblyKey) {
+    pub(super) fn publish_staging_hint(&self, key: &crate::scribe::assembly::ScribeAssemblyKey) {
         let Some(publisher) = &self.staging_file_publisher else {
             return;
         };
@@ -951,5 +1408,29 @@ impl PersistenceWorker {
         };
         let event = crate::maintenance::StagingFileCommitted::new(binding, key.partition().time());
         let _ = publisher.try_publish(event);
+    }
+}
+
+/// Terminalizes one automatic visibility span from persistence and shard outcomes.
+///
+/// This narrow deterministic join keeps the production worker's outcome mapping
+/// directly testable without reproducing persistence or shard state machines.
+/// Success requires both durable persistence, mailbox delivery, and a successful
+/// shard acknowledgment. A dropped acknowledgment is cancellation because the
+/// shard outcome is unknown.
+pub(super) async fn finish_visibility_publication(
+    mut visibility: VisibilityPublishGuard,
+    publication_succeeded: bool,
+    completion_delivered: bool,
+    visibility_result: oneshot::Receiver<Result<(), String>>,
+) {
+    if !publication_succeeded || !completion_delivered {
+        visibility.fail();
+        return;
+    }
+    match visibility_result.await {
+        Ok(Ok(())) => visibility.succeed(),
+        Ok(Err(_)) => visibility.fail(),
+        Err(_) => visibility.cancel(),
     }
 }

@@ -23,17 +23,102 @@ use wyrd_client::saved_login::{SavedLogin, SavedLogins, canonical_origin};
 use wyrd_spec::auth::{SecretBearer, TokenResponse};
 use wyrd_spec::ids::TenantSlug;
 
-/// Host the human journeys reach the server at, sent as `X-Forwarded-Host`
-/// as a proxy in front of it would; the server derives every sign-in
-/// callback from it.
+/// Host of the deployment the human journeys sign in to.
 pub const HUMAN_PUBLIC_HOST: &str = "test-tenant-1.wyrd.test";
 
 /// Origin of [`HUMAN_PUBLIC_HOST`]; the Keycloak fixture clients register
-/// `{origin}/auth/callback`.
+/// `{origin}/auth/callback`, so a human journey's server runs with this
+/// `WYRD_PUBLIC_URL`.
 pub const HUMAN_PUBLIC_ORIGIN: &str = "http://test-tenant-1.wyrd.test";
 
 /// Route key of the harness's fixture tenant.
 pub const FIXTURE_TENANT_SLUG: &str = "test-tenant-1";
+
+/// Extract the exact `wyrd_session_<tenant>=<value>` cookie pair from `headers`.
+///
+/// Matches the requested tenant's cookie name strictly rather than accepting any
+/// `wyrd_session_*` cookie.
+#[must_use]
+pub fn tenant_session_cookie(headers: &axum::http::HeaderMap, tenant: &str) -> Option<String> {
+    let expected = format!("wyrd_session_{tenant}=");
+    headers
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|value| {
+            value
+                .split(';')
+                .next()
+                .map(str::trim)
+                .filter(|pair| pair.starts_with(&expected) && pair.len() > expected.len())
+        })
+        .map(str::to_owned)
+}
+
+/// Send `POST /auth/browser/password/login` with an explicit `Origin` header.
+///
+/// # Errors
+/// Returns [`reqwest::Error`] when the HTTP request fails to send.
+pub async fn post_password_login(
+    client: &reqwest::Client,
+    server_base: &str,
+    origin: &str,
+    tenant: &str,
+    username: &str,
+    password: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let base = server_base.trim_end_matches('/');
+    client
+        .post(format!("{base}/auth/browser/password/login"))
+        .header(reqwest::header::ORIGIN, origin)
+        .json(&json!({
+            "tenant": tenant,
+            "username": username,
+            "password": password,
+        }))
+        .send()
+        .await
+}
+
+/// Sign in via `oneshot` `POST /auth/browser/password/login` and return the
+/// exact `wyrd_session_<tenant>=<value>` cookie pair.
+///
+/// # Errors
+/// Returns [`crate::WyrdTestServerError::Auth`] when login is refused or sets
+/// no session cookie for `tenant`.
+pub async fn oneshot_password_cookie(
+    server: &crate::WyrdTestServer,
+    origin: &str,
+    tenant: &str,
+    username: &str,
+    password: &str,
+) -> Result<String, crate::WyrdTestServerError> {
+    let body = json!({
+        "tenant": tenant,
+        "username": username,
+        "password": password,
+    })
+    .to_string();
+    let request = axum::http::Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/auth/browser/password/login")
+        .header(axum::http::header::ORIGIN, origin)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body))
+        .map_err(|error| crate::WyrdTestServerError::Auth(error.to_string()))?;
+    let response = server.oneshot(request).await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(crate::WyrdTestServerError::Auth(format!(
+            "password login for {username} answered {status}"
+        )));
+    }
+    tenant_session_cookie(response.headers(), tenant).ok_or_else(|| {
+        crate::WyrdTestServerError::Auth(format!(
+            "password login for {username} set no session cookie for {tenant}"
+        ))
+    })
+}
 
 /// The Keycloak issuer the identity lane serves, overridable through
 /// `WYRD_KEYCLOAK_ISSUER`.
@@ -43,41 +128,62 @@ pub fn keycloak_issuer() -> String {
         .unwrap_or_else(|_| "http://localhost:8180/realms/wyrd-test".to_owned())
 }
 
-/// Headers that make a request reach the server at [`HUMAN_PUBLIC_HOST`].
-fn forwarded_host() -> reqwest::header::HeaderMap {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        "x-forwarded-host",
-        reqwest::header::HeaderValue::from_static(HUMAN_PUBLIC_HOST),
-    );
-    headers
+/// The route key of the tenant `token` belongs to, as the server at `server`
+/// answers it.
+///
+/// # Panics
+/// Panics when the server refuses the token or answers no route key.
+pub(crate) async fn token_tenant(http: &reqwest::Client, server: &str, token: &str) -> String {
+    let route: Value = http
+        .get(format!("{server}/auth/tenant"))
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("server answers")
+        .json()
+        .await
+        .expect("tenant route is JSON");
+    route["tenant"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the token names its tenant: {route}"))
+        .to_owned()
 }
 
 /// Served human-login steps against one bound server.
 pub struct HumanSso {
     /// The server's bound base URL.
     server: String,
+    /// Public browser origin sent on browser-session mutations.
+    public_origin: String,
     /// The server's unauthenticated `/auth` surface.
     exchange: TokenExchange,
-    /// Client for administration calls and the provider callback that
-    /// reaches the server at [`HUMAN_PUBLIC_HOST`].
+    /// Client for administration calls and the provider callback.
     http: reqwest::Client,
 }
 
 impl HumanSso {
-    /// Steps against the bound server at `server`.
+    /// Steps against the bound server at `server`, using
+    /// [`HUMAN_PUBLIC_ORIGIN`] as the browser `Origin`.
     ///
     /// # Panics
     /// Panics when `server` is not a usable base URL.
     #[must_use]
     pub fn new(server: &str) -> Self {
+        Self::with_public_origin(server, HUMAN_PUBLIC_ORIGIN)
+    }
+
+    /// Steps against the bound server at `server`, sending `public_origin` as
+    /// the browser `Origin` on password-login and device-approval mutations.
+    ///
+    /// # Panics
+    /// Panics when `server` is not a usable base URL.
+    #[must_use]
+    pub fn with_public_origin(server: &str, public_origin: impl Into<String>) -> Self {
         Self {
             server: server.trim_end_matches('/').to_owned(),
+            public_origin: public_origin.into(),
             exchange: TokenExchange::new(server, 30_000).expect("token exchange builds"),
-            http: reqwest::Client::builder()
-                .default_headers(forwarded_host())
-                .build()
-                .expect("client builds"),
+            http: reqwest::Client::new(),
         }
     }
 
@@ -92,11 +198,12 @@ impl HumanSso {
     /// Panics when any step fails.
     pub async fn activate_keycloak(&self, admin_key: &str) {
         let token = self.access_token(admin_key).await;
+        let tenant = token_tenant(&self.http, &self.server, &token).await;
         let candidate = self
             .call(
                 &token,
                 reqwest::Method::PUT,
-                "/v1/identity/oidc/candidate",
+                &format!("/v1/tenants/{tenant}/identity/oidc/candidate"),
                 json!({
                     "issuer": keycloak_issuer(),
                     "client_id": "wyrd-human",
@@ -115,7 +222,7 @@ impl HumanSso {
             .call(
                 &token,
                 reqwest::Method::POST,
-                "/v1/identity/oidc/candidate/test",
+                &format!("/v1/tenants/{tenant}/identity/oidc/candidate/test"),
                 json!({ "expected_revision": revision }),
             )
             .await;
@@ -136,7 +243,7 @@ impl HumanSso {
         self.call(
             &token,
             reqwest::Method::POST,
-            "/v1/identity/oidc/candidate/activate",
+            &format!("/v1/tenants/{tenant}/identity/oidc/candidate/activate"),
             json!({ "expected_revision": revision, "recovery_api_key": admin_key }),
         )
         .await;
@@ -203,12 +310,11 @@ impl HumanSso {
     pub async fn approve(&self, tenant: &TenantSlug, user_code: &str) -> Url {
         let page = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .default_headers(forwarded_host())
             .build()
             .expect("client builds");
         let reply = page
             .post(format!("{}/auth/device", self.server))
-            .header(reqwest::header::ORIGIN, HUMAN_PUBLIC_ORIGIN)
+            .header(reqwest::header::ORIGIN, &self.public_origin)
             .form(&[
                 ("tenant", tenant.as_str()),
                 ("user_code", user_code),
@@ -253,7 +359,7 @@ impl HumanSso {
         let (browser, cookie) = self.password_session(&tenant, username, password).await;
         let approved = browser
             .post(format!("{}/auth/device", self.server))
-            .header(reqwest::header::ORIGIN, HUMAN_PUBLIC_ORIGIN)
+            .header(reqwest::header::ORIGIN, &self.public_origin)
             .header(reqwest::header::COOKIE, cookie)
             .form(&[
                 ("tenant", tenant.as_str()),
@@ -290,38 +396,25 @@ impl HumanSso {
     ) -> (reqwest::Client, String) {
         let browser = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .default_headers(forwarded_host())
             .build()
             .expect("client builds");
-        let login = browser
-            .post(format!("{}/auth/browser/password/login", self.server))
-            .header(reqwest::header::ORIGIN, HUMAN_PUBLIC_ORIGIN)
-            .json(&serde_json::json!({
-                "tenant": tenant.as_str(),
-                "username": username,
-                "password": password,
-            }))
-            .send()
-            .await
-            .expect("password login answers");
+        let login = post_password_login(
+            &browser,
+            &self.server,
+            &self.public_origin,
+            tenant.as_str(),
+            username,
+            password,
+        )
+        .await
+        .expect("password login answers");
         assert!(
             login.status().is_success(),
             "password login answered {}",
             login.status()
         );
-        let cookie = login
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .find_map(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .filter(|pair| pair.starts_with("wyrd_session_"))
-            })
-            .expect("password login sets a session cookie")
-            .to_owned();
+        let cookie = tenant_session_cookie(login.headers(), tenant.as_str())
+            .expect("password login sets a session cookie");
         (browser, cookie)
     }
 
@@ -342,7 +435,7 @@ impl HumanSso {
         let (browser, cookie) = self.password_session(&tenant, username, current).await;
         let changed = browser
             .post(format!("{}/auth/browser/password/change", self.server))
-            .header(reqwest::header::ORIGIN, HUMAN_PUBLIC_ORIGIN)
+            .header(reqwest::header::ORIGIN, &self.public_origin)
             .header(reqwest::header::COOKIE, cookie)
             .json(&serde_json::json!({
                 "tenant": tenant.as_str(),

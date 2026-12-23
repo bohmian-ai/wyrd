@@ -7,8 +7,10 @@ use secrecy::{ExposeSecret, SecretString};
 use wyrd_client::config::ClientConfig;
 use wyrd_client::transport::HttpConfig;
 use wyrd_client::{Platform, WyrdClient};
-use wyrd_server::components::platform::provisioning::LocalAdmin;
-use wyrd_spec::auth::{CreateTenantRequest, SecretBearer, TenantHumanAdmin};
+use wyrd_server_platform::platform::provisioning::LocalAdmin;
+use wyrd_spec::auth::{
+    CreateTenantRequest, RegisterPlatformAdminRequest, SecretBearer, TenantHumanAdmin,
+};
 use wyrd_sql::OperatorPool;
 use wyrd_sql::queries::platform::tenants::list_tenants;
 use zeroize::Zeroize as _;
@@ -18,8 +20,8 @@ use wyrd_server::app::{BootExit, run};
 use wyrd_server::boot::init::{
     InitError, initialize_platform_root, issue_platform_root_credential,
 };
-use wyrd_server::config::ServeMode;
-use wyrd_server::verification::hosted::worker;
+use wyrd_server_foundation::ServeMode;
+use wyrd_server_verification::hosted::worker;
 use wyrd_sql::dsn::ResolvedDsns;
 use wyrd_sql::pool::build_pool;
 use wyrd_sql::{MIGRATION_LEASE_WAIT, PoolConfig, SqlError, WyrdPostgres};
@@ -327,6 +329,12 @@ enum Command {
     /// Idempotent. Rerunning after the tenant is active changes nothing and
     /// discloses nothing. Each credential is printed exactly once.
     Setup(SetupArgs),
+    /// Verify in-process that compiled SPA assets are embedded and servable.
+    ///
+    /// Exercises `SpaAssets::embedded().router()` locally without starting
+    /// Postgres, storage, or any network listener. Used by installer staging,
+    /// release bundle verification, and image checks.
+    CheckSpa,
 }
 
 /// Inputs to [`Command::Setup`].
@@ -419,6 +427,7 @@ where
         Some(Command::RecoverRoot) => recover_root().await,
         Some(Command::Migrate) => migrate().await,
         Some(Command::Setup(args)) => setup(args).await,
+        Some(Command::CheckSpa) => check_spa().await,
     }
 }
 
@@ -472,6 +481,20 @@ fn stable_code(err: &(dyn std::error::Error + Send + Sync + 'static)) -> Option<
         ServerBootError::Sql(sql) => Some(sql.code()),
         _ => None,
     }
+}
+
+/// Verify in-process that this binary embeds a servable Vite SPA bundle.
+///
+/// # Errors
+/// Returns [`BootExit::Other`] when the binary was built without embedded SPA
+/// assets or when the embedded shell / referenced script fails verification.
+async fn check_spa() -> Result<(), BootExit> {
+    wyrd_server::http::spa::SpaAssets::embedded()
+        .verify_embedded()
+        .await
+        .map_err(|reason| BootExit::Other(Box::new(std::io::Error::other(reason))))?;
+    println!("Embedded SPA assets verified.");
+    Ok(())
 }
 
 /// Establish the deployment's administrative root and print its credential.
@@ -590,7 +613,10 @@ const PLATFORM_CREDENTIAL_ENV: &str = "WYRD_PLATFORM_CREDENTIAL";
 /// The tenant's named human administrator is read and validated before the
 /// root or the tenant is touched, so refused input claims nothing. Its
 /// password comes from stdin or a hidden prompt and is never printed; a
-/// resumed setup keeps the administrator an interrupted one created.
+/// resumed setup keeps the administrator an interrupted one created. When no
+/// human platform administrator exists yet, setup also registers a separate
+/// platform `user` principal with the same username and password so the
+/// operator can sign in to `/platform` immediately without manual API setup.
 ///
 /// # Errors
 /// Returns [`BootExit::Config`] when the DSNs are missing, the slug is not a
@@ -605,7 +631,7 @@ async fn setup(args: SetupArgs) -> Result<(), BootExit> {
         .parse()
         .map_err(|e| BootExit::Config(Box::new(e)))?;
     let pool = operator_pool().await?;
-    let existing = list_tenants(&pool)
+    let existing = list_tenants(&pool, None, None)
         .await
         .map_err(|e| BootExit::Other(Box::new(e)))?
         .into_iter()
@@ -640,9 +666,16 @@ async fn setup(args: SetupArgs) -> Result<(), BootExit> {
         ..ClientConfig::default()
     })
     .map_err(|e| BootExit::Other(Box::new(e)))?;
-    let created = Platform::connect_with(&client)
+    let platform = Platform::connect_with(&client)
         .await
-        .map_err(|e| BootExit::Other(Box::new(e)))?
+        .map_err(|e| BootExit::Other(Box::new(e)))?;
+    ensure_platform_human_admin(
+        &platform,
+        &human_admin.username.trim().to_ascii_lowercase(),
+        &human_admin.password,
+    )
+    .await?;
+    let created = platform
         .create_tenant(&CreateTenantRequest {
             slug,
             display_name: args.display_name.unwrap_or_else(|| args.tenant.clone()),
@@ -659,6 +692,44 @@ async fn setup(args: SetupArgs) -> Result<(), BootExit> {
         println!("admin_username: {}", human.username);
         println!("login_url: {}", human.login_url);
     }
+    Ok(())
+}
+
+/// Register the initial human platform administrator when none exists yet.
+///
+/// Keeps setup idempotent across interrupted runs: once any platform `user`
+/// principal exists, its identity and password are left untouched.
+///
+/// # Errors
+/// Returns [`BootExit::Other`] when listing, registering, or setting the
+/// password for the platform administrator fails.
+async fn ensure_platform_human_admin(
+    platform: &Platform,
+    username: &str,
+    password: &SecretBearer,
+) -> Result<(), BootExit> {
+    let existing = platform
+        .list_admins()
+        .await
+        .map_err(|e| BootExit::Other(Box::new(e)))?;
+    if existing
+        .principals
+        .iter()
+        .any(|principal| principal.principal_kind == "user")
+    {
+        return Ok(());
+    }
+    let registered = platform
+        .register_admin(&RegisterPlatformAdminRequest {
+            name: username.to_owned(),
+            match_claim: None,
+        })
+        .await
+        .map_err(|e| BootExit::Other(Box::new(e)))?;
+    platform
+        .set_admin_password(&registered.principal_id, password.clone())
+        .await
+        .map_err(|e| BootExit::Other(Box::new(e)))?;
     Ok(())
 }
 

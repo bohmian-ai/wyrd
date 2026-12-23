@@ -1,0 +1,62 @@
+.paper{--height:36px;overflow:auto;scroll-padding-top:35px;scrollbar-gutter:stable;min-height:0}
+.paper table{width:100%;table-layout:fixed;border-collapse:separate;border-spacing:0;text-align:left}
+.paper thead{position:sticky;top:0;z-index:1;background:var(--sub)}
+.paper th,.paper td{padding:0 12px;white-space:nowrap;position:relative;font-weight:400}
+.paper th{height:34px;border-block:1px solid var(--edge);background:var(--sub);color:var(--muted);font-size:13px;font-weight:500}
+.paper th:first-child,.paper td:first-child{padding-left:21px}
+.paper th:last-child,.paper td:last-child{padding-right:18px}
+.paper th button{font-weight:500;gap:5px;font-size:13px;height:26px;max-width:100%;overflow:hidden}
+.paper th .sorted{color:var(--accent);font-weight:600}
+.paper th .grip{position:absolute;right:-4px;top:0;bottom:0;width:10px;cursor:col-resize;touch-action:none;z-index:2}
+.grip:after{content:'';position:absolute;top:9px;bottom:9px;left:4px;width:1px;background:color-mix(in srgb,var(--muted) 23%,transparent)}
+.grip:hover:after,.grip:focus:after,.grip:active:after{top:0;bottom:0;background:var(--accent);width:2px}
+.paper td{height:var(--height);border-bottom:1px solid color-mix(in srgb,var(--edge) 78%,var(--bg));font-size:14px}
+.paper td>div,.paper th{overflow:hidden;text-overflow:ellipsis}
+.paper th{overflow:visible}.paper tbody tr{cursor:pointer;scroll-margin-top:1px}
+.paper td a{text-decoration:none;color:var(--fg);font-weight:500}
+.paper td a:hover{text-decoration:underline;text-underline-offset:3px;color:var(--accent)}
+.paper td a:focus-visible{outline:0;text-decoration:underline;text-underline-offset:2px}
+.paper small,.paper code,.paper .vers,.paper .digits,.paper .state{font-size:13px}
+.paper .vers{color:var(--muted);margin-left:6px;letter-spacing:-.02em;font-size:12px}
+.paper code{color:var(--accent);letter-spacing:-.035em}
+.paper small{font-size:12px;line-height:17px;overflow:hidden;text-overflow:ellipsis}
+.paper small code{color:var(--muted);font-size:12px}
+.paper .state{color:var(--muted);display:flex;align-items:center;gap:5px}
+.paper .col-duration{text-align:right;padding-right:18px}
+.paper .col-time .digits{font:13px var(--font-mono);letter-spacing:-.03em;color:var(--muted)}
+.outcome{font-size:13px;display:inline-flex;align-items:center;gap:7px;vertical-align:middle;font-weight:500}
+.style-b .problem td:first-child{box-shadow:inset 3px 0 var(--failure)}
+.problem .outcome{font-weight:600}
+.paper tbody tr.match,.paper tbody tr:hover{background:color-mix(in srgb,var(--soft) 58%,var(--bg))}
+.paper tbody tr:focus-within,.paper tbody tr.selected{background:var(--soft)}
+.paper tbody tr.selected td:first-child{box-shadow:inset 3px 0 var(--accent)}
+.paper tbody tr:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.line.group{gap:7px;height:43px;padding:0 17px 0 22px}
+.line.group strong{font-size:14px;font-weight:600}.total,.rangeText,.line.group .mini{color:var(--muted);font-weight:400}
+.line.group button{padding:4px 6px}.line.group button:disabled{opacity:.35;cursor:default;background:none}
+.rangeText{padding-inline:6px}.vline{height:17px;width:1px;background:var(--edge);margin-inline:4px}
+#colDialog{position:fixed;inset:auto;margin:0;padding:8px;min-width:220px;max-height:calc(100dvh - 12px);font-size:14px}
+#colDialog::backdrop{background:transparent}
+#colDialog label,.menuTitle{padding:6px 10px;display:flex;gap:10px;align-items:center;cursor:pointer;min-height:32px}
+#colDialog label:hover{background:var(--sub);border-radius:5px}#colDialog input{width:15px;height:15px;accent-color:var(--accent)}
+#colDialog .link{border-top:1px solid var(--edge);border-radius:0;color:var(--accent);margin-top:5px}
+.sampleDetail{padding:35px;max-width:800px}.sampleDetail dl{display:grid;grid-template-columns:135px 1fr;margin-block:25px}.sampleDetail dt,.sampleDetail dd{padding:12px 0;margin:0;border-bottom:1px solid var(--edge)}.sampleDetail dt{color:var(--muted)}.sampleDetail .vers{margin-left:6px}
+@media(max-width:1320px){.paper th,.paper td{padding-inline:8px}.paper th:first-child,.paper td:first-child{padding-left:15px}.paper td:last-child,.paper th:last-child{padding-right:10px}.paper .vers{margin-left:4px}}
+@media(max-width:850px){.line.group{gap:1px;padding-inline:8px;flex-wrap:nowrap}.group .grow,.group .rangeText{display:block}.group .total,.group .vline,.group #showCols svg{display:none}.line.group .mini{padding:4px}.line.group strong{font-size:13px}.line.group .rangeText{font-size:12px}.paper{min-height:135px}.paper .col-verdict,.paper .col-verifier{background:inherit}.paper td:first-child,.paper th:first-child{padding-left:12px}.sampleDetail{padding:14px}}
+
+.paper th:last-child .grip{right:0}
+#colDialog label{justify-content:flex-start;text-align:left}
+#colDialog input{flex:0 0 15px;margin:0 2px 0 0}
+.paper td>div{display:block}
+.paper th button:focus-visible,.grip:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+@media(max-width:650px){
+.paper table{min-width:100%!important}.paper col{width:auto!important}
+.paper :is(col,td,th):is(.run,.duration,.status,.execution,.col-run,.col-duration,.col-status,.col-execution){display:none}
+.paper :is(col,td,th):is(.card,.col-card){display:none}
+.paper col.verdict{width:29%!important}.paper col.time{width:25%!important}
+.paper .vers{display:block;font-size:11px;margin:0}.paper td,.paper th{padding-inline:5px}
+.paper td .outcome{font-size:12px;gap:4px}.paper .outcome svg{width:13px}
+.paper td a{font-size:13px}.paper .col-time .digits{font-size:12px}
+.paper .col-time button{font-size:0;gap:2px}.paper .col-time button:before{content:'Time';font-size:12px}
+.paper.style-b{--height:42px}.paper .grip,#showCols{display:none}
+}

@@ -248,22 +248,6 @@ pub struct DiscoveryPage {
     pub next_cursor: Option<String>,
 }
 
-/// Body of `POST /auth/browser/api-key`: recover tenant access with an API
-/// key.
-///
-/// The key itself establishes its tenant; `tenant` must name that same
-/// tenant or the request is refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(deny_unknown_fields)]
-pub struct BrowserApiKeyRequest {
-    /// The tenant's route key the recovery page was opened for.
-    pub tenant: TenantSlug,
-    /// The recovery API key; verified, never stored.
-    #[schemars(with = "String")]
-    pub api_key: SecretBearer,
-}
-
 /// Body of `POST /auth/browser/password/signup`: enroll a local User with a
 /// one-time invitation code.
 ///
@@ -420,4 +404,42 @@ pub struct BrowserSessionView {
 pub struct BrowserSessionsResponse {
     /// The live sessions, in the order their cookies were presented.
     pub sessions: Vec<BrowserSessionView>,
+}
+
+/// Return whether `raw` is a bare `http` or `https` origin URL
+/// (`scheme://host[:port]` with no userinfo, path, query, or fragment).
+///
+/// A normalized root path (`/`) is accepted because WHATWG URL parsing assigns
+/// `/` to bare origins. Callers own any stricter transport policy (such as
+/// requiring `https`) and caller-facing error formatting.
+#[must_use]
+pub fn is_bare_http_origin(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|host| !host.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_bare_http_origin;
+
+    #[test]
+    fn bare_http_origin_accepts_origins_and_rejects_extras() {
+        assert!(is_bare_http_origin("https://wyrd.example.com"));
+        assert!(is_bare_http_origin("https://wyrd.example.com:8443/"));
+        assert!(is_bare_http_origin("http://localhost:8080"));
+        assert!(!is_bare_http_origin("not-a-url"));
+        assert!(!is_bare_http_origin("ftp://wyrd.example.com"));
+        assert!(!is_bare_http_origin("https://user:pass@wyrd.example.com"));
+        assert!(!is_bare_http_origin("https://wyrd.example.com/subpath"));
+        assert!(!is_bare_http_origin("https://wyrd.example.com?a=1"));
+        assert!(!is_bare_http_origin("https://wyrd.example.com#frag"));
+    }
 }

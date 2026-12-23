@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Task Review"
-  short_description: "Verify Wyrd requirements, scenarios, and evidence"
-  default_prompt: "Use $wyrd-task-review to independently verify this candidate's assigned requirements, scenario coverage, implementation, and evidence, returning validated findings and any bounded remediation task."
+  short_description: "Review a Wyrd slice or validate a bounded repair"
+  default_prompt: "Use $wyrd-task-review to check readiness or independently review the candidate, preserving valid evidence and enforcing the two-repair limit."

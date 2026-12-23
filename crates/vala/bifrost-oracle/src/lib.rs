@@ -21,7 +21,7 @@ use bifrost_storage::otlp_contract;
 pub(crate) use bifrost_storage::profile;
 pub use bifrost_storage::{
     catalog, cluster, contracts, limits, maintenance, namespaces, parquet, resources, scan_sizing,
-    schema, storage, stream_identity, tables, vortex,
+    schema, storage, stream_identity, tables, usage, vortex,
 };
 
 /// Exact-partition fixtures shared by unit, integration, and harness tests;

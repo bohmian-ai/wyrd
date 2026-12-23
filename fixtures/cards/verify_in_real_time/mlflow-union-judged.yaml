@@ -1,0 +1,18 @@
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: mlflow-union-judged
+  version: 1.0.0
+spec:
+  description: A judge Agent that selects one exact mlflow MCP server version through several narrowed sources decides whether the answer agrees.
+  inputs:
+    answer: {type: json}
+  requirements:
+    - id: agrees
+      statement: The answer agrees with the customer
+      check:
+        kind: agent
+        agent: ./mlflow-union-agent.yaml
+        inputs:
+          claim: requirement.statement
+          answer: inputs.answer

@@ -15,6 +15,7 @@ mod field_resolver;
 mod get;
 mod lifecycle;
 mod list;
+mod lookup;
 
 pub mod relationships;
 mod repository;
@@ -35,7 +36,7 @@ pub use delete::{
 };
 pub use get::{
     card_scopes, fetch_card_row, find_card_by_ref, get_card_by_ref, get_card_by_uid,
-    get_card_for_reconciliation,
+    get_card_for_reconciliation, get_cards_by_uids,
 };
 pub use lifecycle::{
     CardManifestCompletionRow, CardReconcileClaim, MAX_RECONCILE_ATTEMPTS, RECONCILE_KIND_BLOB,
@@ -47,12 +48,14 @@ pub use lifecycle::{
     schedule_card_reconciliation,
 };
 pub use list::{
-    CardQuery, ListCursor, ListPage, MAX_LIST_LIMIT, check_uid_exists, find_card_by_spec_hash,
-    query_cards,
+    CardInventory, CardQuery, ListCursor, ListOrder, ListPage, ListPosition, MAX_LIST_LIMIT,
+    card_inventory, check_uid_exists, find_card_by_spec_hash, query_cards,
 };
-pub use relationships::{
-    inbound_relationships, persist_outbound_relationships, recheck_active_card_refs,
+pub use lookup::{
+    CardLookupRow, InboundSource, RelatedQuery, RepositoryListPage, RepositoryListQuery,
+    RepositoryListRow, list_repositories, lookup_cards, related_cards,
 };
+pub use relationships::{persist_outbound_relationships, recheck_active_card_refs};
 pub use repository::{
     RepositorySelection, SelectedRepository, hold_pending_member, lock_card_repository_selections,
     record_repository_selection, repository_family_identity, repository_family_name,

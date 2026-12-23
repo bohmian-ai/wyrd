@@ -5,7 +5,7 @@
 //! ingest service, and reads them back with terminal-safe SQL. It owns:
 //!
 //! - [`Bifrost`] — the client. A [`TableConfig`] binds the write target; reads
-//!   are unbound because `POST /v1/query` accepts SQL over any authorized
+//!   are unbound because `POST /v1/tenants/{tenantKey}/query` accepts SQL over any authorized
 //!   table. [`blocking::Bifrost`] is the same client for callers with no
 //!   runtime.
 //! - [`TableConfig`] — one table's identity, declared user columns, and
@@ -51,7 +51,7 @@ pub use bulk::BulkLoadOptions;
 pub use facade::{Bifrost, BifrostOptions, QueryResult};
 /// Binding plumbing: the explicit-option client door and the shared register
 /// outcome spelling the Python and TypeScript bindings project.
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 pub use facade::{client_from_options, register_outcome_name};
 /// Raw ingest transport, exposed only to test harnesses that must submit exact
 /// sealed batches (replay and deduplication journeys) without the facade.
@@ -62,11 +62,11 @@ pub use query::{
     BifrostClientError, CollectedQueryLimits, CollectedQueryResult, QueryResultStream,
 };
 /// The producer-pool scope key, nameable only by internal consumers.
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 pub use scope::ClientScope;
 pub use scope::SinkKind;
 /// The owned-batch ingest seam, nameable only by internal test harnesses.
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 pub use sink::{BifrostIngestSink, IngestTransport};
 pub use table::{Correlation, ResolvedTable, TableConfig, WriterTable};
 /// The bounded producer-queue configuration a Bifrost writer is connected with.
@@ -76,6 +76,11 @@ pub use wyrd_spec::vala::api::BulkLoadReceipt;
 /// The physical compaction type a [`TableConfig`] declares, re-exported so SDK
 /// users name it through this public Bifrost surface.
 pub use wyrd_spec::vala::api::CompactionTypeWire;
+/// One page of the table listing [`Bifrost::list_table_page`] reads.
+pub use wyrd_spec::vala::api::ListTablesQuery;
+/// The physical layout a [`TableConfig`] declares, re-exported so SDK users
+/// name it through this public Bifrost surface.
+pub use wyrd_spec::vala::api::PhysicalLayoutWire;
 /// One typed positional bind value for [`Bifrost::sql`] and its siblings.
 pub use wyrd_spec::vala::api::QueryParam;
 
@@ -109,10 +114,10 @@ mod sdk {
     use wyrd_spec::vala::ids::TableVersion;
 
     use crate::bifrost::handle::WriterPool;
+    use crate::bifrost::scope::ClientScope;
+    use crate::bifrost::sink::{BifrostIngestSink, IngestTransport};
     use crate::bifrost::table::WriterTable;
-    use crate::bifrost::{
-        Bifrost, BifrostIngestSink, ClientScope, Correlation, IngestTransport, TableConfig,
-    };
+    use crate::bifrost::{Bifrost, Correlation, TableConfig};
 
     fn config_with_key(url: &str, key: &str) -> ClientConfig {
         ClientConfig {
@@ -121,6 +126,7 @@ mod sdk {
                 ..HttpConfig::default()
             },
             credential: Some(key.to_owned().into()),
+            tenant: Some("acme".to_owned()),
             ..ClientConfig::default()
         }
     }
@@ -787,7 +793,7 @@ mod sdk {
             ("inflight", "22".repeat(16), "bb".repeat(32)),
         ] {
             Mock::given(method("POST"))
-                .and(path("/v1/bifrost/tables"))
+                .and(path("/v1/tenants/acme/bifrost/tables"))
                 .and(body_partial_json(serde_json::json!({ "name": name })))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "outcome": "Created",

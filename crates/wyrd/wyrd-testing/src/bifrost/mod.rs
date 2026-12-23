@@ -4,11 +4,12 @@
 pub mod canonical_signals;
 pub mod cluster;
 pub mod forge_harness;
-pub mod object_reads;
 /// One in-memory certificate authority minting dual-EKU Bifrost peer leaves.
 pub mod peer_ca;
+pub use wyrd_dev_fixtures::object_reads;
 pub mod query_fixture;
 pub mod revisions;
+pub mod scribe_helpers;
 pub mod scribe_workload;
 pub mod telemetry;
 /// The two Bifrost write doors tests are allowed to use.

@@ -1,0 +1,9 @@
+# A Service whose one Verifier judges Artifact files its Agent opens; see opened-desk-check.yaml.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: opened-desk
+  version: 1.0.0
+spec:
+  verified_by:
+    - verifier: ./opened-desk-check.yaml

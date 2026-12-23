@@ -22,7 +22,7 @@ use std::time::Duration;
 use bifrost_oracle::oracle::OraclePreparationPause;
 use bifrost_oracle::oracle::analytical::{AnalyticalExecutePause, AnalyticalPhysicalEvidence};
 use sha2::{Digest as _, Sha256};
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::NodeId;
@@ -1688,6 +1688,8 @@ async fn drive_sql(
                 params: Vec::new(),
                 sql,
                 deadline_ms: Some(STATEMENT_DEADLINE_MS),
+                profile: false,
+                row_limit: None,
             },
         )
         .await?;
@@ -1982,6 +1984,7 @@ fn sql_terminal_rejects_failed_output_after_rows() {
             .problem(),
         )),
         arrow_ipc_eos: Vec::new(),
+        profile: None,
     };
     failed
         .validate()

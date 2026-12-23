@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::DataTenantId;
-use crate::auth::{PrincipalId, SecretBearer};
+use crate::auth::{LoginSettings, PrincipalId, SecretBearer};
 use crate::ids::TenantSlug;
 
 /// Request to provision a new tenant.
@@ -111,6 +111,45 @@ pub struct RecoverTenantAdminRequest {
 pub struct TenantListResponse {
     /// Tenants newest first.
     pub tenants: Vec<ProvisionedTenant>,
+    /// `after` for the next page; `null` when no further tenant exists.
+    #[serde(default)]
+    pub next: Option<DataTenantId>,
+}
+
+/// Query of `GET /platform/tenants`: keyset paging, newest first. Without
+/// `limit` every live tenant is listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct TenantListQuery {
+    /// Page size between 1 and 200; every row when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 200))]
+    #[cfg_attr(feature = "server", param(minimum = 1, maximum = 200))]
+    pub limit: Option<u32>,
+    /// Last tenant `id` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "server", param(value_type = Option<String>))]
+    pub after: Option<DataTenantId>,
+}
+
+/// Response of `GET /platform/overview`: the deployment at a glance, without
+/// any directory rows.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PlatformOverview {
+    /// Live tenants whose status is `active`.
+    pub active_workspaces: u64,
+    /// Shared sign-in providers currently enabled.
+    pub providers_enabled: u64,
+    /// Shared sign-in providers the deployment offers.
+    pub providers_total: u64,
+    /// Whether an application-mail relay is configured.
+    pub mail_relay_configured: bool,
+    /// The deployment login settings.
+    pub login_settings: LoginSettings,
 }
 
 /// Request to move a tenant between `active` and `suspended`.

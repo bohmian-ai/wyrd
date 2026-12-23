@@ -10,6 +10,19 @@ autotests = false
 
 [features]
 default = []
+# Enables the instrumented benchmark server, Bifrost bench-support hooks,
+# capacity harness types, and benchmark-only journey targets (`scribe_bench`,
+# `gateway_bench`). Ordinary integration and SDK testing stay bench-free.
+bench = [
+    "dep:wyrd-capacity",
+    "wyrd-benchmark/bench",
+    "wyrd-dev-fixtures/bench",
+    "wyrd-server/bench",
+]
+# Opt-in cloud-emulator storage journeys (`storage_e2e` in `server_registry`).
+# The underlying `wyrd-server/storage-emulator` feature is already unified in
+# `[dependencies]` so ordinary and emulator journeys share one Bifrost graph.
+storage-emulator = []
 
 # Capability-scoped Bifrost test binaries. Each target is named for the
 # capability it proves and lives in `tests/bifrost/<capability>/`, where
@@ -44,12 +57,38 @@ name = "server"
 path = "tests/bifrost/server/main.rs"
 
 [[test]]
+name = "server_transport"
+path = "tests/server_transport/main.rs"
+
+[[test]]
+name = "server_platform"
+path = "tests/server_platform/main.rs"
+
+[[test]]
+name = "server_verification"
+path = "tests/server_verification/main.rs"
+
+[[test]]
+name = "server_registry"
+path = "tests/server_registry/main.rs"
+
+[[test]]
 name = "gateway"
 path = "tests/gateway/main.rs"
 
+[[test]]
+name = "scribe_bench"
+path = "tests/bifrost/scribe_bench/main.rs"
+required-features = ["bench"]
+
+[[test]]
+name = "gateway_bench"
+path = "tests/gateway_bench/main.rs"
+required-features = ["bench"]
+
 [dependencies]
-wyrd-benchmark = { workspace = true, features = ["bench"] }
-wyrd-capacity = { workspace = true }
+wyrd-benchmark = { workspace = true }
+wyrd-capacity = { workspace = true, optional = true }
 # A normal edge, unlike every other member's dev-only one: the Python
 # `testing` extension and the TypeScript testing addon reach the hack only
 # through this harness, so their builds reuse the Rust test builds' third-party
@@ -67,7 +106,6 @@ datafusion = { workspace = true }
 ed25519-dalek = { workspace = true, features = ["pkcs8"] }
 flate2 = { workspace = true }
 num-traits = { workspace = true }
-rcgen = { workspace = true }
 futures-util = { workspace = true }
 hdrhistogram = { workspace = true }
 hex = { workspace = true }
@@ -79,6 +117,7 @@ http-body = { workspace = true }
 http-body-util = "0.1"
 object_store = { workspace = true }
 parquet = { workspace = true }
+parquet-variant-compute = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true }
 url = { workspace = true }
@@ -98,7 +137,7 @@ tokio-util = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 wyrd-tonic = { workspace = true, features = ["server", "client"] }
 uuid = { workspace = true, features = ["v4", "v7"] }
-bifrost-oracle = { workspace = true, features = ["test-support"] }
+bifrost-oracle = { workspace = true, features = ["test-support", "cloud"] }
 vala-sql = { workspace = true }
 vala-verify = { workspace = true }
 wyrd-auth = { workspace = true }
@@ -108,21 +147,33 @@ wyrd-auth-verify = { workspace = true }
 wyrd-crypt = { workspace = true }
 wyrd-kms = { workspace = true }
 wyrd-client = { workspace = true, features = ["internal", "test-support"] }
+wyrd-loader = { workspace = true }
 wyrd-queue = { workspace = true }
 wyrd-types = { workspace = true }
-wyrd-dev-fixtures = { workspace = true, features = ["pg"] }
+wyrd-dev-fixtures = { workspace = true, features = ["pg", "gateway-upstream", "tracing", "peer-ca", "kms", "object-reads"] }
 wyrd-runtime = { workspace = true }
 wyrd-semver = { workspace = true }
 wyrd-gateway = { workspace = true }
 skald-providers = { workspace = true }
-# `bench` here, not as a dev-dependency, so every test graph that reaches the
-# server through this crate resolves one feature set: the benchmark-control
-# journeys drive its `bench` Scribe stage/publish routes.
-wyrd-server = { workspace = true, features = ["bench", "test-support"] }
-wyrd-spec = { workspace = true, features = ["test-utils"] }
+# Ordinary testing resolves `test-support` only; benchmark-control journeys
+# opt into `wyrd-server/bench` through the explicit `wyrd-testing/bench` feature.
+wyrd-server = { workspace = true, features = ["test-support", "storage-emulator"] }
+wyrd-server-analytics = { workspace = true, features = ["test-support"] }
+wyrd-server-auth = { workspace = true, features = ["test-support"] }
+wyrd-server-bifrost = { workspace = true, features = ["test-support", "cloud"] }
+wyrd-server-foundation = { workspace = true }
+wyrd-server-gateway = { workspace = true, features = ["test-support"] }
+wyrd-server-github = { workspace = true }
+wyrd-server-http = { workspace = true }
+wyrd-server-mcp = { workspace = true, features = ["test-support"] }
+wyrd-server-outbox = { workspace = true, features = ["test-support"] }
+wyrd-server-platform = { workspace = true, features = ["test-support"] }
+wyrd-server-registry = { workspace = true, features = ["test-support"] }
+wyrd-server-verification = { workspace = true, features = ["test-support"] }
+wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
 wyrd-sql = { workspace = true, features = ["test-support"] }
-wyrd-storage = { workspace = true }
-wyrd-telemetry = { workspace = true }
+wyrd-storage = { workspace = true, features = ["cloud", "emulator"] }
+wyrd-telemetry = { workspace = true, features = ["test-support"] }
 wyrd-tls = { workspace = true }
 
 wiremock = { workspace = true }
@@ -131,10 +182,30 @@ wiremock = { workspace = true }
 sysinfo = { workspace = true }
 
 [dev-dependencies]
+arc-swap = { workspace = true }
+arrow-schema = { workspace = true }
+blake3 = { workspace = true }
+bohmian-code-review-pipeline = { workspace = true, features = ["testing"] }
+iceberg = { workspace = true }
+jsonschema = { workspace = true }
+monty-pool = { workspace = true }
+monty-types = { workspace = true }
+oauth2 = { workspace = true }
+rcgen = { workspace = true }
+regex = { workspace = true }
+schemars = { workspace = true }
+sha1 = { workspace = true }
+skald-agent = { workspace = true }
+skald-prompt = { workspace = true }
+skald-runtime = { workspace = true }
+skald-spec = { workspace = true }
+skald-tool = { workspace = true }
+tar = { workspace = true }
+temp-env = { workspace = true }
+wyrd-extract = { workspace = true }
+zip = { workspace = true }
 # The peer-context journey encodes a Scribe fragment exactly as a leader does.
 datafusion-proto = { workspace = true }
-# The Variant recovery journey builds Variant ingest batches from JSON.
-parquet-variant-compute = { workspace = true }
 metrics = { workspace = true }
 # Local provider upstream of the native gateway ingress journey.
 wiremock = { workspace = true }
@@ -152,6 +223,13 @@ rmcp = { workspace = true, features = [
     "client",
     "transport-streamable-http-client-reqwest",
 ] }
+
+# The loopback GitHub App `mise run dev:full` reviews its demo pull request
+# through when no real App is configured.
+[[bin]]
+name = "dev-github"
+path = "src/bin/dev_github.rs"
+bench = false
 
 [lints]
 workspace = true

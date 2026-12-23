@@ -1,0 +1,2837 @@
+/**
+ * Investigation console journeys in Chromium against one real Rust server and
+ * its Bifrost. Each case seeds its own uniquely named evidence, so any case can
+ * run alone or in any order. Faults and holds sit on the browser's side of the
+ * wire; every successful answer comes from the server.
+ */
+import type { Locator } from 'playwright';
+import { expect, test } from 'vitest';
+import {
+  ANSWER_CHECK,
+  attributes,
+  consolePath,
+  Journey,
+  journey,
+  loadFixture,
+  newTraceId,
+  recentBounds,
+  runnerEvidence,
+  serverGate,
+  TenantApi,
+  unique,
+  waitVisible,
+  type Bounds,
+  type LogSeed,
+  type SpanSeed,
+} from './support/board';
+import {
+  answerProblem,
+  holdRequest,
+  holdResponse,
+  installBodyGate,
+  intercept,
+  loseReply,
+  requestTo,
+} from './support/holds';
+import { assertIntervalsOverlap } from './support/recorder';
+
+const CASE_TIMEOUT = 150_000;
+
+/* ── Shared page objects ───────────────────────────────────────────────── */
+
+const verifyRows = (j: Journey) => j.page.locator('tbody tr[data-execution-id]');
+const verifyIds = (j: Journey) => attributes(verifyRows(j), 'data-execution-id');
+const logRows = (j: Journey) => j.page.locator('tbody tr[data-log-id]');
+const alertWith = (j: Journey, text: string | RegExp) => j.page.getByRole('alert').filter({ hasText: text });
+const button = (j: Journey, name: string) => j.page.getByRole('button', { name, exact: true });
+const facet = (j: Journey, field: string) => j.page.locator(`[data-facet-field="${field}"]`);
+const editor = (j: Journey, label: string) => j.page.locator(`textarea[aria-label="${label}"]`);
+const plot = (j: Journey, label: string) => j.page.locator(`svg[aria-label="${label}"]`);
+
+async function expectVerifyIds(j: Journey, expected: readonly string[]): Promise<void> {
+  await expect.poll(() => verifyIds(j), { timeout: 15_000 }).toEqual(expected);
+}
+
+/** A Verifier, a subject, and `outcomes.length` direct executions, returned newest first. */
+async function seedExecutions(api: TenantApi, label: string, outcomes: readonly boolean[]) {
+  const subjectName = unique(`${label}-prompt`);
+  const [subject, verifier] = await Promise.all([api.prompt(subjectName), api.verifier(unique(`${label}-verifier`))]);
+  const oldestFirst: string[] = [];
+  for (const pass of outcomes) oldestFirst.push(await api.execute(verifier, subject, pass));
+  await expect
+    .poll(async () => (await api.newestExecutions(subject)).length, { timeout: 30_000, interval: 250 })
+    .toBe(Math.min(outcomes.length, 50));
+  return { subjectName, subject, verifier, newestFirst: oldestFirst.toReversed() };
+}
+
+/* ── Execution ─────────────────────────────────────────────────────────── */
+
+test(
+  'Execution snapshot preserves recorded member identity',
+  async () => {
+    const fixture = loadFixture();
+    const group = runnerEvidence(fixture, 'group');
+    const api = await TenantApi.open(fixture);
+    // The absent member finished after the snapshot, so a page that looked it up now would find a result.
+    const current = await api.ok('GET', `/verification/executions/${group.absentExecutionId}`);
+    expect(current.result_id).toEqual(expect.any(String));
+    const admin = await api.user('snapshot-admin');
+
+    await journey(fixture, async (j) => {
+      const tenant = api.tenant.key;
+      await j.signIn(
+        admin.username,
+        consolePath(tenant, `/verify/executions/${group.executionId}`, { tab: 'group', slot: group.slot }),
+      );
+      for (const load of ['first', 'reload'] as const) {
+        if (load === 'reload') await j.page.reload();
+        const recorded = j.page.locator(`li[data-member-execution="${group.recordedExecutionId}"]`);
+        await waitVisible(recorded);
+        expect(await recorded.getAttribute('data-member-result')).toBe(group.recordedResultId);
+        expect(await recorded.getByRole('link').getAttribute('href')).toContain(
+          `/verify/executions/${group.recordedExecutionId}?result_id=${group.recordedResultId}`,
+        );
+
+        const absent = j.page.locator(`li[data-member-execution="${group.absentExecutionId}"]`);
+        expect(await absent.getAttribute('data-member-result')).toBe('');
+        expect(await absent.locator('[data-recorded-absence="true"]').count()).toBe(1);
+        expect(await absent.textContent()).toContain('No result recorded at cutoff');
+        expect(await absent.getByRole('link').count()).toBe(0);
+      }
+
+      const before = j.page.url();
+      await j.page.locator(`li[data-member-execution="${group.absentExecutionId}"] [data-recorded-absence]`).click();
+      await j.recorder.waitForSettled();
+      expect(j.page.url()).toBe(before);
+      expect(j.recorder.all().filter((each) => each.path.includes(group.absentExecutionId))).toEqual([]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Execution projection restores authored evidence and findings',
+  async () => {
+    const fixture = loadFixture();
+    const report = runnerEvidence(fixture, 'report');
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const verifier = await api.card('Verifier', unique('graph-verifier'), {
+      inputs: { answer: { type: 'json' } },
+      steps: [
+        { id: 'left', action: { kind: 'approval', message: 'Approve the left branch.' } },
+        { id: 'right', action: { kind: 'approval', message: 'Approve the right branch.' } },
+        {
+          id: 'release',
+          depends_on: { any_succeeded: ['left', 'right'] },
+          action: { kind: 'approval', message: 'Approve the release.' },
+          requirements: [{ ...ANSWER_CHECK, id: 'release-answer' }],
+        },
+      ],
+    });
+    const execution = await api.enqueue(verifier, await api.prompt(unique('graph-prompt')));
+    const admin = await api.user('projection-admin');
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, consolePath(tenant, `/verify/executions/${execution}`));
+      const graph = plot(j, 'Authored Verifier definition graph');
+      await waitVisible(graph);
+      expect(new Set(await attributes(j.page.locator('[data-graph-node^="step:"]'), 'data-graph-node'))).toEqual(
+        new Set(['step:left', 'step:right', 'step:release']),
+      );
+      expect(await graph.locator('g[data-edge-label="any succeeded"]').count()).toBe(2);
+      const step = j.page.locator('[data-graph-node="step:release"]');
+      expect(await attributes(step.locator('[data-step-requirement]'), 'data-step-requirement')).toEqual(['release-answer']);
+      await step.locator('[data-step-requirement="release-answer"]').click();
+      await expect.poll(() => j.param('requirement')).toBe('release-answer');
+
+      // 205 attempts share one step, so only the exact producer coordinate tells them apart.
+      await j.open(
+        consolePath(tenant, `/verify/executions/${fixture.boardExecution.executionId}`, {
+          tab: 'invocations',
+          invStep: 'batch',
+          invAttempt: '3',
+        }),
+      );
+      const selected = j.page.locator('tr[data-invocation-step][data-selected="true"]');
+      await waitVisible(selected);
+      expect(await attributes(selected, 'data-invocation-coord')).toEqual(['batch:::3']);
+
+      await j.open(consolePath(tenant, `/verify/executions/${report.executionId}`));
+      await button(j, 'Inspect report').click();
+      await waitVisible(j.page.locator(`[data-report-source-step="${report.sourceStep}"]`));
+      await waitVisible(j.page.getByText(`${report.sourceStep}[${report.sourceItem}]`, { exact: true }));
+      expect(await j.page.getByText(report.decoyFindingTitle).count()).toBe(0);
+      const finding = j.page.locator(`[data-finding-button="${report.findingId}"]`);
+      expect((await finding.textContent())?.trim()).toBe(report.findingTitle);
+      j.recorder.reset();
+      await finding.click();
+      await waitVisible(j.page.locator(`[data-selected-finding="${report.findingId}"] [data-feedback-panel="ready"]`));
+      const feedback = j.requests('GET', `/executions/${report.executionId}/feedback`);
+      expect(feedback).toHaveLength(1);
+      expect(decodeURIComponent(feedback[0]?.path ?? '')).toContain(report.findingId);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Execution publication selects exact producers and downloads',
+  async () => {
+    const fixture = loadFixture();
+    const publications = runnerEvidence(fixture, 'publications');
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const { executionId } = fixture.boardExecution;
+    const [admin, denied] = await Promise.all([api.user('publication-admin'), api.user('publication-denied', [])]);
+    const publication = (attempt: string) =>
+      consolePath(tenant, `/verify/executions/${executionId}`, {
+        tab: 'publications',
+        pubStep: 'emit',
+        pubName: 'report',
+        pubItem: '0',
+        pubIter: '0',
+        pubAttempt: attempt,
+      });
+
+    await journey(fixture, async (j) => {
+      await j.page.addInitScript(() => {
+        const opened: string[] = [];
+        Object.assign(window, { openedUrls: opened });
+        window.open = (url) => {
+          opened.push(String(url));
+          return null;
+        };
+      });
+      const lastOpened = async (count: number) => {
+        const read = () => j.page.evaluate(() => (window as Window & { openedUrls?: string[] }).openedUrls ?? []);
+        await expect.poll(async () => (await read()).length).toBe(count);
+        const url = (await read()).at(-1) ?? '';
+        const cookie = (await j.context.cookies(fixture.server))
+          .map((each) => `${each.name}=${each.value}`)
+          .join('; ');
+        const response = await fetch(new URL(url, fixture.server), {
+          headers: cookie ? { cookie } : {},
+        });
+        expect(response.status).toBe(200);
+        return response.text();
+      };
+      const downloads: Array<{ attempt: number; item_index: number; iteration_index: number; path?: string }> = [];
+      j.page.on('request', (request) => {
+        if (request.method() !== 'POST') return;
+        const url = new URL(request.url());
+        if (!url.pathname.endsWith('/download')) return;
+        const entryPath = url.searchParams.get('path');
+        downloads.push({
+          attempt: Number(url.searchParams.get('attempt')),
+          item_index: Number(url.searchParams.get('item_index')),
+          iteration_index: Number(url.searchParams.get('iteration_index')),
+          ...(entryPath !== null ? { path: entryPath } : {}),
+        });
+      });
+
+      await j.signIn(admin.username, publication('2'));
+      for (const load of ['first', 'reload'] as const) {
+        if (load === 'reload') await j.page.reload();
+        await waitVisible(j.page.getByText('Attempt 2 exact payload'));
+        expect(await j.page.getByText('Attempt 1 payload').count()).toBe(0);
+        const selected = j.page.locator('[data-publication-coord][data-selected="true"]');
+        expect(await attributes(selected, 'data-publication-coord')).toEqual(['emit:0:0:2:report']);
+      }
+      await button(j, 'Download file').click();
+      expect(await lastOpened(1)).toBe('Attempt 2 exact payload\n');
+      expect(downloads).toEqual([{ attempt: 2, item_index: 0, iteration_index: 0 }]);
+
+      // An unknown coordinate never falls back to a publication that exists.
+      await j.open(publication('99'));
+      await waitVisible(j.page.getByText('WYRD_VERIFICATION_404_PUBLICATION_NOT_FOUND'));
+      expect(await j.page.getByText(/Attempt \d (exact )?payload/).count()).toBe(0);
+
+      // A link taken on the second invocation page returns to that page and producer.
+      await j.open(consolePath(tenant, `/verify/executions/${executionId}`, { tab: 'invocations' }));
+      const invocations = j.page.locator('tr[data-invocation-step]');
+      await expect.poll(() => invocations.count()).toBe(200);
+      const firstPage = await attributes(invocations, 'data-invocation-coord');
+      await button(j, 'Next').click();
+      await expect.poll(() => invocations.count()).toBe(7);
+      const secondPage = await attributes(invocations, 'data-invocation-coord');
+      expect(new Set([...firstPage, ...secondPage]).size).toBe(207);
+      await invocations.last().click();
+      const chosen = secondPage.at(-1);
+      const selectedInvocation = () =>
+        attributes(j.page.locator('tr[data-invocation-step][data-selected="true"]'), 'data-invocation-coord');
+      await expect.poll(selectedInvocation).toEqual([chosen]);
+      const link = await j.share();
+      await j.page.goto(link);
+      for (const load of ['first', 'reload'] as const) {
+        if (load === 'reload') await j.page.reload();
+        await expect.poll(() => attributes(invocations, 'data-invocation-coord')).toEqual(secondPage);
+        expect(await selectedInvocation()).toEqual([chosen]);
+        expect(j.page.url()).toBe(link);
+      }
+
+      // JSON is shown without a download; one directory entry downloads its exact bytes.
+      const { json, directory } = publications;
+      j.recorder.reset();
+      const at = (each: { step: string; name: string; attempt: number }) =>
+        consolePath(tenant, `/verify/executions/${publications.executionId}`, {
+          tab: 'publications',
+          pubStep: each.step,
+          pubName: each.name,
+          pubItem: '0',
+          pubIter: '0',
+          pubAttempt: String(each.attempt),
+        });
+      await j.open(at(json));
+      const preview = j.page.locator('pre[data-publication-kind="json"]');
+      await waitVisible(preview);
+      expect(JSON.parse((await preview.textContent()) ?? '')).toEqual(json.value);
+      expect(j.requests('POST', '/download')).toEqual([]);
+      await j.open(at(directory));
+      const entry = j.page.locator(`li[data-directory-entry="${directory.path}"]`);
+      await waitVisible(entry);
+      await entry.getByRole('button', { name: 'Download' }).click();
+      expect(await lastOpened(1)).toBe(directory.text);
+      expect(downloads.at(-1)).toEqual({ attempt: directory.attempt, item_index: 0, iteration_index: 0, path: directory.path });
+
+      // A reader without a grant sees neither the evidence nor that it exists.
+      await j.signOut(tenant);
+      await j.signIn(denied.username, publication('2'));
+      await waitVisible(j.page.getByRole('heading', { name: 'Execution unavailable' }));
+      expect(await j.page.getByText(/Attempt \d (exact )?payload/).count()).toBe(0);
+      expect(await j.page.locator('[data-publication-coord]').count()).toBe(0);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Execution recovery distinguishes unknown and terminal outcomes',
+  async () => {
+    const fixture = loadFixture();
+    const expired = runnerEvidence(fixture, 'expired');
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [subject, verifier] = await Promise.all([api.prompt(unique('recovery-prompt')), api.verifier(unique('recovery-verifier'))]);
+    const [lost, unknown, foreign] = [
+      await api.enqueue(verifier, subject),
+      await api.enqueue(verifier, subject),
+      await api.enqueue(verifier, subject),
+    ];
+    const [admin, viewer] = await Promise.all([
+      api.user('recovery-admin'),
+      api.user('recovery-viewer', [{ role: 'viewer', scope: 'all' }]),
+    ]);
+    const detail = (id: string) => consolePath(tenant, `/verify/executions/${id}`);
+
+    await journey(fixture, async (j) => {
+      const mutations = (id: string, path: string) => j.requests('POST', `/executions/${id}${path}`);
+      const readbacks = (id: string) => j.requests('GET', `/verification/executions/${id}`);
+      await j.signIn(admin.username, detail(lost));
+      await waitVisible(button(j, 'Cancel execution'));
+      await j.page.clock.install();
+
+      // The reply is lost after the server cancelled: one mutation, one readback, no poll beside it.
+      await intercept(j.page, requestTo('POST', `/executions/${lost}/cancel`), loseReply, 1);
+      j.recorder.reset();
+      const readback = await holdResponse(j.page, requestTo('GET', `/verification/executions/${lost}`));
+      await button(j, 'Cancel execution').click();
+      expect((await readback.fetched).status).toBe(200);
+      await j.page.clock.runFor(20_000);
+      expect(readbacks(lost)).toHaveLength(1);
+      readback.release();
+      await waitVisible(j.page.getByText('Confirmed via readback: execution cancelled.'));
+      expect(await readback.outcome).toBe('received');
+      expect(mutations(lost, '/cancel')).toHaveLength(1);
+      await waitVisible(j.page.getByText('Cancelled (no verdict)'));
+      j.recorder.reset();
+      await j.page.clock.runFor(120_000);
+      expect(readbacks(lost)).toEqual([]);
+
+      // The request never arrived and the readback failed too: unknown until a check finds a terminal state.
+      await j.open(detail(unknown));
+      await waitVisible(button(j, 'Cancel execution'));
+      j.recorder.reset();
+      await intercept(j.page, requestTo('POST', `/executions/${unknown}/cancel`), (route) => route.abort('failed'), 1);
+      await intercept(j.page, requestTo('GET', `/verification/executions/${unknown}`), (route) => route.abort('failed'), 1);
+      await button(j, 'Cancel execution').click();
+      const banner = j.page.locator('[data-recovery-state="unknown"]');
+      await waitVisible(banner);
+      await button(j, 'Check status').click();
+      await waitVisible(j.page.getByText(/check status rather than replaying/));
+      await waitVisible(banner);
+      await api.ok('POST', `/verification/executions/${unknown}/cancel`);
+      await button(j, 'Check status').click();
+      await waitVisible(j.page.getByText('Cancelled (no verdict)'));
+      await expect.poll(() => banner.count()).toBe(0);
+      expect(mutations(unknown, '/cancel')).toHaveLength(1);
+
+      // A foreign origin is refused before the session is considered, and changes nothing.
+      const cookie = (await j.context.cookies(fixture.server)).map((each) => `${each.name}=${each.value}`).join('; ');
+      const refused = await fetch(`${fixture.server}${api.path(`/verification/executions/${foreign}/cancel`)}`, {
+        method: 'POST',
+        headers: { origin: 'https://foreign.example', cookie },
+      });
+      expect(refused.status).toBe(403);
+      expect(((await refused.json()) as { code?: string }).code).toBe('WYRD_AUTH_403_ORIGIN_REFUSED');
+      await j.open(detail(foreign));
+      await waitVisible(button(j, 'Cancel execution'));
+      j.recorder.reset();
+      await button(j, 'Cancel execution').click();
+      await waitVisible(j.page.getByText('Execution status: cancelled.'));
+      expect(mutations(foreign, '/cancel').map((each) => each.status)).toEqual([200]);
+
+      // A viewer may not decide; an administrator's decision survives a lost reply.
+      const { executionId, approvalId } = fixture.boardExecution;
+      const login = await fetch(`${fixture.server}/auth/browser/password/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: fixture.origin },
+        body: JSON.stringify({ tenant, username: viewer.username, password: fixture.humanPassword }),
+      });
+      expect(login.status).toBe(200);
+      const decision = await fetch(
+        `${fixture.server}${api.path(`/verification/executions/${executionId}/approvals/${approvalId}`)}`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: fixture.origin,
+            cookie: login.headers.getSetCookie().map((each) => each.split(';')[0]).join('; '),
+          },
+          body: JSON.stringify({ decision: 'approved', reason: 'A viewer must be refused' }),
+        },
+      );
+      expect(decision.status).toBe(403);
+      await j.open(detail(executionId));
+      await waitVisible(j.page.getByText('Ship this verified release?'));
+      await j.page.getByLabel('Approval reason').fill('Approved after a browser check');
+      await intercept(j.page, requestTo('POST', `/approvals/${approvalId}`), loseReply, 1);
+      j.recorder.reset();
+      await button(j, 'Approve').click();
+      await waitVisible(j.page.getByText('Confirmed via readback: approval approved.'));
+      expect(mutations(executionId, `/approvals/${approvalId}`)).toHaveLength(1);
+
+      await j.open(detail(expired.executionId));
+      await waitVisible(j.page.getByText('Timed out (no verdict)'));
+      j.recorder.reset();
+      await j.page.clock.runFor(120_000);
+      expect(readbacks(expired.executionId)).toEqual([]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Workbench, Dashboards, Home and Sharing ───────────────────────────── */
+
+type Layout = { readonly x: number; readonly y: number; readonly w: number; readonly h: number };
+
+/** SQL that reads a real table and always answers one `total`. */
+const constantSql = (total: number) => `SELECT ${total} + 0 * count(*) AS total FROM bifrost.traces.spans`;
+const queryDefinition = (sql: string) => ({ kind: 'query', spec: { sql } });
+
+function statPanel(id: string, title: string, total: number, layout: Layout) {
+  return {
+    id,
+    title,
+    layout,
+    chart: { inline: { query: { inline: { sql: constantSql(total) } }, visualization: { type: 'stat', y: 'total' } } },
+  };
+}
+
+function dashboardDefinition(...panels: readonly unknown[]) {
+  return { kind: 'dashboard', spec: { default_range: { last: '6h' }, variables: [], panels } };
+}
+
+/** Panel p1 showing `total` beside panel p2 showing 99. */
+function twoPanels(total: number, height = 4) {
+  return dashboardDefinition(
+    statPanel('p1', 'Panel One', total, { x: 0, y: 0, w: 6, h: height }),
+    statPanel('p2', 'Panel Two', 99, { x: 6, y: 0, w: 6, h: 4 }),
+  );
+}
+
+const panel = (j: Journey, id: string) => j.page.locator(`article[data-panel-id="${id}"]`);
+const panelShows = (j: Journey, id: string, total: number) =>
+  waitVisible(panel(j, id).getByText(String(total), { exact: true }));
+const panelLayout = (j: Journey, id: string) => panel(j, id).getAttribute('data-layout');
+
+/** Resize p1 with one key and save it as `revision`. */
+async function saveLayout(j: Journey, key: string, revision: number): Promise<void> {
+  await button(j, 'Edit layout').click();
+  await panel(j, 'p1').focus();
+  await j.page.keyboard.press(key);
+  await j.page.keyboard.press('Enter');
+  await button(j, 'Save layout').click();
+  await waitVisible(j.page.getByText(`Saved revision ${revision}`));
+}
+
+async function saveRevision(j: Journey, title?: string): Promise<void> {
+  await button(j, 'Save revision').click();
+  const dialog = j.page.getByRole('dialog');
+  if (title !== undefined) await dialog.getByLabel('Name').fill(title);
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+}
+
+test(
+  'Workbench target isolation and refusal',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const sentinel = unique('sentinel');
+    const [first, second] = [
+      await api.asset(unique('Query A'), queryDefinition(`SELECT '${sentinel}' AS k, count(*) AS v FROM bifrost.traces.spans`)),
+      await api.asset(unique('Query B'), queryDefinition(constantSql(7))),
+    ];
+    const [admin, denied] = await Promise.all([api.user('target-admin'), api.user('target-denied', [])]);
+    const target = (asset: string) => consolePath(tenant, '/query', { asset });
+
+    await journey(fixture, async (j) => {
+      const sql = editor(j, 'SQL editor');
+      const effects = () => [...j.requests('POST', '/analytics/execute'), ...j.requests('POST', '/short-links')];
+      await j.signIn(admin.username, target(first));
+      await expect.poll(() => sql.inputValue()).toContain(sentinel);
+      const sameDocument = await j.markDocument();
+
+      j.recorder.reset();
+      const hold = await holdResponse(j.page, requestTo('GET', `/analytics/assets/${second}`));
+      await j.follow(target(second));
+      expect((await hold.fetched).status).toBe(200);
+      await waitVisible(j.page.getByText('Loading saved definition…'));
+      expect(await sql.count()).toBe(0);
+      expect(await j.page.content()).not.toContain(sentinel);
+      for (const name of ['Run query', 'Save', 'Share']) expect(await button(j, name).isDisabled()).toBe(true);
+      expect(effects()).toEqual([]);
+      hold.release();
+      await expect.poll(() => sql.inputValue()).toBe(constantSql(7));
+
+      // A target that cannot be read shows only its refusal, never the previous draft.
+      const missing = crypto.randomUUID();
+      await j.follow(target(missing));
+      await waitVisible(button(j, 'New draft'));
+      await waitVisible(j.page.getByRole('alert'));
+      expect(await sql.count()).toBe(0);
+      expect(effects()).toEqual([]);
+      expect(await sameDocument()).toBe(true);
+
+      await j.signOut(tenant);
+      j.recorder.reset();
+      await j.signIn(denied.username, target(first));
+      await waitVisible(j.page.getByRole('alert'));
+      expect(await sql.count()).toBe(0);
+      expect(await j.page.content()).not.toContain(sentinel);
+      expect(effects()).toEqual([]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Workbench definition and chart round trip',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const parameters = [
+      { binding: 'range_start' },
+      { binding: 'range_end' },
+      { binding: 'bucket' },
+      { binding: 'environment' },
+      { binding: 'service' },
+      { binding: 'variable', name: 'minimum', value_type: 'integer', default: 3 },
+    ];
+    const boundSql =
+      'SELECT date_bin($3::interval, start_time_unix_nano, $1::timestamptz) AS at, count(*) AS n ' +
+      'FROM bifrost.traces.spans WHERE start_time_unix_nano >= $1::timestamptz AND start_time_unix_nano < $2::timestamptz ' +
+      'AND deployment_environment = $4 AND service_name = $5 GROUP BY 1 HAVING count(*) >= $6 ORDER BY at';
+    const bound = await api.asset(unique('Bound query'), { kind: 'query', spec: { sql: boundSql, parameters } });
+
+    const pairs = (alpha: number) =>
+      `SELECT 'alpha' AS k, ${alpha} + 0 * count(*) AS v FROM bifrost.traces.spans ` +
+      "UNION ALL SELECT 'beta' AS k, 99 + 0 * count(*) AS v FROM bifrost.traces.spans ORDER BY k ASC";
+    const queryTitle = unique('Pinned query');
+    const query = await api.asset(queryTitle, queryDefinition(pairs(1)));
+    await api.revise(query, 1, queryTitle, queryDefinition(pairs(42)));
+    const visualization = { type: 'bar', x: 'k', y: ['v'] };
+    const chart = await api.asset(unique('Pinned chart'), {
+      kind: 'chart',
+      spec: { query: { saved: { id: query, revision: 2 } }, visualization },
+    });
+    const admin = await api.user('roundtrip-admin');
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, consolePath(tenant, '/query', { asset: bound }));
+      const inputs = j.page.locator('ol[aria-label="Query parameters"] > li');
+      await expect.poll(() => inputs.count()).toBe(parameters.length);
+      const renamed = unique('Renamed query');
+      await saveRevision(j, renamed);
+      await waitVisible(j.page.getByText('Saved revision 2'));
+      const saved = await api.ok('GET', `/analytics/assets/${bound}`);
+      expect(saved).toMatchObject({ revision: 2, title: renamed, definition: { spec: { sql: boundSql } } });
+      expect((saved.definition as { spec: { parameters: unknown } }).spec.parameters).toEqual(parameters);
+      await j.page.reload();
+      await waitVisible(j.page.getByText('query · rev 2'));
+      expect(await inputs.count()).toBe(parameters.length);
+      expect(await j.page.getByRole('heading', { name: 'Results' }).count()).toBe(0);
+
+      // Editing the chart advances the chart and leaves its query pin alone.
+      await j.open(consolePath(tenant, '/query', { asset: chart }));
+      await waitVisible(j.page.getByText('Pinned query ref · rev 2'));
+      await j.page.getByLabel('Unit').fill('ms');
+      await saveRevision(j);
+      await waitVisible(j.page.getByText('Saved revision 2'));
+      expect(await api.ok('GET', `/analytics/assets/${chart}`)).toMatchObject({
+        revision: 2,
+        definition: { spec: { query: { saved: { id: query, revision: 2 } }, visualization, unit: 'ms' } },
+      });
+      expect((await api.ok('GET', `/analytics/assets/${query}`)).revision).toBe(2);
+      await j.page.reload();
+      await waitVisible(j.page.getByText('chart · rev 2'));
+      expect(await j.page.getByLabel('Unit').inputValue()).toBe('ms');
+      await button(j, 'Preview chart').click();
+      const bars = j.page.locator('[data-series-key="v"][data-value]');
+      await expect.poll(() => attributes(bars, 'data-value')).toEqual(['42', '99']);
+
+      // A draft keeps the statement's own row order, and saving it never runs it.
+      await j.open(consolePath(tenant, '/query', { sql: pairs(42) }));
+      await button(j, 'Run query').click();
+      const cells = j.page.locator('table tbody td');
+      await expect.poll(() => cells.allTextContents()).toEqual(['alpha', '42', 'beta', '99']);
+      const created = unique('New query');
+      j.recorder.reset();
+      await button(j, 'Save').click();
+      await j.page.getByRole('dialog').getByLabel('Name').fill(created);
+      await j.page.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click();
+      await waitVisible(j.page.getByText(`Created ${created} (rev 1)`));
+      expect(j.param('asset')).toBeTruthy();
+      expect(j.requests('POST', '/analytics/execute')).toEqual([]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Workbench obsolete completion and conflict',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [titleA, titleB] = [unique('Late query A'), unique('Late query B')];
+    const [first, second] = [
+      await api.asset(titleA, queryDefinition(constantSql(4141))),
+      await api.asset(titleB, queryDefinition(constantSql(7))),
+    ];
+    const admin = await api.user('conflict-admin');
+    const target = (asset: string) => consolePath(tenant, '/query', { asset });
+
+    await journey(fixture, async (j) => {
+      const sql = editor(j, 'SQL editor');
+      const showsOnlyB = async () => {
+        await expect.poll(() => sql.inputValue()).toBe(constantSql(7));
+        await j.recorder.waitForSettled();
+        expect(j.param('asset')).toBe(second);
+        expect(await j.page.getByText('4141', { exact: true }).count()).toBe(0);
+      };
+      await j.signIn(admin.username, target(first));
+      await expect.poll(() => sql.inputValue()).toBe(constantSql(4141));
+
+      const run = await holdResponse(j.page, requestTo('POST', '/analytics/execute'));
+      await button(j, 'Run query').click();
+      expect((await run.fetched).body).toContain('4141');
+      await j.follow(target(second));
+      run.release();
+      expect(await run.outcome).toBe('aborted');
+      await showsOnlyB();
+
+      const save = await holdResponse(j.page, requestTo('PUT', `/analytics/assets/${first}`));
+      await j.follow(target(first));
+      await expect.poll(() => sql.inputValue()).toBe(constantSql(4141));
+      await saveRevision(j);
+      expect((await save.fetched).status).toBe(200);
+      await j.follow(target(second));
+      await expect.poll(() => sql.inputValue()).toBe(constantSql(7));
+      const recent = await j.page.getByTestId('sidebar-recent').textContent();
+      save.release();
+      await showsOnlyB();
+      expect(await j.page.getByText(/Saved revision/).count()).toBe(0);
+      expect(await j.page.getByTestId('sidebar-recent').textContent()).toBe(recent);
+
+      // The same person signing in again never receives the previous session's run.
+      await j.follow(target(first));
+      await expect.poll(() => sql.inputValue()).toBe(constantSql(4141));
+      const late = await holdResponse(j.page, requestTo('POST', '/analytics/execute'));
+      await button(j, 'Run query').click();
+      expect((await late.fetched).body).toContain('4141');
+      await j.signOut(tenant);
+      late.release();
+      expect(await late.outcome).toBe('aborted');
+      await j.signIn(admin.username, target(second));
+      await showsOnlyB();
+
+      const [edited, theirs] = [constantSql(55), constantSql(66)];
+      await sql.fill(edited);
+      await api.revise(second, 1, titleB, queryDefinition(theirs));
+      await saveRevision(j);
+      const dialog = j.page.getByRole('dialog');
+      await waitVisible(dialog.getByRole('alert'));
+      await waitVisible(dialog.getByRole('button', { name: 'Reload latest and discard edits' }));
+      await dialog.getByRole('button', { name: 'Cancel' }).click();
+      expect(await sql.inputValue()).toBe(edited);
+      expect(await api.ok('GET', `/analytics/assets/${second}`)).toMatchObject({
+        revision: 2,
+        definition: { spec: { sql: theirs } },
+      });
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Dashboard immutable pinned and latest revisions',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [title, pinnedTitle] = [unique('History dashboard'), unique('Pinned dashboard')];
+    const [history, pinned] = [await api.asset(title, twoPanels(42)), await api.asset(pinnedTitle, twoPanels(42))];
+    const admin = await api.user('revision-admin');
+    const at = (id: string, revision?: number) =>
+      consolePath(tenant, `/dashboards/${id}`, { revision: revision === undefined ? undefined : String(revision) });
+
+    await journey(fixture, async (j) => {
+      const executions = () => j.requests('POST', '/execute');
+      await j.signIn(admin.username, at(history, 1));
+      await panelShows(j, 'p1', 42);
+      const sameDocument = await j.markDocument();
+      await api.revise(history, 1, title, twoPanels(77));
+      await j.follow(at(history));
+      await panelShows(j, 'p1', 77);
+      await saveLayout(j, 'Shift+ArrowDown', 3);
+
+      j.recorder.reset();
+      await j.page.goBack();
+      await panelShows(j, 'p1', 42);
+      expect(await panelLayout(j, 'p1')).toBe('0,0,6,4');
+      await j.page.goForward();
+      await panelShows(j, 'p1', 77);
+      expect(await panelLayout(j, 'p1')).toBe('0,0,6,5');
+      await j.recorder.waitForSettled();
+      expect(executions()).toEqual([]);
+      expect(await sameDocument()).toBe(true);
+
+      // Saving from the pinned view creates revision 2 and leaves revision 1 as it was.
+      await j.follow(at(pinned, 1));
+      await waitVisible(j.page.getByRole('heading', { name: pinnedTitle }));
+      await panelShows(j, 'p1', 42);
+      await saveLayout(j, 'Shift+ArrowDown', 2);
+      for (const [revision, layout] of [[1, '0,0,6,4'], [2, '0,0,6,5'], [undefined, '0,0,6,5']] as const) {
+        await j.follow(at(pinned, revision));
+        await expect.poll(() => panelLayout(j, 'p1')).toBe(layout);
+      }
+      await j.open(at(pinned, 1));
+      await expect.poll(() => panelLayout(j, 'p1')).toBe('0,0,6,4');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Dashboard layout equivalence and navigation',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const id = await api.asset(unique('Layout dashboard'), twoPanels(42));
+    const admin = await api.user('layout-admin');
+
+    await journey(fixture, async (j) => {
+      const execute = `/dashboards/${id}/execute`;
+      const preset = j.page.getByLabel('Time range preset');
+      await j.signIn(admin.username, consolePath(api.tenant.key, `/dashboards/${id}`));
+      await panelShows(j, 'p1', 42);
+      await panelShows(j, 'p2', 99);
+
+      // Escape restores the saved bounds and writes nothing.
+      j.recorder.reset();
+      await button(j, 'Edit layout').click();
+      await panel(j, 'p1').focus();
+      await j.page.keyboard.press('Shift+ArrowRight');
+      expect(await panelLayout(j, 'p1')).toBe('0,0,7,4');
+      await j.page.keyboard.press('Escape');
+      expect(await panelLayout(j, 'p1')).toBe('0,0,6,4');
+      await button(j, 'Done editing').click();
+      expect(j.requests('PUT', `/analytics/assets/${id}`)).toEqual([]);
+
+      // Layout is not part of what a panel reads, whether its last read succeeded, is running, or failed.
+      await saveLayout(j, 'Shift+ArrowDown', 2);
+      expect(j.requests('POST', execute)).toEqual([]);
+      await panelShows(j, 'p1', 42);
+
+      const pending = await holdResponse(j.page, requestTo('POST', execute));
+      await preset.selectOption('1h');
+      expect((await pending.fetched).status).toBe(200);
+      j.recorder.reset();
+      await saveLayout(j, 'Shift+ArrowDown', 3);
+      expect(j.requests('POST', execute)).toEqual([]);
+      pending.release();
+      expect(await pending.outcome).toBe('received');
+      await panelShows(j, 'p1', 42);
+
+      const failure = await intercept(j.page, requestTo('POST', execute), answerProblem(400, 'WYRD_VALA_400_QUERY_INVALID_SQL'));
+      await preset.selectOption('7d');
+      await waitVisible(j.page.getByText('WYRD_VALA_400_QUERY_INVALID_SQL'));
+      expect(failure.hits()).toBe(1);
+      j.recorder.reset();
+      await saveLayout(j, 'Shift+ArrowUp', 4);
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', execute)).toEqual([]);
+      await failure.stop();
+
+      await j.page.reload();
+      await expect.poll(() => panelLayout(j, 'p1')).toBe('0,0,6,5');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Dashboard resize and range execution',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const service = unique('range-service');
+    const now = Date.now();
+    await api.spans(
+      service,
+      Array.from({ length: 12 }, (_, index) => ({
+        traceId: newTraceId(),
+        spanId: (index + 1).toString(16).padStart(16, '0'),
+        name: 'tick',
+        startMs: now - (index + 1) * 20 * 60_000,
+        durationMs: 5,
+      })),
+    );
+    const timeline = {
+      id: 'p1',
+      title: 'Ticks',
+      layout: { x: 0, y: 0, w: 6, h: 6 },
+      chart: {
+        inline: {
+          query: {
+            inline: {
+              sql:
+                'SELECT date_bin($3::interval, start_time_unix_nano, $1::timestamptz) AS at, count(*) AS ticks ' +
+                'FROM bifrost.traces.spans WHERE start_time_unix_nano >= $1::timestamptz ' +
+                `AND start_time_unix_nano < $2::timestamptz AND service_name = '${service}' GROUP BY 1 ORDER BY at`,
+              parameters: [{ binding: 'range_start' }, { binding: 'range_end' }, { binding: 'bucket' }],
+            },
+          },
+          visualization: { type: 'timeseries', x: 'at', y: ['ticks'] },
+        },
+      },
+    };
+    const id = await api.asset(
+      unique('Range dashboard'),
+      dashboardDefinition(timeline, statPanel('p2', 'Panel Two', 99, { x: 6, y: 0, w: 6, h: 4 })),
+    );
+    const admin = await api.user('range-admin');
+
+    await journey(fixture, async (j) => {
+      const execute = `/dashboards/${id}/execute`;
+      const bodies = j.bodies<{ revision: number; selections: { range: Bounds } }>(execute);
+      const asset = await holdResponse(j.page, requestTo('GET', `/analytics/assets/${id}`));
+      await j.signIn(admin.username, consolePath(api.tenant.key, `/dashboards/${id}`));
+      expect((await asset.fetched).status).toBe(200);
+      await waitVisible(j.page.getByText('Loading dashboard…'));
+      asset.release();
+      await waitVisible(plot(j, 'Ticks'));
+
+      // The grid mounted late still measures itself: width follows the window, positions do not.
+      const width = async () => (await panel(j, 'p1').boundingBox())?.width ?? 0;
+      const wide = await width();
+      await j.page.setViewportSize({ width: 1100, height: 900 });
+      await expect.poll(width).toBeLessThan(wide - 20);
+      expect([await panelLayout(j, 'p1'), await panelLayout(j, 'p2')]).toEqual(['0,0,6,6', '6,0,6,4']);
+      await j.page.setViewportSize({ width: 1440, height: 900 });
+      await expect.poll(width).toBeCloseTo(wide, 0);
+
+      // One request covers every panel, and the last chosen range wins over a held older one.
+      j.recorder.reset();
+      const preset = j.page.getByLabel('Time range preset');
+      const stale = await holdResponse(j.page, requestTo('POST', execute));
+      await preset.selectOption('1h');
+      expect((await stale.fetched).status).toBe(200);
+      await preset.selectOption('24h');
+      await expect.poll(() => j.requests('POST', execute).length).toBe(2);
+      stale.release();
+      expect(await stale.outcome).toBe('aborted');
+      await panelShows(j, 'p2', 99);
+      const chosen = bodies.at(-1)?.selections.range;
+      expect(Date.parse(chosen?.to ?? '') - Date.parse(chosen?.from ?? '')).toBe(24 * 3_600_000);
+
+      await saveLayout(j, 'Shift+ArrowUp', 2);
+      j.recorder.reset();
+      await j.brush(plot(j, 'Ticks'), 0.3, 0.7);
+      await expect.poll(() => j.requests('POST', execute).length).toBe(1);
+      const brushed = bodies.at(-1);
+      expect(brushed?.revision).toBe(2);
+      const [from, to] = [Date.parse(brushed?.selections.range.from ?? ''), Date.parse(brushed?.selections.range.to ?? '')];
+      expect(from).toBeGreaterThan(Date.parse(chosen?.from ?? ''));
+      expect(to).toBeLessThan(Date.parse(chosen?.to ?? ''));
+      expect((to - from) / (24 * 3_600_000)).toBeCloseTo(0.4, 1);
+      expect([j.param('from'), j.param('to')]).toEqual([brushed?.selections.range.from, brushed?.selections.range.to]);
+
+      // Reset restores the pre-brush range and reuses its loaded answer without another execution.
+      j.recorder.reset();
+      await button(j, 'Reset zoom').click();
+      expect([j.param('from'), j.param('to')]).toEqual([chosen?.from, chosen?.to]);
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', execute)).toEqual([]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Home independent sections and selection recovery',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const service = unique('home-service');
+    await api.spans(service, [
+      { traceId: newTraceId(), spanId: '0000000000000001', name: 'home-op', startMs: Date.now() - 60_000, durationMs: 5 },
+    ]);
+    const { newestFirst } = await seedExecutions(api, 'home', [false]);
+    const admin = await api.user('home-admin');
+
+    await journey(fixture, async (j) => {
+      const section = (name: string) => j.page.locator(`[aria-label="${name}"]`);
+      const inventory = await holdRequest(j.page, requestTo('GET', '/cards/inventory'));
+      await intercept(
+        j.page,
+        requestTo('POST', '/analytics/home/services'),
+        async (route) => {
+          const response = await route.fetch();
+          const answer = (await response.json()) as Record<string, unknown>;
+          await route.fulfill({
+            response,
+            json: {
+              ...answer,
+              trends_problem: { code: 'WYRD_SERVER_503_UNAVAILABLE', status: 503, title: 'Trends fault', detail: 'Injected' },
+            },
+          });
+        },
+        1,
+      );
+      await j.signIn(admin.username, consolePath(tenant, ''));
+      await inventory.arrived;
+      const failed = section('Failed executions').locator(`a[href*="/verify/executions/${newestFirst[0]}"]`);
+      await waitVisible(failed);
+      expect(await failed.first().getAttribute('href')).toContain('result_id=');
+      await waitVisible(section('Observed services').getByText(service));
+      await waitVisible(section('Observed services').getByText('Service trends unavailable'));
+      await waitVisible(j.page.getByText('Loading registered Cards…'));
+
+      j.recorder.reset();
+      await section('Observed services').getByRole('button', { name: 'Retry' }).click();
+      await waitVisible(j.page.locator(`svg[aria-label="${service} spans over time"]`));
+      expect(j.analytical().map((each) => each.path.split('?')[0])).toEqual([api.path('/analytics/home/services')]);
+      inventory.release();
+      await expect.poll(() => j.page.getByText('Loading registered Cards…').count()).toBe(0);
+
+      // The dashboard was created but not selected: retrying selects it without creating another.
+      const title = unique('Empty Home');
+      await button(j, 'Customize home').click();
+      await j.page.getByLabel('Name').fill(title);
+      const selection = await intercept(
+        j.page,
+        requestTo('PUT', '/analytics/home'),
+        answerProblem(503, 'WYRD_SERVER_503_UNAVAILABLE'),
+        1,
+      );
+      j.recorder.reset();
+      await button(j, 'Save & select').click();
+      await waitVisible(j.page.getByText('Dashboard created, not yet your Home'));
+      expect(selection.hits()).toBe(1);
+      await button(j, 'Retry selection').click();
+      await waitVisible(j.page.getByText('Empty dashboard'));
+      expect(j.requests('POST', '/analytics/assets')).toHaveLength(1);
+      expect(j.recorder.all().filter((each) => each.method === 'PUT' && each.path.includes('/analytics/assets/'))).toEqual([]);
+      expect(j.requests('PUT', '/analytics/home').map((each) => each.status)).toEqual([503, 204]);
+
+      const dashboardExecutions = () => j.requests('POST', '/execute');
+      j.recorder.reset();
+      await j.page.reload();
+      await waitVisible(j.page.getByText('Empty dashboard'));
+      await j.recorder.waitForSettled();
+      expect(dashboardExecutions()).toEqual([]);
+
+      // An unreadable Home is a refusal, not a reason to run the starters.
+      j.recorder.reset();
+      await j.open(consolePath(tenant, '', { dashboard: crypto.randomUUID() }));
+      await waitVisible(j.page.getByRole('alert'));
+      await j.recorder.waitForSettled();
+      expect(dashboardExecutions()).toEqual([]);
+      expect(await j.page.getByText('Workspace Starters').count()).toBe(0);
+
+      await j.open(consolePath(tenant, ''));
+      await button(j, 'Reset to starters').click();
+      await waitVisible(j.page.getByText('Workspace Starters'));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Sharing exclusive targets and reauthorization',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const id = await api.asset(unique('Shared query'), queryDefinition(constantSql(5)));
+    const sql = constantSql(5);
+    const draft = { route_kind: 'query', source: 'draft', sql };
+    for (const [shape, target] of Object.entries({
+      'both sources': { ...draft, asset_id: id, revision: 1 },
+      'neither source': { route_kind: 'query' },
+      'half a range': { ...draft, range: { from: recentBounds().from } },
+      'revision zero': { route_kind: 'query', source: 'saved', asset_id: id, revision: 0 },
+    })) {
+      expect((await api.call('POST', '/short-links', { target })).status, shape).toBe(400);
+    }
+
+    // Each filter alone would admit another execution, so losing any one of them changes the rows.
+    const bounds = recentBounds();
+    const seeded = await seedExecutions(api, 'share', [false, true, false]);
+    const [otherVerifier, otherSubject] = await Promise.all([api.verifier(unique('share-other')), api.prompt(unique('share-other'))]);
+    await api.execute(otherVerifier, seeded.subject, false);
+    await api.execute(seeded.verifier, otherSubject, false);
+    const where = `verifier_card_uid = '${seeded.verifier}'`;
+    const filters = { verdicts: ['failed'], subject_names: [seeded.subjectName], where_sql: where };
+    const search = (without?: keyof typeof filters) => ({
+      ...bounds,
+      limit: 50,
+      filters: Object.fromEntries(Object.entries(filters).filter(([name]) => name !== without)),
+    });
+    await api.readable('/verification/search', search('subject_names'), 3);
+    await api.readable('/verification/search', search('verdicts'), 3);
+    await api.readable('/verification/search', search('where_sql'), 3);
+    const expected = [seeded.newestFirst[0], seeded.newestFirst[2]].map(String);
+    const [admin, denied] = await Promise.all([api.user('share-admin'), api.user('share-denied', [])]);
+
+    await journey(fixture, async (j) => {
+      await j.signIn(
+        admin.username,
+        consolePath(tenant, '/verify', { ...bounds, verdict: ['failed'], subject: [seeded.subjectName], where }),
+      );
+      await expectVerifyIds(j, expected);
+      const link = await j.share();
+      expect(new URL(link).pathname).toMatch(new RegExp(`^/t/${tenant}/s/[^/]+$`));
+      expect(new URL(link).search).toBe('');
+      await j.page.goto(link);
+      for (const load of ['first', 'reload'] as const) {
+        if (load === 'reload') await j.page.reload();
+        await expectVerifyIds(j, expected);
+        expect(j.page.url()).toBe(link);
+      }
+
+      await j.signOut(tenant);
+      j.recorder.reset();
+      await j.signIn(denied.username, new URL(link).pathname);
+      await waitVisible(j.page.getByRole('alert'));
+      await j.recorder.waitForSettled();
+      expect(await verifyRows(j).count()).toBe(0);
+      const text = await j.page.content();
+      for (const secret of [seeded.subjectName, seeded.verifier, ...expected]) expect(text).not.toContain(secret);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Investigation lifecycle and facets ────────────────────────────────── */
+
+test(
+  'Investigation validated routes and calendar precision',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const suffix = unique('precise');
+    const services = [`checkout-${suffix}`, `east,blue-${suffix}`];
+    const at = Date.now() - 10 * 60_000;
+    for (const service of services) await api.logs(service, [{ atMs: at, body: `line from ${service}` }]);
+    const precise = {
+      from: new Date(at - 60_000).toISOString().replace(/\.\d{3}Z$/, '.123456789Z'),
+      to: new Date(at + 60_000).toISOString().replace(/\.\d{3}Z$/, '.987654321Z'),
+    };
+    await api.readable('/observe/logs/search', { ...precise, filters: { services }, limit: 50 }, 2);
+    const admin = await api.user('route-admin');
+
+    await journey(
+      fixture,
+      async (j) => {
+        await j.signIn(admin.username, consolePath(tenant, '/settings/account'));
+        const refusals: ReadonlyArray<readonly [string, string, RegExp]> = [
+          ['revision', consolePath(tenant, `/dashboards/${crypto.randomUUID()}`, { revision: '0' }), /Invalid link parameter/],
+          ['enum', consolePath(tenant, '/verify', { ...bounds, sort: 'mood' }), /Invalid link parameter/],
+          ['tuple', consolePath(tenant, '/observe', { ...bounds, tab: 'logs', log: { row_id: 'only-half' } }), /Invalid link parameter/],
+          ['comma list', consolePath(tenant, '/verify', { ...bounds, facets: 'verdict,status' }), /Invalid link parameter/],
+          ['reversed bounds', consolePath(tenant, '/verify', { from: bounds.to, to: bounds.from }), /Invalid time range/],
+          ['oversized predicate', consolePath(tenant, '/verify', { ...bounds, where: `status = 'ok'${' '.repeat(8_200)}` }), /8192 raw UTF-8 bytes/],
+        ];
+        for (const [name, path, problem] of refusals) {
+          j.recorder.reset();
+          await j.open(path);
+          await waitVisible(alertWith(j, problem));
+          await j.recorder.waitForSettled();
+          expect(j.analytical(), name).toEqual([]);
+        }
+
+        // A comma inside a value, two services and nanosecond bounds survive reload and Back unchanged.
+        const bodies = j.bodies<Bounds & { filters: { services: string[] } }>('/observe/logs/search');
+        await j.open(consolePath(tenant, '/observe', { tab: 'logs', ...precise, service: services, facets: [] }));
+        await expect.poll(() => logRows(j).count()).toBe(2);
+        const url = j.page.url();
+        expect(bodies.at(-1)).toMatchObject({ ...precise, filters: { services } });
+        await j.page.reload();
+        await expect.poll(() => logRows(j).count()).toBe(2);
+        expect(bodies.at(-1)).toMatchObject({ ...precise, filters: { services } });
+        await j.page.getByRole('link', { name: 'Open in Query' }).click();
+        await expect.poll(() => j.location().pathname).toBe(`/t/${tenant}/query`);
+        await j.page.goBack();
+        await expect.poll(() => j.page.url()).toBe(url);
+        await expect.poll(() => logRows(j).count()).toBe(2);
+
+        // Changing the display zone moves no instant and reads nothing.
+        const zone = j.page.getByRole('button', { name: /^Timezone/ });
+        await j.recorder.waitForSettled();
+        j.recorder.reset();
+        for (let turn = 0; turn < 2; turn += 1) {
+          const before = await zone.getAttribute('aria-label');
+          await zone.click();
+          await expect.poll(() => zone.getAttribute('aria-label')).not.toBe(before);
+          expect(j.page.url()).toBe(url);
+        }
+        await j.recorder.waitForSettled();
+        expect(j.analytical()).toEqual([]);
+
+        // New York loses an hour on 8 March 2026 and gains one on 1 November.
+        if ((await zone.getAttribute('aria-label')) !== 'Timezone LOCAL') await zone.click();
+        for (const [day, next, hours] of [
+          ['2026-03-08', '2026-03-09', 23],
+          ['2026-11-01', '2026-11-02', 25],
+        ] as const) {
+          await button(j, 'Custom time range').click();
+          await j.page.getByLabel(/^From \(LOCAL\)/).fill(`${day}T00:00`);
+          await j.page.getByLabel(/^To \(LOCAL\)/).fill(`${next}T00:00`);
+          await button(j, 'Apply range').click();
+          await expect
+            .poll(() => (Date.parse(j.param('to') ?? '') - Date.parse(j.param('from') ?? '')) / 3_600_000)
+            .toBe(hours);
+          expect(Date.parse(j.param('from') ?? '')).toBe(Date.parse(`${day}T00:00:00${hours === 23 ? '-05:00' : '-04:00'}`));
+        }
+      },
+      { timezoneId: 'America/New_York' },
+    );
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Investigation candidate cancellation and refusal',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const bounds = recentBounds();
+    const seeded = await seedExecutions(api, 'candidate', [false, true, false]);
+    const [thirdFailed, secondPassed, firstFailed] = seeded.newestFirst.map(String);
+    const admin = await api.user('candidate-admin');
+
+    await journey(fixture, async (j) => {
+      const where = editor(j, 'Verify WHERE filter');
+      const applyWhere = async (predicate: string) => {
+        await where.fill(predicate);
+        await button(j, 'Apply').click();
+      };
+      await j.signIn(
+        admin.username,
+        consolePath(api.tenant.key, '/verify', { ...bounds, subject: [seeded.subjectName], facets: ['verdict'] }),
+      );
+      await expectVerifyIds(j, [thirdFailed, secondPassed, firstFailed]);
+      const committed = j.page.url();
+
+      // Until a candidate's rows are readable, the old rows and the old URL stay.
+      const late = await holdResponse(j.page, requestTo('POST', '/verification/search', "verdict = 'failed'"));
+      await applyWhere("verdict = 'failed'");
+      expect((await late.fetched).body).toContain(thirdFailed);
+      await waitVisible(j.page.getByText('Applying… showing the previous results.'));
+      expect(await verifyIds(j)).toHaveLength(3);
+      expect(j.page.url()).toBe(committed);
+
+      await applyWhere("verdict = 'passed'");
+      await expectVerifyIds(j, [secondPassed]);
+      late.release();
+      expect(await late.outcome).toBe('aborted');
+      await j.recorder.waitForSettled();
+      expect(await verifyIds(j)).toEqual([secondPassed]);
+      expect(j.param('where')).toBe("verdict = 'passed'");
+      await waitVisible(j.page.getByText('1 executions', { exact: true }));
+      await waitVisible(facet(j, 'verdict').locator('label', { hasText: 'passed' }));
+      expect(await facet(j, 'verdict').locator('label', { hasText: 'failed' }).count()).toBe(0);
+
+      const kept = j.page.url();
+      await applyWhere("lower(status, status) = 'x'");
+      await waitVisible(alertWith(j, 'WYRD_VALA_400_QUERY_INVALID_SQL'));
+      expect(await verifyIds(j)).toEqual([secondPassed]);
+      expect(j.page.url()).toBe(kept);
+      await button(j, 'Clear filter').click();
+      await expectVerifyIds(j, [thirdFailed, secondPassed, firstFailed]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Investigation Live hold and brush',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const bounds = recentBounds();
+    const seeded = await seedExecutions(api, 'live', Array.from({ length: 52 }, () => true));
+    const newest = seeded.newestFirst.slice(0, 50);
+    const admin = await api.user('live-admin');
+
+    await journey(fixture, async (j) => {
+      const searches = j.bodies<Bounds & { cursor?: string }>('/verification/search');
+      const summaries = j.bodies<Bounds>('/verification/summary');
+      const values = j.bodies<Bounds>('/verification/values');
+      const searchCount = () => j.requests('POST', '/verification/search').length;
+      const held = (text: string) =>
+        expect
+          .poll(
+            async () => {
+              await j.page.clock.runFor(10_000);
+              return j.page.getByText(/^Held/).first().textContent();
+            },
+            { timeout: 20_000, interval: 500 },
+          )
+          .toBe(text);
+
+      await j.signIn(admin.username, consolePath(api.tenant.key, '/verify', { ...bounds, subject: [seeded.subjectName] }));
+      await expectVerifyIds(j, newest);
+      await j.page.clock.install();
+      await button(j, 'Older').click();
+      await expectVerifyIds(j, seeded.newestFirst.slice(50));
+      expect(j.param('cursor')).toBeTruthy();
+
+      // Live always follows the first page.
+      await button(j, 'Live').click();
+      await expectVerifyIds(j, newest);
+      expect(j.param('cursor')).toBeNull();
+      expect(searches.at(-1)?.cursor).toBeUndefined();
+      await j.recorder.waitForSettled();
+
+      // A slow cycle is never overtaken, and its three reads share one window.
+      const counts = [searches.length, summaries.length, values.length];
+      const slow = await holdRequest(j.page, requestTo('POST', '/verification/search'));
+      await j.page.clock.runFor(10_000);
+      await slow.arrived;
+      await j.page.clock.runFor(20_000);
+      expect([searches.length, summaries.length, values.length]).toEqual(counts.map((count) => count + 1));
+      const windows = [searches, summaries, values].map((bodies) => ({ from: bodies.at(-1)?.from, to: bodies.at(-1)?.to }));
+      expect(windows[1]).toEqual(windows[0]);
+      expect(windows[2]).toEqual(windows[0]);
+      slow.release();
+      await j.recorder.waitForSettled();
+
+      // Rows under the pointer do not move; a repeated arrival counts once.
+      await verifyRows(j).first().hover();
+      const first = await api.execute(seeded.verifier, seeded.subject, true);
+      await held('Held · 1 new');
+      await held('Held · 1 new');
+      const second = await api.execute(seeded.verifier, seeded.subject, true);
+      await held('Held · 2 new');
+      expect(await verifyIds(j)).toEqual(newest);
+      await button(j, 'Resume').click();
+      await expectVerifyIds(j, [second, first, ...newest.slice(0, 48)]);
+
+      await button(j, 'Pause live').click();
+      await j.recorder.waitForSettled();
+      j.recorder.reset();
+      await j.page.clock.runFor(35_000);
+      expect(searchCount()).toBe(0);
+
+      // Brushing fixes the window, so it also stops Live.
+      await button(j, 'Live').click();
+      const original = { from: j.param('from'), to: j.param('to') };
+      await j.brush(plot(j, 'Verify executions timeline'), 0.5, 0.99);
+      await waitVisible(button(j, 'Reset zoom'));
+      expect(await button(j, 'Pause live').count()).toBe(0);
+      expect(Date.parse(j.param('from') ?? '')).toBeGreaterThan(Date.parse(original.from ?? ''));
+      await j.recorder.waitForSettled();
+      j.recorder.reset();
+      await j.page.clock.runFor(35_000);
+      expect(searchCount()).toBe(0);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Facets independent cache and continuation',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const seeded = await seedExecutions(api, 'facet', [true, false]);
+    const prefix = unique('facet-service');
+    const services = Array.from({ length: 12 }, (_, index) => `${prefix}-${String(index).padStart(2, '0')}`);
+    for (const service of services) await api.logs(service, [{ atMs: Date.now() - 60_000, body: 'facet line' }]);
+    await api.readable('/observe/logs/search', { ...bounds, filters: { services }, limit: 50 }, services.length);
+    const admin = await api.user('facet-admin');
+
+    await journey(fixture, async (j) => {
+      type ValuesBody = { fields: string[]; search?: string; cursors?: Record<string, string> };
+      const reads = j.bodies<ValuesBody>('/verification/values');
+      const toggle = (field: string) => facet(j, field).locator('> button').click();
+
+      // One field's failure stays in that field.
+      await intercept(
+        j.page,
+        requestTo('POST', '/verification/values'),
+        async (route) => {
+          const response = await route.fetch();
+          const answer = (await response.json()) as { facets: Array<Record<string, unknown>> };
+          const problem = { code: 'WYRD_SERVER_503_UNAVAILABLE', status: 503, title: 'Facet fault', detail: 'Injected' };
+          await route.fulfill({
+            response,
+            json: { ...answer, facets: answer.facets.map((each) => (each.field === 'verdict' ? { ...each, values: [], problem } : each)) },
+          });
+        },
+        3,
+      );
+      await j.signIn(
+        admin.username,
+        consolePath(tenant, '/verify', { ...bounds, subject: [seeded.subjectName], facets: ['status', 'verdict'] }),
+      );
+      await waitVisible(facet(j, 'verdict').getByRole('alert'));
+      await waitVisible(facet(j, 'status').getByRole('checkbox'));
+      expect(await facet(j, 'status').getByRole('alert').count()).toBe(0);
+      expect(await verifyRows(j).count()).toBe(2);
+      expect(new Set(reads[0]?.fields)).toEqual(new Set(['status', 'verdict']));
+      await j.open(j.page.url());
+      await waitVisible(facet(j, 'verdict').getByRole('checkbox'));
+
+      // Closing reads nothing, opening reads only the new field, and reopening uses what is cached.
+      await j.recorder.waitForSettled();
+      reads.length = 0;
+      j.recorder.reset();
+      await toggle('status');
+      await expect.poll(() => j.param('facets')).toBe('["verdict"]');
+      await j.recorder.waitForSettled();
+      expect(j.analytical()).toEqual([]);
+      await toggle('service_name');
+      await expect.poll(() => reads.length).toBe(1);
+      await j.recorder.waitForSettled();
+      expect(reads.map((each) => each.fields)).toEqual([['service_name']]);
+      expect(j.analytical()).toHaveLength(1);
+      await toggle('status');
+      await waitVisible(facet(j, 'status').getByRole('checkbox'));
+      await j.recorder.waitForSettled();
+      expect(reads).toHaveLength(1);
+
+      // Explicitly closing every field survives reload without falling back to the defaults.
+      await j.open(consolePath(tenant, '/verify', { ...bounds, subject: [seeded.subjectName], facets: [] }));
+      await expect.poll(() => verifyRows(j).count()).toBe(2);
+      reads.length = 0;
+      await j.page.reload();
+      await expect.poll(() => verifyRows(j).count()).toBe(2);
+      await j.recorder.waitForSettled();
+      expect(j.param('facets')).toBe('[]');
+      expect(reads).toEqual([]);
+
+      // A continuation asks for one field from the exact cursor and appends to the first page.
+      const logReads = j.bodies<ValuesBody>('/observe/values');
+      await j.open(consolePath(tenant, '/observe', { ...bounds, tab: 'logs', facets: ['service_name'] }));
+      await waitVisible(facet(j, 'service_name').getByRole('checkbox'));
+      const names = () => attributes(facet(j, 'service_name').locator('label [title]'), 'title');
+      const firstAnswer = j.page.waitForResponse(
+        (response) => requestTo('POST', '/observe/values', `"search":"${prefix}"`)(response.request()),
+      );
+      await j.page.getByLabel('Filter facet values').fill(prefix);
+      const { facets } = (await (await firstAnswer).json()) as { facets: Array<{ next_cursor: string }> };
+      await expect.poll(async () => (await names()).length).toBe(10);
+      const firstPage = await names();
+      expect(firstPage.every((name) => services.includes(name))).toBe(true);
+      await button(j, 'More values…').click();
+      await expect.poll(async () => (await names()).length).toBe(12);
+      expect((await names()).slice(0, 10)).toEqual(firstPage);
+      expect(new Set(await names())).toEqual(new Set(services));
+      expect(logReads.at(-1)).toMatchObject({
+        fields: ['service_name'],
+        search: prefix,
+        cursors: { service_name: facets[0]?.next_cursor },
+      });
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Facets autocomplete and off-page selections',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const prefix = unique('auto');
+    const services = Array.from({ length: 12 }, (_, index) => `${prefix}-${String(index).padStart(2, '0')}`);
+    for (const service of services) {
+      await api.logs(service, [{ atMs: Date.now() - 60_000, body: `line ${service}`, severity: 'WARN' }]);
+    }
+    await api.readable('/observe/logs/search', { ...bounds, filters: { services }, limit: 50 }, services.length);
+    const admin = await api.user('autocomplete-admin');
+
+    await journey(fixture, async (j) => {
+      const search = j.page.getByLabel('Filter facet values');
+      const field = facet(j, 'service_name');
+      const names = () => attributes(field.locator('label [title]'), 'title');
+      const discoveries = () => j.requests('POST', '/observe/values');
+      await j.signIn(admin.username, consolePath(tenant, '/observe', { ...bounds, tab: 'logs', facets: ['service_name'] }));
+      await waitVisible(field.getByRole('checkbox'));
+      await j.recorder.waitForSettled();
+
+      // Typing settles for 300 ms before one request.
+      await j.page.clock.install();
+      await j.page.clock.pauseAt(new Date(Date.now() + 5_000));
+      // Query results reach the page through a timer, so a paused clock must advance to show them.
+      const shownNames = async () => {
+        await j.page.clock.runFor(20);
+        return names();
+      };
+      j.recorder.reset();
+      await search.fill(prefix);
+      await j.page.clock.runFor(299);
+      expect(discoveries()).toEqual([]);
+      await j.page.clock.runFor(1);
+      await expect.poll(() => discoveries().length).toBe(1);
+      await expect.poll(async () => (await shownNames()).length).toBe(10);
+
+      // A reply for text no longer in the box changes nothing.
+      const stale = await holdResponse(j.page, requestTo('POST', '/observe/values', `"search":"${prefix}-0"`));
+      await search.fill(`${prefix}-0`);
+      await j.page.clock.runFor(300);
+      expect((await stale.fetched).body).toContain(`${prefix}-05`);
+      await search.fill(`${prefix}-11`);
+      await j.page.clock.runFor(300);
+      await expect.poll(shownNames).toEqual([`${prefix}-11`]);
+      stale.release();
+      expect(await stale.outcome).toBe('aborted');
+      expect(await shownNames()).toEqual([`${prefix}-11`]);
+      await j.page.clock.resume();
+
+      // A value found on the second page stays selected, visible and removable on the first.
+      await search.fill(prefix);
+      await expect.poll(async () => (await names()).length).toBe(10);
+      const firstPage = await names();
+      await button(j, 'More values…').click();
+      await expect.poll(async () => (await names()).length).toBe(12);
+      const offPage = (await names()).find((name) => !firstPage.includes(name)) ?? '';
+      expect(services).toContain(offPage);
+      await field.locator('label', { hasText: offPage }).click();
+      await expect.poll(() => j.param('service')).toBe(JSON.stringify([offPage]));
+      await expect.poll(() => logRows(j).count()).toBe(1);
+      await waitVisible(logRows(j).getByText(`line ${offPage}`));
+      await j.page.reload();
+      const selected = field.locator('label', { hasText: offPage });
+      await waitVisible(selected);
+      expect(await selected.getByRole('checkbox').isChecked()).toBe(true);
+
+      // Broken discovery leaves the typed predicate usable.
+      const fault = await intercept(
+        j.page,
+        requestTo('POST', '/observe/values'),
+        answerProblem(503, 'WYRD_SERVER_503_UNAVAILABLE'),
+      );
+      await editor(j, 'Observe WHERE filter').fill("severity_text = 'WARN'");
+      await button(j, 'Apply').click();
+      await expect.poll(() => j.param('where')).toBe("severity_text = 'WARN'");
+      await waitVisible(field.getByRole('alert'));
+      expect(fault.hits()).toBeGreaterThan(0);
+      expect(await logRows(j).count()).toBe(1);
+      await fault.stop();
+      await field.getByRole('button', { name: 'Retry' }).click();
+      await expect.poll(() => field.getByRole('alert').count()).toBe(0);
+      await selected.click();
+      await expect.poll(() => j.param('service')).toBeNull();
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Verify, Logs, Trace and RUM ───────────────────────────────────────── */
+
+const promptScope = (name: string) => ({ card: { family: { kind: 'Prompt', name } } });
+
+test(
+  'Verify population authorization and restoration',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const kept = await seedExecutions(api, 'kept', Array.from({ length: 52 }, (_, index) => index % 5 !== 0));
+    const revoked = await seedExecutions(api, 'revoked', [true]);
+    const [admin, reader] = await Promise.all([
+      api.user('population-admin'),
+      api.user('population-reader', [
+        { role: 'viewer', scope: promptScope(kept.subjectName) },
+        { role: 'viewer', scope: promptScope(revoked.subjectName) },
+      ]),
+    ]);
+    const newest = kept.newestFirst.slice(0, 50);
+
+    await journey(fixture, async (j) => {
+      const path = consolePath(tenant, '/verify', { ...bounds, subject: [kept.subjectName] });
+      await j.signIn(admin.username, path);
+      await expectVerifyIds(j, newest);
+      const hrefs = await attributes(verifyRows(j).locator('a[href*="/verify/executions/"]'), 'href');
+      for (const id of newest) {
+        expect(hrefs.some((href) => href.startsWith(`/t/${tenant}/verify/executions/${id}?result_id=`)), id).toBe(true);
+      }
+
+      await button(j, 'Older').click();
+      await expectVerifyIds(j, kept.newestFirst.slice(50));
+      await j.page.reload();
+      await expectVerifyIds(j, kept.newestFirst.slice(50));
+      await button(j, 'Newer').click();
+      await expectVerifyIds(j, newest);
+      await j.page.goBack();
+      await expectVerifyIds(j, kept.newestFirst.slice(50));
+
+      // One predicate reaches the rows, the totals and the facets, and a reload restores it.
+      const reads = ['search', 'summary', 'values'].map((name) => j.bodies<{ filters: { where_sql?: string } }>(`/verification/${name}`));
+      const failed = kept.newestFirst.filter((_, index) => (51 - index) % 5 === 0);
+      await editor(j, 'Verify WHERE filter').fill("verdict = 'failed'");
+      await button(j, 'Apply').click();
+      await expectVerifyIds(j, failed);
+      await expect.poll(() => reads.map((bodies) => bodies.at(-1)?.filters.where_sql)).toEqual(Array(3).fill("verdict = 'failed'"));
+      await j.page.reload();
+      await expectVerifyIds(j, failed);
+      await waitVisible(j.page.getByText(`${failed.length} executions`, { exact: true }));
+
+      // Removing one grant removes only that subject; the reader stays signed in.
+      await j.signOut(tenant);
+      const both = consolePath(tenant, '/verify', { ...bounds, subject: [revoked.subjectName, kept.subjectName].toSorted() });
+      await j.signIn(reader.username, both);
+      await expectVerifyIds(j, [...revoked.newestFirst, ...newest.slice(0, 49)]);
+      const { grants } = (await api.ok('GET', `/principals/${reader.principalId}/access`)) as {
+        grants: Array<{ binding_id: string; scope: unknown }>;
+      };
+      const grant = grants.find((each) => JSON.stringify(each).includes(revoked.subjectName));
+      if (!grant) throw new Error('the reader holds no grant on the subject to revoke');
+      await api.ok('DELETE', `/access/bindings/${grant.binding_id}`);
+      await expect
+        .poll(
+          async () => {
+            await j.page.reload();
+            await waitVisible(verifyRows(j));
+            return verifyIds(j);
+          },
+          { timeout: 30_000, interval: 500 },
+        )
+        .toEqual(newest);
+      expect(j.location().pathname).toBe(`/t/${tenant}/verify`);
+      await j.open(consolePath(tenant, `/verify/executions/${revoked.newestFirst[0]}`));
+      await waitVisible(j.page.getByRole('heading', { name: 'Execution unavailable' }));
+      await j.open(consolePath(tenant, `/verify/executions/${newest[0]}`));
+      await waitVisible(j.page.getByText(`execution · ${newest[0]}`));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Logs selected detail and history',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const service = unique('log-service');
+    const now = Date.now();
+    const records: LogSeed[] = Array.from({ length: 52 }, (_, index) => ({
+      atMs: now - (60 + index) * 1_000,
+      body: `${service} line ${index}`,
+      severity: index % 4 === 0 ? 'ERROR' : 'INFO',
+    }));
+    await api.logs(service, records);
+    await api.readable('/observe/logs/search', { ...bounds, filters: { services: [service] }, limit: 50 }, 50);
+    const admin = await api.user('logs-admin');
+
+    await journey(fixture, async (j) => {
+      const bodiesShown = async () => (await logRows(j).allTextContents()).map((text) => /line (\d+)/.exec(text)?.[1]);
+      const lines = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => String(from + index));
+      await j.signIn(admin.username, consolePath(tenant, '/observe', { ...bounds, tab: 'logs', service: [service], facets: [] }));
+      await expect.poll(bodiesShown).toEqual(lines(0, 50));
+      await button(j, 'Older').click();
+      await expect.poll(bodiesShown).toEqual(lines(50, 52));
+      await button(j, 'Newer').click();
+      await expect.poll(bodiesShown).toEqual(lines(0, 50));
+
+      // Presentation lives in the URL and reads nothing.
+      await j.recorder.waitForSettled();
+      j.recorder.reset();
+      await button(j, 'Flip columns').click();
+      await expect.poll(() => j.param('cols')).toBe('["trace","body","service","severity","time"]');
+      expect(await j.page.locator('thead th').allTextContents()).toEqual(['trace', 'body', 'service', 'severity', 'time']);
+      await button(j, 'Wrap').click();
+      await expect.poll(() => j.param('wrap')).toBe('1');
+      expect(j.analytical()).toEqual([]);
+
+      // One selected record opens from its row, its URL, Back and Forward.
+      const drawer = j.page.getByRole('dialog', { name: 'Log record' });
+      await logRows(j).nth(7).click();
+      await waitVisible(drawer.getByText(`${service} line 7`));
+      const selected = JSON.parse(j.param('log') ?? 'null') as { row_id: string } | null;
+      expect(await logRows(j).nth(7).getAttribute('data-log-id')).toContain(selected?.row_id ?? 'no selected log');
+      await j.page.reload();
+      await waitVisible(drawer.getByText(`${service} line 7`));
+      await j.page.goBack();
+      await expect.poll(() => drawer.count()).toBe(0);
+      expect(j.param('log')).toBeNull();
+      await j.page.goForward();
+      await waitVisible(drawer.getByText(`${service} line 7`));
+      await j.page.keyboard.press('Escape');
+      await expect.poll(() => drawer.count()).toBe(0);
+
+      await j.page.getByRole('link', { name: 'Open in Query' }).click();
+      await expect.poll(() => j.param('sql') ?? '').toContain('bifrost.logs.records');
+      expect(j.requests('POST', '/analytics/execute')).toEqual([]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+const spanId = (value: number) => value.toString(16).padStart(16, '0');
+
+/**
+ * Eleven spans in start order: a tree, one span whose parent was never
+ * recorded, two spans that parent each other, and a child of that cycle.
+ */
+function malformedTrace(traceId: string, startMs: number): SpanSeed[] {
+  const span = (id: number, parent: number | null, name: string, offset: number, durationMs: number): SpanSeed => ({
+    traceId,
+    spanId: spanId(id),
+    ...(parent === null ? {} : { parentSpanId: spanId(parent) }),
+    name,
+    startMs: startMs + offset,
+    durationMs,
+  });
+  return [
+    { ...span(1, null, 'root-op', 0, 500), attributes: { 'gen_ai.request.model': 'gpt-4o', 'http.request.method': 'POST' } },
+    span(2, 1, 'shared-op', 50, 200),
+    span(4, 2, 'leaf-a', 60, 90),
+    { ...span(3, 1, 'shared-op', 100, 180), failed: true },
+    span(5, 3, 'leaf-b', 120, 80),
+    span(6, 0x99, 'orphan-span', 150, 60),
+    span(7, 8, 'cycle-a', 200, 70),
+    span(8, 7, 'cycle-b', 210, 50),
+    span(11, 7, 'cycle-child', 220, 20),
+    span(9, 1, 'child-c', 260, 100),
+    span(10, 9, 'child-d', 280, 40),
+  ];
+}
+
+test(
+  'Trace origin and exact correlated logs',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const [service, traceId, otherTrace] = [unique('trace-service'), newTraceId(), newTraceId()];
+    const start = Date.now() - 60_000;
+    await api.spans(service, [
+      ...malformedTrace(traceId, start),
+      { traceId: otherTrace, spanId: spanId(10), name: 'foreign-op', startMs: start, durationMs: 500 },
+    ]);
+    // Both traces use span id 10, and only one of them owns each log.
+    const log = (body: string, owner: string, span: number, offset: number): LogSeed => ({
+      atMs: start + offset,
+      body: `${service} ${body}`,
+      traceId: owner,
+      spanId: spanId(span),
+    });
+    await api.logs(service, [
+      log('own-1', traceId, 10, 285),
+      log('own-2', traceId, 10, 300),
+      log('sibling', traceId, 9, 300),
+      log('foreign', otherTrace, 10, 300),
+    ]);
+    await api.readable(`/observe/traces/${traceId}/spans`, { limit: 50 }, 11);
+    await api.readable('/observe/logs/search', { ...bounds, filters: { services: [service] }, limit: 50 }, 4);
+    const admin = await api.user('trace-admin');
+
+    await journey(fixture, async (j) => {
+      const spanReads = j.bodies<{ highlight_from: string; highlight_to: string; highlight_filters: unknown }>(`/traces/${traceId}/spans`);
+      const origin = consolePath(tenant, '/observe', {
+        tab: 'spans',
+        ...bounds,
+        service: [service],
+        model: ['gpt-4o'],
+        facets: ['gen_ai_request_model'],
+      });
+      await j.signIn(admin.username, origin);
+      const rootLink = j.page.locator('tbody a', { hasText: 'root-op' });
+      await waitVisible(rootLink);
+      const originUrl = j.location();
+      await rootLink.first().click();
+      await expect.poll(() => j.location().pathname).toBe(`/t/${tenant}/observe/traces/${traceId}`);
+      await expect.poll(() => spanReads.length).toBeGreaterThan(0);
+      expect(spanReads[0]).toMatchObject({
+        highlight_from: bounds.from,
+        highlight_to: bounds.to,
+        highlight_filters: { services: [service], gen_ai_models: ['gpt-4o'] },
+      });
+      const spans = j.page.locator('button[data-span-id]');
+      await expect.poll(() => spans.count()).toBe(11);
+      expect(await attributes(j.page.locator('button[data-matched="true"]'), 'data-span-id')).toEqual([spanId(1)]);
+
+      // The same spans, drawn another way, need no new read.
+      await j.recorder.waitForSettled();
+      j.recorder.reset();
+      for (const view of ['Tree', 'Graph', 'Waterfall']) {
+        await button(j, view).click();
+        await expect.poll(() => spans.count()).toBe(11);
+      }
+      await j.recorder.waitForSettled();
+      expect(j.analytical()).toEqual([]);
+
+      await j.page.getByRole('link', { name: 'Back to Spans' }).click();
+      await expect.poll(() => j.location().pathname).toBe(originUrl.pathname);
+      expect(Object.fromEntries(j.location().searchParams)).toMatchObject(Object.fromEntries(originUrl.searchParams));
+
+      // A span beyond the loaded page still resolves its own logs, by trace and span together.
+      await intercept(j.page, requestTo('POST', `/traces/${traceId}/spans`), async (route) => {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        await route.continue({ postData: JSON.stringify({ ...body, limit: 5 }) });
+      });
+      const logReads = j.bodies<{ filters: unknown }>('/observe/logs/search');
+      await j.open(consolePath(tenant, `/observe/traces/${traceId}`, { span: spanId(10) }));
+      await expect.poll(() => spans.count()).toBe(5);
+      const inspector = j.page.locator('aside[aria-label="Span inspector"]');
+      await waitVisible(inspector.getByText('child-d'));
+      await inspector.getByRole('button', { name: 'Correlated logs' }).click();
+      const logs = inspector.locator('button[aria-pressed]', { hasText: service });
+      const logNames = async () => (await logs.allTextContents()).map((text) => /(own-\d|sibling|foreign)/.exec(text)?.[1]).toSorted();
+      await expect.poll(logNames).toEqual(['own-1', 'own-2']);
+      expect(logReads.at(-1)?.filters).toEqual({ trace_id: traceId, span_id: spanId(10) });
+      await inspector.getByRole('button', { name: 'Whole trace' }).click();
+      await expect.poll(logNames).toEqual(['own-1', 'own-2', 'sibling']);
+      expect(logReads.at(-1)?.filters).toEqual({ trace_id: traceId });
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Trace tied pagination and malformed hierarchy',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [service, malformed, tied] = [unique('tied-service'), newTraceId(), newTraceId()];
+    const start = Date.now() - 60_000;
+    const last = 10_001;
+    await api.spans(service, malformedTrace(malformed, start));
+    // 10,001 spans share one start time, so only the span id orders the page boundary.
+    await api.spans(
+      service,
+      Array.from({ length: last }, (_, index) => ({
+        traceId: tied,
+        spanId: spanId(index + 1),
+        ...(index === last - 1 ? { parentSpanId: 'f'.repeat(16) } : index > 0 ? { parentSpanId: spanId(1) } : {}),
+        name: index === last - 1 ? 'last-tied-span' : `tied-op-${index}`,
+        startMs: start,
+        durationMs: 50,
+      })),
+    );
+    await api.readable(`/observe/traces/${malformed}/spans`, { limit: 50 }, 11);
+    await expect
+      .poll(
+        async () => {
+          const { json } = await api.call('POST', `/observe/traces/${tied}/spans`, { limit: 10_000 });
+          return [(json.items as unknown[] | undefined)?.length, Boolean(json.next_cursor)];
+        },
+        { timeout: 60_000, interval: 500 },
+      )
+      .toEqual([10_000, true]);
+    const admin = await api.user('hierarchy-admin');
+
+    await journey(fixture, async (j) => {
+      await j.signIn(admin.username, consolePath(tenant, `/observe/traces/${malformed}`, { view: 'graph' }));
+      const spans = j.page.locator('button[data-span-id]');
+      await expect.poll(() => spans.count()).toBe(11);
+      const marked = (label: string) =>
+        attributes(spans.filter({ has: j.page.getByText(label, { exact: true }) }), 'data-span-id');
+      expect(new Set(await marked('cycle'))).toEqual(new Set([spanId(7), spanId(8)]));
+      expect(await marked('orphan')).toEqual([spanId(6)]);
+      const cycleEdges = j.page.locator('path[data-edge-cycle="true"]');
+      expect(new Set(await attributes(cycleEdges, 'data-edge-source'))).toEqual(new Set([spanId(7), spanId(8)]));
+      expect(await j.page.locator(`path[data-edge-source="${spanId(7)}"][data-edge-target="${spanId(11)}"]`).count()).toBe(1);
+      await button(j, 'Tree').click();
+      await expect.poll(async () => new Set(await attributes(spans, 'data-span-id')).size).toBe(11);
+      expect(await spans.count()).toBe(11);
+      expect(new Set(await marked('cycle'))).toEqual(new Set([spanId(7), spanId(8)]));
+
+      const list = j.page.locator('[aria-label="Trace spans list"]');
+      const mounted = () => list.locator('button[data-span-id]').count();
+      const fault = await intercept(
+        j.page,
+        requestTo('POST', `/traces/${tied}/spans`, '"cursor":"'),
+        answerProblem(503, 'WYRD_SERVER_503_UNAVAILABLE'),
+      );
+      await j.open(consolePath(tenant, `/observe/traces/${tied}`, { span: spanId(last) }));
+      await waitVisible(j.page.getByText(/10000 spans loaded \(more available\)/), 30_000);
+      await waitVisible(j.page.locator('aside[aria-label="Span inspector"]').getByText('last-tied-span'));
+      expect(await mounted()).toBeGreaterThan(5);
+      expect(await mounted()).toBeLessThan(120);
+      // Until every page is loaded, a missing parent may simply be on a later one.
+      expect(await list.getByText('orphan', { exact: true }).count()).toBe(0);
+
+      await button(j, 'Load more spans').click();
+      await waitVisible(button(j, 'Retry load more'));
+      expect(fault.hits()).toBe(3);
+      await waitVisible(j.page.getByText(/10000 spans loaded \(more available\)/));
+      await fault.stop();
+      await button(j, 'Retry load more').click();
+      await waitVisible(j.page.getByText(/10001 spans loaded ·/), 30_000);
+      await list.evaluate((element) => {
+        element.scrollTop = element.scrollHeight;
+      });
+      const final = list.locator(`button[data-span-id="${spanId(last)}"]`);
+      await waitVisible(final.getByText('last-tied-span'));
+      await waitVisible(final.getByText('orphan', { exact: true }));
+      expect(await mounted()).toBeLessThan(120);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/** A version 7 UUID, which RUM batches and events carry. */
+function uuidV7(): string {
+  const time = Date.now().toString(16).padStart(12, '0');
+  const random = crypto.randomUUID();
+  return `${time.slice(0, 8)}-${time.slice(8)}-7${random.slice(15)}`;
+}
+
+test(
+  'RUM retained continuation and page labels',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const [service, app] = [unique('rum-service'), unique('rum-app')];
+    await api.card('Service', service, { description: 'RUM service' });
+    await api.ok('PUT', `/rum/applications/${app}`, { service, environments: ['prod'] });
+    const sessions = Array.from({ length: 51 }, uuidV7);
+    const at = Date.now() - 120_000;
+    const failure = (session: string, sequence: number) => ({
+      event_id: uuidV7(),
+      session_id: session,
+      sequence,
+      client_time: new Date(at + sequence * 100).toISOString(),
+      kind: 'error',
+      error: { source: 'error', type: 'TypeError', message: 'checkout failed' },
+    });
+    const busiest = sessions[0] ?? '';
+    await api.ok('POST', `/rum/applications/${app}/batches`, {
+      batch_id: uuidV7(),
+      release: '1.0.0',
+      environment: 'prod',
+      sample_rate: 1,
+      sdk: { name: 'board', version: '1.0.0' },
+      events: [...sessions.map((session) => failure(session, 0)), ...Array.from({ length: 50 }, (_, index) => failure(busiest, index + 1))],
+    });
+    const bounds = recentBounds();
+    const admin = await api.user('rum-admin');
+    type Explorer = {
+      sessions?: { sessions: Array<{ session_id: string }>; next_cursor?: string | null };
+      timeline?: { events: Array<{ event: { event_id: string } }>; next_cursor?: string | null };
+    };
+    const explorer = new URLSearchParams({ app, applications: 'true', tab: 'sessions', ...bounds });
+    await expect
+      .poll(async () => ((await api.call('GET', `/rum/explorer?${explorer}`)).json as Explorer).sessions?.next_cursor ?? null, {
+        timeout: 30_000,
+        interval: 250,
+      })
+      .toEqual(expect.any(String));
+
+    await journey(fixture, async (j) => {
+      const answer = async (act: () => Promise<unknown>) => {
+        const response = j.page.waitForResponse((each) => new URL(each.url()).pathname.endsWith('/rum/explorer'));
+        await act();
+        const received = await response;
+        return { asked: new URL(received.url()).searchParams, data: (await received.json()) as Explorer };
+      };
+      const section = (title: string | RegExp) =>
+        j.page.locator('section').filter({ has: j.page.getByRole('heading', { name: title }) });
+      const ids = (data: Explorer) => (data.sessions?.sessions ?? []).map((each) => each.session_id);
+
+      const first = await answer(() =>
+        j.signIn(admin.username, consolePath(tenant, '/observe', { ...bounds, tab: 'rum', rumApp: app })),
+      );
+      await waitVisible(j.page.getByText('50 sessions shown', { exact: true }));
+      const second = await answer(() => section('Sessions').getByRole('button', { name: 'Next page' }).click());
+      expect(second.asked.get('cursor')).toBe(first.data.sessions?.next_cursor);
+      expect(j.param('rumCursor')).toBe(first.data.sessions?.next_cursor);
+      await waitVisible(j.page.getByText('1 sessions shown', { exact: true }));
+      expect(new Set([...ids(first.data), ...ids(second.data)])).toEqual(new Set(sessions));
+      await j.page.reload();
+      await waitVisible(j.page.getByText('1 sessions shown', { exact: true }));
+      await section('Sessions').getByRole('button', { name: 'First page' }).click();
+      await waitVisible(j.page.getByText('50 sessions shown', { exact: true }));
+      expect(j.param('rumCursor')).toBeNull();
+
+      const events = await answer(() =>
+        j.open(consolePath(tenant, '/observe', { ...bounds, tab: 'rum', rumApp: app, rumSession: busiest })),
+      );
+      await waitVisible(j.page.getByText('50 events shown', { exact: true }));
+      const moreEvents = await answer(() => section(/^Session /).getByRole('button', { name: 'Next page' }).click());
+      expect(moreEvents.asked.get('event_cursor')).toBe(events.data.timeline?.next_cursor);
+      expect(moreEvents.asked.get('session')).toBe(busiest);
+      await waitVisible(j.page.getByText('1 events shown', { exact: true }));
+      // Turning the event page keeps the session page beside it.
+      await waitVisible(j.page.getByText('50 sessions shown', { exact: true }));
+
+      await button(j, 'Errors').click();
+      await waitVisible(j.page.getByText('1 error groups shown', { exact: true }));
+      await button(j, 'TypeError: checkout failed').click();
+      await waitVisible(j.page.getByText('50 occurrences shown', { exact: true }));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Overview, Metrics and authored charts ─────────────────────────────── */
+
+/**
+ * One hundred operations in twelve traces, ten of them failed: fifty at each of
+ * two instants an hour apart, all lasting 250 ms.
+ */
+function overviewSpans(startMs: number): SpanSeed[] {
+  const traces = Array.from({ length: 12 }, newTraceId);
+  return Array.from({ length: 100 }, (_, index) => {
+    const failed = index % 10 === 0;
+    // The two traces at the front hold every failure.
+    const trace = failed ? (index % 20 === 0 ? 0 : 1) : 2 + Math.floor(index / 10);
+    return {
+      traceId: traces[trace] ?? '',
+      spanId: spanId(index + 1),
+      name: failed ? `charge-${index}` : 'browse',
+      startMs: startMs + (index < 50 ? 0 : 3_600_000),
+      durationMs: 250,
+      ...(failed ? { failed, message: `card ${index} declined` } : {}),
+    };
+  });
+}
+
+const markValues = async (series: Locator) =>
+  (await attributes(series.locator('[data-value]'), 'data-value')).map(Number);
+const seriesOf = (chart: Locator, key: string) => chart.locator(`g[data-series-key=${JSON.stringify(key)}]`);
+
+test(
+  'Overview filtered analytical quantities',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const bounds = recentBounds();
+    const service = unique('overview-service');
+    const start = Date.now() - 90 * 60_000;
+    await api.spans(service, overviewSpans(start));
+    await api.logs(
+      service,
+      Array.from({ length: 37 }, (_, index) => ({ atMs: start + index, body: 'line', severity: index < 3 ? 'ERROR' : 'INFO' })),
+    );
+    // The same service elsewhere and another service here: either one leaks if a filter is dropped.
+    await api.spans(service, overviewSpans(start), 'staging');
+    await api.logs(service, [{ atMs: start, body: 'staging', severity: 'ERROR' }], 'staging');
+    await api.spans(unique('overview-other'), overviewSpans(start));
+    const filters = { services: [service], environments: ['prod'] };
+    await api.readable('/observe/traces/search', { ...bounds, filters, limit: 50 }, 12);
+    await api.readable('/observe/logs/search', { ...bounds, filters, limit: 50 }, 37);
+    const admin = await api.user('overview-admin');
+
+    await journey(fixture, async (j) => {
+      const bodies = j.bodies<{ section: string; filters: unknown }>('/observe/overview/section');
+      await j.signIn(
+        admin.username,
+        consolePath(api.tenant.key, '/observe', { ...bounds, tab: 'overview', service: [service], env: ['prod'] }),
+      );
+      const volume = plot(j, 'Request volume');
+      await waitVisible(volume);
+      await j.recorder.waitForSettled();
+      expect(new Set(bodies.map((each) => each.section)).size).toBe(8);
+      expect(bodies).toHaveLength(8);
+      for (const body of bodies) expect(body, body.section).toMatchObject({ ...bounds, filters });
+      expect(j.requests('POST', '/observe/overview/selectors')).toEqual([]);
+
+      const succeeded = await markValues(seriesOf(volume, 'succeeded'));
+      const errors = await markValues(seriesOf(volume, 'errors'));
+      expect(succeeded.filter((value) => value !== 0)).toEqual([45, 45]);
+      expect(errors.filter((value) => value !== 0)).toEqual([5, 5]);
+      // Empty buckets count zero requests but have no rate and no latency.
+      expect(succeeded.filter((value) => value === 0).length).toBeGreaterThan(0);
+      for (const [title, key, value] of [
+        ['Error rate', 'error_rate', 10],
+        ['Latency', 'p95', 250],
+      ] as const) {
+        const series = seriesOf(plot(j, title), key);
+        const values = await markValues(series);
+        expect(values, title).toHaveLength(2);
+        for (const each of values) expect(each, title).toBeCloseTo(value, 0);
+        expect((await series.locator('path').getAttribute('d'))?.match(/M/g), title).toHaveLength(2);
+      }
+      for (const text of ['100 spans · 10 errors', '3 errors']) await waitVisible(j.page.getByText(text, { exact: true }));
+      for (const [label, value] of [['Traces', '12'], ['Logs', '37'], ['Services', '1']] as const) {
+        const card = j.page.locator('section').filter({ has: j.page.getByText(label, { exact: true }) });
+        await waitVisible(card.getByText(value, { exact: true }));
+      }
+      const row = j.page.locator('tr', { has: j.page.locator(`td[title="${service}"]`) });
+      expect(await row.locator('td').allTextContents()).toEqual([service, '100', '10', '10%', '250ms']);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Overview independent service and failure sections',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const service = unique('section-service');
+    const start = Date.now() - 10 * 60_000;
+    const [traceId, failing] = [newTraceId(), spanId(2)];
+    await api.spans(service, [
+      { traceId, spanId: spanId(1), name: 'checkout', startMs: start, durationMs: 100 },
+      { traceId, spanId: failing, parentSpanId: spanId(1), name: 'charge', startMs: start, durationMs: 50, failed: true, message: 'card declined' },
+    ]);
+    await api.readable(`/observe/traces/${traceId}/spans`, { limit: 10 }, 2);
+    const admin = await api.user('section-admin');
+
+    await journey(fixture, async (j) => {
+      const section = '/observe/overview/section';
+      const services = await holdRequest(j.page, requestTo('POST', section, '"section":"services"'));
+      const failures = await intercept(
+        j.page,
+        requestTo('POST', section, '"section":"failures"'),
+        answerProblem(503, 'WYRD_SERVER_503_UNAVAILABLE'),
+        3,
+      );
+      await j.signIn(admin.username, consolePath(tenant, '/observe', { ...bounds, tab: 'overview', service: [service] }));
+      await services.arrived;
+      const failurePanel = j.page.locator('section').filter({ has: j.page.getByRole('heading', { name: 'Recent failures' }) });
+      await waitVisible(failurePanel.getByRole('alert'));
+      expect(failures.hits()).toBe(3);
+      await waitVisible(plot(j, 'Request volume'));
+      await waitVisible(j.page.getByText('2 spans · 1 errors', { exact: true }));
+      const row = j.page.locator(`td[title="${service}"]`);
+      expect(await row.count()).toBe(0);
+
+      const retried = j.bodies<{ section: string }>(section);
+      await failurePanel.getByRole('button', { name: 'Retry' }).click();
+      const link = failurePanel.getByRole('link', { name: 'charge' });
+      await waitVisible(link);
+      await waitVisible(failurePanel.getByText('card declined'));
+      expect(retried.map((each) => each.section)).toEqual(['failures']);
+      expect(await row.count()).toBe(0);
+      services.release();
+      await waitVisible(row);
+
+      const href = new URL((await link.getAttribute('href')) ?? '', fixture.server);
+      expect(href.pathname).toBe(`/t/${tenant}/observe/traces/${traceId}`);
+      expect(href.searchParams.get('span')).toBe(failing);
+      expect(JSON.parse(href.searchParams.get('origin') ?? 'null')).toMatchObject({ ...bounds, tab: 'spans', filters: { services: [service] } });
+
+      // The selectors are read only once someone opens them.
+      expect(j.requests('POST', '/observe/overview/selectors')).toEqual([]);
+      await button(j, `Filter service / environment (${service})`).click();
+      await waitVisible(j.page.getByRole('checkbox', { name: 'prod' }));
+      expect(j.requests('POST', '/observe/overview/selectors')).toHaveLength(1);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+const metricChart = (j: Journey, metric: string) => plot(j, `Metric ${metric}`);
+const metricButton = (j: Journey, metric: string) => j.page.locator('button[aria-pressed]', { hasText: metric });
+const metricsPath = (tenant: string, search: Readonly<Record<string, unknown>>) =>
+  consolePath(tenant, '/observe', { tab: 'metrics', ...search });
+const seriesPath = '/observe/metrics/series';
+
+/** The group values of every drawn series. */
+const drawnGroups = async (j: Journey, metric: string) =>
+  (await attributes(metricChart(j, metric).locator('g[data-series-key]'), 'data-series-key')).map((key) => JSON.parse(key) as unknown);
+const drawnValues = (j: Journey, metric: string) => markValues(metricChart(j, metric));
+
+async function metricReadable(api: TenantApi, bounds: Bounds, service: string, metric: string, points: number): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const { json } = await api.call('POST', '/observe/metrics/names', { ...bounds, filters: { services: [service] }, limit: 100 });
+        const items = (json.items ?? []) as Array<{ metric_name: string; point_count: number }>;
+        return items.find((each) => each.metric_name === metric)?.point_count ?? 0;
+      },
+      { timeout: 30_000, interval: 250 },
+    )
+    .toBe(points);
+}
+
+test(
+  'Metric values identity grouping and overflow',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const [service, metric, crowded] = [unique('group-service'), unique('grouped.latency'), unique('crowded.latency')];
+    const at = Date.now() - 60_000;
+    await api.gauges(service, {
+      [metric]: [
+        { atMs: at, value: 10, attributes: { region: 'us-east', runtime: 'node' } },
+        { atMs: at, value: 20, attributes: { region: 'us-east', runtime: 'python' } },
+        { atMs: at, value: 30, attributes: { region: '(none)', runtime: 'node' } },
+        { atMs: at, value: 40, attributes: { runtime: 'node' } },
+      ],
+      [crowded]: Array.from({ length: 21 }, (_, group) =>
+        // Later groups report more points, so the ten most active are 11 to 20.
+        Array.from({ length: group + 1 }, (_unused, point) => ({
+          atMs: at - point * 1_000,
+          value: group,
+          attributes: { region: `region-${String(group).padStart(2, '0')}` },
+        })),
+      ).flat(),
+    });
+    await metricReadable(api, bounds, service, crowded, 231);
+    const admin = await api.user('grouping-admin');
+
+    await journey(fixture, async (j) => {
+      const bodies = j.bodies<{ group_by?: string[] }>(seriesPath);
+      const [region, runtime] = ['attributes.region', 'attributes.runtime'];
+      await j.signIn(admin.username, metricsPath(tenant, { ...bounds, service: [service], metric }));
+      await expect.poll(() => drawnGroups(j, metric)).toEqual([{}]);
+      expect(j.requests('POST', '/observe/metrics/group-keys')).toEqual([]);
+      await button(j, 'Group by…').click();
+      const select = j.page.getByLabel('Group metric series by');
+      await expect.poll(() => attributes(select.locator('option'), 'value')).toEqual(expect.arrayContaining(['', region, runtime]));
+      expect(j.requests('POST', '/observe/metrics/group-keys')).toHaveLength(1);
+      await select.selectOption(region);
+      await expect.poll(async () => (await drawnGroups(j, metric)).length).toBe(3);
+      await select.selectOption(runtime);
+      await expect.poll(async () => (await drawnGroups(j, metric)).length).toBe(4);
+      expect(j.param('groupBy')).toBe(JSON.stringify([region, runtime]));
+      expect(bodies.at(-1)?.group_by).toEqual([region, runtime]);
+      // An absent region and a region called "(none)" are two different groups.
+      const groups = await drawnGroups(j, metric);
+      for (const group of [
+        { [region]: 'us-east', [runtime]: 'node' },
+        { [region]: 'us-east', [runtime]: 'python' },
+        { [region]: '(none)', [runtime]: 'node' },
+        { [region]: null, [runtime]: 'node' },
+      ]) {
+        expect(groups).toContainEqual(group);
+      }
+      expect((await drawnValues(j, metric)).toSorted()).toEqual([10, 20, 30, 40]);
+      await waitVisible(j.page.getByText(`${region}: ∅ (null) · ${runtime}: node`));
+      await waitVisible(j.page.getByText(`${region}: (none) · ${runtime}: node`));
+      expect(await j.page.getByText('Not every series is shown').count()).toBe(0);
+      await j.page.getByRole('button', { name: `Remove grouping ${region}` }).click();
+      await expect.poll(() => drawnGroups(j, metric)).toHaveLength(2);
+
+      await j.open(metricsPath(tenant, { ...bounds, service: [service], metric: crowded, groupBy: [region] }));
+      await waitVisible(j.page.getByText('Not every series is shown'));
+      const expected = Array.from({ length: 10 }, (_, index) => ({ [region]: `region-${index + 11}` }));
+      const shown = await drawnGroups(j, crowded);
+      expect(shown).toHaveLength(10);
+      expect(shown).toEqual(expect.arrayContaining(expected));
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Metric values discovery selection and reset',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const [service, prefix] = [unique('names-service'), unique('names')];
+    const names = Array.from({ length: 101 }, (_, index) => `${prefix}.${String(index).padStart(3, '0')}`);
+    const at = Date.now() - 120_000;
+    const filters = { services: [service] };
+    await api.gauges(service, Object.fromEntries(names.map((name) => [name, [{ atMs: at, value: 1 }]])));
+    await api.readable('/observe/metrics/names', { ...bounds, filters, limit: 100 }, 100);
+    const discovered = await api.ok('POST', '/observe/metrics/names', { ...bounds, filters, limit: 100 });
+    const listed = new Set((discovered.items as Array<{ metric_name: string }>).map((each) => each.metric_name));
+    // The one name the first hundred leave out, then given enough points for a second page.
+    const outside = names.find((name) => !listed.has(name)) ?? '';
+    expect(outside).not.toBe('');
+    const paged = unique('paged.metric');
+    const pagedService = unique('paged-service');
+    await api.gauges(pagedService, {
+      [paged]: Array.from({ length: 60 }, (_, index) => ({ atMs: at + index * 1_000, value: index, attributes: { region: 'us-east' } })),
+      [`${paged}.other`]: [{ atMs: at, value: 7 }],
+    });
+    await metricReadable(api, bounds, pagedService, paged, 60);
+    const admin = await api.user('discovery-admin');
+
+    await journey(fixture, async (j) => {
+      const series = j.bodies(seriesPath);
+      const points = j.bodies('/observe/metrics/points');
+      await j.signIn(admin.username, metricsPath(tenant, { ...bounds, service: [service], metric: outside }));
+      await waitVisible(j.page.getByText('Selected; not in this list'));
+      await expect.poll(() => drawnValues(j, outside)).toEqual([1]);
+      await j.page.getByLabel('Time range preset').selectOption('6h');
+      await expect.poll(() => series.length).toBe(2);
+      await expect.poll(() => drawnValues(j, outside)).toEqual([1]);
+      expect(points.length).toBeGreaterThan(1);
+      for (const body of [...series, ...points]) expect(body).toMatchObject({ metric_name: outside, filters });
+      await j.page.getByLabel('Search metrics').fill(outside);
+      await waitVisible(metricButton(j, outside));
+      expect(await metricButton(j, outside).getAttribute('aria-pressed')).toBe('true');
+      expect(await j.page.getByText('Selected; not in this list').count()).toBe(0);
+
+      const pointValues = async () => (await j.page.locator('tbody tr td:nth-child(4)').allTextContents()).map(Number);
+      await j.open(
+        metricsPath(tenant, { ...bounds, service: [pagedService], metric: paged, agg: 'max', groupBy: ['attributes.region'] }),
+      );
+      await waitVisible(j.page.getByText('50 points', { exact: true }));
+      const firstPage = await pointValues();
+      await button(j, 'Older').click();
+      await waitVisible(j.page.getByText('10 points', { exact: true }));
+      expect(new Set([...firstPage, ...(await pointValues())])).toEqual(new Set(Array.from({ length: 60 }, (_, index) => index)));
+      await button(j, 'Newer').click();
+      await waitVisible(j.page.getByText('50 points', { exact: true }));
+      expect(await pointValues()).toEqual(firstPage);
+
+      // Another metric starts from its own defaults.
+      await metricButton(j, `${paged}.other`).click();
+      await expect.poll(() => drawnValues(j, `${paged}.other`)).toEqual([7]);
+      expect([j.param('metric'), j.param('agg'), j.param('groupBy')]).toEqual([`${paged}.other`, null, null]);
+      expect(JSON.parse(j.param('identity') ?? 'null')).toMatchObject({ metric_name: `${paged}.other` });
+      expect(series.at(-1)).not.toHaveProperty('group_by');
+      expect(series.at(-1)).not.toHaveProperty('aggregation');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Charts authored series gaps and brushing',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const hour = 3_600_000;
+    const top = Math.floor(Date.now() / hour) * hour;
+    const instants = [top - 4 * hour, top - 3 * hour, top - 2 * hour].map((ms) => new Date(ms).toISOString());
+    const bounds = { from: new Date(top - 6 * hour).toISOString(), to: new Date(top).toISOString() };
+    const constantRows = (rows: readonly string[]) =>
+      rows.map((columns) => `SELECT ${columns} FROM bifrost.traces.spans`).join(' UNION ALL ');
+    // An aggregate makes each arm answer exactly one row, however many spans exist.
+    const value = (constant: number) => `${constant} + 0 * count(*)`;
+    const authored = (id: string, title: string, y: number, sql: string, visualization: unknown) => ({
+      id,
+      title,
+      layout: { x: 0, y, w: 12, h: 5 },
+      chart: { inline: { query: { inline: { sql } }, visualization } },
+    });
+    const definition = dashboardDefinition(
+      authored(
+        'lines',
+        'Two measures',
+        0,
+        constantRows([
+          `'${instants[0]}'::timestamptz AS at, ${value(10)} AS a, ${value(1)} AS b`,
+          `'${instants[1]}'::timestamptz AS at, CAST(NULL AS BIGINT) AS a, ${value(2)} AS b`,
+          `'${instants[2]}'::timestamptz AS at, ${value(30)} AS a, ${value(3)} AS b`,
+        ]),
+        { type: 'timeseries', x: 'at', y: ['a', 'b'] },
+      ),
+      authored(
+        'groups',
+        'Grouped measure',
+        5,
+        `${constantRows([
+          `'${instants[0]}'::timestamptz AS at, 'east' AS region, ${value(5)} AS n`,
+          `'${instants[1]}'::timestamptz AS at, 'west' AS region, ${value(6)} AS n`,
+        ])} ORDER BY at`,
+        { type: 'timeseries', x: 'at', y: ['n'], series: 'region', mark: 'bar' },
+      ),
+      authored(
+        'bars',
+        'Categories',
+        10,
+        constantRows([`'alpha' AS k, ${value(4)} AS a, ${value(-2)} AS b`]),
+        { type: 'bar', x: 'k', y: ['a', 'b'] },
+      ),
+    );
+    const id = await api.asset(unique('Authored charts'), definition);
+    const admin = await api.user('chart-admin');
+
+    await journey(fixture, async (j) => {
+      const execute = `/dashboards/${id}/execute`;
+      const bodies = j.bodies<{ selections: { range: Bounds } }>(execute);
+      await j.signIn(admin.username, consolePath(api.tenant.key, `/dashboards/${id}`, bounds));
+      const lines = plot(j, 'Two measures');
+      await waitVisible(lines);
+      expect(await attributes(lines.locator('g[data-series-key]'), 'data-series-key')).toEqual(['a', 'b']);
+      expect(await attributes(panel(j, 'lines').locator('[data-legend-series]'), 'data-legend-series')).toEqual(['a', 'b']);
+      expect(await markValues(seriesOf(lines, 'a'))).toEqual([10, 30]);
+      expect(await markValues(seriesOf(lines, 'b'))).toEqual([1, 2, 3]);
+      const drawnAt = (await attributes(seriesOf(lines, 'b').locator('[data-at]'), 'data-at')).map((at) => Date.parse(at));
+      expect(drawnAt).toEqual(instants.map((at) => Date.parse(at)));
+      const strokes = async (key: string) => (await seriesOf(lines, key).locator('path').getAttribute('d'))?.match(/M/g)?.length;
+      expect([await strokes('a'), await strokes('b')]).toEqual([2, 1]);
+
+      const groups = plot(j, 'Grouped measure');
+      const keys = await attributes(groups.locator('g[data-series-key]'), 'data-series-key');
+      expect(keys.map((key) => JSON.parse(key) as unknown)).toEqual([['east', 'n'], ['west', 'n']]);
+      expect(await markValues(groups)).toEqual([5, 6]);
+      const bars = panel(j, 'bars').locator('[data-series-key][data-value]');
+      expect(await attributes(bars, 'data-value')).toEqual(['4', '-2']);
+
+      // The null sample reads as a dash beside its sibling's value.
+      await lines.scrollIntoViewIfNeeded();
+      const box = await lines.boundingBox();
+      if (!box) throw new Error('the authored chart is not laid out');
+      await j.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await expect.poll(() => panel(j, 'lines').locator('[data-plot-readout]').textContent()).toMatch(/a — · b 2$/);
+
+      j.recorder.reset();
+      await j.brush(lines, 0.4, 0.6);
+      await expect.poll(() => j.requests('POST', execute).length).toBe(1);
+      const range = bodies.at(-1)?.selections.range ?? { from: '', to: '' };
+      expect((Date.parse(range.to) - Date.parse(range.from)) / (6 * hour)).toBeCloseTo(0.2, 1);
+      await expect.poll(() => markValues(seriesOf(plot(j, 'Two measures'), 'b'))).toEqual([2]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+/* ── Request lifecycle ─────────────────────────────────────────────────── */
+
+const REGION = 'attributes.region';
+
+/** A gauge reporting 10 in us-east and 20 in eu-west at one instant, and a plain ungrouped view of it. */
+async function seedRegions(api: TenantApi, bounds: Bounds) {
+  const [service, metric] = [unique('regional-service'), unique('regional.latency')];
+  const atMs = Date.now() - 60_000;
+  await api.gauges(service, {
+    [metric]: [
+      { atMs, value: 10, attributes: { region: 'us-east' } },
+      { atMs, value: 20, attributes: { region: 'eu-west' } },
+    ],
+  });
+  await metricReadable(api, bounds, service, metric, 2);
+  return { service, metric, atMs };
+}
+
+async function openRegional(j: Journey, username: string, tenant: string, bounds: Bounds, service: string, metric: string) {
+  await j.signIn(username, metricsPath(tenant, { ...bounds, service: [service] }));
+  await metricButton(j, metric).click();
+  await expect.poll(() => drawnGroups(j, metric)).toEqual([{}]);
+  await button(j, 'Group by…').click();
+  const select = j.page.getByLabel('Group metric series by');
+  await expect.poll(() => attributes(select.locator('option'), 'value')).toContain(REGION);
+  return select;
+}
+
+function regionsIn(body: string | null): unknown[] {
+  const { series } = JSON.parse(body ?? '{}') as { series?: Array<{ group_values: Record<string, unknown> }> };
+  return (series ?? []).map((each) => each.group_values[REGION]).toSorted();
+}
+
+test(
+  'Metrics lifecycle successful late body completion',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const bounds = recentBounds();
+    const { service, metric } = await seedRegions(api, bounds);
+    const admin = await api.user('late-admin');
+
+    await journey(fixture, async (j) => {
+      const gate = await installBodyGate(j.page, {
+        path: api.path(seriesPath),
+        bodyParts: [`"metric_name":"${metric}"`, `"${REGION}"`],
+      });
+      const select = await openRegional(j, admin.username, api.tenant.key, bounds, service, metric);
+      const sameDocument = await j.markDocument();
+      const ungrouped = await drawnValues(j, metric);
+      j.recorder.reset();
+
+      // Chromium receives and reads the whole genuine answer; only the page's parser is still waiting.
+      await select.selectOption(REGION);
+      await expect.poll(async () => (await gate.state()).body, { timeout: 15_000 }).not.toBeNull();
+      const consumed = await gate.state();
+      expect(consumed).toMatchObject({ matched: 1, status: 200, abortedAtBody: false, error: null, released: false, parsed: false });
+      expect(JSON.parse(consumed.requestBody ?? '{}')).toMatchObject({ ...bounds, metric_name: metric, group_by: [REGION] });
+      expect(regionsIn(consumed.body)).toEqual(['eu-west', 'us-east']);
+      await expect.poll(() => j.requests('POST', seriesPath).map((each) => [each.status, each.failed])).toEqual([[200, false]]);
+
+      await metricButton(j, metric).click();
+      await expect.poll(() => j.param('groupBy')).toBeNull();
+      await expect.poll(() => drawnGroups(j, metric)).toEqual([{}]);
+
+      // The obsolete answer now completes successfully, and changes nothing on screen or in the cache.
+      await gate.release();
+      await expect.poll(async () => (await gate.state()).parsed).toBe(true);
+      expect((await gate.state()).error).toBeNull();
+      await j.recorder.waitForSettled();
+      expect(await drawnGroups(j, metric)).toEqual([{}]);
+      expect(await drawnValues(j, metric)).toEqual(ungrouped);
+      expect(j.param('groupBy')).toBeNull();
+      expect(await j.page.getByText(/us-east|eu-west/).count()).toBe(0);
+      expect(await sameDocument()).toBe(true);
+      const reads = j.requests('POST', seriesPath).length;
+      await j.follow(consolePath(api.tenant.key, '/settings/account'));
+      await waitVisible(j.page.getByRole('heading', { name: 'Your account' }));
+      await j.page.goBack();
+      await expect.poll(() => drawnGroups(j, metric)).toEqual([{}]);
+      expect(await drawnValues(j, metric)).toEqual(ungrouped);
+      expect(j.requests('POST', seriesPath)).toHaveLength(reads);
+      expect(await sameDocument()).toBe(true);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Metrics lifecycle confirmed transport cancellation',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const bounds = recentBounds();
+    const { service, metric } = await seedRegions(api, bounds);
+    const admin = await api.user('cancel-admin');
+
+    await journey(fixture, async (j) => {
+      // The probe only reports what the page's own fetch saw; this answer never reaches its body gate.
+      const probe = await installBodyGate(j.page, {
+        path: api.path(seriesPath),
+        bodyParts: [`"metric_name":"${metric}"`, `"${REGION}"`],
+      });
+      const select = await openRegional(j, admin.username, api.tenant.key, bounds, service, metric);
+      const sameDocument = await j.markDocument();
+      const hold = await holdResponse(j.page, requestTo('POST', seriesPath, `"${REGION}"`));
+      j.recorder.reset();
+      await select.selectOption(REGION);
+      const answer = await hold.fetched;
+      expect(answer.status).toBe(200);
+      expect(regionsIn(answer.body)).toEqual(['eu-west', 'us-east']);
+      expect((await probe.state()).signalAborted).toBe(false);
+
+      await select.selectOption('');
+      // Chromium's own events and the page's signal both report the abort before the answer is released.
+      expect(await hold.outcome).toBe('aborted');
+      expect(await probe.state()).toMatchObject({ matched: 1, signalAborted: true, error: 'AbortError', status: null, body: null });
+      hold.release();
+      await j.recorder.waitForSettled();
+      expect(j.requests('POST', seriesPath).map((each) => [each.status, each.cancelled])).toEqual([[null, true]]);
+      expect(await drawnGroups(j, metric)).toEqual([{}]);
+      expect(await sameDocument()).toBe(true);
+
+      // A delivery that breaks without an abort is reported as a failure, not as a cancellation.
+      j.recorder.reset();
+      await intercept(j.page, requestTo('POST', seriesPath), (route) => route.abort('failed'), 1);
+      await j.page.getByLabel('Metric aggregation').selectOption('max');
+      await expect.poll(() => j.requests('POST', seriesPath).map((each) => [each.failed, each.cancelled])).toContainEqual([true, false]);
+      await expect.poll(() => drawnValues(j, metric)).toEqual([20]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Metrics lifecycle Account workspace replacement',
+  async () => {
+    const fixture = loadFixture();
+    const [apiA, apiB] = await Promise.all([TenantApi.open(fixture, 0), TenantApi.open(fixture, 1)]);
+    const bounds = recentBounds();
+    const regional = await seedRegions(apiA, bounds);
+    const [serviceB, metricB] = [unique('beta-service'), unique('beta.latency')];
+    await apiB.gauges(serviceB, { [metricB]: [{ atMs: Date.now() - 60_000, value: 4 }] });
+    await metricReadable(apiB, bounds, serviceB, metricB, 1);
+    const [adminA, adminB] = await Promise.all([apiA.user('switch-a'), apiB.user('switch-b')]);
+
+    await journey(fixture, async (j) => {
+      // Sign in to B in another tab first, so Account can switch to it.
+      const other = new Journey(fixture, j.context, await j.context.newPage());
+      await other.signIn(adminB.username, consolePath(apiB.tenant.key, '/settings/account'));
+      await other.page.close();
+
+      const query = await apiA.asset(unique('A only query'), queryDefinition(constantSql(1)));
+      await j.signIn(adminA.username, consolePath(apiA.tenant.key, '/query', { asset: query }));
+      await expect.poll(() => j.page.getByTestId('sidebar-recent').textContent()).toContain('A only query');
+      await j.follow(metricsPath(apiA.tenant.key, { ...bounds, service: [regional.service], metric: regional.metric }));
+      await expect.poll(() => drawnGroups(j, regional.metric)).toEqual([{}]);
+      const seriesA = await holdResponse(j.page, requestTo('POST', seriesPath, `"${REGION}"`));
+      await button(j, 'Group by…').click();
+      const select = j.page.getByLabel('Group metric series by');
+      await expect.poll(() => attributes(select.locator('option'), 'value')).toContain(REGION);
+      await select.selectOption(REGION);
+      expect(regionsIn((await seriesA.fetched).body)).toEqual(['eu-west', 'us-east']);
+
+      const sameDocument = await j.markDocument();
+      await j.page.getByRole('button', { name: /Signed in as/ }).click();
+      await j.page.getByRole('dialog', { name: 'Account menu' }).getByRole('link', { name: 'Account' }).click();
+      await waitVisible(j.page.getByText('Switch workspace'));
+      expect(await sameDocument()).toBe(true);
+      // Leaving the page cancelled A's read while its document was still alive.
+      expect(await seriesA.outcome).toBe('aborted');
+
+      const namesB = await holdResponse(
+        j.page,
+        (request) => new URL(request.url()).pathname === apiB.path('/observe/metrics/names'),
+      );
+      await j.page.locator('section[aria-label="Session"] button:not([aria-current="true"])', { hasNotText: 'Sign out' }).first().click();
+      await expect.poll(() => j.location().pathname).toMatch(new RegExp(`^/t/${apiB.tenant.key}(/|$)`));
+      await waitVisible(j.page.getByTestId('sidebar-recent'));
+      // Switching replaces the document, separately from the cancellation above.
+      expect(await sameDocument()).toBe(false);
+
+      await j.follow(metricsPath(apiB.tenant.key, bounds));
+      expect((await namesB.fetched).status).toBe(200);
+      seriesA.release();
+      await waitVisible(j.page.getByText('Loading metrics…'));
+      const text = await j.page.content();
+      for (const fromA of [regional.metric, regional.service, 'us-east', 'eu-west', 'A only query']) expect(text).not.toContain(fromA);
+      expect(await j.page.locator('g[data-series-key]').count()).toBe(0);
+      expect(await j.page.getByTestId('sidebar-recent').textContent()).toContain('No recent items');
+
+      namesB.release();
+      expect(await namesB.outcome).toBe('received');
+      await j.page.getByLabel('Search metrics').fill(metricB);
+      await metricButton(j, metricB).click();
+      await expect.poll(() => drawnValues(j, metricB)).toEqual([4]);
+      expect(await drawnGroups(j, metricB)).toEqual([{}]);
+      expect(await j.page.content()).not.toContain(regional.metric);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Metrics lifecycle same-user relogin',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const { service, metric, atMs } = await seedRegions(api, bounds);
+    const query = await api.asset(unique('Before relogin'), queryDefinition(constantSql(1)));
+    const admin = await api.user('relogin-admin');
+    const path = metricsPath(tenant, { ...bounds, service: [service], metric, agg: 'max' });
+
+    await journey(fixture, async (j) => {
+      const bodies = j.bodies(seriesPath);
+      await j.signIn(admin.username, consolePath(tenant, '/query', { asset: query }));
+      await expect.poll(() => j.page.getByTestId('sidebar-recent').textContent()).toContain('Before relogin');
+      await j.follow(path);
+      await expect.poll(() => drawnValues(j, metric)).toEqual([20]);
+      expect(bodies).toHaveLength(1);
+
+      // The same request now has a different answer, so a reused cache would show the old one.
+      await api.gauges(service, { [metric]: [{ atMs, value: 30, attributes: { region: 'us-east' } }] });
+      await metricReadable(api, bounds, service, metric, 3);
+      await j.signOut(tenant);
+      const next = await holdResponse(j.page, requestTo('POST', seriesPath));
+      await j.signIn(admin.username, path);
+      expect((await next.fetched).status).toBe(200);
+      expect(await metricChart(j, metric).count()).toBe(0);
+      expect(await j.page.getByTestId('sidebar-recent').textContent()).toContain('No recent items');
+      next.release();
+      await expect.poll(() => drawnValues(j, metric)).toEqual([30]);
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1]).toEqual(bodies[0]);
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Metrics lifecycle cross-tab logout and Back',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const { service, metric } = await seedRegions(api, bounds);
+    const admin = await api.user('tabs-admin');
+
+    await journey(fixture, async (j) => {
+      const heard: Array<Record<string, unknown>> = [];
+      await j.page.exposeFunction('__recordWyrdSessionEvent', (data: Record<string, unknown>) => {
+        heard.push(data);
+      });
+      await j.page.addInitScript(() => {
+        new BroadcastChannel('wyrd-session-events').addEventListener('message', (event) => {
+          const record = (window as Window & { __recordWyrdSessionEvent?: (data: unknown) => void })
+            .__recordWyrdSessionEvent;
+          if (record && event.data && typeof event.data === 'object') {
+            record(event.data);
+          }
+        });
+      });
+      await j.signIn(admin.username, consolePath(tenant, '/settings/account'));
+      const path = metricsPath(tenant, { ...bounds, service: [service], metric });
+      await j.follow(path);
+      await expect.poll(() => drawnGroups(j, metric)).toEqual([{}]);
+      const held = await holdResponse(j.page, requestTo('POST', seriesPath, '"aggregation":"max"'));
+      await j.page.getByLabel('Metric aggregation').selectOption('max');
+      expect((await held.fetched).status).toBe(200);
+
+      const second = await j.context.newPage();
+      await second.goto(new URL(consolePath(tenant, '/settings/account'), fixture.server).href);
+      await second.getByRole('button', { name: /Signed in as/ }).click();
+      await second.getByRole('dialog', { name: 'Account menu' }).getByRole('button', { name: 'Sign out' }).click();
+      await expect.poll(() => new URL(second.url()).pathname).toBe(`/t/${tenant}/login`);
+
+      // The first tab hears that the session ended, never a credential, and drops everything it held.
+      expect(await held.outcome).toBe('aborted');
+      held.release();
+      await waitVisible(j.page.getByLabel('Username'));
+      expect(heard.length).toBeGreaterThan(0);
+      for (const event of heard) {
+        expect(Object.keys(event).toSorted()).toEqual(['event', 'nonce', 'tenant']);
+      }
+      expect(heard.at(-1)).toMatchObject({ tenant, event: 'logout' });
+      const hidden = async () => {
+        await waitVisible(j.page.getByLabel('Username'));
+        expect(await metricChart(j, metric).count()).toBe(0);
+        // The login page may carry its return path, but no rendered evidence.
+        expect(await j.page.locator('body').innerText()).not.toContain(metric);
+      };
+      await hidden();
+      await j.page.goBack();
+      await j.recorder.waitForSettled();
+      await hidden();
+      await second.close();
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Investigation transport retries and cancellation',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const seeded = await seedExecutions(api, 'retry', [true, false]);
+    const queued = await api.enqueue(seeded.verifier, seeded.subject);
+    const admin = await api.user('retry-admin');
+    const path = consolePath(tenant, '/verify', { ...bounds, subject: [seeded.subjectName], verdict: ['failed', 'passed'] });
+
+    await journey(fixture, async (j) => {
+      const search = '/verification/search';
+      await j.signIn(admin.username, consolePath(tenant, '/settings/account'));
+
+      // Cold load: the route's code is requested while the session answer is still outstanding.
+      const session = await holdRequest(j.page, (request) => new URL(request.url()).pathname === '/auth/browser/session');
+      const faults = await intercept(j.page, requestTo('POST', search), answerProblem(503, 'WYRD_SERVER_503_UNAVAILABLE'), 3);
+      j.recorder.reset();
+      await j.open(path);
+      await session.arrived;
+      const routeModule = () => j.recorder.byCategory('module').find((each) => /(VerifyPage|TenantLayout)-/.test(each.path));
+      await expect.poll(routeModule).toBeDefined();
+      session.release();
+
+      // Three automatic attempts at the first, +250 ms and +500 ms, then nothing until someone asks.
+      const attempts = () => j.requests('POST', search);
+      await expect.poll(() => attempts().length, { timeout: 10_000 }).toBe(3);
+      const rows = verifyRows(j);
+      await waitVisible(j.page.getByRole('button', { name: 'Retry' }));
+      await j.recorder.waitForSettled(2_000);
+      expect(faults.hits()).toBe(3);
+      expect(attempts().map((each) => each.status)).toEqual([503, 503, 503]);
+      const starts = attempts().map((each) => each.startMs);
+      expect((starts[1] ?? 0) - (starts[0] ?? 0)).toBeGreaterThanOrEqual(240);
+      expect((starts[2] ?? 0) - (starts[1] ?? 0)).toBeGreaterThanOrEqual(490);
+      expect(await rows.count()).toBe(0);
+      const sessionRead = j.recorder.byCategory('session')[0];
+      const lazyModule = routeModule();
+      if (!sessionRead || !lazyModule) throw new Error('the cold load made no session or route module request');
+      assertIntervalsOverlap(sessionRead, lazyModule, 'the session read and the lazy route module');
+
+      await button(j, 'Retry').first().click();
+      await expectVerifyIds(j, seeded.newestFirst);
+      expect(attempts().map((each) => each.status)).toEqual([503, 503, 503, 200]);
+
+      // Leaving the page cancels its read all the way to the server.
+      await serverGate(fixture, 'reset');
+      try {
+        await serverGate(fixture, 'arm', { pathContains: search, method: 'POST' });
+        await editor(j, 'Verify WHERE filter').fill("verdict = 'failed'");
+        await button(j, 'Apply').click();
+        await expect.poll(async () => (await serverGate(fixture, 'status')).inFlight).toBe(1);
+        await j.follow(consolePath(tenant, '/settings/account'));
+        await expect.poll(async () => (await serverGate(fixture, 'status')).cancelledCount, { timeout: 15_000 }).toBe(1);
+        expect(attempts().at(-1)?.cancelled).toBe(true);
+      } finally {
+        await serverGate(fixture, 'reset');
+      }
+
+      // A foreign origin with a browser-session cookie (valid or dead) is refused before session resolution;
+      // without any credential at all, the protected route rejects as unauthenticated.
+      const cookie = (await j.context.cookies(fixture.server)).map((each) => `${each.name}=${each.value}`).join('; ');
+      const deadCookie = cookie.replace(/=[^;]*/, '=bogus-dead-session');
+      for (const headers of [
+        { origin: 'https://foreign.example', cookie },
+        { origin: 'https://foreign.example', cookie: deadCookie },
+      ]) {
+        const refused = await fetch(`${fixture.server}${api.path(`/verification/executions/${queued}/cancel`)}`, {
+          method: 'POST',
+          headers,
+        });
+        expect(refused.status).toBe(403);
+        expect(((await refused.json()) as { code?: string }).code).toBe('WYRD_AUTH_403_ORIGIN_REFUSED');
+      }
+      const unauthenticated = await fetch(`${fixture.server}${api.path(`/verification/executions/${queued}/cancel`)}`, {
+        method: 'POST',
+        headers: { origin: 'https://foreign.example' },
+      });
+      expect(unauthenticated.status).toBe(401);
+      expect(((await unauthenticated.json()) as { code?: string }).code).toBe('WYRD_AUTH_401_UNAUTHENTICATED');
+      expect((await api.ok('GET', `/verification/executions/${queued}`)).status).toBe('pending');
+    });
+  },
+  CASE_TIMEOUT,
+);
+
+test(
+  'Verify budgets independent support and probe sensitivity',
+  async () => {
+    const fixture = loadFixture();
+    const api = await TenantApi.open(fixture);
+    const tenant = api.tenant.key;
+    const bounds = recentBounds();
+    const seeded = await seedExecutions(api, 'budget', Array.from({ length: 52 }, (_, index) => index % 2 === 0));
+    const newest = seeded.newestFirst.slice(0, 50);
+    // One Verifier judged two subjects, three times and twice; the restricted reader may see only the first.
+    const visible = await seedExecutions(api, 'visible', [true, true, true]);
+    const hiddenSubject = await api.prompt(unique('hidden-prompt'));
+    const hidden = [
+      await api.execute(visible.verifier, hiddenSubject, true),
+      await api.execute(visible.verifier, hiddenSubject, true),
+    ].toReversed();
+    const where = `verifier_card_uid = '${visible.verifier}'`;
+    await api.readable('/verification/search', { ...bounds, filters: { where_sql: where }, limit: 50 }, 5);
+    const [admin, restricted] = await Promise.all([
+      api.user('budget-admin'),
+      api.user('budget-restricted', [{ role: 'viewer', scope: promptScope(visible.subjectName) }]),
+    ]);
+    expect(await api.newestExecutions(seeded.subject)).toEqual(newest);
+
+    await journey(fixture, async (j) => {
+      const [search, summary, values] = ['/verification/search', '/verification/summary', '/verification/values'];
+      const holds = {
+        search: await holdRequest(j.page, requestTo('POST', search)),
+        summary: await holdRequest(j.page, requestTo('POST', summary)),
+        values: await holdRequest(j.page, requestTo('POST', values)),
+      };
+      await j.signIn(
+        admin.username,
+        consolePath(tenant, '/verify', { ...bounds, subject: [seeded.subjectName], facets: ['status', 'verdict'] }),
+      );
+      // All three reads are outstanding together, so none waits for another.
+      await Promise.all([holds.search.arrived, holds.summary.arrived, holds.values.arrived]);
+      expect(await verifyRows(j).count()).toBe(0);
+      holds.search.release();
+      await expectVerifyIds(j, newest);
+      const supports = () => [...j.requests('POST', summary), ...j.requests('POST', values)];
+      expect(supports().map((each) => each.endMs)).toEqual([null, null]);
+      await waitVisible(j.page.getByText('Loading timeline…'));
+      holds.summary.release();
+      holds.values.release();
+      const timeline = plot(j, 'Verify executions timeline');
+      await waitVisible(timeline);
+      await waitVisible(facet(j, 'verdict').getByRole('checkbox'));
+      await j.recorder.waitForSettled();
+      const reads = j.recorder.all().filter((each) => each.path.includes('/verification/'));
+      expect(reads.map((each) => each.path).toSorted()).toEqual([search, summary, values].map((each) => api.path(each)).toSorted());
+      for (const support of supports()) {
+        const rows = j.requests('POST', search)[0];
+        if (!rows) throw new Error('the recorder missed the rows read');
+        assertIntervalsOverlap(rows, support, 'the rows read and its support');
+      }
+
+      // The probe that counted three reads would also have counted a fourth.
+      await j.page.evaluate(
+        async ({ path, body }) => {
+          const response = await fetch(path, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          await response.text();
+        },
+        { path: api.path(search), body: { ...bounds, limit: 1 } },
+      );
+      await expect.poll(() => j.requests('POST', search).length).toBe(2);
+
+      // Support for a brushed window that arrives after Reset cannot replace the original.
+      const original = [j.param('from'), j.param('to')];
+      const drawn = await markValues(timeline);
+      const late = await holdResponse(j.page, requestTo('POST', summary));
+      await j.brush(timeline, 0.2, 0.5);
+      expect((await late.fetched).status).toBe(200);
+      await expect.poll(() => verifyRows(j).count()).toBe(0);
+      await button(j, 'Reset zoom').click();
+      await expectVerifyIds(j, newest);
+      late.release();
+      await late.outcome;
+      await j.recorder.waitForSettled();
+      expect([j.param('from'), j.param('to')]).toEqual(original);
+      expect(await markValues(timeline)).toEqual(drawn);
+      expect(await verifyIds(j)).toEqual(newest);
+
+      // Six visits and one return keep five distinct entries, newest first, without a single read of their own.
+      const recent = () => attributes(j.page.getByTestId('sidebar-recent').locator('a'), 'href');
+      const visited = newest.slice(0, 6);
+      const list = j.page.url();
+      for (const id of [...visited, visited[2] ?? '']) {
+        await j.follow(list);
+        await verifyRows(j).and(j.page.locator(`[data-execution-id="${id}"]`)).getByRole('link').first().click();
+        await waitVisible(j.page.getByText(`execution · ${id}`));
+        await expect.poll(async () => (await recent())[0]).toContain(id);
+      }
+      const order = [visited[2], visited[5], visited[4], visited[3], visited[1]];
+      const entries = await recent();
+      expect(entries).toHaveLength(5);
+      entries.forEach((href, index) => expect(href).toContain(order[index]));
+      expect(j.recorder.all().filter((each) => /recent/i.test(each.path) && each.category === 'product')).toEqual([]);
+
+      // Rows, totals and facets all count only what each reader may see.
+      const population = consolePath(tenant, '/verify', { ...bounds, where, facets: ['verdict'] });
+      const visibleIds = visible.newestFirst;
+      await j.open(population);
+      await expectVerifyIds(j, [...hidden, ...visibleIds]);
+      await waitVisible(j.page.getByText('5 executions', { exact: true }));
+      await waitVisible(facet(j, 'verdict').getByText('5', { exact: true }));
+      await j.signOut(tenant);
+      await j.signIn(restricted.username, population);
+      await expectVerifyIds(j, visibleIds);
+      await waitVisible(j.page.getByText('3 executions', { exact: true }));
+      await waitVisible(facet(j, 'verdict').getByText('3', { exact: true }));
+    });
+  },
+  CASE_TIMEOUT,
+);

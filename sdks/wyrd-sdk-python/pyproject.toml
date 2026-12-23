@@ -32,6 +32,7 @@ dev = [
     "catboost>=1.2.0",
     "datasets>=2.20.0",
     "lightgbm>=4.5.0",
+    "matplotlib>=3.8",
     "maturin>=1.7,<2",
     "numpy>=1.26",
     "opentelemetry-api>=1.27",
@@ -82,7 +83,7 @@ markers = [
     "integration: marks tests that require a live WyrdTestServer and run in the gated integration lane",
     "identity: marks integration journeys that need the identity lane's Keycloak; only test:identity:journey runs them",
     "local_dev: marks integration journeys that run the built wyrd and wyrd-server binaries; only test:local-dev:journey builds and runs them",
-    "smoke: marks opt-in live provider smoke tests that need operator credentials and real upstreams",
+    "smoke: marks provider smoke tests; real upstreams and operator credentials, except the five-provider Verifier example, which uses the native provider mock unless WYRD_SMOKE_LIVE=1",
 ]
 
 [tool.ruff]

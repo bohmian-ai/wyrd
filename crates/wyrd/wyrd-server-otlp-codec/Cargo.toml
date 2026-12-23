@@ -1,0 +1,25 @@
+[package]
+name = "wyrd-server-otlp-codec"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+publish = false
+description = "OTLP protobuf and JSON preflight, bounded decoding, conversion, and decoder-local pooling."
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }
+wyrd-tonic = { workspace = true, features = ["server"] }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+
+[features]
+# Decoded request fixtures for the server's projection proof.
+test-support = []
+
+[lints]
+workspace = true

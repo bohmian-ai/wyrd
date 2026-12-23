@@ -2,6 +2,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { minScribeOutboxCapacity } from "@wyrd/testing";
 import { context, trace } from "@opentelemetry/api";
 import { BasicTracerProvider, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { expect, vi } from "vitest";
@@ -42,6 +43,7 @@ import {
   fixture,
   groupExecution,
   runtimeAccount,
+  tenantUrl,
   timeline,
 } from "../support/server.js";
 
@@ -163,11 +165,11 @@ async function assertCalledAsSystem(executionId: string, principal: string, run:
  * agent does, as the assistant Service with `traceparent` and no Run, and
  * return the result's `execution_id`.
  */
-async function verifyOverHttp(baseUrl: string, assistant: Assistant, traceparent: string): Promise<string> {
+async function verifyOverHttp(tenant: string, assistant: Assistant, traceparent: string): Promise<string> {
   const token = await WyrdClient.connect({ credential: assistant.key })
     .forWorkload(assistant.service.uid)
     .accessToken();
-  const response = await fetch(`${baseUrl}/v1/verification/execute`, {
+  const response = await fetch(`${tenant}/verification/execute`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-wyrd-access-token": `Bearer ${token}`, traceparent },
     body: JSON.stringify({
@@ -254,7 +256,7 @@ test("judge call is attributed to the run and card", async ({ server, assistant,
 });
 
 test("judge call without a run joins the callers trace attributed to the card", async ({ server, assistant }) => {
-  const execution = await verifyOverHttp(server.baseUrl, assistant, `00-${CALLER_TRACE}-${CALLER_SPAN}-01`);
+  const execution = await verifyOverHttp(tenantUrl(server), assistant, `00-${CALLER_TRACE}-${CALLER_SPAN}-01`);
 
   const calls = await judgeCalls(server);
   expect(calls.map((call) => [call.sub_principal_id, call.run_id, call.subject_card_uid])).toEqual([
@@ -307,7 +309,7 @@ test("traced sdk submit links its attempt to the callers trace", async ({ server
 });
 
 test("malformed traceparent is ignored by the judge call", async ({ server, assistant }) => {
-  await verifyOverHttp(server.baseUrl, assistant, `00-${CALLER_TRACE}-${CALLER_SPAN}`);
+  await verifyOverHttp(tenantUrl(server), assistant, `00-${CALLER_TRACE}-${CALLER_SPAN}`);
 
   expect(await judgeCalls(server)).toHaveLength(1);
   expect(await timeline(server, CALLER_TRACE), "nothing joined the caller's trace").toEqual([]);
@@ -379,7 +381,7 @@ test("unfitted baseline is skipped on schedule", async ({ server }) => {
   server.makeBindingDue(id);
   const token = await WyrdClient.connect().accessToken();
   const status = async (): Promise<{ next_run_at?: string; readiness: string; last_execution_id?: string }> => {
-    const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${id}`, {
+    const response = await fetch(`${tenantUrl(server)}/verification/bindings/${id}`, {
       headers: { "x-wyrd-access-token": `Bearer ${token}` },
     });
     expect(response.status).toBe(200);
@@ -498,12 +500,12 @@ test("another tenant cannot verify the assistant", async ({ server, assistant })
 
 /** Enqueue `body` over plain HTTP as `client` with `idempotencyKey`, returning the accepted execution. */
 async function enqueueOverHttp(
-  baseUrl: string,
+  tenant: string,
   client: WyrdClient,
   idempotencyKey: string,
   body: object,
 ): Promise<string> {
-  const response = await enqueueResponse(baseUrl, client, idempotencyKey, body);
+  const response = await enqueueResponse(tenant, client, idempotencyKey, body);
   const accepted = (await response.json()) as { execution_id: string };
   expect(response.status, JSON.stringify(accepted)).toBe(202);
   return accepted.execution_id;
@@ -514,13 +516,13 @@ async function enqueueOverHttp(
  * `idempotencyKey`.
  */
 async function enqueueResponse(
-  baseUrl: string,
+  tenant: string,
   client: WyrdClient,
   idempotencyKey: string,
   body: object,
 ): Promise<Response> {
   const token = await client.accessToken();
-  return await fetch(`${baseUrl}/v1/verification/enqueue`, {
+  return await fetch(`${tenant}/verification/enqueue`, {
     method: "POST",
     headers: {
       "x-wyrd-access-token": `Bearer ${token}`,
@@ -537,7 +539,7 @@ async function enqueueResponse(
  * binding whose status pins `group_end` settings. `client` runs as the
  * Service for raw HTTP and span export.
  */
-async function grouped(baseUrl: string, path: string) {
+async function grouped(tenant: string, path: string) {
   const cards = await Cards.connect();
   const receipt = await cards.declareFromPath(fixture(path));
   const bundle = mkdtempSync(join(tmpdir(), "wyrd-ts-grouped-"));
@@ -546,7 +548,7 @@ async function grouped(baseUrl: string, path: string) {
   const token = await WyrdClient.connect().accessToken();
   const bindingIds: string[] = [];
   for (const id of (await cards.get(receipt.root)).status?.verification?.binding_ids ?? []) {
-    const response = await fetch(`${baseUrl}/v1/verification/bindings/${id}`, {
+    const response = await fetch(`${tenant}/verification/bindings/${id}`, {
       headers: { "x-wyrd-access-token": `Bearer ${token}` },
     });
     if (((await response.json()) as { group_end?: unknown }).group_end) {
@@ -562,7 +564,7 @@ async function grouped(baseUrl: string, path: string) {
 
 test("grouped support resumes", async ({ server, assistant }) => {
   const { cards, receipt, bundle, client, state, bindingId } = await grouped(
-    server.baseUrl,
+    tenantUrl(server),
     "cards/verify_in_real_time/support.yaml",
   );
   const group = "conv-1";
@@ -585,19 +587,19 @@ test("grouped support resumes", async ({ server, assistant }) => {
     group_id: group,
     inputs: { turn: { kind: "json", value: turn } },
   });
-  const replayed = await enqueueOverHttp(server.baseUrl, client, "support-turn-0006", body(turns[5]));
-  expect(await enqueueOverHttp(server.baseUrl, client, "support-turn-0006", body(turns[5]))).toBe(replayed);
+  const replayed = await enqueueOverHttp(tenantUrl(server), client, "support-turn-0006", body(turns[5]));
+  expect(await enqueueOverHttp(tenantUrl(server), client, "support-turn-0006", body(turns[5]))).toBe(replayed);
   // An ungrouped conflicting body: its staged input, which the queue
   // refuses, would otherwise join the group.
   const { group_id: _, ...ungrouped } = body({ answer: "" });
-  const conflict = await enqueueResponse(server.baseUrl, client, "support-turn-0006", ungrouped);
+  const conflict = await enqueueResponse(tenantUrl(server), client, "support-turn-0006", ungrouped);
   expect(conflict.status).toBe(409);
   expect(await conflict.json()).toMatchObject({ code: "WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT" });
   await (await verify.Execution.connect(replayed)).wait({ timeoutMs: WAIT_MS });
   // A WyrdState would carry its Service root for the administrator too, so
   // the ownerless turn is the administrator's rootless enqueue.
   const ownerless = await enqueueOverHttp(
-    server.baseUrl,
+    tenantUrl(server),
     WyrdClient.connect(),
     "support-turn-ownerless",
     body({ answer: "" }),
@@ -640,7 +642,7 @@ test("grouped refund changes verdict", async ({ server }) => {
     origin: hooks.url,
     auth: { scheme: "bearer", token: "refund-hook-token" },
   });
-  const { cards, state, bindingId } = await grouped(server.baseUrl, "cards/verify_in_real_time/refund.yaml");
+  const { cards, state, bindingId } = await grouped(tenantUrl(server), "cards/verify_in_real_time/refund.yaml");
   const group = "order-1";
   const turn = (overdue: boolean, paid?: "in_full") =>
     state
@@ -725,7 +727,7 @@ test("grouped refund changes verdict", async ({ server }) => {
 
 test("grouped coding uses declared sources", async ({ server, provider, assistant: _ }) => {
   const { cards, principal, state, bindingId, client } = await grouped(
-    server.baseUrl,
+    tenantUrl(server),
     "cards/verify_in_real_time/coding.yaml",
   );
   server.scopedApiKey("ts_live_reader", ["tool:invoke", "bifrost_query:read"]);
@@ -850,7 +852,7 @@ async function submitFrames(state: WyrdState, group: string, paths: string[]): P
 }
 
 test("grouped sampled frames use visible outcomes", async ({ server, provider, assistant }) => {
-  const { cards, bundle, state, bindingId } = await grouped(server.baseUrl, "cards/verify_in_real_time/frames.yaml");
+  const { cards, bundle, state, bindingId } = await grouped(tenantUrl(server), "cards/verify_in_real_time/frames.yaml");
   const other = await cards.declareFromPath(fixture("cards/verify_in_real_time/frames-other.yaml"));
   const otherBundle = mkdtempSync(join(tmpdir(), "wyrd-ts-grouped-"));
   await cards.pull(other.root, otherBundle);
@@ -940,7 +942,7 @@ test("grouped sampled frames use visible outcomes", async ({ server, provider, a
  * those are skipped.
  */
 async function reportedGroup(
-  server: { flushBifrost(): void; readonly baseUrl: string },
+  server: { flushBifrost(): void; readonly baseUrl: string; readonly tenantSlug: string },
   bindingId: string,
   after: string,
 ): Promise<Awaited<ReturnType<typeof groupExecution>>> {
@@ -969,7 +971,10 @@ async function groupExecutions(server: { flushBifrost(): void }, bindingId: stri
 }
 
 test("grouped conversations coexist with drift", async ({ server, state: drift }) => {
-  const { receipt, client, state, bindingId } = await grouped(server.baseUrl, "cards/verify_in_real_time/support.yaml");
+  const { receipt, client, state, bindingId } = await grouped(
+    tenantUrl(server),
+    "cards/verify_in_real_time/support.yaml",
+  );
   const turn = (answer: string) => ({ answer });
   const said = (group: string, answer: string) =>
     state.run("agent").observe.verify("turn-check", turn(answer), { positional: true, group_id: group });
@@ -989,7 +994,7 @@ test("grouped conversations coexist with drift", async ({ server, state: drift }
   await queued.execution.wait({ timeoutMs: WAIT_MS });
   const cards = await Cards.connect();
   const newer = await cards.declareFromPath(fixture("cards/verify_in_real_time/turn-check-newer.yaml"));
-  const late = await enqueueOverHttp(server.baseUrl, client, "support-newer-turn", {
+  const late = await enqueueOverHttp(tenantUrl(server), client, "support-newer-turn", {
     verifier_card_uid: declared(newer).uid,
     card_uid: declared(receipt, "assistant-agent").uid,
     group_id: "conv-a",
@@ -1046,8 +1051,17 @@ test("grouped conversations coexist with drift", async ({ server, state: drift }
   }
 });
 
-/** Scribe outbox capacity of the staging-pressure story: its reserved three quarters, six writes, is what two direct judgments reserve, two result writes and one gateway capture each. */
-const STAGING_CAPACITY = 8;
+/** Smallest boot-valid Scribe outbox capacity whose reserved three-quarters share is even, so two-write verifier calls fill every reserved slot without remainder. */
+const STAGING_CAPACITY = (() => {
+  let capacity = minScribeOutboxCapacity();
+  while (Math.floor((capacity * 3) / 4) % 2 !== 0) {
+    capacity += 1;
+  }
+  return capacity;
+})();
+
+/** Direct judgments that hold the whole reserved share, an inputs and a result write each. The server's own background writes, such as object inventory records, also reserve from the share while staged, so a judgment refused before the burst is complete is retried after they drain; once the burst holds every slot, no other call can fit. */
+const STAGING_BURST = Math.floor((STAGING_CAPACITY * 3) / 4 / 2);
 
 /** How long the staging-pressure story's judge holds each call. */
 const JUDGE_DELAY_MS = 15_000;
@@ -1065,9 +1079,13 @@ const stagingTest = assistantTest({
   },
 });
 
-/** Resolve once the judge has received `calls` calls. */
-async function awaitJudgeCalls(calls: number): Promise<void> {
-  await vi.waitFor(() => expect(judgeArrivals).toBeGreaterThanOrEqual(calls), { timeout: WAIT_MS, interval: 20 });
+/** Resolve once the judge has received `calls` calls or `judging` has settled; whether the judge was reached. */
+async function reachesJudge(calls: number, judging: { settled: boolean }): Promise<boolean> {
+  await vi.waitFor(() => expect(judgeArrivals >= calls || judging.settled).toBe(true), {
+    timeout: WAIT_MS,
+    interval: 20,
+  });
+  return judgeArrivals >= calls;
 }
 
 stagingTest("verification_staging_refuses_and_recovers", async ({ server, state }) => {
@@ -1077,7 +1095,7 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
   });
   const registeredNeighbor = await registerAssistant(neighborClient);
   const neighbor = assistantAs(registeredNeighbor, WyrdClient.connect({ credential: registeredNeighbor.key }));
-  const support = await grouped(server.baseUrl, "cards/verify_in_real_time/support.yaml");
+  const support = await grouped(tenantUrl(server), "cards/verify_in_real_time/support.yaml");
   const pressured = { answer: "pressured" };
   const grouping = { positional: true, group_id: "pressured" };
   server.flushBifrost();
@@ -1085,14 +1103,30 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
   const burst: Promise<VerificationResult>[] = [];
   const finished: boolean[] = [];
   let offered = 0;
-  for (const inFlight of [1, 2]) {
+  let refusals = 0;
+  while (burst.length < STAGING_BURST) {
+    const inFlight = burst.length + 1;
     const judging = state.run("agent").observe.verify("answer-judged", { answer: "yes" });
+    const settled = { settled: false };
+    void judging.then(
+      () => (settled.settled = true),
+      () => (settled.settled = true),
+    );
+    if (!(await reachesJudge(inFlight, settled))) {
+      await expect(judging).rejects.toMatchObject({ code: "WYRD_VERIFICATION_429_STAGING_FULL" });
+      refusals += 1;
+      expect(
+        refusals,
+        `staging refused ${refusals} judgments with only ${burst.length} held; drained background writes must free the verify share`,
+      ).toBeLessThanOrEqual(STAGING_BURST);
+      server.flushBifrost();
+      continue;
+    }
     void judging.then(
       () => (finished[inFlight - 1] = true),
       () => (finished[inFlight - 1] = true),
     );
     burst.push(judging);
-    await awaitJudgeCalls(inFlight);
     if (inFlight === 1) {
       const accepted = await neighbor.run("agent").observe.submit("answer-check", { answer: "yes" });
       if (accepted.kind !== "queued") {
@@ -1158,5 +1192,5 @@ stagingTest("verification_staging_refuses_and_recovers", async ({ server, state 
     [],
     z.object({ n: z.coerce.number() }),
   );
-  expect(rows).toEqual([{ n: 5 + offered }]);
+  expect(rows).toEqual([{ n: burst.length + 3 + offered }]);
 });

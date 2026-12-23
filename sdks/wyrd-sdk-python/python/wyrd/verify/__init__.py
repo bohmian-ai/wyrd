@@ -19,6 +19,11 @@ any process can rebuild from its ID and wait on::
     result = wyrd.verify.Execution.connect(execution.id).wait(60)
 
 Window samples return ``Recorded``: the Verifier's schedule judges them later.
+
+``ChoiceTransform``, ``ProbabilityTransform``, ``ScoreTransform``,
+``AllTransform``, the ``LeafTransform`` union of its members, and the ``VerdictTransform``
+union are Pydantic models, imported on first use, so
+this module loads without the ``pydantic`` extra.
 """
 
 from typing import Any
@@ -53,6 +58,7 @@ from .._wyrd.verify import (
     Service,
     Step,
     Table,
+    ToolSource,
     Trigger,
     VerificationResult,
     Verifier,
@@ -89,6 +95,7 @@ __all__ = [
     "Action",
     "Agent",
     "AgentRunConfig",
+    "AllTransform",
     "Artifact",
     "ArtifactFile",
     "ArtifactRef",
@@ -96,6 +103,7 @@ __all__ = [
     "Binding",
     "CardRef",
     "Check",
+    "ChoiceTransform",
     "CodeSource",
     "ComparisonOperator",
     "Component",
@@ -106,18 +114,48 @@ __all__ = [
     "Experiment",
     "File",
     "InputSlot",
+    "LeafTransform",
     "Mcp",
     "Model",
     "Operator",
+    "ProbabilityTransform",
     "Prompt",
     "Recorded",
     "Requirement",
     "ResponseFormat",
+    "ScoreTransform",
     "Service",
     "Step",
     "Table",
+    "ToolSource",
     "Trace",
     "Trigger",
+    "VerdictTransform",
     "VerificationResult",
     "Verifier",
 ]
+
+_TRANSFORMS = frozenset(
+    {
+        "AllTransform",
+        "ChoiceTransform",
+        "LeafTransform",
+        "ProbabilityTransform",
+        "ScoreTransform",
+        "VerdictTransform",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    """Import a Pydantic transform model on first use.
+
+    Raises:
+        ImportError: The ``pydantic`` extra is not installed.
+        AttributeError: ``name`` is no member of this module.
+    """
+    if name in _TRANSFORMS:
+        from . import _transforms
+
+        return getattr(_transforms, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

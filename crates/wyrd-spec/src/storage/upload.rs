@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// HTTP header name for upload initialization idempotency.
 ///
-/// Include this header on `POST /v1/cards/upload/init` to enable idempotent
+/// Include this header on `POST /v1/tenants/{tenantKey}/cards/upload/init` to enable idempotent
 /// replay. The server caches the response keyed on `(tenant, idempotency_key,
 /// body_sha256)`. Reusing the same key with a different request body returns
 /// a conflict error.

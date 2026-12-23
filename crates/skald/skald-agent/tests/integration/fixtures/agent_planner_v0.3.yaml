@@ -15,4 +15,7 @@ spec:
     tool_concurrency_cap: 2
     session_recent_limit: 4
     timeout_ms: 2500
+    max_context_tokens: 300000
+    context_overflow: compact
+    compact_at_percent: 90
 relationships: {}

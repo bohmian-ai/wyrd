@@ -50,19 +50,26 @@ mod pg_tests {
         browser: GithubBrowser,
     }
 
-    /// Sign principal `key` of tenant `tenant` in through both surfaces.
+    /// Sign principal `(username, password, key)` of tenant `tenant` in
+    /// through both surfaces.
     ///
     /// # Panics
     /// Panics when the handle cannot connect or the browser cannot sign in.
-    async fn actor(deployment: &Deployment, tenant: &str, key: &str) -> Actor {
+    async fn actor(
+        deployment: &Deployment,
+        tenant: &str,
+        user: &(String, String, String),
+    ) -> Actor {
+        let (username, password, key) = user;
         Actor {
             sdk: GithubConnection::connect_with(&deployment.client(key))
                 .await
                 .expect("handle connects"),
-            browser: GithubBrowser::sign_in(
+            browser: GithubBrowser::sign_in_password(
                 deployment.server().base_url().expect("bound"),
                 tenant,
-                key,
+                username,
+                password,
             )
             .await
             .expect("browser signs in"),
@@ -153,6 +160,7 @@ mod pg_tests {
                 include_prerelease: false,
                 limit: None,
                 cursor: None,
+                order: None,
             })
             .await
             .expect("cards list")
@@ -172,8 +180,10 @@ mod pg_tests {
     async fn connections_associate_only_after_github_confirms_them() {
         let mock = github();
         let deployment = deployment(&mock).await;
-        let key = deployment.key("github_admin", &["admin"]).await;
-        let mut admin = actor(&deployment, &tenant(&deployment), &key).await;
+        let admin_user = deployment
+            .password_user_key("github_admin", &["admin"])
+            .await;
+        let mut admin = actor(&deployment, &tenant(&deployment), &admin_user).await;
         let cards = deployment.cards().await;
         let cards_before = card_count(&cards).await;
         mock.add_user("octo", &[101, 202]);
@@ -287,12 +297,16 @@ mod pg_tests {
         let mock = github();
         let deployment = deployment(&mock).await;
         let slug = tenant(&deployment);
-        let key = deployment.key("github_admin", &["admin"]).await;
-        let mut admin = actor(&deployment, &slug, &key).await;
-        let other_key = deployment.key("github_other_admin", &["admin"]).await;
-        let mut other_principal = actor(&deployment, &slug, &other_key).await;
-        let tenant_b_key = deployment.other_tenant_admin("github-b").await;
-        let mut tenant_b = actor(&deployment, "github-b", &tenant_b_key).await;
+        let admin_user = deployment
+            .password_user_key("github_admin", &["admin"])
+            .await;
+        let mut admin = actor(&deployment, &slug, &admin_user).await;
+        let other_user = deployment
+            .password_user_key("github_other_admin", &["admin"])
+            .await;
+        let mut other_principal = actor(&deployment, &slug, &other_user).await;
+        let tenant_b_user = deployment.other_tenant_password_admin("github-b").await;
+        let mut tenant_b = actor(&deployment, "github-b", &tenant_b_user).await;
         let viewer = GithubConnection::connect_with(
             &deployment.client(&deployment.key("github_viewer", &["viewer"]).await),
         )
@@ -535,10 +549,12 @@ mod pg_tests {
     async fn installation_events_synchronize_the_connection() {
         let mock = github();
         let deployment = deployment(&mock).await;
-        let key = deployment.key("github_admin", &["admin"]).await;
-        let mut admin = actor(&deployment, &tenant(&deployment), &key).await;
-        let tenant_b_key = deployment.other_tenant_admin("github-b").await;
-        let mut tenant_b = actor(&deployment, "github-b", &tenant_b_key).await;
+        let admin_user = deployment
+            .password_user_key("github_admin", &["admin"])
+            .await;
+        let mut admin = actor(&deployment, &tenant(&deployment), &admin_user).await;
+        let tenant_b_user = deployment.other_tenant_password_admin("github-b").await;
+        let mut tenant_b = actor(&deployment, "github-b", &tenant_b_user).await;
         let base = deployment.server().base_url().expect("bound").to_owned();
         mock.add_user("octo", &[101]);
         mock.sign_in("octo");

@@ -19,10 +19,12 @@ use napi_derive::napi;
 use serde_json::Value;
 use wyrd_client::verify::{
     Action, Agent, AnthropicOptions, Artifact, ArtifactFile, Audit, Binding, CardDefinition,
-    CardRef, Check, CodeSource, Component, Data, Experiment, FieldValue, GeminiOptions, InputSlot,
-    Mcp, Model, OpenAiChatOptions, OpenAiResponsesOptions, Operator, Prompt, PromptBuilderError,
-    Requirement, ResponseFormat, Service, Step, Table, Trigger, Verifier, anthropic, gemini,
-    openai_chat, openai_responses, vertex,
+    CardRef, Check, CodeSource, Component, Data, DecisionQuestion, Experiment, FieldValue,
+    GeminiDecisionsOptions, GeminiOptions, GoogleDecisionsInput, GoogleDecisionsQuestion,
+    InputSlot, JevPromptOptions, JevQuestion, Mcp, Model, OpenAiChatOptions,
+    OpenAiResponsesOptions, Operator, Prompt, PromptBuilderError, Requirement, ResponseFormat,
+    Service, Step, Table, Trigger, VerdictTransform, Verifier, anthropic, gemini, gemini_decisions,
+    jev, openai_chat, openai_responses, vertex,
 };
 use wyrd_spec::envelope::CardKind;
 use wyrd_spec::error::WyrdError;
@@ -627,7 +629,10 @@ fields! {
     }
     Agent {
         one { prompt: field, execution_route: json, run_config: json }
-        list { tool_names, add_tool_name: string, verified_by, add_verified_by: binding }
+        list {
+            tool_names, add_tool_name: string, tool_sources, add_tool_source: json,
+            verified_by, add_verified_by: binding
+        }
         map { labels, add_label: string, annotations, add_annotation: string }
     }
     Verifier {
@@ -657,10 +662,9 @@ fields! {
         map { splits, add_split: field, labels, add_label: string, annotations, add_annotation: string }
     }
     Experiment {
-        one { experiment_type: json, description: json, best_run_ref: json }
+        one { experiment_type: json, description: json }
         list {
-            target_refs, add_target_ref: field, run_refs, add_run_ref: json,
-            summary_metrics, add_summary_metric: json, card_refs, add_card_ref: field,
+            target_refs, add_target_ref: field, card_refs, add_card_ref: field,
         }
         map {
             default_parameters, add_default_parameter: json, details, add_detail: json,
@@ -668,8 +672,8 @@ fields! {
         }
     }
     Mcp {
-        one { description: json, server_name: json, transport: json }
-        list { tool_refs, add_tool_ref: field, scopes, add_scope: json }
+        one { description: json, transport: json, url: json }
+        list { scopes, add_scope: json }
         map { details, add_detail: json, labels, add_label: string, annotations, add_annotation: string }
     }
     Audit {
@@ -714,7 +718,7 @@ fields! {
         map { inputs, bind_input: json, workspace, add_workspace: field }
     }
     Check {
-        one { runtime: json, response_format: json }
+        one { runtime: json, response_format: json, citations_required: json }
         list {}
         map { inputs, bind_input: json, workspace, add_workspace: field }
     }
@@ -887,6 +891,71 @@ fn build_prompt(
     }
 }
 
+/// Each of `questions` as the provider's native question `Q`: one named in
+/// `typed` lowers from its typed form through `Q`'s shared conversion, and
+/// every other one decodes as `Q` itself, never as another provider's.
+///
+/// # Errors
+///
+/// Returns [`PromptBuilderError::Validation`] naming `questions.<key>` for a
+/// question that is not its declared form.
+fn native_questions<Q>(
+    questions: Value,
+    typed: &[String],
+) -> std::result::Result<std::collections::BTreeMap<String, Q>, PromptBuilderError>
+where
+    Q: serde::de::DeserializeOwned + From<DecisionQuestion>,
+{
+    let questions: std::collections::BTreeMap<String, Value> = authored("questions", questions)?;
+    questions
+        .into_iter()
+        .map(|(name, question)| {
+            let field = format!("questions.{name}");
+            let native = if typed.contains(&name) {
+                authored::<DecisionQuestion>(&field, question)?.into()
+            } else {
+                authored::<Q>(&field, question)?
+            };
+            Ok((name, native))
+        })
+        .collect()
+}
+
+/// The native Jev Prompt for `model` from the shared builder; see
+/// [`native_questions`].
+///
+/// # Errors
+///
+/// Returns [`native_questions`]'s refusal and the builder's own.
+fn build_jev(
+    model: String,
+    state: String,
+    questions: Value,
+    typed: &[String],
+) -> std::result::Result<Prompt, PromptBuilderError> {
+    let questions = native_questions::<JevQuestion>(questions, typed)?;
+    jev(model, JevPromptOptions { state, questions })
+}
+
+/// The native Gemini Decisions Prompt for `model` from the shared builder,
+/// asking [`native_questions`] about the native `input`.
+///
+/// # Errors
+///
+/// Returns [`PromptBuilderError::Validation`] naming `input` for a value in
+/// no native input form, [`native_questions`]'s refusal, and the builder's
+/// own.
+fn build_gemini_decisions(
+    model: String,
+    input: Value,
+    questions: Value,
+    typed: &[String],
+) -> std::result::Result<Prompt, PromptBuilderError> {
+    let input = authored::<GoogleDecisionsInput>("input", input)?;
+    let questions = native_questions::<GoogleDecisionsQuestion>(questions, typed)?;
+    gemini_decisions(model, GeminiDecisionsOptions { input, questions })
+}
+
 /// The variable bindings `vars` names, in order, as the shared Prompt
 /// binds them.
 ///
@@ -1016,6 +1085,41 @@ impl NativeAuthored {
         options: Value,
     ) -> Either<NativeAuthored, NativeWyrdError> {
         prompt_result(build_prompt(&provider, model, options))
+    }
+
+    /// The original native TypeSafe Jev `system_one` Prompt for `model`
+    /// asking `questions` about `state`, built by the shared Prompt builder:
+    /// each question named in `typed` is a typed decision question lowered
+    /// to its native Jev form, every other one a native Jev question kept as
+    /// authored. Returns the builder's stable refusal as the error value,
+    /// such as `WYRD_PROMPT_400_EMPTY_MODEL` or `WYRD_PROMPT_400_INVALID`
+    /// for a malformed question or a broken Jev bound.
+    #[napi]
+    pub fn prompt_jev(
+        model: String,
+        state: String,
+        questions: Value,
+        typed: Vec<String>,
+    ) -> Either<NativeAuthored, NativeWyrdError> {
+        prompt_result(build_jev(model, state, questions, &typed))
+    }
+
+    /// The original native Google Gemini Decisions Prompt for `model` asking
+    /// `questions` about the native `input`, built by the shared Prompt
+    /// builder: each question named in `typed` is a typed decision question
+    /// lowered to its native Decisions form, every other one a native
+    /// Decisions question kept as authored. Returns the builder's stable
+    /// refusal as the error value, such as `WYRD_PROMPT_400_EMPTY_MODEL` or
+    /// `WYRD_PROMPT_400_INVALID` for a malformed input or question or a
+    /// broken Decisions bound.
+    #[napi]
+    pub fn prompt_gemini_decisions(
+        model: String,
+        input: Value,
+        questions: Value,
+        typed: Vec<String>,
+    ) -> Either<NativeAuthored, NativeWyrdError> {
+        prompt_result(build_gemini_decisions(model, input, questions, &typed))
     }
 
     /// The component `alias` for `reference`: a Card, an exact `CardRef`,
@@ -1309,6 +1413,32 @@ impl NativeAuthored {
         Ok(())
     }
 
+    /// Set this Check's `verdict_transform` from `value`: a policy, typed
+    /// now so a malformed one is refused where it is written and the stored
+    /// form is the canonical one, or `null`, the omitted policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArg` when this value is not a Check or `value` is
+    /// not JSON. The shared validator's refusal is the result's catalog
+    /// error, and nothing is then set.
+    #[napi]
+    pub fn set_verdict_transform(&mut self, value: &NativeValue) -> Result<NativeLifecycleResult> {
+        let field = "verdict_transform";
+        let Authored::Check(check) = &self.inner else {
+            return Err(unknown(self.inner.name(), field));
+        };
+        let check = match value.clone().json(field)? {
+            Value::Null => check.clone().verdict_transform(Value::Null),
+            policy => match VerdictTransform::authored(field, policy) {
+                Ok(policy) => check.clone().verdict_transform(policy),
+                Err(error) => return NativeLifecycleResult::outcome(Err::<(), _>(error)),
+            },
+        };
+        self.inner = Authored::Check(check);
+        NativeLifecycleResult::outcome(Ok::<_, WyrdError>(()))
+    }
+
     /// Append `value` to the list `field`; a repeated ID is refused at
     /// validation.
     ///
@@ -1329,23 +1459,6 @@ impl NativeAuthored {
     #[napi]
     pub fn insert(&mut self, field: String, key: String, value: &NativeValue) -> Result<()> {
         self.inner.insert(&field, key, value.clone())
-    }
-
-    /// Set whether supported documents are extracted beside their originals
-    /// when this local Artifact is published.
-    ///
-    /// # Errors
-    ///
-    /// Returns `InvalidArg` when this value is not an Artifact.
-    #[napi]
-    pub fn extract(&mut self, extract: bool) -> Result<()> {
-        match &mut self.inner {
-            Authored::Artifact(artifact) => {
-                *artifact = artifact.clone().extract(extract);
-                Ok(())
-            }
-            other => Err(invalid(format!("a {} has no extract", other.name()))),
-        }
     }
 
     /// Select the fixed file or directory prefix `path` of this exact

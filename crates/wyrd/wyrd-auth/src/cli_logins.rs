@@ -16,6 +16,7 @@
 //! device code holder. [`CliLogins::revoke`] revokes a login's refresh chain
 //! at logout for either client.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -26,7 +27,7 @@ use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{
     AbsoluteUrl, Attribution, DeviceAuthorization, LoginInitiation, OAuthClientId, PrincipalId,
-    PrincipalKindTag, SecretBearer, Sha256Hex, TokenResponse,
+    PrincipalKindTag, SecretBearer, Sha256Hex,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::TenantSlug;
@@ -39,9 +40,10 @@ use wyrd_sql::queries::auth::{
 use wyrd_sql::row_types::auth::{HumanLoginAnchor, HumanSessionBinding};
 
 use crate::audit::{auth_event, auth_failure_code, principal_event, principal_kind_tag};
+use crate::authority::AuthorityCache;
 use crate::connections::HumanConnections;
 use crate::error::store_error;
-use crate::issuance::TenantTokenIssuer;
+use crate::issuance::{ExchangedToken, TenantTokenIssuer};
 use crate::login::login_unavailable;
 use crate::refresh::tenant_from_refresh_jwt;
 use wyrd_auth_issue::hash_secret;
@@ -82,6 +84,9 @@ pub struct CliLogins {
     connections: HumanConnections,
     /// Tenant issuance owner that mints the session at redemption.
     issuer: TenantTokenIssuer,
+    /// Process tenant authority, whose route binding names the redeemed
+    /// session's tenant key before the redemption commits.
+    authority: Arc<AuthorityCache>,
 }
 
 impl std::fmt::Debug for CliLogins {
@@ -95,12 +100,18 @@ impl std::fmt::Debug for CliLogins {
 }
 
 impl CliLogins {
-    /// Build the owner over the human-connection owner and issuance owner.
+    /// Build the owner over the human-connection owner, issuance owner and
+    /// the process tenant authority.
     #[must_use]
-    pub fn new(connections: HumanConnections, issuer: TenantTokenIssuer) -> Self {
+    pub fn new(
+        connections: HumanConnections,
+        issuer: TenantTokenIssuer,
+        authority: Arc<AuthorityCache>,
+    ) -> Self {
         Self {
             connections,
             issuer,
+            authority,
         }
     }
 
@@ -302,22 +313,26 @@ impl CliLogins {
     /// ([`TenantTokenIssuer::issue_human_session`], with its canonical
     /// token-exchange audit), appends one allowed `auth.device_code.grant`
     /// audit event for the User, and commits, so a second poll finds nothing
-    /// and the session is issued exactly once.
+    /// and the session is issued exactly once. The tenant's route key is
+    /// resolved through the authority before the device authorization is
+    /// deleted, and returned beside the session for the wire response, so a
+    /// directory failure leaves the approved code redeemable.
     ///
     /// # Errors
     /// Returns [`WyrdError::DeviceAuthorization`] with `details.error`
     /// `invalid_grant` for a malformed, unknown, or already redeemed code,
     /// `expired_token`, `access_denied`, `slow_down`, or
     /// `authorization_pending`; the issuance errors, including a connection
-    /// that is no longer Active or a suspended User, which leave the approval
-    /// in place until it expires; [`WyrdError::AuthVerifyUnavailable`] when
+    /// that is no longer Active or a suspended User, and the route refusals
+    /// of [`AuthorityCache::route`], all of which leave the approval in place
+    /// until it expires; [`WyrdError::AuthVerifyUnavailable`] when
     /// the store fails. Every refusal that ends a known device code is staged
     /// on the audit stage.
     pub async fn redeem(
         &self,
         device_code: &SecretBearer,
         request_id: &str,
-    ) -> Result<TokenResponse, WyrdError> {
+    ) -> Result<(ExchangedToken, TenantSlug), WyrdError> {
         let tenant = device_code
             .expose()
             .split_once('.')
@@ -352,7 +367,7 @@ impl CliLogins {
         tenant: DataTenantId,
         device_code: &SecretBearer,
         request_id: &str,
-    ) -> Result<TokenResponse, WyrdError> {
+    ) -> Result<(ExchangedToken, TenantSlug), WyrdError> {
         let mut conn = self
             .connections
             .postgres()
@@ -395,6 +410,12 @@ impl CliLogins {
                 "the person has not approved this device code yet",
             ));
         };
+        // The approved code is spent only once the session can be addressed:
+        // a directory failure here rolls back and leaves it redeemable.
+        let route = self
+            .authority
+            .route(self.connections.postgres(), tenant)
+            .await?;
         delete_device_authorization(&mut conn, poll.device_id)
             .await
             .map_err(store_error)?;
@@ -421,7 +442,7 @@ impl CliLogins {
         );
         conn.commit().await.map_err(store_error)?;
         self.issuer.audit().stage(tenant, event);
-        Ok(session.into_response())
+        Ok((session, route))
     }
 
     /// Revoke the login `refresh_token` belongs to for the authenticated
@@ -683,6 +704,7 @@ mod pg_tests {
                 TokenExchangeSettings::default(),
                 Arc::clone(audit) as _,
             ),
+            Arc::default(),
         )
     }
 
@@ -857,9 +879,11 @@ mod pg_tests {
     /// The device code of an approved device authorization is redeemed for
     /// a `wyrd-cli` session exactly once: the approval stores no token, the
     /// first poll after it mints the session for the approving User with one
-    /// refresh row, and every later poll is an invalid grant. An approved
-    /// code can no longer be denied, and a denied code can no longer be
-    /// approved, so a sign-in that finishes after a denial records nothing.
+    /// refresh row and names its tenant's route key, and every later poll is
+    /// an invalid grant. A tenant whose route key cannot be resolved refuses
+    /// the redemption before it commits, leaving the code redeemable. An
+    /// approved code can no longer be denied, and a denied code can no longer
+    /// be approved, so a sign-in that finishes after a denial records nothing.
     ///
     /// # Panics
     /// Panics when any step is accepted or refused differently.
@@ -947,16 +971,44 @@ mod pg_tests {
         };
         assert_eq!(refresh_rows().await, 0, "the approval minted nothing");
 
-        let session = logins
+        // A tenant whose route key cannot be resolved refuses the redemption
+        // before it commits: the approved code is not spent and nothing is
+        // minted, so the same code redeems once the directory answers.
+        let directory = |deleted: bool| {
+            let fixture = &fixture;
+            async move {
+                sqlx::query(
+                    "UPDATE platform.tenants \
+                        SET deleted_at = CASE WHEN $2 THEN now() END \
+                      WHERE data_tenant_id = $1",
+                )
+                .bind(fixture.data_tenant_id().as_uuid())
+                .bind(deleted)
+                .execute(&fixture.superuser_pool().expect("superuser pool"))
+                .await
+                .expect("directory entry updates");
+            }
+        };
+        directory(true).await;
+        let unrouted = logins
+            .redeem(&approved.device_code, "req-unrouted")
+            .await
+            .expect_err("an unroutable tenant refuses the redemption");
+        assert!(
+            matches!(unrouted, WyrdError::PermissionUnauthenticated { .. }),
+            "{unrouted:?}"
+        );
+        assert_eq!(refresh_rows().await, 0, "the refusal minted nothing");
+        directory(false).await;
+
+        let (session, route) = logins
             .redeem(&approved.device_code, "req-redeem")
             .await
             .expect("the approved code redeems");
+        assert_eq!(route, slug, "the session names its tenant's route key");
         assert!(session.refresh_token.is_some());
         let claims = verifier()
-            .verify(
-                &SecretString::from(session.access_token.expose().to_owned()),
-                &tenant,
-            )
+            .verify(&session.access_token, &tenant)
             .expect("the access token verifies");
         assert_eq!(claims.principal.id, PrincipalId::new(user));
         assert_eq!(refresh_rows().await, 1);

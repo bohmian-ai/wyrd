@@ -9,6 +9,7 @@ use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
 use bifrost_oracle::namespaces::BifrostNamespace;
 use bifrost_oracle::scribe::geometry::ScribeGeometry;
 use bifrost_oracle::scribe::telemetry::{ScribeBucketMemorySnapshot, ScribeInspectionSnapshot};
+use bifrost_oracle::tables::{DomainTable, ObjectsTable};
 use object_store::ObjectStoreExt as _;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire};
@@ -144,10 +145,9 @@ pub(super) async fn register(
         .expect("the catalog registers the table");
 }
 
-/// Builds a unique table name for one case.
-pub(super) fn unique_table(prefix: &str) -> String {
-    format!("{prefix}_{}", uuid::Uuid::now_v7().simple())
-}
+pub(super) use wyrd_testing::bifrost::scribe_helpers::{
+    append_batch, encode_ipc, endpoint_client, published_rows, tenant_key, unique_table,
+};
 
 /// Builds one authenticated public SDK client bound to `tenant`.
 ///
@@ -164,59 +164,6 @@ pub(super) async fn tenant_client(
     tenant: DataTenantId,
 ) -> wyrd_client::WyrdClient {
     endpoint_client(server, &tenant_key(server, tenant).await)
-}
-
-/// Mints one new service principal in `tenant` and returns its API key.
-///
-/// The principal pair is part of a batch's identity, so a case that resends
-/// an acknowledged batch, after a restart or through another pod, builds every
-/// client from one key with [`endpoint_client`]; a new principal's resend is a
-/// different batch.
-///
-/// # Panics
-///
-/// Panics when the service cannot be bootstrapped or returns no API key.
-pub(super) async fn tenant_key(
-    server: &WyrdTestServer,
-    tenant: DataTenantId,
-) -> secrecy::SecretString {
-    server
-        .bootstrap_service_in_tenant(tenant, &unique_table("scribe_client"), &["admin"])
-        .await
-        .expect("tenant service bootstrap")
-        .api_key()
-        .expect("service API key")
-        .clone()
-}
-
-/// Builds one public SDK client that reaches `server`'s endpoints with
-/// `api_key`.
-///
-/// One identity may serve through several pods, so a multi-pod case mints the
-/// key once and builds one client per pod endpoint.
-///
-/// # Panics
-///
-/// Panics when `server` has no bound gRPC or HTTP URL or the client
-/// configuration is refused.
-pub(super) fn endpoint_client(
-    server: &WyrdTestServer,
-    api_key: &secrecy::SecretString,
-) -> wyrd_client::WyrdClient {
-    wyrd_client::WyrdClient::with_config(wyrd_client::config::ClientConfig {
-        grpc: wyrd_client::transport::GrpcConfig {
-            endpoint: server.grpc_url().expect("bound gRPC URL"),
-            connect_retries: 0,
-            ..wyrd_client::transport::GrpcConfig::default()
-        },
-        http: wyrd_client::transport::HttpConfig {
-            base_url: server.base_url().expect("bound HTTP URL").to_owned(),
-            ..wyrd_client::transport::HttpConfig::default()
-        },
-        credential: Some(api_key.clone()),
-        ..wyrd_client::config::ClientConfig::default()
-    })
-    .expect("tenant SDK client")
 }
 
 /// Returns the single-column ingress schema `register_table` declares.
@@ -252,16 +199,6 @@ pub(super) fn event_time_field() -> Field {
     )
 }
 
-/// Encodes one batch as the native Arrow IPC stream public ingest accepts.
-pub(super) fn encode_ipc(batch: &arrow::record_batch::RecordBatch) -> Vec<u8> {
-    let mut ipc = Vec::new();
-    let mut writer = arrow::ipc::writer::StreamWriter::try_new(&mut ipc, batch.schema().as_ref())
-        .expect("IPC writer");
-    writer.write(batch).expect("IPC batch");
-    writer.finish().expect("IPC terminal");
-    ipc
-}
-
 /// Appends one fixed-identity batch of values through public gRPC ingest.
 ///
 /// Returns the ingest error rather than panicking so pressure, fencing and
@@ -287,33 +224,6 @@ pub(super) async fn append_values(
     )
     .expect("value batch");
     append_batch(client, table, batch_id, &batch).await
-}
-
-/// Appends one caller-built batch through public gRPC ingest.
-///
-/// Fencing cases need to send a batch whose schema is deliberately not the
-/// registered one, which the typed helpers cannot express.
-///
-/// # Errors
-///
-/// Returns the stable Wyrd error the public ingest route produced.
-///
-/// # Panics
-///
-/// Panics when the public ingest transport cannot connect or the batch
-/// cannot be IPC-encoded.
-pub(super) async fn append_batch(
-    client: &wyrd_client::WyrdClient,
-    table: &str,
-    batch_id: uuid::Uuid,
-    batch: &arrow::record_batch::RecordBatch,
-) -> Result<(), wyrd_spec::error::WyrdError> {
-    wyrd_testing::bifrost::write::RawIngest::connect(client)
-        .await
-        .expect("public ingest transport connects")
-        .insert(table, batch_id, encode_ipc(batch))
-        .await
-        .map(|_request_id| ())
 }
 
 /// [`append_batch`] at a caller-chosen table version, as a writer retrying
@@ -391,6 +301,8 @@ pub(super) async fn read_sql(client: &wyrd_client::WyrdClient, sql: &str) -> Vec
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(120_000),
+            profile: false,
+            row_limit: None,
         })
         .await
         .unwrap_or_else(|error| panic!("public query `{sql}` starts: {error}"));
@@ -439,23 +351,6 @@ pub(super) async fn published_object_count(
 
 /// Returns how many rows one tenant's published hot objects account for.
 ///
-/// Row count rather than object count is what proves exactly-once publication:
-/// the same rows may legitimately land in one object or several, but the sum
-/// must always equal what the client acknowledged.
-pub(super) async fn published_rows(
-    server: &WyrdTestServer,
-    tenant: DataTenantId,
-    table_name: &str,
-) -> u64 {
-    server
-        .published_hot_files_for_test(tenant, BifrostNamespace::Datasets.as_str(), table_name)
-        .await
-        .expect("published hot files are inspectable")
-        .iter()
-        .map(|file| file.row_count)
-        .sum()
-}
-
 /// Waits until Scribe's bounded persistence queue has settled.
 ///
 /// The freeze hands generations to the persistence runtime; the staged member
@@ -643,22 +538,31 @@ pub(super) fn hour_start(at: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<
         .expect("an hour boundary is a valid instant")
 }
 
-/// The inspected buckets this journey is answerable for.
+/// Whether the server itself writes `table` beside whatever a journey drives.
 ///
 /// The server runs its own retained-audit publisher on a fixed interval, and it
 /// appends `bifrost.system.audit_log` through the same local Scribe as any other
-/// writer. Those buckets are live engine state owned by that publisher's
-/// schedule, not ownership left behind by the publication a journey drove, so a
-/// case proving it returned every byte it borrowed must read past them. Every
-/// other bucket still belongs to the journey and is returned intact so a
-/// failure names the surviving seal keys.
+/// writer. Every object a publication commits is recorded as a
+/// `bifrost.storage.objects` row staged through that Scribe too. Both are live
+/// engine state owned by the server's own schedule, not ownership left behind
+/// by the publication a journey drove.
+pub(super) fn engine_owned(table: &TableRef) -> bool {
+    table.namespace == BifrostNamespace::Audit
+        || (table.namespace == BifrostNamespace::Storage && table.name == ObjectsTable::NAME)
+}
+
+/// The inspected buckets this journey is answerable for.
+///
+/// A case proving it returned every byte it borrowed reads past the
+/// [`engine_owned`] buckets. Every other bucket still belongs to the journey
+/// and is returned intact so a failure names the surviving seal keys.
 pub(super) fn journey_buckets(
     snapshot: &ScribeInspectionSnapshot,
 ) -> Vec<&ScribeBucketMemorySnapshot> {
     snapshot
         .memory_by_bucket
         .iter()
-        .filter(|bucket| bucket.seal_key.table.namespace != BifrostNamespace::Audit)
+        .filter(|bucket| !engine_owned(&bucket.seal_key.table))
         .collect()
 }
 

@@ -57,7 +57,8 @@ mod pg_tests {
     ///
     /// Panics when `arguments` is not a JSON object, which every caller passes.
     fn query(arguments: serde_json::Value) -> CallToolRequestParams {
-        CallToolRequestParams::new("bifrost.query").with_arguments(
+        crate::connectivity::operation(
+            "bifrost.query",
             arguments
                 .as_object()
                 .expect("query arguments are a JSON object")
@@ -280,14 +281,13 @@ mod pg_tests {
             ),
         ] {
             let error = client
-                .call_tool(
-                    CallToolRequestParams::new(tool).with_arguments(
-                        arguments
-                            .as_object()
-                            .expect("fixture arguments are objects")
-                            .clone(),
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    tool,
+                    arguments
+                        .as_object()
+                        .expect("fixture arguments are objects")
+                        .clone(),
+                ))
                 .await
                 .expect_err(tool);
             assert!(
@@ -667,7 +667,10 @@ mod pg_tests {
 
         let listed = structured(
             client
-                .call_tool(CallToolRequestParams::new("bifrost.list_tables"))
+                .call_tool(crate::connectivity::operation(
+                    "bifrost.list_tables",
+                    serde_json::Map::new(),
+                ))
                 .await?,
         )?;
         assert!(
@@ -681,8 +684,7 @@ mod pg_tests {
 
         let name = "spans";
         assert!(
-            client
-                .list_all_tools()
+            crate::connectivity::offered(&client)
                 .await?
                 .iter()
                 .any(|tool| tool.name == "bifrost.query"),
@@ -690,14 +692,13 @@ mod pg_tests {
         );
         let described = structured(
             client
-                .call_tool(
-                    CallToolRequestParams::new("bifrost.describe_table").with_arguments(
-                        serde_json::json!({"namespace": "bifrost.traces", "name": name})
-                            .as_object()
-                            .ok_or("describe arguments are an object")?
-                            .clone(),
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "bifrost.describe_table",
+                    serde_json::json!({"namespace": "bifrost.traces", "name": name})
+                        .as_object()
+                        .ok_or("describe arguments are an object")?
+                        .clone(),
+                ))
                 .await?,
         )?;
         assert_eq!(described["entry"]["name"], serde_json::json!(name));
@@ -1276,7 +1277,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let tools = client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&client).await?;
         assert!(
             tools.iter().all(|tool| !tool
                 .name
@@ -1286,7 +1287,10 @@ mod pg_tests {
         );
         let listed = structured(
             client
-                .call_tool(CallToolRequestParams::new("bifrost.list_tables"))
+                .call_tool(crate::connectivity::operation(
+                    "bifrost.list_tables",
+                    serde_json::Map::new(),
+                ))
                 .await?,
         )?;
         assert!(
@@ -1301,14 +1305,13 @@ mod pg_tests {
             let mut refusals = Vec::new();
             for namespace in ["bifrost.eval", "bifrost.absent"] {
                 let described = client
-                    .call_tool(
-                        CallToolRequestParams::new("bifrost.describe_table").with_arguments(
-                            serde_json::json!({"namespace": namespace, "name": name})
-                                .as_object()
-                                .ok_or("describe arguments are an object")?
-                                .clone(),
-                        ),
-                    )
+                    .call_tool(crate::connectivity::operation(
+                        "bifrost.describe_table",
+                        serde_json::json!({"namespace": namespace, "name": name})
+                            .as_object()
+                            .ok_or("describe arguments are an object")?
+                            .clone(),
+                    ))
                     .await;
                 let described = match described {
                     Ok(result) => problem(result)?["code"].clone(),
@@ -1378,7 +1381,8 @@ mod pg_tests {
             )
             .await?;
         let validate = |namespace: &str, name: &str, expression: &str| {
-            CallToolRequestParams::new("bifrost.validate_predicate").with_arguments(
+            crate::connectivity::operation(
+                "bifrost.validate_predicate",
                 serde_json::json!({"namespace": namespace, "name": name, "expression": expression})
                     .as_object()
                     .expect("arguments are an object")
@@ -1429,14 +1433,13 @@ mod pg_tests {
             serde_json::json!({"namespace": namespace, "name": name, "expression": "id = 1", "sql": "x"}),
         ] {
             let error = admin
-                .call_tool(
-                    CallToolRequestParams::new("bifrost.validate_predicate").with_arguments(
-                        arguments
-                            .as_object()
-                            .expect("arguments are an object")
-                            .clone(),
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "bifrost.validate_predicate",
+                    arguments
+                        .as_object()
+                        .expect("arguments are an object")
+                        .clone(),
+                ))
                 .await
                 .expect_err("malformed arguments are refused");
             assert!(

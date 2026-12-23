@@ -115,7 +115,7 @@ def sidebar_pages() -> list[Page]:
     """Every sidebar page, ordered by section, topic, `order`, then slug."""
     ranked = []
     for path in CONTENT_DIR.rglob("*") if CONTENT_DIR.exists() else []:
-        if path.suffix not in {".svx", ".md"}:
+        if path.suffix not in {".md", ".mdx"}:
             continue
         fm = read_frontmatter(path)
         if not in_sidebar(fm) or fm.get("section") not in SECTIONS:

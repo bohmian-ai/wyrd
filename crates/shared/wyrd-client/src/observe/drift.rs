@@ -39,7 +39,7 @@ const DIMENSIONS: [&str; 6] = [
 ];
 
 /// The user columns `drift(...)` projects, in `bifrost.drift.observations` order.
-fn projection_columns() -> Vec<ProjectedColumn> {
+pub(crate) fn projection_columns() -> Vec<ProjectedColumn> {
     let mut columns = vec![
         ("record_id", DataType::Utf8, false),
         ("series", DataType::Utf8, false),

@@ -30,6 +30,7 @@ use crate::contracts::ScribeError;
 use crate::scribe::memtable::ReadRequirements;
 use crate::scribe::tail_rpc::{FetchLiveTailRequest, FetchLiveTailService, LiveTailBatches};
 use crate::stream_identity::StreamIdentity;
+use crate::tables::DomainTable as _;
 
 /// Hard private plan-size default enforced before protobuf decoding.
 pub const DEFAULT_MAX_PHYSICAL_PLAN_BYTES: usize = 8 * 1024 * 1024;
@@ -421,21 +422,9 @@ pub struct ScribeTailResolver<T = FetchLiveTailService> {
 
 /// Closed Scribe schema source separating production catalog IO from unit fixtures.
 enum ScribeSchemaSource {
-    /// Shared tenant-qualified production catalog, and the last schema it
-    /// returned for each tenant's table.
-    ///
-    /// A cached schema is used only while its fingerprint equals the one the
-    /// signed assignment carries, so a schema change reloads from the
-    /// catalog. Without it every hot query paid a registration read and an
-    /// Iceberg metadata load just to rebuild an unchanged schema.
-    // ponytail: one entry per tenant table ever queried, never evicted; bound
-    // it if registrations churn.
-    Catalog {
-        /// Shared tenant-qualified production catalog.
-        catalog: Arc<BifrostCatalog>,
-        /// Last catalog schema of each tenant's table.
-        schemas: std::sync::RwLock<HashMap<(DataTenantId, TableRef), SchemaRef>>,
-    },
+    /// Shared tenant-qualified production catalog, whose cached current
+    /// definition answers warm resolutions without a statement.
+    Catalog(Arc<BifrostCatalog>),
     /// Focused unit-test schema with no external catalog.
     #[cfg(test)]
     Fixed(arrow::datatypes::SchemaRef),
@@ -459,10 +448,7 @@ impl ScribeTailResolver<FetchLiveTailService> {
     ) -> Self {
         Self {
             tail,
-            schema_source: ScribeSchemaSource::Catalog {
-                catalog,
-                schemas: std::sync::RwLock::default(),
-            },
+            schema_source: ScribeSchemaSource::Catalog(catalog),
             partitioning,
             decode_depot: None,
         }
@@ -747,30 +733,30 @@ impl<T> ScribeTailResolver<T> {
         assignment: &FollowerScanAssignment,
     ) -> Result<SchemaRef, FollowerResolutionError> {
         let full_schema = match &self.schema_source {
-            ScribeSchemaSource::Catalog { catalog, schemas } => {
-                let key = (
-                    assignment.binding.tenant_id,
-                    assignment_table(&assignment.binding)?,
-                );
-                let cached = schemas
-                    .read()
-                    .ok()
-                    .and_then(|schemas| schemas.get(&key).cloned())
-                    .filter(|schema| {
-                        super::assignment_schema_fingerprint(schema.as_ref())
-                            == assignment.schema_fingerprint
-                    });
-                if let Some(schema) = cached {
+            ScribeSchemaSource::Catalog(catalog) => {
+                let tenant = assignment.binding.tenant_id;
+                let table = assignment_table(&assignment.binding)?;
+                let failed = |_| {
+                    FollowerResolutionError::Fault(
+                        "authenticated Scribe schema resolution failed".to_owned(),
+                    )
+                };
+                let schema = catalog
+                    .assignment_schema(&table, tenant)
+                    .await
+                    .map_err(failed)?;
+                // A leader that planned a version this node has not heard of
+                // yet signs a different fingerprint: reload it once.
+                if super::assignment_schema_fingerprint(schema.as_ref())
+                    == assignment.schema_fingerprint
+                {
                     schema
                 } else {
-                    let schema = catalog
-                        .assignment_schema(&key.1, key.0)
+                    catalog.evict_current_definition(&table, tenant);
+                    catalog
+                        .assignment_schema(&table, tenant)
                         .await
-                        .map_err(|_| "authenticated Scribe schema resolution failed".to_owned())?;
-                    if let Ok(mut schemas) = schemas.write() {
-                        schemas.insert(key, Arc::clone(&schema));
-                    }
-                    schema
+                        .map_err(failed)?
                 }
             }
             #[cfg(test)]
@@ -1198,7 +1184,9 @@ where
         for assignment in &request.assignments {
             if assignment.scan_id.is_empty()
                 || assignment.schema_fingerprint.is_empty()
-                || assignment.binding.tenant_id == DataTenantId::SYSTEM_OWNER
+                || (assignment.binding.tenant_id == DataTenantId::SYSTEM_OWNER
+                    && (assignment.binding.namespace != crate::tables::SpansTable::NAMESPACE
+                        || assignment.binding.table != crate::tables::SpansTable::NAME))
                 || assignment.binding.tenant_id != authenticated.tenant_id
                 || assignment.binding.namespace.trim().is_empty()
                 || assignment.binding.table.trim().is_empty()

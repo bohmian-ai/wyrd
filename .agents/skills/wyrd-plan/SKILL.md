@@ -1,6 +1,6 @@
 ---
 name: wyrd-plan
-description: Turn an approved Wyrd spec and finalized design into bounded tasks with user-journey scenarios ordered for test-first implementation, without adding requirements.
+description: Turn an approved Wyrd spec and finalized design into bounded tasks with observable acceptance criteria, without adding requirements.
 ---
 
 # Wyrd Plan
@@ -13,9 +13,8 @@ coding choices to `$wyrd-implement`.
 Requirements stay defined once in the approved spec. This plan owns the
 scenarios that exercise them, not a second formulation of the promises.
 
-Do not use this skill for review remediation. Validated implementation findings
-go directly to `$wyrd-implement`; findings that change approved behavior go to
-`$wyrd-spec`.
+Review owns the current remediation entry. Correct task wording when requested and
+leave implementation and regression tests to `$wyrd-implement`.
 
 ## Establish the contract
 
@@ -43,10 +42,17 @@ boundary. Ordinary implementation uncertainty is not a spec blocker.
 
 ## Decompose only as needed
 
-Default to one task. Split for a real dependency, distinct behavioral owner, or
-independently deliverable outcome. Each task includes the necessary consumer,
-contract, generated projection and test updates for its outcome. Do not split
-by file, agent, phase, mechanical update or arbitrary size target.
+Follow the [task contract](../../../changes/spec-driven-development.md#task-contract).
+Give each independently testable slice one owner and one observable result.
+Keep its necessary contracts, projections, consumers and tests together.
+Reconsider estimates above the sizing guideline. Explain unavoidable coupling.
+For a shared design, make the first task exercise a real consumer end to end.
+Require its independent acceptance before repeating the pattern. Never make a
+single task the first review point for several independently testable owners.
+
+Identify disjoint work by actual dependencies, state, write sets and proof.
+Sequence the rest. Distinguish internal integration from release constraints.
+Return a material change in delivery promises for approval.
 
 Identify the existing owner and missing behavior. Keep routine reuse references
 brief. When proposing new machinery or a changed ownership boundary, compare
@@ -62,8 +68,10 @@ ID, status, approved spec revision, mapped obligations and real dependencies.
 Use the smallest structure that conveys:
 
 - outcome and scope, including relevant exclusions;
-- the existing owner, missing behavior and implementation approach carried
-  forward from the design;
+- exact production paths, owning types, entry points, affected callers,
+  missing behavior, replacements and preserved coverage;
+- material signatures, state lifetime, error propagation, admission and
+  accounting order settled by design or authority;
 - inputs and their actual sources, outputs and their consumers;
 - an ordered list of user-journey scenarios mapped once to the approved
   obligations;
@@ -88,53 +96,44 @@ that actor observes, covering every agreed change the journey crosses. Write
 one scenario per distinct user outcome; a change with no user outcome of its
 own belongs to the journey it serves. Required variants, negative, tenancy,
 concurrency, restart and lifecycle cases are cases inside their journey, not
-separate scenarios. Order journeys so the first can drive implementation
-before later ones are added.
+separate scenarios. Within a journey, separate required cases when their
+triggers, observation boundaries or failure conditions differ. Use a compact
+table when prose would obscure those differences. Order journeys by real
+dependencies and identify the first usable input.
 
 Map every assigned obligation to proof in the existing acceptance list.
 For structural or documentation outcomes, name the artifact and property to
 inspect. For each journey, reference its approved requirements or governing authority
 and state the actor, starting state, real input and source, trigger, expected
 result and required absence of side effects, and its cases. Identify the
-journey test's tier and consumer path, any focused owner test that protects
-distinct behavior more cheaply, and
-for a journey that changes existing behavior, what missing behavior should make
-it fail before production changes; completely new work needs no forced RED.
-Benchmarks, measurements and closeout runs are verification steps, not
-scenarios. Do not prescribe private implementation steps or predict
-refactoring. For static or already-correct behavior, name the appropriate proof
-without manufacturing tests or production changes.
+journey test's tier and consumer path, any focused owner test for distinct
+behavior, and the expected missing-behavior failure. Leave equivalent private
+mechanics open. For static or already-correct behavior, identify appropriate
+proof without manufacturing tests or production changes.
 
-This list is also the implementation evidence record: the implementer adds
-actual assertion locations, focused commands, observed RED failures, GREEN
-results, the tested revision, and material limitations in place. The expected behavior stays fixed.
-Do not create a second obligations ledger or repeat the scenarios in a
-separate verification table. An outcome label or test name alone is not a
-scenario; a build or disconnected fixture cannot prove a delivered flow.
+Keep one acceptance list. Define what must be true before code is written.
+For each material risk describe the incorrect result the assertion catches.
+For a read budget, for example, specify the expected rows as well as the
+statement ceiling and how to tell the counter was active. At a task boundary
+require the downstream consumer to use the actual predecessor output.
 
-Proof must exercise the task's actual inputs and demonstrate its promised
-outputs. At connected boundaries, establish that the downstream consumer uses
-the predecessor's output through the agreed path. Preserve the end-to-end
-acceptance journey; disconnected fixtures alone do not prove the delivered flow.
+Look for existing proof before assigning new work. For each gap identify
+the missed regression and least expensive faithful boundary. Share one test
+across related criteria and test shared mechanics once at their owner.
+Separate task checks from [integrated checks](../../../TESTING.md#which-lane-do-i-run).
+List only checks needed for the affected behavior and mandatory gates.
 
-Identify the test owner. For each existing test named in the task, give the exact
-focused command and name the assertions the scenario relies on. For new tests,
-name the existing harness and what the assertions must distinguish. The
-implementer records actual selectors and focused commands after adding tests and before any required RED run.
-Related named tests may share one exact selection.
-List only the owner lanes, boundary checks and format/lint checks needed for
-proof not already covered by focused tests. Integrated change review
-owns full journey lanes for shipped surfaces and any required broad aggregate.
-
-Private helpers, signatures, module layout, algorithms, control flow, test
-fixtures and use of already-approved dependencies remain implementation-owned.
+Follow [test command precision](../../../changes/spec-driven-development.md#test-command-precision).
+Identify the existing harness and required checks. Leave new test names,
+fixtures, commands and execution evidence to implementation. Do not write
+test patches, run baseline suites or request separate test approval in planning.
 
 ## Check and hand off
 
 Confirm coverage of approved obligations and the agreed flow without adding
 new ones. Respect exclusions, check each input's source and dependency output,
 and ensure the combined proof connects the delivered flow. Check that the first
-behavioral scenario can drive implementation before later scenarios are added.
+behavioral scenario can drive implementation without depending on later scenarios.
 Apply the shared ambiguous-wording rule. Resolve unclear task wording from the
 spec and authority; if materially different behavioral readings remain, return
 the exact wording, interpretations, and smallest decision needed for spec
@@ -146,8 +145,10 @@ Complete the shared independent comprehension pass over the spec and tasks.
 Ask whether a plausible incomplete implementation or a test that bypasses the
 required boundary could still pass the scenario. If it could, tighten the
 scenario around the required observation.
-Repair explanations without expanding approved semantics. Planning does not
-implement, approve, merge or issue a separate readiness verdict.
+Repair explanations without expanding approved semantics. Planning never
+edits production code, merges or grants readiness.
+Hand the proposed tasks to the caller. If requested, `$wyrd-task-review`
+checks readiness against the approved spec and actual dependencies.
 
 Return `TASKS_PROPOSED`, `PLAN_BLOCKED`, or `SPEC_REVISION_REQUIRED`, followed by
 task paths and a short summary of the work, verification, and any material

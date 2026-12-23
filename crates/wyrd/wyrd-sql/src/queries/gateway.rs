@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use crate::TenantConn;
 use crate::row_types::gateway::{
-    GatewayBatchFileRow, GatewayBatchRow, GatewayCredentialRow, GatewayPolicyRow,
+    GatewayBatchFileRow, GatewayBatchRow, GatewayCredentialRow, GatewayCredentialUseRow,
+    GatewayDeploymentModelsRow, GatewayDeploymentStateRow, GatewayGovernanceLockRow,
+    GatewayModelKeyRow, GatewayModelPriceRow, GatewayPolicyRow, GatewayPriceVersionRow,
     GatewayPricingRow, GatewaySnapshotRow,
 };
 
@@ -161,22 +163,200 @@ const UPDATE_POLICY_SQL: &str = r"
            updated_at = now()
 ";
 
-/// Lists every retained pricing version with its authoritative `active` flag.
+/// Lists every retained pricing version with its authoritative `active` flag,
+/// which the stored entry does not carry.
 const PRICING_SQL: &str = r"
-    SELECT active, entry
+    SELECT active, entry || jsonb_build_object('active', active) AS entry
       FROM wyrd.gateway_model_pricing
      ORDER BY deployment, model, effective_at
 ";
 
-/// Inserts a pricing version, or updates only the `active` flag and entry of an
-/// existing `(deployment, model, version)`; callers reject changed version content.
-const UPSERT_PRICING_SQL: &str = r"
+/// Inserts a new pricing version. Versions are insert-only: an existing
+/// `(deployment, model, version)` is a unique violation, never overwritten.
+const INSERT_PRICING_SQL: &str = r"
     INSERT INTO wyrd.gateway_model_pricing (
         data_tenant_id, deployment, model, version, effective_at, active, entry
     ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+";
+
+/// Inserts new pricing versions and sets only `active` on existing ones from
+/// parallel arrays in one statement. A stored version's `entry` and
+/// `effective_at` are never rewritten; callers refuse changed content first
+/// and send only new versions or eligibility changes.
+const UPSERT_PRICING_SET_SQL: &str = r"
+    INSERT INTO wyrd.gateway_model_pricing (
+        data_tenant_id, deployment, model, version, effective_at, active, entry
+    )
+    SELECT $1, r.deployment, r.model, r.version, r.effective_at, r.active, r.entry
+      FROM unnest($2::text[], $3::text[], $4::text[], $5::timestamptz[], $6::bool[], $7::jsonb[])
+           AS r(deployment, model, version, effective_at, active, entry)
     ON CONFLICT (data_tenant_id, deployment, model, version) DO UPDATE SET
-        active = EXCLUDED.active,
-        entry = EXCLUDED.entry
+        active = EXCLUDED.active
+";
+
+/// Retires every active version of one model; the partial active index
+/// finds them.
+const RETIRE_PRICING_SQL: &str = r"
+    UPDATE wyrd.gateway_model_pricing
+       SET active = false
+     WHERE deployment = $1
+       AND model = $2
+       AND active
+";
+
+/// Currency of any one active version; active versions share one currency,
+/// and the partial active index answers without walking history.
+macro_rules! active_currency_sql {
+    () => {
+        "(SELECT p.entry->>'currency' FROM wyrd.gateway_model_pricing p WHERE p.active LIMIT 1)"
+    };
+}
+
+/// Locks the policy row and reads what a governance section write checks:
+/// the active currency, the named model's versions labelled `$3` or
+/// `$3-<n>`, and whether it has a version effective at `$4`. Model facts
+/// are by the primary and unique keys of that one model.
+const LOCK_GOVERNANCE_SQL: &str = concat!(
+    r"
+    SELECT g.fallback, g.governance, g.capture,
+           ",
+    active_currency_sql!(),
+    r" AS currency,
+           ARRAY(SELECT p.version FROM wyrd.gateway_model_pricing p
+                  WHERE p.deployment = $1::text AND p.model = $2::text
+                    AND (p.version = $3::text OR p.version LIKE $3 || '-%')) AS taken,
+           EXISTS (SELECT 1 FROM wyrd.gateway_model_pricing p
+                    WHERE p.deployment = $1 AND p.model = $2
+                      AND p.effective_at = $4::timestamptz) AS clash
+      FROM wyrd.gateway_policies g
+       FOR UPDATE OF g
+"
+);
+
+/// One keyset page of deployment names.
+const DEPLOYMENT_NAMES_SQL: &str = r"
+    SELECT name
+      FROM wyrd.gateway_provider_deployments
+     WHERE name > COALESCE($1, '')
+     ORDER BY name
+     LIMIT $2
+";
+
+/// One keyset page of deployments with the state of the credential each
+/// names, by the composite credential key; never the credential's secret.
+const DEPLOYMENT_STATES_SQL: &str = r"
+    SELECT d.name, d.deployment, c.state AS credential_state
+      FROM wyrd.gateway_provider_deployments d
+      LEFT JOIN wyrd.gateway_provider_credentials c
+        ON c.data_tenant_id = d.data_tenant_id
+       AND c.name = d.credential_name
+       AND c.provider = d.credential_provider
+     WHERE d.name > COALESCE($1, '')
+     ORDER BY d.name
+     LIMIT $2
+";
+
+/// Currency of any one active pricing version; active versions share one
+/// currency, and the partial active index answers without walking history.
+const ACTIVE_CURRENCY_SQL: &str = concat!("SELECT ", active_currency_sql!(), " AS currency");
+
+/// One keyset page of deployment names with their listed models.
+const DEPLOYMENT_MODELS_SQL: &str = r"
+    SELECT name, deployment->'models' AS models
+      FROM wyrd.gateway_provider_deployments
+     WHERE name > COALESCE($1, '')
+     ORDER BY name
+     LIMIT $2
+";
+
+/// One keyset page of the models the tenant prices or a deployment lists,
+/// after `($1, $2)`, `$3` long.
+///
+/// Each side is bounded by the page, not by retained rows: deployments are
+/// read by name, and `priced` seeks the primary key once per distinct
+/// `(deployment, model)`, jumping over each model's versions, so a model's
+/// retained history costs one index descent however long it is.
+const MODEL_KEYS_SQL: &str = r"
+    WITH RECURSIVE priced(deployment, model, n) AS (
+        (SELECT p.deployment, p.model, 1
+           FROM wyrd.gateway_model_pricing p
+          WHERE (p.deployment, p.model) > (COALESCE($1, ''), COALESCE($2, ''))
+          ORDER BY p.deployment, p.model
+          LIMIT 1)
+        UNION ALL
+        SELECT next.deployment, next.model, priced.n + 1
+          FROM priced
+         CROSS JOIN LATERAL (
+              SELECT p.deployment, p.model
+                FROM wyrd.gateway_model_pricing p
+               WHERE (p.deployment, p.model) > (priced.deployment, priced.model)
+               ORDER BY p.deployment, p.model
+               LIMIT 1) next
+         WHERE priced.n < $3
+    ), listed AS (
+        (SELECT d.name AS deployment, m.model
+           FROM wyrd.gateway_provider_deployments d
+          CROSS JOIN LATERAL jsonb_array_elements_text(
+                COALESCE(d.deployment->'models', '[]'::jsonb)) AS m(model)
+          WHERE d.name >= COALESCE($1, '')
+            AND (d.name, m.model) > (COALESCE($1, ''), COALESCE($2, ''))
+          ORDER BY d.name, m.model
+          LIMIT $3)
+        UNION
+        SELECT deployment, model FROM priced
+    )
+    SELECT deployment, model
+      FROM listed
+     ORDER BY deployment, model
+     LIMIT $3
+";
+
+/// For each requested `(deployment, model)` pair, its stored deployment, the
+/// active tenant version in force at `$3`, and whether any tenant version is
+/// active. Both per-model probes use the partial active index; no retained
+/// history is read.
+const MODEL_PRICES_SQL: &str = r#"
+    SELECT w.deployment, w.model, d.deployment AS stored,
+           (SELECT p.entry || '{"active": true}'::jsonb
+              FROM wyrd.gateway_model_pricing p
+             WHERE p.deployment = w.deployment AND p.model = w.model
+               AND p.active AND p.effective_at <= $3
+             ORDER BY p.effective_at DESC
+             LIMIT 1) AS in_force,
+           EXISTS (SELECT 1
+                     FROM wyrd.gateway_model_pricing p
+                    WHERE p.deployment = w.deployment AND p.model = w.model
+                      AND p.active) AS overridden
+      FROM unnest($1::text[], $2::text[]) AS w(deployment, model)
+      LEFT JOIN wyrd.gateway_provider_deployments d ON d.name = w.deployment
+     ORDER BY w.deployment, w.model
+"#;
+
+/// One model's versions effective before `$3`, newest first, `$4` long.
+const PRICE_HISTORY_SQL: &str = r"
+    SELECT entry || jsonb_build_object('active', active) AS entry, effective_at
+      FROM wyrd.gateway_model_pricing
+     WHERE deployment = $1 AND model = $2
+       AND effective_at < COALESCE($3, 'infinity'::timestamptz)
+     ORDER BY effective_at DESC
+     LIMIT $4
+";
+
+/// One keyset page of redacted credentials, each with the deployments
+/// naming it by the `(credential_name, credential_provider)` index.
+const CREDENTIAL_INVENTORY_SQL: &str = r"
+    SELECT c.name, c.provider, c.source, c.state, c.created_at, c.updated_at,
+           c.rotated_at, c.revoked_at,
+           ARRAY(SELECT d.name FROM wyrd.gateway_provider_deployments d
+                  WHERE d.data_tenant_id = c.data_tenant_id
+                    AND d.credential_name = c.name
+                    AND d.credential_provider = c.provider
+                  ORDER BY d.name) AS deployments
+      FROM wyrd.gateway_provider_credentials c
+     WHERE c.name > COALESCE($1, '')
+       AND ($3::text IS NULL OR c.name = $3)
+     ORDER BY c.name
+     LIMIT $2
 ";
 
 /// Reads deployments, credentials, policies, and pricing in one statement so
@@ -242,7 +422,7 @@ pub struct GatewayDeploymentWrite<'a> {
     pub deployment: &'a Value,
 }
 
-/// Column values for one pricing entry create-or-retire.
+/// Column values for one new pricing version.
 #[derive(Debug, Clone, Copy)]
 pub struct GatewayPricingWrite<'a> {
     /// Deployment name of the priced address.
@@ -255,7 +435,7 @@ pub struct GatewayPricingWrite<'a> {
     pub effective_at: DateTime<Utc>,
     /// Authoritative eligibility flag.
     pub active: bool,
-    /// Complete pricing entry JSON.
+    /// Immutable version content, without `active`.
     pub entry: &'a Value,
 }
 
@@ -512,15 +692,16 @@ pub async fn gateway_pricing(conn: &mut TenantConn<'_>) -> Result<Vec<GatewayPri
         .await
 }
 
-/// Creates a pricing version or updates a retained version's eligibility.
+/// Inserts one new pricing version; an existing version is never changed.
 ///
 /// # Errors
-/// Returns a SQLx error when Postgres rejects the write.
-pub async fn upsert_gateway_pricing(
+/// Returns a SQLx error when Postgres rejects the write, including a unique
+/// violation when the version already exists.
+pub async fn insert_gateway_pricing(
     conn: &mut TenantConn<'_>,
     write: GatewayPricingWrite<'_>,
 ) -> Result<(), Error> {
-    sqlx::query(UPSERT_PRICING_SQL)
+    sqlx::query(INSERT_PRICING_SQL)
         .bind(conn.data_tenant_id().as_uuid())
         .bind(write.deployment)
         .bind(write.model)
@@ -540,6 +721,252 @@ pub async fn upsert_gateway_pricing(
 pub async fn gateway_snapshot(conn: &mut TenantConn<'_>) -> Result<GatewaySnapshotRow, Error> {
     sqlx::query_as::<_, GatewaySnapshotRow>(SNAPSHOT_SQL)
         .fetch_one(&mut **conn.transaction())
+        .await
+}
+
+/// One pricing version to insert or update in a set write.
+#[derive(Debug, Clone)]
+pub struct GatewayPricingSetRow {
+    /// Deployment name of the priced address.
+    pub deployment: String,
+    /// Model identifier of the priced address.
+    pub model: String,
+    /// Immutable version label.
+    pub version: String,
+    /// Admission time from which the entry applies.
+    pub effective_at: DateTime<Utc>,
+    /// Authoritative eligibility flag.
+    pub active: bool,
+    /// Immutable version content, without `active`; ignored for an existing version.
+    pub entry: Value,
+}
+
+/// Inserts new versions and sets eligibility of existing ones in one
+/// statement; an empty set issues none.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the write.
+pub async fn upsert_gateway_pricing_set(
+    conn: &mut TenantConn<'_>,
+    rows: Vec<GatewayPricingSetRow>,
+) -> Result<(), Error> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut deployments = Vec::with_capacity(rows.len());
+    let mut models = Vec::with_capacity(rows.len());
+    let mut versions = Vec::with_capacity(rows.len());
+    let mut effective = Vec::with_capacity(rows.len());
+    let mut active = Vec::with_capacity(rows.len());
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        deployments.push(row.deployment);
+        models.push(row.model);
+        versions.push(row.version);
+        effective.push(row.effective_at);
+        active.push(row.active);
+        entries.push(row.entry);
+    }
+    sqlx::query(UPSERT_PRICING_SET_SQL)
+        .bind(conn.data_tenant_id().as_uuid())
+        .bind(deployments)
+        .bind(models)
+        .bind(versions)
+        .bind(effective)
+        .bind(active)
+        .bind(entries)
+        .execute(&mut **conn.transaction())
+        .await
+        .map(|_| ())
+}
+
+/// Retires every active version of one model and returns how many.
+///
+/// Call only after [`lock_gateway_governance`] in the same transaction.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the update.
+pub async fn retire_gateway_pricing(
+    conn: &mut TenantConn<'_>,
+    deployment: &str,
+    model: &str,
+) -> Result<u64, Error> {
+    sqlx::query(RETIRE_PRICING_SQL)
+        .bind(deployment)
+        .bind(model)
+        .execute(&mut **conn.transaction())
+        .await
+        .map(|result| result.rows_affected())
+}
+
+/// What a price write probes on the locked policy row: model
+/// `deployment`/`model`, its base version label, and the effective time.
+#[derive(Debug, Clone, Copy)]
+pub struct GatewayPriceProbe<'a> {
+    /// Deployment name of the priced address.
+    pub deployment: &'a str,
+    /// Model identifier of the priced address.
+    pub model: &'a str,
+    /// Base version label; `base` and `base-<n>` are reported taken.
+    pub base: &'a str,
+    /// Effective time reported as a clash when a version has it.
+    pub effective_at: DateTime<Utc>,
+}
+
+/// Ensures and locks the tenant policy row, reading the active currency
+/// and, with `probe`, the probed model's taken labels and clash.
+///
+/// Two statements: the ensuring insert and the locking read.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects either statement.
+pub async fn lock_gateway_governance(
+    conn: &mut TenantConn<'_>,
+    probe: Option<GatewayPriceProbe<'_>>,
+) -> Result<GatewayGovernanceLockRow, Error> {
+    sqlx::query(ENSURE_POLICY_ROW_SQL)
+        .bind(conn.data_tenant_id().as_uuid())
+        .execute(&mut **conn.transaction())
+        .await?;
+    sqlx::query_as::<_, GatewayGovernanceLockRow>(LOCK_GOVERNANCE_SQL)
+        .bind(probe.map(|p| p.deployment))
+        .bind(probe.map(|p| p.model))
+        .bind(probe.map(|p| p.base))
+        .bind(probe.map(|p| p.effective_at))
+        .fetch_one(&mut **conn.transaction())
+        .await
+}
+
+/// One keyset page of deployment names after `after`.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn gateway_deployment_names(
+    conn: &mut TenantConn<'_>,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<String>, Error> {
+    sqlx::query_scalar::<_, String>(DEPLOYMENT_NAMES_SQL)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// One keyset page of deployments with the state of the credential each names.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn gateway_deployment_states(
+    conn: &mut TenantConn<'_>,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<GatewayDeploymentStateRow>, Error> {
+    sqlx::query_as::<_, GatewayDeploymentStateRow>(DEPLOYMENT_STATES_SQL)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// The currency active pricing versions share; `None` when none is active.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn gateway_active_currency(conn: &mut TenantConn<'_>) -> Result<Option<String>, Error> {
+    sqlx::query_scalar::<_, Option<String>>(ACTIVE_CURRENCY_SQL)
+        .fetch_one(&mut **conn.transaction())
+        .await
+}
+
+/// One keyset page of deployment names with their listed models.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn gateway_deployment_models(
+    conn: &mut TenantConn<'_>,
+    after: Option<&str>,
+    limit: i64,
+) -> Result<Vec<GatewayDeploymentModelsRow>, Error> {
+    sqlx::query_as::<_, GatewayDeploymentModelsRow>(DEPLOYMENT_MODELS_SQL)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// One keyset page of the `(deployment, model)` identities the tenant prices
+/// or a deployment lists, after `after`, in key order.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn gateway_model_keys(
+    conn: &mut TenantConn<'_>,
+    after: Option<(&str, &str)>,
+    limit: i64,
+) -> Result<Vec<GatewayModelKeyRow>, Error> {
+    sqlx::query_as::<_, GatewayModelKeyRow>(MODEL_KEYS_SQL)
+        .bind(after.map(|(deployment, _)| deployment))
+        .bind(after.map(|(_, model)| model))
+        .bind(limit)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// Each of `models`' stored deployment, tenant price in force at `now` and
+/// override marker, in one statement; one row per pair, in key order.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn gateway_model_prices(
+    conn: &mut TenantConn<'_>,
+    models: &[(&str, &str)],
+    now: DateTime<Utc>,
+) -> Result<Vec<GatewayModelPriceRow>, Error> {
+    let (deployments, names): (Vec<&str>, Vec<&str>) = models.iter().copied().unzip();
+    sqlx::query_as::<_, GatewayModelPriceRow>(MODEL_PRICES_SQL)
+        .bind(deployments)
+        .bind(names)
+        .bind(now)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// One page of `(deployment, model)`'s retained versions effective before
+/// `before`, newest first.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn gateway_price_history(
+    conn: &mut TenantConn<'_>,
+    (deployment, model): (&str, &str),
+    before: Option<DateTime<Utc>>,
+    limit: i64,
+) -> Result<Vec<GatewayPriceVersionRow>, Error> {
+    sqlx::query_as::<_, GatewayPriceVersionRow>(PRICE_HISTORY_SQL)
+        .bind(deployment)
+        .bind(model)
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&mut **conn.transaction())
+        .await
+}
+
+/// One keyset page of credentials with the deployments naming each.
+///
+/// # Errors
+/// Returns a SQLx error when Postgres rejects the query.
+pub async fn gateway_credential_inventory(
+    conn: &mut TenantConn<'_>,
+    after: Option<&str>,
+    limit: i64,
+    name: Option<&str>,
+) -> Result<Vec<GatewayCredentialUseRow>, Error> {
+    sqlx::query_as::<_, GatewayCredentialUseRow>(CREDENTIAL_INVENTORY_SQL)
+        .bind(after)
+        .bind(limit)
+        .bind(name)
+        .fetch_all(&mut **conn.transaction())
         .await
 }
 
@@ -604,8 +1031,8 @@ const BATCHES_SQL: &str = r"
      LIMIT $2
 ";
 
-/// Records the provider batch id, when first known, and the last observed
-/// provider batch object.
+/// Records the provider batch id, when first known, and the stored
+/// projection of the last observed provider batch object.
 const RECORD_BATCH_SQL: &str = r"
     UPDATE wyrd.gateway_batches
        SET upstream_batch_id = $2, batch = $3
@@ -754,13 +1181,17 @@ pub async fn gateway_batches(
         .await
 }
 
-/// Records a batch's provider id and last observed provider object.
+/// Records a batch's provider id and the stored projection of its last
+/// observed provider object: `id` equal to `upstream_batch_id`, and only
+/// `object`, `status`, `input_file_id`, `output_file_id` and `error_file_id`
+/// as strings or nulls.
 ///
 /// Returns `false`, changing nothing, when the batch is absent or already
 /// bound to a different provider id.
 ///
 /// # Errors
-/// Returns a SQLx error when Postgres rejects the update.
+/// Returns a SQLx error when Postgres rejects the update, including the
+/// table's `CHECK` refusing a `batch` that is not that projection.
 pub async fn record_gateway_batch(
     conn: &mut TenantConn<'_>,
     batch_id: Uuid,
@@ -787,4 +1218,202 @@ pub async fn release_gateway_batch(conn: &mut TenantConn<'_>, batch_id: Uuid) ->
         .execute(&mut **conn.transaction())
         .await
         .map(|_| ())
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use chrono::Utc;
+    use serde_json::{Value, json};
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::Json;
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::{MODEL_KEYS_SQL, MODEL_PRICES_SQL, PRICE_HISTORY_SQL};
+
+    /// Retained versions of the one inactive-only model; far more than any
+    /// page, so a listing that walked them would show it.
+    const HISTORY: i32 = 10_000;
+
+    /// Rows every `gateway_model_pricing` node of an executed `plan` produced
+    /// or discarded, summed over its loops, and the node types that read it.
+    fn pricing_work(plan: &Value) -> (f64, Vec<Value>) {
+        let mut rows = 0.0;
+        let mut kinds = Vec::new();
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            if node["Relation Name"] == "gateway_model_pricing" {
+                let loops = node["Actual Loops"].as_f64().unwrap_or(0.0);
+                let touched = [
+                    "Actual Rows",
+                    "Rows Removed by Filter",
+                    "Rows Removed by Index Recheck",
+                ]
+                .iter()
+                .filter_map(|key| node[*key].as_f64())
+                .sum::<f64>();
+                rows += touched * loops;
+                kinds.push(node["Node Type"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        (rows, kinds)
+    }
+
+    /// The Pricing listing pages the tenant's distinct priced and deployed
+    /// models in order with no neighbor's model; the price batch answers each
+    /// listed model's price in force; and the listing, price batch and history
+    /// page read pricing only by index, touching a bounded number of rows
+    /// however many versions one inactive-only model retains.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding, reading or `EXPLAIN`
+    /// fails, a page differs, or a read's pricing work follows the retained
+    /// history.
+    #[tokio::test]
+    async fn pricing_listing_seeks_each_model_once_however_long_its_history() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let tenant = fixture.data_tenant_id().as_uuid();
+        let neighbor = fixture
+            .seed_additional_tenant("pricing-neighbor")
+            .await
+            .expect("neighbor seeds")
+            .as_uuid();
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query(
+            "INSERT INTO wyrd.gateway_model_pricing
+                 (data_tenant_id, deployment, model, version, effective_at, active, entry)
+             SELECT $1, 'dep-a', 'hist', 'v' || g, now() - g * INTERVAL '1 hour', false,
+                    jsonb_build_object('version', 'v' || g)
+               FROM generate_series(1, $3) AS g
+             UNION ALL
+             SELECT $1, 'dep-a', 'live', 'v1', now() - INTERVAL '1 hour', true, '{\"version\": \"v1\"}'
+             UNION ALL
+             SELECT $1, 'dep-a', 'live', 'v2', now() + INTERVAL '1 day', true, '{\"version\": \"v2\"}'
+             UNION ALL
+             SELECT $1, 'dep-c', 'old', 'v1', now() - INTERVAL '1 hour', false, '{\"version\": \"v1\"}'
+             UNION ALL
+             SELECT $2, 'dep-a', 'neighbor', 'v1', now() - INTERVAL '1 hour', true, '{\"version\": \"v1\"}'",
+        )
+        .bind(tenant)
+        .bind(neighbor)
+        .bind(HISTORY)
+        .execute(&superuser)
+        .await
+        .expect("pricing seeds");
+        sqlx::query(
+            "INSERT INTO wyrd.gateway_provider_deployments (data_tenant_id, name, deployment)
+             VALUES ($1, 'dep-b', '{\"models\": [\"deployed\"]}')",
+        )
+        .bind(tenant)
+        .execute(&superuser)
+        .await
+        .expect("deployment seeds");
+        sqlx::query("ANALYZE wyrd.gateway_model_pricing")
+            .execute(&superuser)
+            .await
+            .expect("pricing analyzes");
+
+        let now = Utc::now();
+        let mut conn = fixture.tenant_conn().await.expect("tenant connection");
+        let mut listed = Vec::new();
+        let mut after: Option<(String, String)> = None;
+        loop {
+            let keys: Vec<(String, String)> = sqlx::query_as(MODEL_KEYS_SQL)
+                .bind(after.as_ref().map(|(deployment, _)| deployment.as_str()))
+                .bind(after.as_ref().map(|(_, model)| model.as_str()))
+                .bind(2_i64)
+                .fetch_all(&mut **conn.transaction())
+                .await
+                .expect("pricing page reads");
+            let Some(last) = keys.last().cloned() else {
+                break;
+            };
+            listed.push(keys);
+            after = Some(last);
+        }
+        let pair = |d: &str, m: &str| (d.to_owned(), m.to_owned());
+        assert_eq!(
+            listed,
+            [
+                vec![pair("dep-a", "hist"), pair("dep-a", "live")],
+                vec![pair("dep-b", "deployed"), pair("dep-c", "old")],
+            ],
+            "two ordered pages of the tenant's models, without the neighbor's"
+        );
+
+        let models = listed.concat();
+        let (deployments, names): (Vec<&str>, Vec<&str>) =
+            models.iter().map(|(d, m)| (d.as_str(), m.as_str())).unzip();
+        let prices: Vec<(String, String, Option<Json<Value>>, bool)> =
+            sqlx::query_as(AssertSqlSafe(format!(
+                "SELECT deployment, model, in_force, overridden FROM ({MODEL_PRICES_SQL}) p"
+            )))
+            .bind(&deployments)
+            .bind(&names)
+            .bind(now)
+            .fetch_all(&mut **conn.transaction())
+            .await
+            .expect("prices read");
+        assert_eq!(
+            prices
+                .iter()
+                .map(|(d, m, in_force, overridden)| json!([
+                    d,
+                    m,
+                    in_force
+                        .as_ref()
+                        .map(|Json(entry)| entry["version"].clone()),
+                    overridden
+                ]))
+                .collect::<Vec<_>>(),
+            [
+                json!(["dep-a", "hist", null, false]),
+                json!(["dep-a", "live", "v1", true]),
+                json!(["dep-b", "deployed", null, false]),
+                json!(["dep-c", "old", null, false]),
+            ],
+            "the version in force now, never the future one, and only active models are overridden"
+        );
+
+        let explain = |sql: &str| AssertSqlSafe(format!("EXPLAIN (ANALYZE, FORMAT JSON) {sql}"));
+        let (Json(listing),): (Json<Value>,) = sqlx::query_as(explain(MODEL_KEYS_SQL))
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(201_i64)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("listing explains");
+        let (Json(batch),): (Json<Value>,) = sqlx::query_as(explain(MODEL_PRICES_SQL))
+            .bind(&deployments)
+            .bind(&names)
+            .bind(now)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("price batch explains");
+        let (Json(history),): (Json<Value>,) = sqlx::query_as(explain(PRICE_HISTORY_SQL))
+            .bind("dep-a")
+            .bind("hist")
+            .bind(None::<chrono::DateTime<Utc>>)
+            .bind(51_i64)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("history explains");
+        for (name, plan, ceiling) in [
+            ("listing", listing, 50.0),
+            ("price batch", batch, 50.0),
+            ("history", history, 60.0),
+        ] {
+            let (rows, kinds) = pricing_work(&plan);
+            assert!(
+                kinds
+                    .iter()
+                    .all(|kind| kind == "Index Scan" || kind == "Index Only Scan"),
+                "{name} reads pricing only by index: {kinds:?} in {plan}"
+            );
+            assert!(
+                rows < ceiling,
+                "{name} touched {rows} pricing rows of {HISTORY} retained: {plan}"
+            );
+        }
+    }
 }

@@ -14,12 +14,9 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use wyrd_client::WyrdClient;
-use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::config::ClientConfig;
 use wyrd_client::storage::{DownloadProgressSink, StorageClientError, WyrdStorageClient};
-use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;
-use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_spec::storage::{HeaderPair, UploadId, UploadPlan};
 
 /// One HTTP request captured by [`TestServer`], including headers, for protocol assertions.
@@ -282,21 +279,16 @@ fn stored_response() -> Response {
 
 /// Build a bearer-authenticated [`WyrdClient`] pointed at `base_url` without network IO.
 fn client(base_url: impl Into<String>) -> WyrdClient {
-    let base_url = base_url.into();
     let config = ClientConfig {
         http: HttpConfig {
-            base_url: base_url.clone(),
+            base_url: base_url.into(),
             ..HttpConfig::default()
         },
+        tenant: Some("acme".to_owned()),
+        credential: Some("test-bearer".to_owned().into()),
         ..ClientConfig::default()
     };
-    let auth = AuthMiddleware::new(
-        &config,
-        ResolvedCredential::BearerToken("test-bearer".to_owned().into()),
-    )
-    .expect("test auth builds");
-    let transport = HttpTransport::new(&config.http, Arc::clone(&auth)).expect("transport builds");
-    WyrdClient::from_parts(auth, transport, config.grpc)
+    WyrdClient::with_config(config).expect("client builds")
 }
 
 /// Single-PUT and local-filesystem plans upload through the facade with exact-length bodies.
@@ -320,7 +312,7 @@ async fn high_level_upload_dispatches_single_put_and_localfs() {
             }],
         },
         UploadPlan::LocalFs {
-            put_url: format!("{}/v1/cards/upload/local", server.uri()),
+            put_url: format!("{}/v1/tenants/acme/cards/upload/local", server.uri()),
             ttl_secs: 0,
         },
     ] {
@@ -336,7 +328,11 @@ async fn high_level_upload_dispatches_single_put_and_localfs() {
     assert_eq!(requests[0].target, "/single");
     assert_eq!(requests[0].body, b"data");
     assert_eq!(requests[1].method, "POST");
-    assert!(requests[1].target.starts_with("/v1/cards/upload/"));
+    assert!(
+        requests[1]
+            .target
+            .starts_with("/v1/tenants/acme/cards/upload/")
+    );
     assert!(
         requests[1]
             .headers
@@ -344,7 +340,7 @@ async fn high_level_upload_dispatches_single_put_and_localfs() {
             .any(|(name, value)| name == "idempotency-key" && value == "key")
     );
     assert_eq!(requests[2].method, "PUT");
-    assert_eq!(requests[2].target, "/v1/cards/upload/local");
+    assert_eq!(requests[2].target, "/v1/tenants/acme/cards/upload/local");
 }
 
 /// A traced upload carries the caller's trace to the Wyrd API but never to the
@@ -427,7 +423,11 @@ async fn high_level_upload_dispatches_s3_and_completes_server_upload() {
         .expect("multipart upload succeeds through façade");
     let requests = server.requests().await;
     assert_eq!(requests[0].method, "POST");
-    assert!(requests[0].target.starts_with("/v1/cards/upload/"));
+    assert!(
+        requests[0]
+            .target
+            .starts_with("/v1/tenants/acme/cards/upload/")
+    );
     assert!(requests[0].target.ends_with("/part-url?part_number=1"));
     assert_eq!(requests[1].method, "PUT");
     assert_eq!(requests[1].body, b"data");

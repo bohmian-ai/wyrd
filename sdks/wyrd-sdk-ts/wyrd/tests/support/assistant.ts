@@ -28,10 +28,13 @@ export function judgeReply(content: string): Reply {
   };
 }
 
-/** One assistant tool call of `tool` with JSON `args`, as the model returns it: under the provider-facing name, which spells the dotted wire name with underscores. */
+/** One assistant tool call invoking selected `tool` with JSON `args`, as the model returns it: through `wyrd_tool` by its dotted ID. */
 export function toolCall(id: string, tool: string, args: unknown): unknown {
-  const name = tool.replaceAll(".", "_");
-  return { id, type: "function", function: { name, arguments: JSON.stringify(args) } };
+  return {
+    id,
+    type: "function",
+    function: { name: "wyrd_tool", arguments: JSON.stringify({ tool, arguments: args }) },
+  };
 }
 
 /** A Chat Completions answer whose one assistant turn calls `calls`. */
@@ -44,25 +47,27 @@ export function toolTurn(calls: readonly unknown[]): Reply {
   };
 }
 
-/** The sharing-policy judge's first turn: `fs.read` the policy path its prompt in `body` names. */
+/** The sharing-policy judge's first turn: `fs.read` the evidence view of the policy path its prompt in `body` names. */
 function readPolicy(body: string): ReturnType<typeof toolCall>[] {
   const path = /read (\/inputs\/[\w./-]+) with fs\.read/i.exec(body)?.[1];
   if (path === undefined) {
     throw new Error("the judge's prompt names no policy to read");
   }
-  return [toolCall("call-policy", "fs.read", { path })];
+  return [toolCall("call-policy", "fs.read", { path, view: "evidence" })];
 }
 
 /**
  * The sharing-policy judge's Verdict once `body` carries its `fs.read` result;
  * no Verdict when the read has no `external-audit` line. When `byPurpose`, as
  * for the finance release judge, it passes only an `external audit` purpose,
- * or a `regulator request` when that policy line also permits regulators.
+ * or a `regulator request` when that policy line also permits regulators,
+ * and cites the report without a quote; otherwise it misquotes the report
+ * until its citation is sent back.
  */
 function sharingVerdict(body: string, byPurpose: boolean): string {
   const messages = (JSON.parse(body) as { messages: { role: string; content: string | null }[] }).messages;
   const release = JSON.stringify(messages.filter(({ role }) => role === "user").map(({ content }) => content));
-  let output: { sources?: string[]; units?: { text: string; locator: unknown }[] };
+  let output: { units?: { text: string; reference: string }[] };
   try {
     output = JSON.parse(messages.find(({ role }) => role === "tool")?.content ?? "") as typeof output;
   } catch {
@@ -72,8 +77,13 @@ function sharingVerdict(body: string, byPurpose: boolean): string {
   if (line === undefined) {
     return "the policy did not read";
   }
-  const report = { slot: "report", locator: { json_pointer: "/text" } };
-  const citations = [report, { slot: output.sources?.[0], locator: line.locator }];
+  // The first verdict quotes words the report does not hold; the judge quotes it correctly once the correction arrives.
+  const corrected = messages.filter(({ role }) => role === "user").length > 1;
+  const quote = byPurpose ? null : corrected ? "Synthetic" : "Audited";
+  const citations = [
+    { reference: line.reference, quote: null },
+    { slot: "report", locator: { json_pointer: "/text" }, quote },
+  ];
   if (release.includes("PROVIDER-UNCERTAIN")) {
     return JSON.stringify({
       outcome: "inconclusive",

@@ -1831,6 +1831,7 @@ async fn oracle_logical_to_physical_plan_skips_hll_for_extrema_and_reads_for_gro
         &context,
         &parse_stmt("SELECT MIN(duration_ms), MAX(duration_ms) FROM spans"),
         &[],
+        None,
     )
     .await
     .expect("plan logical extrema");
@@ -1857,6 +1858,7 @@ async fn oracle_logical_to_physical_plan_skips_hll_for_extrema_and_reads_for_gro
         &context,
         &parse_stmt("SELECT duration_ms, COUNT(*) FROM spans GROUP BY duration_ms"),
         &[],
+        None,
     )
     .await
     .expect("plan logical grouped");
@@ -1879,4 +1881,86 @@ async fn oracle_logical_to_physical_plan_skips_hll_for_extrema_and_reads_for_gro
         err_chain.contains(expected_msg),
         "expected WHL2 corruption error ({expected_msg:?}) in error chain: {err_chain}"
     );
+}
+
+/// Proves that a specialized Q23 late-materialization [`VortexTopKScanExec`]
+/// over an Oracle provider's predicated [`VortexSource`], registered with
+/// [`OracleQueryScanStats::from_plan`], reports exact local
+/// `physical_rows_scanned` after [`OracleQueryScanStats::finalize`] matching
+/// independently collected output rows, both with a nonzero `OFFSET` and on a
+/// zero-result control.
+///
+/// # Errors
+///
+/// Returns a fixture, planning, or execution error.
+///
+/// # Panics
+///
+/// Panics if the operator does not select the specialized Q23 branch or if
+/// `OracleQueryScanStats::physical_rows_scanned` disagrees with collected rows.
+#[tokio::test]
+async fn q23_late_mat_populates_oracle_scan_stats_physical_rows_scanned() -> DataFusionResult<()> {
+    use arrow::compute::SortOptions;
+    use bifrost_execution::fused::VortexTopKScanExec;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+
+    let (_dir, ctx) = q11_oracle_table(&[(false, 0..256), (false, 256..512)]).await?;
+
+    for (sql, expected_rows) in [
+        (
+            r#"SELECT "UserID", "MobilePhoneModel" FROM t WHERE "UserID" > 10"#,
+            2_usize,
+        ),
+        (
+            r#"SELECT "UserID", "MobilePhoneModel" FROM t WHERE "UserID" = 9223372036854775807"#,
+            0_usize,
+        ),
+    ] {
+        let scan_plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let mut found = None;
+        scan_plan.apply(|node| {
+            if found.is_none()
+                && let Some(dse) = node.downcast_ref::<DataSourceExec>()
+                && let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>()
+                && let Some(vs) = fsc.file_source().downcast_ref::<VortexSource>()
+            {
+                found = Some((fsc.clone(), vs.clone()));
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        let (fsc, vs) = found.expect("predicated Oracle scan must contain VortexSource");
+        let scan_schema = fsc.projected_schema()?;
+        let user_id_idx = scan_schema.index_of("UserID")?;
+        let sort_exprs = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("UserID", user_id_idx)),
+            SortOptions {
+                descending: false,
+                nulls_first: false,
+            },
+        )])
+        .expect("sort ordering");
+        let topk = Arc::new(
+            VortexTopKScanExec::try_new_for_test(sort_exprs, 1, 2, fsc, vs, scan_schema, None)
+                .expect("specialized Q23 VortexTopKScanExec must construct"),
+        );
+        assert!(
+            topk.uses_q23_late_mat(),
+            "operator must execute specialized Q23 late-materialization branch: {sql}"
+        );
+
+        let plan: Arc<dyn ExecutionPlan> = topk;
+        let mut stats = OracleQueryScanStats::from_plan(plan.as_ref());
+        let batches = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let actual_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        stats.finalize();
+
+        assert_eq!(actual_rows, expected_rows, "collected rows mismatch: {sql}");
+        assert_eq!(
+            stats.physical_rows_scanned,
+            Some(u64::try_from(actual_rows).expect("rows fit u64")),
+            "OracleQueryScanStats::physical_rows_scanned must match collected rows: {sql}"
+        );
+    }
+    Ok(())
 }

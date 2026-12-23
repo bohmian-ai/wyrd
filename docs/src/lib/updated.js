@@ -1,6 +1,6 @@
 // Build-time page update dates. A page's date is the last commit that changed
 // its source file, so it moves only with a real content change and never with
-// the build clock. Node-only: imported by svelte.config.js, not the client.
+// the build clock. Node-only: used by the MDX pipeline, not the client.
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
@@ -23,20 +23,4 @@ export function lastCommitDate(file) {
   } catch {
     return undefined;
   }
-}
-
-/**
- * mdsvex remark plugin: sets `updated` in page frontmatter from git history,
- * replacing any hand-authored value so repository history is the one source.
- * The value flows to `metadata.updated` and is validated by content.ts.
- * @returns {(tree: unknown, file: { filename?: string, data: { fm?: Record<string, unknown> } }) => void}
- */
-export function remarkUpdated() {
-  return (_tree, file) => {
-    const fm = file.data.fm;
-    if (!fm) return;
-    const date = file.filename ? lastCommitDate(file.filename) : undefined;
-    if (date) fm.updated = date;
-    else delete fm.updated;
-  };
 }

@@ -33,6 +33,10 @@ struct PublicationManifest {
     actor_writer_epoch: i64,
     /// Deterministically ordered file-list rows published as one transaction.
     rows: Vec<DurableFileListRow>,
+    /// The claim's metered ingress, which the publication transaction
+    /// records; absent for unmetered tables and pre-metering manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<crate::usage::UsageSummary>,
 }
 
 /// Versioned staging projection of one canonical typed file-list insert.
@@ -156,6 +160,8 @@ pub(crate) struct RecoveredPublication {
     pub(crate) actor_stream: StreamIdentity,
     /// Exact deterministic file-list rows.
     pub(crate) rows: Vec<FileListArtifactInsert>,
+    /// The claim's metered ingress, restored so recovery records it once.
+    pub(crate) usage: Option<crate::usage::UsageSummary>,
 }
 
 /// Owner of Scribe's durable local publication-manifest namespace.
@@ -212,6 +218,7 @@ impl ScribeStaging {
         logical_identity: &str,
         actor_stream: StreamIdentity,
         rows: &[FileListArtifactInsert],
+        usage: Option<&crate::usage::UsageSummary>,
     ) -> Result<(), ScribeError> {
         validate_publication(logical_identity, actor_stream, rows)?;
         let manifest = PublicationManifest {
@@ -220,6 +227,7 @@ impl ScribeStaging {
             actor_node_id: actor_stream.node_id.as_uuid(),
             actor_writer_epoch: actor_stream.writer_epoch.as_i64(),
             rows: rows.iter().map(DurableFileListRow::from).collect(),
+            usage: usage.cloned(),
         };
         let final_path = self
             .root
@@ -330,6 +338,7 @@ impl ScribeStaging {
                 logical_identity: manifest.logical_identity,
                 actor_stream,
                 rows,
+                usage: manifest.usage,
             });
         }
         recovered.sort_by(|left, right| left.logical_identity.cmp(&right.logical_identity));
@@ -622,7 +631,7 @@ pub(crate) mod tests {
             ),
         }];
         staging
-            .persist_publication("generation-7", actor, &rows)
+            .persist_publication("generation-7", actor, &rows, None)
             .await
             .expect("publication manifest");
         let legacy_copy = staging.root.join("generation-7-artifact-0.winner");

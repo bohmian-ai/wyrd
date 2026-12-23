@@ -6,13 +6,17 @@ the session ``WyrdTestServer`` exports; each story writes its own fixed
 """
 
 import asyncio
+import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Generator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 import pyarrow
 import pytest
@@ -123,6 +127,38 @@ def test_register_insert_flush_and_read(wyrd_server: WyrdTestServer, bifrost: Bi
     ]
 
 
+def test_flush_lets_other_python_threads_run(wyrd_server: WyrdTestServer, bifrost: Bifrost) -> None:
+    writer = Bifrost(TableConfig(Item, "bifrost.datasets.flush_threads"))
+    assert writer.register() == "created"
+    for id in range(100):
+        writer.insert(Item(id=id, value="row"))
+    writer.shutdown()
+    ticks: list[float] = []
+    stop = threading.Event()
+
+    def tick() -> None:
+        while not stop.is_set():
+            ticks.append(time.monotonic())
+            time.sleep(0)
+
+    worker = threading.Thread(target=tick)
+    worker.start()
+    try:
+        time.sleep(0.05)
+        started = time.monotonic()
+        wyrd_server.flush_bifrost()
+        finished = time.monotonic()
+    finally:
+        stop.set()
+        worker.join()
+
+    # A flush holding the interpreter lock stalls the worker for its whole
+    # window; one that releases it lets the worker run during it.
+    edges = [started, *(at for at in ticks if started < at < finished), finished]
+    assert max(b - a for a, b in pairwise(edges)) < 0.9 * (finished - started)
+    assert len(items(bifrost, "bifrost.datasets.flush_threads")) == 100
+
+
 def test_swapped_away_table_still_drains(wyrd_server: WyrdTestServer, bifrost: Bifrost) -> None:
     for table in ("bifrost.datasets.swap_from", "bifrost.datasets.swap_to"):
         assert Bifrost(TableConfig(Item, table)).register() == "created"
@@ -219,7 +255,10 @@ def test_a_binding_replaced_during_its_describe_stays_replaced(
     described = TableConfig.describe(table)
     arrived, release = threading.Event(), threading.Event()
     with holding_describe(
-        wyrd_server.base_url, "/v1/bifrost/tables/bifrost.datasets/rebound", arrived, release
+        wyrd_server.base_url,
+        f"/v1/tenants/{wyrd_server.tenant_slug}/bifrost/tables/bifrost.datasets/rebound",
+        arrived,
+        release,
     ) as proxy:
         writer = Bifrost(
             TableConfig(Renamed, table),
@@ -462,3 +501,57 @@ def test_out_of_range_deadline_is_refused(wyrd_server: WyrdTestServer, deadline_
     with pytest.raises(WyrdError) as raised:
         asyncio.run(stream())
     assert raised.value.code == "WYRD_VALA_400_QUERY_INVALID_SQL"
+
+
+def reopened(bifrost: Bifrost, request_id: str) -> dict[str, Any]:
+    """The recorded profile of ``request_id``, once its history write lands."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return bifrost.profile(request_id)["profile"]
+        except WyrdError as error:
+            if error.code != "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND" or time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+
+
+def test_profiled_sql_reports_and_reopens_its_own_execution(
+    wyrd_server: WyrdTestServer, bifrost: Bifrost, inferences: str
+) -> None:
+    query = (
+        f"SELECT model, SUM(tokens) AS tokens FROM {inferences}"
+        " WHERE status = $1 AND model <> $2 GROUP BY model"
+    )
+    binds = ["ok", "secret_bind_value"]
+
+    plain = bifrost.sql(query, binds)
+    profiled = bifrost.sql(query, binds, profile=True)
+
+    assert plain.terminal.profile is None
+    assert (
+        profiled.to_arrow().to_pylist()
+        == plain.to_arrow().to_pylist()
+        == [{"model": "opus", "tokens": 400}]
+    )
+    profile = profiled.terminal.profile
+    assert profile is not None
+    assert profile["outcome"] == "success"
+    assert profile["coverage"]["metrics"] == "complete"
+    assert any(
+        node["operator"] in {"AggregateExec", "VortexAggregateExec", "FusedDictGroupExec"}
+        for node in profile["nodes"]
+    )
+    assert "secret_bind_value" not in json.dumps(profile)
+    assert reopened(bifrost, profile["request_id"]) == profile
+
+    stranger = Bifrost(
+        client=WyrdClient(
+            credential=wyrd_server.scoped_api_key("profile_stranger", ["bifrost_query:read"])
+        )
+    )
+    with pytest.raises(WyrdError) as refused:
+        stranger.profile(profile["request_id"])
+    assert refused.value.code == "WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN"
+    with pytest.raises(WyrdError) as missing:
+        bifrost.profile("00000000-0000-7000-8000-000000000000")
+    assert missing.value.code == "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND"

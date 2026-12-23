@@ -28,7 +28,13 @@ from wyrd.client import WyrdClient
 from wyrd.gateway_admin import Gateway
 from wyrd.state import WyrdState
 
-from ..support import Receiver, client_of, declare, pull, service_key
+from ...upstream import Receiver
+from ..support import (
+    client_of,
+    declare,
+    pull,
+    service_key,
+)
 from .support import PROVIDER_KEY, access_token, assert_upstream_credentials, calls, deploy
 
 if TYPE_CHECKING:

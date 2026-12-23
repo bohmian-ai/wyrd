@@ -11,7 +11,7 @@
 //! public surface — the listener is shut down gracefully, so the connection is
 //! simply refused. That refusal, and the terminal error frame an open stream
 //! receives on drain, are proven in-process by
-//! `wyrd_server::components::gateway::pg_invocation_tests::gateway_onboards_compatible_provider_at_runtime`,
+//! `wyrd_server_gateway::pg_invocation_tests::gateway_onboards_compatible_provider_at_runtime`,
 //! which drives the same handlers over real HTTP dispatch.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,24 +23,22 @@ use futures_util::StreamExt as _;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
-use wiremock::{Mock, ResponseTemplate};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PLATFORM_AUDIT_PRINCIPAL;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::bifrost::shared_process_telemetry_for_test;
 use wyrd_testing::gateway_capture::{GatewayCapture, PacedUpstream, Pacing};
-use wyrd_testing::release_server::{Histogram, Metrics};
+use wyrd_testing::kms::TransitFixture;
+use wyrd_testing::metrics::{Histogram, Metrics};
 
 use crate::harness::{
-    INVOKER_ROLE, Journey, api_key, openai_code, refusal, tokens, within_one_limit_window,
+    INVOKER_ROLE, Journey, PROVIDER_KEY, UPSTREAM_DELAY, api_key, chat, deploy_at,
+    deploy_compatible, metric_delta as delta, openai_code, refusal, within_one_limit_window,
 };
 
 /// Address the failover call requests; its fallback is `acme-second/m`.
 const PROJECTION: &str = "acme-first/m";
-
-/// How long the timed upstream holds every answer, so provider wait is
-/// distinguishable from the gateway's own work.
-const UPSTREAM_DELAY: Duration = Duration::from_millis(50);
 
 /// Request-path phases every governed call of the timing journey records.
 const CALL_PHASES: [&str; 10] = [
@@ -55,36 +53,6 @@ const CALL_PHASES: [&str; 10] = [
     "account",
     "capture",
 ];
-
-/// One Chat Completions request body addressing `model`.
-fn chat(model: &str) -> Value {
-    json!({
-        "model": model,
-        "max_completion_tokens": 16,
-        "messages": [{"role": "user", "content": "hi"}],
-    })
-}
-
-/// Stores one `openai_compatible` deployment named `name` serving any model,
-/// whose routes live under `prefix` of the journey's mock upstream.
-///
-/// The adapter needs no upstream credential, so the deployment authenticates
-/// with `none` and the mock records exactly what the gateway sent.
-async fn deploy_compatible(journey: &Journey, name: &str, prefix: &str) {
-    journey
-        .put(
-            &format!("provider-deployments/{name}"),
-            json!({
-                "name": name,
-                "adapter": {"openai_compatible": {
-                    "base_url": format!("{}{prefix}/v1", journey.upstream.uri()),
-                }},
-                "auth": "none",
-                "capabilities": ["chat_completions"],
-            }),
-        )
-        .await;
-}
 
 /// Proves deployment failover and an administered rate limit through the
 /// public server.
@@ -198,6 +166,154 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
     );
 }
 
+/// Proves Gateway budgets charge and refuse per target through the public
+/// server, with a real provider exchange, fallback, and settlement.
+///
+/// A rejecting budget on the requested deployment cannot cover the call's
+/// bounded cost, so admission removes that candidate and the call is
+/// answered by its fallback deployment; only the fallback's provider is
+/// called. Report-only budgets far past their amounts still admit. Status
+/// then reports each budget with its own target: the fallback's actual cost
+/// on the tenant-wide and fallback-model budgets, nothing on the rejecting
+/// deployment budget, and a refusal code only for the budget that rejects.
+/// Once a rejecting tenant-wide budget is exhausted, the next call is
+/// refused with the stable budget code before any provider is called.
+///
+/// # Panics
+/// Panics when a status, body, quota, refusal code, or dispatch-count
+/// expectation fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn gateway_budgets_fall_back_and_report_per_target() {
+    let journey = Journey::start().await;
+    for prefix in ["/first", "/second"] {
+        Mock::given(method("POST"))
+            .and(path(format!("{prefix}/v1/chat/completions")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(GatewayCapture::completion()))
+            .mount(&journey.upstream)
+            .await;
+    }
+    deploy_compatible(&journey, "acme-first", "/first").await;
+    deploy_compatible(&journey, "acme-second", "/second").await;
+    journey
+        .put(
+            "fallback-policy",
+            json!({"rules": [{"scope": {"model": {"model": {"deployment": "acme-first", "model": "m"}}},
+                              "candidates": [{"deployment": "acme-second", "model": "m"}]}]}),
+        )
+        .await;
+    let price = |deployment: &str| {
+        json!({
+            "model": {"deployment": deployment, "model": "m"}, "version": "v1",
+            "currency": "USD", "effective_at": "2020-01-01T00:00:00Z", "active": true,
+            "rates": [
+                {"dimension": "input_tokens", "unit": "1m_tokens", "price": "1000"},
+                {"dimension": "output_tokens", "unit": "1m_tokens", "price": "1000"},
+            ],
+        })
+    };
+    let pricing = json!([price("acme-first"), price("acme-second")]);
+    let budgets = json!([
+        {"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+         "amount": "0.000001", "currency": "USD"},
+        {"subject": "tenant", "target": {"deployment": {"deployment": "acme-first"}},
+         "period": "calendar_day_utc", "amount": "0.000001", "currency": "USD",
+         "on_exhaustion": "reject"},
+        {"subject": "tenant",
+         "target": {"model": {"model": {"deployment": "acme-second", "model": "m"}}},
+         "period": "calendar_day_utc", "amount": "100", "currency": "USD"},
+    ]);
+    journey
+        .put(
+            "governance-policy",
+            json!({"limits": [], "budgets": budgets, "pricing": pricing,
+                   "unknown_cost": "allow_unpriced"}),
+        )
+        .await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+
+    let answered = journey
+        .post("/v1/chat/completions", &bearer, &chat(PROJECTION))
+        .await;
+    assert_eq!(answered.status().as_u16(), 200);
+    let sent: Vec<String> = journey
+        .upstream_calls()
+        .await
+        .iter()
+        .map(|call| call.url.path().to_owned())
+        .collect();
+    assert_eq!(
+        sent,
+        ["/second/v1/chat/completions"],
+        "the exhausted rejecting budget's deployment is never called"
+    );
+
+    // The fallback's 11 input and 4 output tokens at 1000 per million.
+    let status: Value = journey
+        .http
+        .get(format!(
+            "{}/v1/tenants/test-tenant-1/admin/gateway/status",
+            journey.base
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
+        .send()
+        .await
+        .expect("status request sends")
+        .json()
+        .await
+        .expect("status json");
+    let quota = |target: Value| {
+        status["quotas"]
+            .as_array()
+            .expect("quotas")
+            .iter()
+            .find(|quota| quota["scope"]["budget"]["target"] == target)
+            .cloned()
+            .unwrap_or_else(|| panic!("no budget quota for {target}: {status}"))
+    };
+    let all = quota(json!("all"));
+    let first = quota(json!({"deployment": {"deployment": "acme-first"}}));
+    let second = quota(json!({"model": {"model": {"deployment": "acme-second", "model": "m"}}}));
+    let consumed = |quota: &Value| quota["consumed"].as_str().map(str::parse::<f64>);
+    assert_eq!(consumed(&all), Some(Ok(0.015)), "{all}");
+    assert_eq!(consumed(&second), Some(Ok(0.015)), "{second}");
+    assert_eq!(consumed(&first), Some(Ok(0.0)), "{first}");
+    assert_eq!(
+        all["refusal_code"],
+        Value::Null,
+        "a report-only budget never refuses"
+    );
+    assert_eq!(second["refusal_code"], Value::Null);
+    assert_eq!(first["refusal_code"], "WYRD_GATEWAY_429_BUDGET_EXCEEDED");
+
+    journey
+        .put(
+            "governance-policy",
+            json!({
+                "limits": [],
+                "budgets": [{"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+                             "amount": "0.000001", "currency": "USD", "on_exhaustion": "reject"}],
+                "pricing": pricing,
+                "unknown_cost": "allow_unpriced",
+            }),
+        )
+        .await;
+    refusal(
+        journey
+            .post("/v1/chat/completions", &bearer, &chat(PROJECTION))
+            .await,
+        429,
+        "WYRD_GATEWAY_429_BUDGET_EXCEEDED",
+        openai_code,
+    )
+    .await;
+    assert_eq!(
+        journey.upstream_calls().await.len(),
+        1,
+        "a refused call reaches no provider"
+    );
+}
+
 /// Proves governed calls answer from the server's in-memory governance while
 /// their usage persists in the background, and that a restarted server
 /// enforces the committed usage.
@@ -205,9 +321,9 @@ async fn a_retryable_refusal_fails_over_and_a_limit_refuses_before_dispatch() {
 /// Every quota usage table is held against writes while a call limited to
 /// two requests per minute answers; once released, background work persists
 /// the request. The second call answers and the third is refused with the
-/// stable limit code before dispatch. A restarted, cold server refuses its
-/// first call with the retryable `503` before dispatch, loads the tenant in
-/// the background, and then refuses with the limit from committed usage.
+/// stable limit code before dispatch. A restarted, cold server reads the
+/// committed usage through on its first call and refuses it with the limit
+/// before dispatch.
 ///
 /// # Panics
 /// Panics when a status, refusal code, persisted count, or dispatch count
@@ -245,7 +361,7 @@ async fn gateway_cached_governance_answers_before_background_accounting() {
         .await
         .expect("tenant conn");
     sqlx::query(
-        "LOCK TABLE wyrd.gateway_accounting_entries, wyrd.gateway_usage_windows, \
+        "LOCK TABLE wyrd.gateway_usage_spend, wyrd.gateway_usage_windows, \
          wyrd.gateway_usage_concurrency IN SHARE MODE",
     )
     .execute(&mut **held.transaction())
@@ -283,13 +399,6 @@ async fn gateway_cached_governance_answers_before_background_accounting() {
         journey
             .post_once("/v1/chat/completions", &bearer, &call())
             .await,
-        503,
-        "WYRD_SERVER_503_SERVICE_UNAVAILABLE",
-        openai_code,
-    )
-    .await;
-    refusal(
-        journey.post("/v1/chat/completions", &bearer, &call()).await,
         429,
         "WYRD_GATEWAY_429_LIMIT_EXCEEDED",
         openai_code,
@@ -300,6 +409,236 @@ async fn gateway_cached_governance_answers_before_background_accounting() {
         2,
         "no refused call reaches the provider"
     );
+}
+
+/// Key a tenant administrator rotates the managed credential to while a cold
+/// configuration load is held.
+const ROTATED_KEY: &str = "sk-rotated-upstream";
+
+/// Proves a cold server serves a tenant whose managed secret opens through a
+/// slow remote key service, sharing one preparation across concurrent calls,
+/// and that a credential rotation committed while a cold configuration load
+/// is held reaches the requests waiting on that load.
+///
+/// The tenant's budget pins a catalog revision older than the one in force,
+/// so a cold load reads the pinned revision after reading the configuration.
+/// After a restart over a Transit endpoint that answers each request late,
+/// four concurrent first calls on the managed credential all answer `200`
+/// with the submitted key, and the restarted process asks Transit to open the
+/// envelope once. After another restart, four more first calls start while
+/// the catalog table is locked; once their load waits on the pinned read,
+/// the administrator rotates the credential, and the lock is released only
+/// after the server has received the rotation's notification. Each of those
+/// original requests still answers `200`, and the provider receives only the
+/// rotated key from them.
+///
+/// # Panics
+/// Panics when a call is refused, Transit opens the envelope other than
+/// once, the upstream receives another key, or a race step is not observed
+/// within ten seconds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn gateway_cache_remote_preparation() {
+    let transit = TransitFixture::start_delayed(Duration::from_millis(300)).await;
+    let prices = MockServer::start().await;
+    serve_prices(&prices, 5).await;
+    let source = format!("{}/prices.json", prices.uri())
+        .parse()
+        .expect("catalog URL parses");
+    let journey = Journey::start_priced(Some(transit.config("gateway", &[])), Some(source)).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(GatewayCapture::completion()))
+        .mount(&journey.upstream)
+        .await;
+    journey
+        .deploy("openai", "authorization", &["chat_completions"])
+        .await;
+    let pinned = revision_after(&journey, None).await;
+    journey
+        .put(
+            "governance-policy",
+            json!({
+                "limits": [],
+                "budgets": [{"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+                             "amount": "100", "currency": "USD"}],
+                "pricing": [],
+                "unknown_cost": "allow_unpriced",
+            }),
+        )
+        .await;
+    serve_prices(&prices, 10).await;
+    revision_after(&journey, Some(&pinned)).await;
+
+    let journey = journey.restart().await;
+    let opened = transit.requests("decrypt").await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+    let body = chat("openai/gpt-4o");
+    let calls = (0..4).map(|_| journey.post_once("/v1/chat/completions", &bearer, &body));
+    for answer in futures_util::future::join_all(calls).await {
+        assert_eq!(answer.status().as_u16(), 200, "a cold call is served");
+    }
+    assert_eq!(
+        transit.requests("decrypt").await - opened,
+        1,
+        "concurrent cold calls share one preparation"
+    );
+    assert_eq!(
+        upstream_keys(&journey).await,
+        vec![format!("Bearer {PROVIDER_KEY}"); 4]
+    );
+
+    let journey = journey.restart().await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+    let operator = journey.server.operator_pool();
+    let mut lock = operator
+        .pool()
+        .begin()
+        .await
+        .expect("lock transaction begins");
+    sqlx::query("LOCK TABLE platform.gateway_price_catalogs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .expect("catalog table locks");
+    let calls = (0..4).map(|_| journey.post_once("/v1/chat/completions", &bearer, &body));
+    // The administrator's write answers once its own post-commit reload,
+    // which also reads the pinned revision, completes, so the lock is
+    // released on the rotation's delivered notification, not its answer.
+    let rotate = async {
+        catalog_read_blocked(&journey).await;
+        let invalidations = journey.invalidations();
+        let rotation = journey.put(
+            "provider-credentials/openai-key",
+            json!({
+                "name": "openai-key",
+                "provider": "openai",
+                "source": {"managed_secret": {"secret": ROTATED_KEY}},
+            }),
+        );
+        let release = async {
+            within_ten_seconds("the rotation's notification arrives", || {
+                journey.invalidations() > invalidations
+            })
+            .await;
+            lock.rollback().await.expect("catalog table unlocks");
+        };
+        tokio::join!(rotation, release);
+    };
+    let (answers, ()) = tokio::join!(futures_util::future::join_all(calls), rotate);
+    for answer in answers {
+        assert_eq!(answer.status().as_u16(), 200, "the held request is served");
+    }
+    assert_eq!(
+        upstream_keys(&journey).await[4..],
+        vec![format!("Bearer {ROTATED_KEY}"); 4],
+        "the held requests dispatch only the rotated key"
+    );
+}
+
+/// Serves only a price catalog valuing `gpt-4o` input at `input_mtok` from
+/// `prices`, so each value is a distinct revision.
+async fn serve_prices(prices: &MockServer, input_mtok: u32) {
+    let document = json!([{"id": "openai", "name": "OpenAI", "api_pattern": "x", "models": [
+        {"id": "gpt-4o", "match": {"equals": "gpt-4o"},
+         "prices": {"input_mtok": input_mtok, "output_mtok": 15}}
+    ]}]);
+    prices.reset().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(document.to_string()))
+        .mount(prices)
+        .await;
+}
+
+/// The catalog revision in force on `journey`'s server once it differs from
+/// `previous`.
+///
+/// # Panics
+/// Panics when the status cannot be read or no other revision is in force
+/// within ten seconds.
+async fn revision_after(journey: &Journey, previous: Option<&str>) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Value = journey
+            .http
+            .get(format!(
+                "{}/v1/tenants/test-tenant-1/admin/gateway/status",
+                journey.base
+            ))
+            .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
+            .send()
+            .await
+            .expect("status request sends")
+            .json()
+            .await
+            .expect("status json");
+        if let Some(revision) = status["catalog"]["revision"].as_str()
+            && Some(revision) != previous
+        {
+            return revision.to_owned();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no newer catalog revision came into force"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until a read of a pinned catalog revision waits on a lock.
+///
+/// # Panics
+/// Panics when the activity read fails or no such read waits within ten
+/// seconds.
+async fn catalog_read_blocked(journey: &Journey) {
+    let operator = journey.server.operator_pool();
+    within_ten_seconds_async("the cold load never read the pinned revision", || async {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE wait_event_type = 'Lock'
+                AND query LIKE '%FROM platform.gateway_price_catalogs%WHERE revision%'",
+        )
+        .fetch_one(operator.pool())
+        .await
+        .expect("activity reads");
+        waiting > 0
+    })
+    .await;
+}
+
+/// Polls `observed` until it holds.
+///
+/// # Panics
+/// Panics with `what` when it does not hold within ten seconds.
+async fn within_ten_seconds(what: &str, observed: impl Fn() -> bool) {
+    within_ten_seconds_async(what, || std::future::ready(observed())).await;
+}
+
+/// Polls the observation `observed` resolves to until it holds.
+///
+/// # Panics
+/// Panics with `what` when it does not hold within ten seconds.
+async fn within_ten_seconds_async<F: Future<Output = bool>>(what: &str, observed: impl Fn() -> F) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !observed().await {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The `authorization` header of every call the upstream received, in order.
+async fn upstream_keys(journey: &Journey) -> Vec<String> {
+    journey
+        .upstream_calls()
+        .await
+        .iter()
+        .map(|call| {
+            call.headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect()
 }
 
 /// Requests every server has persisted against `tenant`'s limit windows.
@@ -569,11 +908,6 @@ async fn gateway_capacity_metrics_cover_buffered_and_streamed_calls() {
     }
 }
 
-/// Delta of `family` restricted to `labels` from `before` to `after`.
-fn delta(before: &Metrics, after: &Metrics, family: &str, labels: &[&str]) -> f64 {
-    after.sum(family, labels) - before.sum(family, labels)
-}
-
 /// Waits out the call tracker and then the Scribe outbox, the post-response
 /// work a capture rides on, and scrapes the process telemetry.
 ///
@@ -691,178 +1025,6 @@ async fn capacity_capture_accounting_waits_for_post_response_work() {
     );
 }
 
-/// Proves a benchmark-mode server answers, captures, and accounts through
-/// the benchmark recorder alone.
-///
-/// The process selects the benchmark backend through the server's own
-/// startup selection before the server registers any metric, so no
-/// Prometheus recorder can install beside it. A labelled buffered call and
-/// stream are answered in full; once the call tracker and the Scribe outbox
-/// drain, one snapshot interval holds each handoff timing in its case and
-/// phase with a valid population, exactly their two staged captures, the
-/// Scribe outbox writes that carried them, both calls' accounting phase,
-/// no loss, nothing pending, and nothing dropped; no production handoff
-/// histogram repeats a timed duration; and the tenant reads both captured
-/// calls.
-///
-/// # Panics
-/// Panics when a call, snapshot, count, or capture-row expectation fails.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the repository-managed Postgres journey lifecycle"]
-async fn benchmark_mode_keeps_capture_and_snapshot_counts_without_prometheus() {
-    let backend = wyrd_server::app::metrics::MetricsBackend::install(true)
-        .expect("the benchmark backend installs first");
-    assert!(backend.prometheus().is_none());
-    assert!(
-        wyrd_server::app::metrics::install_recorder().is_err(),
-        "no Prometheus recorder installs beside the benchmark recorder"
-    );
-    let journey = Journey::start().await;
-    Mock::given(method("POST"))
-        .and(path("/timed/v1/chat/completions"))
-        .and(body_string_contains("\"stream\":true"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(
-                    GatewayCapture::chat_events("chatcmpl-1", 2),
-                    "text/event-stream",
-                )
-                .set_delay(UPSTREAM_DELAY),
-        )
-        .with_priority(1)
-        .mount(&journey.upstream)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/timed/v1/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(GatewayCapture::completion())
-                .set_delay(UPSTREAM_DELAY),
-        )
-        .with_priority(2)
-        .mount(&journey.upstream)
-        .await;
-    deploy_compatible(&journey, "acme-first", "/timed").await;
-    journey
-        .put(
-            "capture-policy",
-            json!({"mode": "metadata", "payload_fields": []}),
-        )
-        .await;
-    let inspector = api_key(&journey.server, "capacity_inspector", &["admin"]).await;
-    let labelled = |case: &str| {
-        vec![
-            ("authorization", format!("Bearer {}", journey.caller)),
-            (wyrd_benchmark::CASE_HEADER, case.to_owned()),
-            (wyrd_benchmark::PHASE_HEADER, "steady".to_owned()),
-        ]
-    };
-    let before = wyrd_benchmark::snapshot();
-
-    let buffered = journey
-        .post(
-            "/v1/chat/completions",
-            &labelled("buffered-1kib-capture-metadata"),
-            &chat("acme-first/m"),
-        )
-        .await;
-    assert_eq!(buffered.status().as_u16(), 200);
-    buffered.json::<Value>().await.expect("buffered answer");
-    let mut streamed = chat("acme-first/m");
-    streamed["stream"] = json!(true);
-    let streamed = journey
-        .post(
-            "/v1/chat/completions",
-            &labelled("streamed-1kib-capture-metadata"),
-            &streamed,
-        )
-        .await;
-    assert_eq!(streamed.status().as_u16(), 200);
-    assert!(
-        streamed
-            .text()
-            .await
-            .expect("complete stream")
-            .ends_with("data: [DONE]\n\n")
-    );
-    journey.drain_calls().await;
-    journey
-        .server
-        .await_audit_retained()
-        .await
-        .expect("the Scribe outbox settles");
-
-    let after = wyrd_benchmark::snapshot();
-    let (first, last) = (
-        Metrics::of_snapshot(&before).expect("a complete opening snapshot"),
-        Metrics::of_snapshot(&after).expect("a complete drained snapshot"),
-    );
-    let interval = after.since(&before).expect("one process");
-    let population = wyrd_testing::capacity::Population::from_interval(interval.clone());
-    assert!(population.invalid.is_empty(), "{:?}", population.invalid);
-    assert_eq!(interval.dropped, 0, "the server's series fit their bounds");
-    for (boundary, case) in [
-        ("gateway.buffered", "buffered-1kib-capture-metadata"),
-        ("gateway.stream.head", "streamed-1kib-capture-metadata"),
-        ("gateway.stream.end", "streamed-1kib-capture-metadata"),
-    ] {
-        let recorded: u64 = population
-            .only(case, "steady")
-            .series
-            .iter()
-            .filter(|series| series.boundary == boundary && series.outcome == "succeeded")
-            .map(|series| series.count)
-            .sum();
-        assert_eq!(recorded, 1, "{boundary} of {case}");
-    }
-    let scribe = ["outbox=\"scribe\""];
-    assert_eq!(
-        delta(
-            &first,
-            &last,
-            "wyrd_gateway_capture_total",
-            &["outcome=\"staged\""]
-        ),
-        2.0,
-        "both calls stage their capture"
-    );
-    assert!(
-        delta(&first, &last, "outbox_write_seconds_count", &scribe) > 0.0,
-        "the Scribe outbox writer ran"
-    );
-    assert_eq!(
-        delta(
-            &first,
-            &last,
-            "wyrd_gateway_phase_duration_seconds_count",
-            &["phase=\"account\""]
-        ),
-        2.0,
-        "both calls are accounted"
-    );
-    assert_eq!(
-        delta(&first, &last, "outbox_events_lost_total", &[]),
-        0.0,
-        "nothing is lost"
-    );
-    assert_eq!(
-        last.sum("outbox_pending", &scribe),
-        0.0,
-        "the drain leaves nothing pending"
-    );
-    assert!(
-        interval
-            .histogram("wyrd_gateway_duration_seconds", &[])
-            .is_err(),
-        "a timed handoff is not counted again"
-    );
-    assert_eq!(
-        journey.captured_calls(&inspector, 2).await.len(),
-        2,
-        "the tenant reads every captured call"
-    );
-}
-
 /// Stream events [`gateway_capacity_paces_streams_isolates_tenants_and_recovers`]'s
 /// paced upstream writes, one per write.
 const PACED_CHUNKS: usize = 4;
@@ -876,23 +1038,6 @@ const PACED: Pacing = Pacing {
     chunks: PACED_CHUNKS,
     chunk_interval: Duration::from_millis(30),
 };
-
-/// Stores `admin`'s tenant deployment `name`, serving any model from
-/// `base_url`, authenticated with `none`.
-async fn deploy_at(journey: &Journey, admin: &str, name: &str, base_url: &str) {
-    journey
-        .put_as(
-            admin,
-            &format!("provider-deployments/{name}"),
-            json!({
-                "name": name,
-                "adapter": {"openai_compatible": {"base_url": base_url}},
-                "auth": "none",
-                "capabilities": ["chat_completions"],
-            }),
-        )
-        .await;
-}
 
 /// Calls each per-client key of
 /// [`gateway_capacity_paces_streams_isolates_tenants_and_recovers`] makes in
@@ -977,9 +1122,11 @@ async fn concurrent_calls(
         .collect()
 }
 
-/// Asserts `own`'s real client reads exactly its answered concurrent calls,
-/// each with the subject and actor of the key that made it and never the
-/// no-caller marker, and their attempt spans under the same pair, while
+/// Asserts `own`'s real client reads exactly its `retained` call rows,
+/// answered and refused, with each concurrent call under the subject and
+/// actor of the key that made it and never the no-caller marker, and waits
+/// for one attempt span per answered row (a refusal never dispatches, so it
+/// has no span), each concurrent call's span under the same pair, while
 /// none of `other`'s call or trace identities appear. Returns `own`'s call
 /// IDs.
 ///
@@ -995,7 +1142,7 @@ async fn assert_tenant_calls(
     let rows = journey
         .captured_json(
             &own.inspector,
-            "SELECT call_id, request_id, sub_principal_id, act_principal_id \
+            "SELECT call_id, request_id, sub_principal_id, act_principal_id, refused \
              FROM bifrost.gateway.calls",
             retained,
         )
@@ -1033,11 +1180,15 @@ async fn assert_tenant_calls(
         "every concurrent call is captured once"
     );
 
+    let answered = rows
+        .iter()
+        .filter(|row| row["refused"] == json!(false))
+        .count();
     let spans = journey
         .captured_json(
             &own.inspector,
             "SELECT trace_id, sub_principal_id, act_principal_id FROM bifrost.traces.spans",
-            retained,
+            answered,
         )
         .await;
     let mut traced = BTreeSet::new();
@@ -1345,14 +1496,24 @@ async fn gateway_capacity_paces_streams_isolates_tenants_and_recovers() {
     );
     assert_eq!(
         journey
-            .captured_calls(&second.inspector, 3 + concurrent)
+            .captured_json(
+                &second.inspector,
+                "SELECT call_id FROM bifrost.gateway.calls WHERE NOT refused",
+                3 + concurrent,
+            )
             .await
             .len(),
         3 + concurrent,
-        "the second tenant reads its answered calls and no refusal"
+        "the second tenant reads its answered calls"
+    );
+    let limited = json!({"error_code": "WYRD_GATEWAY_429_LIMIT_EXCEEDED", "attempt_count": 0});
+    assert_eq!(
+        journey.refused_calls(&second.inspector, 3).await,
+        [limited.clone(), limited.clone(), limited],
+        "each limit refusal is recorded as a refused call that never dispatched"
     );
     let first_ids = assert_tenant_calls(&journey, &first, &second, 2 + concurrent).await;
-    let other_ids = assert_tenant_calls(&journey, &second, &first, 3 + concurrent).await;
+    let other_ids = assert_tenant_calls(&journey, &second, &first, 6 + concurrent).await;
     assert!(
         first_ids.is_disjoint(&other_ids),
         "call and trace identities are disjoint"
@@ -1400,253 +1561,5 @@ async fn gateway_capacity_paces_streams_isolates_tenants_and_recovers() {
                 "{file} lives only under {prefix}"
             );
         }
-    }
-}
-
-/// The judge Verifier of the Verification benchmark's model steps: one Agent
-/// check over slot `answer`, routed through deployment `bench-judge` for one
-/// iteration, answering a plain cited Verdict.
-const JUDGE: &str = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: bench-judge\n  version: 1.0.0\nspec:\n  inputs:\n    answer: {type: json}\n  requirements:\n    - id: judged\n      statement: The answer is acceptable.\n      check:\n        kind: agent\n        inputs: {answer: inputs.answer}\n        agent:\n          execution_route: {kind: wyrd_gateway, deployment: bench-judge}\n          run_config: {max_iterations: 1}\n          prompt:\n            provider: openai\n            model: gpt-4o\n            messages:\n              - {role: user, content: \"Judge {{answer}}\"}\n            response_format: verdict\n";
-
-/// The Model the judge verifies.
-const JUDGED_MODEL: &str = "apiVersion: wyrd/v1\nkind: Model\nmetadata:\n  name: bench-model\n  version: 1.0.0\nspec:\n  interface:\n    kind: Custom\n    meta:\n      framework_version: 0.1.0\n      loader_module: fixture\n      loader_class: TinyModel\n      extra: {}\n  task_type: Other\n  signature:\n    inputs:\n      - name: f0\n        dtype: float64\n    outputs:\n      - name: score\n        dtype: float64\n  card_refs: []\n";
-
-/// The Service binding the judge to the Model.
-const JUDGED_SERVICE: &str = "apiVersion: wyrd/v1\nkind: Service\nmetadata:\n  name: bench-service-0\n  version: 1.0.0\nspec:\n  components:\n    - alias: model\n      ref: ./model.yaml\n      verified_by:\n        - verifier: ./judge.yaml\n";
-
-/// A public client of `journey`'s server presenting `credential`.
-///
-/// # Panics
-/// Panics when the client configuration is refused.
-fn sdk(journey: &Journey, credential: &SecretString) -> wyrd_client::WyrdClient {
-    wyrd_client::WyrdClient::with_config(wyrd_client::config::ClientConfig {
-        grpc: wyrd_client::transport::GrpcConfig {
-            endpoint: journey.server.grpc_url().expect("gRPC url"),
-            connect_retries: 0,
-            ..wyrd_client::transport::GrpcConfig::default()
-        },
-        http: wyrd_client::transport::HttpConfig {
-            base_url: journey.base.clone(),
-            ..wyrd_client::transport::HttpConfig::default()
-        },
-        credential: Some(credential.clone()),
-        ..wyrd_client::config::ClientConfig::default()
-    })
-    .expect("the client builds")
-}
-
-/// Proves the Verification benchmark's model path end to end: real SDK →
-/// Verify → Agent check → Gateway → local provider.
-///
-/// A benchmark-mode server, one deployment pointing at the instant local
-/// provider, and the benchmark's judge graph declared, pulled, and loaded
-/// under the Service family's own runtime key. Each labelled `verify` passes
-/// with a citation of slot `answer` and an Agent provenance on the declared
-/// route; the provider answers exactly once per verification; one snapshot
-/// interval holds every driver, server, and provider observation in the
-/// model case with a valid population, and the Gateway phases of both
-/// calls, which have no request arrival to time; each captured call settles the
-/// provider's fixed usage; and nothing is lost or left pending. A runtime key
-/// of another Service family cannot act as this Service root and is refused
-/// before any model call.
-///
-/// # Panics
-/// Panics when a verdict, count, observation, usage, or refusal expectation
-/// fails.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires the repository-managed Postgres journey lifecycle"]
-async fn model_verification_benchmark_records_the_complete_local_path() {
-    use wyrd_client::cards::{BundleMode, CardGraphPuller, CardSelector, Cards};
-    use wyrd_client::state::WyrdState;
-    use wyrd_client::transport::trace::with_benchmark_labels;
-    use wyrd_spec::auth::{
-        CreateServicePrincipalRequest, WorkloadFamily, WorkloadKind, WorkloadRestriction,
-    };
-    use wyrd_spec::verification::VerificationVerdict;
-    use wyrd_spec::verification::execution::CallProvenance;
-
-    const CASE: &str = "direct-verify-model";
-    wyrd_server::app::metrics::MetricsBackend::install(true)
-        .expect("the benchmark backend installs first");
-    let journey = Journey::start().await;
-    let instant = Pacing {
-        buffered_delay: Duration::ZERO,
-        buffered_bytes: 0,
-        stream_delay: Duration::ZERO,
-        chunks: 0,
-        chunk_interval: Duration::ZERO,
-    };
-    let provider =
-        PacedUpstream::answering(instant, 8, &GatewayCapture::verdict_completion("answer"))
-            .await
-            .expect("the local provider binds");
-    deploy_at(
-        &journey,
-        &journey.admin,
-        "bench-judge",
-        &format!("{}/v1", provider.uri()),
-    )
-    .await;
-    journey.capture_metadata().await;
-
-    let directory = tempfile::tempdir().expect("graph directory");
-    for (name, body) in [
-        ("judge.yaml", JUDGE),
-        ("model.yaml", JUDGED_MODEL),
-        ("service.yaml", JUDGED_SERVICE),
-    ] {
-        std::fs::write(directory.path().join(name), body).expect("card file");
-    }
-    let admin = sdk(
-        &journey,
-        &api_key(&journey.server, "judge_admin", &["admin"]).await,
-    );
-    let cards = Cards::connect_with(&admin).await.expect("cards connect");
-    let service = Box::pin(cards.declare_from_path(&directory.path().join("service.yaml")))
-        .await
-        .expect("the judge graph declares");
-    let principals = wyrd_client::Principals::connect_with(&admin)
-        .await
-        .expect("principals connect");
-    let runtime = |family: &wyrd_spec::ids::CardName| CreateServicePrincipalRequest {
-        name: format!("{family}-runtime"),
-        assignments: vec![wyrd_spec::auth::ScopedRoleAssignment::tenant("workload")],
-        description: None,
-        workload_restriction: Some(WorkloadRestriction::Family(WorkloadFamily {
-            kind: WorkloadKind::Service,
-            name: family.clone(),
-        })),
-    };
-    let owner = principals
-        .create_service_principal(&runtime(&service.root.name))
-        .await
-        .expect("the Service runtime account is created");
-    let stranger = principals
-        .create_service_principal(&runtime(&"another-service".parse().expect("a Card name")))
-        .await
-        .expect("another family's account is created");
-    let bundle = directory.path().join("bundle");
-    Box::pin(CardGraphPuller::new(cards.registry_context()).pull(
-        &CardSelector::exact(service.root.clone()),
-        &bundle,
-        BundleMode::Complete,
-    ))
-    .await
-    .expect("the bundle pulls");
-    let key = |issued: &wyrd_spec::auth::CreateServicePrincipalResponse| {
-        SecretString::from(issued.credential.expose().to_owned())
-    };
-    let state = WyrdState::from_path_with(&bundle, sdk(&journey, &key(&owner)))
-        .expect("the application loads its bundle");
-
-    let before = wyrd_benchmark::snapshot();
-    let mut judgments = Vec::new();
-    for sequence in 0..2 {
-        let run = state.run_for_card("model").expect("a Run for the model");
-        let judged = with_benchmark_labels(
-            CASE,
-            "steady",
-            run.observe()
-                .verify("bench-judge", json!({ "sequence": sequence })),
-        )
-        .await
-        .expect("the judge answers");
-        assert_eq!(judged.outcome.verdict, VerificationVerdict::Passed);
-        let [requirement] = judged.outcome.requirements.as_slice() else {
-            panic!("one requirement: {:?}", judged.outcome.requirements);
-        };
-        assert_eq!(
-            requirement
-                .citations
-                .iter()
-                .map(|citation| citation.slot.as_str())
-                .collect::<Vec<_>>(),
-            ["answer"]
-        );
-        judgments.push(judged.execution_id);
-    }
-    assert_eq!(provider.held(), 2, "one provider answer per verification");
-
-    let refused = WyrdState::from_path_with(&bundle, sdk(&journey, &key(&stranger)))
-        .expect("the bundle loads under any key")
-        .run_for_card("model")
-        .expect("a Run for the model")
-        .observe()
-        .verify("bench-judge", json!({ "sequence": 2 }))
-        .await
-        .expect_err("another family's key is refused");
-    assert_eq!(
-        refused.code(),
-        "WYRD_AUTH_401_WORKLOAD_UID_REFUSED",
-        "{refused:?}"
-    );
-    assert_eq!(provider.held(), 2, "a refusal reaches no model");
-
-    let usage = journey.settled_usage(2).await;
-    assert_eq!(usage, [tokens(11, 4), tokens(11, 4)], "fixed usage settles");
-    journey
-        .server
-        .await_audit_retained()
-        .await
-        .expect("the Scribe outbox settles");
-    let after = wyrd_benchmark::snapshot();
-    let interval = after.since(&before).expect("one process");
-    assert_eq!(interval.dropped, 0, "every series fits its bound");
-    let population = wyrd_testing::capacity::Population::from_interval(interval);
-    assert!(population.invalid.is_empty(), "{:?}", population.invalid);
-    let cohort = population.only(CASE, "steady");
-    for (boundary, outcome) in [
-        ("client.verify", wyrd_benchmark::SUCCESS),
-        ("client.http", wyrd_benchmark::SUCCESS),
-        ("verification.direct", "completed"),
-        ("fixture.upstream", wyrd_benchmark::SUCCESS),
-    ] {
-        let recorded: u64 = cohort
-            .series
-            .iter()
-            .filter(|series| series.boundary == boundary && series.outcome == outcome)
-            .map(|series| series.count)
-            .sum();
-        assert_eq!(recorded, 2, "{boundary} in the model case");
-    }
-    let (first, last) = (
-        Metrics::of_snapshot(&before).expect("a complete opening snapshot"),
-        Metrics::of_snapshot(&after).expect("a complete drained snapshot"),
-    );
-    assert_eq!(
-        delta(
-            &first,
-            &last,
-            "wyrd_gateway_phase_duration_seconds_count",
-            &["phase=\"account\""]
-        ),
-        2.0,
-        "the Gateway governs each model call, which records phases only"
-    );
-    assert_eq!(delta(&first, &last, "outbox_events_lost_total", &[]), 0.0);
-    assert_eq!(last.sum("outbox_pending", &["outbox=\"scribe\""]), 0.0);
-
-    // What each judgment ran is an explicit read, outside the measured interval.
-    for execution in judgments {
-        let details = wyrd_client::verify::Execution::connect_with(execution, &admin)
-            .await
-            .expect("the execution handle connects")
-            .details()
-            .await
-            .expect("the retained execution has details");
-        let [requirement] = details.outcome.requirements.as_slice() else {
-            panic!("one requirement: {:?}", details.outcome.requirements);
-        };
-        assert!(
-            matches!(
-                &requirement.provenance,
-                Some(CallProvenance::Agent { route, .. })
-                    if *route == wyrd_spec::ExecutionRoute::WyrdGateway {
-                        deployment: "bench-judge".parse().expect("deployment name"),
-                    }
-            ),
-            "{:?}",
-            requirement.provenance
-        );
     }
 }

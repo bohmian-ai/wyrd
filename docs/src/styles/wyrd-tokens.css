@@ -2,60 +2,79 @@
  * Source of truth: crates/wyrd/wyrd-server/wyrd-ui/brand/palette.json.
  * Regenerate with `node brand/gen-theme.mjs` from crates/wyrd/wyrd-server/wyrd-ui. */
 
-:root {
-  /* fonts */
-  --font-sans: "Familjen Grotesk", system-ui, sans-serif;
-  --font-mono: "Fragment Mono", ui-monospace, monospace;
-}
-
 :root,
 :root[data-theme="light"] {
   /* surface */
-  --bg: #f5f6f8;
+  --bg: #fffcf8;
   --surface: #ffffff;
-  --surface-2: #eef0f4;
-  --surface-hover: #e9ecf2;
+  --surface-2: #f7f1ed;
+  --surface-hover: #f1e6ef;
 
   /* ink */
-  --text: #101014;
-  --muted: #62626d;
-  --border: #d9dde5;
-  --border-soft: #e8ebf0;
+  --text: #131014;
+  --muted: #6b6169;
+  --border: #e4dcd8;
+  --border-soft: #efe7e2;
 
   /* declare */
-  --declare: #4d5ef0;
-  --declare-soft: #eceefe;
-  --declare-ink: #ffffff;
+  --declare: #642d66;
+  --declare-fill: #c5e557;
+  --declare-soft: #f1e6ef;
+  --declare-ink: #131014;
+  --declare-fill-border: #a1b83f;
+  --declare-fill-hover: #d4ed7e;
 
   /* observe */
-  --observe: #c5f23b;
-  --observe-soft: #f3fce0;
+  --observe: #c5e557;
+  --observe-soft: #e5f3ae;
+  --observe-text: #486000;
 
   /* evidence */
-  --evidence: #c5f23b;
-  --evidence-ink: #0b0c12;
+  --evidence: #c5e557;
+  --evidence-ink: #131014;
 
   /* status */
-  --ok: #3dbe5a;
-  --warn: #f0a13c;
-  --danger: #e2484d;
-  --danger-soft: #fbe9ea;
+  --ok: #14603c;
+  --warn: #94500d;
+  --danger: #a32630;
+  --danger-soft: #ffefeb;
+  --ok-soft: #e7f6e9;
+  --warn-soft: #fff1de;
+  --ok-text: #14603c;
+  --warn-text: #94500d;
+  --danger-text: #a32630;
+  --failure: #cd5154;
 
   /* code */
-  --code-bg: #12141c;
-  --code-text: #e6e4da;
-  --code-muted: #8f92a5;
-  --code-keyword: #7a8cff;
-  --code-string: #c5f23b;
-  --code-number: #f0a13c;
+  --code-bg: #f7f1ed;
+  --code-text: #131014;
+  --code-muted: #6b6169;
+  --code-keyword: #642d66;
+  --code-string: #14603c;
+  --code-number: #94500d;
+  --code-hit: #f1e6ef;
+
+  /* severity */
+  --sev-critical: #a32630;
+  --sev-high: #9c440b;
+  --sev-medium: #805600;
+  --sev-low: #6b6169;
 
   /* observe-canvas */
-  --nav-surface: #eef0f4;
-  --selected-border: #4d5ef0;
-  --level-info: #4d5ef0;
-  --series-3: #7a8cff;
-  --series-4: #4d5ef0;
-  --series-5: #8fae2a;
+  --nav-surface: #faf4ea;
+  --selected-border: #642d66;
+  --level-info: #926596;
+  --series-3: #926596;
+  --series-4: #642d66;
+  --series-5: #61751c;
+
+  /* rail */
+  --rail: #311832;
+  --rail-active: #543157;
+  --rail-text: #d3bed5;
+  --rail-mark: #fffcf8;
+  --avatar-bg: #eddae7;
+  --avatar-ink: #4a204e;
 
   /* type */
   --weight-strong: 700;
@@ -69,51 +88,76 @@
 }
 :root[data-theme="dark"] {
   /* surface */
-  --bg: #0b0c12;
-  --surface: #12141c;
-  --surface-2: #1a1d28;
-  --surface-hover: #1f2230;
+  --bg: #1c1820;
+  --surface: #251f29;
+  --surface-2: #251f29;
+  --surface-hover: #342838;
 
   /* ink */
-  --text: #e6e4da;
-  --muted: #8f92a5;
-  --border: #252838;
-  --border-soft: #1c1f2c;
+  --text: #faf5f6;
+  --muted: #bab0be;
+  --border: #423947;
+  --border-soft: #39323e;
 
   /* declare */
-  --declare: #7a8cff;
-  --declare-soft: #1a2040;
-  --declare-ink: #0b0c12;
+  --declare: #e1affb;
+  --declare-fill: #c5e557;
+  --declare-soft: #3b2941;
+  --declare-ink: #131014;
+  --declare-fill-border: #a1b83f;
+  --declare-fill-hover: #d4ed7e;
 
   /* observe */
-  --observe: #c5f23b;
-  --observe-soft: #394523;
+  --observe: #c5e557;
+  --observe-soft: #485329;
+  --observe-text: #c5e557;
 
   /* evidence */
-  --evidence: #c5f23b;
-  --evidence-ink: #0b0c12;
+  --evidence: #c5e557;
+  --evidence-ink: #131014;
 
   /* status */
-  --ok: #3dbe5a;
-  --warn: #f0a13c;
-  --danger: #e2484d;
-  --danger-soft: #2b1a22;
+  --ok: #a9dfb6;
+  --warn: #ffc07d;
+  --danger: #ff968d;
+  --danger-soft: #392528;
+  --ok-soft: #20372b;
+  --warn-soft: #392d22;
+  --ok-text: #a9dfb6;
+  --warn-text: #ffc07d;
+  --danger-text: #ff968d;
+  --failure: #ff8985;
 
   /* code */
-  --code-bg: #12141c;
-  --code-text: #e6e4da;
-  --code-muted: #8f92a5;
-  --code-keyword: #7a8cff;
-  --code-string: #c5f23b;
-  --code-number: #f0a13c;
+  --code-bg: #151219;
+  --code-text: #faf5f6;
+  --code-muted: #bab0be;
+  --code-keyword: #e1affb;
+  --code-string: #a9dfb6;
+  --code-number: #ffc07d;
+  --code-hit: #3b2941;
+
+  /* severity */
+  --sev-critical: #ff968d;
+  --sev-high: #ffa66a;
+  --sev-medium: #ffd078;
+  --sev-low: #bab0be;
 
   /* observe-canvas */
-  --nav-surface: #0e1017;
-  --selected-border: #3a4170;
-  --level-info: #3a4170;
-  --series-3: #4d5ef0;
-  --series-4: #a9b4ff;
-  --series-5: #8fae2a;
+  --nav-surface: #151219;
+  --selected-border: #e1affb;
+  --level-info: #b98cca;
+  --series-3: #b98cca;
+  --series-4: #e1affb;
+  --series-5: #c5e557;
+
+  /* rail */
+  --rail: #241329;
+  --rail-active: #543157;
+  --rail-text: #d3bed5;
+  --rail-mark: #fffcf8;
+  --avatar-bg: #eddae7;
+  --avatar-ink: #4a204e;
 
   /* type */
   --weight-strong: 600;

@@ -1,10 +1,8 @@
 //! Canonical log-signal table definition and its table-owned projection.
 
-pub mod input;
 pub mod projection;
 pub mod records;
 
-pub use input::LogInput;
 pub use projection::{
     canonical_log_schema, log_row_output_bytes, project_log_input, project_resource_logs,
 };

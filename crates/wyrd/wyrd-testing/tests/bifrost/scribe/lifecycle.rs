@@ -11,7 +11,7 @@ use bifrost_oracle::scribe::geometry::{
 use bifrost_oracle::scribe::persistence::PersistenceFaults;
 use uuid::Uuid;
 use vala_verify::blocks::Checkpoints as _;
-use wyrd_server::verification::state::{RunState, StateError, revision_fence};
+use wyrd_server_verification::state::{RunState, StateError, revision_fence};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::Producer;
@@ -1568,6 +1568,7 @@ async fn take_over(
     server: &WyrdTestServer,
     execution: wyrd_spec::ids::ExecutionId,
 ) -> Result<RunState, StateError> {
+    let fixture = fixture.clone().with_state(server.state());
     fixture
         .expire_lease(execution)
         .await

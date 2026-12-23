@@ -28,6 +28,8 @@ struct TopKRunMetrics {
     prepared_tiles: Option<Count>,
     /// Standard DataFusion `input_rows` counter.
     input_rows: Count,
+    /// Standard DataFusion `output_rows` counter for rows emitted by the scan.
+    output_rows: Count,
     /// Substrate counters shared across Phase 1 and Phase 2 workers.
     substrate: TopKSubstrateMetrics,
     /// Optional v2 diagnostic counters (`None` when disabled).
@@ -63,6 +65,7 @@ impl TopKRunMetrics {
             prepared_tiles: diag_enabled
                 .then(|| MetricBuilder::new(metrics).counter("prepared_tiles_consumed", 0)),
             input_rows: MetricBuilder::new(metrics).counter("input_rows", 0),
+            output_rows: MetricBuilder::new(metrics).output_rows(0),
             substrate,
             v2: diag_enabled.then(|| TopKV2Metrics {
                 payload_gathered_rows: MetricBuilder::new(metrics)
@@ -81,8 +84,9 @@ impl TopKRunMetrics {
         }
     }
 
-    /// Records settled v2 work-diagnostic counters when enabled.
+    /// Records emitted output rows and, when enabled, settled v2 diagnostic counters.
     fn record_v2_settled(&self, emitted_rows: usize) {
+        self.output_rows.add(emitted_rows);
         let Some(v2) = &self.v2 else {
             return;
         };
@@ -2398,7 +2402,7 @@ async fn execute_phase2_payload_gather(
 
     if let Some(q23) = q23_plan {
         let env2 = (object_store, pool, target_partitions, attempt_cancel, phase2_cancel);
-        return execute_q23_late_mat_gather(
+        let result = execute_q23_late_mat_gather(
             spec,
             q23,
             (plan, phase2_handles),
@@ -2407,7 +2411,9 @@ async fn execute_phase2_payload_gather(
             env2,
             run_metrics,
         )
-        .await;
+        .await?;
+        run_metrics.record_v2_settled(result.total_rows());
+        return Ok(result);
     }
 
     let gather_concurrency = target_partitions.min(plan.file_tasks.len()).max(1);

@@ -250,6 +250,9 @@ pub struct ReadyMember {
     rows: u64,
     /// Instant the member became durable and queryable.
     ready_at: DateTime<Utc>,
+    /// Earliest accepted usage hour across this member's metered rows, or
+    /// `None` when the member's table is excluded from ingress metering.
+    oldest_usage_at: Option<DateTime<Utc>>,
 }
 
 impl ReadyMember {
@@ -280,7 +283,23 @@ impl ReadyMember {
             encoded_bytes,
             rows,
             ready_at,
+            oldest_usage_at: None,
         })
+    }
+
+    /// Attaches the earliest accepted usage hour carried by this member's
+    /// durable `UsageSummary`.
+    #[must_use]
+    pub const fn with_oldest_usage_at(mut self, oldest_usage_at: Option<DateTime<Utc>>) -> Self {
+        self.oldest_usage_at = oldest_usage_at;
+        self
+    }
+
+    /// Returns the earliest accepted usage hour across this member's metered
+    /// rows, or `None` when the member carries no metered usage.
+    #[must_use]
+    pub const fn oldest_usage_at(self) -> Option<DateTime<Utc>> {
+        self.oldest_usage_at
     }
 
     /// Returns the member's immutable identity.
@@ -475,6 +494,7 @@ impl StagingClaim {
             encoded_bytes: 0,
             rows,
             ready_at,
+            oldest_usage_at: None,
         }];
         Self {
             id: StagingClaimId::derive(&key, &members),
@@ -719,6 +739,8 @@ pub struct StagingBacklog {
     pub live_bytes: u64,
     /// Earliest persisted ready time among those members, if any.
     pub oldest_ready_at: Option<DateTime<Utc>>,
+    /// Earliest accepted usage hour among metered live members, if any.
+    pub oldest_unemitted_usage_at: Option<DateTime<Utc>>,
     /// Claims taken or restored that have not settled.
     pub outstanding_claims: usize,
 }
@@ -762,6 +784,12 @@ pub struct StagingAssembler {
     keys_by_tenant: HashMap<DataTenantId, VecDeque<ScribeAssemblyKey>>,
     /// Members currently owned by an outstanding claim, by claim identity.
     outstanding: HashMap<StagingClaimId, StagingClaim>,
+    /// Outstanding claims whose fenced `file_list` commit has already landed
+    /// and that remain unretired solely pending `usage_hourly` emitter
+    /// acknowledgement. They stay counted in backlog gauges and watermarks,
+    /// while not consuming active merge-concurrency slots so one tenant's
+    /// usage outage never head-of-line blocks unrelated tenants.
+    awaiting_usage: HashSet<StagingClaimId>,
     /// Every member the assembler currently owns, ready or claimed.
     owned: HashSet<(ScribeAssemblyKey, StagedMemberId)>,
 }
@@ -776,6 +804,7 @@ impl StagingAssembler {
             tenant_order: VecDeque::new(),
             keys_by_tenant: HashMap::new(),
             outstanding: HashMap::new(),
+            awaiting_usage: HashSet::new(),
             owned: HashSet::new(),
         }
     }
@@ -966,6 +995,19 @@ impl StagingAssembler {
         Ok(Some(claim))
     }
 
+    /// Marks an outstanding claim as already committed in `file_list` and
+    /// waiting only for `usage_hourly` emitter acknowledgement.
+    ///
+    /// The claim remains in `outstanding` (so backlog gauges, watermarks, and
+    /// retry discovery keep tracking it), but frees its active merge slot so
+    /// unrelated tenants can still claim and publish during a single tenant's
+    /// usage outage.
+    pub fn mark_awaiting_usage(&mut self, claim: StagingClaimId) {
+        if self.outstanding.contains_key(&claim) {
+            self.awaiting_usage.insert(claim);
+        }
+    }
+
     /// Settles one outstanding claim and returns its claim slot to the budget.
     ///
     /// Called after the claim's objects are published and its contributing
@@ -984,6 +1026,7 @@ impl StagingAssembler {
                 .ok_or_else(|| AssemblyError::UnknownClaim {
                     claim: claim.to_string(),
                 })?;
+        self.awaiting_usage.remove(&claim);
         for member in settled.members {
             self.owned.remove(&(settled.key.clone(), member.id()));
         }
@@ -1052,6 +1095,13 @@ impl StagingAssembler {
                     .oldest_ready_at
                     .map_or(member.ready_at(), |oldest| oldest.min(member.ready_at())),
             );
+            if let Some(usage_at) = member.oldest_usage_at() {
+                backlog.oldest_unemitted_usage_at = Some(
+                    backlog
+                        .oldest_unemitted_usage_at
+                        .map_or(usage_at, |oldest| oldest.min(usage_at)),
+                );
+            }
         }
         backlog
     }
@@ -1078,13 +1128,22 @@ impl StagingAssembler {
             .collect()
     }
 
-    /// Refuses when every configured claim slot is already outstanding.
+    /// Refuses when every configured active merge-claim slot is already held.
+    ///
+    /// Claims already committed in `file_list` and awaiting only usage
+    /// acknowledgement do not hold a merge slot, preventing one tenant's usage
+    /// outage from head-of-line blocking unrelated tenants.
     ///
     /// # Errors
     ///
     /// Returns [`AssemblyError::ClaimBudgetExhausted`] at the ceiling.
     fn check_claim_budget(&self) -> Result<(), AssemblyError> {
-        if self.outstanding.len() >= self.config.claim_items_budget() {
+        let active = self
+            .outstanding
+            .keys()
+            .filter(|id| !self.awaiting_usage.contains(id))
+            .count();
+        if active >= self.config.claim_items_budget() {
             return Err(AssemblyError::ClaimBudgetExhausted {
                 budget: self.config.claim_items_budget(),
             });

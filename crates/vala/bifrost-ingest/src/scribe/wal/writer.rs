@@ -1,81 +1,55 @@
-//! Multi-shard WAL writer, segment rollover, recycling pool, and retention/retirement tracking.
-
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::File;
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-#[cfg(any(test, feature = "test-support"))]
-use std::time::Instant;
-
-#[cfg(any(test, feature = "test-support"))]
-use bytes::Bytes;
-use uuid::Uuid;
-
-use crate::contracts::ScribeError;
-#[cfg(any(test, feature = "test-support"))]
-use crate::scribe::seal_key::SealKey;
-use crate::stream_identity::StreamIdentity;
-#[cfg(any(test, feature = "test-support"))]
-use crate::tables::identity::ContentHasher;
-
-#[cfg(test)]
-use super::WAL_FAIL_RETAIN;
-#[cfg(any(test, feature = "test-support"))]
-use super::format::WalCommitIdentity;
-#[cfg(test)]
-use super::format::decode_append_frame;
-use super::format::{
-    FREE_SEGMENTS_PER_SHARD, PreparedWalAppend, SEGMENT_HEADER_SIZE, SegmentHeader, VOLUME_LANE,
-    WalAppendResult, append_prepared_borrowed,
+use super::{
+    Arc, AtomicU64, BTreeMap, BTreeSet, FREE_SEGMENTS_PER_SHARD, File, HashMap, Mutex, Ordering,
+    Path, PathBuf, PreparedWalAppend, Read, SEGMENT_HEADER_SIZE, ScribeError, SegmentHeader,
+    StreamIdentity, Uuid, VOLUME_LANE, WalAppendResult, WalConfig, WalLsn, WalSegment,
+    WalSegmentRef, append_prepared_borrowed, collect_segment_paths, io, remove_free_segments,
+    wal_io_error,
 };
-use super::reader::collect_segment_paths;
 #[cfg(any(test, feature = "test-support"))]
-use super::record_wal_fsync;
-#[cfg(any(test, feature = "test-support"))]
-use super::segment::WalFaults;
-use super::segment::{WalSegment, WalSegmentRef};
-use super::{WalConfig, WalLsn, wal_io_error};
+use super::{
+    Bytes, ContentHasher, Instant, SealKey, WalCommitIdentity, WalFaults, record_wal_fsync,
+};
+#[cfg(test)]
+use super::{WAL_FAIL_RETAIN, decode_append_frame};
 
 /// WAL writer — owns one fixed set of shard streams with automatic rollover.
 #[derive(Debug)]
 pub struct WalWriter {
-    base_dir: PathBuf,
-    node_id: [u8; 16],
-    writer_epoch: i64,
-    shard_id: u8,
-    next_lsn: Arc<AtomicU64>,
-    segment_bytes: u64,
-    states: Arc<Vec<Mutex<WalState>>>,
+    pub(super) base_dir: PathBuf,
+    pub(super) node_id: [u8; 16],
+    pub(super) writer_epoch: i64,
+    pub(super) shard_id: u8,
+    pub(super) next_lsn: Arc<AtomicU64>,
+    pub(super) segment_bytes: u64,
+    pub(super) states: Arc<Vec<Mutex<WalState>>>,
     /// Test-only sync fault injections shared across handles.
     #[cfg(any(test, feature = "test-support"))]
-    faults: Arc<WalFaults>,
+    pub(super) faults: Arc<WalFaults>,
     /// Which shards still need each segment; deletion waits for all of them.
-    retirement_refs: Arc<Mutex<SegmentOwners>>,
+    pub(super) retirement_refs: Arc<Mutex<SegmentOwners>>,
     /// Released segments whose deletion has not yet succeeded.
     ///
     /// A path lands here when it was still the current segment or its removal
     /// failed; every later deletion pass retries it, so releasing the last
     /// reference never loses the only record that the file must be removed.
-    deferred_deletes: Arc<Mutex<BTreeSet<PathBuf>>>,
+    pub(super) deferred_deletes: Arc<Mutex<BTreeSet<PathBuf>>>,
     /// Released-segment prefixes by shard directory, loaded from each shard
     /// manifest on first release. Each directory has its own lock, held
     /// across its manifest write, so shards advance their frontiers in
     /// parallel.
-    frontiers: Arc<ShardEntries<ShardFrontier>>,
+    pub(super) frontiers: Arc<ShardEntries<ShardFrontier>>,
     /// Signalled after a persisted frontier advances, so receipt cleanup can
     /// delete the receipts it now covers without waiting for its cadence.
-    frontier_advanced: Arc<tokio::sync::Notify>,
+    pub(super) frontier_advanced: Arc<tokio::sync::Notify>,
     /// Retired segment files of this stream kept for reuse, by shard directory.
     ///
     /// They exist only while this writer lives: construction deletes every
     /// leftover one, since no replay reads them. Each directory has its own
     /// pool, never locked across a rename or sync.
-    free_segments: Arc<ShardEntries<FreeSegments>>,
+    pub(super) free_segments: Arc<ShardEntries<FreeSegments>>,
     /// Scribe-local fault raised when the WAL no longer matches what the
     /// writer reported; shared by every handle and never reset in process.
-    fault: tokio_util::sync::CancellationToken,
+    pub(super) fault: tokio_util::sync::CancellationToken,
 }
 
 /// One shard directory's contiguous prefix of released closed segments.
@@ -84,25 +58,25 @@ pub struct WalWriter {
 /// longer current; `safe` then advances only through consecutive sequences,
 /// so an earlier segment still held blocks every later one.
 #[derive(Debug, Default)]
-struct ShardFrontier {
+pub(super) struct ShardFrontier {
     /// Whether `safe` has been read from the shard manifest.
-    loaded: bool,
+    pub(super) loaded: bool,
     /// Highest persisted sequence of the prefix, `None` before the first.
-    safe: Option<u64>,
+    pub(super) safe: Option<u64>,
     /// Released sequences above `safe`, waiting for the gap below them.
-    released: BTreeSet<u64>,
+    pub(super) released: BTreeSet<u64>,
 }
 
 /// Per-shard-directory state behind its own lock, found through a map lock
 /// that is held only for the lookup and never across IO.
-type ShardEntries<T> = Mutex<HashMap<PathBuf, Arc<Mutex<T>>>>;
+pub(super) type ShardEntries<T> = Mutex<HashMap<PathBuf, Arc<Mutex<T>>>>;
 
 /// Returns one shard directory's entry, creating it empty.
 ///
 /// # Errors
 ///
 /// Returns [`ScribeError::Internal`] when the entry map lock is poisoned.
-fn shard_entry<T: Default>(
+pub(super) fn shard_entry<T: Default>(
     entries: &ShardEntries<T>,
     directory: &Path,
 ) -> Result<Arc<Mutex<T>>, ScribeError> {
@@ -116,11 +90,11 @@ fn shard_entry<T: Default>(
 
 /// One shard directory's retired segment files kept for reuse.
 #[derive(Debug, Default)]
-struct FreeSegments {
+pub(super) struct FreeSegments {
     /// Renamed, synced files ready for the next segment.
-    files: Vec<PathBuf>,
+    pub(super) files: Vec<PathBuf>,
     /// Retirements counted against the cap while they rename outside the lock.
-    reserved: usize,
+    pub(super) reserved: usize,
 }
 
 /// The owners that keep one volume's shared segments on disk.
@@ -132,7 +106,7 @@ struct FreeSegments {
 pub(super) struct SegmentOwners {
     /// Retained references by segment, counted per owning shard, so one
     /// shard's release never consumes another shard's reference.
-    references: HashMap<PathBuf, HashMap<u8, usize>>,
+    pub(super) references: HashMap<PathBuf, HashMap<u8, usize>>,
     /// Shards with records in a segment they have not yet retired, with
     /// each shard's newest LSN there.
     ///
@@ -140,10 +114,10 @@ pub(super) struct SegmentOwners {
     /// generation retains the segment. The shard's own retirement clears it
     /// only when the retirement covers that newest LSN: a retirement queued
     /// before a later append must not release the later append's records.
-    appended: HashMap<PathBuf, BTreeMap<u8, WalLsn>>,
+    pub(super) appended: HashMap<PathBuf, BTreeMap<u8, WalLsn>>,
     /// Bytes of every segment this writer appended to or retained, kept
     /// until the file is deleted: the volume's retained WAL.
-    live: HashMap<PathBuf, u64>,
+    pub(super) live: HashMap<PathBuf, u64>,
 }
 
 /// What the volume's WAL holds on disk, for the retained WAL cap.
@@ -268,22 +242,22 @@ impl SegmentOwners {
 }
 
 #[derive(Debug, Default)]
-struct WalState {
-    current_segment: Option<Arc<WalSegment>>,
-    seg_seq: u64,
-    current_segment_size: u64,
-    current_segment_records: u64,
+pub(super) struct WalState {
+    pub(super) current_segment: Option<Arc<WalSegment>>,
+    pub(super) seg_seq: u64,
+    pub(super) current_segment_size: u64,
+    pub(super) current_segment_records: u64,
 }
 
 /// A WAL handle bound to one fixed shard owner.
 #[derive(Debug, Clone)]
 pub struct WalHandle {
-    writer: Arc<WalWriter>,
-    shard_id: u8,
+    pub(super) writer: Arc<WalWriter>,
+    pub(super) shard_id: u8,
 }
 
 impl WalHandle {
-    fn for_shard(writer: Arc<WalWriter>, shard_id: u8) -> Self {
+    pub(super) fn for_shard(writer: Arc<WalWriter>, shard_id: u8) -> Self {
         Self { writer, shard_id }
     }
 
@@ -432,7 +406,7 @@ impl WalWriter {
     /// Returns the rollback or failed-segment removal error when physical state
     /// cannot be restored to its pre-append boundary; the writer is then
     /// faulted because the WAL no longer matches what it reported.
-    fn rollback_prepared_append(
+    pub(super) fn rollback_prepared_append(
         &self,
         state: &mut WalState,
         segment: &Arc<WalSegment>,
@@ -462,7 +436,7 @@ impl WalWriter {
     /// acknowledgment, stops segment retirement so WAL files stay for replay,
     /// and signals the owning role to withdraw readiness. It never touches
     /// process health, and only a restart's replay clears it.
-    fn mark_faulted(&self, error: &ScribeError) {
+    pub(super) fn mark_faulted(&self, error: &ScribeError) {
         if !self.fault.is_cancelled() {
             tracing::error!(%error, "Scribe WAL faulted; Scribe is unready until restart replay");
             metrics::counter!("bifrost_scribe_wal_fault_total").increment(1);
@@ -544,7 +518,7 @@ impl WalWriter {
 
     /// The one directory holding this `(node_id, writer_epoch)` stream's
     /// shard segments; every segment this writer creates lives beneath it.
-    fn stream_dir(&self) -> PathBuf {
+    pub(super) fn stream_dir(&self) -> PathBuf {
         self.base_dir
             .join(Uuid::from_bytes(self.node_id).simple().to_string())
             .join(self.writer_epoch.to_string())
@@ -552,7 +526,7 @@ impl WalWriter {
 
     /// Directory holding one lane's segments of this stream; this writer
     /// appends only to [`VOLUME_LANE`]'s.
-    fn shard_dir(&self, shard_id: usize) -> PathBuf {
+    pub(super) fn shard_dir(&self, shard_id: usize) -> PathBuf {
         self.stream_dir().join(format!("shard-{shard_id:02}"))
     }
 
@@ -569,7 +543,7 @@ impl WalWriter {
     ///
     /// Returns [`ScribeError`] when the stream directory cannot be listed or
     /// one of its segments cannot be opened or read.
-    fn initialize_existing_stream(&self) -> Result<(), ScribeError> {
+    pub(super) fn initialize_existing_stream(&self) -> Result<(), ScribeError> {
         let mut paths = Vec::new();
         let stream_dir = self.stream_dir();
         if stream_dir.exists() {
@@ -662,7 +636,7 @@ impl WalWriter {
         ))
     }
 
-    fn clone_for_handle(&self) -> Self {
+    pub(super) fn clone_for_handle(&self) -> Self {
         Self {
             base_dir: self.base_dir.clone(),
             node_id: self.node_id,
@@ -914,7 +888,10 @@ impl WalWriter {
     ///
     /// Returns [`ScribeError::IngressClosed`] once the writer is faulted, the
     /// segment sync error, or the injected sync failure.
-    fn sync_segments_with_fault(&self, segments: &[Arc<WalSegment>]) -> Result<(), ScribeError> {
+    pub(super) fn sync_segments_with_fault(
+        &self,
+        segments: &[Arc<WalSegment>],
+    ) -> Result<(), ScribeError> {
         if self.is_faulted() {
             return Err(ScribeError::IngressClosed);
         }
@@ -1044,7 +1021,7 @@ impl WalWriter {
     /// # Errors
     /// Returns [`ScribeError`] when the append or sync fails.
     #[cfg(any(test, feature = "test-support"))]
-    fn append_and_fsync_for_key(
+    pub(super) fn append_and_fsync_for_key(
         &self,
         seal_key: &SealKey,
         batch_id: [u8; 16],
@@ -1073,7 +1050,7 @@ impl WalWriter {
     }
 
     #[cfg(test)]
-    fn sync_data_for_shard(&self, shard_id: u8) -> Result<(), ScribeError> {
+    pub(super) fn sync_data_for_shard(&self, shard_id: u8) -> Result<(), ScribeError> {
         let segment = self.states[usize::from(shard_id)]
             .lock()
             .map_err(|_| ScribeError::Internal {
@@ -1247,7 +1224,7 @@ impl WalWriter {
     /// # Errors
     ///
     /// As [`Self::delete_closed_segments`].
-    fn delete_closed_segments_in(
+    pub(super) fn delete_closed_segments_in(
         &self,
         directories: &BTreeSet<PathBuf>,
         segments: &[PathBuf],
@@ -1368,7 +1345,7 @@ impl WalWriter {
     /// Returns [`ScribeError::Internal`] when the frontier lock is poisoned, a
     /// segment header or manifest cannot be read, or a manifest cannot be
     /// written; a frontier that failed to persist is left unchanged.
-    fn cover_released(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>, ScribeError> {
+    pub(super) fn cover_released(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>, ScribeError> {
         let mut covered = Vec::new();
         let mut by_directory = BTreeMap::<PathBuf, (StreamIdentity, Vec<(u64, PathBuf)>)>::new();
         for path in paths {
@@ -1456,7 +1433,7 @@ impl WalWriter {
     ///
     /// Returns [`ScribeError::Internal`] when the free-segment lock is
     /// poisoned, or the rename, removal, or directory sync fails.
-    fn retire_segment_file(&self, path: &Path) -> Result<(), ScribeError> {
+    pub(super) fn retire_segment_file(&self, path: &Path) -> Result<(), ScribeError> {
         if let Some(directory) = path.parent()
             && directory.starts_with(self.stream_dir())
             && path.exists()
@@ -1534,7 +1511,7 @@ impl WalWriter {
     ///
     /// Returns [`ScribeError::Internal`] when the shard directory or segment
     /// cannot be created, or propagates segment-header persistence failures.
-    fn ensure_segment_locked(
+    pub(super) fn ensure_segment_locked(
         &self,
         state: &mut WalState,
         shard_id: u8,
@@ -1587,43 +1564,4 @@ pub(super) fn remove_failed_segment(path: &Path) -> Result<(), ScribeError> {
     File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|error| wal_io_error("failed to fsync rejected WAL segment directory", &error))
-}
-
-/// Deletes every retired segment file kept for reuse under `dir`.
-///
-/// A `.free` file is never replayed, so a writer that did not create it
-/// removes it rather than reuse a file it cannot account for.
-///
-/// # Errors
-///
-/// Returns [`ScribeError::Internal`] when a directory cannot be read or a
-/// file cannot be removed.
-pub(super) fn remove_free_segments(dir: &Path) -> Result<(), ScribeError> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(ScribeError::Internal {
-                detail: format!("failed to read WAL directory: {error}"),
-            });
-        }
-    };
-    for entry in entries {
-        let path = entry
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("failed to read WAL directory entry: {error}"),
-            })?
-            .path();
-        if path.is_dir() {
-            remove_free_segments(&path)?;
-        } else if path
-            .extension()
-            .is_some_and(|extension| extension == "free")
-        {
-            std::fs::remove_file(&path).map_err(|error| ScribeError::Internal {
-                detail: format!("failed to remove free WAL segment: {error}"),
-            })?;
-        }
-    }
-    Ok(())
 }

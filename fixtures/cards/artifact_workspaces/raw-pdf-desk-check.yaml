@@ -1,0 +1,19 @@
+# Mounts a raw PDF for a judge that may only search and read it, and must cite what its tools returned.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: raw-pdf-desk-check
+  version: 1.0.0
+spec:
+  inputs:
+    judge: {type: json, schema: {type: object}}
+    policy: {type: media, formats: [pdf], max_bytes: 65536}
+  requirements:
+    - id: supported
+      statement: The policy supports the claim
+      check:
+        kind: agent
+        agent: ./raw-pdf-judge.yaml
+        inputs: {judge: inputs.judge}
+        workspace: {/inputs/policy.pdf: inputs.policy}
+        citations_required: true

@@ -1,13 +1,17 @@
 import os
 from typing import Any, Literal
 
+MIN_SCRIBE_OUTBOX_CAPACITY: int
+
 class WyrdTestServer:
     """Wyrd in-process test server context manager (testing feature only).
 
     Journeys steer the server through exactly six test controls, each backed
     by the production code path: ``flush_bifrost``, ``wait_for_baseline``,
     ``make_binding_due``, ``hold_publications``, and, for contended process
-    memory, ``occupy_hosted_memory`` and ``wait_for_hosted_waiters``. Keys
+    memory, ``occupy_hosted_memory`` and ``wait_for_hosted_waiters``. One
+    more, ``remove_settled_execution_row``, stands in for cleanup of terminal
+    coordination state, which no production owner performs yet. Keys
     that need Roles come from the credential fixtures, which stand in for the
     operator who grants Roles in a deployment: ``bootstrap_service``,
     ``bootstrap_service_in_tenant``, and ``credential_registered_service``.
@@ -157,6 +161,19 @@ class WyrdTestServer:
         """
         ...
 
+    def project_usage(self) -> None:
+        """Publish every accepted row and record its usage, so a following usage read reports it.
+
+        Runs the server's usage projector, which otherwise runs every minute,
+        until every published summary is recorded.
+
+        Raises:
+            WyrdError: Outside the context manager, when the rows cannot
+                publish, or when a summary is still unrecorded after the
+                harness bound.
+        """
+        ...
+
     def flush_bifrost(self, to: Literal["memtable", "staged", "published"] = "published") -> None:
         """Move every accepted Bifrost row as far as ``to``, then confirm it is there.
 
@@ -244,6 +261,46 @@ class WyrdTestServer:
         """
         ...
 
+    def bootstrap_password_user_key(
+        self, roles: list[str], name: str, ceiling: list[str]
+    ) -> tuple[str, str, str]:
+        """Create a local password User holding ``roles`` and a personal key.
+
+        Args:
+            roles: built-in Role names the User holds.
+            name: the User's username.
+            ceiling: the personal key's permission ceiling.
+
+        Returns:
+            The User's principal id, password, and personal API key.
+
+        Raises:
+            WyrdError: Outside the context manager, or when a route refuses.
+
+        """
+        ...
+
+    def bootstrap_password_user_key_in_tenant(
+        self, tenant_id: str, slug: str, roles: list[str], name: str, ceiling: list[str]
+    ) -> tuple[str, str, str]:
+        """Create a local password User in ``tenant_id`` (route ``slug``) and a personal key.
+
+        Args:
+            tenant_id: the target tenant's identifier.
+            slug: the target tenant's route slug.
+            roles: built-in Role names the User holds.
+            name: the User's username.
+            ceiling: the personal key's permission ceiling.
+
+        Returns:
+            The User's principal id, password, and personal API key.
+
+        Raises:
+            WyrdError: Outside the context manager, for an invalid tenant id, or when a route refuses.
+
+        """
+        ...
+
     def seed_user_keys(self, user: str, count: int) -> list[str]:
         """Store ``count`` valid keys for User ``user`` with one creation time.
 
@@ -303,6 +360,22 @@ class WyrdTestServer:
             WyrdError: ``WYRD_TESTING_500_HARNESS_START`` for an unparsable
                 ``card_ref``; ``WYRD_TESTING_500_HARNESS_BOOTSTRAP`` when the
                 Card is not a Service or Agent or a write fails.
+
+        """
+        ...
+
+    def remove_settled_execution_row(self, execution_id: str) -> None:
+        """Remove a settled execution's scheduling row.
+
+        Inspection then reads the execution from its retained records alone,
+        as after cleanup of terminal coordination state.
+
+        Args:
+            execution_id: the settled execution's UUIDv7.
+
+        Raises:
+            WyrdError: ``WYRD_TESTING_500_HARNESS_START`` for an invalid ID, an
+                execution with no settled row, or a failed delete.
 
         """
         ...
@@ -677,13 +750,16 @@ class GithubBrowser:
     """
 
     @staticmethod
-    def sign_in(server_base: str, tenant: str, api_key: str) -> GithubBrowser:
-        """Sign a browser in through the production browser API-key sign-in.
+    def sign_in_password(
+        server_base: str, tenant: str, username: str, password: str
+    ) -> GithubBrowser:
+        """Sign a browser in as a local human password User through ``/auth/browser/password/login``.
 
         Args:
             server_base: the Wyrd server's base URL.
             tenant: the tenant slug to sign in to.
-            api_key: the principal's API key.
+            username: the User's username.
+            password: the User's password.
 
         Raises:
             WyrdError: The harness error when sign-in refuses or cannot be sent.
@@ -706,4 +782,11 @@ class GithubBrowser:
         """
         ...
 
-__all__ = ["GithubAppMock", "GithubBrowser", "HeldMemory", "UnmigratedDatabase", "WyrdTestServer"]
+__all__ = [
+    "MIN_SCRIBE_OUTBOX_CAPACITY",
+    "GithubAppMock",
+    "GithubBrowser",
+    "HeldMemory",
+    "UnmigratedDatabase",
+    "WyrdTestServer",
+]

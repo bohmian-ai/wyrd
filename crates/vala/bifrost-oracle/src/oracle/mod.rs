@@ -100,7 +100,7 @@ pub mod planner;
 #[cfg(test)]
 mod preparation_cancel_tests;
 mod profile;
-pub use profile::register_process_rss_sampler;
+pub use profile::{QueryProfileRecorder, register_process_rss_sampler};
 #[cfg(any(test, feature = "test-support"))]
 pub use profile::{
     ScopedWorkDiagnosticsGuard, ScopedWorkDiagnosticsOffGuard, enable_work_diagnostics_for_test,
@@ -421,6 +421,10 @@ pub struct AuthorizedQueryContext {
     /// when absent, so forwarded peers record the same actor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_by: Option<wyrd_spec::auth::PrincipalId>,
+    /// The Service population every scan is restricted to, when the
+    /// read is Service-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub population: Option<Box<wyrd_spec::analytics::ResolvedPopulation>>,
 }
 
 /// The subject a server-owned read is performed for; see
@@ -472,6 +476,7 @@ impl AuthorizedQueryContext {
             delegation_chain: Vec::new(),
             served_subject: None,
             executed_by: None,
+            population: None,
         })
     }
 
@@ -503,6 +508,16 @@ impl AuthorizedQueryContext {
     #[must_use]
     pub const fn executed_by(mut self, actor: Option<wyrd_spec::auth::PrincipalId>) -> Self {
         self.executed_by = actor;
+        self
+    }
+
+    /// Restricts every scan of this read to `population`, when present.
+    #[must_use]
+    pub fn scoped_to(
+        mut self,
+        population: Option<wyrd_spec::analytics::ResolvedPopulation>,
+    ) -> Self {
+        self.population = population.map(Box::new);
         self
     }
 }
@@ -1023,18 +1038,7 @@ fn query_audit_event(
         operation.to_owned(),
         "bifrost.query".to_owned(),
         None,
-        context.served_subject.map_or_else(
-            || {
-                let verified = wyrd_runtime::delegated_attribution(
-                    &context.principal,
-                    &context.delegation_chain,
-                );
-                context
-                    .executed_by
-                    .map_or(verified, |actor| verified.executed_by(actor))
-            },
-            |served| wyrd_spec::auth::Attribution::new(served.id, context.principal.id),
-        ),
+        query_attribution(context),
         context
             .served_subject
             .map_or_else(|| context.principal.kind.tag(), |served| served.kind),
@@ -1043,6 +1047,22 @@ fn query_audit_event(
     )
     .with_credential_id(context.principal.credential_id)
     .with_detail(detail)
+}
+
+/// The subject and actor one query ran as: a served subject on behalf of
+/// the authenticated principal, otherwise the verified delegation chain,
+/// with the SYSTEM executor as actor when Wyrd performs the work.
+fn query_attribution(context: &AuthorizedQueryContext) -> wyrd_spec::auth::Attribution {
+    context.served_subject.map_or_else(
+        || {
+            let verified =
+                wyrd_runtime::delegated_attribution(&context.principal, &context.delegation_chain);
+            context
+                .executed_by
+                .map_or(verified, |actor| verified.executed_by(actor))
+        },
+        |served| wyrd_spec::auth::Attribution::new(served.id, context.principal.id),
+    )
 }
 
 /// Locked T1 projection of one immutable local Oracle read decision.
@@ -1140,6 +1160,8 @@ pub struct OracleBuildConfig {
     pub memory: OracleMemoryResources,
     /// Read/security audit collaborator.
     pub audit: Arc<dyn OracleAudit>,
+    /// Query-history recorder for every requested execution profile.
+    pub profiles: QueryProfileRecorder,
     /// Reservation owner this node's Analytical graphs charge against.
     ///
     /// One registry per node, shared with the peer worker that holds each
@@ -1442,6 +1464,12 @@ pub struct Oracle {
     fail_next_analytical_plan: std::sync::atomic::AtomicBool,
     /// Mandatory immutable read/security audit collaborator.
     audit: Arc<dyn OracleAudit>,
+    /// Query-history recorder every requested profile finishes through.
+    profiles: QueryProfileRecorder,
+    /// One-shot loss of the next profile recording, as an outbox loss
+    /// would lose it.
+    #[cfg(feature = "test-support")]
+    lose_next_profile_recording: Arc<std::sync::atomic::AtomicBool>,
     /// Optional distributed fragment owner assembled from server capabilities.
     fragment_dispatcher: Option<Arc<dispatcher::FragmentDispatcher>>,
     /// Distributed Analytical execution owners.

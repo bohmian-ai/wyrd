@@ -3,9 +3,11 @@ target/
 **/*.rs.bk
 Cargo.lock.bak
 
-# Node / SvelteKit
+# Node / SvelteKit / React Router
 node_modules/
 .svelte-kit/
+.react-router/
+.source/
 .astro/
 build/
 .vite/

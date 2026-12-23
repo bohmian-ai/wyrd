@@ -1,0 +1,70 @@
+[package]
+name = "wyrd-server-bifrost"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+publish = false
+description = "Server-side Bifrost role lifecycle, composition, Oracle peer integration, and authorized query settlement."
+
+[features]
+bench = []
+cloud = ["bifrost-oracle/cloud"]
+test-support = [
+    "dep:iceberg",
+    "bifrost-oracle/test-support",
+    "wyrd-server-outbox/test-support",
+]
+
+[dependencies]
+arrow = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+bifrost-oracle = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+datafusion = { workspace = true }
+futures-util = { workspace = true }
+iceberg = { workspace = true, optional = true }
+metrics = { workspace = true }
+num-traits = { workspace = true }
+secrecy = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "fs", "io-util"] }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7"] }
+wyrd-auth-verify = { workspace = true }
+wyrd-client = { workspace = true }
+wyrd-runtime = { workspace = true }
+wyrd-server-foundation = { workspace = true }
+wyrd-server-outbox = { workspace = true }
+wyrd-spec = { workspace = true }
+wyrd-telemetry = { workspace = true }
+wyrd-tonic = { workspace = true, features = ["server"] }
+wyrd-types = { workspace = true }
+
+[dev-dependencies]
+bifrost-oracle = { workspace = true, features = ["test-support", "cloud"] }
+iceberg = { workspace = true }
+tempfile = { workspace = true }
+workspace-hack.workspace = true
+wyrd-client = { workspace = true, features = ["internal", "test-support"] }
+wyrd-dev-fixtures = { workspace = true, features = ["pg", "peer-ca"] }
+wyrd-queue = { workspace = true }
+wyrd-server-outbox = { workspace = true, features = ["test-support"] }
+wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
+wyrd-sql = { workspace = true, features = ["test-support"] }
+wyrd-storage = { workspace = true, features = ["cloud", "emulator"] }
+wyrd-telemetry = { workspace = true, features = ["test-support"] }
+wyrd-tonic = { workspace = true, features = ["client", "server"] }
+
+[lints]
+workspace = true

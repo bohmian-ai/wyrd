@@ -1,0 +1,29 @@
+.registryStudy{position:relative;min-height:0}
+.registryStudy .top{gap:9px;border-bottom:1px solid var(--edge)}
+.registryStudy .top strong,.regHeading strong{font-weight:600}
+#regCount,.regUid,.regKind,#regResults td:last-child{color:var(--muted)}
+#regCount{font-size:12px;font-weight:450}
+.regTabs,.regKind,.cardUid,.cardState,.preToggle,.activeKind,.regHeading,.regFacts dd{display:flex;align-items:center;gap:8px}
+.regTabs{gap:19px;padding:0 20px;overflow:auto;height:43px;flex:none;border-bottom:1px solid var(--edge)}
+.kindTab{height:100%;border-radius:0;white-space:nowrap;font-weight:500;font-size:13px;border-bottom:2px solid transparent;color:var(--muted);flex:none}
+.kindTab.active{color:var(--accent);border-color:currentColor}
+.registryStudy .findDashboard{height:33px}.registryStudy kbd{border:1px solid var(--edge);padding:0 5px;font:12px var(--font-mono);border-radius:4px}
+.registryStudy select{font:inherit;font-size:13px;background:var(--bg);color:var(--fg);height:33px;padding-inline:10px}
+.preToggle{white-space:nowrap;font-size:13px;cursor:pointer;gap:6px}.preToggle input{margin:0 1px 0 5px;accent-color:var(--accent);width:14px;height:14px}
+.registryStudy .activeKind{font-size:13px;background:var(--soft);color:var(--accent);padding:6px 8px;border-radius:5px}
+#regResults table{table-layout:fixed;min-width:805px}
+#regResults :is(th,td){padding:0 20px;height:36px;display:table-cell;vertical-align:middle}
+#regResults th{height:33px;font-weight:500}#regResults th:first-child{width:16%}#regResults th:nth-child(2){width:24%}#regResults th:nth-child(3){width:14%}#regResults th:nth-child(4){width:15%}#regResults th:nth-child(5){width:19%}
+#regResults :is(th,td):last-child{text-align:right}
+.regKind svg,.kindOption svg{color:var(--accent)}.regKind{color:var(--fg)}
+.regName{font-weight:500}.regName:hover,.kindTab:hover{color:var(--accent)}
+.cardUid{font:12px var(--font-mono);color:var(--muted);gap:5px}.cardUid button{padding:3px}
+.cardState{gap:6px;font-size:13px}.cardState.active svg{color:var(--good)}.cardState.deprecated svg{color:var(--muted)}
+#regPicker{position:absolute;left:20px;top:100px;z-index:5;width:234px;max-height:calc(100% - 114px);overflow:auto;padding:7px;border:1px solid var(--edge);background:var(--bg);border-radius:8px;box-shadow:0 8px 26px #1e092117}
+#regPicker .findDashboard{margin-bottom:6px}
+.kindOption{display:flex;width:100%;padding:7px 9px;gap:9px;font-size:13px;align-items:center;border-radius:5px}
+.kindOption:is(:hover,.active),.kindOption:focus-visible{background:var(--soft);color:var(--accent)}
+.regEmpty{display:flex;gap:15px;align-items:center;justify-content:center;height:200px}
+.regRecord{padding:22px}.regHeading{gap:12px;flex-wrap:wrap}.regHeading strong{font-size:20px}.regFacts{margin-top:24px;border-top:1px solid var(--edge)}.regFacts dl{display:grid;grid-template-columns:120px auto;gap:16px}.regFacts dt{color:var(--muted)}.regFacts dd{margin:0}.regFacts code{overflow-wrap:anywhere}
+@media(max-width:1250px){#regResults :is(th,td){padding-inline:10px}}
+@media(max-width:740px){.registryStudy .controls{flex-wrap:wrap}.registryStudy .controls .findDashboard{order:4;flex-basis:100%}.registryStudy .controls{gap:6px!important}.registryStudy .preToggle{font-size:12px}.registryStudy .controls :is(.kindSelect,select){padding-inline:6px;font-size:12px}#regPicker{left:10px;top:96px}.regTabs{padding-inline:12px}#regResults table{min-width:756px}#regResults :is(th,td){padding-inline:7px}#regResults th:first-child{width:116px}#regResults th:nth-child(2){width:162px}.regFacts dl{grid-template-columns:80px 1fr}}

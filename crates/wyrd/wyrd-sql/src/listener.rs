@@ -2,7 +2,7 @@
 //!
 //! A node-local cache may serve only while it hears every invalidation for
 //! what it holds. [`NotificationListener::watch`] holds one pool connection
-//! subscribed with `LISTEN` to one channel and tells its cache, through
+//! subscribed with `LISTEN` to its channels and tells its caches, through
 //! `reset`, exactly when that is true: `reset(true)` after a subscription
 //! succeeds, from an empty cache, and `reset(false)` as soon as listening may
 //! have stopped. Each notification's payload goes to `notify`.
@@ -59,16 +59,18 @@ enum Ended {
     Failed,
 }
 
-/// One cache's subscription to one Postgres notification channel.
+/// One cache owner's subscription to its Postgres notification channels.
 ///
 /// Built by the owning SQL handle, which supplies its pool, so domain code
-/// never holds a raw pool. Each cache owns its own listener and worker, and
-/// each listener holds its own connection while subscribed.
+/// never holds a raw pool. Each owner's listener holds one connection while
+/// subscribed, however many channels it listens on, so an owner of several
+/// caches subscribes them together with [`Self::with_channel`] rather than
+/// holding a pool connection per cache.
 pub struct NotificationListener {
     /// Pool the subscription and its replacements are acquired from.
     pool: PgPool,
-    /// The channel to `LISTEN` on.
-    channel: String,
+    /// The channels to `LISTEN` on.
+    channels: Vec<String>,
     /// Interval between liveness probes; [`HEARTBEAT`] in production.
     heartbeat: Duration,
     /// Bound on each probe and pending stage; [`PROBE_TIMEOUT`] in
@@ -85,10 +87,17 @@ impl NotificationListener {
     pub fn new(pool: PgPool, channel: &str) -> Self {
         Self {
             pool,
-            channel: channel.to_owned(),
+            channels: vec![channel.to_owned()],
             heartbeat: HEARTBEAT,
             probe_timeout: PROBE_TIMEOUT,
         }
+    }
+
+    /// Also listens on `channel`, on the same connection.
+    #[must_use]
+    pub fn with_channel(mut self, channel: &str) -> Self {
+        self.channels.push(channel.to_owned());
+        self
     }
 
     /// Shortens the heartbeat interval and probe timeout so a test can
@@ -121,6 +130,19 @@ impl NotificationListener {
         reset: impl Fn(bool),
         notify: impl Fn(&str),
     ) {
+        self.watch_channels(shutdown, reset, |_, payload| notify(payload))
+            .await;
+    }
+
+    /// [`Self::watch`] for a listener on several channels: `notify` receives
+    /// each notification's channel and payload, and `reset` covers every
+    /// channel, since they share one subscription.
+    pub async fn watch_channels(
+        &self,
+        shutdown: CancellationToken,
+        reset: impl Fn(bool),
+        notify: impl Fn(&str, &str),
+    ) {
         reset(false);
         let mut unreleased = None;
         while !shutdown.is_cancelled() {
@@ -151,7 +173,7 @@ impl NotificationListener {
         &self,
         shutdown: &CancellationToken,
         reset: &impl Fn(bool),
-        notify: &impl Fn(&str),
+        notify: &impl Fn(&str, &str),
     ) -> Option<PgListener> {
         let acquired = tokio::select! {
             () = shutdown.cancelled() => return None,
@@ -160,11 +182,11 @@ impl NotificationListener {
         let mut listener = match acquired {
             Ok(Ok(listener)) => listener,
             Ok(Err(error)) => {
-                tracing::warn!(%error, channel = %self.channel, "cache listener could not connect; reads go to Postgres");
+                tracing::warn!(%error, channels = ?self.channels, "cache listener could not connect; reads go to Postgres");
                 return None;
             }
             Err(_) => {
-                tracing::warn!(channel = %self.channel, "cache listener connect timed out; reads go to Postgres");
+                tracing::warn!(channels = ?self.channels, "cache listener connect timed out; reads go to Postgres");
                 return None;
             }
         };
@@ -195,16 +217,16 @@ impl NotificationListener {
     ) -> Result<(), Ended> {
         let listened = tokio::select! {
             () = shutdown.cancelled() => return Err(Ended::Shutdown),
-            listened = tokio::time::timeout(self.probe_timeout, listener.listen(&self.channel)) => listened,
+            listened = tokio::time::timeout(self.probe_timeout, listener.listen_all(self.channels.iter().map(String::as_str))) => listened,
         };
         match listened {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => {
-                tracing::warn!(%error, channel = %self.channel, "cache listener could not subscribe; reads go to Postgres");
+                tracing::warn!(%error, channels = ?self.channels, "cache listener could not subscribe; reads go to Postgres");
                 Err(Ended::Failed)
             }
             Err(_) => {
-                tracing::warn!(channel = %self.channel, "cache listener subscription timed out; reads go to Postgres");
+                tracing::warn!(channels = ?self.channels, "cache listener subscription timed out; reads go to Postgres");
                 Err(Ended::Failed)
             }
         }
@@ -223,7 +245,7 @@ impl NotificationListener {
         &self,
         listener: &mut PgListener,
         shutdown: &CancellationToken,
-        notify: &impl Fn(&str),
+        notify: &impl Fn(&str, &str),
     ) -> Ended {
         let mut heartbeat =
             tokio::time::interval_at(Instant::now() + self.heartbeat, self.heartbeat);
@@ -240,13 +262,15 @@ impl NotificationListener {
                         return ended;
                     }
                 }
-                Some(Ok(Some(notification))) => notify(notification.payload()),
+                Some(Ok(Some(notification))) => {
+                    notify(notification.channel(), notification.payload());
+                }
                 Some(Ok(None)) => {
-                    tracing::warn!(channel = %self.channel, "cache listener connection lost; reads go to Postgres");
+                    tracing::warn!(channels = ?self.channels, "cache listener connection lost; reads go to Postgres");
                     return Ended::Disconnected;
                 }
                 Some(Err(error)) => {
-                    tracing::warn!(%error, channel = %self.channel, "cache listener failed; reads go to Postgres");
+                    tracing::warn!(%error, channels = ?self.channels, "cache listener failed; reads go to Postgres");
                     return Ended::Failed;
                 }
             }
@@ -270,11 +294,11 @@ impl NotificationListener {
         match probed {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(error)) => {
-                tracing::warn!(%error, channel = %self.channel, "cache listener heartbeat failed; reads go to Postgres");
+                tracing::warn!(%error, channels = ?self.channels, "cache listener heartbeat failed; reads go to Postgres");
                 Err(Ended::Failed)
             }
             Err(_) => {
-                tracing::warn!(channel = %self.channel, "cache listener heartbeat timed out; reads go to Postgres");
+                tracing::warn!(channels = ?self.channels, "cache listener heartbeat timed out; reads go to Postgres");
                 Err(Ended::Failed)
             }
         }
@@ -309,11 +333,11 @@ impl NotificationListener {
                 None
             }
             Ok(Err(error)) => {
-                tracing::warn!(%error, channel = %self.channel, "failed cache listener not yet released");
+                tracing::warn!(%error, channels = ?self.channels, "failed cache listener not yet released");
                 Some(listener)
             }
             Err(_) => {
-                tracing::warn!(channel = %self.channel, "failed cache listener release timed out");
+                tracing::warn!(channels = ?self.channels, "failed cache listener release timed out");
                 Some(listener)
             }
         }

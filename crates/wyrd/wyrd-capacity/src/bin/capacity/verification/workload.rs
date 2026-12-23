@@ -306,8 +306,12 @@ impl Conversations {
                 "id": CALL_ID,
                 "type": "function",
                 "function": {
-                    "name": "code_run",
-                    "arguments": json!({ "source": program(AGENTS[agent]) }).to_string(),
+                    "name": "wyrd_tool",
+                    "arguments": json!({
+                        "tool": "code.run",
+                        "arguments": { "source": program(AGENTS[agent]) },
+                    })
+                    .to_string(),
                 },
             });
             return Some(completion(
@@ -331,7 +335,7 @@ impl Conversations {
         let verdict = json!({
             "outcome": outcome,
             "reason": "the Agent's program read this arrival's context",
-            "citations": [{ "slot": "context", "locator": { "json_pointer": "/sequence" } }],
+            "citations": [{ "slot": "context", "locator": { "json_pointer": "/sequence" }, "quote": null }],
             "data": expected,
         });
         Some(completion(

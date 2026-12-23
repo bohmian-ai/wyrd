@@ -4,40 +4,52 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { contrastFailures, loadPalette, paletteErrors, renderTargets } from './gen-theme.mjs';
 
-// The semantic roles retain the current design, with the color values approved 2026-09-26.
+// Expected console colors from the approved light and dark studies.
 const ROLES = {
-  '--bg': ['#f5f6f8', '#0b0c12'],
-  '--surface': ['#ffffff', '#12141c'],
-  '--surface-2': ['#eef0f4', '#1a1d28'],
-  '--surface-hover': ['#e9ecf2', '#1f2230'],
-  '--text': ['#101014', '#e6e4da'],
-  '--muted': ['#62626d', '#8f92a5'],
-  '--border': ['#d9dde5', '#252838'],
-  '--border-soft': ['#e8ebf0', '#1c1f2c'],
-  '--declare': ['#4d5ef0', '#7a8cff'],
-  '--declare-soft': ['#eceefe', '#1a2040'],
-  '--declare-ink': ['#ffffff', '#0b0c12'],
-  '--observe': ['#c5f23b', '#c5f23b'],
-  '--observe-soft': ['#f3fce0', '#394523'],
-  '--evidence': ['#c5f23b', '#c5f23b'],
-  '--evidence-ink': ['#0b0c12', '#0b0c12'],
-  '--ok': ['#3dbe5a', '#3dbe5a'],
-  '--warn': ['#f0a13c', '#f0a13c'],
-  '--danger': ['#e2484d', '#e2484d'],
-  '--danger-soft': ['#fbe9ea', '#2b1a22'],
-  '--code-bg': ['#12141c', '#12141c'],
-  '--code-text': ['#e6e4da', '#e6e4da'],
-  '--code-muted': ['#8f92a5', '#8f92a5'],
-  '--code-keyword': ['#7a8cff', '#7a8cff'],
-  '--code-string': ['#c5f23b', '#c5f23b'],
-  '--code-number': ['#f0a13c', '#f0a13c'],
-  // Observe canvas roles, approved with specification revision 19 (2026-11-02).
-  '--nav-surface': ['#eef0f4', '#0e1017'],
-  '--selected-border': ['#4d5ef0', '#3a4170'],
-  '--level-info': ['#4d5ef0', '#3a4170'],
-  '--series-3': ['#7a8cff', '#4d5ef0'],
-  '--series-4': ['#4d5ef0', '#a9b4ff'],
-  '--series-5': ['#8fae2a', '#8fae2a']
+  '--bg': ['#fffcf8', '#1c1820'],
+  '--surface': ['#ffffff', '#251f29'],
+  '--surface-2': ['#f7f1ed', '#251f29'],
+  '--surface-hover': ['#f1e6ef', '#342838'],
+  '--text': ['#131014', '#faf5f6'],
+  '--muted': ['#6b6169', '#bab0be'],
+  '--border': ['#e4dcd8', '#423947'],
+  '--border-soft': ['#efe7e2', '#39323e'],
+  '--declare': ['#642d66', '#e1affb'],
+  '--declare-fill': ['#c5e557', '#c5e557'],
+  '--declare-soft': ['#f1e6ef', '#3b2941'],
+  '--declare-ink': ['#131014', '#131014'],
+  '--observe': ['#c5e557', '#c5e557'],
+  '--observe-soft': ['#e5f3ae', '#485329'],
+  '--observe-text': ['#486000', '#c5e557'],
+  '--evidence': ['#c5e557', '#c5e557'],
+  '--evidence-ink': ['#131014', '#131014'],
+  '--ok': ['#14603c', '#a9dfb6'],
+  '--warn': ['#94500d', '#ffc07d'],
+  '--danger': ['#a32630', '#ff968d'],
+  '--danger-soft': ['#ffefeb', '#392528'],
+  '--ok-soft': ['#e7f6e9', '#20372b'],
+  '--warn-soft': ['#fff1de', '#392d22'],
+  '--ok-text': ['#14603c', '#a9dfb6'],
+  '--warn-text': ['#94500d', '#ffc07d'],
+  '--danger-text': ['#a32630', '#ff968d'],
+  '--code-bg': ['#f7f1ed', '#151219'],
+  '--code-text': ['#131014', '#faf5f6'],
+  '--code-muted': ['#6b6169', '#bab0be'],
+  '--code-keyword': ['#642d66', '#e1affb'],
+  '--code-string': ['#14603c', '#a9dfb6'],
+  '--code-number': ['#94500d', '#ffc07d'],
+  '--code-hit': ['#f1e6ef', '#3b2941'],
+  '--sev-critical': ['#a32630', '#ff968d'],
+  '--sev-high': ['#9c440b', '#ffa66a'],
+  '--sev-medium': ['#805600', '#ffd078'],
+  '--sev-low': ['#6b6169', '#bab0be'],
+  '--nav-surface': ['#faf4ea', '#151219'],
+  '--selected-border': ['#642d66', '#e1affb'],
+  '--level-info': ['#926596', '#b98cca'],
+  '--series-3': ['#926596', '#b98cca'],
+  '--series-4': ['#642d66', '#e1affb'],
+  '--series-5': ['#61751c', '#c5e557'],
+  '--r': ['2px', '2px']
 };
 
 // The README Wyrd mark geometry (REQ-002). Renderings may recolor, never redraw.
@@ -55,7 +67,7 @@ function block(css, selector) {
   return Object.fromEntries([...body.matchAll(/(--[a-z0-9-]+): ([^;]+);/g)].map((m) => [m[1], m[2]]));
 }
 
-test('both application projections carry every approved role value in both modes', () => {
+test('all application projections carry every approved role value in both modes', () => {
   const workbench = byName('brand/theme.css');
   const docs = byName('docs/src/styles/wyrd-tokens.css');
   const blocks = {
@@ -69,14 +81,12 @@ test('both application projections carry every approved role value in both modes
 });
 
 test('each mode block draws native scrollbars and controls in its own scheme', () => {
-  for (const path of ['brand/theme.css', 'packages/ui/src/lib/theme.css']) {
-    for (const mode of ['light', 'dark']) {
-      const css = byName(path);
-      const start = css.indexOf(`[data-mode="${mode}"] {`);
-      const body = css.slice(start, css.indexOf('}', start));
-      assert.match(body, new RegExp(`color-scheme: ${mode};`), `${path} ${mode}`);
-      assert.match(body, /scrollbar-color: var\(--muted\) transparent;/, `${path} ${mode}`);
-    }
+  for (const mode of ['light', 'dark']) {
+    const css = byName('brand/theme.css');
+    const start = css.indexOf(`[data-mode="${mode}"] {`);
+    const body = css.slice(start, css.indexOf('}', start));
+    assert.match(body, new RegExp(`color-scheme: ${mode};`), `brand/theme.css ${mode}`);
+    assert.match(body, /scrollbar-color: var\(--muted\) transparent;/, `brand/theme.css ${mode}`);
   }
 });
 
@@ -85,12 +95,21 @@ test('projections emit no retired hard-shadow, arcade, or superseded font contra
     assert.doesNotMatch(content, /box-shadow|--shadow/, `${path} emits a shadow`);
     assert.doesNotMatch(
       content,
-      /Archivo|Space Grotesk|JetBrains|Fraunces|VT323|Press Start|--font-(display|serif|pixel)/,
+      /Archivo|Space Grotesk|Familjen Grotesk|Fragment Mono|Fraunces|VT323|Press Start|--font-(display|serif|pixel)/,
       `${path} emits a superseded font`
     );
   }
-  assert.match(byName('brand/theme.css'), /--font-sans: "Familjen Grotesk"/);
-  assert.match(byName('brand/theme.css'), /--font-mono: "Fragment Mono"/);
+  assert.doesNotMatch(byName('brand/theme.css'), /DM Sans|JetBrains Mono/);
+  assert.match(byName('brand/theme.css'), /--font-sans: "Inter"/);
+  assert.match(byName('brand/theme.css'), /--font-mono: "IBM Plex Mono"/);
+  assert.doesNotMatch(byName('docs/src/styles/wyrd-tokens.css'), /--font-(sans|mono|wordmark):/);
+  assert.match(byName('brand/theme.css'), /--font-wordmark: "Caprasimo"/);
+});
+
+test('the workbench projection themes bare :root as light and the host .dark class as dark', () => {
+  const workbench = byName('brand/theme.css');
+  assert.equal(block(workbench, ':root,\n[data-mode="light"]')['--bg'], ROLES['--bg'][0]);
+  assert.equal(block(workbench, '.dark,\n[data-mode="dark"]')['--bg'], ROLES['--bg'][1]);
 });
 
 test('every Wyrd mark rendering keeps the exact README geometry', () => {
@@ -100,6 +119,7 @@ test('every Wyrd mark rendering keeps the exact README geometry', () => {
     const drawn = [...content.matchAll(/ d="([^"]+)"/g)].map((m) => m[1]);
     assert.deepEqual(drawn, MARK_PATHS, `${path} geometry`);
     assert.match(content, /viewBox="0 0 100 100"/, `${path} viewBox`);
+    assert.match(content, new RegExp(ROLES['--declare'][path.endsWith('/logo.svg') ? 1 : 0]), 'plum wings');
     assert.match(content, new RegExp(ROLES["--evidence"][0]), `${path} spine is retained-evidence lime`);
   }
 });
@@ -120,17 +140,4 @@ test('a used pair below its contrast floor fails in the mode that breaks it', ()
   const failures = contrastFailures(faded);
   assert.ok(failures.length > 0);
   assert.ok(failures.every((f) => f.includes('--muted') && f.includes('[dark]')), failures.join('\n'));
-});
-
-test('component contracts list exactly the built components and the placeable catalog', async () => {
-  const { readFileSync } = await import('node:fs');
-  const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
-  const { components } = JSON.parse(read('./components.json'));
-  const exported = [...read('../packages/ui/src/lib/index.ts').matchAll(/export \{ default as (\w+)/g)].map((m) => m[1]);
-  const chrome = Object.keys(components).filter((name) => !exported.includes(name));
-  assert.deepEqual(exported.filter((name) => !components[name]), [], 'every wyrd-ai-ui component has a contract');
-  for (const name of chrome) assert.equal(components[name].catalog, false, `${name} is chrome, never placeable`);
-  const placeable = Object.keys(components).filter((name) => components[name].catalog).sort();
-  const catalog = Object.keys(JSON.parse(read('../packages/ui/src/lib/catalog.json')).components).sort();
-  assert.deepEqual(placeable, catalog, 'catalog: true matches catalog.json');
 });

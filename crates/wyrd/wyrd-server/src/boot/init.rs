@@ -14,7 +14,7 @@ use secrecy::{ExposeSecret, SecretString};
 use std::io::{Error as IoError, Result as IoResult, Write};
 use uuid::Uuid;
 use wyrd_auth::platform_credentials::{PlatformCredential, PlatformCredentialError};
-use wyrd_runtime::{Permission, PermissionSet};
+use wyrd_server_platform::platform_administrator_grant;
 use wyrd_spec::auth::PrincipalKindTag;
 use wyrd_sql::queries::platform::credentials::insert_platform_credential_tx;
 use wyrd_sql::queries::platform::principal_grants::set_platform_grant_tx;
@@ -45,36 +45,6 @@ pub enum InitError {
     /// The credential could not be disclosed to the operator.
     #[error("initial credential could not be disclosed: {0}")]
     Disclose(#[from] IoError),
-}
-
-/// The fixed authority every platform administrator holds.
-///
-/// One set, not one per administrator: platform authority is not editable, so
-/// the root established at initialization and a human registered against the
-/// OIDC connection later hold exactly this and are distinguishable only by how
-/// they authenticate.
-///
-/// Narrow on purpose: the platform plane manages tenant lifecycle, recovers
-/// tenant administration, and configures who may sign in to administer the
-/// platform. It grants no access to any tenant's resources, so this set names
-/// the tenant directory and the platform's own identity, and nothing inside a
-/// tenant.
-///
-/// Platform identity is here because the root is the only identity a fresh
-/// deployment has: without it, nobody could ever configure the OIDC connection
-/// or register the first human administrator, and federated login would be
-/// unreachable by construction.
-pub(crate) fn platform_administrator_grant() -> PermissionSet {
-    let mut grant = PermissionSet::new();
-    grant.insert(Permission::tenant_create());
-    grant.insert(Permission::tenant_read());
-    grant.insert(Permission::tenant_suspend());
-    grant.insert(Permission::tenant_recover_admin());
-    grant.insert(Permission::platform_identity_read());
-    grant.insert(Permission::platform_identity_write());
-    grant.insert(Permission::platform_credential_read());
-    grant.insert(Permission::platform_credential_write());
-    grant
 }
 
 /// Establish the deployment's administrative root, disclosing its credential.
@@ -272,6 +242,7 @@ mod tests {
             Permission::tenant_recover_admin(),
             Permission::platform_identity_read(),
             Permission::platform_identity_write(),
+            Permission::platform_telemetry_read(),
         ] {
             assert!(grant.contains(&required), "{required:?} is granted");
         }

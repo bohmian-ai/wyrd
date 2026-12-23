@@ -39,6 +39,8 @@ async fn typed_query_error(
         params: Vec::new(),
         sql: sql.to_owned(),
         deadline_ms: None,
+        profile: false,
+        row_limit: None,
     };
     match Bifrost::query_only(&client).query(&request).await {
         Err(error) => Ok(WyrdError::from(error)),

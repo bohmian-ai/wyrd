@@ -27,6 +27,15 @@ const TENANT_ISOLATION_EXPR: &str = "(data_tenant_id = wyrd.current_tenant())";
 const OPERATOR_ACCESS_POLICY: &str = "operator_access";
 /// The deparsed `USING` and `WITH CHECK` expression that policy must carry.
 const OPERATOR_ACCESS_EXPR: &str = "wyrd.operator_session()";
+/// The same check as [`OPERATOR_ACCESS_EXPR`], evaluated once per statement.
+///
+/// A table that is not tenant-isolated may carry it as its `USING`, so the
+/// planner sees an InitPlan rather than an opaque equality it estimates at
+/// 0.5% of rows, and an ordered directory page walks its index instead of
+/// sorting the table. A tenant-isolated table may not: under a login shared
+/// with the platform pool its tenant reads OR the two policies, and this form
+/// would raise their estimate to half the table.
+const OPERATOR_ACCESS_ONCE_EXPR: &str = "( SELECT wyrd.operator_session() AS operator_session)";
 
 /// Whether an owned schema's tenant-keyed tables are tenant-visible.
 ///
@@ -145,7 +154,8 @@ impl OperatorPool {
     /// Each table, the SQLx ledger included, must enable and force row-level
     /// security and carry the permissive, all-command `operator_access` policy
     /// for exactly its owner, whose `USING` and `WITH CHECK` are both
-    /// [`OPERATOR_ACCESS_EXPR`]. Under [`RowScope::Tenant`], a table carrying
+    /// [`OPERATOR_ACCESS_EXPR`], except that a table without the tenant
+    /// policy may carry [`OPERATOR_ACCESS_ONCE_EXPR`] as its `USING`. Under [`RowScope::Tenant`], a table carrying
     /// `data_tenant_id` must also carry the permissive, all-command
     /// `tenant_isolation` policy for `PUBLIC` whose expressions are both
     /// exactly [`TENANT_ISOLATION_EXPR`]. No other permissive policy may exist,
@@ -179,7 +189,8 @@ impl OperatorPool {
                  AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = t.oid \
                    AND p.polname = $5 AND p.polpermissive AND p.polcmd = '*' \
                    AND p.polroles = ARRAY[t.relowner] \
-                   AND pg_get_expr(p.polqual, p.polrelid) = $6 \
+                   AND (pg_get_expr(p.polqual, p.polrelid) = $6 \
+                     OR (NOT t.tenant_keyed AND pg_get_expr(p.polqual, p.polrelid) = $7)) \
                    AND pg_get_expr(p.polwithcheck, p.polrelid) = $6) \
                  AND (NOT t.tenant_keyed OR EXISTS (SELECT 1 FROM pg_policy p \
                    WHERE p.polrelid = t.oid \
@@ -198,6 +209,7 @@ impl OperatorPool {
         .bind(TENANT_ISOLATION_EXPR)
         .bind(OPERATOR_ACCESS_POLICY)
         .bind(OPERATOR_ACCESS_EXPR)
+        .bind(OPERATOR_ACCESS_ONCE_EXPR)
         .fetch_optional(&mut *tx)
         .await
         .map_err(SqlError::Connect)?;

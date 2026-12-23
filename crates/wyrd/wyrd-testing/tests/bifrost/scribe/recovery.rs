@@ -1,96 +1,23 @@
 //! Staged recovery: restored runs publish once as one final object.
 
-use std::sync::Arc;
-
-use arrow::array::{ArrayRef, AsArray as _, Int64Array, RecordBatch, StringArray};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field};
 use bifrost_oracle::catalog::{CreateTableRequest, TableRef};
 use bifrost_oracle::namespaces::BifrostNamespace;
 use uuid::Uuid;
 use wyrd_testing::WyrdTestServer;
+pub(super) use wyrd_testing::bifrost::scribe_helpers::{read_documents, variant_batch};
 
 use super::support::{
     append_batch, await_persistence_drained, published_object_count, published_rows, tenant_client,
     unique_table,
 };
 
-/// Builds one ingest batch of `value` ids and their Variant `v` documents.
-///
-/// # Panics
-///
-/// Panics when a document is not JSON or the batch cannot be assembled.
-pub(super) fn variant_batch(rows: &[(i64, &str)]) -> RecordBatch {
-    let json: ArrayRef = Arc::new(StringArray::from(
-        rows.iter().map(|(_, json)| *json).collect::<Vec<_>>(),
-    ));
-    let variant: ArrayRef = parquet_variant_compute::json_to_variant(&json)
-        .expect("documents are JSON")
-        .into();
-    let variant = arrow::compute::cast(&variant, &wyrd_types::variant::variant_storage_type())
-        .expect("Variant storage casts to the registered shape");
-    RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("value", DataType::Int64, false),
-            wyrd_types::variant::variant_field("v", true),
-        ])),
-        vec![
-            Arc::new(Int64Array::from(
-                rows.iter().map(|(value, _)| *value).collect::<Vec<_>>(),
-            )),
-            variant,
-        ],
-    )
-    .expect("variant ingest batch")
-}
-
-/// Reads every `(value, to_json(v))` pair of `table` through the public query route.
-///
-/// # Panics
-///
-/// Panics when the query fails or does not settle successfully.
-pub(super) async fn read_documents(
-    client: &wyrd_client::WyrdClient,
-    table: &str,
-) -> Vec<(i64, String)> {
-    let sql = format!("SELECT value, to_json(v) AS v FROM {table} ORDER BY value");
-    let mut stream = wyrd_client::Bifrost::query_only(client)
-        .query(&wyrd_spec::vala::api::BifrostQueryRequest {
-            sql: sql.clone(),
-            deadline_ms: Some(120_000),
-            params: Vec::new(),
-        })
-        .await
-        .unwrap_or_else(|error| panic!("public query `{sql}` starts: {error}"));
-    let mut rows = Vec::new();
-    while let Some(batch) = stream
-        .next_batch()
-        .await
-        .unwrap_or_else(|error| panic!("public query `{sql}` streams: {error}"))
-    {
-        let values = batch
-            .column(0)
-            .as_primitive::<arrow::datatypes::Int64Type>();
-        let documents =
-            arrow::compute::cast(batch.column(1), &DataType::Utf8).expect("to_json renders text");
-        let documents = documents.as_string::<i32>();
-        rows.extend(
-            (0..batch.num_rows()).map(|row| (values.value(row), documents.value(row).to_owned())),
-        );
-    }
-    assert_eq!(
-        stream.terminal().map(|terminal| terminal.outcome),
-        Some(wyrd_spec::vala::api::QueryTerminalOutcome::Success),
-        "an authority read of `{sql}` must see every source"
-    );
-    rows
-}
-
 /// Lists the `.wal` segment files under `root`.
 ///
 /// # Panics
 ///
 /// Panics when the WAL tree cannot be read.
-fn wal_segments(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+pub(super) fn wal_segments(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut segments = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -115,7 +42,7 @@ fn wal_segments(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// # Panics
 ///
 /// Panics when any segment remains after the case deadline.
-async fn await_wal_retired(acknowledged: &[std::path::PathBuf]) {
+pub(super) async fn await_wal_retired(acknowledged: &[std::path::PathBuf]) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let retained: Vec<_> = acknowledged.iter().filter(|path| path.exists()).collect();

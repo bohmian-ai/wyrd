@@ -65,7 +65,7 @@ pub struct ServerInstaller {
 pub struct InstalledServer {
     /// Release version.
     pub version: Version,
-    /// Extracted bundle directory holding `wyrd-server` and `ui/`.
+    /// Extracted bundle directory holding `wyrd-server`.
     pub dir: PathBuf,
 }
 
@@ -465,75 +465,80 @@ fn extract(bundle: &Path, dest: &Path) -> Result<(), WyrdCliError> {
     })
 }
 
-/// Modules the pinned adapter-node build generates at the top of `ui/build`:
-/// the listener entry, the handler it serves, and the env and shim support
-/// both import.
-const UI_MODULES: [&str; 4] = [
-    "ui/build/index.js",
-    "ui/build/handler.js",
-    "ui/build/env.js",
-    "ui/build/shims.js",
-];
+/// Maximum time [`check_payload`] waits for `wyrd-server check-spa`.
+const CHECK_SPA_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The one rule deciding whether an extracted version directory is a
 /// runnable installation, applied to fresh extractions, cached versions
 /// before activation, and the active installation.
 ///
-/// `scripts/build.sh bundle` stages the `wyrd-server` binary and the
-/// adapter-node production UI: a module `ui/package.json`, the non-empty
-/// generated [`UI_MODULES`], at least one generated server chunk under
-/// `ui/build/server`, the client manifest `ui/build/client/_app/version.json`,
-/// and an installed `ui/node_modules/<name>/package.json` for every declared
-/// production dependency. These static layout checks reject empty markers
-/// and partial payloads; loading the JavaScript stays with the launch-time
-/// Node and the build's own smoke import.
+/// `scripts/build.sh bundle` stages the single `wyrd-server` binary with its
+/// compiled Vite SPA embedded. This check verifies the executable exists, is
+/// non-empty, and passes `wyrd-server check-spa` in-process within a bounded
+/// timeout without starting product services or opening any network listener.
 ///
 /// # Errors
-/// Returns a description of the first missing, empty, or malformed part.
+/// Returns a description of the first missing, empty, timed-out, or failing
+/// check.
 fn check_payload(dir: &Path) -> Result<(), String> {
-    let required = |file: &str| {
-        if std::fs::metadata(dir.join(file)).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
-            Ok(())
-        } else {
-            Err(format!("{file} is missing or empty"))
+    let binary = dir.join("wyrd-server");
+    let meta = std::fs::metadata(&binary)
+        .map_err(|_| "wyrd-server is missing or unreadable".to_owned())?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("wyrd-server is missing or empty".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err("wyrd-server is not executable".to_owned());
+        }
+    }
+
+    let mut child = std::process::Command::new(&binary)
+        .arg("check-spa")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to execute wyrd-server check-spa: {err}"))?;
+
+    let deadline = std::time::Instant::now() + CHECK_SPA_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "wyrd-server check-spa timed out after {}s",
+                        CHECK_SPA_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed waiting on wyrd-server check-spa: {err}"));
+            }
         }
     };
-    required("wyrd-server")?;
-    UI_MODULES.into_iter().try_for_each(required)?;
-    required("ui/build/client/_app/version.json")?;
-    if !contains_file(&dir.join("ui/build/server")) {
-        return Err("ui/build/server has no generated server chunks".to_owned());
-    }
-    let package = std::fs::read(dir.join("ui/package.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .ok_or_else(|| "ui/package.json is missing or not JSON".to_owned())?;
-    if package.get("type").and_then(serde_json::Value::as_str) != Some("module") {
-        return Err("ui/package.json does not declare an ES module package".to_owned());
-    }
-    let dependencies = package
-        .get("dependencies")
-        .and_then(serde_json::Value::as_object)
-        .into_iter()
-        .flat_map(serde_json::Map::keys);
-    for name in dependencies {
-        let installed = format!("ui/node_modules/{name}/package.json");
-        if !dir.join(&installed).is_file() {
-            return Err(format!("production dependency {name} is not installed"));
-        }
-    }
-    Ok(())
-}
 
-/// Whether `dir` holds a regular file at any depth; unreadable entries
-/// count as absent.
-fn contains_file(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            let path = entry.path();
-            path.is_file() || (path.is_dir() && contains_file(&path))
-        })
-    })
+    if status.success() {
+        return Ok(());
+    }
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+    }
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err(format!("wyrd-server check-spa exited with {status}"))
+    } else {
+        Err(format!("wyrd-server check-spa failed ({status}): {detail}"))
+    }
 }
 
 /// A [`WyrdCliError::ServerReleaseUnavailable`] carrying `detail`.

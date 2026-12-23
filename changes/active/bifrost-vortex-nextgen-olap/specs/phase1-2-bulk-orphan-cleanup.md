@@ -91,6 +91,14 @@ publication owner (`olap_catalog::publish_snapshot` /
 its deadline. Other publication callers keep their existing behavior. Use the
 existing catalog transaction and keep the upload outside it.
 
+> **Approved publication-only decision (2026-12-20):** Maintainer approved
+> importing `crates/vala/vala-sql/migrations/20261029000000_bifrost_snapshot_publication.sql`
+> (Git blob `5a45bcca620575043a02c4ddbce99be3f69b94a3`) unchanged from
+> `4eb345e781d51cf0c6b5f3f1aa1940d62846309e`, covering
+> `vala.bifrost_lock_table_snapshot_publication` and
+> `vala.bifrost_publish_table_snapshot`. The broader bulk orphan cleanup
+> proposal remains `draft` and automatic bulk orphan cleanup remains disabled.
+
 ## Maintenance and crash recovery
 
 **OC-4 — Extend the existing bounded maintenance owner, with exact identities.**

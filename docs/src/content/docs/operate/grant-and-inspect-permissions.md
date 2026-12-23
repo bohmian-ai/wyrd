@@ -25,7 +25,7 @@ wyrd principal list --kind service
 wyrd principal access show --principal <principal-id>
 ```
 
-`show` prints one `grant` line per binding, with its binding ID, `role:scope`, and source (`direct`, `provider`, or `group:<name>`), then the combined permissions. A Service account holds the grants it was created with; [Deploy a Service from CI](/operate/deploy-a-service-from-ci/) creates one with `editor:all` and one with `workload:all`. A tenant administrator holds `admin:all`.
+`show` prints one `grant` line per binding, with its binding ID, `role:scope`, and source (`direct`, `provider`, or `group:<name>`), then the combined permissions. It shows 50 grants at a time; when more remain it ends with a `next_cursor:` line, and `--after <cursor>` shows the next 50. The combined permissions are always complete. A Service account holds the grants it was created with; [Deploy a Service from CI](/operate/deploy-a-service-from-ci/) creates one with `editor:all` and one with `workload:all`. A tenant administrator holds `admin:all`.
 
 ## 2. Bind or remove a role
 

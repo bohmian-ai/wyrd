@@ -8,10 +8,9 @@
 #![warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 
 pub mod scribe;
-
 use bifrost_storage::{
     catalog, contracts, limits, maintenance, namespaces, parquet, profile, resources, scan_sizing,
-    schema, stream_identity, tables, vortex,
+    schema, stream_identity, tables, usage, vortex,
 };
 
 /// Exact-partition fixtures shared by unit, integration, and harness tests.

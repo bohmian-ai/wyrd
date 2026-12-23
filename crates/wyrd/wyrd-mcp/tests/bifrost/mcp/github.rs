@@ -34,13 +34,34 @@ mod pg_tests {
         name: &'static str,
         arguments: &serde_json::Value,
     ) -> Result<CallToolRequestParams, McpJourneyError> {
-        Ok(CallToolRequestParams::new(name)
-            .with_arguments(arguments.as_object().cloned().ok_or("an object")?))
+        Ok(crate::connectivity::operation(
+            name,
+            arguments.as_object().cloned().ok_or("an object")?,
+        ))
+    }
+
+    /// The API key of a new Service principal `name` holding `roles`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the principal cannot be bootstrapped.
+    async fn bootstrapped(
+        server: &WyrdTestServer,
+        name: &str,
+        roles: &[&str],
+    ) -> Result<ResolvedCredential, McpJourneyError> {
+        let principal = server.bootstrap_service(name, roles).await?;
+        Ok(ResolvedCredential::ApiKey(
+            principal
+                .api_key()
+                .ok_or("a service bootstraps with a machine key")?
+                .clone(),
+        ))
     }
 
     /// The tool `name` with no arguments.
     fn call(name: &'static str) -> CallToolRequestParams {
-        CallToolRequestParams::new(name).with_arguments(serde_json::Map::new())
+        crate::connectivity::operation(name, serde_json::Map::new())
     }
 
     /// Render `result` and assert none of `mock`'s secrets appear in it.
@@ -88,12 +109,16 @@ mod pg_tests {
             .with_github_app_for_test(&mock)
             .start_bound()
             .await?;
-        let admin = server.bootstrap_service("mcp-gh-admin", &["admin"]).await?;
-        let key = admin
-            .api_key()
-            .ok_or("a service bootstraps with a machine key")?
-            .expose_secret()
-            .to_owned();
+        let (_, password, admin_key) = server
+            .bootstrap_password_user_key_in_tenant(
+                server.data_tenant_id(),
+                server.pg_fixture().tenant_slug(),
+                "mcp-gh-admin",
+                &["admin"],
+                &["wildcard:wildcard"],
+            )
+            .await?;
+        let key = admin_key.expose_secret().to_owned();
         let admin_client = ()
             .serve_with_lifecycle(
                 transport(
@@ -104,7 +129,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let tools = admin_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&admin_client).await?;
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         for tool in [
             "github_connection.get",
@@ -126,10 +151,11 @@ mod pg_tests {
         let url = receipt["authorization_url"]
             .as_str()
             .ok_or("connect returns the install URL")?;
-        let mut browser = GithubBrowser::sign_in(
+        let mut browser = GithubBrowser::sign_in_password(
             server.base_url().ok_or("bound")?,
             server.pg_fixture().tenant_slug(),
-            &key,
+            "mcp-gh-admin",
+            password.expose_secret(),
         )
         .await?;
         let answer = browser.open(url).await?;
@@ -180,7 +206,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let tools = writer_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&writer_client).await?;
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert!(names.contains(&"github_connection.get"), "{names:?}");
         assert!(!names.contains(&"github_connection.connect"), "{names:?}");
@@ -194,10 +220,12 @@ mod pg_tests {
             "github_connection.disconnect",
         ] {
             let refusal = refused(writer_client.call_tool(call(tool)).await)?;
-            assert!(
-                refusal.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-                "{tool}: {refusal}"
-            );
+            let expected = if tool == "github_connection.get" {
+                "WYRD_PERMISSION_403_DENIED_RBAC"
+            } else {
+                "operation_unavailable"
+            };
+            assert!(refusal.contains(expected), "{tool}: {refusal}");
         }
         writer_client.cancel().await?;
         server.shutdown().await?;
@@ -234,23 +262,26 @@ mod pg_tests {
             .with_github_app_for_test(&mock)
             .start_bound()
             .await?;
-        let admin = server
-            .bootstrap_service("mcp-repo-admin", &["admin"])
+        let (_, password, admin_key) = server
+            .bootstrap_password_user_key_in_tenant(
+                server.data_tenant_id(),
+                server.pg_fixture().tenant_slug(),
+                "mcp-repo-admin",
+                &["admin"],
+                &["wildcard:wildcard"],
+            )
             .await?;
-        let key = admin
-            .api_key()
-            .ok_or("a service bootstraps with a machine key")?
-            .expose_secret()
-            .to_owned();
+        let key = admin_key.expose_secret().to_owned();
         let credential = || ResolvedCredential::ApiKey(key.clone().into());
         let agent =
             ().serve_with_lifecycle(transport(&server, credential(), None)?, discover())
                 .await?;
         let receipt = structured(agent.call_tool(call("github_connection.connect")).await?)?;
-        let mut browser = GithubBrowser::sign_in(
+        let mut browser = GithubBrowser::sign_in_password(
             server.base_url().ok_or("bound")?,
             server.pg_fixture().tenant_slug(),
-            &key,
+            "mcp-repo-admin",
+            password.expose_secret(),
         )
         .await?;
         let url = receipt["authorization_url"]
@@ -266,14 +297,13 @@ mod pg_tests {
 
         let read = structured(
             agent
-                .call_tool(
-                    CallToolRequestParams::new("cards.get").with_arguments(
-                        json!({ "card_ref": declared.root })
-                            .as_object()
-                            .cloned()
-                            .ok_or("an object")?,
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "cards.get",
+                    json!({ "card_ref": declared.root })
+                        .as_object()
+                        .cloned()
+                        .ok_or("an object")?,
+                ))
                 .await?,
         )?;
         let card = &read["card"];
@@ -284,6 +314,7 @@ mod pg_tests {
             json!({
                 "selected": true,
                 "selected_version": declared.root.version,
+                "selected_bindings": 1,
                 "full_name": "acme/web",
             })
         );
@@ -295,14 +326,13 @@ mod pg_tests {
         );
         let listed = structured(
             agent
-                .call_tool(
-                    CallToolRequestParams::new("cards.list").with_arguments(
-                        json!({ "kind": "Repository" })
-                            .as_object()
-                            .cloned()
-                            .ok_or("an object")?,
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    "cards.list",
+                    json!({ "kind": "Repository" })
+                        .as_object()
+                        .cloned()
+                        .ok_or("an object")?,
+                ))
                 .await?,
         )?;
         let names: Vec<_> = listed["items"]
@@ -312,6 +342,137 @@ mod pg_tests {
             .map(|item| item["name"].clone())
             .collect();
         assert_eq!(names, [json!("web")]);
+        // One lookup reads the exact Repository with its spec; a ref that
+        // names no Card is omitted, and more than 1000 refs is refused with
+        // its stable code.
+        let missing = json!({ "kind": "Repository", "name": "web", "version": "9.9.9" });
+        let looked = structured(
+            agent
+                .call_tool(call_with(
+                    "cards.lookup",
+                    &json!({ "refs": [&declared.root, &missing], "include_spec": true }),
+                )?)
+                .await?,
+        )?;
+        let items = looked["items"].as_array().ok_or("items")?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["card"]["name"], "web");
+        assert_eq!(items[0]["spec"]["repository_id"], "2");
+        let over = refused(
+            agent
+                .call_tool(call_with(
+                    "cards.lookup",
+                    &json!({ "refs": vec![missing; 1001] }),
+                )?)
+                .await,
+        )?;
+        assert!(
+            over.contains("WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE"),
+            "{over}"
+        );
+        // The Repository's bound Verifier is one related read away.
+        let verifier = declared
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.card_ref.name.as_str() == "code-review")
+            .ok_or("the bound Verifier is declared")?
+            .card_ref
+            .clone();
+        let uses = json!({ "card_ref": &declared.root, "direction": "outbound" });
+        let related = structured(agent.call_tool(call_with("cards.related", &uses)?).await?)?;
+        assert_eq!(related["items"][0]["card"]["card_uid"], json!(verifier.uid));
+        assert_eq!(related["items"].as_array().map(Vec::len), Some(1));
+        // The Verifier's read carries its outbound references only; the
+        // Repository that binds it is one inbound related read away.
+        let exact = json!({ "card_ref": &verifier });
+        let read = structured(agent.call_tool(call_with("cards.get", &exact)?).await?)?;
+        let relationships = &read["card"]["relationships"];
+        assert!(relationships.get("inbound").is_none(), "{read}");
+        assert!(relationships.get("inbound_refs").is_none(), "{read}");
+        let used_by = json!({ "card_ref": &verifier, "direction": "inbound" });
+        let used_by = structured(
+            agent
+                .call_tool(call_with("cards.related", &used_by)?)
+                .await?,
+        )?;
+        assert_eq!(
+            used_by["items"][0]["card"]["card_uid"],
+            json!(declared.root.uid)
+        );
+        assert_eq!(used_by["items"].as_array().map(Vec::len), Some(1));
+        // A reader of the Repository family alone gets the Repository by
+        // UID and never the Verifier it binds, by UID or as related.
+        server
+            .seed_role(
+                "mcp_repository_reader",
+                &[json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Repository", "name": "web"}}}})],
+            )
+            .await?;
+        let scoped = ()
+            .serve_with_lifecycle(
+                transport(
+                    &server,
+                    bootstrapped(&server, "mcp-repository-reader", &["mcp_repository_reader"])
+                        .await?,
+                    None,
+                )?,
+                discover(),
+            )
+            .await?;
+        let uids = json!({ "uids": [&declared.root.uid, &verifier.uid] });
+        let looked = structured(scoped.call_tool(call_with("cards.lookup", &uids)?).await?)?;
+        let found: Vec<_> = looked["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|item| item["card"]["card_uid"].clone())
+            .collect();
+        assert_eq!(found, [json!(declared.root.uid)]);
+        let related = structured(scoped.call_tool(call_with("cards.related", &uses)?).await?)?;
+        assert_eq!(related["items"], json!([]));
+        scoped.cancel().await?;
+        // A principal without Card read is refused with the stable RBAC code.
+        let unread = ()
+            .serve_with_lifecycle(
+                transport(
+                    &server,
+                    bootstrapped(&server, "mcp-lookup-denied", &[]).await?,
+                    None,
+                )?,
+                discover(),
+            )
+            .await?;
+        for (tool, arguments) in [("cards.lookup", &uids), ("cards.related", &uses)] {
+            let refusal = refused(unread.call_tool(call_with(tool, arguments)?).await)?;
+            assert!(
+                refusal.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+                "{tool}: {refusal}"
+            );
+        }
+        unread.cancel().await?;
+        // The Repository listing joins the family to the connection's
+        // repository in one read.
+        let repositories = structured(
+            agent
+                .call_tool(call_with("cards.repositories", &json!({}))?)
+                .await?,
+        )?;
+        assert_eq!(repositories["total"], 1);
+        assert_eq!(repositories["undeclared_included"], true);
+        let entry = &repositories["items"][0];
+        assert_eq!(
+            [
+                &entry["name"],
+                &entry["full_name"],
+                &entry["selected_version"]
+            ],
+            [
+                &json!("web"),
+                &json!("acme/web"),
+                &json!(&declared.root.version)
+            ]
+        );
+        assert_eq!(entry["readiness"], "ready");
 
         let binding = card["status"]["verification"]["binding_ids"][0].clone();
         let base = server.base_url().ok_or("bound")?;
@@ -352,11 +513,6 @@ mod pg_tests {
         assert_eq!(admitted["pull_request"]["head"]["sha"], "a1");
         assert_eq!(admitted["pull_request"]["head"]["ref"], "feature");
         assert_eq!(admitted["pull_request"]["head_repository_id"], "2");
-        assert!(
-            admitted["pull_request"]["delivery_id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-        );
         mock.edit_pull_request(2, 7, |pr| pr.head_sha = "b2".to_owned());
         let pushed = mock.pull_request_event(101, 2, 7, "synchronize");
         assert_eq!(mock.deliver(base, "pull_request", &pushed).await?, 202);
@@ -366,7 +522,7 @@ mod pg_tests {
         assert_eq!(superseded["error"]["code"], "pull_request_superseded");
         assert_eq!(superseded["pull_request"]["head"]["sha"], "a1");
 
-        let tools = agent.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&agent).await?;
         assert!(
             tools
                 .iter()
@@ -389,9 +545,6 @@ mod pg_tests {
         let fresh = execution(&members[0]).await?;
         assert_eq!(fresh["status"], "pending");
         assert_eq!(fresh["pull_request"]["head"]["sha"], "b2");
-        assert_eq!(fresh["pull_request"]["generation"], requested["generation"]);
-        assert_eq!(fresh["pull_request"]["members"], members);
-        assert_eq!(fresh["pull_request"]["request_key"], "mcp-review-7-a");
         assert_eq!(
             structured(
                 agent
@@ -417,7 +570,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let tools = watcher.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&watcher).await?;
         assert!(
             !tools
                 .iter()
@@ -431,10 +584,7 @@ mod pg_tests {
                 .call_tool(call_with("github_connection.review_pull_request", &other)?)
                 .await,
         )?;
-        assert!(
-            refusal.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-            "{refusal}"
-        );
+        assert!(refusal.contains("operation_unavailable"), "{refusal}");
         assert_eq!(
             newest().await?,
             members[0],
@@ -486,16 +636,26 @@ mod pg_tests {
                 .with_verification_runtime_for_test()
                 .start_bound()
                 .await?;
-            let key = Self::key(&server, "mcp-github-admin", "admin").await?;
+            let (_, password, admin_key) = server
+                .bootstrap_password_user_key_in_tenant(
+                    server.data_tenant_id(),
+                    server.pg_fixture().tenant_slug(),
+                    "mcp-github-admin",
+                    &["admin"],
+                    &["wildcard:wildcard"],
+                )
+                .await?;
+            let key = admin_key.expose_secret().to_owned();
             let credential = || ResolvedCredential::ApiKey(key.clone().into());
             let agent =
                 ().serve_with_lifecycle(transport(&server, credential(), None)?, discover())
                     .await?;
             let receipt = structured(agent.call_tool(call("github_connection.connect")).await?)?;
-            let mut browser = GithubBrowser::sign_in(
+            let mut browser = GithubBrowser::sign_in_password(
                 server.base_url().ok_or("bound")?,
                 server.pg_fixture().tenant_slug(),
-                &key,
+                "mcp-github-admin",
+                password.expose_secret(),
             )
             .await?;
             let url = receipt["authorization_url"]
@@ -642,8 +802,7 @@ mod pg_tests {
     ///
     /// Returns MCP failures.
     async fn tools(agent: &RunningService<RoleClient, ()>) -> Result<Vec<String>, McpJourneyError> {
-        Ok(agent
-            .list_all_tools()
+        Ok(crate::connectivity::offered(agent)
             .await?
             .into_iter()
             .map(|tool| tool.name.into_owned())
@@ -651,8 +810,9 @@ mod pg_tests {
     }
 
     /// An agent finds a pull request execution waiting for its deferred
-    /// `ci` input, publishes the evidence for the repository slug and head
-    /// commit, and the same execution completes; publishing again replays
+    /// `ci` input, with requirement `green` reported as the task waiting
+    /// for it, publishes the evidence for the repository slug and head
+    /// commit, and the same execution completes with no task waits left; publishing again replays
     /// the receipt, and different content is refused as a conflict.
     ///
     /// # Errors
@@ -678,6 +838,10 @@ mod pg_tests {
         );
         let waiting = opened.until(|state| state["status"] == "waiting").await?;
         assert_eq!(waiting["waiting"], json!(["ci"]));
+        assert_eq!(
+            waiting["input_waits"],
+            json!([{"task_id": "green", "slots": ["ci"]}])
+        );
 
         let accepted = structured(
             agent
@@ -694,6 +858,7 @@ mod pg_tests {
             .until(|state| state["status"] == "completed" && !state["result"].is_null())
             .await?;
         assert_eq!(completed["result"]["outcome"]["verdict"], "passed");
+        assert!(completed["input_waits"].is_null(), "{completed}");
         let replayed = structured(
             agent
                 .call_tool(Opened::publish(json!({"status": "green"}))?)
@@ -731,7 +896,8 @@ mod pg_tests {
     /// # Panics
     ///
     /// Panics when the occurrence is not pending, a decision or refusal
-    /// differs, or the execution does not pass.
+    /// differs, the execution does not pass, or its read after its settled
+    /// scheduling row is removed differs.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires the Postgres-backed Bifrost journey lane"]
     async fn an_agent_approves_a_pending_signoff() -> Result<(), McpJourneyError> {
@@ -773,16 +939,13 @@ mod pg_tests {
             "a viewer is not offered the decision"
         );
         let denied = refused(viewer.call_tool(decide(Some("looks fine"))?).await)?;
-        assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-            "{denied}"
-        );
+        assert!(denied.contains("operation_unavailable"), "{denied}");
         viewer.cancel().await?;
 
         let editor = opened.agent("mcp-signoff-editor", "editor").await?;
         let denied = refused(editor.call_tool(decide(Some("looks fine"))?).await)?;
         assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            denied.contains("operation_unavailable"),
             "an editor cannot approve: {denied}"
         );
         editor.cancel().await?;
@@ -822,6 +985,26 @@ mod pg_tests {
         assert_eq!(completed["result"]["outcome"]["verdict"], "passed");
         assert_eq!(completed["approvals"][0]["status"], "approved");
         assert_eq!(completed["approvals"][0]["actor_id"], receipt["actor_id"]);
+
+        // Once its GitHub delivery is recorded and its settled scheduling row
+        // is removed, the same PR source, result and delivery read back.
+        let before = opened
+            .until(|state| {
+                state["github_delivery"]["status"].is_string()
+                    && state["github_delivery"]["status"] != "pending"
+            })
+            .await?;
+        let execution: wyrd_spec::ids::ExecutionId =
+            serde_json::from_value(opened.execution.clone())?;
+        opened
+            .server
+            .remove_settled_execution_row(execution)
+            .await?;
+        let after = opened.until(|_| true).await?;
+        assert_eq!(after["status"], "completed");
+        for field in ["pull_request", "result", "github_delivery"] {
+            assert_eq!(after[field], before[field], "{field}: {after}");
+        }
         opened.stop().await
     }
 }

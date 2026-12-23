@@ -777,12 +777,16 @@ async fn managed_rewrite_scaled_geometry_has_no_legacy_file_or_group_ceiling() {
 /// present in the store, byte for byte; and the object store was never asked to
 /// delete anything at all. A pinned cut that still names an input can therefore
 /// keep reading it until retention and cleanup independently permit deletion.
+/// Bifrost internal Parquet/Vortex and metadata files are operational storage
+/// summed by the hourly storage reconciler, so compaction records no standalone
+/// object inventory facts and no accepted ingress.
 ///
 /// # Panics
 ///
 /// Panics when the rewrite publishes no snapshot or more than one, when an
 /// input survives in the live cut, when an input object was mutated or removed,
-/// or when compaction issued any delete.
+/// when compaction issued any delete, when standalone inventory facts are
+/// recorded for compaction files, or when it recorded accepted ingress.
 #[tokio::test]
 async fn compaction_publishes_replacements_without_deleting_inputs() {
     let promoted = PromotedRewriteFixture::start_unpromoted("rewrite_nondestructive").await;
@@ -795,12 +799,8 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
     );
     supervisor.run_one_success().await;
 
-    let inputs = promoted
-        .live_data_files()
-        .await
-        .iter()
-        .map(|file| file.file_path().to_owned())
-        .collect::<BTreeSet<_>>();
+    let input_files = promoted.live_data_files().await;
+    let inputs = paths(&input_files);
     assert!(
         !inputs.is_empty(),
         "the rewrite starts from a promoted live set"
@@ -813,6 +813,7 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         .expect("the promoted table has a current snapshot");
     let digests_before = promoted.fixture.object_digests().await;
     let deletes_before = object_store.deletes();
+    let recorded = promoted.fixture.record_objects();
 
     supervisor.restart_worker();
     supervisor.run_one_success().await;
@@ -834,12 +835,8 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
         published, base_snapshot,
         "the published snapshot is the rewrite's own, not the base it planned against"
     );
-    let live = promoted
-        .live_data_files()
-        .await
-        .iter()
-        .map(|file| file.file_path().to_owned())
-        .collect::<BTreeSet<_>>();
+    let live_files = promoted.live_data_files().await;
+    let live = paths(&live_files);
     assert!(
         !live.is_empty(),
         "the new cut is made of the replacement objects"
@@ -847,6 +844,14 @@ async fn compaction_publishes_replacements_without_deleting_inputs() {
     assert!(
         live.is_disjoint(&inputs),
         "a new cut reads replacements, never the inputs they replaced: {live:?}"
+    );
+    // Bifrost internal Parquet and metadata files are operational storage
+    // summed from Iceberg/catalog metadata by the hourly storage reconciler,
+    // never recorded in `bifrost.storage.objects`.
+    let facts = recorded.facts();
+    assert!(
+        facts.is_empty(),
+        "Bifrost compaction files are not recorded in the standalone object inventory: {facts:?}"
     );
 
     let digests_after = promoted.fixture.object_digests().await;
@@ -938,14 +943,17 @@ async fn promote_then_compact(supervisor: &mut SupervisedPromotion) {
     supervisor.run_one_success().await;
 }
 
-/// Declares a file target a quarter above two staged objects and returns its
+/// Declares a file target an eighth above two staged objects and returns its
 /// small-file threshold.
 ///
 /// This is the scaled form of production's geometry: the 75% threshold sits
-/// above one staged object and below a merged pair. The quarter of headroom is
-/// needed because the writer rolls on written bytes plus its open row group's
-/// uncompressed estimate, so a target equal to the pair would roll the merge
-/// into two files. The row group keeps production's one-eighth of the target.
+/// above one staged object and below a merged pair (whose Vortex output saves
+/// per-file footer overhead and compresses merged `wyrd_row_id` prefixes to
+/// ~90% of the sum of the two staged objects). An eighth of headroom above the
+/// pair keeps the threshold (~84.4% of the pair) below the merged output while
+/// leaving ample headroom above the merged output plus its open row-block
+/// estimate so the writer never rolls the merge into two files. The row group
+/// keeps production's one-eighth of the target.
 ///
 /// # Panics
 ///
@@ -953,7 +961,7 @@ async fn promote_then_compact(supervisor: &mut SupervisedPromotion) {
 /// commit fails.
 async fn scale_target_to_pair(promoted: &PromotedRewriteFixture, staged: &[DataFile]) -> u64 {
     let staged_bytes: u64 = staged.iter().map(DataFile::file_size_in_bytes).sum();
-    let target = staged_bytes * 5 / 4;
+    let target = staged_bytes * 9 / 8;
     let row_group = target / 8;
     let threshold = target / 100 * 75 + target % 100 * 75 / 100;
     for file in staged {

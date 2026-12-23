@@ -46,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
             include_prerelease: false,
             limit: Some(10),
             cursor: None,
+            order: None,
         })
         .await?;
 

@@ -126,7 +126,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let admin_tools = admin_client.list_all_tools().await?;
+        let admin_tools = crate::connectivity::offered(&admin_client).await?;
         let admin_names: Vec<&str> = admin_tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert!(
             admin_names.contains(&LIST_CREDENTIALS),
@@ -240,7 +240,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let reader_tools = reader_client.list_all_tools().await?;
+        let reader_tools = crate::connectivity::offered(&reader_client).await?;
         let reader_names: Vec<&str> = reader_tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert!(
             reader_names.contains(&LIST_CREDENTIALS),
@@ -253,25 +253,24 @@ mod pg_tests {
 
         // ...and naming it anyway is refused, which is the actual boundary.
         let refused = reader_client
-            .call_tool(
-                CallToolRequestParams::new(REVOKE_CREDENTIAL).with_arguments(
-                    serde_json::json!({
-                        "principal_id": uuid::Uuid::now_v7().to_string(),
-                        "credential_id": uuid::Uuid::now_v7().to_string(),
-                    })
-                    .as_object()
-                    .ok_or("arguments are an object")?
-                    .clone(),
-                ),
-            )
+            .call_tool(crate::connectivity::operation(
+                REVOKE_CREDENTIAL,
+                serde_json::json!({
+                    "principal_id": uuid::Uuid::now_v7().to_string(),
+                    "credential_id": uuid::Uuid::now_v7().to_string(),
+                })
+                .as_object()
+                .ok_or("arguments are an object")?
+                .clone(),
+            ))
             .await;
 
         match refused {
             Err(error) => {
                 let rendered = error.to_string();
                 assert!(
-                    rendered.contains("service_accounts:write") || rendered.contains("permission"),
-                    "the refusal names the missing permission: {rendered}"
+                    rendered.contains("operation_unavailable"),
+                    "a write outside the caller's catalog is unavailable: {rendered}"
                 );
             }
             Ok(result) => {
@@ -285,14 +284,13 @@ mod pg_tests {
 
         // The read tool genuinely works for the administrative agent.
         let listing = admin_client
-            .call_tool(
-                CallToolRequestParams::new(LIST_CREDENTIALS).with_arguments(
-                    serde_json::json!({ "principal_id": admin.id().to_string() })
-                        .as_object()
-                        .ok_or("arguments are an object")?
-                        .clone(),
-                ),
-            )
+            .call_tool(crate::connectivity::operation(
+                LIST_CREDENTIALS,
+                serde_json::json!({ "principal_id": admin.id().to_string() })
+                    .as_object()
+                    .ok_or("arguments are an object")?
+                    .clone(),
+            ))
             .await?;
         let content = structured(listing)?;
         for property in required(&list_output) {
@@ -320,14 +318,13 @@ mod pg_tests {
             .await?
             .len() as u64;
         let unknown = admin_client
-            .call_tool(
-                CallToolRequestParams::new(LIST_CREDENTIALS).with_arguments(
-                    serde_json::json!({ "principal_id": uuid::Uuid::now_v7().to_string() })
-                        .as_object()
-                        .ok_or("arguments are an object")?
-                        .clone(),
-                ),
-            )
+            .call_tool(crate::connectivity::operation(
+                LIST_CREDENTIALS,
+                serde_json::json!({ "principal_id": uuid::Uuid::now_v7().to_string() })
+                    .as_object()
+                    .ok_or("arguments are an object")?
+                    .clone(),
+            ))
             .await;
         let rendered = match unknown {
             Err(error) => error.to_string(),
@@ -361,14 +358,13 @@ mod pg_tests {
 
         let before = structured(
             admin_client
-                .call_tool(
-                    CallToolRequestParams::new(LIST_CREDENTIALS).with_arguments(
-                        serde_json::json!({ "principal_id": reader.id().to_string() })
-                            .as_object()
-                            .ok_or("arguments are an object")?
-                            .clone(),
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    LIST_CREDENTIALS,
+                    serde_json::json!({ "principal_id": reader.id().to_string() })
+                        .as_object()
+                        .ok_or("arguments are an object")?
+                        .clone(),
+                ))
                 .await?,
         )?;
         let listed = before
@@ -392,17 +388,16 @@ mod pg_tests {
             .to_owned();
 
         let revoked = admin_client
-            .call_tool(
-                CallToolRequestParams::new(REVOKE_CREDENTIAL).with_arguments(
-                    serde_json::json!({
-                        "principal_id": reader.id().to_string(),
-                        "credential_id": doomed,
-                    })
-                    .as_object()
-                    .ok_or("arguments are an object")?
-                    .clone(),
-                ),
-            )
+            .call_tool(crate::connectivity::operation(
+                REVOKE_CREDENTIAL,
+                serde_json::json!({
+                    "principal_id": reader.id().to_string(),
+                    "credential_id": doomed,
+                })
+                .as_object()
+                .ok_or("arguments are an object")?
+                .clone(),
+            ))
             .await?;
         assert!(
             revoked.is_error != Some(true),
@@ -431,14 +426,13 @@ mod pg_tests {
         // the same read tool it used before acting.
         let after = structured(
             admin_client
-                .call_tool(
-                    CallToolRequestParams::new(LIST_CREDENTIALS).with_arguments(
-                        serde_json::json!({ "principal_id": reader.id().to_string() })
-                            .as_object()
-                            .ok_or("arguments are an object")?
-                            .clone(),
-                    ),
-                )
+                .call_tool(crate::connectivity::operation(
+                    LIST_CREDENTIALS,
+                    serde_json::json!({ "principal_id": reader.id().to_string() })
+                        .as_object()
+                        .ok_or("arguments are an object")?
+                        .clone(),
+                ))
                 .await?,
         )?;
         let observed = after
@@ -459,17 +453,16 @@ mod pg_tests {
         // Replaying it finds nothing left to retire, which is how an agent
         // learns the first call was the one that took effect.
         let replay = admin_client
-            .call_tool(
-                CallToolRequestParams::new(REVOKE_CREDENTIAL).with_arguments(
-                    serde_json::json!({
-                        "principal_id": reader.id().to_string(),
-                        "credential_id": doomed,
-                    })
-                    .as_object()
-                    .ok_or("arguments are an object")?
-                    .clone(),
-                ),
-            )
+            .call_tool(crate::connectivity::operation(
+                REVOKE_CREDENTIAL,
+                serde_json::json!({
+                    "principal_id": reader.id().to_string(),
+                    "credential_id": doomed,
+                })
+                .as_object()
+                .ok_or("arguments are an object")?
+                .clone(),
+            ))
             .await;
         // A refusal reaches an agent either as a protocol error or as an error
         // result, depending on how the transport frames it; both carry the same
@@ -496,7 +489,8 @@ mod pg_tests {
         name: &'static str,
         arguments: JsonValue,
     ) -> Result<CallToolRequestParams, McpJourneyError> {
-        Ok(CallToolRequestParams::new(name).with_arguments(
+        Ok(crate::connectivity::operation(
+            name,
             arguments
                 .as_object()
                 .ok_or("arguments are an object")?
@@ -563,7 +557,7 @@ mod pg_tests {
             ("tenant admin", &admin_client, true),
             ("credential admin", &credential_client, false),
         ] {
-            let tools = client.list_all_tools().await?;
+            let tools = crate::connectivity::offered(client).await?;
             let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
             for read in [LIST_CREDENTIALS, "cards.get", "wyrd.guide"] {
                 assert!(names.contains(&read), "{caller} keeps {read}: {names:?}");
@@ -586,10 +580,10 @@ mod pg_tests {
             )
         };
 
-        // Naming the hidden tool is refused at dispatch, and nothing changes.
+        // Naming the hidden operation is refused at dispatch, and nothing changes.
         let refused = refusal(credential_client.call_tool(set(&first, &family)?).await)?;
         assert!(
-            refused.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            refused.contains("operation_unavailable"),
             "a credential administrator is refused for permission: {refused}"
         );
 
@@ -663,8 +657,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let names: Vec<String> = client
-            .list_all_tools()
+        let names: Vec<String> = crate::connectivity::offered(&client)
             .await?
             .iter()
             .map(|tool| tool.name.to_string())
@@ -701,10 +694,7 @@ mod pg_tests {
                 .call_tool(call(ME, serde_json::json!({ "x": 1 }))?)
                 .await,
         )?;
-        assert!(
-            strict.contains("VALIDATION") || strict.contains("unknown field"),
-            "{strict}"
-        );
+        assert!(strict.contains("invalid_arguments"), "{strict}");
 
         let own = serde_json::json!({ "principal_id": user.to_string(), "limit": 1 });
         let page = structured(client.call_tool(call(LIST_CREDENTIALS, own)?).await?)?;
@@ -800,8 +790,7 @@ mod pg_tests {
                 discover(),
             )
             .await?;
-        let reader_names: Vec<String> = reader
-            .list_all_tools()
+        let reader_names: Vec<String> = crate::connectivity::offered(&reader)
             .await?
             .iter()
             .map(|tool| tool.name.to_string())
@@ -1028,14 +1017,14 @@ mod pg_tests {
                 .map(|tool| tool.name.into_owned())
                 .collect()
         };
-        let offered = names(agent.list_all_tools().await?);
+        let offered = names(crate::connectivity::offered(&agent).await?);
         for tool in READS.iter().chain(&WRITES) {
             assert!(
                 offered.contains(*tool),
                 "the administrator is offered {tool}"
             );
         }
-        let offered = names(reader.list_all_tools().await?);
+        let offered = names(crate::connectivity::offered(&reader).await?);
         for tool in READS {
             assert!(offered.contains(tool), "the viewer is offered {tool}");
         }
@@ -1051,7 +1040,7 @@ mod pg_tests {
                 .await,
         )?;
         assert!(
-            refused.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            refused.contains("operation_unavailable"),
             "the viewer's write is refused: {refused}"
         );
         let refused = refusal(

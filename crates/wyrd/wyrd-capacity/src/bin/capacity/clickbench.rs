@@ -1806,6 +1806,8 @@ impl ClickBenchRunner {
                         sql,
                         params: Vec::new(),
                         deadline_ms: Some(QUERY_DEADLINE_MS),
+                        row_limit: None,
+                        profile: false,
                     };
                     for run_idx in 0..runs {
                         Self::run_repetition(

@@ -19,9 +19,9 @@ use tokio_util::sync::CancellationToken;
 use wyrd_auth::seed::seed_builtin_roles_for_tenant;
 use wyrd_dev_fixtures::pg::PgFixture;
 use wyrd_server::app::metrics::install_recorder;
-use wyrd_server::components::platform::builtins::BuiltinTables;
-use wyrd_server::config::BifrostRuntimeRole;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_bifrost::config::BifrostRuntimeRole;
+use wyrd_server_foundation::ServerTarget;
+use wyrd_server_platform::platform::builtins::BuiltinTables;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::vala::api::{NodeId, TenantTableBinding};
@@ -143,12 +143,14 @@ pub struct BifrostClusterSpec {
     /// Carried on the spec rather than applied per start so a restarted node
     /// composes the same owner as its first boot; a cache mode that changed
     /// across a restart would make a parity comparison meaningless.
-    storage_io: wyrd_server::config::BifrostStorageIoConfig,
+    storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig,
     /// Oracle runtime bounds every Oracle node boots with, when not the defaults.
-    oracle_runtime: Option<wyrd_server::config::OracleRuntimeConfig>,
+    oracle_runtime: Option<wyrd_server_bifrost::config::OracleRuntimeConfig>,
     /// Local mock upstream every node's built-in gateway adapters target, when
     /// a journey drives gateway calls through the cluster.
     gateway_provider_root: Option<url::Url>,
+    /// Whether every node keeps its own sampled server diagnostics.
+    self_collect_server_traces: bool,
 }
 
 /// The exact Bifrost owners of one `bifrost-maintenance` node.
@@ -212,7 +214,7 @@ impl BifrostClusterSpec {
     #[must_use]
     pub fn with_oracle_runtime_for_test(
         mut self,
-        config: wyrd_server::config::OracleRuntimeConfig,
+        config: wyrd_server_bifrost::config::OracleRuntimeConfig,
     ) -> Self {
         self.oracle_runtime = Some(config);
         self
@@ -227,6 +229,18 @@ impl BifrostClusterSpec {
     #[must_use]
     pub fn with_gateway_provider_root_for_test(mut self, root: url::Url) -> Self {
         self.gateway_provider_root = Some(root);
+        self
+    }
+
+    /// Boots every node keeping its own sampled server diagnostics.
+    ///
+    /// Delegates to
+    /// [`crate::server::WyrdTestServerBuilder::with_server_trace_self_collection_for_test`]
+    /// on every start and restart, so each replica stages its diagnostics on
+    /// its own outbox and delivers them to whichever pod owns Scribe.
+    #[must_use]
+    pub fn with_server_trace_self_collection_for_test(mut self) -> Self {
+        self.self_collect_server_traces = true;
         self
     }
 
@@ -268,9 +282,10 @@ impl BifrostClusterSpec {
             ],
             scribe_geometry_for_test: None,
             scribe_persistence_faults_for_test: None,
-            storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
+            storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -291,9 +306,10 @@ impl BifrostClusterSpec {
             ],
             scribe_geometry_for_test: None,
             scribe_persistence_faults_for_test: None,
-            storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
+            storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -316,9 +332,10 @@ impl BifrostClusterSpec {
             nodes,
             scribe_geometry_for_test: None,
             scribe_persistence_faults_for_test: None,
-            storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
+            storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -339,9 +356,10 @@ impl BifrostClusterSpec {
             nodes,
             scribe_geometry_for_test: None,
             scribe_persistence_faults_for_test: None,
-            storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
+            storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -369,7 +387,7 @@ impl BifrostClusterSpec {
                 .zip(targets)
                 .map(|(id, target)| BifrostNodeSpec {
                     node_id: NodeId::new(uuid::Uuid::from_u128(id)),
-                    roles: wyrd_server::config::BifrostRoles::for_target(*target)
+                    roles: wyrd_server_bifrost::config::BifrostRoles::for_target(*target)
                         .iter()
                         .copied()
                         .collect(),
@@ -382,9 +400,10 @@ impl BifrostClusterSpec {
                 .collect(),
             scribe_geometry_for_test: None,
             scribe_persistence_faults_for_test: None,
-            storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
+            storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -406,9 +425,10 @@ impl BifrostClusterSpec {
                 .collect(),
             scribe_geometry_for_test: None,
             scribe_persistence_faults_for_test: None,
-            storage_io: wyrd_server::config::BifrostStorageIoConfig::default(),
+            storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig::default(),
             oracle_runtime: None,
             gateway_provider_root: None,
+            self_collect_server_traces: false,
         }
     }
 
@@ -876,11 +896,13 @@ pub struct WyrdTestCluster {
     scribe_persistence_faults_for_test:
         Option<bifrost_oracle::scribe::persistence::PersistenceFaults>,
     /// Storage I/O bounds every node start and restart resolves its owner from.
-    storage_io: wyrd_server::config::BifrostStorageIoConfig,
+    storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig,
     /// Oracle runtime bounds every node start and restart boots with.
-    oracle_runtime: Option<wyrd_server::config::OracleRuntimeConfig>,
+    oracle_runtime: Option<wyrd_server_bifrost::config::OracleRuntimeConfig>,
     /// Mock upstream every node start and restart roots its gateway adapters at.
     gateway_provider_root: Option<url::Url>,
+    /// Whether every node start and restart keeps its own server diagnostics.
+    self_collect_server_traces: bool,
     /// Scoped transport fault state.
     faults: OracleFaultController,
     /// Read-only process telemetry handle.
@@ -1687,6 +1709,7 @@ impl WyrdTestCluster {
         let storage_io = spec.storage_io;
         let oracle_runtime = spec.oracle_runtime.clone();
         let gateway_provider_root = spec.gateway_provider_root.clone();
+        let self_collect_server_traces = spec.self_collect_server_traces;
         let process = process_telemetry()?;
         // `explicit_root` is the storage root to reuse (a shared or a
         // caller-declared dedicated root); `None` selects a temporary root.
@@ -1754,16 +1777,17 @@ impl WyrdTestCluster {
         // authority is minted once per cluster and shared. The peer plane is
         // mandatory for a Scribe- or Oracle-bearing target, so this is
         // unconditional rather than gated on a per-test flag.
-        let peer_ca =
-            crate::bifrost::peer_ca::BifrostPeerCa::generate(wyrd_server::config::PEER_SERVER_NAME)
-                .map_err(|error| ClusterError::Resource(error.to_string()))?;
+        let peer_ca = crate::bifrost::peer_ca::BifrostPeerCa::generate(
+            wyrd_server_foundation::PEER_SERVER_NAME,
+        )
+        .map_err(|error| ClusterError::Resource(error.to_string()))?;
         let oracle_peer_tls = {
             let root = Arc::new(
                 tempfile::tempdir().map_err(|error| ClusterError::Resource(error.to_string()))?,
             );
-            let tls = peer_ca
-                .materialize(root.path(), "cluster")
-                .map_err(|error| ClusterError::Resource(error.to_string()))?;
+            let tls =
+                crate::bifrost::peer_ca::materialize_peer_tls(&peer_ca, root.path(), "cluster")
+                    .map_err(|error| ClusterError::Resource(error.to_string()))?;
             Some((root, tls))
         };
         let topology = classify_topology(&spec);
@@ -1810,6 +1834,7 @@ impl WyrdTestCluster {
             storage_io,
             oracle_runtime,
             gateway_provider_root,
+            self_collect_server_traces,
             faults: OracleFaultController::default(),
             telemetry: process.forge_capture.clone(),
             oracle_peer_tls,
@@ -1884,6 +1909,9 @@ impl WyrdTestCluster {
         if let Some(root) = self.gateway_provider_root.clone() {
             builder = builder.with_gateway_provider_root_for_test(root);
         }
+        if self.self_collect_server_traces {
+            builder = builder.with_server_trace_self_collection_for_test();
+        }
         builder = builder.with_forge_process_role_for_test(resources.process_role);
         builder = builder.with_forge_interval(self.forge_interval);
         if let Some(observer) = &self.forge_completion_observer {
@@ -1909,13 +1937,13 @@ impl WyrdTestCluster {
         if let Some((_, tls)) = &self.oracle_peer_tls {
             builder = builder.with_peer_tls(tls.clone());
         }
-        Ok(Box::pin(builder.start_with_resources(
-            Arc::clone(&self.fixture),
-            Arc::clone(&self.storage),
-            None,
-        ))
-        .await?
-        .bind()
+        let (fixture, storage) = (Arc::clone(&self.fixture), Arc::clone(&self.storage));
+        Ok(crate::server::on_shared_runtime(move || async move {
+            Box::pin(builder.start_with_resources(fixture, storage, None))
+                .await?
+                .bind()
+                .await
+        })
         .await?)
     }
 
@@ -2719,7 +2747,7 @@ fn process_target_for_roles(roles: &BTreeSet<BifrostRuntimeRole>) -> Option<Serv
     ]
     .into_iter()
     .find(|target| {
-        wyrd_server::config::BifrostRoles::for_target(*target)
+        wyrd_server_bifrost::config::BifrostRoles::for_target(*target)
             .iter()
             .copied()
             .collect::<BTreeSet<_>>()

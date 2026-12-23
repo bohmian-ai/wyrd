@@ -168,7 +168,7 @@ impl TableConfig {
 
     /// Fetch an already-registered table's config by name.
     ///
-    /// Reads `GET /v1/bifrost/tables/{namespace}/{name}` and takes the schema
+    /// Reads `GET /v1/tenants/{tenantKey}/bifrost/tables/{namespace}/{name}` and takes the schema
     /// from the description's `user_fields`, so a writer joining an existing
     /// table never restates a schema it does not own. The returned config is
     /// already resolved and carries the server's own physical layout.
@@ -477,6 +477,14 @@ pub struct WriterTable {
 }
 
 impl WriterTable {
+    /// Test-support constructor for a [`WriterTable`] with an explicit schema
+    /// and version.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn new_for_test(fqn: &str, schema: SchemaRef, table_version: TableVersion) -> Self {
+        Self::new(fqn, schema, table_version)
+    }
+
     /// Build a described destination from its resolved config.
     #[must_use]
     pub(crate) fn new(fqn: &str, schema: SchemaRef, table_version: TableVersion) -> Self {

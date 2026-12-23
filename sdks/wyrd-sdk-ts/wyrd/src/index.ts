@@ -16,17 +16,72 @@ import {
   WyrdError,
 } from "./native.js";
 import type {
+  ExperimentSource,
+  MetricHistoryQuery,
+  MetricPoint as MetricPointWire,
+  ParameterValue as ParameterValueWire,
+  RunArtifact,
+  RunArtifactsQuery,
+  RunId,
+  RunQuery,
+  RunRecord as RunRecordWire,
+  RunStatus,
+  RunSummary as RunSummaryWire,
+} from "./card-types.js";
+export type {
+  ExperimentSource,
+  HardwareLimitation,
+  HardwareRecording,
+  MetricHistoryQuery,
+  RunArtifact,
+  RunArtifactsQuery,
+  RunCardAssociation,
+  RunId,
+  RunQuery,
+  RunStatus,
+} from "./card-types.js";
+import type {
   AlterTableRequest as AlterTableRequestWire,
+  ReviewInspection,
   ArtifactInventoryResponse,
   ApprovalDecision,
   ApprovalId,
   ApprovalOccurrenceState,
   ApprovalReceipt,
   ApprovalStatus,
+  AnalyticsAsset,
+  AnalyticsAssetList,
+  AnalyticsAssetQuery,
+  AnalyticsAssetSummary,
+  AnalyticsDefinition,
+  AnalyticsExecution,
+  AnalyticsHome,
+  AssetAccessList,
+  AssetPageQuery,
+  AssetReferenceList,
+  AssetRevisionList,
+  CopyAnalyticsAssetRequest,
+  CreateAnalyticsAssetRequest,
+  DashboardExecution,
+  ExecuteAnalyticsRequest,
+  ExecuteDashboardDefinitionRequest,
+  ExecuteDashboardRequest,
+  GrantAssetAccessRequest,
+  ListAnalyticsAssetsQuery,
+  ListAssetAccessQuery,
+  SelectAnalyticsHomeRequest,
+  SetMaintainerRequest,
+  UpdateAnalyticsAssetRequest,
   ArtifactSpec,
   BifrostTableDescription as TableDescriptionWire,
   BifrostTableEntry as TableEntry,
+  ListTablesQuery,
   CancelRunningQueryResponse,
+  CardInventoryResponse,
+  CardKindCount,
+  CardLookupItem,
+  CardLookupRequest,
+  CardLookupResponse,
   CardRef,
   CardDeclarationOutcome,
   CardSummary,
@@ -48,6 +103,17 @@ import type {
   GatewayCaptureMode,
   GatewayCapturePolicy,
   GatewayCapturePolicyWrite,
+  GatewayCatalogState,
+  GatewayDeploymentHealthView,
+  GatewayModelPriceView,
+  GatewayPriceCatalogStatus,
+  GatewayPriceInForce,
+  GatewayPriceSource,
+  GatewayQuotaMeasure,
+  GatewayQuotaScope,
+  GatewayQuotaView,
+  GatewayRecordingHealth,
+  GatewayStatusView,
   GatewayFallbackPolicy,
   GatewayGovernancePolicy,
   GatewayLimit,
@@ -67,12 +133,40 @@ import type {
   GithubPullRequestReviewRequest,
   GithubPullRequestReviewResponse,
   GithubRepositoryAccess,
+  RumApplication,
+  RumApplicationList,
+  RumApplicationPage,
+  RumApplicationWrite,
+  RumBatch,
+  RumBatchReceipt,
+  RumEvent,
+  RumSourceArtifact,
+  RumSourceArtifactIdentity,
+  RumSourceArtifactList,
+  UsageBucket,
+  UsageEstimate,
+  UsageFreshness,
+  UsageGranularity,
+  UsageQuery,
+  UsageReport,
+  UsageSource,
+  UsageSourceTotal,
+  UsageStorage,
+  UsageStoragePeriod,
   HttpAuthScheme,
   HttpConnectionAuth,
   IssuedCredential,
   JsonValue,
   ListCardsRequest,
   ListCardsResponse,
+  ListRepositoriesRequest,
+  ListRepositoriesResponse,
+  RelatedCardsRequest,
+  RelatedCardsResponse,
+  RelatedDirection,
+  RepositoryEntry,
+  RepositoryReadiness,
+  RepositoryShow,
   Metadata,
   ModelRef,
   OperatorConnectionStatus,
@@ -91,7 +185,9 @@ import type {
   ProviderCredentialView,
   ProviderDeployment,
   QueryClass,
+  QueryExecutionProfile,
   QueryParam,
+  QueryProfileHistoryEntry,
   QueryTerminalFrame as QueryTerminal,
   RegisteredAgentCard,
   RegisteredCard,
@@ -102,6 +198,7 @@ import type {
   RegisteredVerifierCard,
   DeclarationReceipt,
   AccessGrant,
+  AccessQuery,
   AccessSummary,
   BindingSubject,
   CreateGroupRequest,
@@ -117,6 +214,7 @@ import type {
   RoleBindingQuery,
   RoleBindingView,
   RoleList,
+  RoleQuery,
   RoleView,
   ScopedRoleAssignment,
   RevokePrincipalRequest,
@@ -139,6 +237,7 @@ import type {
   CancelExecutionResponse,
   DownloadInitResponse,
   ExecutionPageQuery,
+  InputWait,
   InvocationPage,
   Publication,
   PublicationPage,
@@ -174,10 +273,15 @@ const {
 type NativeBifrost = import("../index.cjs").NativeBifrost;
 type NativeCards = import("../index.cjs").NativeCards;
 type NativeOperatorConnections = import("../index.cjs").NativeOperatorConnections;
+type NativeAnalytics = import("../index.cjs").NativeAnalytics;
 type NativeEvidence = import("../index.cjs").NativeEvidence;
 type NativeGithubConnection = import("../index.cjs").NativeGithubConnection;
+type NativeRum = import("../index.cjs").NativeRum;
+type NativeUsage = import("../index.cjs").NativeUsage;
 type NativePrincipals = import("../index.cjs").NativePrincipals;
 type NativeGateway = import("../index.cjs").NativeGateway;
+type NativeExperiments = import("../index.cjs").NativeExperiments;
+type NativeExperimentRun = import("../index.cjs").NativeExperimentRun;
 type NativeWyrdClient = import("../index.cjs").NativeWyrdClient;
 type NativeWyrdState = import("../index.cjs").NativeWyrdState;
 type NativeRun = import("../index.cjs").NativeRun;
@@ -210,13 +314,42 @@ export interface CancelRunningQueryResult {
 export type { WyrdErrorCode } from "./error-codes.js";
 /** Wire contracts generated from the `wyrd-spec` Rust types, under their SDK names. */
 export type {
+  ReviewInspection,
   ApprovalDecision,
   ApprovalId,
   ApprovalOccurrenceState,
   ApprovalReceipt,
   ApprovalStatus,
+  AnalyticsAsset,
+  AnalyticsAssetList,
+  AnalyticsAssetQuery,
+  AnalyticsAssetSummary,
+  AnalyticsDefinition,
+  AnalyticsExecution,
+  AnalyticsHome,
+  AssetAccessList,
+  AssetPageQuery,
+  AssetReferenceList,
+  AssetRevisionList,
+  CopyAnalyticsAssetRequest,
+  CreateAnalyticsAssetRequest,
+  DashboardExecution,
+  ExecuteAnalyticsRequest,
+  ExecuteDashboardDefinitionRequest,
+  ExecuteDashboardRequest,
+  GrantAssetAccessRequest,
+  ListAnalyticsAssetsQuery,
+  ListAssetAccessQuery,
+  SelectAnalyticsHomeRequest,
+  SetMaintainerRequest,
+  UpdateAnalyticsAssetRequest,
   ArtifactInventoryResponse,
   CardDeclarationOutcome,
+  CardInventoryResponse,
+  CardKindCount,
+  CardLookupItem,
+  CardLookupRequest,
+  CardLookupResponse,
   CardSummary,
   ColumnRename,
   CompactionType,
@@ -236,6 +369,17 @@ export type {
   GatewayCaptureMode,
   GatewayCapturePolicy,
   GatewayCapturePolicyWrite,
+  GatewayCatalogState,
+  GatewayDeploymentHealthView,
+  GatewayModelPriceView,
+  GatewayPriceCatalogStatus,
+  GatewayPriceInForce,
+  GatewayPriceSource,
+  GatewayQuotaMeasure,
+  GatewayQuotaScope,
+  GatewayQuotaView,
+  GatewayRecordingHealth,
+  GatewayStatusView,
   GatewayFallbackPolicy,
   GatewayGovernancePolicy,
   GatewayLimit,
@@ -255,12 +399,40 @@ export type {
   GithubPullRequestReviewRequest,
   GithubPullRequestReviewResponse,
   GithubRepositoryAccess,
+  RumApplication,
+  RumApplicationList,
+  RumApplicationPage,
+  RumApplicationWrite,
+  RumBatch,
+  RumBatchReceipt,
+  RumEvent,
+  RumSourceArtifact,
+  RumSourceArtifactIdentity,
+  RumSourceArtifactList,
+  UsageBucket,
+  UsageEstimate,
+  UsageFreshness,
+  UsageGranularity,
+  UsageQuery,
+  UsageReport,
+  UsageSource,
+  UsageSourceTotal,
+  UsageStorage,
+  UsageStoragePeriod,
   HttpAuthScheme,
   HttpConnectionAuth,
   IssuedCredential,
   JsonValue,
   ListCardsRequest,
   ListCardsResponse,
+  ListRepositoriesRequest,
+  ListRepositoriesResponse,
+  RelatedCardsRequest,
+  RelatedCardsResponse,
+  RelatedDirection,
+  RepositoryEntry,
+  RepositoryReadiness,
+  RepositoryShow,
   ModelRef,
   OperatorConnectionStatus,
   OperatorConnectionView,
@@ -277,10 +449,13 @@ export type {
   ProviderCredentialSourceView,
   ProviderCredentialView,
   ProviderDeployment,
+  QueryExecutionProfile,
   QueryParam,
+  QueryProfileHistoryEntry,
   QueryTerminal,
   DeclarationReceipt,
   AccessGrant,
+  AccessQuery,
   AccessSummary,
   BindingSubject,
   CreateGroupRequest,
@@ -296,15 +471,18 @@ export type {
   RoleBindingQuery,
   RoleBindingView,
   RoleList,
+  RoleQuery,
   RoleView,
   ScopedRoleAssignment,
   RevokePrincipalRequest,
   RoleSource,
   SortKey,
   TableEntry,
+  ListTablesQuery,
   CancelExecutionResponse,
   DownloadInitResponse,
   ExecutionPageQuery,
+  InputWait,
   InvocationPage,
   Publication,
   PublicationPage,
@@ -326,6 +504,7 @@ export type {
   ExecutionInvocation,
   ExecutionRoute,
   ExperimentSpec,
+  ExternalTool,
   HistoryProjection,
   McpSpec,
   Producer,
@@ -357,6 +536,8 @@ export type {
   ServiceSpec,
   SpanRecord,
   Status as CardStatus,
+  ToolId,
+  ToolSource,
   TriggerSpec,
   TypedCardKind,
   VerificationError,
@@ -1470,9 +1651,14 @@ export class Bifrost {
    * @param query - One SELECT statement.
    * @param params - Values bound to `$1..$n`, in order.
    * @param options - `deadlineMs`, the query deadline from 1 to 4294967295
-   * milliseconds; omitted, the server's default deadline applies. `signal`
-   * stops a query still starting by closing its request. Once the stream is
-   * returned, close it with `return()`.
+   * milliseconds; omitted, the server's default deadline applies. `profile`
+   * requests the executed profile on the terminal and records it in query
+   * history for {@link Bifrost.profile}. `rowLimit`, from 1 to 4294967295,
+   * makes the server produce at most that many rows, applied as the
+   * statement's outermost `LIMIT`; a result of exactly that many rows may
+   * have had more. `signal` stops a query still
+   * starting by closing its request. Once the stream is returned, close it
+   * with `return()`.
    * @returns The running stream.
    * @throws {@link WyrdError} for an invalid request, a refused or
    * unauthorized query, or a transport failure when the query starts; later
@@ -1482,13 +1668,20 @@ export class Bifrost {
   async stream(
     query: string,
     params?: readonly QueryParam[],
-    options: { readonly deadlineMs?: number; readonly signal?: AbortSignal } = {},
+    options: {
+      readonly deadlineMs?: number;
+      readonly profile?: boolean;
+      readonly rowLimit?: number;
+      readonly signal?: AbortSignal;
+    } = {},
   ): Promise<BifrostQueryStream> {
     const start = await abortable(options.signal, (abort) =>
       this.#native.query(
         {
           sql: query,
           deadlineMs: options.deadlineMs,
+          profile: options.profile,
+          rowLimit: options.rowLimit,
           params: params?.map((value) => {
             switch (typeof value) {
               case "boolean":
@@ -1548,6 +1741,22 @@ export class Bifrost {
   }
 
   /**
+   * Reopen one profiled query's executed profile from query history.
+   *
+   * Reopening never reruns the query. Only the query's creator or a holder
+   * of `audit:read` may reopen it, and only while still holding read access
+   * to everything the query read.
+   *
+   * @param requestId - The profiled query's {@link BifrostQueryStream.requestId}.
+   * @returns The recorded profile and when it was recorded.
+   * @throws {@link WyrdError} for a malformed ID, a profile that was never
+   * recorded or has expired, a refused reader, or a transport failure.
+   */
+  async profile(requestId: string): Promise<QueryProfileHistoryEntry> {
+    return lifecycleValue<QueryProfileHistoryEntry>(await this.#native.profile(requestId));
+  }
+
+  /**
    * Request server-side cancellation without closing a local stream.
    *
    * @param requestId - The query's {@link BifrostQueryStream.requestId}.
@@ -1580,17 +1789,22 @@ export class Bifrost {
   }
 
   /**
-   * List the compact entries of every table the caller may read.
+   * List the compact entries of every table the caller may read, or one
+   * bounded page of them.
    *
    * Visible built-in tables and the tenant's own, without schemas; call
    * {@link Bifrost.describeTable} for one table's schema when it is needed.
    *
+   * @param query - Omitted, every table. Otherwise one page in byte order of
+   * the fully qualified name `<namespace>.<name>`: at most `limit` entries
+   * (1 to 500, default 500) whose name starts with `prefix` and sorts after
+   * `after`. Pass the last name received as `after` for the next page.
    * @returns The server's authorized table entries.
    * @throws {@link WyrdError} when the principal lacks `bifrost_table:read`,
-   * or for a transport failure.
+   * for a limit outside 1 to 500, or for a transport failure.
    */
-  async listTables(): Promise<TableEntry[]> {
-    return lifecycleValue<TableEntry[]>(await this.#native.listTables());
+  async listTables(query?: ListTablesQuery): Promise<TableEntry[]> {
+    return lifecycleValue<TableEntry[]>(await this.#native.listTables(query && JSON.stringify(query)));
   }
 
   /**
@@ -1718,7 +1932,9 @@ export class WyrdClient {
    * exchanged for an access token, or an access token, which is presented
    * as-is (else `WYRD_ACCESS_TOKEN`, then `WYRD_WORKLOAD_TOKEN` with its
    * tenant, then `WYRD_API_KEY`, then a saved login). `grpcUrl`, the Bifrost
-   * ingest endpoint (else `WYRD_GRPC_URL`, else the server's host on port
+   * ingest endpoint (else the saved `[client].grpc_url`, then
+   * `WYRD_GRPC_URL`, else derived from the server URL: an `https` server's
+   * own origin, on 443 unless it names a port, or an `http` server's host on
    * `50051`). `workloadUid`, the exact Service Card UID the client
    * runs as, as {@link WyrdClient.forWorkload} selects it (else
    * `WYRD_WORKLOAD_UID`, else rootless work).
@@ -1777,7 +1993,9 @@ export class WyrdClient {
 
   /**
    * The effective gRPC endpoint: the explicit `grpcUrl` when one was given,
-   * else the server URL's scheme and host on the public gRPC port `50051`.
+   * then the saved `[client].grpc_url`, then `WYRD_GRPC_URL`; else an
+   * `https` server URL's own origin (443 unless it names a port, path, query
+   * and fragment dropped) or an `http` server URL's host on `50051`.
    */
   get grpcUrl(): string {
     return this.#native.grpcUrl;
@@ -1873,6 +2091,11 @@ export class WyrdClient {
     const result = await this.#native.onBehalfOf(subjectToken, options.audience ?? "bifrost");
     return new WyrdClient(nativeHandle(result.client, result.error));
   }
+
+  /** Experiment tracking as this client; nothing is sent until the first tracking call. */
+  get experiments(): Experiments {
+    return new Experiments(this.#native.experiments(), this);
+  }
 }
 
 /**
@@ -1940,35 +2163,25 @@ export class Cards {
    * Publish one file or directory as an Artifact Card.
    *
    * A file keeps its basename; a directory keeps every regular file at its
-   * relative path. Nothing is parsed unless `extract` is set: then each
-   * supported document `P` is extracted locally and published beside its
-   * original as `extracted/P.json`, and `spec.metadata.extraction` records
-   * the extractor version, the source/output pairs, and the skipped paths.
+   * relative path, byte for byte; nothing is parsed or added.
    *
    * @param source - The regular file or directory to publish.
    * @param options - The Card `metadata` (name, version, bump), the
-   * Artifact `spec` (defaults to `{ artifact_kind: "file" }`), and `extract`.
+   * Artifact `spec` (defaults to `{ artifact_kind: "file" }`).
    * @returns The exact Active reference, carrying its `uid`.
    * @throws {@link WyrdError} for a blank kind, an invalid source, a symlink,
-   * an output path that collides with a source, a document the extractor
-   * refuses, or the registry's refusal.
+   * or the registry's refusal.
    */
   async uploadArtifact(
     source: string,
     options: {
       readonly metadata: Metadata;
       readonly spec?: ArtifactSpec;
-      readonly extract?: boolean;
     },
   ): Promise<CardRef> {
     const spec: ArtifactSpec = options.spec ?? { artifact_kind: "file" };
     return lifecycleValue<CardRef>(
-      await this.#native.uploadArtifact(
-        source,
-        JSON.stringify(options.metadata),
-        JSON.stringify(spec),
-        options.extract ?? false,
-      ),
+      await this.#native.uploadArtifact(source, JSON.stringify(options.metadata), JSON.stringify(spec)),
     );
   }
 
@@ -2001,6 +2214,70 @@ export class Cards {
    */
   async get(ref: CardRef | string): Promise<RegisteredCard> {
     return lifecycleValue<RegisteredCard>(await this.#native.get(cardRefText(ref)));
+  }
+
+  /**
+   * Count the Card versions the caller may read, per kind, with the newest
+   * registrations.
+   *
+   * @returns Counts in the server's display order (Verifier, Service, Agent,
+   * Prompt, Model, Data, then any other kind) and the newest registrations,
+   * newest first; both cover exactly the versions `list` returns.
+   * @throws {@link WyrdError}: `WYRD_PERMISSION_403_DENIED_RBAC` when the
+   * caller holds no Card read grant, else a transport failure.
+   */
+  async inventory(): Promise<CardInventoryResponse> {
+    return lifecycleValue<CardInventoryResponse>(await this.#native.inventory());
+  }
+
+  /**
+   * Read many Cards by exact ref or UID in one request.
+   *
+   * @param request - Up to 1000 `refs` and `uids` together; `include_spec`
+   * adds each stored spec, `include_inbound` the first 50 readable Cards
+   * referencing each, with `more_inbound` when there are more.
+   * @returns Every live Card named that the caller may read, once, ordered by
+   * kind, name and version; absent, deleted and hidden Cards are omitted.
+   * @throws {@link WyrdError}: `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`
+   * above 1000 entries, `WYRD_PERMISSION_403_DENIED_RBAC` without Card read,
+   * else a transport failure.
+   */
+  async lookup(request: CardLookupRequest): Promise<CardLookupResponse> {
+    return lifecycleValue<CardLookupResponse>(await this.#native.lookup(JSON.stringify(request)));
+  }
+
+  /**
+   * Read one page of the live, readable Cards related to one exact Card.
+   *
+   * @param request - The exact `card_ref`, `direction` (`inbound`: Cards
+   * referencing it; `outbound`: Cards it references), optional `kinds`,
+   * `include_spec`, `include_inbound` and the previous page's `cursor`.
+   * @returns At most 50 related Cards by kind, name, version and UID, with
+   * `next_cursor` for the rest; empty when `card_ref` is absent or unreadable.
+   * @throws {@link WyrdError}: `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a
+   * foreign cursor, `WYRD_PERMISSION_403_DENIED_RBAC` without Card read, else
+   * a transport failure.
+   */
+  async related(request: RelatedCardsRequest): Promise<RelatedCardsResponse> {
+    return lifecycleValue<RelatedCardsResponse>(await this.#native.related(JSON.stringify(request)));
+  }
+
+  /**
+   * List one page of Repository families with their selected version,
+   * `owner/name`, Verifier binding count and readiness.
+   *
+   * @param request - Optional text `query`, readiness `show`, one
+   * `repository_id`, `reachable` only, page `limit` (1 to 200) and `cursor`.
+   * @returns Declared families by name, then the undeclared repositories the
+   * GitHub connection reaches when the caller may read it, with the total
+   * across pages and `undeclared_included`.
+   * @throws {@link WyrdError}: `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`
+   * outside 1 to 200, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign
+   * cursor, `WYRD_PERMISSION_403_DENIED_RBAC` without Card read, else a
+   * transport failure.
+   */
+  async repositories(request: ListRepositoriesRequest = {}): Promise<ListRepositoriesResponse> {
+    return lifecycleValue<ListRepositoriesResponse>(await this.#native.repositories(JSON.stringify(request)));
   }
 
   /**
@@ -2166,6 +2443,258 @@ export class OperatorConnections {
 }
 
 /**
+ * Saved queries, charts and dashboards over the shared Rust handle.
+ *
+ * The server versions every save as an immutable revision, authorizes and
+ * audits each request, and runs every execution with the caller's own data
+ * authority; a refusal or failure of one run is its `outcome`, while a refused
+ * request throws a structured {@link WyrdError}.
+ */
+export class Analytics {
+  readonly #native: NativeAnalytics;
+
+  private constructor(native: NativeAnalytics) {
+    this.#native = native;
+  }
+
+  /**
+   * Connect an analytics client, completing any credential exchange the client
+   * requires before resolving.
+   *
+   * @param options - `client` to call the server as; omitted, the ambient
+   * client is resolved.
+   * @returns The analytics client.
+   * @throws {@link WyrdError} when the ambient client cannot be resolved or a
+   * required credential exchange is refused or unreachable.
+   */
+  static async connect(options: ClientOptions = {}): Promise<Analytics> {
+    const connection = await wyrdClientNative(clientOf(options)).analytics();
+    return new Analytics(nativeHandle(connection.handle, connection.error));
+  }
+
+  /**
+   * List one page of the assets the caller may read, most recently saved first.
+   *
+   * @param query - Optional kind, Service family and archived filters, and
+   * `after`, the previous page's `next_cursor`.
+   * @returns The page's readable asset summaries and, when more remain, `next_cursor`.
+   * @throws {@link WyrdError} for a transport or authorization failure.
+   */
+  async list(query: ListAnalyticsAssetsQuery = {}): Promise<AnalyticsAssetList> {
+    return lifecycleValue<AnalyticsAssetList>(await this.#native.list(JSON.stringify(query)));
+  }
+
+  /**
+   * Save one new asset at revision 1.
+   *
+   * @param request - Title, definition and optional Service association.
+   * @returns The saved asset.
+   * @throws {@link WyrdError} for an invalid definition, an unreadable or
+   * archived reference, or a transport or authorization failure.
+   */
+  async create(request: CreateAnalyticsAssetRequest): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.create(JSON.stringify(request)));
+  }
+
+  /**
+   * Read one asset at its current revision.
+   *
+   * @param id - The asset id.
+   * @returns The asset.
+   * @throws {@link WyrdError} `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` when the
+   * caller cannot read it.
+   */
+  async get(id: string): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.get(id));
+  }
+
+  /**
+   * Read one asset at one exact revision.
+   *
+   * @param id - The asset id.
+   * @param revision - The revision number.
+   * @returns The asset at that revision.
+   * @throws {@link WyrdError} when the asset or revision is not readable.
+   */
+  async revision(id: string, revision: number): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.revision(id, revision));
+  }
+
+  /**
+   * List one page of an asset's revisions, newest first.
+   *
+   * @param id - The asset id.
+   * @param query - `after`, the previous page's `next_cursor`; the first page when absent.
+   * @returns At most 50 revision summaries and `next_cursor` when more remain.
+   * @throws {@link WyrdError} when the asset is not readable or `after` is not a returned cursor.
+   */
+  async revisions(id: string, query: AssetPageQuery = {}): Promise<AssetRevisionList> {
+    return lifecycleValue<AssetRevisionList>(await this.#native.revisions(id, JSON.stringify(query)));
+  }
+
+  /**
+   * Save a new revision from `base_revision`.
+   *
+   * @param id - The asset id.
+   * @param request - The base revision and the full new content.
+   * @returns The asset at its new revision.
+   * @throws {@link WyrdError} `WYRD_ANALYTICS_409_REVISION_CONFLICT` for a
+   * stale base, or a definition, reference or authorization failure.
+   */
+  async update(id: string, request: UpdateAnalyticsAssetRequest): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.update(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Copy one readable revision into a new asset the caller maintains.
+   *
+   * @param id - The source asset id.
+   * @param request - The source revision and the new title.
+   * @returns The copy.
+   * @throws {@link WyrdError} when the source is not readable.
+   */
+  async copy(id: string, request: CopyAnalyticsAssetRequest): Promise<AnalyticsAsset> {
+    return lifecycleValue<AnalyticsAsset>(await this.#native.copy(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Archive one asset; existing pins keep working.
+   *
+   * @param id - The asset id.
+   * @returns The archived summary.
+   * @throws {@link WyrdError} when the caller cannot edit the asset.
+   */
+  async archive(id: string): Promise<AnalyticsAssetSummary> {
+    return lifecycleValue<AnalyticsAssetSummary>(await this.#native.archive(id));
+  }
+
+  /**
+   * List one page of readable references to an asset and how many
+   * references in unreadable assets are hidden across every page.
+   *
+   * @param id - The asset id.
+   * @param query - `after`, the previous page's `next_cursor`; the first page when absent.
+   * @returns At most 50 references, the hidden count and `next_cursor` when more remain.
+   * @throws {@link WyrdError} when the asset is not readable or `after` is not a returned cursor.
+   */
+  async references(id: string, query: AssetPageQuery = {}): Promise<AssetReferenceList> {
+    return lifecycleValue<AssetReferenceList>(await this.#native.references(id, JSON.stringify(query)));
+  }
+
+  /**
+   * Show the maintainer, association and one page of explicit grants.
+   *
+   * @param id - The asset id.
+   * @param query - `after`, the previous page's `next_cursor`; the first page when absent.
+   * @returns The asset's access with at most 100 grants and `next_cursor` when more remain.
+   * @throws {@link WyrdError} when the caller cannot manage the asset or `after` is not a returned cursor.
+   */
+  async access(id: string, query: ListAssetAccessQuery = {}): Promise<AssetAccessList> {
+    return lifecycleValue<AssetAccessList>(await this.#native.access(id, JSON.stringify(query)));
+  }
+
+  /**
+   * Grant an account or group access.
+   *
+   * @param id - The asset id.
+   * @param request - Subject, level and whether to share private dependencies.
+   * @returns The asset's access after the grant.
+   * @throws {@link WyrdError} `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` when a
+   * pinned dependency is private and `include_dependencies` is not set.
+   */
+  async grant(id: string, request: GrantAssetAccessRequest): Promise<AssetAccessList> {
+    return lifecycleValue<AssetAccessList>(await this.#native.grant(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Revoke one explicit grant.
+   *
+   * @param id - The asset id.
+   * @param bindingId - The grant's binding id from {@link Analytics.access}.
+   * @returns The asset's access after the revocation.
+   * @throws {@link WyrdError} when the caller cannot manage the asset.
+   */
+  async revoke(id: string, bindingId: string): Promise<AssetAccessList> {
+    return lifecycleValue<AssetAccessList>(await this.#native.revoke(id, bindingId));
+  }
+
+  /**
+   * Reassign who maintains one asset.
+   *
+   * @param id - The asset id.
+   * @param request - The new maintainer.
+   * @returns The updated summary.
+   * @throws {@link WyrdError} when the caller cannot manage the asset.
+   */
+  async setMaintainer(id: string, request: SetMaintainerRequest): Promise<AnalyticsAssetSummary> {
+    return lifecycleValue<AnalyticsAssetSummary>(await this.#native.setMaintainer(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Run one saved or draft query or chart as the caller.
+   *
+   * @param request - The target and selections.
+   * @returns The execution; a refusal or failure is its `outcome`.
+   * @throws {@link WyrdError} when the target is not readable.
+   */
+  async execute(request: ExecuteAnalyticsRequest): Promise<AnalyticsExecution> {
+    return lifecycleValue<AnalyticsExecution>(await this.#native.execute(JSON.stringify(request)));
+  }
+
+  /**
+   * Run one dashboard's visible panels as the caller.
+   *
+   * @param id - The dashboard id.
+   * @param request - Optional revision, panel subset and selections.
+   * @returns Every panel's execution, each with its own outcome.
+   * @throws {@link WyrdError} when the dashboard is not readable.
+   */
+  async executeDashboard(id: string, request: ExecuteDashboardRequest = {}): Promise<DashboardExecution> {
+    return lifecycleValue<DashboardExecution>(await this.#native.executeDashboard(id, JSON.stringify(request)));
+  }
+
+  /**
+   * Run one unsaved dashboard definition's panels as the caller; nothing is
+   * stored, and every saved chart a panel pins is read-checked.
+   *
+   * @param request - The definition and selections.
+   * @returns Every panel's execution, each with its own outcome; `dashboard` is absent.
+   * @throws {@link WyrdError} when the definition is invalid or a scoped Service is not readable.
+   */
+  async executeDashboardDefinition(request: ExecuteDashboardDefinitionRequest): Promise<DashboardExecution> {
+    return lifecycleValue<DashboardExecution>(await this.#native.executeDashboardDefinition(JSON.stringify(request)));
+  }
+
+  /**
+   * Read the caller's personal Home selection; never writes.
+   *
+   * @returns The selected dashboard at its current revision, or `dashboard: null` for Home's defaults.
+   * @throws {@link WyrdError} `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` when the selected dashboard is missing or unreadable.
+   */
+  async home(): Promise<AnalyticsHome> {
+    return lifecycleValue<AnalyticsHome>(await this.#native.home());
+  }
+
+  /**
+   * Select one readable, unassociated, unarchived dashboard as the caller's Home.
+   * Selecting the current dashboard again changes nothing.
+   *
+   * @param dashboardId - The dashboard asset id.
+   * @throws {@link WyrdError} when the dashboard is unreadable, Service-associated or archived.
+   */
+  async selectHome(dashboardId: string): Promise<void> {
+    lifecycleValue<null>(await this.#native.selectHome(dashboardId));
+  }
+
+  /**
+   * Clear the caller's Home selection; no dashboard is deleted.
+   */
+  async resetHome(): Promise<void> {
+    lifecycleValue<null>(await this.#native.resetHome());
+  }
+}
+
+/**
  * Tenant GitHub connection client over the shared Rust handle.
  *
  * Connects, reads, and disconnects the deployment's configured GitHub App,
@@ -2260,6 +2789,165 @@ export class GithubConnection {
     return lifecycleValue<GithubPullRequestReviewResponse>(
       await this.#native.reviewPullRequest(request.host, request.repository_id, request.number, idempotencyKey),
     );
+  }
+}
+
+/**
+ * Browser RUM client over the shared Rust handle: register applications,
+ * relay browser batches, and upload private source maps. Collected events are
+ * explored over HTTP in the Wyrd UI.
+ *
+ * The server validates every batch against the application's Service,
+ * release, and environment, and stores each event once; failures throw a
+ * structured {@link WyrdError}. Browser code uses `wyrd-ai/browser`, never this client.
+ */
+export class Rum {
+  readonly #native: NativeRum;
+
+  private constructor(native: NativeRum) {
+    this.#native = native;
+  }
+
+  /**
+   * Connect a RUM client, completing any credential exchange the client
+   * requires before resolving.
+   *
+   * @param options - `client` to call the server as; omitted, the ambient
+   * client is resolved.
+   * @returns The RUM client.
+   * @throws {@link WyrdError} when the ambient client cannot be resolved or a
+   * required credential exchange is refused or unreachable.
+   */
+  static async connect(options: ClientOptions = {}): Promise<Rum> {
+    const connection = await wyrdClientNative(clientOf(options)).rum();
+    return new Rum(nativeHandle(connection.handle, connection.error));
+  }
+
+  /**
+   * Create or replace application `name`; requires `cards:write` on the
+   * Service family.
+   *
+   * @throws {@link WyrdError} `WYRD_RUM_400_INVALID_REQUEST` for an unknown
+   * Service, or `WYRD_PERMISSION_403_DENIED_RBAC`.
+   */
+  async putApplication(name: string, application: RumApplicationWrite): Promise<RumApplication> {
+    return lifecycleValue<RumApplication>(await this.#native.putApplication(name, JSON.stringify(application)));
+  }
+
+  /**
+   * Read application `name`.
+   *
+   * @throws {@link WyrdError} `WYRD_RUM_404_NOT_FOUND` when it is not in the
+   * caller's tenant.
+   */
+  async application(name: string): Promise<RumApplication> {
+    return lifecycleValue<RumApplication>(await this.#native.application(name));
+  }
+
+  /** List one page of the caller tenant's applications, by name; pass the answer's `next_after` as `page.after` for the next page. */
+  async applications(page: Partial<RumApplicationPage> = {}): Promise<RumApplicationList> {
+    return lifecycleValue<RumApplicationList>(await this.#native.applications(JSON.stringify(page)));
+  }
+
+  /**
+   * Delete application `name`.
+   *
+   * @throws {@link WyrdError} `WYRD_RUM_404_NOT_FOUND` when it does not exist.
+   */
+  async deleteApplication(name: string): Promise<void> {
+    lifecycleValue<null>(await this.#native.deleteApplication(name));
+  }
+
+  /**
+   * Relay one browser batch to application `name`, as a same-origin relay
+   * does; the caller must run as the application's Service and hold
+   * `bifrost_record:write`. A retried batch, or its events under another
+   * batch id, count as duplicates and are stored once.
+   *
+   * @throws {@link WyrdError} `WYRD_RUM_400_INVALID_REQUEST` for an invalid
+   * batch or an unregistered release or environment,
+   * `WYRD_VALA_403_BIFROST_CARD_SCOPE` for a caller running as another
+   * Service, or `WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED` for one running as
+   * no Service.
+   */
+  async ingest(name: string, batch: RumBatch): Promise<RumBatchReceipt> {
+    return lifecycleValue<RumBatchReceipt>(await this.#native.ingest(name, JSON.stringify(batch)));
+  }
+
+  /**
+   * Upload one private source map of application `name`; requires
+   * `rum_source:write`.
+   *
+   * @throws {@link WyrdError} `WYRD_RUM_400_INVALID_REQUEST` for an invalid
+   * map or a debug id the map does not declare.
+   */
+  async uploadSource(
+    name: string,
+    identity: RumSourceArtifactIdentity,
+    sourceMap: Uint8Array,
+  ): Promise<RumSourceArtifact> {
+    return lifecycleValue<RumSourceArtifact>(
+      await this.#native.uploadSource(name, JSON.stringify(identity), sourceMap),
+    );
+  }
+
+  /** List application `name`'s live source maps; requires `rum_source:read`. */
+  async sources(name: string): Promise<RumSourceArtifactList> {
+    return lifecycleValue<RumSourceArtifactList>(await this.#native.sources(name));
+  }
+
+  /**
+   * Delete one source map; errors it resolved then report `unavailable`.
+   *
+   * @throws {@link WyrdError} `WYRD_RUM_404_NOT_FOUND` when it does not exist.
+   */
+  async deleteSource(name: string, artifactId: string): Promise<void> {
+    lifecycleValue<null>(await this.#native.deleteSource(name, artifactId));
+  }
+}
+
+/**
+ * Tenant usage client over the shared Rust handle: the caller tenant's
+ * accepted logical bytes by hour or day and source, with how current they
+ * are. Failures throw a structured {@link WyrdError}.
+ */
+export class Usage {
+  readonly #native: NativeUsage;
+
+  private constructor(native: NativeUsage) {
+    this.#native = native;
+  }
+
+  /**
+   * Connect a usage client, completing any credential exchange the client
+   * requires before resolving.
+   *
+   * @param options - `client` to call the server as; omitted, the ambient
+   * client is resolved.
+   * @returns The usage client.
+   * @throws {@link WyrdError} when the ambient client cannot be resolved or a
+   * required credential exchange is refused or unreachable.
+   */
+  static async connect(options: ClientOptions = {}): Promise<Usage> {
+    const connection = await wyrdClientNative(clientOf(options)).usage();
+    return new Usage(nativeHandle(connection.handle, connection.error));
+  }
+
+  /**
+   * Read the caller tenant's usage over a range; requires `usage:read`.
+   *
+   * @param query - The UTC range, widened to whole buckets, and its
+   * `granularity` (`day` when omitted).
+   * @returns Exact totals per bucket and source, the meter version,
+   * accounting start, retention start, freshness and whether the totals may
+   * still grow.
+   * @throws {@link WyrdError} `WYRD_SPEC_400_VALIDATION` for a malformed or
+   * over-long range, `WYRD_PERMISSION_403_DENIED_RBAC` without `usage:read`,
+   * or `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when accounting cannot
+   * be read.
+   */
+  async read(query: UsageQuery): Promise<UsageReport> {
+    return lifecycleValue<UsageReport>(await this.#native.read(JSON.stringify(query)));
   }
 }
 
@@ -2400,25 +3088,29 @@ export class Principals {
   }
 
   /**
-   * One account's current access: each binding, its source, and the scoped
-   * permissions it compiles to; requires `service_accounts:write`.
+   * One account's current access: one page of at most 50 bindings with their
+   * sources, and the scoped permissions every binding compiles to; requires
+   * `service_accounts:write`.
    *
    * @param principalId - The account to read.
-   * @returns Its grants and their combined permissions.
-   * @throws {@link WyrdError} for an account that is not assignable, or a transport or authorization failure.
+   * @param query - `after`, the previous page's `next_cursor` for this account.
+   * @returns The grant page, its `next_cursor`, and the combined permissions.
+   * @throws {@link WyrdError} for an account that is not assignable, a cursor of another account, or a transport or authorization failure.
    */
-  async access(principalId: string): Promise<AccessSummary> {
-    return lifecycleValue(await this.#native.access(principalId));
+  async access(principalId: string, query: AccessQuery = {}): Promise<AccessSummary> {
+    return lifecycleValue(await this.#native.access(principalId, JSON.stringify(query)));
   }
 
   /**
-   * Every role and the operations it bundles; requires `service_accounts:write`.
+   * One page of at most 50 roles and the operations they bundle, in name
+   * order; requires `service_accounts:write`.
    *
-   * @returns The roles ordered by name.
-   * @throws {@link WyrdError} for a transport or authorization failure.
+   * @param query - Optional name prefix `q`, exact `name`, or `after` cursor.
+   * @returns The roles and the `next_cursor` of the following page.
+   * @throws {@link WyrdError} for `name` beside `q` or `after`, a cursor of another search, or a transport or authorization failure.
    */
-  async roles(): Promise<RoleList> {
-    return lifecycleValue(await this.#native.roles());
+  async roles(query: RoleQuery = {}): Promise<RoleList> {
+    return lifecycleValue(await this.#native.roles(JSON.stringify(query)));
   }
 
   /**
@@ -2709,6 +3401,7 @@ export namespace verify {
   export import Binding = definitions.Binding;
   export import CardRef = definitions.CardRef;
   export import Check = definitions.Check;
+  export import ChoiceQuestion = definitions.ChoiceQuestion;
   export import CodeSource = definitions.CodeSource;
   export import Component = definitions.Component;
   export import Data = definitions.Data;
@@ -2716,9 +3409,11 @@ export namespace verify {
   export import InputSlot = definitions.InputSlot;
   export import Mcp = definitions.Mcp;
   export import Model = definitions.Model;
+  export import NoulQuestion = definitions.NoulQuestion;
   export import Operator = definitions.Operator;
   export import Prompt = definitions.Prompt;
   export import Requirement = definitions.Requirement;
+  export import ScoreQuestion = definitions.ScoreQuestion;
   export import Service = definitions.Service;
   export import Step = definitions.Step;
   export import Table = definitions.Table;
@@ -2752,6 +3447,19 @@ export namespace verify {
   export type PromptOptions = definitions.PromptOptions;
   export type PromptContent = definitions.PromptContent;
   export type MediaRef = definitions.MediaRef;
+  export type NoulCriteria = definitions.NoulCriteria;
+  export type DecisionQuestion = definitions.DecisionQuestion;
+  export type JevQuestion = definitions.JevQuestion;
+  export type JevPromptOptions = definitions.JevPromptOptions;
+  export type GoogleDecisionsQuestion = definitions.GoogleDecisionsQuestion;
+  export type GoogleDecisionsContent = definitions.GoogleDecisionsContent;
+  export type GeminiDecisionsPromptOptions = definitions.GeminiDecisionsPromptOptions;
+  export type VerdictTransform = definitions.VerdictTransform;
+  export type ChoiceTransform = definitions.ChoiceTransform;
+  export type ProbabilityTransform = definitions.ProbabilityTransform;
+  export type ScoreTransform = definitions.ScoreTransform;
+  export type AllTransform = definitions.AllTransform;
+  export type LeafTransform = definitions.LeafTransform;
 
   /** How a {@link File} declares its format and display name. */
   export interface FileOptions {
@@ -4181,5 +4889,663 @@ export class Gateway {
    */
   async capturePolicy(): Promise<GatewayCapturePolicy> {
     return lifecycleValue(await this.#native.capturePolicy());
+  }
+
+  /**
+   * Read Gateway status as the answering server's enforcement owners hold
+   * it: price catalog freshness, analytics and enforcement prices in force,
+   * each quota's limit, consumption, remaining allowance, reset and refusal
+   * code, server-local deployment cooldown, and metadata recording health.
+   * Consumption is approximate across servers; `null` is unknown.
+   *
+   * @returns The tenant's Gateway status.
+   * @throws {@link WyrdError} without `gateway:read`, or for a transport
+   * failure.
+   */
+  async status(): Promise<GatewayStatusView> {
+    return lifecycleValue(await this.#native.status());
+  }
+}
+
+/** The raw JSON text of one already-serialized JSON value. */
+const rawJson = (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON;
+
+/** JSON text of `value` with every `bigint` written as its exact integer. */
+function losslessJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => (typeof item === "bigint" ? rawJson(item.toString()) : item));
+}
+
+/** A tracking read's value, with each integer outside the safe range read as a `bigint`. */
+function trackingValue<T>(result: NativeLifecycleResult): T {
+  const error = projectedError(result);
+  if (error !== undefined) {
+    throw error;
+  }
+  return JSON.parse(result.valueJson ?? "null", (_key, value: unknown, context?: { readonly source?: string }) =>
+    typeof value === "number" && !Number.isSafeInteger(value) && /^-?\d+$/.test(context?.source ?? "")
+      ? BigInt(context?.source ?? "")
+      : value,
+  ) as T;
+}
+
+/**
+ * A parameter value as written: a boolean, a safe-integer `number` or a
+ * `bigint` (int), any other `number` (float), a string, or another JSON
+ * value. A `number` outside the safe range is a float; pass a `bigint` for
+ * an exact 64-bit integer.
+ */
+export type ParameterInputValue = JsonValue | bigint;
+
+/** A parameter value as read back; an int outside the safe range is a `bigint`. */
+export type ParameterValue =
+  | Exclude<ParameterValueWire, { readonly type: "int" }>
+  | { readonly type: "int"; readonly value: number | bigint };
+
+/** One metric sample as read back; a step outside the safe range is a `bigint`. */
+export type MetricPoint = Omit<MetricPointWire, "step"> & { readonly step: number | bigint };
+
+/** Resolved Bifrost table reference returned by {@link ExperimentRun.logTable}. */
+export type RunTableOutput = {
+  /** Logical output name within the Run. */
+  readonly name: string;
+  /** Resolved Bifrost table identity. */
+  readonly table_uid: string;
+  /** Resolved Bifrost table name (`<namespace>.<name>`). */
+  readonly table_name: string;
+};
+
+/** A Run's summary as read back. */
+export type RunSummary = Omit<RunSummaryWire, "parameters" | "metrics"> & {
+  readonly parameters: Readonly<Record<string, ParameterValue>>;
+  readonly metrics: readonly MetricPoint[];
+};
+
+/** A Run read in full. */
+export type RunRecord = Omit<RunRecordWire, "parameters" | "metrics"> & {
+  readonly parameters: Readonly<Record<string, ParameterValue>>;
+  readonly metrics: readonly MetricPoint[];
+};
+
+/**
+ * `summary` with each JSON parameter holding JSON numbers: the tracking
+ * reviver reads every unsafe integer as a `bigint`, which only the signed
+ * 64-bit fields carry.
+ */
+function runRead<T extends { readonly parameters: Readonly<Record<string, ParameterValue>> }>(summary: T): T {
+  const parameters = Object.fromEntries(
+    Object.entries(summary.parameters).map(([name, parameter]) => [
+      name,
+      parameter.type === "json"
+        ? { type: "json", value: JSON.parse(losslessJson(parameter.value)) as JsonValue }
+        : parameter,
+    ]),
+  );
+  return { ...summary, parameters };
+}
+
+/** One page of a tracking read. */
+export type Page<T> = {
+  readonly items: readonly T[];
+  readonly next_cursor?: string;
+};
+
+/** Metric sample fields as written; `step` defaults to 0 and `timestamp` (RFC 3339) to the logging instant. */
+export type MetricInput = {
+  readonly name: string;
+  readonly value: number;
+  readonly step?: number | bigint;
+  readonly timestamp?: string;
+};
+
+/** Parameter fields as written. */
+export type ParameterInput = { readonly name: string; readonly value: ParameterInputValue };
+
+/** One immutable metric sample; validated by the shared Rust client when logged. */
+export class Metric implements MetricInput {
+  readonly name: string;
+  readonly value: number;
+  readonly step: number | bigint;
+  readonly timestamp?: string;
+
+  /**
+   * @param name - The metric name.
+   * @param value - The finite sample value.
+   * @param options - `step`, nonnegative, 0 by default; `timestamp`, an
+   * RFC 3339 instant with an offset, the logging instant by default.
+   */
+  constructor(
+    name: string,
+    value: number,
+    options: { readonly step?: number | bigint; readonly timestamp?: string } = {},
+  ) {
+    this.name = name;
+    this.value = value;
+    this.step = options.step ?? 0;
+    if (options.timestamp !== undefined) {
+      this.timestamp = options.timestamp;
+    }
+  }
+}
+
+/** A portable table cell: a string, a finite safe-integer or float `number`, a boolean or `null`. */
+export type TableCell = string | number | boolean | null;
+
+/**
+ * Portable table rows: ordered, unique column names and equal-width rows of
+ * {@link TableCell}s; validated by the shared Rust client when logged.
+ */
+export class TableData {
+  readonly columns: readonly string[];
+  readonly rows: readonly (readonly TableCell[])[];
+  readonly schema?: Schema;
+
+  /**
+   * @param columns - The column names, in order.
+   * @param rows - The rows, one cell per column.
+   * @param options - `schema`, the Arrow column types; omitted, each column is
+   * inferred from its non-null cells as `Bool`, `Int64`, `Float64` (also for
+   * mixed integers and floats) or `Utf8`. An empty or all-null column, or one
+   * of mixed kinds, needs it. Pass an exact 64-bit integer beyond the safe
+   * range as an Arrow `Int64` table instead.
+   */
+  constructor(
+    columns: readonly string[],
+    rows: readonly (readonly TableCell[])[],
+    options: { readonly schema?: Schema } = {},
+  ) {
+    this.columns = columns;
+    this.rows = rows;
+    if (options.schema !== undefined) {
+      this.schema = options.schema;
+    }
+  }
+}
+
+/** One immutable Run parameter; validated by the shared Rust client when logged. */
+export class Parameter implements ParameterInput {
+  readonly name: string;
+  readonly value: ParameterInputValue;
+
+  /**
+   * @param name - The parameter name.
+   * @param value - Its value; see {@link ParameterInputValue}.
+   */
+  constructor(name: string, value: ParameterInputValue) {
+    this.name = name;
+    this.value = value;
+  }
+}
+
+/** One parameter in its tagged wire shape, keeping any other field for the shared validation to refuse. */
+function parameterWire(parameter: ParameterInput): object {
+  const { value } = parameter;
+  const tagged = (): unknown => {
+    switch (typeof value) {
+      case "undefined":
+        return undefined;
+      case "boolean":
+        return { type: "bool", value };
+      case "bigint":
+        return { type: "int", value };
+      case "string":
+        return { type: "str", value };
+      case "number":
+        return { type: Number.isSafeInteger(value) ? "int" : "float", value };
+      default:
+        return { type: "json", value: jsonSnapshot(`parameters.${parameter.name}`, value).value };
+    }
+  };
+  return { ...parameter, value: tagged() };
+}
+
+/** Options naming the Run `startRun` starts. */
+export type StartRunOptions = {
+  /** Name of the Experiment, declared when missing, or its exact reference. */
+  readonly experiment: string | CardRef;
+  readonly runName?: string;
+  readonly description?: string;
+  readonly labels?: Readonly<Record<string, string>>;
+  readonly parentRunId?: RunId;
+  readonly source?: ExperimentSource;
+  /** Sample the producing host's hardware while the Run records; false by default. */
+  readonly recordHardware?: boolean;
+};
+
+/**
+ * Experiment tracking for one client: start or resume Runs and read what they
+ * recorded. Obtained from {@link WyrdClient.experiments}.
+ */
+export class Experiments {
+  readonly #native: NativeExperiments;
+  readonly #client: WyrdClient;
+
+  /** @internal */
+  constructor(native: NativeExperiments, client: WyrdClient) {
+    this.#native = native;
+    this.#client = client;
+  }
+
+  /**
+   * Start one Run.
+   *
+   * @param options - The Experiment and the Run's optional fields.
+   * @returns The Run's recording handle; end it, or use {@link Experiments.withRun}.
+   * @throws {@link WyrdError} for invalid options or the server's refusal.
+   */
+  async startRun(options: StartRunOptions): Promise<ExperimentRun> {
+    const start = {
+      experiment: options.experiment,
+      run_name: options.runName,
+      description: options.description,
+      labels: options.labels,
+      parent_run_id: options.parentRunId,
+      source: options.source,
+    };
+    const opened = await this.#native.startRun(JSON.stringify(start), options.recordHardware ?? false);
+    return new ExperimentRun(nativeHandle(opened.handle, opened.error), this.#client);
+  }
+
+  /**
+   * Open a new recording handle for one unfinished Run whose previous writer
+   * has stopped. Its accepted history is kept; records the previous writer
+   * never delivered are not.
+   *
+   * @param runId - The Run.
+   * @param options - `recordHardware`, false by default.
+   * @returns The recording handle.
+   * @throws {@link WyrdError} for an unknown or ended Run.
+   */
+  async resumeRun(runId: RunId, options: { readonly recordHardware?: boolean } = {}): Promise<ExperimentRun> {
+    const opened = await this.#native.resumeRun(runId, options.recordHardware ?? false);
+    return new ExperimentRun(nativeHandle(opened.handle, opened.error), this.#client);
+  }
+
+  /**
+   * Start one Run, call `callback` with it, and end it: `finished` when the
+   * callback returns, `killed` when it throws an `AbortError`, `failed`
+   * for any other error. Ending delivers every queued record first. When
+   * the callback fails and ending fails too, both surface as one
+   * `AggregateError`, the callback's error first. A Run whose final delivery
+   * failed stays `running` and resumable.
+   *
+   * @param options - As {@link Experiments.startRun}.
+   * @param callback - The training work.
+   * @returns The callback's value.
+   * @throws The callback's error, the cleanup's {@link WyrdError}, or both
+   * as an `AggregateError`.
+   */
+  async withRun<T>(options: StartRunOptions, callback: (run: ExperimentRun) => T | Promise<T>): Promise<T> {
+    const run = await this.startRun(options);
+    let value: T;
+    try {
+      value = await callback(run);
+    } catch (error) {
+      if (runEnded(run)) {
+        throw error;
+      }
+      const status = error instanceof Error && error.name === "AbortError" ? "killed" : "failed";
+      const cleanup = await run.end(status).then(
+        () => undefined,
+        (cleanupError: unknown) => cleanupError,
+      );
+      throw cleanup === undefined
+        ? error
+        : new AggregateError([error, cleanup], "the Run's callback and its cleanup both failed");
+    }
+    if (!runEnded(run)) {
+      await run.end();
+    }
+    return value;
+  }
+
+  /**
+   * Read one Run in full.
+   *
+   * @param runId - The Run.
+   * @returns The Run.
+   * @throws {@link WyrdError} `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown Run.
+   */
+  async getRun(runId: RunId): Promise<RunRecord> {
+    return runRead(trackingValue<RunRecord>(await this.#native.getRun(runId)));
+  }
+
+  /**
+   * Search the Runs the caller may read.
+   *
+   * @param query - Filters, sort and paging.
+   * @returns One page of summaries.
+   * @throws {@link WyrdError} for an invalid query.
+   */
+  async searchRuns(query: RunQuery = {}): Promise<Page<RunSummary>> {
+    const page = trackingValue<Page<RunSummary>>(await this.#native.searchRuns(losslessJson(query)));
+    return { ...page, items: page.items.map(runRead) };
+  }
+
+  /**
+   * Read one page of a metric's samples.
+   *
+   * @param runId - The Run.
+   * @param name - The metric name.
+   * @param query - Order, time bounds and paging.
+   * @returns One page of samples.
+   * @throws {@link WyrdError} for an unknown Run or invalid query.
+   */
+  async getMetricHistory(runId: RunId, name: string, query: MetricHistoryQuery = {}): Promise<Page<MetricPoint>> {
+    return trackingValue(await this.#native.getMetricHistory(runId, name, JSON.stringify(query)));
+  }
+
+  /**
+   * Read one page of a Run's Artifact outputs, current ones by default.
+   *
+   * @param runId - The Run.
+   * @param query - `path`, `history` and paging.
+   * @returns One page of outputs.
+   * @throws {@link WyrdError} for an unknown Run or invalid query.
+   */
+  async listArtifacts(runId: RunId, query: RunArtifactsQuery = {}): Promise<Page<RunArtifact>> {
+    return trackingValue(await this.#native.listArtifacts(runId, JSON.stringify(query)));
+  }
+
+  /**
+   * Download and verify the Artifact a Run recorded at `path` into the
+   * directory `destination`. A file keeps its basename and a directory its
+   * relative paths; an existing `destination` is replaced only after every
+   * file verifies. Nothing is recorded on the Run.
+   *
+   * @param runId - The Run that recorded the output.
+   * @param path - The output's exact logical path.
+   * @param destination - The directory the Artifact's files are written to.
+   * @param options - `artifact`, an exact Artifact recorded at `path`, such as an earlier snapshot; omitted, the
+   * path's current one.
+   * @returns The bytes written.
+   * @throws {@link WyrdError} `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or unreadable Run,
+   * `WYRD_EXPERIMENT_422_INVALID_INPUT` for a path without an output or an `artifact` not recorded there, and the
+   * download's authorization, transfer and integrity errors.
+   */
+  async downloadArtifact(
+    runId: RunId,
+    path: string,
+    destination: string,
+    options: { readonly artifact?: CardRef } = {},
+  ): Promise<DownloadOutcome> {
+    const artifact = options.artifact === undefined ? null : JSON.stringify(options.artifact);
+    return trackingValue(await this.#native.downloadArtifact(runId, path, destination, artifact));
+  }
+}
+
+/** What one Artifact download wrote. */
+export type DownloadOutcome = {
+  /** Total bytes written to the destination. */
+  readonly bytes_written: number;
+};
+
+/** Whether `end` has been called on `run`, which closes its handle whatever the outcome. */
+let runEnded: (run: ExperimentRun) => boolean;
+
+/** Throw the catalog error a synchronous native call returned, if any. */
+function queued(error: NativeErrorMetadata | null): void {
+  const projected = error === null ? undefined : projectedError(error);
+  if (projected !== undefined) {
+    throw projected;
+  }
+}
+
+/**
+ * The recording handle of one Run.
+ *
+ * Metric, parameter, label and description calls validate and queue
+ * synchronously; success means local acceptance, and delivery runs in the
+ * background. Publication, links and {@link ExperimentRun.end} return
+ * Promises. After `end` every call is refused with
+ * `WYRD_EXPERIMENT_409_RUN_CLOSED`.
+ */
+export class ExperimentRun {
+  readonly #native: NativeExperimentRun;
+  readonly #client: WyrdClient;
+  readonly #experimentRef: CardRef;
+  #status: RunStatus = "running";
+  #ended = false;
+
+  static {
+    runEnded = (run) => run.#ended;
+  }
+
+  /** @internal */
+  constructor(native: NativeExperimentRun, client: WyrdClient) {
+    this.#native = native;
+    this.#client = client;
+    this.#experimentRef = JSON.parse(native.experimentRefJson) as CardRef;
+  }
+
+  /** The Run's identity. */
+  get runId(): RunId {
+    return this.#native.runId;
+  }
+
+  /** The exact Experiment the Run belongs to. */
+  get experimentRef(): CardRef {
+    return this.#experimentRef;
+  }
+
+  /** The name the Run was started with. */
+  get runName(): string | undefined {
+    return this.#native.runName ?? undefined;
+  }
+
+  /** `running` until this handle ends the Run. */
+  get status(): RunStatus {
+    return this.#status;
+  }
+
+  /**
+   * Queue one metric sample.
+   *
+   * @param metric - A {@link Metric} or its fields.
+   * @throws {@link WyrdError} for an invalid sample, a full queue, or an ended handle.
+   */
+  logMetric(metric: MetricInput): void {
+    this.logMetrics([metric]);
+  }
+
+  /**
+   * Queue metric samples, all or none: records, or a name-to-value mapping
+   * sharing `options`.
+   *
+   * @param metrics - Records, or a name-to-value mapping.
+   * @param options - `step` and `timestamp` of every mapped sample; refused with records.
+   * @throws {@link WyrdError} as {@link ExperimentRun.logMetric}.
+   */
+  logMetrics(
+    metrics: readonly MetricInput[] | Readonly<Record<string, number>>,
+    options?: { readonly step?: number | bigint; readonly timestamp?: string },
+  ): void {
+    queued(this.#native.logMetrics(losslessJson(metrics), options === undefined ? null : losslessJson(options)));
+  }
+
+  /**
+   * Queue one parameter; a different value for a recorded name conflicts.
+   *
+   * @param parameter - A {@link Parameter} or its fields.
+   * @throws {@link WyrdError} for an invalid value, a full queue, or an ended handle.
+   */
+  logParameter(parameter: ParameterInput): void {
+    this.logParameters([parameter]);
+  }
+
+  /**
+   * Queue parameters, all or none.
+   *
+   * @param parameters - Records, or a name-to-value mapping.
+   * @throws {@link WyrdError} as {@link ExperimentRun.logParameter}.
+   */
+  logParameters(parameters: readonly ParameterInput[] | Readonly<Record<string, ParameterInputValue>>): void {
+    const records = Array.isArray(parameters)
+      ? (parameters as readonly ParameterInput[])
+      : Object.entries(parameters).map(([name, value]) => ({ name, value }));
+    queued(this.#native.logParameters(losslessJson(records.map(parameterWire))));
+  }
+
+  /**
+   * Queue one label; a repeated key replaces its value.
+   *
+   * @param key - The label key.
+   * @param value - The label value.
+   * @throws {@link WyrdError} for a reserved key, a full queue, or an ended handle.
+   */
+  setLabel(key: string, value: string): void {
+    this.setLabels({ [key]: value });
+  }
+
+  /**
+   * Queue labels, all or none.
+   *
+   * @param labels - Key to value.
+   * @throws {@link WyrdError} as {@link ExperimentRun.setLabel}.
+   */
+  setLabels(labels: Readonly<Record<string, string>>): void {
+    queued(this.#native.setLabels(JSON.stringify(labels)));
+  }
+
+  /**
+   * Queue a new description; `null` clears it.
+   *
+   * @param description - The description.
+   * @throws {@link WyrdError} for an invalid description, a full queue, or an ended handle.
+   */
+  setDescription(description: string | null): void {
+    queued(this.#native.setDescription(description));
+  }
+
+  /**
+   * Attach a local file or directory, published as an Artifact, or an exact
+   * registered Artifact, which is not uploaded again.
+   *
+   * @param source - A local path, or an exact Artifact reference.
+   * @param options - `path`, the Run-relative logical path; the file or
+   * directory name by default.
+   * @returns The exact Artifact reference.
+   * @throws {@link WyrdError} for an unsafe path or a refused publication or association.
+   */
+  async logArtifact(source: string | CardRef, options: { readonly path?: string } = {}): Promise<CardRef> {
+    const [local, card] = typeof source === "string" ? [source, null] : [null, JSON.stringify(source)];
+    return lifecycleValue(await this.#native.logArtifact(local, card, options.path));
+  }
+
+  /**
+   * Publish a rendered PNG or JPEG image: its bytes, or the path of an image file.
+   *
+   * @param image - The encoded image, or the local path of an image file.
+   * @param options - `path`, ending `.png` or `.jpg`/`.jpeg` to match the image.
+   * @returns The exact Artifact reference.
+   * @throws {@link WyrdError} for an unreadable file, an image that is not that encoding, or an unsafe path.
+   */
+  async logPlot(image: Uint8Array | string, options: { readonly path: string }): Promise<CardRef> {
+    return lifecycleValue(
+      typeof image === "string"
+        ? await this.#native.logPlotFile(image, options.path)
+        : await this.#native.logPlot(Buffer.from(image), options.path),
+    );
+  }
+
+  /**
+   * Publish text.
+   *
+   * @param text - The text.
+   * @param options - `path`, the Run-relative logical path.
+   * @returns The exact Artifact reference; unchanged text at the same path returns the same one.
+   * @throws {@link WyrdError} for an unsafe path.
+   */
+  async logText(text: string, options: { readonly path: string }): Promise<CardRef> {
+    return lifecycleValue(await this.#native.logText(text, options.path));
+  }
+
+  /**
+   * Publish one JSON document.
+   *
+   * @param value - The JSON value.
+   * @param options - `path`, ending `.json`.
+   * @returns The exact Artifact reference.
+   * @throws {@link WyrdError} for an unsafe path or one not ending `.json`.
+   */
+  async logJson(value: JsonValue, options: { readonly path: string }): Promise<CardRef> {
+    return lifecycleValue(await this.#native.logJson(strictJson("value", value), options.path));
+  }
+
+  /**
+   * Append rows to the Run's native table output `name`; the first call
+   * registers its Bifrost table from the rows' Arrow schema.
+   *
+   * @param data - Portable {@link TableData}, an Arrow `RecordBatch`, or a `Table` of any number of batches.
+   * @param options - `name`, the logical output name; `layout`, the table's physical layout on first registration.
+   * @returns The resolved Bifrost table the rows land in.
+   * @throws {@link WyrdError} `WYRD_SPEC_400_VALIDATION` for a {@link TableData} cell that is not finite JSON;
+   * `WYRD_EXPERIMENT_422_INVALID_INPUT` for malformed rows or ones whose types cannot be inferred or do not fit
+   * their schema; and for a schema that differs from the registered one. Rows accepted before a failure stay; once
+   * any row of the call may be durable, the failure also stops the Run's recording, so `end` rejects with it and the
+   * Run stays running.
+   */
+  async logTable(
+    data: TableData | RecordBatch | Table,
+    options: { readonly name: string; readonly layout?: PhysicalLayout },
+  ): Promise<RunTableOutput> {
+    const layout = options.layout === undefined ? null : JSON.stringify(options.layout);
+    if (data instanceof TableData) {
+      const rows = strictJson("data", { columns: data.columns, rows: data.rows });
+      const schema = data.schema === undefined ? null : Buffer.from(tableToIPC(new Table(data.schema), "stream"));
+      return trackingValue(await this.#native.logTableRows(options.name, rows, schema, layout));
+    }
+    const table = data instanceof Table ? data : new Table(data);
+    const ipc = Buffer.from(tableToIPC(table, "stream"));
+    return trackingValue(await this.#native.logTable(options.name, ipc, layout));
+  }
+
+  /**
+   * Link a Data Card: an authored one is declared first, an exact reference as is.
+   *
+   * @param card - A `verify.Data` Card or an exact Data reference.
+   * @returns The exact Data reference.
+   * @throws {@link WyrdError} for a Card that is not Data or a refused declaration.
+   */
+  async logData(card: definitions.Data | CardRef): Promise<CardRef> {
+    return this.#link(card, true);
+  }
+
+  /**
+   * Link a Card, such as an exact Model, to the Run: an authored one is
+   * declared first, an exact reference as is.
+   *
+   * @param card - An authored Card or an exact reference.
+   * @returns The exact reference.
+   * @throws {@link WyrdError} for a refused declaration or association.
+   */
+  async logCard(card: AuthoredCard | CardRef): Promise<CardRef> {
+    return this.#link(card, false);
+  }
+
+  /** Declare `card` when authored, then link its exact reference. */
+  async #link(card: AuthoredCard | CardRef, dataOnly: boolean): Promise<CardRef> {
+    const ref =
+      card instanceof definitions.AuthoredCard
+        ? (await (await Cards.connect({ client: this.#client })).declare(card)).root
+        : card;
+    return lifecycleValue(await this.#native.logCard(JSON.stringify(ref), dataOnly));
+  }
+
+  /**
+   * Deliver every queued record, stop hardware sampling, and end the Run.
+   * The handle is closed afterwards either way; a Run whose final delivery
+   * failed stays `running` and resumable. Ending again after a successful
+   * end returns the ended Run for the same status and refuses another with
+   * `WYRD_EXPERIMENT_409_STATUS_CONFLICT`.
+   *
+   * @param status - `finished` by default, `failed` or `killed`.
+   * @returns The ended Run's summary.
+   * @throws {@link WyrdError} for a refused delivery or end.
+   */
+  async end(status: Exclude<RunStatus, "running"> = "finished"): Promise<RunSummary> {
+    this.#ended = true;
+    const summary = runRead(trackingValue<RunSummary>(await this.#native.end(status)));
+    this.#status = summary.status;
+    return summary;
   }
 }

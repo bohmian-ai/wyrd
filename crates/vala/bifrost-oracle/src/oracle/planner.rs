@@ -101,9 +101,9 @@ impl VerificationRowScope {
     /// over `cuts`.
     #[must_use]
     pub(super) fn for_query(context: &AuthorizedQueryContext, cuts: &[PinnedSealedTable]) -> Self {
-        let touches_verification = cuts.iter().any(|cut| {
-            cut.binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
-        });
+        let touches_verification = cuts
+            .iter()
+            .any(|cut| super::is_parent_scoped_table(&cut.binding.table_ref));
         if !touches_verification {
             return Self::NotApplicable;
         }
@@ -155,13 +155,50 @@ impl VerificationRowScope {
 /// every query after rebinding `TableScan::source` to the current cut.
 pub(super) type LogicalPlanCacheKey = (String, Vec<(TableUid, i32)>);
 
+/// Canonical Service-population restriction for plan-cache isolation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum ServicePopulationScope {
+    /// Unscoped query (no Service population restriction).
+    None,
+    /// One exact Service version and its directly declared components.
+    Exact {
+        /// Exact selected Service UID.
+        service_uid: wyrd_spec::ids::CardUid,
+        /// Directly declared exact component UIDs.
+        component_uids: Vec<wyrd_spec::ids::CardUid>,
+    },
+    /// Every row recorded under one Service name.
+    Family(String),
+}
+
+impl ServicePopulationScope {
+    /// Projects `context.population` into a hashable cache-key scope.
+    pub(super) fn for_context(context: &super::AuthorizedQueryContext) -> Self {
+        match context.population.as_deref() {
+            None => Self::None,
+            Some(wyrd_spec::analytics::ResolvedPopulation::Exact {
+                service_uid,
+                component_uids,
+                ..
+            }) => Self::Exact {
+                service_uid: service_uid.clone(),
+                component_uids: component_uids.clone(),
+            },
+            Some(wyrd_spec::analytics::ResolvedPopulation::Family { service_name }) => {
+                Self::Family(service_name.clone())
+            }
+        }
+    }
+}
+
 /// Cache key for post-bind, post-optimization `LogicalPlan` templates.
 ///
 /// Explicitly includes `tenant_id` alongside `(TableUid, current_schema_id)`
-/// pairs, bound parameter values, verification row-visibility scope, and
-/// whether distributed planner settings shaped logical optimization.
-/// Payload-column authorization still runs fresh on every hit after rebinding
-/// `TableScan::source` to the current cut's providers.
+/// pairs, bound parameter values, verification row-visibility scope, Service
+/// population scope, row limit, and whether distributed planner settings
+/// shaped logical optimization. Payload-column authorization still runs fresh
+/// on every hit after rebinding `TableScan::source` to the current cut's
+/// providers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct OptimizedLogicalPlanCacheKey {
     /// Authenticated tenant isolating every cache lookup.
@@ -174,6 +211,10 @@ pub(super) struct OptimizedLogicalPlanCacheKey {
     pub(super) tables: Vec<(TableUid, i32)>,
     /// Canonical verification row-visibility scope for the caller.
     pub(super) verification_scope: VerificationRowScope,
+    /// Canonical Service-population restriction for the caller.
+    pub(super) service_population: ServicePopulationScope,
+    /// Optional server-side row limit injected into the logical plan.
+    pub(super) row_limit: Option<u32>,
     /// Whether distributed planner settings shaped logical optimization.
     pub(super) is_distributed: bool,
 }
@@ -186,6 +227,8 @@ type PhysicalPlanKeyParts<'a> = (
     &'a [CacheableQueryParam],
     &'a [(TableUid, i32, Option<i64>)],
     &'a VerificationRowScope,
+    &'a ServicePopulationScope,
+    Option<u32>,
     usize,
 );
 
@@ -214,8 +257,9 @@ impl std::hash::Hash for dyn PhysicalPlanCacheKeyLookup + '_ {
 ///
 /// Keyed by authenticated tenant, SQL text, bound parameter values, pinned
 /// `(TableUid, current_schema_id, current_snapshot_id)` tuples, verification
-/// row-visibility scope, and the pod's partition cap. Any snapshot advance,
-/// schema evolution, parameter change, or tenant difference misses the cache.
+/// row-visibility scope, Service population scope, row limit, and the pod's
+/// partition cap. Any snapshot advance, schema evolution, parameter change,
+/// or tenant difference misses the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PhysicalPlanCacheKey {
     /// Authenticated tenant isolating every cache lookup.
@@ -228,6 +272,10 @@ pub(super) struct PhysicalPlanCacheKey {
     pub(super) snapshots: Vec<(TableUid, i32, Option<i64>)>,
     /// Canonical verification row-visibility scope for the caller.
     pub(super) verification_scope: VerificationRowScope,
+    /// Canonical Service-population restriction for the caller.
+    pub(super) service_population: ServicePopulationScope,
+    /// Optional server-side row limit injected into the logical plan.
+    pub(super) row_limit: Option<u32>,
     /// Pod-level partition cap derived from CPU and locality ratio.
     pub(super) partition_cap: usize,
 }
@@ -240,6 +288,8 @@ impl PhysicalPlanCacheKeyLookup for PhysicalPlanCacheKey {
             &self.params,
             &self.snapshots,
             &self.verification_scope,
+            &self.service_population,
+            self.row_limit,
             self.partition_cap,
         )
     }
@@ -271,6 +321,10 @@ pub(super) struct PhysicalPlanCacheKeyRef<'a> {
     pub(super) snapshots: &'a [(TableUid, i32, Option<i64>)],
     /// Canonical verification row-visibility scope for the caller.
     pub(super) verification_scope: &'a VerificationRowScope,
+    /// Canonical Service-population restriction for the caller.
+    pub(super) service_population: &'a ServicePopulationScope,
+    /// Optional server-side row limit injected into the logical plan.
+    pub(super) row_limit: Option<u32>,
     /// Pod-level partition cap derived from CPU and locality ratio.
     pub(super) partition_cap: usize,
 }
@@ -283,6 +337,8 @@ impl PhysicalPlanCacheKeyLookup for PhysicalPlanCacheKeyRef<'_> {
             self.params,
             self.snapshots,
             self.verification_scope,
+            self.service_population,
+            self.row_limit,
             self.partition_cap,
         )
     }
@@ -1113,6 +1169,7 @@ impl OraclePlanner {
             // manifest, or data object is opened: the first point at which
             // every table has its registered UID.
             super::authorize_resolved_tables(context, &identities)?;
+            profile.record_sources(context, &identities);
             let materialize = profile.cut_materialize.timer();
             let materialized = futures_util::future::try_join_all(
                 cut.into_iter()
@@ -1268,7 +1325,7 @@ mod tests {
     use datafusion::execution::context::SessionContext;
     use std::sync::Arc;
 
-    use super::{local_ratio, register_session_table};
+    use super::{ServicePopulationScope, local_ratio, register_session_table};
     use crate::catalog::{TableRef, TenantTableBinding};
     use crate::namespaces::BifrostNamespace;
     use wyrd_spec::DataTenantId;
@@ -1287,6 +1344,8 @@ mod tests {
             sql: sql.to_owned(),
             params: Vec::new(),
             deadline_ms: None,
+            profile: false,
+            row_limit: None,
         }
     }
 
@@ -1616,6 +1675,8 @@ mod tests {
             params: Vec::new(),
             tables: vec![(table_uid, 0)],
             verification_scope,
+            service_population: super::ServicePopulationScope::None,
+            row_limit: None,
             is_distributed: false,
         };
         let empty_logical = datafusion::logical_expr::LogicalPlan::EmptyRelation(
@@ -1645,6 +1706,8 @@ mod tests {
             params: Vec::new(),
             snapshots: vec![(table_uid, 0, Some(1))],
             verification_scope,
+            service_population: super::ServicePopulationScope::None,
+            row_limit: None,
             partition_cap: 4,
         };
         let empty_phys: Arc<dyn ExecutionPlan> =
@@ -1809,6 +1872,8 @@ mod tests {
             params: Vec::new(),
             snapshots: Vec::new(),
             verification_scope: VerificationRowScope::NotApplicable,
+            service_population: ServicePopulationScope::None,
+            row_limit: None,
             partition_cap: 4,
         };
         let phys_bytes = estimate_physical_plan_bytes(&phys_key, &phys_template);
@@ -1884,6 +1949,8 @@ mod tests {
             params: Vec::new(),
             tables: Vec::new(),
             verification_scope: VerificationRowScope::NotApplicable,
+            service_population: ServicePopulationScope::None,
+            row_limit: None,
             is_distributed: false,
         };
         planner.put_optimized_logical_plan(opt_key.clone(), logical);
@@ -1964,6 +2031,8 @@ mod tests {
             params: Vec::new(),
             tables: Vec::new(),
             verification_scope: super::VerificationRowScope::NotApplicable,
+            service_population: super::ServicePopulationScope::None,
+            row_limit: None,
             is_distributed: false,
         };
         let physical = super::PhysicalPlanCacheKey {
@@ -1972,6 +2041,8 @@ mod tests {
             params: Vec::new(),
             snapshots: Vec::new(),
             verification_scope: super::VerificationRowScope::NotApplicable,
+            service_population: super::ServicePopulationScope::None,
+            row_limit: None,
             partition_cap: 1,
         };
         ((sql.to_owned(), Vec::new()), optimized, physical)

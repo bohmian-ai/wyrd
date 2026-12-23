@@ -15,7 +15,7 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType;
 use serde::Deserialize;
 use wyrd_client::bifrost::BifrostClientError;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_tonic::prost::Message as _;
 
 use super::support::PeerJourneyError;

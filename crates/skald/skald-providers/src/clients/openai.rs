@@ -11,7 +11,10 @@ use reqwest::Method;
 use reqwest::header::HeaderValue;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use skald_spec::{ProviderRequest, ProviderResponse};
+use skald_spec::{
+    MessageNum, NativeCompactionResult, OpenAiResponsesCompactRequest,
+    OpenAiResponsesCompactResponse, ProviderRequest, ProviderResponse, TokenUsage,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
@@ -31,6 +34,8 @@ pub enum OpenAiRoute {
     ChatCompletions,
     /// `POST {base}/responses`.
     Responses,
+    /// `POST {base}/responses/compact`.
+    ResponsesCompact,
     /// `POST {base}/embeddings`.
     Embeddings,
 }
@@ -41,6 +46,7 @@ impl OpenAiRoute {
         match self {
             Self::ChatCompletions => "/chat/completions",
             Self::Responses => "/responses",
+            Self::ResponsesCompact => "/responses/compact",
             Self::Embeddings => "/embeddings",
         }
     }
@@ -672,6 +678,36 @@ impl OpenAiClient {
         })
     }
 
+    /// Sends one OpenAI Responses native compaction request to
+    /// `POST {base}/responses/compact`.
+    ///
+    /// Uses the same auth headers, transport, and bounded transient retry
+    /// policy as [`Self::send_native`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProviderError::Auth`] when credentials cannot be presented,
+    /// [`ProviderError::Status`] for a non-success answer,
+    /// [`ProviderError::Connect`], [`ProviderError::Upstream`], or
+    /// [`ProviderError::Timeout`] when the exchange fails, and
+    /// [`ProviderError::Decode`] when the body cannot be encoded or the answer
+    /// decoded.
+    pub async fn compact_responses(
+        &self,
+        request: &OpenAiResponsesCompactRequest,
+    ) -> ProviderResult<OpenAiResponsesCompactResponse> {
+        let url = self.url(OpenAiRoute::ResponsesCompact);
+        super::send_json_with_retry(
+            &self.transport,
+            "openai",
+            &url,
+            self.auth.headers()?,
+            &request,
+            &self.retry,
+        )
+        .await
+    }
+
     /// Sends a native OpenAI request.
     ///
     /// # Errors
@@ -997,6 +1033,21 @@ impl ProviderClient for OpenAiClient {
                 super::request_variant_label(other),
             )),
         }
+    }
+
+    async fn compact(
+        &self,
+        request: &ProviderRequest,
+    ) -> ProviderResult<Option<NativeCompactionResult>> {
+        let ProviderRequest::OpenAiResponses(responses_request) = request else {
+            return Ok(None);
+        };
+        let compact_request = OpenAiResponsesCompactRequest::from(responses_request);
+        let response = self.compact_responses(&compact_request).await?;
+        Ok(Some(NativeCompactionResult {
+            continuation: vec![MessageNum::OpenAiResponses(response.output)],
+            usage: response.usage.map(TokenUsage::from),
+        }))
     }
 }
 
@@ -1535,5 +1586,176 @@ mod variant_mismatch {
             .expect_err("variant mismatch");
 
         assert_eq!(error.code(), "SKALD_PROVIDERS_400_VARIANT_MISMATCH");
+    }
+}
+
+#[cfg(test)]
+mod context_compaction {
+    use serde_json::json;
+    use skald_spec::{
+        AccountingMethod, MessageNum, OpenAiChatRequest, OpenAiResponseItem,
+        OpenAiResponsesRequest, ProviderName, ProviderRequest,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::{ProviderClient, ProviderError, common};
+
+    /// `OpenAiClient::compact` posts `OpenAiResponses` requests to
+    /// `/responses/compact`, preserves opaque `compaction` output items verbatim,
+    /// and returns provider-reported token usage.
+    #[tokio::test]
+    async fn responses_native_compaction_round_trips_over_http() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses/compact"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "cmp_resp_1",
+                "object": "response.compaction",
+                "created_at": 1_740_000_042,
+                "output": [
+                    {
+                        "type": "compaction",
+                        "id": "cmp_item_1",
+                        "encrypted_content": "opaque-encrypted-continuation-v1"
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Continue verifying run A"}]
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 900,
+                    "output_tokens": 140,
+                    "total_tokens": 1040,
+                    "input_tokens_details": {"cached_tokens": 100},
+                    "output_tokens_details": {"reasoning_tokens": 20}
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let request: OpenAiResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "instructions": "Verify evidence strictly.",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect run A"}]}
+            ]
+        }))
+        .expect("responses request decodes");
+
+        let client = common::openai_client(&server.uri());
+        let compacted = client
+            .compact(&ProviderRequest::OpenAiResponses(request))
+            .await
+            .expect("native compaction succeeds")
+            .expect("responses route supports native compaction");
+
+        assert_eq!(compacted.continuation.len(), 1);
+        let MessageNum::OpenAiResponses(items) = &compacted.continuation[0] else {
+            panic!("expected OpenAiResponses continuation");
+        };
+        assert_eq!(items.len(), 2);
+        assert!(matches!(
+            &items[0],
+            OpenAiResponseItem::Compaction {
+                id: Some(id),
+                encrypted_content,
+            } if id == "cmp_item_1" && encrypted_content == "opaque-encrypted-continuation-v1"
+        ));
+        let usage = compacted.usage.expect("provider compaction usage returned");
+        assert_eq!(usage.input_tokens, 900);
+        assert_eq!(usage.output_tokens, 140);
+        assert_eq!(usage.cache_read_input_tokens, 100);
+        assert_eq!(usage.reasoning_tokens, 20);
+
+        let expected_body = json!({
+            "model": "gpt-4o",
+            "instructions": "Verify evidence strictly.",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Inspect run A"}]}
+            ]
+        })
+        .to_string();
+        common::assert_received_body(&server, &expected_body).await;
+    }
+
+    /// OpenAI Chat Completions has no native compaction route and returns `Ok(None)`.
+    #[tokio::test]
+    async fn chat_completions_compact_returns_none_without_http_call() {
+        let server = MockServer::start().await;
+        let request: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .expect("chat request decodes");
+
+        let result = common::openai_client(&server.uri())
+            .compact(&ProviderRequest::OpenAiChatCompletion(request))
+            .await
+            .expect("unsupported route returns Ok(None)");
+        assert!(result.is_none());
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("wiremock records requests")
+                .is_empty()
+        );
+    }
+
+    /// HTTP failures on `/responses/compact` surface as `ProviderError::Status`.
+    #[tokio::test]
+    async fn responses_native_compaction_propagates_http_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/responses/compact"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("{\"error\":\"invalid\"}"))
+            .mount(&server)
+            .await;
+
+        let request: OpenAiResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "input": "hello"
+        }))
+        .expect("responses request decodes");
+
+        let error = common::openai_client(&server.uri())
+            .compact(&ProviderRequest::OpenAiResponses(request))
+            .await
+            .expect_err("HTTP 400 fails native compaction");
+        assert!(matches!(error, ProviderError::Status { status: 400, .. }));
+    }
+
+    /// Default `count_input_tokens` delegates to the local conservative calculator
+    /// and rejects unsupported dialects explicitly.
+    #[tokio::test]
+    async fn count_input_tokens_defaults_to_conservative_calculator_and_rejects_raw() {
+        let client = common::openai_client("http://localhost");
+        let request: OpenAiResponsesRequest = serde_json::from_value(json!({
+            "model": "gpt-4o",
+            "instructions": "Be brief.",
+            "input": "Inspect run A"
+        }))
+        .expect("responses request decodes");
+
+        let count = client
+            .count_input_tokens(&ProviderRequest::OpenAiResponses(request))
+            .await
+            .expect("supported request counts");
+        assert_eq!(count.accounting_method, AccountingMethod::Conservative);
+        assert!(count.input_tokens > 0);
+
+        let raw = ProviderRequest::RawV1 {
+            provider: ProviderName::OpenAi,
+            body: json!({"prompt": "hi"}),
+        };
+        let error = client
+            .count_input_tokens(&raw)
+            .await
+            .expect_err("raw_v1 fails context accounting");
+        assert!(matches!(error, ProviderError::BadRequest { .. }));
     }
 }

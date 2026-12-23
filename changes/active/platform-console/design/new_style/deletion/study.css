@@ -1,0 +1,66 @@
+.deleteStudy{max-width:1320px;margin:auto;container-type:inline-size;font-size:13px}
+.deleteStudy :is(.entryD,.titleD,.buttonsD,.targetD,.verifiedD,.linksD,.windowD>div,.wordD,.btn,.backD){display:flex;align-items:center;gap:9px}
+.deleteStudy .btn{justify-content:center;height:32px;font-size:12.5px}
+.deleteStudy h1{font-size:20px;letter-spacing:-.035em;font-weight:600;margin:0}
+.deleteStudy p,.deleteStudy small,.windowD span{font-size:12.5px;color:var(--muted);line-height:1.55;margin:4px 0 0}
+.deleteStudy small{font-size:12px}
+.deleteStudy h2{display:flex;gap:8px;align-items:center;font-size:14px;letter-spacing:-.015em}
+.deleteStudy .backD,.deleteStudy .linksD a,.alertD a{font-size:12.5px;color:var(--accent);font-weight:550}
+.deleteStudy :is(.linksD a,.alertD a){display:inline-flex;align-items:center;gap:4px}
+.deleteStudy a:hover{text-decoration:underline}
+.titleD{min-height:38px}
+.titleD h1{border-left:1px solid var(--edge);padding-left:14px;margin-left:5px}
+.entryD{border:1px solid var(--edge);margin-bottom:14px;padding:14px 17px;border-radius:7px}
+.entryD .warnD{color:var(--bad)}
+.alertD,.pointD{display:flex;align-items:flex-start;gap:12px}
+.alertD{padding:14px 17px;border-radius:7px;background:color-mix(in srgb,var(--bad) 6%,var(--bg));border:1px solid color-mix(in srgb,var(--bad) 23%,var(--edge));margin:16px 0 21px}
+.alertD>svg{color:var(--bad);flex:none}
+.alertD p{margin-top:3px}
+.gridD{display:grid;grid-template-columns:minmax(0,1fr) minmax(350px,35%);gap:21px;align-items:start}
+.deleteStudy :is(.impactD,.confirmD,.exportD,.authD,.windowD){padding:18px 20px}
+.pointD{border-bottom:1px solid var(--edge);padding:15px 0}
+.pointD:last-child{border:0;padding-bottom:0}
+.pointD svg,.exportD svg,.authD svg{color:var(--accent);flex:none;margin-top:1px}
+.pointD b,.targetD b,.deadlineD b,.entryD b{font-weight:570}
+.linksD{margin-top:12px}
+.linksD a+a{margin-left:12px}
+.targetD{margin:18px 0 0}
+.targetD p{margin:0}
+.avatarD{width:36px;height:36px;border-radius:8px;background:var(--soft);color:var(--accent);display:grid;place-items:center;font-weight:650;font-size:16px}
+.deadlineD{display:grid;gap:3px;background:var(--sub);border-radius:5px;margin:16px 0;padding:10px 13px}
+.deadlineD small,.windowD small{margin:0}
+.confirmD label{display:block;font-size:12.5px}
+.confirmD input{border:1px solid var(--bar);padding:8px 10px;border-radius:5px;margin:7px 0;width:100%;background:var(--bg)}
+.confirmD input:focus{outline:2px solid var(--accent)}
+.verifiedD{color:var(--good);font-size:12px;margin-top:5px}
+.buttonsD{justify-content:end;margin-top:22px}
+.deleteStudy .btn.dangerD{background:var(--bad);color:var(--bg);border:none;font-weight:600}
+.deleteStudy .btn.dangerD:disabled{background:var(--sub);color:var(--muted);border:1px solid var(--edge);cursor:default}
+.deleteStudy .btn.primary{color:var(--ink)}
+.authD{max-width:485px;margin:75px auto}
+.authD h2{margin:15px 0 6px;font-size:18px}
+.authD small{display:block;margin-top:17px}
+.authD .btn svg{color:inherit}
+#dialogD{width:590px;max-width:95%;max-height:92vh;padding:22px;border:1px solid var(--edge);border-radius:10px;background:var(--bg);color:var(--fg)}
+#dialogD::backdrop{background:#20132777}
+#dialogD section{border:0;padding:0;margin:14px 0}
+#dialogD .pointD{padding:9px 0}
+#dialogD .pointD p{margin-top:2px}
+#dialogD .confirmD{margin-bottom:0}
+#dialogD .confirmD h2,#dialogD .targetD,#dialogD .impactD h2{display:none}
+#dialogD .buttonsD{margin-top:12px}
+body:has(.soloD) :is(nav,aside,footer,.barM){display:none}
+body:has(.soloD) main{grid-column:1/-1;grid-row:1/-1}
+.recoverD{max-width:556px;margin:clamp(30px,11vh,135px) auto}
+.wordD{font-size:19px;font-weight:660;margin-bottom:30px;letter-spacing:-.04em}
+.wordD>span{display:grid;place-items:center;width:33px;height:33px;background:var(--rail);border-radius:7px}
+.wordD .mark{margin:0;width:25px;height:25px}
+.recoverD h1{font-size:23px}
+.recoverD>p{font-size:14px;margin:9px 0 19px}
+.windowD{background:var(--sub);font-size:12.5px}
+.trackD{height:6px;border-radius:6px;background:var(--edge);margin:16px 0 12px}
+.trackD i{display:block;width:53.333%;height:100%;background:var(--accent);border-radius:inherit}
+.recoverD .buttonsD{margin-top:20px}
+@container(max-width:830px){.gridD{display:block}.titleD,.entryD,.buttonsD,.windowD>div{flex-wrap:wrap}.deleteStudy .titleD small{display:none}}
+.deleteStudy .entryD{margin-top:20px}
+body:has(.deleteStudy) footer>span:last-child{display:none}

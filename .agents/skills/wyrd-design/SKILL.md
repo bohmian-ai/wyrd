@@ -1,25 +1,37 @@
 ---
 name: wyrd-design
-description: Settle a Wyrd change's solution, implementation flow, material decisions, and observable success with the user, maintaining design notes for wyrd-spec and wyrd-plan. Use for exploring or resuming a design; ordinary advice and implementation belong to their existing workflows.
+description: Scope a Wyrd initiative, feature or change with the user. Agree on shared architecture and select the smallest safe deliverable before specification.
 ---
 
 # Wyrd Design
 
-Help the user turn an idea into the simplest evidence-backed implementation
-proposal that solves the agreed problem. Maintain the design record throughout
-the conversation. The user owns the decisions and decides when design is
-finished. Produce a decision-complete implementation proposal for `$wyrd-spec`
-to record and `$wyrd-plan` to divide into deliverable tasks. Preserve the shared
-handoff agreement; do not expand scope to make the proposal seem complete.
+Start with the user's outcome. The user owns design decisions and finalization.
 
 ## Start or resume
 
-Create `changes/active/<slug>/design/notes.md` at the start of a new design,
-using a short descriptive lowercase slug with internal hyphens. Reuse the
-user's packet when supplied; do not attach a new idea to an unrelated active
-change. Clarify an ambiguous packet before writing. Resume existing notes
-without overwriting decisions or supplemental work. Do not create an empty
-spec or task set, switch branches, stage, or commit.
+Before creating files, apply the [scope classification](../../../changes/spec-driven-development.md#change-artifact-lifecycle).
+State the proposed scope and why. Ask what can ship independently, what must
+move together and whether one failure should hold up the rest. Use available
+evidence to answer before asking the user. Preserve the entire goal even when
+only one increment is selected.
+
+- For an initiative or a feature spanning several changes, maintain shared
+  decisions in `changes/initiatives/<slug>/design.md` and a short `roadmap.md`
+  with outcomes, dependencies, status and the next recommended change. Settle
+  the shared architecture, risks, migration and release conditions. Defer the
+  private design, detailed tests and tasks of future capabilities.
+- For a selected change, use `changes/active/<slug>/design/notes.md`. Link
+  relevant shared decisions. Skip roadmap files for a single change. Identify
+  the smallest meaningful result, what carries forward and what stays on
+  the roadmap. Explain any constraint that prevents independent release.
+- For example, a console rebuild can share session and routing decisions.
+  Verification search can precede dashboards. If a cutover forbids releasing
+  either separately, keep that release constraint explicit while identifying
+  independently reviewable integration points.
+
+Use short lowercase slugs with internal hyphens. Resume supplied work in place.
+Do not overwrite decisions, attach unrelated ideas, create empty packets,
+switch branches, stage or commit.
 
 Read `AGENTS.md` and the relevant parts of
 [spec-driven development](../../../changes/spec-driven-development.md).
@@ -39,7 +51,7 @@ Status: exploring
 ## Problem
 ## Desired outcome
 ## Constraints and non-goals
-## Proposed implementation
+## Proposed architecture and end-to-end flow
 ## Evidence and rationale
 ## Decisions and alternatives
 ## Standards conflicts
@@ -61,49 +73,69 @@ explicitly defers. For new work, identify the existing boundaries it must fit.
 For a refactor, state the structural outcome and the behavior callers will
 continue to observe. Include the user's implementation idea when supplied.
 
-Ask the material question that most affects the next decision. Avoid a fixed
-questionnaire and questions already answered by available context. Record the
-agreed problem and outcome before moving into implementation discussion; use
-ordinary conversational agreement rather than a separate approval ceremony.
-Keep agent assumptions and proposals distinct from user decisions. Silence is
-not agreement. Revisit the problem if later evidence shows it was misframed.
+When resuming, explain how the existing proposal serves the full goal.
+Use the workload, success measures and decisions already supplied. Examples
+and implementation order do not narrow the outcome. Record the agreed problem
+and outcome through ordinary conversation. Revisit them if evidence changes.
+Keep recommendations distinct from user decisions. Silence is not agreement.
 
-## Develop the implementation proposal
+## Design the architecture together
 
-Start from the user's suggested approach when one exists. Investigate it fairly
-before replacing it. Otherwise inspect the existing workflow and propose the
-smallest sufficient extension.
+Start with the user's approach when supplied. Trace the current flow through
+its owners, callers, tests and configuration. Identify the gap and propose
+the simplest complete architecture that closes it. For new capabilities,
+show how they fit the surrounding system and how existing callers benefit.
 
-Research only questions that could change the proposal. Inspect existing
-owners, callers, tests, and relevant configuration before inventing machinery.
-Compare complete workflows, not just reusable leaf calls. For uncertain or
-current external facts, use primary documentation or original research. Link
-repository paths/symbols and primary sources near the claims they support.
-Distinguish verified facts, inferences, untested hypotheses, and user choices;
-never imply inspection or experimental verification that did not occur.
+Research relevant systems, algorithms and prior work where the evidence
+could change the design. Link repository symbols and primary sources near
+the claims they support. Distinguish observations from estimates and untested
+hypotheses. If evidence is missing, describe the experiment that would settle
+the question. Design work alone does not authorize production edits or runs.
 
-Explain enough for the user to assess:
+Walk the user through the proposed solution from real inputs to observable
+results. Explain what each component owns, how its interfaces connect, where
+data lives and how it moves. Choose data structures, algorithms, storage
+layouts and execution strategies where they materially affect the outcome.
+Explain how the design meets the expected workload, where time and memory
+go, and which costs or limits remain. Use diagrams or sketches when helpful.
 
-- the end-to-end flow, its actual inputs and sources, what changes, what each
-  part produces and consumes, and what can be reused;
-- affected owners and consumers, including public surfaces or stored data;
-- important success, failure, edge, and transition behavior where relevant;
-- why the approach achieves the agreed outcome, its costs and limitations;
-- where the changed and preserved outcomes can be observed, which existing
-  checks exercise those boundaries, and where new proof is needed;
-- supporting evidence and uncertainties that could change the choice.
+## Ask for design decisions
 
-Algorithms, code sketches, and possible module changes are welcome when they
-resolve a real question. Label suggested private mechanics separately from
-explicit user constraints and expensive-to-reverse decisions. Design research
-does not authorize production changes. Do not change production code or run
-consequential experiments without user authorization; describe a useful
-experiment when evidence is missing.
+Ask only about decisions the available evidence and prior agreement leave
+open. Include all four elements with every material interview question,
+including follow-ups and multiple-choice prompts:
 
-Offer alternatives only for meaningful trade-offs; do not manufacture an option
-count. Develop the strongest simple proposal and explain when another approach
-would win. Update the notes after material decisions, evidence, or proposal
-changes rather than leaving the record until finalization.
+1. **Context** — Explain why the decision matters and what it affects.
+2. **Options** — Compare viable approaches against the same goals and
+   constraints. Explain the tradeoffs without inventing alternatives.
+3. **Recommendation** — State which approach you recommend, why it fits
+   and what evidence would change your recommendation.
+4. **Question** — Ask the user for the specific decision that remains open.
+
+Keep the question self-contained. A preselected option alone does not explain
+a recommendation. The user decides. Update the notes after material discoveries
+and decisions.
+
+## Resolve material decisions in the design
+
+For the selected change or shared boundary, trace each affected path.
+Settle choices that affect correctness, resource guarantees, concurrency,
+ownership, failure behavior or required proof, even inside private code.
+As applicable, explain the following where relevant.
+
+- which module and type own each capability, how sibling callers reach it
+  and which superseded paths or flags the change removes;
+- who creates, shares, isolates and releases state on success, cancellation
+  and failure, and how errors reach the caller;
+- which admission or reservation precedes allocation, what runs concurrently
+  and which owner accounts for each event exactly once;
+- where callers observe changed and preserved behavior, which checks reach
+  those boundaries and how a plausible regression would be detected.
+
+Identify conflicting test expectations and the decision needed to replace
+or retire each one. Preserve coverage of continuing guarantees. Leave
+scenario details to planning and executable tests and private choices to
+implementation.
 
 ## Keep complexity earned
 
@@ -152,8 +184,9 @@ design ready for handoff. Do not reopen settled decisions or require another
 round to resolve ordinary private coding choices. Record those choices as
 implementation-owned. A resumed design returns to `exploring` while revised.
 
-Finalization makes the design ready for specification, not approved for
-implementation. Return the notes path, agreed approach, connected flow and
-proof, and any remaining private choices. Do not automatically invoke
+For an initiative or multi-change feature, return the shared design, roadmap
+and recommended next outcome. Wait for selection before creating a child packet.
+For a finalized change, return the notes path, agreed approach, connected
+flow and proof, and any remaining private choices. Do not automatically invoke
 `$wyrd-spec` or `$wyrd-plan`. The spec records the agreement for human approval;
 planning uses both that approved contract and this design to write tasks.

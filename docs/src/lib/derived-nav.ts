@@ -3,6 +3,7 @@
 // topic order. Sections appear only once they hold a published page, so the
 // sidebar, pager, and shell links never point at an empty destination.
 
+import type { Folder, Item, Root } from 'fumadocs-core/page-tree';
 import type { DocMetadata, Section } from './content.js';
 import { SECTIONS, TOPICS, allSlugs, getEntry } from './content.js';
 
@@ -20,25 +21,11 @@ export function inPrimaryNav(meta: DocMetadata, drafts = false): boolean {
   return (drafts || !meta.draft) && meta.pillar !== 'fathom';
 }
 
-// Convert a content slug to a base-free nav path. Empty slug → root '/';
-// all others get a leading and trailing slash for canonical form.
-function slugToPath(slug: string): string {
+// Convert a content slug to a base-free site path. Empty slug → root '/';
+// all others get a leading and trailing slash for canonical form. The router
+// adds the deploy base, so paths here never carry it.
+export function slugToPath(slug: string): string {
   return slug === '' ? '/' : `/${slug}/`;
-}
-
-// Strip a leading base segment from a browser pathname. nav paths are
-// base-free; the SvelteKit router gives base-prefixed pathnames.
-// Mirrors `paths.base = '/wyrd'` in svelte.config.js.
-export function stripBase(pathname: string, base = '/wyrd'): string {
-  if (base && pathname.startsWith(base)) {
-    const rest = pathname.slice(base.length);
-    return rest === '' ? '/' : rest;
-  }
-  return pathname;
-}
-
-function normalize(path: string): string {
-  return path === '/' ? '/' : path.replace(/\/$/, '');
 }
 
 // Arrange entries into sections (approved order), topics (approved order), and
@@ -67,14 +54,11 @@ export function buildNav(entries: NavEntry[], drafts = false): NavGroup[] {
   return groups;
 }
 
-// Lazily computed and memoized. buildNav() reads content.ts's module-level
-// `bySlug`, and content.ts's eager content glob transitively imports the
-// components that import this module — so computing at top level would re-enter
-// content.ts mid-initialization and read `bySlug` in its TDZ. Deferring the
-// first build to first access (sidebar render / siblings call) breaks that cycle.
+// Lazily computed and memoized: the first build waits for first access, after
+// content.ts has finished evaluating its content glob.
 let cache: NavGroup[] | undefined;
 
-// Sidebar tree for the published content: ordered sections with their pages.
+// Navigation for the published content: ordered sections with their pages.
 // The dev server also shows drafts so they can be reviewed in place.
 export function navGroups(): NavGroup[] {
   return (cache ??= buildNav(
@@ -83,37 +67,28 @@ export function navGroups(): NavGroup[] {
   ));
 }
 
+// The sidebar as a Fumadocs page tree: each section is a collapsible folder,
+// and Build and verify's topics are folders inside it. The layout opens the
+// folder holding the current page and derives the previous/next pager from
+// this order, so the sidebar, the pager, and llms.txt always agree.
+export function pageTree(nav = navGroups()): Root {
+  const page = (item: NavItem): Item => ({ type: 'page', name: item.label, url: item.path });
+  return {
+    name: 'Wyrd docs',
+    children: nav.map(
+      (group): Folder => ({
+        type: 'folder',
+        name: group.label,
+        children: group.topics.flatMap<Folder | Item>((topic) =>
+          topic.label ? [{ type: 'folder', name: topic.label, children: topic.items.map(page) }] : topic.items.map(page)
+        )
+      })
+    )
+  };
+}
+
 // First published page of a section, or undefined while the section is empty.
 // Shell and landing links resolve through this so they never outrun content.
 export function firstPage(section: Section, nav = navGroups()): NavItem | undefined {
   return nav.find((group) => group.label === section)?.items[0];
-}
-
-// Section and page for a base-prefixed browser pathname: the current-location
-// cue shown by the sidebar and the narrow-screen navigation control.
-export function locate(
-  pathname: string,
-  base = '/wyrd',
-  nav = navGroups()
-): { section: Section; item: NavItem } | undefined {
-  const target = normalize(stripBase(pathname, base));
-  for (const group of nav) {
-    const item = group.items.find((it) => normalize(it.path) === target);
-    if (item) return { section: group.label, item };
-  }
-  return undefined;
-}
-
-// Return the prev and next pages relative to a given browser pathname.
-// pathname is base-prefixed (e.g. `/wyrd/cards/`); comparison is base-normalized.
-export function siblings(
-  pathname: string,
-  base = '/wyrd',
-  nav = navGroups()
-): { prev?: NavItem; next?: NavItem } {
-  const flat = nav.flatMap((group) => group.items);
-  const target = normalize(stripBase(pathname, base));
-  const i = flat.findIndex((it) => normalize(it.path) === target);
-  if (i === -1) return {};
-  return { prev: flat[i - 1], next: flat[i + 1] };
 }

@@ -63,6 +63,9 @@ pub enum GatewayResource {
     /// Tenant payload capture policy.
     #[command(subcommand)]
     CapturePolicy(CaptureVerb),
+    /// Read price catalog freshness, prices in force, quota consumption,
+    /// deployment cooldown, and metadata recording health.
+    Status,
 }
 
 /// Provider credential operations.
@@ -219,6 +222,7 @@ impl GatewayCommand {
                 ),
                 CaptureVerb::Get => print(&gateway.capture_policy().await?),
             },
+            GatewayResource::Status => print(&gateway.status().await?),
         }?;
         Ok(ExitCode::SUCCESS)
     }
@@ -694,7 +698,8 @@ mod tests {
         assert!(TestCli::try_parse_from(["wyrd", "credential", "get", "Bad Name"]).is_err());
     }
 
-    /// Capture policy has no delete verb; other policies do.
+    /// Capture policy has no delete verb; other policies do; status only
+    /// reads.
     #[test]
     fn gateway_parser_matches_policy_lifecycles() {
         assert!(matches!(
@@ -705,5 +710,13 @@ mod tests {
             GatewayResource::GovernancePolicy(PolicyVerb::Delete)
         ));
         assert!(TestCli::try_parse_from(["wyrd", "capture-policy", "delete"]).is_err());
+        assert!(matches!(
+            TestCli::try_parse_from(["wyrd", "status"])
+                .expect("status parses")
+                .command
+                .resource,
+            GatewayResource::Status
+        ));
+        assert!(TestCli::try_parse_from(["wyrd", "status", "delete"]).is_err());
     }
 }

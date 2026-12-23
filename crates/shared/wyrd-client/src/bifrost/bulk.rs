@@ -494,6 +494,7 @@ mod tests {
                 ..HttpConfig::default()
             },
             credential: Some("test-bearer-token".to_owned().into()),
+            tenant: Some("acme".to_owned()),
             token_cache: TokenCacheMode::InMemory,
             ..ClientConfig::default()
         })
@@ -674,7 +675,9 @@ mod tests {
         };
 
         Mock::given(method("POST"))
-            .and(path("/v1/bifrost/tables/ns.sub/events/bulk-load"))
+            .and(path(
+                "/v1/tenants/acme/bifrost/tables/ns.sub/events/bulk-load",
+            ))
             .and(query_param("expected_table_version", "2"))
             .and(header(
                 "content-type",

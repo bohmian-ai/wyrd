@@ -1,7 +1,7 @@
 //! Tenant-admin CRUD contracts for trusted OIDC issuers and workload bindings.
 //!
 //! These are the public HTTP request/response shapes for
-//! `POST/GET/DELETE /v1/admin/trusted-issuers` and `/v1/admin/workload-bindings`.
+//! `POST/GET/DELETE /v1/tenants/{tenantKey}/admin/trusted-issuers` and `/v1/tenants/{tenantKey}/admin/workload-bindings`.
 //! They are plain data: every mapping to or from the server-side domain and
 //! row types lives in `wyrd-server`, so this module stays pure contract and is
 //! reusable by the CLI and SDK without depending on the server.
@@ -61,7 +61,7 @@ pub enum IssuerTokenPolicy {
     Workload,
 }
 
-/// `POST /v1/admin/trusted-issuers` body.
+/// `POST /v1/tenants/{tenantKey}/admin/trusted-issuers` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -98,7 +98,7 @@ pub struct CreateTrustedIssuerRequest {
     pub jwks_ttl_secs: Option<u64>,
 }
 
-/// `PUT /v1/admin/trusted-issuers/client-secret` body: the replacement client
+/// `PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret` body: the replacement client
 /// secret for a `SecretBasic` or `SecretPost` issuer.
 ///
 /// A [`SecretBearer`]: redacted in `Debug` and write-only in the schema.
@@ -137,7 +137,41 @@ pub struct TrustedIssuerView {
     pub default_roles: Vec<String>,
 }
 
-/// `POST /v1/admin/workload-bindings` body.
+/// Query of `GET /v1/tenants/{tenantKey}/admin/trusted-issuers`: issuer-keyed paging and an
+/// optional filter to issuers that hold a client secret. Without `limit`
+/// every matching issuer is listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct TrustedIssuerQuery {
+    /// Page size between 1 and 200; every row when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 200))]
+    #[cfg_attr(feature = "server", param(minimum = 1, maximum = 200))]
+    pub limit: Option<u32>,
+    /// Last `issuer` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// `true` lists only issuers authenticating with a client secret
+    /// (`SecretBasic` or `SecretPost`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_only: Option<bool>,
+}
+
+/// The tenant's trusted issuers, or one page of them, ordered by issuer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TrustedIssuerPage {
+    /// Redacted issuers.
+    pub issuers: Vec<TrustedIssuerView>,
+    /// `after` for the next page; `null` when no further issuer exists.
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+/// `POST /v1/tenants/{tenantKey}/admin/workload-bindings` body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]

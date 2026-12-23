@@ -1,6 +1,6 @@
 //! A second replica joins a running peer and serves remote work over mTLS.
 
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 
 use super::support::PeerJourneyError;
@@ -205,6 +205,8 @@ async fn fused_row_count(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: None,
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let mut rows = 0;

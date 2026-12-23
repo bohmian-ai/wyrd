@@ -1067,6 +1067,19 @@ impl ForgeObjectStore for ForgeObjectStoreControl {
 }
 
 impl ForgeFixture {
+    /// A [`CommitUncertaintyCatalog`] over this fixture's catalog whose
+    /// controls apply to the fixture table alone.
+    ///
+    /// The same pass promotes the `bifrost.storage.objects` rows that record
+    /// the fixture's own objects; they pass through the controls unchanged, so
+    /// an injected fault and its counts belong to the fixture table.
+    #[must_use]
+    pub fn commit_uncertainty_catalog(&self) -> Arc<CommitUncertaintyCatalog> {
+        let catalog = CommitUncertaintyCatalog::new(Arc::clone(&self.catalog));
+        catalog.target_table(self.binding.table_ident());
+        catalog
+    }
+
     /// The real Scribe owner this fixture appends and seals through.
     ///
     /// # Panics

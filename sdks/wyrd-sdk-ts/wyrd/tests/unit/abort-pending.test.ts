@@ -7,14 +7,18 @@ import { expect, test, vi } from "vitest";
 import { Bifrost, Cards, WyrdClient } from "wyrd-ai";
 
 /**
- * A loopback server that never answers: each request it receives waits, and
+ * A loopback server that answers only the bearer's workspace discovery,
+ * `GET /auth/tenant`, with `acme`: every other request it receives waits, and
  * resolves `closed` once the client closes it. A Bifrost handle also needs a
  * gRPC endpoint to connect to; it accepts the connection and nothing else.
  */
 async function silentServer() {
   const received: { url: string; closed: Promise<void> }[] = [];
-  const server = createServer((req: IncomingMessage) => {
+  const server = createServer((req: IncomingMessage, res) => {
     received.push({ url: req.url ?? "", closed: once(req.socket, "close").then(() => undefined) });
+    if (req.url === "/auth/tenant") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ tenant: "acme" }));
+    }
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -47,12 +51,12 @@ async function silentServer() {
 test.for<readonly [string, string, (client: WyrdClient, signal: AbortSignal) => Promise<unknown>]>([
   [
     "a starting query",
-    "/v1/query",
+    "/v1/tenants/acme/query",
     async (client, signal) => (await Bifrost.connect({ client })).stream("SELECT 1", [], { signal }),
   ],
   [
     "a pending Card list",
-    "/v1/cards",
+    "/v1/tenants/acme/cards",
     async (client, signal) => (await Cards.connect({ client })).list({}, { signal }),
   ],
 ])("aborting %s closes its request and throws the signal's reason", async ([, path, call]) => {

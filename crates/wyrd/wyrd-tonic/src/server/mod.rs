@@ -17,6 +17,7 @@ use tokio_stream::StreamExt as _;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tonic::codegen::http::Request as HttpRequest;
 use tonic::service::interceptor::InterceptedService;
+use tonic::service::Routes;
 use tonic::transport::server::{Connected, Router as TonicRouter, TcpConnectInfo, TcpIncoming};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic_health::pb::health_server::{Health, HealthServer};
@@ -154,13 +155,13 @@ pub struct GrpcRouterConfig {
 /// concurrent OTLP exports of several hundred KiB each stall on flow-control
 /// credit before the server reads them. This bounds the unread request bytes
 /// one connection can buffer ahead of decode admission.
-const CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+pub const CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 
 /// HTTP/2 receive window each gRPC stream grants its peer, in bytes.
 ///
 /// Kept below [`CONNECTION_WINDOW_BYTES`] so one request cannot take a
 /// connection's whole window.
-const STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+pub const STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 
 /// Largest HTTP/2 frame payload the server accepts, in bytes.
 ///
@@ -168,7 +169,7 @@ const STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 /// splits one several-hundred-KiB OTLP export into dozens of DATA frames,
 /// each handled on its connection's single task. One MiB carries a typical
 /// export in one frame and stays within [`STREAM_WINDOW_BYTES`].
-const MAX_FRAME_BYTES: u32 = 1024 * 1024;
+pub const MAX_FRAME_BYTES: u32 = 1024 * 1024;
 
 /// Build and return the configured tonic router.
 ///
@@ -180,11 +181,8 @@ const MAX_FRAME_BYTES: u32 = 1024 * 1024;
 ///
 /// The returned router is **unbound**; the caller drives binding via
 /// `serve_grpc`. Returning the router (not the bound server) lets tests
-/// substitute an in-memory listener.
-///
-/// No `.layer(...)` is composed here — doing so changes the server's stacked
-/// type and breaks the `TonicRouter` return type. The auth interceptor seat
-/// is wired via `InterceptedService::new` on each mounted service.
+/// substitute an in-memory listener. It is exactly [`grpc_server`] carrying
+/// [`grpc_routes`].
 ///
 /// # Errors
 ///
@@ -200,44 +198,75 @@ where
     H: Health,
     I: tonic::service::Interceptor + Clone + Send + Sync + 'static,
 {
+    let routes = grpc_routes(health_service, interceptor, cfg.reflection_enabled)?;
+    Ok(grpc_server(cfg)?.add_routes(routes))
+}
+
+/// The public listener's tonic server settings, with no service mounted.
+///
+/// Sets the HTTP/2 windows and frame size ([`CONNECTION_WINDOW_BYTES`],
+/// [`STREAM_WINDOW_BYTES`], [`MAX_FRAME_BYTES`]), opens every request's
+/// [`request_span`], and applies the optional TLS identity.
+///
+/// # Errors
+///
+/// Returns [`GrpcError::CryptoProvider`] when another Rustls provider already
+/// owns the process, or [`GrpcError::Transport`] when tonic rejects the TLS
+/// identity.
+pub fn grpc_server(cfg: GrpcRouterConfig) -> Result<Server, GrpcError> {
     wyrd_tls::install_crypto_provider()?;
     let tenant_spans = cfg.tenant_spans;
-    let mut server = Server::builder()
+    let server = Server::builder()
         .initial_connection_window_size(CONNECTION_WINDOW_BYTES)
         .initial_stream_window_size(STREAM_WINDOW_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .trace_fn(move |request| request_span(request, tenant_spans.as_ref()));
-    if let Some(identity) = cfg.tls_identity {
-        server = server
+    match cfg.tls_identity {
+        Some(identity) => server
             .tls_config(ServerTlsConfig::new().identity(identity))
-            .map_err(GrpcError::Transport)?;
+            .map_err(GrpcError::Transport),
+        None => Ok(server),
     }
+}
+
+/// The health service, and reflection when enabled, as unbound routes.
+///
+/// No `.layer(...)` is composed here — the auth interceptor seat is wired via
+/// `InterceptedService::new` on each mounted service, so every later service
+/// is mounted beside an intercepted one.
+///
+/// # Errors
+///
+/// Returns [`GrpcError::Reflection`] when reflection cannot be built.
+pub fn grpc_routes<H, I>(
+    health_service: HealthServer<H>,
+    interceptor: I,
+    reflection_enabled: bool,
+) -> Result<Routes, GrpcError>
+where
+    H: Health,
+    I: tonic::service::Interceptor + Clone + Send + Sync + 'static,
+{
     let health = InterceptedService::new(health_service, interceptor.clone());
-
-    let router = if cfg.reflection_enabled {
-        #[cfg(feature = "server")]
-        {
-            let reflection = tonic_reflection::server::Builder::configure()
-                .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
-                .build_v1()
-                .map_err(|e| GrpcError::Reflection(e.to_string()))?;
-            let reflection = InterceptedService::new(reflection, interceptor);
-            server.add_service(health).add_service(reflection)
-        }
-        #[cfg(not(feature = "server"))]
-        {
-            tracing::warn!(
-                "reflection_enabled=true but wyrd-tonic server feature not enabled; ignoring"
-            );
-            let _ = interceptor;
-            server.add_service(health)
-        }
-    } else {
-        let _ = interceptor;
-        server.add_service(health)
-    };
-
-    Ok(router)
+    let routes = Routes::new(health);
+    if !reflection_enabled {
+        return Ok(routes);
+    }
+    #[cfg(feature = "server")]
+    {
+        let reflection = tonic_reflection::server::Builder::configure()
+            .register_encoded_file_descriptor_set(tonic_health::pb::FILE_DESCRIPTOR_SET)
+            .build_v1()
+            .map_err(|e| GrpcError::Reflection(e.to_string()))?;
+        Ok(routes.add_service(InterceptedService::new(reflection, interceptor)))
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        tracing::warn!(
+            "reflection_enabled=true but wyrd-tonic server feature not enabled; ignoring"
+        );
+        Ok(routes)
+    }
 }
 
 /// Opens the SERVER span of one public gRPC request.
@@ -252,7 +281,7 @@ where
 /// metadata to the span as it opens
 /// ([`wyrd_benchmark::label_request`]); it selects a timing series
 /// only and carries no authority.
-fn request_span(
+pub fn request_span(
     request: &HttpRequest<()>,
     tenant_spans: Option<&Arc<dyn wyrd_telemetry::TenantSpanSink>>,
 ) -> tracing::Span {

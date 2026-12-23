@@ -785,7 +785,7 @@ async fn agent_writes_private_workspace_files() {
         .iter()
         .map(|call| {
             (
-                serde_json::to_value(call.tool).expect("the tool serializes"),
+                serde_json::to_value(&call.tool).expect("the tool serializes"),
                 call.error.is_none(),
             )
         })
@@ -860,16 +860,13 @@ async fn agent_publishes_file_directory_and_json() {
         wyrd_ai::RequirementOutcome::Passed,
         "{result:?}"
     );
+    let controls = ["wyrd_describe_tool", "wyrd_search_tools", "wyrd_tool"];
     let mut drafted = offered(&desk.requests("DRAFT:").await[0]);
     drafted.sort();
-    assert_eq!(drafted, ["code_run", "fs_read", "fs_write", "publish"]);
+    assert_eq!(drafted, controls);
     let mut consumed = offered(&desk.requests("CONSUME:").await[0]);
     consumed.sort();
-    assert_eq!(
-        consumed,
-        ["fs_list", "fs_read"],
-        "the consumer is offered no write tools"
-    );
+    assert_eq!(consumed, controls);
     let drafter = desk.results("DRAFT:").await;
     for (call, name, kind) in [
         ("p-report", "report", "file"),
@@ -901,11 +898,8 @@ async fn agent_publishes_file_directory_and_json() {
         assert_eq!(refusal(&drafter[call]), (INVALID, rule), "{call}");
     }
     assert_eq!(
-        (
-            drafter["x-name"]["code"].as_str(),
-            &drafter["x-name"]["details"]["field"]
-        ),
-        (Some(INVALID), &json!("name"))
+        drafter["x-name"]["code"], "SKALD_TOOL_422_INPUT",
+        "publish's schema refuses the name"
     );
     assert_eq!(
         drafter["x-forged"]["code"], "SKALD_TOOL_422_INPUT",
@@ -1286,7 +1280,7 @@ async fn selected_hosted_tools_resolve_before_model_calls() {
         .await
         .tool_calls
         .iter()
-        .map(|call| serde_json::to_value(call.tool).expect("the tool serializes"))
+        .map(|call| serde_json::to_value(&call.tool).expect("the tool serializes"))
         .collect();
     tools.sort_by_key(Value::to_string);
     tools.dedup();
@@ -1329,7 +1323,7 @@ async fn assert_writes_only(desk: &PublishDesk, result: &VerificationResult, que
     let draft = step(&desk.deployment, result, "draft").await;
     assert!(!draft.tool_calls.is_empty(), "{question}");
     for call in &draft.tool_calls {
-        let tool = serde_json::to_value(call.tool).expect("the tool serializes");
+        let tool = serde_json::to_value(&call.tool).expect("the tool serializes");
         let denied = call
             .error
             .as_deref()
@@ -1557,7 +1551,7 @@ async fn tool_limits_release_capacity_and_preserve_provenance() {
     let returned = serde_json::to_vec(&receipt).expect("the receipt serializes");
     assert_eq!(
         (
-            serde_json::to_value(publish.tool).expect("the tool serializes"),
+            serde_json::to_value(&publish.tool).expect("the tool serializes"),
             &publish.arguments,
             publish.output_sha256,
             publish.returned_bytes,

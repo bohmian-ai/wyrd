@@ -538,17 +538,12 @@ class Cards:
         *,
         version_bump: VersionBump | None = None,
         spec: Mapping[str, object] | None = None,
-        extract: bool = False,
     ) -> CardRef:
         """Publish one file or directory as an Artifact Card.
 
         A file keeps its basename; a directory keeps every regular file at
-        its relative path. Nothing is parsed unless ``extract`` is set: then
-        each supported document ``P`` (PDF, DOCX, XLSX, PPTX, CSV, JSON, text,
-        Markdown, HTML) is extracted locally and published beside its
-        original as ``extracted/P.json``, and ``spec.metadata.extraction``
-        records the extractor version, the source/output pairs, and the
-        skipped paths. The source tree is never written.
+        its relative path, byte for byte. Nothing is parsed, added, or
+        written to the source tree.
 
         Example:
             ```python
@@ -556,7 +551,6 @@ class Cards:
                 "policies/",
                 {"name": "refund-policies", "version": "1.0.0"},
                 spec={"artifact_kind": "policies"},
-                extract=True,
             )
             ```
 
@@ -568,7 +562,6 @@ class Cards:
             version_bump: How the server bumps the latest version; never
                 read from ``metadata``.
             spec: The Artifact spec; defaults to ``{"artifact_kind": "file"}``.
-            extract: Prepare extraction outputs before declaring.
 
         Returns:
             The exact Active reference, UID included.
@@ -576,10 +569,8 @@ class Cards:
         Raises:
             WyrdError: ``WYRD_SPEC_400_VALIDATION`` naming the field for
                 invalid metadata, name, or spec, before anything is sent;
-                otherwise for a blank kind, an invalid source, a symlink, an
-                output path that collides with a source, an authored
-                extraction report, a document the extractor refuses, or a
-                failed declaration.
+                otherwise for a blank kind, an invalid source, a symlink, or
+                a failed declaration.
         """
         ...
 
@@ -638,6 +629,7 @@ class Cards:
         include_prerelease: bool = ...,
         limit: int | None = ...,
         cursor: str | None = ...,
+        order: Literal["registration_asc", "version_desc"] | None = ...,
     ) -> CardList:
         """List metadata-only summaries of declared Cards of any kind.
 
@@ -652,7 +644,12 @@ class Cards:
             include_prerelease: Include pre-release versions. Default
                 ``False``.
             limit: Page size from 1 to 200. Omitted, 50.
-            cursor: The `next_cursor` of the previous page.
+            cursor: The `next_cursor` of the previous page, from a list in
+                the same order.
+            order: ``"registration_asc"`` (default) lists oldest
+                registration first. ``"version_desc"`` lists one family's
+                versions, highest SemVer precedence first, and needs `name`
+                (and `kind` when listing every kind).
 
         Returns:
             One cursor-paginated `CardList`.
@@ -660,6 +657,132 @@ class Cards:
         Raises:
             WyrdError: A validation error for an unknown `kind` or another
                 invalid argument, as for ``DataCardRegistry.list()``.
+        """
+        ...
+
+    def inventory(self) -> CardInventory:
+        """Count the Card versions you may read, per kind, with the newest.
+
+        The counts cover exactly the versions `list` returns to you,
+        prereleases included and deleted versions absent, in the server's
+        display order: Verifier, Service, Agent, Prompt, Model, Data, then
+        any other kind.
+
+        Returns:
+            The per-kind counts and the newest registrations.
+
+        Raises:
+            WyrdError: ``WYRD_PERMISSION_403_DENIED_RBAC`` when you hold no
+                Card read grant, or the server request's error.
+        """
+        ...
+
+    def lookup(
+        self,
+        refs: builtins.list[CardRef] = ...,
+        uids: builtins.list[str] = ...,
+        *,
+        include_spec: bool = False,
+        include_inbound: bool = False,
+    ) -> builtins.list[CardLookupItem]:
+        """Read many Cards by exact reference or UID in one request.
+
+        Every live Card named that you may read comes back once, ordered by
+        kind, name and version. Absent, deleted and hidden Cards are omitted
+        rather than refused.
+
+        Args:
+            refs: Exact references; a reference carrying a UID matches only
+                that Card.
+            uids: Card UIDs.
+            include_spec: Return each Card's stored spec.
+            include_inbound: Return the first 50 live, readable Cards that
+                reference each Card, with ``more_inbound`` when there are
+                more.
+
+        Returns:
+            The matched Cards.
+
+        Raises:
+            WyrdError: ``WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`` above
+                1000 refs and UIDs together, ``WYRD_SPEC_400_VALIDATION`` for
+                an invalid UID, ``WYRD_PERMISSION_403_DENIED_RBAC`` without a
+                Card read grant, or the server request's error.
+        """
+        ...
+
+    def related(
+        self,
+        card_ref: CardRef,
+        direction: Literal["inbound", "outbound"],
+        *,
+        kinds: builtins.list[CardKind | str] = ...,
+        include_spec: bool = False,
+        include_inbound: bool = False,
+        cursor: str | None = None,
+    ) -> RelatedCards:
+        """Read one page of the live, readable Cards related to one exact Card.
+
+        Rows come by kind, name, version and UID, at most 50 per page. An
+        absent or unreadable ``card_ref`` yields an empty page.
+
+        Args:
+            card_ref: The exact Card whose relationships are followed.
+            direction: ``inbound`` for the Cards referencing ``card_ref``,
+                ``outbound`` for the Cards it references.
+            kinds: Keep related Cards of these kinds; every kind when empty.
+            include_spec: Return each related Card's stored spec.
+            include_inbound: Return the first 50 readable Cards that
+                reference each related Card.
+            cursor: ``next_cursor`` of the previous page.
+
+        Returns:
+            One page of related Cards.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` for an unknown direction
+                or kind, ``WYRD_REGISTRY_400_INVALID_CARD_SPEC`` for a
+                foreign cursor, ``WYRD_PERMISSION_403_DENIED_RBAC`` without a
+                Card read grant, or the server request's error.
+        """
+        ...
+
+    def repositories(
+        self,
+        *,
+        query: str | None = None,
+        show: Literal["all", "ready", "inactive", "undeclared"] | None = None,
+        repository_id: str | None = None,
+        reachable: bool = False,
+        limit: int | None = None,
+        cursor: str | None = None,
+    ) -> RepositoryList:
+        """List one page of Repository families with selection, access and bindings.
+
+        Declared families come first by name, then the undeclared
+        repositories the GitHub connection reaches, by ``owner/name``, when
+        you may read the connection.
+
+        Args:
+            query: Case-insensitive text matched against the family name and
+                ``owner/name``.
+            show: Only rows of one readiness segment; ``inactive`` covers
+                ``inactive``, ``none`` and ``unselected``.
+            repository_id: Only the row for this provider repository id.
+            reachable: Only repositories the connection reaches.
+            limit: Page size, 1 to 200; 50 by default.
+            cursor: ``next_cursor`` of the previous page.
+
+        Returns:
+            One page of rows with the total across pages.
+
+        Raises:
+            WyrdError: ``WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`` for a
+                page size outside 1 to 200,
+                ``WYRD_REGISTRY_400_INVALID_CARD_SPEC`` for a foreign cursor,
+                ``WYRD_SPEC_400_VALIDATION`` for an unknown ``show``,
+                ``WYRD_PERMISSION_403_DENIED_RBAC`` without a Card read
+                grant, or the server request's error.
         """
         ...
 
@@ -848,6 +971,7 @@ class DataCardRegistry:
         include_prerelease: bool = ...,
         limit: int | None = ...,
         cursor: str | None = ...,
+        order: Literal["registration_asc", "version_desc"] | None = ...,
     ) -> CardList:
         """List metadata-only DataCard summaries.
 
@@ -868,7 +992,12 @@ class DataCardRegistry:
             include_prerelease: Include pre-release versions. Default
                 ``False``.
             limit: Page size from 1 to 200. Omitted, 50.
-            cursor: The `next_cursor` of the previous page.
+            cursor: The `next_cursor` of the previous page, from a list in
+                the same order.
+            order: ``"registration_asc"`` (default) lists oldest
+                registration first. ``"version_desc"`` lists one family's
+                versions, highest SemVer precedence first, and needs `name`
+                (and `kind` when listing every kind).
 
         Returns:
             One cursor-paginated `CardList`.
@@ -1016,6 +1145,7 @@ class ModelCardRegistry:
         include_prerelease: bool = ...,
         limit: int | None = ...,
         cursor: str | None = ...,
+        order: Literal["registration_asc", "version_desc"] | None = ...,
     ) -> CardList:
         """List metadata-only ModelCard summaries.
 
@@ -1031,7 +1161,12 @@ class ModelCardRegistry:
             include_prerelease: Include pre-release versions. Default
                 ``False``.
             limit: Page size from 1 to 200. Omitted, 50.
-            cursor: The `next_cursor` of the previous page.
+            cursor: The `next_cursor` of the previous page, from a list in
+                the same order.
+            order: ``"registration_asc"`` (default) lists oldest
+                registration first. ``"version_desc"`` lists one family's
+                versions, highest SemVer precedence first, and needs `name`
+                (and `kind` when listing every kind).
 
         Returns:
             One cursor-paginated `CardList`.
@@ -1153,6 +1288,7 @@ class PromptCardRegistry:
         include_prerelease: bool = ...,
         limit: int | None = ...,
         cursor: str | None = ...,
+        order: Literal["registration_asc", "version_desc"] | None = ...,
     ) -> CardList:
         """List metadata-only PromptCard summaries.
 
@@ -1168,7 +1304,12 @@ class PromptCardRegistry:
             include_prerelease: Include pre-release versions. Default
                 ``False``.
             limit: Page size from 1 to 200. Omitted, 50.
-            cursor: The `next_cursor` of the previous page.
+            cursor: The `next_cursor` of the previous page, from a list in
+                the same order.
+            order: ``"registration_asc"`` (default) lists oldest
+                registration first. ``"version_desc"`` lists one family's
+                versions, highest SemVer precedence first, and needs `name`
+                (and `kind` when listing every kind).
 
         Returns:
             One cursor-paginated `CardList`.
@@ -1230,6 +1371,8 @@ class CardSummary:
         spec_hash: BLAKE3 hash of the Card spec.
         artifact_hash: BLAKE3 hash of the artifact manifest, or `None` for a
             Card without artifacts.
+        description: a Service Card's description, or `None` for any other
+            kind and for a Service without one.
         status: lifecycle status: ``"pending"``, ``"active"``,
             ``"deprecated"``, ``"failed"``, ``"expired"``, or ``"deleted"``.
         created_at: RFC 3339 creation time.
@@ -1242,6 +1385,7 @@ class CardSummary:
     version: str
     spec_hash: str
     artifact_hash: str | None
+    description: str | None
     status: str
     created_at: str
     updated_at: str
@@ -1258,6 +1402,85 @@ class CardList:
     items: list[CardSummary]
     refs: list[CardRef]
     next_cursor: str | None
+
+class CardInventory:
+    """The Card versions you may read, counted per kind, with the newest.
+
+    Attributes:
+        counts: ``(kind, count)`` for each kind holding a readable version,
+            in the server's display order.
+        recent: the newest readable registrations, newest first.
+    """
+
+    counts: list[tuple[CardKind, int]]
+    recent: list[CardSummary]
+
+class CardLookupItem:
+    """One Card a lookup matched.
+
+    Attributes:
+        card: the Card's metadata summary.
+        spec: the stored spec, when ``include_spec`` was requested.
+        inbound_refs: exact references of the first 50 live, readable Cards
+            referencing this one, when ``include_inbound`` was requested.
+        more_inbound: whether more readable Cards reference this one than
+            ``inbound_refs`` holds.
+    """
+
+    card: CardSummary
+    spec: dict[str, Any] | None
+    inbound_refs: list[CardRef] | None
+    more_inbound: bool
+
+class RelatedCards:
+    """One page of related Cards.
+
+    Attributes:
+        items: related Cards by kind, name, version and UID.
+        next_cursor: pass as ``cursor`` for the next page; ``None`` on the last.
+    """
+
+    items: list[CardLookupItem]
+    next_cursor: str | None
+
+class RepositoryEntry:
+    """One Repository listing row: a declared family or an undeclared repository.
+
+    Attributes:
+        name: the family name; ``None`` for an undeclared repository.
+        repository_id: the provider repository id.
+        full_name: the ``owner/name`` the GitHub connection reaches, if any.
+        versions: live versions in the family.
+        selected_version: the selected version, if any.
+        opens: the version the family opens on: selected, else newest.
+        bindings: Verifier bindings the selected version declares.
+        readiness: ``ready``, ``inactive`` (not reachable), ``none`` (no
+            bindings), ``unselected`` or ``undeclared``.
+    """
+
+    name: str | None
+    repository_id: str | None
+    full_name: str | None
+    versions: int
+    selected_version: str | None
+    opens: str | None
+    bindings: int
+    readiness: Literal["ready", "inactive", "none", "unselected", "undeclared"]
+
+class RepositoryList:
+    """One Repository listing page.
+
+    Attributes:
+        items: rows in server order.
+        next_cursor: pass as ``cursor`` for the next page; ``None`` on the last.
+        total: rows matching the filters across every page.
+        undeclared_included: whether undeclared repositories were listed.
+    """
+
+    items: list[RepositoryEntry]
+    next_cursor: str | None
+    total: int
+    undeclared_included: bool
 
 class DeclarationOutcome:
     """Server-derived result for one declared Card.
@@ -1310,6 +1533,11 @@ __all__ = [
     "PromptCardRegistry",
     "CardSummary",
     "CardList",
+    "CardInventory",
+    "CardLookupItem",
+    "RelatedCards",
+    "RepositoryEntry",
+    "RepositoryList",
     "DeclarationOutcome",
     "DeclarationReceipt",
     "PullSummary",

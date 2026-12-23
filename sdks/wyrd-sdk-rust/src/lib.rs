@@ -127,9 +127,10 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub use wyrd_client::{
-    Bifrost, Gateway, GithubConnection, GlobalConfig, OperatorConnections, Platform, Principals,
-    QueueConfig, WyrdClient, bifrost, cards, client, config, environment, error, gateway_admin,
-    github, global_config, observe, operator_connections, platform, state, verify,
+    Analytics, Bifrost, Experiments, Gateway, GithubConnection, GlobalConfig, OperatorConnections,
+    Platform, Principals, QueueConfig, Rum, Usage, WyrdClient, analytics, bifrost, cards, client,
+    config, environment, error, experiments, gateway_admin, github, global_config, observe,
+    operator_connections, platform, rum, state, usage, verify,
 };
 
 /// Tenant principal administration: the [`auth::Principals`] handle and its
@@ -180,6 +181,24 @@ pub use wyrd_spec::envelope::{Card, Spec};
 /// Where an Agent's model calls go, as declared on every Agent Card.
 pub use wyrd_spec::ExecutionRoute;
 
+/// A catalog of tools an Agent Card selects through `tool_sources`: Wyrd's
+/// own tools, or the tools of a registered Mcp Card. Selecting grants no
+/// permission.
+pub use wyrd_spec::ToolSource;
+
+/// The identity a [`ToolCallRecord`] names its tool by: a built-in by its
+/// wire name, or an external tool by its exact `Mcp` Card UID and upstream
+/// name. A `tool:invoke` grant is scoped to the same identity.
+pub use wyrd_spec::card::agent::{BuiltinTool, ExternalTool, ToolId};
+
+/// Durable Agent run configuration and context-overflow policy, plus the
+/// default context budget (`300_000` tokens), overflow mode (`compact`), and
+/// compaction trigger (`90%`).
+pub use wyrd_spec::{
+    AgentRunConfigSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_OVERFLOW,
+    DEFAULT_MAX_CONTEXT_TOKENS,
+};
+
 /// The compact result `observe().verify` and `Execution::wait` return: the
 /// decided verdict and one judgment per requirement. `Execution::details`
 /// returns [`VerificationDetails`]: the same judgments with each exact
@@ -189,6 +208,13 @@ pub use wyrd_spec::verification::execution::{
     CallProvenance, Citation, Locator, OutcomeDetails, RequirementDetail, RequirementDetails,
     RequirementOutcome, RequirementResult, StepResult, StepStatus, ToolCallRecord, ToolRecipient,
     VerificationDetails, VerificationOutcome, VerificationResult,
+};
+
+/// Where `VerificationDetails::review` finds a code review report and how
+/// each finding's anchors resolve against retained source.
+pub use wyrd_spec::verification::report::{
+    AnchorInspection, AnchorRole, AnchorSource, CommentPlacement, FindingInspection, ReportSource,
+    ReviewInspection,
 };
 
 /// The identity of one queued Verifier execution, as `submit` returns it and
@@ -234,8 +260,14 @@ mod tests {
         let _ = super::bifrost::BifrostOptions::default;
         let _ = super::cards::Cards::connect;
         let _ = super::cards::Cards::connect_with;
+        let _ = super::Experiments::connect;
+        let _ = super::Experiments::connect_with;
+        let _ = super::WyrdClient::experiments;
+        let _ = super::experiments::StartRun::exact;
         let _ = super::auth::Principals::connect;
         let _ = super::auth::Principals::connect_with;
+        let _ = super::analytics::Analytics::connect;
+        let _ = super::analytics::Analytics::connect_with;
         let _ = super::operator_connections::OperatorConnections::connect;
         let _ = super::operator_connections::OperatorConnections::connect_with;
         let _ = super::github::GithubConnection::connect;
@@ -266,6 +298,45 @@ mod tests {
         let _ = super::WyrdError::code;
     }
 
+    /// A Rust SDK user selects an external catalog and reads the call it
+    /// produced through `wyrd_ai` alone: the record names the exact `Mcp`
+    /// Card UID and upstream tool, and a built-in stays its wire name.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a record does not decode or names another identity.
+    #[test]
+    fn sdk_root_names_tool_sources_and_external_tool_identity() {
+        use super::{BuiltinTool, ExternalTool, ToolCallRecord, ToolId, ToolSource};
+
+        let source: ToolSource = serde_json::from_value(serde_json::json!({
+            "kind": "mcp", "name": "mlflow", "version": "1.0.0", "only": ["search_runs"],
+        }))
+        .expect("an mcp source decodes");
+        assert!(matches!(source, ToolSource::Mcp { .. }));
+
+        let uid = "01890a5d-ac96-774b-bcce-b302099a8057";
+        let record = |tool: serde_json::Value| -> ToolCallRecord {
+            serde_json::from_value(serde_json::json!({
+                "tool": tool, "arguments": {}, "duration_ms": 1, "returned_bytes": 0,
+            }))
+            .expect("a tool-call record decodes")
+        };
+        match record(serde_json::json!({ "mcp_card_uid": uid, "tool": "search_runs" })).tool {
+            ToolId::External(ExternalTool { mcp_card_uid, tool }) => {
+                assert_eq!(
+                    (mcp_card_uid.to_string().as_str(), tool.as_str()),
+                    (uid, "search_runs")
+                );
+            }
+            ToolId::Builtin(tool) => panic!("an external call is not built-in {tool:?}"),
+        }
+        assert_eq!(
+            record(serde_json::json!("cards.get")).tool,
+            ToolId::Builtin(BuiltinTool::CardsGet)
+        );
+    }
+
     /// A Rust SDK user names every compaction type and declares it on a
     /// table config through `wyrd_ai::bifrost` alone, with no direct
     /// `wyrd-spec` dependency.
@@ -293,6 +364,85 @@ mod tests {
             .expect("a one-column JSON schema is a valid table config")
             .with_compaction_type(kind);
             assert_eq!(config.compaction_type(), Some(kind));
+        }
+    }
+
+    /// A Rust SDK user authors default and overridden Agent context budgets
+    /// through `wyrd_ai` alone and sees invalid settings rejected.
+    ///
+    /// # Panics
+    ///
+    /// Panics when defaults, round-trip spec values, or invalid rejections
+    /// disagree with the Agent context-budget contract.
+    #[test]
+    fn sdk_root_exposes_agent_context_budget_config_and_validation() {
+        use super::verify::{Agent, OpenAiChatOptions, openai_chat};
+        use super::{
+            AgentRunConfigSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT,
+            DEFAULT_CONTEXT_OVERFLOW, DEFAULT_MAX_CONTEXT_TOKENS, ExecutionRoute,
+        };
+
+        assert_eq!(DEFAULT_MAX_CONTEXT_TOKENS, 300_000);
+        assert_eq!(DEFAULT_CONTEXT_OVERFLOW, ContextOverflow::Compact);
+        assert_eq!(DEFAULT_COMPACT_AT_PERCENT, 90);
+
+        let prompt = openai_chat(
+            "gpt-4o-mini",
+            OpenAiChatOptions {
+                messages: vec!["Review {{item}}".to_owned()],
+                ..Default::default()
+            },
+        )
+        .expect("static prompt is valid");
+
+        let default_agent = Agent::new("default-ctx", Some("1.0.0"))
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {});
+        assert!(default_agent.spec().get("run_config").is_none());
+        default_agent.validate().expect("default agent validates");
+
+        let override_config = AgentRunConfigSpec {
+            max_context_tokens: Some(64_000),
+            context_overflow: Some(ContextOverflow::Stop),
+            compact_at_percent: Some(80),
+            ..Default::default()
+        };
+        override_config.validate().expect("valid override passes");
+
+        let overridden = Agent::new("stop-ctx", Some("1.0.0"))
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {})
+            .run_config(override_config);
+        assert_eq!(
+            overridden.spec()["run_config"],
+            serde_json::json!({
+                "max_context_tokens": 64_000,
+                "context_overflow": "stop",
+                "compact_at_percent": 80,
+            })
+        );
+        overridden.validate().expect("overridden agent validates");
+
+        for invalid in [
+            AgentRunConfigSpec {
+                max_context_tokens: Some(0),
+                ..Default::default()
+            },
+            AgentRunConfigSpec {
+                compact_at_percent: Some(0),
+                ..Default::default()
+            },
+            AgentRunConfigSpec {
+                compact_at_percent: Some(101),
+                ..Default::default()
+            },
+        ] {
+            assert!(invalid.validate().is_err());
+            let broken = Agent::new("invalid-ctx", Some("1.0.0"))
+                .prompt(prompt.clone())
+                .execution_route(ExecutionRoute::Native {})
+                .run_config(invalid);
+            assert!(broken.validate().is_err());
         }
     }
 }

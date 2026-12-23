@@ -34,10 +34,11 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout_at};
 
+use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::card::verifier::pull_request::{Extractor, PULL_REQUEST_SOURCE};
 use wyrd_spec::card::verifier::{
-    Action, AgentCall, ArtifactSelection, Check, Condition, Decide, DependsOn, InputSlot,
-    Requirement, Step, TraceCheck, VerifierSpec, WorkspaceSource,
+    Action, AgentCall, AgentCheck, ArtifactSelection, Check, Condition, Decide, DependsOn,
+    InputSlot, Requirement, Step, TraceCheck, VerifierSpec, WorkspaceSource,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::SlotName;
@@ -45,8 +46,8 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::ApprovalReceipt;
 use wyrd_spec::verification::execution::{
-    CallProvenance, Citation, ExecutedOutcome, ExecutedRequirement, InputDeclaration,
-    InvocationSettlement, Locator, Producer, ProducerInvocation, RequirementDetail,
+    CallProvenance, Citation, ExecutedOutcome, ExecutedRequirement, InputDeclaration, InputWait,
+    InvocationSettlement, Producer, ProducerInvocation, RejectedCitation, RequirementDetail,
     RequirementDetails, RequirementOutcome, RequirementResult, Speculation, StepResult, StepStatus,
     ToolCallRecord,
 };
@@ -54,13 +55,14 @@ use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord, Executio
 use wyrd_spec::verification::{ComparisonOperator, ContextCapture};
 
 use super::BoundJson;
+use super::agent::citation_reasons;
 use super::drift::DriftChecks;
 use super::scope::{
     Cause, Done, Frame, Iteration, Ledger, Missing, Scope, Settled, StepDone, attempt_records,
 };
 use super::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CallInput, CallValue, CheckExecutor,
-    CheckOutput, Checkpoints, EvidenceReader, HostWork, Position, ToolCallsOwner,
+    CheckOutput, Checkpoints, EvidenceReader, HostWork, Position, Retained, ToolCallsOwner,
 };
 use crate::assertion::capture_actual;
 use crate::assertion::{Compared, evaluate_item_mode, evaluate_single};
@@ -75,6 +77,14 @@ use wyrd_spec::vala::trace::SpanRecord;
 
 /// Requirement reason of an `each` assertion whose selector matched nothing.
 const EMPTY_SELECTION: &str = "empty_selection";
+
+/// Requirement reason when a check requiring citations has none accepted.
+const UNCITED: &str = "invalid citation: the check requires a citation and no accepted citation supports the judgment";
+
+/// The reason a check requiring citations is inconclusive when a citation
+/// it supplied is still rejected once its corrections are spent.
+const MISCITED: &str =
+    "invalid citation: the check requires citations and one it supplied was rejected";
 
 /// Step or requirement reason when the run's `max_agent_invocations` budget
 /// is spent.
@@ -466,7 +476,7 @@ impl VerificationEngine {
             reason: format!("the approval receipt cannot be read: {error}"),
         })?;
         Ok(ActionOutput {
-            output,
+            output: output.into(),
             provenance: None,
         })
     }
@@ -475,7 +485,7 @@ impl VerificationEngine {
     fn restored_action(&self, step: &TaskId, instance: Instance) -> Option<StepDone> {
         match self.restored(step, instance)? {
             InvocationSettlement::Action { result, sources } => {
-                Some(own((**result).clone(), sources.clone(), instance))
+                Some(own((**result).clone(), sources.clone(), instance, None))
             }
             InvocationSettlement::Requirement { .. } => None,
         }
@@ -706,7 +716,7 @@ impl VerificationEngine {
     async fn commit(
         &self,
         producer: &Producer,
-        settled: &InvocationSettlement,
+        settled: Retained<InvocationSettlement>,
     ) -> Result<(), EngineError> {
         match &self.checkpoints {
             Some(checkpointed) => checkpointed
@@ -729,6 +739,21 @@ impl VerificationEngine {
                 .store
                 .control(control)
                 .await
+                .map_err(EngineError::Checkpoint),
+            None => Ok(()),
+        }
+    }
+
+    /// Record `waits`, the complete snapshot of tasks held for deferred
+    /// inputs, so a queued host reports them while independent work runs.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::Checkpoint`] when the host cannot record it.
+    fn waits(&self, waits: &[InputWait]) -> Result<(), EngineError> {
+        match &self.checkpoints {
+            Some(checkpointed) => checkpointed
+                .store
+                .waits(waits)
                 .map_err(EngineError::Checkpoint),
             None => Ok(()),
         }
@@ -842,7 +867,7 @@ impl VerificationEngine {
         spec: Arc<VerifierSpec>,
         evidence: BTreeMap<SlotName, InputDeclaration>,
         deadline: Instant,
-    ) -> Result<ExecutedOutcome, EngineError> {
+    ) -> Result<Retained<ExecutedOutcome>, EngineError> {
         let expired = || Instant::now() >= deadline;
         if expired() {
             return Err(EngineError::DeadlineExceeded);
@@ -898,6 +923,7 @@ impl VerificationEngine {
             .map(|done| Some(Arc::unwrap_or_clone(done)))
             .collect();
         let mut take = |id: &TaskId| index.get(id).and_then(|&at| settled[at].take());
+        let mut memory = None;
         let (mut steps, mut requirements) = (Vec::new(), Vec::new());
         for id in plan.stages.iter().flat_map(|stage| &stage.tasks) {
             if let Some(Done::Step(done)) = take(id) {
@@ -908,7 +934,9 @@ impl VerificationEngine {
                     ..
                 } = *done;
                 if let Settled::Succeeded { output, .. } = state {
-                    result.output = Some(Arc::unwrap_or_clone(output));
+                    let retained = Retained::take(output)?;
+                    merge_memory(&mut memory, retained.memory);
+                    result.output = Some(retained.value);
                 }
                 steps.push(result);
                 requirements.extend(instances);
@@ -928,13 +956,28 @@ impl VerificationEngine {
         if expired() {
             return Err(EngineError::DeadlineExceeded);
         }
-        Ok(ExecutedOutcome {
-            verdict,
-            requirements,
-            steps,
-            // Every block has settled and readers keep only a weak view, so
-            // this is the last owner and the evidence moves out uncopied.
-            evidence: Arc::unwrap_or_clone(evidence),
+        Ok(Retained {
+            memory,
+            value: ExecutedOutcome {
+                verdict,
+                requirements,
+                steps,
+                // Every block has settled and readers keep only a weak view, so
+                // this is the last owner and the evidence moves out uncopied,
+                // joined by the sources tools read beyond it.
+                evidence: {
+                    let mut evidence = Arc::unwrap_or_clone(evidence);
+                    for (slot, declaration) in self
+                        .evidence
+                        .as_ref()
+                        .map(|reader| reader.consumed())
+                        .unwrap_or_default()
+                    {
+                        evidence.entry(slot).or_insert(declaration);
+                    }
+                    evidence
+                },
+            },
         })
     }
 
@@ -1043,7 +1086,11 @@ impl VerificationEngine {
     /// A block reading a `waiting` deferred slot is never released, so it and
     /// everything downstream of it stay pending while independent blocks
     /// run; once nothing runs and such a block is still pending, the drive
-    /// returns [`EngineError::Waiting`] naming the slots it waits for.
+    /// returns [`EngineError::Waiting`] naming the slots it waits for. Before
+    /// anything is dispatched, the drive reports every such direct consumer
+    /// and its missing slots through [`Checkpoints::waits`]: the snapshot
+    /// stays the same for the whole drive, since its waiting slots are fixed
+    /// and a block reading one is never released.
     ///
     /// # Errors
     /// Returns [`EngineError::Capture`], [`EngineError::Join`],
@@ -1079,6 +1126,18 @@ impl VerificationEngine {
             .map(Node::Step)
             .chain((0..spec.requirements.len()).map(Node::Requirement))
             .collect();
+        let mut waits: Vec<InputWait> = pending
+            .iter()
+            .filter_map(|&node| {
+                let slots = waited(node);
+                (!slots.is_empty()).then(|| InputWait {
+                    task_id: node.id(spec).clone(),
+                    slots,
+                })
+            })
+            .collect();
+        waits.sort();
+        self.waits(&waits)?;
         let mut tasks: Tasks<'_, Node, Arc<Done>, EngineError> = Tasks::default();
         let mut disposed = BTreeSet::new();
         // Steps holding an undecided approval occurrence, by step index:
@@ -1505,7 +1564,7 @@ impl VerificationEngine {
             if !awaiting.is_empty() {
                 return Ok(Arc::new(Done::Awaiting(awaiting)));
             }
-            let mut done = aggregate(&spec.steps[index], settled, fanout, started.elapsed());
+            let mut done = aggregate(&spec.steps[index], settled, fanout, started.elapsed())?;
             done.speculation = speculation;
             Ok(Arc::new(Done::Step(Box::new(done))))
         })))
@@ -1643,6 +1702,7 @@ impl VerificationEngine {
                         }
                         let attempted = self.attempt(step, &bindings, deadline, instance).await?;
                         let attempts = attempted.attempts;
+                        let spent = attempted.spent;
                         let mut reached = bindings.sources();
                         if extracts_pull_request(step) {
                             reached.insert(pull_request_source());
@@ -1652,11 +1712,26 @@ impl VerificationEngine {
                         // it copies the output into one.
                         if attempts > 0 && self.checkpoints.is_some() {
                             let producer = producer(&step.id, instance, attempts);
+                            let reported = match reported(&own) {
+                                Ok(record) => record,
+                                Err(error) => {
+                                    self.note_step(&producer, attempts - 1);
+                                    self.forget(&producer, spent).await?;
+                                    return Err(error);
+                                }
+                            };
                             let settled = InvocationSettlement::Action {
-                                result: Box::new(reported(&own)),
+                                result: Box::new(reported.value),
                                 sources: sources(&own.state),
                             };
-                            self.commit(&producer, &settled).await?;
+                            self.commit(
+                                &producer,
+                                Retained {
+                                    value: settled,
+                                    memory: reported.memory,
+                                },
+                            )
+                            .await?;
                         }
                         own
                     }
@@ -1845,7 +1920,7 @@ impl VerificationEngine {
                 let settled = InvocationSettlement::Requirement {
                     result: Box::new(result.clone()),
                 };
-                engine.commit(&producer, &settled).await?;
+                engine.commit(&producer, settled.into()).await?;
             }
             Ok(result)
         }))
@@ -1894,6 +1969,7 @@ impl VerificationEngine {
         let mut attempts = self.recorded(&step.id, instance);
         if attempts > step.retries {
             return Ok(Attempted {
+                spent: 0,
                 attempts,
                 duration: Duration::ZERO,
                 result: Err(ATTEMPTS_INTERRUPTED.to_owned()),
@@ -1907,6 +1983,7 @@ impl VerificationEngine {
         loop {
             if agent && !self.spend() {
                 return Ok(Attempted {
+                    spent: tool_calls.spent(),
                     attempts,
                     duration: started.elapsed(),
                     result: Err(BUDGET_SPENT.to_owned()),
@@ -1967,6 +2044,7 @@ impl VerificationEngine {
                 }
                 result => {
                     return Ok(Attempted {
+                        spent: tool_calls.spent(),
                         attempts,
                         duration: started.elapsed(),
                         result: result.map_err(|error| reason(&error)),
@@ -1977,53 +2055,39 @@ impl VerificationEngine {
         }
     }
 
-    /// Validate every citation an Agent or code check supplied: its slot is
-    /// an original source the check reaches; a citation of the
-    /// [`PULL_REQUEST_SOURCE`] slot is a JSON pointer naming a location in
-    /// this execution's retained `pull_request` extraction; any other names a
-    /// location in its pinned evidence, through the host's reader when one
-    /// is installed. Nothing is dropped and the verdict is never changed.
+    /// Classify every citation an Agent or code check supplied, returning
+    /// the accepted ones in order and each rejected one with its reason.
+    ///
+    /// A citation is accepted when its slot is an original source the check
+    /// reaches and its locator, when it has one, names a location there: a
+    /// citation of the [`PULL_REQUEST_SOURCE`] slot is located only by a JSON
+    /// pointer into this execution's retained `pull_request` extraction, and
+    /// any other through the host's reader when one is installed. A
+    /// whole-source citation is never located. Each citation is classified
+    /// on its own, so one rejection never hides another accepted reference,
+    /// and the verdict is never changed.
     ///
     /// # Errors
-    /// Returns [`BlockError::Terminal`] naming the first invalid citation,
-    /// and the reader's failure to validate the rest.
-    async fn validate(
+    /// Returns the reader's [`BlockError::Retryable`] or
+    /// [`BlockError::Busy`] when cited evidence cannot be read now, never a
+    /// rejection.
+    async fn classify(
         &self,
-        citations: &[Citation],
+        citations: Vec<Citation>,
         sources: &BTreeSet<SlotName>,
         pull_request: Option<&Value>,
-    ) -> Result<(), BlockError> {
-        let invalid = |detail: String| BlockError::Terminal {
-            reason: format!("invalid citation: {detail}"),
-        };
-        let mut pinned = Vec::with_capacity(citations.len());
-        for citation in citations {
-            if !sources.contains(&citation.slot) {
-                return Err(invalid(format!(
-                    "slot {} is not evidence this check reaches",
-                    citation.slot
-                )));
-            }
-            match pull_request.filter(|_| citation.slot.as_str() == PULL_REQUEST_SOURCE) {
-                Some(extraction) => {
-                    let Locator::JsonPointer(pointer) = &citation.locator else {
-                        return Err(invalid(format!(
-                            "slot {PULL_REQUEST_SOURCE} is located only by json_pointer"
-                        )));
-                    };
-                    if extraction.pointer(pointer).is_none() {
-                        return Err(invalid(format!(
-                            "slot {PULL_REQUEST_SOURCE} has no location {pointer}"
-                        )));
-                    }
-                }
-                None => pinned.push(citation),
+    ) -> Result<(Vec<Citation>, Vec<RejectedCitation>), BlockError> {
+        let reasons =
+            citation_reasons(self.evidence.as_deref(), &citations, sources, pull_request).await?;
+        let mut accepted = Vec::with_capacity(citations.len());
+        let mut rejected = Vec::new();
+        for (citation, reason) in citations.into_iter().zip(reasons) {
+            match reason {
+                None => accepted.push(citation),
+                Some(reason) => rejected.push(RejectedCitation { citation, reason }),
             }
         }
-        match &self.evidence {
-            Some(reader) if !pinned.is_empty() => reader.validate(&pinned).await,
-            _ => Ok(()),
-        }
+        Ok((accepted, rejected))
     }
 
     /// Run the attempt `producer` of one requirement's check over its
@@ -2124,16 +2188,52 @@ impl VerificationEngine {
                     iteration_index: producer.iteration_index,
                     tool_calls: tool_calls.handle(),
                 };
+                let required =
+                    matches!(&requirement.check, Check::Agent(agent) if agent.citations_required);
                 let result = match self.checks.execute(call).await {
-                    Ok(output) => self
-                        .validate(&output.verdict.citations, &sources, pull_request.as_deref())
+                    Ok(mut output) => {
+                        let supplied = std::mem::take(&mut output.verdict.citations);
+                        let mut reachable = sources.clone();
+                        reachable.extend(output.consumed.iter().cloned());
+                        self.classify(
+                            supplied,
+                            &reachable,
+                            pull_request.as_ref().map(|held| &held.value),
+                        )
                         .await
-                        .map(|()| output),
+                        .map(|(accepted, rejected)| {
+                            output.verdict.citations = accepted;
+                            (output, rejected)
+                        })
+                    }
                     Err(error) => Err(error),
                 };
                 tool_calls.settle().await;
                 let (judged, ok) = match result {
-                    Ok(output) => (Judged::checked(output, capture), true),
+                    Ok((output, rejected))
+                        if required
+                            && (output.verdict.citations.is_empty() || !rejected.is_empty()) =>
+                    {
+                        let reason = if output.verdict.citations.is_empty() {
+                            UNCITED
+                        } else {
+                            MISCITED
+                        };
+                        (
+                            Ok(Judged {
+                                rejected_citations: rejected,
+                                ..Judged::inconclusive(reason.to_owned())
+                            }),
+                            false,
+                        )
+                    }
+                    Ok((output, rejected)) => (
+                        Judged::checked(output, capture).map(|judged| Judged {
+                            rejected_citations: rejected,
+                            ..judged
+                        }),
+                        true,
+                    ),
                     Err(BlockError::Busy { reason }) => {
                         timer.finish(false);
                         self.forget(producer, tool_calls.spent()).await?;
@@ -2244,7 +2344,7 @@ struct Bindings {
     workspace: BTreeMap<String, CallInput>,
     /// A check's retained `pull_request` extraction, which citations of the
     /// [`PULL_REQUEST_SOURCE`] slot resolve against; `None` for an action.
-    pull_request: Option<Arc<Value>>,
+    pull_request: Option<Arc<Retained<Value>>>,
 }
 
 impl Bindings {
@@ -2485,7 +2585,7 @@ fn check_bindings(
             scope.resolve_all(path.iter().chain(each).map(|path| ("value", path)), current)
         }
         Check::Trace(trace) => scope.resolve_all([("on", &trace.on)], current),
-        Check::Agent(call) => {
+        Check::Agent(AgentCheck { call, .. }) => {
             let (inputs, workspace) = (
                 scope.resolve_all(&call.inputs, current),
                 mount(scope, attached, &call.workspace, current),
@@ -2572,7 +2672,7 @@ fn fixed_selections(spec: &VerifierSpec) -> impl Iterator<Item = &ArtifactSelect
         }
     }
     for requirement in requirements {
-        if let Check::Agent(call) = &requirement.check {
+        if let Check::Agent(AgentCheck { call, .. }) = &requirement.check {
             calls.push(call);
         }
     }
@@ -2655,22 +2755,82 @@ fn sources(state: &Settled) -> BTreeSet<SlotName> {
     }
 }
 
-/// The reported result of a settled invocation with its output, which
-/// [`StepDone::state`] alone holds while the run lasts.
-fn reported(done: &StepDone) -> StepResult {
-    let mut result = done.result.clone();
-    if let Settled::Succeeded { output, .. } = &done.state {
-        result.output = Some(Value::clone(output));
+/// Transfer an output's admission to the aggregate that now owns its buffers.
+///
+/// # Panics
+/// Panics if one execution mixes process ledgers.
+fn merge_memory(held: &mut Option<ByteCharge>, incoming: Option<ByteCharge>) {
+    if let Some(charge) = incoming {
+        match held {
+            Some(existing) => existing.merge(charge),
+            None => *held = Some(charge),
+        }
     }
-    result
+}
+
+impl Retained<Value> {
+    /// Admit the independent copy needed for a live checkpoint or binding.
+    ///
+    /// # Errors
+    /// Returns busy before copying if both trees cannot coexist.
+    fn duplicate(&self) -> Result<Self, EngineError> {
+        let memory = self
+            .memory
+            .as_ref()
+            .map(|held| {
+                let mut copy = held.sibling();
+                copy.try_grow(held.bytes())
+                    .map_err(|e| EngineError::Busy(e.to_string()))?;
+                Ok::<_, EngineError>(copy)
+            })
+            .transpose()?;
+        Ok(Self {
+            value: self.value.clone(),
+            memory,
+        })
+    }
+
+    /// Move the last binding's buffers, copying only if another reader survives.
+    ///
+    /// # Errors
+    /// Returns busy if a required copy cannot fit.
+    fn take(output: Arc<Self>) -> Result<Self, EngineError> {
+        Arc::try_unwrap(output).or_else(|shared| shared.duplicate())
+    }
+}
+
+/// Copy a settled invocation for the checkpoint that outlives the step.
+///
+/// # Errors
+/// Returns busy before copying a charged output beyond the process budget.
+fn reported(done: &StepDone) -> Result<Retained<StepResult>, EngineError> {
+    let mut result = done.result.clone();
+    let mut memory = None;
+    if let Settled::Succeeded { output, .. } = &done.state {
+        let copy = output.duplicate()?;
+        result.output = Some(copy.value);
+        memory = copy.memory;
+    }
+    Ok(Retained {
+        value: result,
+        memory,
+    })
 }
 
 /// The settled invocation `instance` of a step from its reported `result`,
 /// whose output moves into the shared state that bindings select from.
-fn own(mut result: StepResult, sources: BTreeSet<SlotName>, instance: Instance) -> StepDone {
+fn own(
+    mut result: StepResult,
+    sources: BTreeSet<SlotName>,
+    instance: Instance,
+    memory: Option<ByteCharge>,
+) -> StepDone {
     let state = match (result.status, result.output.take()) {
         (StepStatus::Succeeded, Some(output)) => Settled::Succeeded {
-            output: Arc::new(output),
+            output: Arc::new(Retained {
+                value: output,
+                memory,
+            }),
             sources,
         },
         (status, _) => Settled::NoOutput {
@@ -2741,7 +2901,15 @@ struct Member {
 /// fanout it succeeds only when every member did, its output the members'
 /// outputs in item order (`[]` for no member); a failed member fails the
 /// step with that member's reason, and no partial aggregate is published.
-fn aggregate(step: &Step, mut members: Vec<Member>, fanout: bool, elapsed: Duration) -> StepDone {
+///
+/// # Errors
+/// Returns busy when the fanout array or a shared member copy cannot fit.
+fn aggregate(
+    step: &Step,
+    mut members: Vec<Member>,
+    fanout: bool,
+    elapsed: Duration,
+) -> Result<StepDone, EngineError> {
     let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     let requirements = members
         .iter()
@@ -2761,7 +2929,7 @@ fn aggregate(step: &Step, mut members: Vec<Member>, fanout: bool, elapsed: Durat
         done.result.duration_ms = duration_ms;
         done.requirements = requirements;
         done.invocations = invocations;
-        return done;
+        return Ok(done);
     }
     let failed = members.iter().find_map(|member| match &member.last.state {
         Settled::NoOutput { .. } => Some(format!(
@@ -2790,29 +2958,45 @@ fn aggregate(step: &Step, mut members: Vec<Member>, fanout: bool, elapsed: Durat
             },
         )
     } else {
-        let output = Value::Array(
-            members
-                .iter()
-                .filter_map(|member| match &member.last.state {
-                    Settled::Succeeded { output, .. } => Some(Value::clone(output)),
-                    Settled::NoOutput { .. } => None,
-                })
-                .collect(),
-        );
         let sources = members
             .iter()
             .flat_map(|member| sources(&member.last.state))
             .collect();
+        let mut memory = members.iter().find_map(|member| match &member.last.state {
+            Settled::Succeeded { output, .. } => output.memory.as_ref().map(ByteCharge::sibling),
+            Settled::NoOutput { .. } => None,
+        });
+        if let Some(charge) = &mut memory {
+            // The array and the individual roots coexist until each move.
+            charge
+                .try_grow(((members.len() + 1) * size_of::<Value>()) as u64)
+                .map_err(|e| EngineError::Busy(e.to_string()))?;
+        }
+        let mut values = Vec::with_capacity(members.len());
+        for member in members {
+            if let Settled::Succeeded { output, .. } = member.last.state {
+                let mut retained = Retained::take(output)?;
+                values.push(retained.value);
+                if let Some(member) = &mut retained.memory {
+                    member.shrink(size_of::<Value>() as u64);
+                }
+                merge_memory(&mut memory, retained.memory);
+            }
+        }
+        let output = Value::Array(values);
         (
             StepStatus::Succeeded,
             None,
             Settled::Succeeded {
-                output: Arc::new(output),
+                output: Arc::new(Retained {
+                    value: output,
+                    memory,
+                }),
                 sources,
             },
         )
     };
-    StepDone {
+    Ok(StepDone {
         result: StepResult {
             id: step.id.clone(),
             status,
@@ -2828,11 +3012,13 @@ fn aggregate(step: &Step, mut members: Vec<Member>, fanout: bool, elapsed: Durat
         invocations,
         member: None,
         speculation: Speculation::None,
-    }
+    })
 }
 
 /// The final attempt of one step action.
 struct Attempted {
+    /// Tool spend to preserve if the checkpoint copy is refused.
+    spent: u32,
     /// Attempts made, retries included.
     attempts: u32,
     /// Wall time across every attempt.
@@ -2847,17 +3033,21 @@ impl Attempted {
     /// The settled invocation `instance` of `step`.
     fn settle(self, step: &Step, sources: BTreeSet<SlotName>, instance: Instance) -> StepDone {
         let duration_ms = u64::try_from(self.duration.as_millis()).unwrap_or(u64::MAX);
+        let mut memory = None;
         let result = match self.result {
-            Ok(output) => StepResult {
-                id: step.id.clone(),
-                status: StepStatus::Succeeded,
-                output: Some(output.output),
-                attempts: self.attempts,
-                duration_ms,
-                reason: None,
-                provenance: output.provenance,
-                tool_calls: self.tool_calls,
-            },
+            Ok(output) => {
+                memory = output.output.memory;
+                StepResult {
+                    id: step.id.clone(),
+                    status: StepStatus::Succeeded,
+                    output: Some(output.output.value),
+                    attempts: self.attempts,
+                    duration_ms,
+                    reason: None,
+                    provenance: output.provenance,
+                    tool_calls: self.tool_calls,
+                }
+            }
             Err(reason) => StepResult {
                 id: step.id.clone(),
                 status: StepStatus::Failed,
@@ -2869,7 +3059,7 @@ impl Attempted {
                 tool_calls: self.tool_calls,
             },
         };
-        own(result, sources, instance)
+        own(result, sources, instance, memory)
     }
 }
 
@@ -2884,6 +3074,8 @@ struct Judged {
     actual: Option<Value>,
     /// Citations of reachable original evidence.
     citations: Vec<Citation>,
+    /// Supplied citations that were not accepted, each with why.
+    rejected_citations: Vec<RejectedCitation>,
     /// Custom data an accepted Verdict carried.
     data: Option<Map<String, Value>>,
     /// Check-specific detail.
@@ -2918,6 +3110,7 @@ impl Judged {
                 reason: self.reason,
                 actual: self.actual,
                 citations: self.citations,
+                rejected_citations: self.rejected_citations,
                 data: self.data,
                 detail: self.detail,
             },
@@ -2944,6 +3137,7 @@ impl Judged {
             reason,
             actual: None,
             citations: Vec::new(),
+            rejected_citations: Vec::new(),
             data: None,
             detail: None,
             provenance: None,
@@ -2996,6 +3190,7 @@ impl Judged {
             reason: output.verdict.reason,
             actual: capture_actual(output.actual.map(Cow::Owned), capture)?,
             citations: output.verdict.citations,
+            rejected_citations: Vec::new(),
             data: output.verdict.data,
             detail: output.detail,
             provenance: output.provenance,
@@ -3049,7 +3244,7 @@ const fn extracts_pull_request(step: &Step) -> bool {
 /// The retained output of the run's settled `pull_request` extraction, which
 /// `spec`'s checks may cite through [`PULL_REQUEST_SOURCE`]; every extraction
 /// of one execution reads the same pinned source.
-fn pull_request_extraction(spec: &VerifierSpec, scope: &Scope<'_>) -> Option<Arc<Value>> {
+fn pull_request_extraction(spec: &VerifierSpec, scope: &Scope<'_>) -> Option<Arc<Retained<Value>>> {
     spec.steps
         .iter()
         .filter(|step| extracts_pull_request(step))

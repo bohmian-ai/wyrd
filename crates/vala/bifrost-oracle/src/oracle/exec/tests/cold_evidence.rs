@@ -246,6 +246,7 @@ impl ColdEvidenceFixture {
             &exact_stats_context(self.tenant),
             &statement,
             &[],
+            None,
         )
         .await
         .expect("logical plan");

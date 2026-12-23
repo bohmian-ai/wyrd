@@ -1,0 +1,66 @@
+.githubG{font-size:13px}
+#study select{font:inherit;color:inherit;padding:5px 8px;background:var(--bg);border:1px solid var(--edge);border-radius:5px}
+.scrollG{overflow:auto;flex:1}
+.githubG :is(h1,h2,p){margin:0}
+.githubG h1{font-size:20px;font-weight:600;letter-spacing:-.035em}
+.githubG h2{font-size:15px;font-weight:600;letter-spacing:-.02em}
+.githubG p,.mutedG,.githubG small,.pathG,.cardG,.headG,.listTitleG>span{color:var(--muted)}
+.githubG p{line-height:1.55}
+.githubG code{font:12px var(--font-mono)}
+.githubG .btn,.topG,.titleG,.factsG,.okG,.lostG,.mutedG,.pathG,.cardG,.cardG a,.refG,.listTitleG,.endG,.buttonsG,.noticeG{display:flex;align-items:center;gap:8px}
+.githubG .btn{min-height:32px;font-size:13px;justify-content:center;line-height:18px}
+.topG{padding:20px 26px 16px}
+.titleG{gap:12px}
+.brandG{display:grid;place-items:center;width:40px;height:40px;border-radius:9px;color:var(--citrus);background:var(--rail)}
+.okG,.lostG,.mutedG{gap:6px}
+.okG{color:var(--good)}
+.lostG,.noticeG{color:var(--warning)}
+.dangerG{color:var(--bad)}
+.githubG .destructiveG{background:#a32632;color:white;border-color:#a32632}
+.factsG{padding:0 26px 18px;gap:0}
+.factsG>div{display:flex;gap:10px;align-items:center;padding:0 20px;border-left:1px solid var(--edge)}
+.factsG>div:first-child{padding-left:0;border:0}
+.factsG small{font-size:12px}
+.githubG .noteG{margin:-5px 26px 17px}
+.listG{border-top:1px solid var(--edge)}
+.listTitleG{gap:12px;padding:13px 26px}
+.listTitleG>span{font-size:12px}
+.tableG{overflow:auto}
+.rowG{display:grid;grid-template-columns:32% 16% 32% 20%;align-items:center;min-height:43px;padding:0 26px;border-bottom:1px solid var(--edge)}
+.headG{font-size:12px;font-weight:500;min-height:34px;background:var(--sub);border-top:1px solid var(--edge)}
+.pathG strong{font-weight:550;color:var(--fg)}
+.pathG,.refG,.cardG a{gap:6px}
+.refG,.cardG a{color:var(--accent);text-decoration:none;font-weight:500}
+.cardG a:hover{text-decoration:underline}
+.idG,.refG code,.cardG a code{color:var(--muted)}
+.rowG:not(.headG):hover{background:var(--soft)}
+.endG{padding:21px 26px;gap:20px}
+.endG h2{font-size:14px;margin-bottom:3px}
+.splitG{display:grid;grid-template-columns:282px minmax(0,1fr);min-height:100%}
+.configG{padding:24px;border-right:1px solid var(--edge);background:var(--side)}
+.configG .titleG{flex-wrap:wrap}
+.configG .factsG,.configG .factsG>div{flex-direction:column;align-items:start;padding:0;border:0;gap:5px}
+.configG .factsG{gap:17px;margin:24px 0}
+.configG p{margin:14px 0 24px}
+.splitG .listG{border:0}
+.splitG .rowG{grid-template-columns:32% 15% 32% 21%;min-width:810px;padding-inline:16px}
+.splitG .rowG:not(.headG){min-height:54px}
+.splitG .listTitleG{padding:21px 16px}
+.splitG .pathG>svg:first-child{display:none}
+.noticeG{align-items:start;background:var(--sub);padding:14px 18px;margin:2px 26px 18px;border-left:3px solid var(--warning)}
+.noticeG p{margin-top:3px;color:var(--fg)}
+.emptyG,.startG{max-width:610px;padding:48px 26px}
+.emptyG{text-align:center;margin:30px auto}
+.emptyG h2,.startG h2{margin:12px 0 5px}
+.startG{margin:25px auto}
+.startG h2{margin-top:28px;font-size:17px}
+.startG p{margin:10px 0;font-size:14px}
+.startG button{margin-top:22px}
+#modalG{width:min(465px,95%);border:1px solid var(--edge);border-radius:10px;padding:24px;color:var(--fg);background:var(--bg);box-shadow:0 15px 55px #190d2033}
+#modalG::backdrop{background:#190d2059}
+#modalG h2{font-size:17px}
+#modalG p{margin-top:13px;color:var(--fg)}
+.buttonsG{margin-top:22px;justify-content:end}
+@container(max-width:1020px){.splitG{display:block}.configG{border:0}.splitG .factsG{flex-direction:row;gap:32px}.splitG .configG p{display:none}.splitG .btn{display:inline-flex;margin-right:10px}}
+@container(max-width:880px){.gh-c .rowG:not(.headG){grid-template-columns:1fr auto;gap:6px 8px;padding:13px 20px}.gh-c .headG{display:none}.gh-c .idG{text-align:right}.gh-c .rowG>:last-child{justify-self:end}.gh-c .listTitleG{background:var(--sub)}.factsG,.topG,.endG{flex-wrap:wrap;row-gap:12px}.factsG>div{padding:0 15px 0 0;border:0}}
+@container(max-width:560px){.gh-c .rowG:not(.headG){grid-template-columns:1fr}.gh-c .idG{text-align:left}.gh-c .rowG>:last-child{justify-self:start}.topG,.endG,.factsG{padding-inline:18px}.topG .grow,.endG .grow{display:none}}

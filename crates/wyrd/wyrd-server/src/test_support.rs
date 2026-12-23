@@ -8,21 +8,23 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::components::auth::ServerAuth;
-use crate::components::gateway::Gateway;
 use crate::components::health::Health;
-use crate::components::operators::secrets::OperatorSecrets;
-use crate::config::{DeploymentProfile, GatewayConfig, ServerTarget};
-use crate::mcp::Mcp;
-use crate::postgres::ServerPostgres;
-use crate::state::{AppState, AppStateInner, Bifrost, LimitsConfig, ServerSettings, TestHooks};
-use crate::verification::Verification;
+use crate::state::{AppState, AppStateInner, TestHooks};
 use bifrost_oracle::catalog::BifrostCatalog;
 use secrecy::ExposeSecret;
 use tempfile::TempDir;
 use vala_sql::ValaPostgres;
 use wyrd_auth_verify::{TokenVerifier, WyrdAuthVerifySettings};
 use wyrd_dev_fixtures::pg::PgFixture;
+use wyrd_server_auth::{AuthHandles, OperatorSecrets, ServerAuth};
+use wyrd_server_bifrost::Bifrost;
+use wyrd_server_foundation::ServerPostgres;
+use wyrd_server_foundation::{DeploymentProfile, ServerTarget};
+use wyrd_server_foundation::{LimitsConfig, ServerSettings};
+use wyrd_server_gateway::Gateway;
+use wyrd_server_gateway::GatewayConfig;
+use wyrd_server_mcp::Mcp;
+use wyrd_server_verification::Verification;
 use wyrd_sql::WyrdPostgres;
 use wyrd_storage::StorageHandle;
 use wyrd_storage::settings::{BackendConfig, StorageSettings};
@@ -116,7 +118,7 @@ fn shared() -> &'static SharedCatalog {
 }
 
 /// Return a live catalog handle for constructing `AppState` in unit tests.
-pub async fn test_catalog() -> Arc<BifrostCatalog> {
+pub fn test_catalog() -> Arc<BifrostCatalog> {
     Arc::clone(&shared().catalog)
 }
 
@@ -127,7 +129,7 @@ pub async fn test_catalog() -> Arc<BifrostCatalog> {
 /// functions with an already-resolved `Caller` and never verify a token, so any
 /// well-formed public key satisfies the invariant; this is the same static key
 /// the `state` module's shell tests use.
-fn shell_decoding_keys()
+pub(crate) fn shell_decoding_keys()
 -> std::collections::HashMap<wyrd_auth_verify::Kid, Arc<jsonwebtoken::DecodingKey>> {
     let mut keys = std::collections::HashMap::new();
     keys.insert(
@@ -156,36 +158,58 @@ pub fn shell_owners(
     storage: Arc<StorageHandle>,
     bifrost: Arc<Bifrost>,
 ) -> AppStateInner {
-    let verification = Verification::new(
+    let operator_secrets = OperatorSecrets::default();
+    let verification = Arc::new(Verification::new(
         postgres.wyrd().clone(),
         Arc::clone(bifrost.scribe_outbox()),
         None,
-        OperatorSecrets::default(),
-        crate::verification::RuntimeLimits::default().execution_timeout,
+        wyrd_server_verification::RuntimeLimits::default().execution_timeout,
+    ));
+    let auth = AuthHandles::new(
+        Arc::clone(&postgres),
+        ServerAuth::default(),
+        Arc::clone(bifrost.scribe_outbox()),
     );
     AppStateInner {
         settings: ServerSettings {
             deployment_profile: DeploymentProfile::Development,
             role: ServerTarget::Combined,
             limits: LimitsConfig::default(),
+            query_profile_retention: wyrd_server_bifrost::config::OracleRuntimeConfig::default()
+                .query_profile_retention(),
         },
+        external_mcp: Arc::new(wyrd_server_verification::ExternalMcp::new(
+            Arc::clone(&postgres),
+            operator_secrets.clone(),
+            wyrd_auth_oidc::ScreenedHttp::allowing_internal(),
+            Vec::new(),
+        )),
         postgres,
         storage,
         bifrost,
-        auth: ServerAuth::default(),
-        gateway: Gateway::from_config(
-            GatewayConfig::default(),
-            DeploymentProfile::Development,
-            None,
-        )
-        .expect("the default gateway builds"),
+        auth,
+        operator_secrets,
+        gateway: Arc::new(
+            Gateway::from_config(
+                GatewayConfig {
+                    price_catalog: wyrd_server_gateway::GatewayPriceCatalogConfig::offline_for_test(
+                    ),
+                    ..GatewayConfig::default()
+                },
+                DeploymentProfile::Development,
+                None,
+            )
+            .expect("the default gateway builds"),
+        ),
+        tenant_policies: Arc::default(),
         resources: wyrd_runtime::resources::ProcessResources::new(
             std::num::NonZeroUsize::MIN,
             u64::MAX,
             u64::MAX,
         ),
         verification,
-        mcp: Mcp::default(),
+        mcp: Arc::new(Mcp::default()),
+        platform_telemetry: Arc::new(wyrd_server_platform::PlatformTelemetry::default()),
         github: None,
         health: Health::default(),
         shutdown_token: tokio_util::sync::CancellationToken::new(),
@@ -228,8 +252,8 @@ pub fn test_app_state(
 }
 
 /// Return a server Postgres owner over the shared fixture's exact runtime handles.
-pub(crate) fn test_server_postgres() -> Arc<crate::postgres::ServerPostgres> {
-    Arc::new(crate::postgres::ServerPostgres::from_parts(
+pub(crate) fn test_server_postgres() -> Arc<wyrd_server_foundation::ServerPostgres> {
+    Arc::new(wyrd_server_foundation::ServerPostgres::from_parts(
         shared().wyrd_postgres().clone(),
         shared().vala_postgres().clone(),
     ))
@@ -240,14 +264,6 @@ pub(crate) fn test_storage() -> Arc<StorageHandle> {
     Arc::clone(&shared().storage)
 }
 
-/// Return the fixture's tenant pool for tests that must persist rows under
-/// RLS. Its connections take reactor affinity from the process-wide persistent
-/// runtime that initialized the fixture, so DB-acquiring tests must run on that
-/// runtime via `wyrd_runtime::runtime().block_on(..)`.
-pub(crate) fn test_pool() -> sqlx::PgPool {
-    shared().fixture.app_pool().clone()
-}
-
 /// Return the fixture's seeded data tenant.
 ///
 /// `vala.bifrost_tables.data_tenant_id` carries a FK to `platform.tenants`, and
@@ -256,173 +272,4 @@ pub(crate) fn test_pool() -> sqlx::PgPool {
 /// is absent from `platform.tenants`, so the register INSERT FK-violates.
 pub(crate) fn test_tenant() -> wyrd_spec::DataTenantId {
     shared().fixture.data_tenant_id()
-}
-
-/// Server state over the shared fixture's Postgres, storage, and catalog.
-///
-/// # Panics
-/// Panics when the shared fixture cannot start.
-pub(crate) async fn test_state() -> AppState {
-    AppState::from_owners_for_test(test_state_owners().await)
-}
-
-/// The [`test_owners`] of [`test_state`], for a test that changes one.
-///
-/// # Panics
-/// Panics when the shared fixture cannot start; see [`test_owners`].
-pub(crate) async fn test_state_owners() -> AppStateInner {
-    test_owners(test_server_postgres(), test_storage(), test_catalog().await)
-}
-
-/// A fresh user in the fixture tenant holding exactly `permissions`.
-///
-/// # Panics
-/// Panics when the shared fixture tenant cannot be resolved.
-pub(crate) fn test_caller(
-    permissions: impl IntoIterator<Item = wyrd_runtime::Permission>,
-) -> crate::components::auth::Caller {
-    let tenant = test_tenant();
-    crate::components::auth::Caller {
-        data_tenant_id: tenant,
-        principal: wyrd_runtime::Principal::new(
-            wyrd_spec::auth::PrincipalId::new(uuid::Uuid::now_v7()),
-            wyrd_runtime::PrincipalKind::User,
-            tenant,
-            wyrd_runtime::permission::PermissionSet::from_iter(permissions),
-        ),
-        request_id: wyrd_spec::request_id::RequestId::now_v7(),
-        delegation_chain: Vec::new(),
-        executed_by: None,
-    }
-}
-
-/// Install a current authority for `tenant` in which `users` are live
-/// User accounts and `services` live Service accounts, none holding any
-/// grant, so a token naming them authorizes without a database read.
-pub(crate) fn admit_accounts(
-    state: &AppState,
-    tenant: wyrd_spec::DataTenantId,
-    users: &[wyrd_spec::auth::PrincipalId],
-    services: &[wyrd_spec::auth::PrincipalId],
-) {
-    use sqlx::types::Json;
-    use wyrd_sql::queries::auth::{AuthorityServiceAccount, AuthorityState};
-    let loaded = wyrd_auth::authority::TenantAuthority::compile(AuthorityState {
-        revision: 0,
-        bindings: Json(Vec::new()),
-        memberships: Json(Vec::new()),
-        users: Json(
-            users
-                .iter()
-                .map(wyrd_spec::auth::PrincipalId::as_uuid)
-                .collect(),
-        ),
-        service_accounts: Json(
-            services
-                .iter()
-                .map(|id| AuthorityServiceAccount {
-                    id: id.as_uuid(),
-                    principal_kind: "service".to_owned(),
-                    restriction_kind: None,
-                    restriction_name: None,
-                })
-                .collect(),
-        ),
-        api_keys: Json(Vec::new()),
-    })
-    .expect("an empty authority compiles");
-    let generation = state.auth.authority.generation();
-    state.auth.authority.install(tenant, generation, loaded);
-}
-
-/// The library test binary's allocator: the system allocator plus a count of
-/// the bytes each thread requests, so a test can observe whether a workflow
-/// allocates a payload-sized buffer.
-pub(crate) struct CountingAllocator;
-
-thread_local! {
-    /// Bytes this thread has requested from [`CountingAllocator`].
-    static ALLOCATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-impl CountingAllocator {
-    /// Runs `work` and returns its result with the bytes this thread
-    /// requested meanwhile, growth included and frees not subtracted.
-    pub(crate) fn measure<T>(work: impl FnOnce() -> T) -> (T, usize) {
-        let before = ALLOCATED.get();
-        let result = work();
-        (result, ALLOCATED.get() - before)
-    }
-
-    /// Adds `bytes` to this thread's count; a no-op once the thread's
-    /// storage is gone.
-    fn charge(bytes: usize) {
-        let _ = ALLOCATED.try_with(|count| count.set(count.get() + bytes));
-    }
-}
-
-// SAFETY: every method forwards its arguments unchanged to `System` and
-// returns what `System` returned; counting touches only a const-initialized
-// thread-local `Cell` with no destructor.
-#[expect(
-    unsafe_code,
-    reason = "a global allocator is unsafe; the counting it adds is safe"
-)]
-unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        Self::charge(layout.size());
-        // SAFETY: `layout` comes from the caller and is forwarded unchanged.
-        unsafe { std::alloc::System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        // SAFETY: `ptr` came from `System` with this same `layout`.
-        unsafe { std::alloc::System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        Self::charge(layout.size());
-        // SAFETY: `layout` comes from the caller and is forwarded unchanged.
-        unsafe { std::alloc::System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        Self::charge(new_size);
-        // SAFETY: the caller's `ptr`, `layout` and `new_size` are forwarded unchanged.
-        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
-    }
-}
-
-/// A `file` stored-secret facade whose active key `k{active}` and each
-/// retained key `k{seed}` hold the repeated `seed` byte, built through
-/// production [`WyrdKms::new`].
-///
-/// Equal seeds name equal keys, so two facades built with the same seeds
-/// open each other's envelopes the way two replicas sharing `[kms]` do.
-///
-/// # Panics
-/// Panics when the temporary key directory cannot be written or the
-/// configuration does not validate.
-pub(crate) fn seeded_kms(active: u8, retained: &[u8]) -> Arc<wyrd_kms::WyrdKms> {
-    use base64::Engine as _;
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::tempdir().expect("key directory");
-    for seed in std::iter::once(&active).chain(retained) {
-        let path = dir.path().join(format!("k{seed}"));
-        std::fs::write(
-            &path,
-            base64::engine::general_purpose::STANDARD.encode([*seed; 32]),
-        )
-        .expect("key file writes");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .expect("key file is owner-only");
-    }
-    let config = wyrd_kms::KmsConfig {
-        backend: Some(wyrd_kms::KmsBackendKind::File),
-        active_key: Some(format!("k{active}")),
-        retained_keys: retained.iter().map(|seed| format!("k{seed}")).collect(),
-        key_dir: Some(dir.path().to_path_buf()),
-        ..wyrd_kms::KmsConfig::default()
-    };
-    Arc::new(wyrd_kms::WyrdKms::new(&config, false).expect("file facade builds"))
 }

@@ -878,7 +878,12 @@ impl OracleTableProvider {
                 .ok_or_else(|| {
                     DataFusionError::Plan("Oracle requires the pinned IcebergTableScan".to_owned())
                 })?;
-            published_files(published, state.config().target_partitions()).await?
+            published_files(
+                published,
+                state.config().target_partitions(),
+                self.time_axis.column(),
+            )
+            .await?
         };
         files.extend(self.hot_files.iter().cloned());
         let has_bounded_time = !filters.is_empty()

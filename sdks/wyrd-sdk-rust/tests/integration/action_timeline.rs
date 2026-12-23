@@ -310,6 +310,20 @@ async fn act_and_read(assistant: &Assistant) -> (String, Vec<SpanRecord>) {
     .await;
     writer.shutdown().await.expect("the row drains");
     state.shutdown().await.expect("emits drain");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !assistant
+            .deployment
+            .server()
+            .state()
+            .gateway
+            .tasks()
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("gateway captures finish before the timeline reads");
     tokio::task::block_in_place(|| provider.force_flush()).expect("Service spans export");
 
     let read = assistant.deployment.timeline(&trace).await;
@@ -461,13 +475,7 @@ async fn another_tenant_cannot_read_the_timeline() {
         .await
         .expect("access token mints");
     let listed: Value = reqwest::Client::new()
-        .get(format!(
-            "{}/v1/bifrost/tables",
-            deployment
-                .server()
-                .base_url()
-                .expect("bound server has a URL")
-        ))
+        .get(deployment.tenant_url("/bifrost/tables"))
         .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
         .header("traceparent", format!("00-{CALLER_TRACE}-{CALLER_SPAN}-01"))
         .send()

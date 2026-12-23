@@ -1826,16 +1826,19 @@ fn set_object_mtime(
         .unwrap_or_else(|error| panic!("set mtime on {}: {error}", path.display()));
 }
 
-/// Proves FIND-R2-01: bulk orphan cleanup runs on the normal Forge orphan
-/// schedule with default [`ForgeConfig`], reclaiming an aged unreferenced
-/// canonical bulk object and an eligible ordinary Forge orphan while preserving
-/// a young bulk object and a referenced bulk object.
+/// Proves automatic bulk orphan cleanup stays disabled under default
+/// [`ForgeConfig`] (leaving an aged unreferenced canonical bulk object intact
+/// while still reclaiming an eligible ordinary Forge orphan) and, when
+/// explicitly opted in via `enable_bulk_orphan_gc: true`, reclaims the aged
+/// unreferenced canonical bulk object and ordinary Forge orphan while
+/// preserving a young bulk object and a referenced bulk object.
 ///
 /// # Panics
 ///
-/// Panics when default configuration fails to reclaim the aged unreferenced
-/// bulk or ordinary Forge orphan, or deletes the young or referenced bulk
-/// object.
+/// Panics when default configuration deletes an aged unreferenced canonical
+/// bulk object or fails to reclaim an ordinary Forge orphan, or when explicit
+/// opt-in fails to reclaim the aged unreferenced bulk or ordinary Forge orphan
+/// or deletes the young or referenced bulk object.
 #[tokio::test]
 async fn r4_bulk_cleanup_runs_on_normal_forge_schedule() {
     use iceberg::spec::{DataContentType, DataFileBuilder, DataFileFormat, Struct};
@@ -1844,187 +1847,206 @@ async fn r4_bulk_cleanup_runs_on_normal_forge_schedule() {
         PublishSnapshotOutcome, PublishSnapshotParams, bulk_admission_window, publish_snapshot,
     };
 
-    let mut promoted = PromotedRewriteFixture::start_unpromoted("r4_bulk_default_sched").await;
-    // Production default config (only snapshot_retention zeroed for fixture speed).
-    promoted.fixture.config = bifrost_oracle::forge::ForgeConfig {
-        snapshot_retention: std::time::Duration::ZERO,
-        ..bifrost_oracle::forge::ForgeConfig::default()
-    };
-    let store = CountingObjectStore::new(&promoted.fixture.storage);
-    let catalog = PromotionCatalogSeam::new(
-        promoted.fixture.catalog.iceberg_catalog(),
-        store.read_counter(),
-    );
-    let (clock, control) = manual_clock();
-    let mut supervisor = SupervisedPromotion::start(
-        &promoted.fixture,
-        Arc::clone(&catalog) as Arc<dyn Catalog>,
-        Arc::clone(&store) as Arc<dyn ForgeObjectStore>,
-        clock.clone(),
-    );
-    // Promote Scribe hot objects and complete initial compaction so the table owes no compaction.
-    supervisor.run_one_success().await;
-    supervisor.restart_worker();
-    supervisor.run_one_success().await;
+    for (name, opt_in_enable) in [
+        ("r4_bulk_default_disabled", false),
+        ("r4_bulk_opt_in_enabled", true),
+    ] {
+        let mut promoted = PromotedRewriteFixture::start_unpromoted(name).await;
+        // Leave `enable_bulk_orphan_gc` untouched from `ForgeConfig::default()`
+        // on the default case so changing the production default to `true`
+        // fails this test; explicitly opt in only on the enabled control.
+        let mut config = bifrost_oracle::forge::ForgeConfig {
+            snapshot_retention: std::time::Duration::ZERO,
+            ..bifrost_oracle::forge::ForgeConfig::default()
+        };
+        if opt_in_enable {
+            config.enable_bulk_orphan_gc = true;
+        }
+        promoted.fixture.config = config;
+        let enable_bulk_orphan_gc = opt_in_enable;
+        let store = CountingObjectStore::new(&promoted.fixture.storage);
+        let catalog = PromotionCatalogSeam::new(
+            promoted.fixture.catalog.iceberg_catalog(),
+            store.read_counter(),
+        );
+        let (clock, control) = manual_clock();
+        let mut supervisor = SupervisedPromotion::start(
+            &promoted.fixture,
+            Arc::clone(&catalog) as Arc<dyn Catalog>,
+            Arc::clone(&store) as Arc<dyn ForgeObjectStore>,
+            clock,
+        );
+        // Promote Scribe hot objects and complete initial compaction so the table owes no compaction.
+        supervisor.run_one_success().await;
+        supervisor.restart_worker();
+        supervisor.run_one_success().await;
 
-    let now_sys = std::time::SystemTime::now();
-    let old_mtime = now_sys - std::time::Duration::from_hours(26);
-    let young_mtime = now_sys - std::time::Duration::from_hours(1);
+        let now_sys = std::time::SystemTime::now();
+        let old_mtime = now_sys - std::time::Duration::from_hours(26);
+        let young_mtime = now_sys - std::time::Duration::from_hours(1);
 
-    let aged_bulk = seed_object(
-        &promoted.fixture,
-        format!(
-            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00000-{}.vortex",
-            bulk_root(&promoted.fixture),
-            Uuid::now_v7(),
-            Uuid::now_v7()
-        ),
-    )
-    .await;
-    let young_bulk = seed_object(
-        &promoted.fixture,
-        format!(
-            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00001-{}.vortex",
-            bulk_root(&promoted.fixture),
-            Uuid::now_v7(),
-            Uuid::now_v7()
-        ),
-    )
-    .await;
-    let referenced_bulk = seed_object(
-        &promoted.fixture,
-        format!(
-            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00002-{}.vortex",
-            bulk_root(&promoted.fixture),
-            Uuid::now_v7(),
-            Uuid::now_v7()
-        ),
-    )
-    .await;
-    let aged_forge = seed_object(
-        &promoted.fixture,
-        format!(
-            "{}/1/{}-00000-{}.parquet",
-            forge_root(&promoted.fixture),
-            Uuid::now_v7(),
-            Uuid::now_v7()
-        ),
-    )
-    .await;
+        let aged_bulk = seed_object(
+            &promoted.fixture,
+            format!(
+                "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00000-{}.vortex",
+                bulk_root(&promoted.fixture),
+                Uuid::now_v7(),
+                Uuid::now_v7()
+            ),
+        )
+        .await;
+        let young_bulk = seed_object(
+            &promoted.fixture,
+            format!(
+                "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00001-{}.vortex",
+                bulk_root(&promoted.fixture),
+                Uuid::now_v7(),
+                Uuid::now_v7()
+            ),
+        )
+        .await;
+        let referenced_bulk = seed_object(
+            &promoted.fixture,
+            format!(
+                "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00002-{}.vortex",
+                bulk_root(&promoted.fixture),
+                Uuid::now_v7(),
+                Uuid::now_v7()
+            ),
+        )
+        .await;
+        let aged_forge = seed_object(
+            &promoted.fixture,
+            format!(
+                "{}/1/{}-00000-{}.parquet",
+                forge_root(&promoted.fixture),
+                Uuid::now_v7(),
+                Uuid::now_v7()
+            ),
+        )
+        .await;
 
-    // Commit a real Iceberg snapshot referencing `referenced_bulk` so it is protected.
-    let referenced_bulk_uri = format!(
-        "{}/{}",
-        bifrost_oracle::catalog::warehouse_uri(promoted.fixture.storage.backend())
-            .trim_end_matches('/'),
-        referenced_bulk
-    );
-    let table_before = promoted
-        .fixture
-        .catalog
-        .iceberg_catalog()
-        .load_table(&promoted.fixture.binding.table_ident())
-        .await
-        .expect("load table before committing referenced bulk file");
-    let current_loc = table_before
-        .metadata_location_result()
-        .expect("current metadata location")
-        .to_owned();
-    let table_uuid = table_before.metadata().uuid().to_string();
-    let data_file = DataFileBuilder::default()
-        .content(DataContentType::Data)
-        .file_path(referenced_bulk_uri)
-        .file_format(DataFileFormat::Parquet)
-        .file_size_in_bytes(64)
-        .record_count(1)
-        .partition(Struct::from_iter([Some(iceberg::spec::Literal::date(0))]))
-        .partition_spec_id(table_before.metadata().default_partition_spec_id())
-        .build()
-        .expect("build referenced bulk DataFile");
-    let tx = Transaction::new(&table_before);
-    let action = tx.fast_append().add_data_files([data_file]);
-    let capture_catalog = CaptureStagedCommitCatalog {
-        base: table_before.clone(),
-    };
-    let staged_table = action
-        .apply(tx)
-        .expect("apply fast_append")
-        .commit(&capture_catalog)
-        .await
-        .expect("stage TableCommit");
-    let staged_loc_str = staged_table
-        .metadata_location_result()
-        .expect("staged metadata location")
-        .to_owned();
-    let staged_loc: iceberg::MetadataLocation = staged_loc_str.parse().expect("parse metadata loc");
-    staged_table
-        .metadata()
-        .write_to(staged_table.file_io(), &staged_loc)
-        .await
-        .expect("write staged metadata JSON");
-    let mut pub_conn = promoted
-        .fixture
-        .vala
-        .tenant_conn(promoted.fixture.tenant)
-        .await
-        .expect("pub conn");
-    let (_, valid_deadline) =
-        bulk_admission_window(&mut pub_conn, std::time::Duration::from_mins(1))
+        // Commit a real Iceberg snapshot referencing `referenced_bulk` so it is protected.
+        let referenced_bulk_uri = format!(
+            "{}/{}",
+            bifrost_oracle::catalog::warehouse_uri(promoted.fixture.storage.backend())
+                .trim_end_matches('/'),
+            referenced_bulk
+        );
+        let table_before = promoted
+            .fixture
+            .catalog
+            .iceberg_catalog()
+            .load_table(&promoted.fixture.binding.table_ident())
             .await
-            .expect("valid deadline");
-    let pub_outcome = publish_snapshot(
-        &mut pub_conn,
-        PublishSnapshotParams {
-            namespace_name: &promoted.fixture.binding.logical_namespace,
-            table_name: &promoted.fixture.binding.table_name,
-            table_uuid: &table_uuid,
-            table_version: 1,
-            expected_location: &current_loc,
-            published_location: &staged_loc_str,
-            publication_deadline: Some(valid_deadline),
-        },
-    )
-    .await
-    .expect("publish referenced bulk snapshot");
-    assert_eq!(pub_outcome, PublishSnapshotOutcome::Published);
-    pub_conn.commit().await.expect("commit referenced snapshot");
+            .expect("load table before committing referenced bulk file");
+        let current_loc = table_before
+            .metadata_location_result()
+            .expect("current metadata location")
+            .to_owned();
+        let table_uuid = table_before.metadata().uuid().to_string();
+        let data_file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(referenced_bulk_uri)
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(64)
+            .record_count(1)
+            .partition(Struct::from_iter([Some(iceberg::spec::Literal::date(0))]))
+            .partition_spec_id(table_before.metadata().default_partition_spec_id())
+            .build()
+            .expect("build referenced bulk DataFile");
+        let tx = Transaction::new(&table_before);
+        let action = tx.fast_append().add_data_files([data_file]);
+        let capture_catalog = CaptureStagedCommitCatalog {
+            base: table_before.clone(),
+        };
+        let staged_table = action
+            .apply(tx)
+            .expect("apply fast_append")
+            .commit(&capture_catalog)
+            .await
+            .expect("stage TableCommit");
+        let staged_loc_str = staged_table
+            .metadata_location_result()
+            .expect("staged metadata location")
+            .to_owned();
+        let staged_loc: iceberg::MetadataLocation =
+            staged_loc_str.parse().expect("parse metadata loc");
+        staged_table
+            .metadata()
+            .write_to(staged_table.file_io(), &staged_loc)
+            .await
+            .expect("write staged metadata JSON");
+        let mut pub_conn = promoted
+            .fixture
+            .vala
+            .tenant_conn(promoted.fixture.tenant)
+            .await
+            .expect("pub conn");
+        let (_, valid_deadline) =
+            bulk_admission_window(&mut pub_conn, std::time::Duration::from_mins(1))
+                .await
+                .expect("valid deadline");
+        let pub_outcome = publish_snapshot(
+            &mut pub_conn,
+            PublishSnapshotParams {
+                namespace_name: &promoted.fixture.binding.logical_namespace,
+                table_name: &promoted.fixture.binding.table_name,
+                table_uuid: &table_uuid,
+                table_version: 1,
+                expected_location: &current_loc,
+                published_location: &staged_loc_str,
+                publication_deadline: Some(valid_deadline),
+            },
+        )
+        .await
+        .expect("publish referenced bulk snapshot");
+        assert_eq!(pub_outcome, PublishSnapshotOutcome::Published);
+        pub_conn.commit().await.expect("commit referenced snapshot");
 
-    set_object_mtime(&promoted.fixture, &aged_bulk, old_mtime);
-    set_object_mtime(&promoted.fixture, &young_bulk, young_mtime);
-    set_object_mtime(&promoted.fixture, &referenced_bulk, old_mtime);
-    set_object_mtime(&promoted.fixture, &aged_forge, old_mtime);
-    control
-        .advance(ChronoDuration::hours(26))
-        .expect("advance Forge clock");
+        set_object_mtime(&promoted.fixture, &aged_bulk, old_mtime);
+        set_object_mtime(&promoted.fixture, &young_bulk, young_mtime);
+        set_object_mtime(&promoted.fixture, &referenced_bulk, old_mtime);
+        set_object_mtime(&promoted.fixture, &aged_forge, old_mtime);
+        control
+            .advance(ChronoDuration::hours(26))
+            .expect("advance Forge clock");
 
-    // Start worker and run normal scheduled maintenance pass with default config.
-    supervisor.restart_worker();
-    supervisor.start_worker();
-    supervisor.maintain_only().await;
+        // Start worker and run normal scheduled maintenance pass.
+        supervisor.restart_worker();
+        supervisor.start_worker();
+        supervisor.maintain_only().await;
 
-    let aged_bulk_reclaimed = !object_exists(&promoted.fixture, &aged_bulk).await;
-    let aged_forge_reclaimed = !object_exists(&promoted.fixture, &aged_forge).await;
-    let young_bulk_survived = object_exists(&promoted.fixture, &young_bulk).await;
-    let referenced_bulk_survived = object_exists(&promoted.fixture, &referenced_bulk).await;
+        let aged_forge_reclaimed = !object_exists(&promoted.fixture, &aged_forge).await;
+        let aged_bulk_reclaimed = !object_exists(&promoted.fixture, &aged_bulk).await;
+        let young_bulk_survived = object_exists(&promoted.fixture, &young_bulk).await;
+        let referenced_bulk_survived = object_exists(&promoted.fixture, &referenced_bulk).await;
+        supervisor.shutdown().await;
 
-    supervisor.shutdown().await;
-
-    assert!(
-        aged_bulk_reclaimed,
-        "aged unreferenced canonical bulk object must be reclaimed on default Forge schedule"
-    );
-    assert!(
-        aged_forge_reclaimed,
-        "eligible ordinary Forge orphan must be reclaimed on default Forge schedule"
-    );
-    assert!(
-        young_bulk_survived,
-        "young canonical bulk object must survive default Forge schedule"
-    );
-    assert!(
-        referenced_bulk_survived,
-        "referenced canonical bulk object must survive default Forge schedule"
-    );
+        assert!(
+            aged_forge_reclaimed,
+            "eligible ordinary Forge orphan must be reclaimed on normal Forge schedule ({name})"
+        );
+        if enable_bulk_orphan_gc {
+            assert!(
+                aged_bulk_reclaimed,
+                "aged unreferenced canonical bulk object must be reclaimed when bulk orphan cleanup is enabled"
+            );
+        } else {
+            assert!(
+                !aged_bulk_reclaimed,
+                "automatic bulk orphan cleanup must stay disabled under default ForgeConfig"
+            );
+        }
+        assert!(
+            young_bulk_survived,
+            "young canonical bulk object must survive Forge schedule ({name})"
+        );
+        assert!(
+            referenced_bulk_survived,
+            "referenced canonical bulk object must survive Forge schedule ({name})"
+        );
+    }
 }
 
 /// Proves FIND-R2-02: bulk orphan eligibility pins its age cutoff from PostgreSQL
@@ -2039,7 +2061,8 @@ async fn r4_bulk_cleanup_runs_on_normal_forge_schedule() {
 /// path enters the delete set.
 #[tokio::test]
 async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
-    let promoted = PromotedRewriteFixture::start_unpromoted("r3_bulk_elig").await;
+    let mut promoted = PromotedRewriteFixture::start_unpromoted("r3_bulk_elig").await;
+    promoted.fixture.config.enable_bulk_orphan_gc = true;
     let store = CountingObjectStore::new(&promoted.fixture.storage);
     let catalog = PromotionCatalogSeam::new(
         promoted.fixture.catalog.iceberg_catalog(),
@@ -2698,17 +2721,6 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
         expected_location.rsplit_once('/').expect("metadata dir").0
     );
 
-    let mut admit_conn = fixture
-        .vala
-        .tenant_conn(fixture.tenant)
-        .await
-        .expect("admit conn");
-    let (_, short_deadline) =
-        bulk_admission_window(&mut admit_conn, std::time::Duration::from_millis(200))
-            .await
-            .expect("bulk_admission_window");
-    admit_conn.commit().await.expect("commit admit");
-
     store.pause_stat_at(1);
     let gc_forge = Arc::clone(&forge);
     let gc_binding = fixture.binding.clone();
@@ -2716,6 +2728,20 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
     tokio::time::timeout(std::time::Duration::from_secs(10), store.stat_paused())
         .await
         .expect("collector holds ExclusiveTableAuthority and pauses at stat");
+
+    // Acquire the short deadline AFTER the collector has paused holding
+    // ExclusiveTableAuthority so the publisher reliably enters the SQL lock
+    // wait before the deadline expires on PostgreSQL's clock.
+    let mut admit_conn = fixture
+        .vala
+        .tenant_conn(fixture.tenant)
+        .await
+        .expect("admit conn");
+    let (_, short_deadline) =
+        bulk_admission_window(&mut admit_conn, std::time::Duration::from_millis(800))
+            .await
+            .expect("bulk_admission_window");
+    admit_conn.commit().await.expect("commit admit");
 
     let (pid_tx, pid_rx) = tokio::sync::oneshot::channel::<i32>();
     let pg = fixture.vala.clone();
@@ -2768,6 +2794,37 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    // Positive pre-expiry control: publisher must already be blocked on the
+    // collector's maintenance lock while PostgreSQL still reports the deadline
+    // as valid, AND `iceberg_tables` must not yet be locked by the publisher.
+    let still_valid: bool = sqlx::query_scalar("SELECT statement_timestamp() <= $1")
+        .bind(short_deadline)
+        .fetch_one(fixture.operator_pool.pool())
+        .await
+        .expect("verify pre-expiry contention against PostgreSQL clock");
+    assert!(
+        still_valid,
+        "publication must enter maintenance lock wait while PostgreSQL clock <= short_deadline"
+    );
+    let mut order_tx = fixture
+        .operator_pool
+        .pool()
+        .begin()
+        .await
+        .expect("lock order tx");
+    let unlocked: String = sqlx::query_scalar(
+        "SELECT metadata_location FROM iceberg_catalog.iceberg_tables \
+         WHERE catalog_name = 'wyrd-redux' AND table_namespace = $1 AND table_name = $2 \
+         FOR UPDATE NOWAIT",
+    )
+    .bind(fixture.binding.physical_namespace().join("."))
+    .bind(&fixture.binding.table_name)
+    .fetch_one(&mut *order_tx)
+    .await
+    .expect("maintenance lock must be acquired before iceberg_tables row lock");
+    assert_eq!(unlocked, expected_location);
+    order_tx.rollback().await.expect("release lock order tx");
+
     // Wait until the short PostgreSQL deadline has elapsed on PostgreSQL's own
     // clock while publication is blocked on the lock.
     let expiry_wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2954,4 +3011,402 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
         object_exists(&fixture, &committed_bulk_key).await,
         "newly published bulk file must survive collection"
     );
+}
+
+/// Proves §2.5 snapshot publication end-to-end through the real production
+/// catalog writer (`BifrostCatalog::publish_pinned_snapshot`) across two
+/// tenants sharing one logical table name: initial persisted pointers, valid
+/// publication, genuine obsolete-definition conflict (pinned v1 after v2
+/// becomes current), stale-pointer conflict, maintenance-before-table lock
+/// ordering with pre-expiry contention and post-wait `Expired`, and cross-tenant
+/// pointer isolation.
+///
+/// # Panics
+///
+/// Panics if any production catalog-writer fence, lock-ordering, or tenant
+/// isolation invariant fails.
+#[tokio::test]
+async fn r4_publish_pinned_snapshot_fences_and_isolates_two_tenants() {
+    use std::collections::HashMap;
+
+    use arrow::datatypes::{DataType, Field};
+    use bifrost_oracle::catalog::{CreateTableRequest, TableRef, TenantTableBinding};
+    use bifrost_oracle::namespaces::BifrostNamespace;
+    use iceberg::spec::{DataContentType, DataFileBuilder, DataFileFormat, Struct};
+    use iceberg::transaction::{ApplyTransactionAction as _, Transaction};
+    use vala_sql::queries::olap_catalog::{PublishSnapshotOutcome, bulk_admission_window};
+    use vala_sql::queries::oracle_reader_authority::BifrostTableMaintenanceAuthority;
+    use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
+    use wyrd_spec::auth::Attribution;
+    use wyrd_spec::vala::ids::TableVersion;
+
+    let fixture =
+        PromotionIntegrationFixture::start("r4_publish_pinned_snapshot_two_tenants").await;
+    let tenant_a = fixture.tenant;
+    let tenant_b = fixture
+        .database
+        .seed_additional_tenant("pub-pinned-tenant-b")
+        .await
+        .expect("seed tenant B");
+    let shared_name = "shared_pinned_events";
+    let table_ref = TableRef::new(BifrostNamespace::Datasets, shared_name);
+    let binding_a = TenantTableBinding::resolve((tenant_a, table_ref.clone()))
+        .expect("resolve tenant A binding");
+    let binding_b = TenantTableBinding::resolve((tenant_b, table_ref.clone()))
+        .expect("resolve tenant B binding");
+
+    let table_uid_a = fixture
+        .catalog
+        .create_table(CreateTableRequest {
+            table: table_ref.clone(),
+            user_fields: vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("label", DataType::Utf8, true),
+            ],
+            tenant: tenant_a,
+            attribution: Attribution::unresolved(),
+            physical_layout: None,
+        })
+        .await
+        .expect("create table for tenant A");
+    let _table_uid_b = fixture
+        .catalog
+        .create_table(CreateTableRequest {
+            table: table_ref.clone(),
+            user_fields: vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("label", DataType::Utf8, true),
+            ],
+            tenant: tenant_b,
+            attribution: Attribution::unresolved(),
+            physical_layout: None,
+        })
+        .await
+        .expect("create table for tenant B");
+
+    let read_pointer = |binding: &TenantTableBinding| {
+        let pool = fixture.operator_pool.pool().clone();
+        let phys_ns = binding.physical_namespace().join(".");
+        let tbl = binding.table_name.clone();
+        async move {
+            sqlx::query_scalar::<_, String>(
+                "SELECT metadata_location FROM iceberg_catalog.iceberg_tables \
+                 WHERE catalog_name = 'wyrd-redux' AND table_namespace = $1 AND table_name = $2",
+            )
+            .bind(phys_ns)
+            .bind(tbl)
+            .fetch_one(&pool)
+            .await
+            .expect("read persisted metadata_location")
+        }
+    };
+
+    let build_staged = |table: &iceberg::table::Table, suffix: &str| {
+        let prefix = table.metadata().location().to_owned();
+        let file_path = format!("{prefix}/data/bulk/1/00000-{suffix}.vortex");
+        let df = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(file_path)
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(1024)
+            .record_count(10)
+            .partition(Struct::empty())
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .build()
+            .expect("build data file");
+        let tx = Transaction::new(table);
+        let action = tx.fast_append().add_data_files([df]);
+        let tx = action.apply(tx).expect("apply fast_append");
+        // Build the staged Table with its new metadata location without committing.
+        let current = table.metadata();
+        let next_seq = current.last_sequence_number() + 1;
+        let meta_loc = table.metadata_location_result().expect("meta loc");
+        let meta_dir = meta_loc.rsplit_once('/').expect("meta dir").0;
+        let new_loc = format!(
+            "{meta_dir}/{:05}-{}.metadata.json",
+            next_seq,
+            Uuid::now_v7()
+        );
+        let mut builder = current.clone().into_builder(Some(meta_loc.to_owned()));
+        builder = builder
+            .set_properties(HashMap::from([(
+                format!("wyrd.test.pub.{suffix}"),
+                "1".to_owned(),
+            )]))
+            .expect("set test property");
+        let _ = tx;
+        let built = builder.build().expect("build updated metadata");
+        iceberg::table::Table::builder()
+            .identifier(table.identifier().clone())
+            .metadata(built.metadata)
+            .metadata_location(new_loc)
+            .file_io(table.file_io().clone())
+            .runtime(iceberg::Runtime::current())
+            .build()
+            .expect("build staged table")
+    };
+
+    let table_a_0 = fixture
+        .catalog
+        .iceberg_catalog()
+        .load_table(&binding_a.table_ident())
+        .await
+        .expect("load tenant A initial table");
+    let table_b_0 = fixture
+        .catalog
+        .iceberg_catalog()
+        .load_table(&binding_b.table_ident())
+        .await
+        .expect("load tenant B initial table");
+    let loc_a_0 = table_a_0
+        .metadata_location_result()
+        .expect("tenant A initial location")
+        .to_owned();
+    let loc_b_0 = table_b_0
+        .metadata_location_result()
+        .expect("tenant B initial location")
+        .to_owned();
+    assert_ne!(
+        loc_a_0, loc_b_0,
+        "tenants must have distinct metadata locations"
+    );
+    assert_eq!(read_pointer(&binding_a).await, loc_a_0);
+    assert_eq!(read_pointer(&binding_b).await, loc_b_0);
+
+    let uuid_a = table_a_0.metadata().uuid();
+    let uuid_b = table_b_0.metadata().uuid();
+    let v1 = TableVersion::new(1).expect("v1");
+    let v2 = TableVersion::new(2).expect("v2");
+
+    let mut deadline_conn = fixture
+        .vala
+        .tenant_conn(tenant_a)
+        .await
+        .expect("deadline conn");
+    let (_, valid_deadline) =
+        bulk_admission_window(&mut deadline_conn, std::time::Duration::from_secs(60))
+            .await
+            .expect("valid deadline");
+    deadline_conn.commit().await.expect("commit deadline conn");
+
+    // 1. Valid publish through `BifrostCatalog::publish_pinned_snapshot`
+    //    advances tenant A once while tenant B remains untouched.
+    let staged_a_1 = build_staged(&table_a_0, "a1");
+    let loc_a_1 = staged_a_1
+        .metadata_location_result()
+        .expect("staged_a_1 loc")
+        .to_owned();
+    let outcome = fixture
+        .catalog
+        .publish_pinned_snapshot(
+            tenant_a,
+            &binding_a,
+            (uuid_a, v1, Some(valid_deadline)),
+            &loc_a_0,
+            &staged_a_1,
+        )
+        .await
+        .expect("valid publish_pinned_snapshot");
+    assert_eq!(outcome, PublishSnapshotOutcome::Published);
+    assert_eq!(read_pointer(&binding_a).await, loc_a_1);
+    assert_eq!(read_pointer(&binding_b).await, loc_b_0);
+
+    // 2. Stale expected pointer (at current v1) returns Conflict and leaves
+    //    both pointers untouched.
+    let table_a_1 = fixture
+        .catalog
+        .iceberg_catalog()
+        .load_table(&binding_a.table_ident())
+        .await
+        .expect("reload tenant A table");
+    let staged_a_stale_ptr = build_staged(&table_a_1, "stale-ptr");
+    let stale_ptr_outcome = fixture
+        .catalog
+        .publish_pinned_snapshot(
+            tenant_a,
+            &binding_a,
+            (uuid_a, v1, Some(valid_deadline)),
+            &loc_a_0,
+            &staged_a_stale_ptr,
+        )
+        .await
+        .expect("stale pointer publish_pinned_snapshot");
+    assert_eq!(stale_ptr_outcome, PublishSnapshotOutcome::Conflict);
+    assert_eq!(read_pointer(&binding_a).await, loc_a_1);
+    assert_eq!(read_pointer(&binding_b).await, loc_b_0);
+
+    // 3. Genuine obsolete definition: advance tenant A's definition to version
+    //    2 while keeping the metadata pointer at `loc_a_1`, then attempt
+    //    publication with the obsolete `v1` pin and matching `loc_a_1`.
+    sqlx::query(
+        "INSERT INTO iceberg_catalog.iceberg_table_versions \
+         (catalog_name, table_namespace, table_name, table_uuid, table_version, metadata_location) \
+         VALUES ('wyrd-redux', $1, $2, $3, 2, $4)",
+    )
+    .bind(binding_a.physical_namespace().join("."))
+    .bind(&binding_a.table_name)
+    .bind(uuid_a.to_string())
+    .bind(&loc_a_1)
+    .execute(fixture.operator_pool.pool())
+    .await
+    .expect("advance tenant A definition to v2");
+    let staged_a_obsolete = build_staged(&table_a_1, "obsolete-v1");
+    let obsolete_outcome = fixture
+        .catalog
+        .publish_pinned_snapshot(
+            tenant_a,
+            &binding_a,
+            (uuid_a, v1, Some(valid_deadline)),
+            &loc_a_1,
+            &staged_a_obsolete,
+        )
+        .await
+        .expect("obsolete version publish_pinned_snapshot");
+    assert_eq!(obsolete_outcome, PublishSnapshotOutcome::Conflict);
+    assert_eq!(read_pointer(&binding_a).await, loc_a_1);
+    assert_eq!(read_pointer(&binding_b).await, loc_b_0);
+
+    // 4. Deadline crossed while blocked behind exclusive maintenance lock:
+    //    observe blocked backend while deadline is still valid, prove
+    //    `iceberg_tables` is still unlocked (maintenance-before-table order),
+    //    wait for PostgreSQL clock to cross deadline, release, expect Expired.
+    let mut lock_conn = fixture
+        .vala
+        .tenant_conn(tenant_a)
+        .await
+        .expect("exclusive lock conn");
+    let lock_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **lock_conn.transaction())
+        .await
+        .expect("read exclusive lock backend pid");
+    let exclusive = BifrostTableMaintenanceAuthority::new(&mut lock_conn)
+        .exclusive(TableAuthorityIdentity {
+            tenant: tenant_a,
+            table_uid: *table_uid_a.as_bytes(),
+            catalog_name: "wyrd-redux".to_owned(),
+            namespace_name: binding_a.logical_namespace.clone(),
+            table_name: binding_a.table_name.clone(),
+        })
+        .await
+        .expect("acquire exclusive maintenance authority");
+    let mut admit_conn = fixture
+        .vala
+        .tenant_conn(tenant_a)
+        .await
+        .expect("admit conn");
+    let (_, short_deadline) =
+        bulk_admission_window(&mut admit_conn, std::time::Duration::from_millis(800))
+            .await
+            .expect("short deadline");
+    admit_conn.commit().await.expect("commit admit conn");
+
+    let catalog_clone = Arc::clone(&fixture.catalog);
+    let binding_a_clone = binding_a.clone();
+    let loc_a_1_clone = loc_a_1.clone();
+    let staged_a_exp = build_staged(&table_a_1, "expired-v2");
+    let pub_task = tokio::spawn(async move {
+        catalog_clone
+            .publish_pinned_snapshot(
+                tenant_a,
+                &binding_a_clone,
+                (uuid_a, v2, Some(short_deadline)),
+                &loc_a_1_clone,
+                &staged_a_exp,
+            )
+            .await
+            .expect("publish_pinned_snapshot executes")
+    });
+
+    // Wait until `publish_pinned_snapshot`'s backend is blocked specifically on
+    // `lock_conn`'s exclusive maintenance authority lock.
+    let lock_wait = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(lock_pid)
+        .fetch_one(fixture.operator_pool.pool())
+        .await
+        .expect("query pg_blocking_pids for maintenance authority wait");
+        if blocked > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < lock_wait,
+            "publish_pinned_snapshot did not block on maintenance authority"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let pre_expiry: bool = sqlx::query_scalar("SELECT statement_timestamp() <= $1")
+        .bind(short_deadline)
+        .fetch_one(fixture.operator_pool.pool())
+        .await
+        .expect("check pre-expiry clock");
+    assert!(
+        pre_expiry,
+        "publish_pinned_snapshot must enter maintenance lock wait before deadline expires"
+    );
+    let mut order_tx = fixture
+        .operator_pool
+        .pool()
+        .begin()
+        .await
+        .expect("lock ordering tx");
+    let unlocked_loc: String = sqlx::query_scalar(
+        "SELECT metadata_location FROM iceberg_catalog.iceberg_tables \
+         WHERE catalog_name = 'wyrd-redux' AND table_namespace = $1 AND table_name = $2 \
+         FOR UPDATE NOWAIT",
+    )
+    .bind(binding_a.physical_namespace().join("."))
+    .bind(&binding_a.table_name)
+    .fetch_one(&mut *order_tx)
+    .await
+    .expect("maintenance lock must precede iceberg_tables row lock");
+    assert_eq!(unlocked_loc, loc_a_1);
+    order_tx.rollback().await.expect("release lock ordering tx");
+
+    let expiry_wait = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let crossed: bool = sqlx::query_scalar("SELECT statement_timestamp() > $1")
+            .bind(short_deadline)
+            .fetch_one(fixture.operator_pool.pool())
+            .await
+            .expect("check post-expiry clock");
+        if crossed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < expiry_wait,
+            "PostgreSQL clock did not cross short_deadline"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    drop(exclusive);
+    lock_conn.rollback().await.expect("release exclusive lock");
+
+    let expired_outcome = pub_task.await.expect("pub_task joins");
+    assert_eq!(expired_outcome, PublishSnapshotOutcome::Expired);
+    assert_eq!(read_pointer(&binding_a).await, loc_a_1);
+    assert_eq!(read_pointer(&binding_b).await, loc_b_0);
+
+    // 5. Tenant B publishes cleanly and advances ONLY its own pointer.
+    let staged_b_1 = build_staged(&table_b_0, "b1");
+    let loc_b_1 = staged_b_1
+        .metadata_location_result()
+        .expect("staged_b_1 loc")
+        .to_owned();
+    let outcome_b = fixture
+        .catalog
+        .publish_pinned_snapshot(
+            tenant_b,
+            &binding_b,
+            (uuid_b, v1, Some(valid_deadline)),
+            &loc_b_0,
+            &staged_b_1,
+        )
+        .await
+        .expect("tenant B publish_pinned_snapshot");
+    assert_eq!(outcome_b, PublishSnapshotOutcome::Published);
+    assert_eq!(read_pointer(&binding_a).await, loc_a_1);
+    assert_eq!(read_pointer(&binding_b).await, loc_b_1);
 }

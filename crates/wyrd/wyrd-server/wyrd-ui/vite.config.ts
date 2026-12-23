@@ -1,20 +1,44 @@
+import path from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
-import { sveltekit } from '@sveltejs/kit/vite';
-import { svelteTesting } from '@testing-library/svelte/vite';
-import { defineConfig } from 'vitest/config';
+import react from '@vitejs/plugin-react';
+import { defineConfig } from 'vite';
+import { THEME_INIT_SCRIPT } from './spa/lib/theme';
+
+const root = path.resolve(__dirname);
 
 export default defineConfig({
-  // Vitest resolves server modules; keep its optimized dependencies out of the browser cache.
-  cacheDir: process.env.VITEST ? 'node_modules/.vite-vitest' : 'node_modules/.vite',
-  plugins: [tailwindcss(), sveltekit(), svelteTesting()],
-  // The SDK loads its native addon at runtime; a linked checkout must not be bundled.
-  ssr: { external: ['wyrd-ai'] },
-  test: {
-    environment: 'jsdom',
-    globals: true,
-    setupFiles: ['./vitest-setup.ts'],
-    include: ['src/**/*.{test,spec}.{js,ts}'],
-    // Real-server HTTP journeys run only inside the identity journey lane.
-    exclude: process.env.WYRD_UI_INTEGRATION ? [] : ['src/**/*.integration.test.ts']
-  }
+  root: path.resolve(root, 'spa'),
+  base: '/',
+  publicDir: false,
+  plugins: [
+    tailwindcss(),
+    react(),
+    {
+      name: 'wyrd-theme-init',
+      transformIndexHtml(html) {
+        return html.replace('<!-- WYRD_THEME_INIT -->', `<script>${THEME_INIT_SCRIPT}</script>`);
+      },
+    },
+  ],
+  resolve: {
+    dedupe: ['react', 'react-dom'],
+    alias: {
+      '@spa': path.resolve(root, 'spa'),
+    },
+  },
+  build: {
+    outDir: path.resolve(root, 'dist-spa'),
+    emptyOutDir: true,
+    manifest: true,
+    sourcemap: false,
+    rollupOptions: {
+      input: path.resolve(root, 'spa/index.html'),
+      output: {
+        hashCharacters: 'hex',
+        entryFileNames: 'assets/[name]-[hash].js',
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
+      },
+    },
+  },
 });

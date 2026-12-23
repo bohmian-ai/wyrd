@@ -748,6 +748,8 @@ impl R3CancelTestHarness {
             sql: audit_sql.to_owned(),
             params: Vec::new(),
             deadline_ms: None,
+            row_limit: None,
+            profile: false,
         };
         let perm_digest = super::audit_digest(audit_label).expect("audit digest");
         let (live_dispatch, live_dispatcher) = populated_live_dispatch(

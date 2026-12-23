@@ -1,0 +1,843 @@
+//! Axum adapter for card declaration.
+//!
+//! Authentication is enforced by the `/v1` middleware layer. The route keeps
+//! the `card_write` permission check local because it is a capability decision
+//! specific to this write operation, not an authentication decision shared by
+//! every protected route.
+
+use axum::Json;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use wyrd_runtime::Permission;
+use wyrd_runtime::permission::{Action, CardPermissionScope, Resource};
+use wyrd_spec::envelope::CardKind;
+use wyrd_spec::error::{WyrdError, WyrdProblem};
+use wyrd_spec::ids::{CardName, CardUid};
+use wyrd_spec::reference::CardRef;
+use wyrd_spec::registry::{
+    CardDeclarationOutcome, CardInventoryResponse, DeclareCardRequest, DeclareCardResponse,
+    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+};
+use wyrd_sql::queries::cards::find_card_by_ref;
+
+use crate::cards::operations::{
+    authorize_card_at, authorize_card_objects, authorize_card_uid, card_resource,
+    get_card_by_ref_for, get_card_for, list_cards_for, require_visible,
+};
+use crate::cards::service::{self, conceal_absence};
+use crate::state::RegistryState;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
+use wyrd_server_auth::Caller;
+use wyrd_server_foundation::registry_db_error;
+use wyrd_server_http::TenantKey;
+use wyrd_server_http::error::WyrdErrorResponse;
+
+/// Build state-bound card routes for the `/v1` group.
+pub fn cards_router(state: RegistryState) -> OpenApiRouter<()> {
+    OpenApiRouter::new()
+        .routes(routes!(list_cards_http, declare_card_http))
+        .routes(routes!(card_inventory_http))
+        .routes(routes!(super::lookup::lookup_cards_http))
+        .routes(routes!(super::lookup::related_cards_http))
+        .routes(routes!(super::lookup::list_repositories_http))
+        .routes(routes!(get_card_http, delete_card_http))
+        .routes(routes!(get_card_by_ref_http, delete_card_by_ref_http))
+        .routes(routes!(get_latest_card_http))
+        .routes(routes!(list_versions_http))
+        .routes(routes!(list_artifacts_http))
+        .routes(routes!(complete_card_http))
+        .with_state(state)
+}
+
+/// Fetch one Card by its exact kind-qualified UID.
+#[utoipa::path(
+    get,
+    path = "/cards/by-uid/{kind}/{card_uid}",
+    params(
+        ("kind" = String, Path, description = "Card kind namespace"),
+        ("card_uid" = String, Path, description = "Server-minted Card UID")
+    ),
+    responses(
+        (status = 200, description = "Hydrated Card", body = GetCardResponse),
+        (status = 400, description = "The Card kind, name, version, or UID is not well formed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_VERSION_REQUIRED, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 404, description = "No such Card is visible to this tenant \
+          (WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(skip(state, caller), fields(operation = "card.read.uid"))]
+async fn get_card_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    Path((_, kind, card_uid)): Path<(TenantKey, String, String)>,
+) -> Result<Json<GetCardResponse>, WyrdErrorResponse> {
+    let kind = parse_card_kind(&kind)?;
+    let card_uid = parse_card_uid(&card_uid)?;
+    Ok(Json(get_card_for(&state, &caller, &kind, &card_uid).await?))
+}
+
+/// Fetch one Card by its exact kind/name/version identity.
+///
+/// The query names the flat identity alone; it is decoded strictly, so a
+/// removed `space` selector is refused before authorization or any read.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for an unknown, missing, or mistyped query
+/// key, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an ill-formed kind, name, or
+/// version, and the permission and registry errors of
+/// [`get_card_by_ref_for`].
+#[utoipa::path(
+    get,
+    path = "/cards/by-ref",
+    params(
+        ("kind" = String, Query, description = "Exact Card kind"),
+        ("name" = String, Query, description = "Exact Card name"),
+        ("version" = String, Query, description = "Exact Card version")
+    ),
+    responses(
+        (status = 200, description = "Hydrated Card", body = GetCardResponse),
+        (status = 400, description = "The Card kind, name, version, or UID is not well formed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_VERSION_REQUIRED, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 404, description = "No such Card is visible to this tenant \
+          (WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(skip(state, caller), fields(operation = "card.read.ref"))]
+async fn get_card_by_ref_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    query: Result<Query<CardRefQuery>, QueryRejection>,
+) -> Result<Json<GetCardResponse>, WyrdErrorResponse> {
+    let card_ref = card_query(query)?.into_card_ref()?;
+    Ok(Json(get_card_by_ref_for(&state, &caller, &card_ref).await?))
+}
+
+/// Resolve the newest stable Active Card in an identity line.
+///
+/// The identity line is the tenant's flat `kind`/`name`; the audited resource
+/// names that line because no version or UID is known yet.
+///
+/// # Errors
+/// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an ill-formed kind or
+/// name, `WYRD_PERMISSION_403_DENIED_RBAC` without `card:read`,
+/// `WYRD_REGISTRY_404_CARD_NOT_FOUND`, with the one detail of
+/// [`no_visible_card`], for an absent or hidden line, and the availability
+/// errors of [`service::get_latest_card`].
+#[utoipa::path(
+    get,
+    path = "/cards/{kind}/{name}/latest",
+    params(
+        ("kind" = String, Path, description = "Card kind"),
+        ("name" = String, Path, description = "Card name")
+    ),
+    responses(
+        (status = 200, description = "Latest Active Card", body = GetCardResponse),
+        (status = 400, description = "The Card kind, name, version, or UID is not well formed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_VERSION_REQUIRED, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 404, description = "No such Card is visible to this tenant \
+          (WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(skip(state, caller), fields(operation = "card.read.latest"))]
+async fn get_latest_card_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    Path((_, kind, name)): Path<(TenantKey, String, String)>,
+) -> Result<Json<GetCardResponse>, WyrdErrorResponse> {
+    let kind = parse_card_kind(&kind)?;
+    let name = parse_name(&name)?;
+    let objects = authorize_card_read(
+        &state,
+        &caller,
+        "card.read.latest",
+        &format!("card:{}/{name}", kind.wire_name()),
+    )?;
+    let response = service::get_latest_card(&state, &caller, kind, name)
+        .await
+        .map_err(conceal_absence)?;
+    require_visible(objects.as_deref(), &response.card)?;
+    Ok(Json(response))
+}
+
+/// List versions in one exact Card identity line.
+///
+/// The identity line is the tenant's flat `kind`/`name`.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for an unknown or mistyped query key,
+/// `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an ill-formed kind or
+/// name, `WYRD_PERMISSION_403_DENIED_RBAC` without `card:read`, and the errors
+/// of [`service::list_card_versions`].
+#[utoipa::path(
+    get,
+    path = "/cards/{kind}/{name}/versions",
+    params(
+        ("kind" = String, Path, description = "Card kind"),
+        ("name" = String, Path, description = "Card name"),
+        ("include_prerelease" = Option<bool>, Query, description = "Include prerelease versions")
+    ),
+    responses(
+        (status = 200, description = "Card versions", body = ListVersionsResponse),
+        (status = 400, description = "The Card kind, name, version, or UID is not well formed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_VERSION_REQUIRED, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+async fn list_versions_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    Path((_, kind, name)): Path<(TenantKey, String, String)>,
+    query: Result<Query<VersionListQuery>, QueryRejection>,
+) -> Result<Json<ListVersionsResponse>, WyrdErrorResponse> {
+    let query = card_query(query)?;
+    let kind = parse_card_kind(&kind)?;
+    let name = parse_name(&name)?;
+    let objects = authorize_card_read(
+        &state,
+        &caller,
+        "card.read.versions",
+        &format!("card:{}/{name}", kind.wire_name()),
+    )?;
+    service::list_card_versions(
+        &state,
+        &caller,
+        kind,
+        name,
+        query.include_prerelease,
+        objects.as_deref(),
+    )
+    .await
+    .map(Json)
+    .map_err(WyrdErrorResponse::from)
+}
+
+/// List tenant-visible Card summaries with keyset pagination.
+///
+/// The strict [`ListCardsRequest`] query is decoded through [`card_query`], so
+/// its decode refusals, including a removed `space` filter, answer as Wyrd
+/// problems rather than framework text.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for an unknown or mistyped query key and
+/// the permission, filter, cursor, and registry errors of [`list_cards_for`].
+#[utoipa::path(
+    get,
+    path = "/cards",
+    params(
+        ("kind" = Option<String>, Query, description = "Filter by Card kind"),
+        ("name" = Option<String>, Query, description = "Filter by Card name"),
+        ("version_range" = Option<String>, Query, description = "Filter by semver range"),
+        ("status" = Option<String>, Query, description = "Filter by lifecycle status"),
+        ("filter" = Option<String>, Query, description = "Metadata query filter"),
+        ("include_prerelease" = Option<bool>, Query, description = "Include prerelease versions"),
+        ("limit" = Option<i32>, Query, description = "Maximum result count"),
+        ("cursor" = Option<String>, Query, description = "Opaque continuation cursor")
+    ),
+    responses(
+        (status = 200, description = "Card summaries", body = ListCardsResponse),
+        (status = 400, description = "The list filter, limit, or cursor is not usable (WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE, WYRD_REGISTRY_400_CURSOR_MISMATCH, WYRD_QUERY_400_INVALID_FIELD, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+async fn list_cards_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    query: Result<Query<ListCardsRequest>, QueryRejection>,
+) -> Result<Json<ListCardsResponse>, WyrdErrorResponse> {
+    Ok(Json(
+        list_cards_for(&state, &caller, card_query(query)?).await?,
+    ))
+}
+
+/// Count the caller's readable Card versions per kind and return the newest.
+///
+/// Serves Home's inventory: the caller's `cards:read` grants (family or exact
+/// version) decide which versions in the caller's tenant are counted, and the
+/// counts arrive in the server-owned display order.
+///
+/// # Errors
+/// Returns `WYRD_PERMISSION_403_DENIED_RBAC` when the principal holds no Card
+/// read grant, the authentication errors of the [`Caller`] extractor, and
+/// `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` when the registry read fails.
+#[utoipa::path(
+    get,
+    path = "/cards/inventory",
+    responses(
+        (status = 200, description = "Readable versions per kind and the newest registrations", body = CardInventoryResponse),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(skip(state, caller), fields(operation = "card.read.inventory"))]
+async fn card_inventory_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+) -> Result<Json<CardInventoryResponse>, WyrdErrorResponse> {
+    let objects = authorize_card_objects(&state, &caller, "card.read.inventory", "cards")?;
+    Ok(Json(
+        service::card_inventory_for(&state, &caller, objects).await?,
+    ))
+}
+
+/// List server-authoritative stored artifacts for one Card.
+#[utoipa::path(
+    get,
+    path = "/cards/{card_uid}/artifacts",
+    params(("card_uid" = String, Path, description = "Card UID")),
+    responses(
+        (status = 200, description = "Artifact inventory",
+         body = wyrd_spec::registry::ArtifactInventoryResponse),
+        (status = 400, description = "The Card kind, name, version, or UID is not well formed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_VERSION_REQUIRED, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 404, description = "No such Card is visible to this tenant \
+          (WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+async fn list_artifacts_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    Path((_, card_uid)): Path<(TenantKey, String)>,
+) -> Result<Json<wyrd_spec::registry::ArtifactInventoryResponse>, WyrdErrorResponse> {
+    let card_uid = parse_card_uid(&card_uid)?;
+    let objects = authorize_card_read(
+        &state,
+        &caller,
+        "card.read.artifacts",
+        &format!("card:{card_uid}"),
+    )?;
+    service::list_card_artifacts(&state, &caller, &card_uid, objects.as_deref())
+        .await
+        .map(Json)
+        .map_err(WyrdErrorResponse::from)
+}
+
+#[utoipa::path(
+    post,
+    path = "/cards",
+    request_body = DeclareCardRequest,
+    params(
+        ("Idempotency-Key" = String, Header, description = "Stable key reused for retries", example = "card-register-001")
+    ),
+    responses(
+        (status = 429, description = "An exhausted tenant object_storage budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
+        (status = 201, description = "Card registered",
+         body = wyrd_spec::registry::DeclareCardResponse),
+        (status = 400, description = "The submission is not a valid Card, or its idempotency key is missing or malformed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_SPEC_TOO_LARGE, WYRD_REGISTRY_400_IDEMPOTENCY_KEY_REQUIRED, WYRD_REGISTRY_400_IDEMPOTENCY_KEY_INVALID, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not write a submitted Card's family, or may not \
+          invoke the Operators a binding's `on_failure` names \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 409, description = "The idempotency key was reused with a different \
+          submission, or the version already exists (WYRD_REGISTRY_409_IDEMPOTENCY_CONFLICT, \
+          WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
+        (status = 422, description = "A declared dependency does not resolve \
+          (WYRD_REGISTRY_422_UNRESOLVED_DEPENDENCY)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(
+    skip(state, caller, headers, body),
+    fields(operation = "card.declaration.create")
+)]
+/// Accept a card declaration request and return its durable declaration result.
+///
+/// The required `Idempotency-Key` lets a caller safely retry after a lost
+/// response. The service binds that key to the authenticated principal and
+/// canonical request content, so an exact replay is safe while reuse for a
+/// different request is rejected.
+///
+/// A request whose verification bindings name any `on_failure` Operator,
+/// inline or referenced, also needs `operators:invoke`: the frozen Operator is
+/// later dispatched by the system without another end-user decision, so the
+/// declaring caller is the one authorized to create that outbound action.
+/// Operator-free declaration evaluates `cards:write` alone, decided on the
+/// family of every submitted Card.
+///
+/// Every verdict is staged exactly once on the process audit outbox as soon as
+/// it is decided, before the `Idempotency-Key` is read or the declaration
+/// runs, so it is recorded whatever the declaration's outcome.
+///
+/// # Errors
+/// Returns `WYRD_PERMISSION_403_DENIED_RBAC` without `cards:write` on every
+/// submitted family, or without
+/// `operators:invoke` for an Operator-bearing request, a validation
+/// error for a missing or invalid `Idempotency-Key` or Card body, an
+/// idempotency or version conflict, and registry or storage unavailability.
+/// A body whose JSON does not match the flat envelope, such as one naming
+/// `metadata.space`, is `WYRD_SPEC_400_VALIDATION` at location `body`;
+/// malformed JSON, a missing JSON content type, and an oversized body keep
+/// their native 400, 415, and typed 413 responses. A `space` inside a nested
+/// reference in `spec` reaches the service decoder and is
+/// `WYRD_REGISTRY_400_INVALID_CARD_SPEC`.
+pub async fn declare_card_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    headers: HeaderMap,
+    body: Result<Json<DeclareCardRequest>, JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(JsonRejection::JsonDataError(rejection)) => {
+            return invalid_shape("body", rejection.body_text()).into_response();
+        }
+        Err(rejection) => return rejection.into_response(),
+    };
+    let declared: Result<_, WyrdErrorResponse> = async {
+        // `require_authenticated` on the `/v1` router has already verified the
+        // access token and the `Caller` extractor has materialized its principal.
+        // This check is intentionally route-local: authentication answers "who is
+        // calling?" while this capability check answers "may they declare cards?".
+        service::authorize_declared_families(&state, &caller, &body)?;
+        if service::dispatches_operators(&body) {
+            state.authorize(
+                &caller,
+                &Permission::operator_invoke(),
+                "card.declaration.create",
+                "operators",
+            )?;
+        }
+        let idempotency_key = extract_required_idempotency_key(&headers)?;
+        let response =
+            service::declare_card(&state, &caller, idempotency_key.as_str(), body).await?;
+        Ok((StatusCode::CREATED, Json(response)))
+    }
+    .await;
+    declared.into_response()
+}
+
+/// Complete a Pending Card after the client-side storage transfer finishes.
+///
+/// The server rechecks every manifest and stores the immutable Card blob before
+/// activating the Card. Repeating the request with the declaration key is an
+/// idempotent Active no-op; provider URLs and transfer details never cross
+/// this lifecycle boundary. `cards:write` is decided on the Card's family or
+/// exact version before anything is read back from storage.
+#[utoipa::path(
+    post,
+    path = "/cards/{card_uid}/complete",
+    params(
+        ("card_uid" = String, Path, description = "Server-minted Card UID"),
+        ("Idempotency-Key" = String, Header, description = "Registration key reused for retries", example = "card-register-001")
+    ),
+    responses(
+        (status = 200, description = "Card completed", body = DeclareCardResponse),
+        (status = 400, description = "The Card UID or idempotency key is malformed, or an artifact never finished uploading (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_IDEMPOTENCY_KEY_INVALID, WYRD_REGISTRY_400_UPLOAD_INTERRUPTED, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not write this Card \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 404, description = "No such Card is visible to this tenant \
+          (WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
+        (status = 409, description = "The Card is no longer pending \
+          (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
+        (status = 410, description = "The pending registration expired before completion \
+          (WYRD_REGISTRY_410_OPERATION_EXPIRED)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem),
+        (status = 507, description = "A stored artifact failed verification \
+          (WYRD_REGISTRY_507_ARTIFACT_VERIFY_FAILED)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(
+    skip(state, caller, headers),
+    fields(operation = "card.declaration.complete")
+)]
+async fn complete_card_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    headers: HeaderMap,
+    Path((_, card_uid)): Path<(TenantKey, String)>,
+) -> Result<Json<DeclareCardResponse>, WyrdErrorResponse> {
+    let idempotency_key = extract_required_idempotency_key(&headers)?;
+    let card_uid = parse_card_uid(&card_uid)?;
+    authorize_card_uid(
+        &state,
+        &caller,
+        &Permission::card_write(),
+        "card.declaration.complete",
+        &card_uid,
+    )
+    .await?;
+    let outcome = service::complete_card(&state, &caller, &card_uid, idempotency_key.as_str())
+        .await
+        .map_err(WyrdErrorResponse::from)?;
+    Ok(Json(single_card_response(outcome)))
+}
+
+/// Delete one Card by its exact UID.
+///
+/// `cards:delete` is decided on the Card's family or exact version, and the
+/// verdict is staged exactly once before the soft-delete runs, whatever its
+/// outcome. Storage cleanup runs after the delete commits.
+///
+/// # Errors
+/// Returns a validation error for an invalid kind or UID,
+/// `WYRD_PERMISSION_403_DENIED_RBAC` without `cards:delete` covering the Card, not found, an inbound-reference
+/// conflict, registry unavailability, and incomplete storage cleanup.
+#[utoipa::path(
+    delete,
+    path = "/cards/by-uid/{kind}/{card_uid}",
+    params(
+        ("kind" = String, Path, description = "Card kind namespace"),
+        ("card_uid" = String, Path, description = "Server-minted Card UID")
+    ),
+    responses(
+        (status = 200, description = "Card deleted", body = DeleteCardResponse),
+        (status = 400, description = "The Card kind, name, version, or UID is not well formed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_VERSION_REQUIRED, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not delete this Card \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 404, description = "No such Card is visible to this tenant \
+          (WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
+        (status = 409, description = "Another Card still references this one \
+          (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem),
+        (status = 507, description = "Stored artifacts could not all be removed \
+          (WYRD_REGISTRY_507_ARTIFACT_VERIFY_FAILED)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(skip(state, caller), fields(operation = "card.declaration.delete"))]
+async fn delete_card_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    Path((_, kind, card_uid)): Path<(TenantKey, String, String)>,
+) -> Result<Json<DeleteCardResponse>, WyrdErrorResponse> {
+    let kind = CardKind::from_wire_name(&kind).ok_or_else(|| {
+        WyrdErrorResponse::from(WyrdError::registry_invalid_card_spec(
+            "kind is not a valid Card kind",
+        ))
+    })?;
+    let card_uid = parse_card_uid(&card_uid)?;
+    authorize_card_uid(
+        &state,
+        &caller,
+        &Permission::card_delete(),
+        "card.declaration.delete",
+        &card_uid,
+    )
+    .await?;
+    service::delete_card_with_kind(&state, &caller, &card_uid, kind)
+        .await
+        .map(Json)
+        .map_err(WyrdErrorResponse::from)
+}
+
+/// Delete one Card by its exact kind/name/version identity.
+///
+/// `cards:delete` is decided on the live version's exact scope, or on its
+/// family when no live version exists, and the verdict is staged exactly
+/// once before the soft-delete runs, whatever its outcome. Storage cleanup
+/// runs after the delete commits.
+///
+/// The query is decoded strictly: a removed `space` selector, or any other
+/// unknown key, is refused before authorization, so it never deletes a Card.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` for an unknown, missing, or mistyped
+/// query key, a validation error for an invalid kind, name, or version,
+/// `WYRD_PERMISSION_403_DENIED_RBAC` without `cards:delete` covering the Card, not found,
+/// an inbound-reference conflict, registry unavailability, and incomplete storage cleanup.
+#[utoipa::path(
+    delete,
+    path = "/cards/by-ref",
+    params(
+        ("kind" = String, Query, description = "Exact Card kind"),
+        ("name" = String, Query, description = "Exact Card name"),
+        ("version" = String, Query, description = "Exact Card version")
+    ),
+    responses(
+        (status = 200, description = "Card deleted", body = DeleteCardResponse),
+        (status = 400, description = "The Card kind, name, version, or UID is not well formed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_VERSION_REQUIRED, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not delete this Card \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 404, description = "No such Card is visible to this tenant \
+          (WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
+        (status = 409, description = "Another Card still references this one \
+          (WYRD_SPEC_409_CONFLICT)", body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem),
+        (status = 507, description = "Stored artifacts could not all be removed \
+          (WYRD_REGISTRY_507_ARTIFACT_VERIFY_FAILED)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(skip(state, caller), fields(operation = "card.declaration.delete"))]
+async fn delete_card_by_ref_http(
+    State(state): State<RegistryState>,
+    wyrd_server_http::HttpCaller(caller): wyrd_server_http::HttpCaller,
+    query: Result<Query<CardRefQuery>, QueryRejection>,
+) -> Result<Json<DeleteCardResponse>, WyrdErrorResponse> {
+    let card_ref = card_query(query)?.into_card_ref()?;
+    let scope = delete_scope(&state, &caller, &card_ref).await?;
+    authorize_card_at(
+        &state,
+        &caller,
+        &Permission::card_delete(),
+        "card.declaration.delete",
+        &card_resource(&card_ref),
+        scope,
+    )?;
+    service::delete_card_by_ref(&state, &caller, &card_ref)
+        .await
+        .map(Json)
+        .map_err(WyrdErrorResponse::from)
+}
+
+/// The scope a by-reference delete of `card_ref` is decided at: the live
+/// version's exact scope when the registry has one, else its family.
+///
+/// A family or tenant-wide deleter is therefore decided the same way for a
+/// live, already deleted or unknown version and reaches the delete's own
+/// not-found or idempotent answer; an exact-version deleter is covered only
+/// for the live version it names. A caller holding `cards:delete` at no
+/// scope causes no lookup.
+///
+/// # Errors
+/// Returns registry errors from the one lookup statement.
+async fn delete_scope(
+    state: &RegistryState,
+    caller: &Caller,
+    card_ref: &CardRef,
+) -> Result<CardPermissionScope, WyrdError> {
+    let family = CardPermissionScope::family(card_ref.kind.clone(), card_ref.name.clone());
+    if !caller
+        .principal
+        .effective_permissions
+        .covers_operation(&Resource::Cards, &Action::Delete)
+    {
+        return Ok(family);
+    }
+    let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
+    let live = find_card_by_ref(
+        &mut conn,
+        card_ref.kind.clone(),
+        &card_ref.name,
+        &card_ref.version,
+    )
+    .await?;
+    conn.commit().await.map_err(registry_db_error)?;
+    Ok(live.map_or(family, |row| {
+        CardPermissionScope::version(row.kind, row.name, row.card_uid)
+    }))
+}
+
+/// Exact `kind`/`name`/`version` selector of the `by-ref` read and delete routes.
+///
+/// It names the flat Card identity and nothing else: an unknown key, such as
+/// the removed `space`, is refused before the selector reaches authorization,
+/// the registry, or a delete, so an obsolete selector never acts on a Card.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CardRefQuery {
+    /// Card kind wire name, such as `Prompt`.
+    kind: String,
+    /// Card name within the kind.
+    name: String,
+    /// One exact Card version.
+    version: String,
+}
+
+impl CardRefQuery {
+    /// Parse the selector into the UID-free [`CardRef`] the routes authorize.
+    ///
+    /// # Errors
+    /// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when the kind, name, or
+    /// version is not well formed.
+    fn into_card_ref(self) -> Result<CardRef, WyrdErrorResponse> {
+        Ok(CardRef {
+            kind: parse_card_kind(&self.kind)?,
+            name: parse_name(&self.name)?,
+            version: self.version.parse().map_err(|error| {
+                WyrdErrorResponse::from(WyrdError::registry_invalid_card_spec(format!(
+                    "version is invalid: {error}"
+                )))
+            })?,
+            uid: None,
+        })
+    }
+}
+
+/// Query of the `versions` route; any other key, such as the removed `space`,
+/// is refused.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionListQuery {
+    /// Include prerelease versions in the listing.
+    #[serde(default)]
+    include_prerelease: bool,
+}
+
+/// Decode a Card route query, refusing a malformed one as a Wyrd problem.
+///
+/// A bare `Query` extractor answers with Axum's plain-text 400, which bypasses
+/// the stable problem contract.
+///
+/// # Errors
+/// Returns `WYRD_SPEC_400_VALIDATION` at location `query` when a key is
+/// unknown, such as the removed `space`, missing, or not the expected type.
+pub(super) fn card_query<T>(
+    extracted: Result<Query<T>, QueryRejection>,
+) -> Result<T, WyrdErrorResponse> {
+    extracted
+        .map(|Query(query)| query)
+        .map_err(|rejection| invalid_shape("query", rejection.body_text()))
+}
+
+/// Refuse a Card request part the typed extractor could not decode.
+///
+/// The decoder's reason names the failing field path and the unknown or
+/// missing key, so a caller sending the removed `space` learns which field to
+/// drop. Card selectors and envelopes carry no secret material. Syntax,
+/// content-type, and body-limit rejections never come here: they keep their
+/// native 400, 415, and typed 413 responses.
+pub(super) fn invalid_shape(location: &str, reason: String) -> WyrdErrorResponse {
+    WyrdErrorResponse::from(WyrdError::Validation {
+        message: format!(
+            "card request {location} does not match the contract; Cards are named by kind, \
+             name, and version"
+        ),
+        details: serde_json::json!({ "location": location, "reason": reason }),
+    })
+}
+
+fn single_card_response(outcome: CardDeclarationOutcome) -> DeclareCardResponse {
+    DeclareCardResponse {
+        root: outcome.card_ref.clone(),
+        outcomes: vec![outcome],
+        upload_plans: Vec::new(),
+    }
+}
+
+/// Evaluate and audit `card:read` for one receiving registry route.
+fn authorize_card_read(
+    state: &RegistryState,
+    caller: &Caller,
+    operation: &str,
+    resource: &str,
+) -> Result<Option<Vec<CardPermissionScope>>, WyrdErrorResponse> {
+    authorize_card_objects(state, caller, operation, resource).map_err(WyrdErrorResponse::from)
+}
+
+fn parse_card_kind(value: &str) -> Result<CardKind, WyrdErrorResponse> {
+    CardKind::from_wire_name(value).ok_or_else(|| {
+        WyrdErrorResponse::from(WyrdError::registry_invalid_card_spec(
+            "kind is not a valid Card kind",
+        ))
+    })
+}
+
+fn parse_name(value: &str) -> Result<CardName, WyrdErrorResponse> {
+    CardName::new(value.to_owned()).map_err(|error| {
+        WyrdErrorResponse::from(WyrdError::registry_invalid_card_spec(format!(
+            "name is invalid: {error}"
+        )))
+    })
+}
+
+fn parse_card_uid(value: &str) -> Result<CardUid, WyrdErrorResponse> {
+    CardUid::new(value).map_err(|error| {
+        WyrdErrorResponse::from(WyrdError::registry_invalid_card_spec(format!(
+            "card_uid is invalid: {error}"
+        )))
+    })
+}
+
+use wyrd_server_http::extract_required_idempotency_key;

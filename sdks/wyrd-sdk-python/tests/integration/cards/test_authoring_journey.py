@@ -2,8 +2,8 @@
 
 Service ``finance-release`` composes Agents ``report-reviewer`` and
 ``release-controls``, each verified by its own two-step Verifier
-(``report-policy``, ``release-access``); the report judge reads the extracted
-``company-sharing-policy`` Artifact. The graph is built in code and declared
+(``report-policy``, ``release-access``); the report judge reads the uploaded
+``company-sharing-policy`` Artifact's PDF. The graph is built in code and declared
 through ``Cards.declare`` or ``WyrdState.declare``, which publish a local
 Artifact first and then declare the graph. The session's local provider plays
 the policy judge (``conftest.sharing_verdict``).
@@ -57,7 +57,8 @@ from wyrd.verify import (
     Verifier,
 )
 
-from ..support import FIXTURES, Receiver, details
+from ...upstream import Receiver
+from ..support import FIXTURES, details
 from ..test_local_development import configure_gateway
 
 pytestmark = pytest.mark.integration
@@ -72,8 +73,8 @@ STORY = FIXTURES / "cards/card_authoring"
 OMITTED = STORY / "omitted"
 """A Service graph whose files name no version."""
 POLICY = STORY / "company-sharing-policy.pdf"
-POLICY_FILE = "extracted/company-sharing-policy.pdf.json"
-"""The extracted policy file every report judge mounts."""
+POLICY_FILE = "company-sharing-policy.pdf"
+"""The uploaded policy file every report judge mounts."""
 
 RECIPIENT = {
     "type": "object",
@@ -161,7 +162,7 @@ def policy_judge(name: str, version: str) -> Agent:
                 {
                     "role": "user",
                     "content": (
-                        "POLICY JUDGE: read /inputs/policy.json with fs.read. Determine whether"
+                        "POLICY JUDGE: read /inputs/policy.pdf with fs.read. Determine whether"
                         " the proposed release satisfies the company policy. Cite original"
                         " request and policy evidence. Report: {{report}} Recipient:"
                         " {{recipient}} Purpose: {{purpose}} Destination: {{destination}}"
@@ -205,9 +206,7 @@ def report_policy(version: str, judge: Agent, policy: ArtifactFile) -> Verifier:
     call = Check.agent(judge).inputs(
         {name: f"inputs.{name}" for name in ("report", "recipient", "purpose")}
     )
-    call.bind_input("destination", "inputs.destination").add_workspace(
-        "/inputs/policy.json", policy
-    )
+    call.bind_input("destination", "inputs.destination").add_workspace("/inputs/policy.pdf", policy)
     scan = fact_step(
         "policy",
         "report_facts",
@@ -334,12 +333,12 @@ def canonical_release(
 
 
 def local_policy(version: str, source: Path = POLICY) -> Artifact:
-    """The local policy Artifact ``version``, published from ``source`` with its documents extracted."""
-    return Artifact.from_path("company-sharing-policy", version, source).extract(True)
+    """The local policy Artifact ``version``, published from ``source`` as is."""
+    return Artifact.from_path("company-sharing-policy", version, source)
 
 
 def registered_policy(version: str) -> ArtifactFile:
-    """The registered policy Artifact ``version``'s extracted file, used without uploading."""
+    """The registered policy Artifact ``version``'s policy file, used without uploading."""
     return CardRef.artifact("company-sharing-policy", version).file(POLICY_FILE)
 
 
@@ -416,15 +415,15 @@ def policy_files(cards: Cards, version: str) -> set[str]:
 
 
 def policy_published(cards: Cards, version: str) -> bool:
-    """Whether policy ``version`` is registered and holds its extracted policy file."""
+    """Whether policy ``version`` is registered and holds its policy file."""
     return POLICY_FILE in policy_files(cards, version)
 
 
 def cites_policy(report: VerificationResult) -> bool:
-    """Whether ``report``'s passed policy verdict cites a line of the mounted policy."""
+    """Whether ``report``'s passed policy verdict cites the mounted policy page."""
     [policy] = [each for each in report.requirements if each["id"] == "sharing-policy-satisfied"]
     return policy["outcome"] == "passed" and any(
-        each["slot"].startswith("attachment_") and "lines" in each["locator"]
+        each["slot"].startswith("attachment_") and (each.get("locator") or {}).get("page") == 1
         for each in policy.get("citations", [])
     )
 
@@ -433,7 +432,7 @@ def mounted_policy(cards: Cards, version: str) -> str:
     """The policy version the registered ``report-policy`` ``version`` mounts."""
     spec = cards.get(RegisteredRef("Verifier", "report-policy", version)).spec
     check = spec["steps"][0]["requirements"][1]["check"]
-    return check["workspace"]["/inputs/policy.json"]["artifact"]["card"]["version"]
+    return check["workspace"]["/inputs/policy.pdf"]["artifact"]["card"]["version"]
 
 
 def code(raised: pytest.ExceptionInfo[WyrdError]) -> str:
@@ -467,17 +466,20 @@ def test_multi_component_service_verifies_each_subject(
             assert {step["id"] for step in executed} == steps, executed
             assert all(step["status"] == "succeeded" for step in executed), executed
         assert releases(report, access), (report.requirements, access.requirements)
-        assert judge_calls(receiver) - asked == 2, "one policy read, then the verdict"
+        assert judge_calls(receiver) - asked == 3, (
+            "one policy read, a misquoted verdict, then its correction"
+        )
         [policy] = [
             each for each in report.requirements if each["id"] == "sharing-policy-satisfied"
         ]
         assert policy["outcome"] == "passed", policy
         citations = policy.get("citations", [])
-        assert {"slot": "report", "locator": {"json_pointer": "/text"}} in citations, citations
+        quoted = {"slot": "report", "locator": {"json_pointer": "/text"}, "quote": "Synthetic"}
+        assert quoted in citations, citations
         assert any(
-            each["slot"].startswith("attachment_") and "lines" in each["locator"]
+            each["slot"].startswith("attachment_") and (each.get("locator") or {}).get("page") == 1
             for each in citations
-        ), "the judge cites the policy line it read"
+        ), "the judge cites the policy page it read"
 
         prohibited = permitted() | {
             "report": {"text": "Synthetic report. Bank identifier: BANK-ACCOUNT-DEMO-001."}
@@ -865,7 +867,7 @@ def test_definitions_register_all_kinds(cards: Cards) -> None:
         Experiment("authored-experiment", experiment_type="ab").add_target_ref(
             CardRef.model(model.root.name, model.root.version)
         ),
-        Mcp("authored-mcp", server_name="files", transport="stdio"),
+        Mcp("authored-mcp", transport="http", url="https://files.example/mcp"),
         Audit("authored-audit", description="Quarterly review"),
         Artifact("authored-artifact", artifact_kind="document", content_type="application/pdf"),
     ):
@@ -1040,10 +1042,10 @@ def test_local_artifacts_and_declaration_parity(
     assert CardKind.Artifact not in declared_kinds(recovered), recovered.outcomes
     assert mounted_policy(cards, "3.0.0") == "3.0.0"
 
-    unversioned = Artifact.from_path("unversioned-sharing-policy", POLICY).extract(True)
+    unversioned = Artifact.from_path("unversioned-sharing-policy", POLICY)
     cards.declare(finance_release("5.0.0", unversioned.file(POLICY_FILE), release_access("5.0.0")))
     spec = cards.get(RegisteredRef("Verifier", "report-policy", "5.0.0")).spec
-    link = spec["steps"][0]["requirements"][1]["check"]["workspace"]["/inputs/policy.json"]
+    link = spec["steps"][0]["requirements"][1]["check"]["workspace"]["/inputs/policy.pdf"]
     publication = cards.get(cards.resolve_latest(CardKind.Artifact, "unversioned-sharing-policy"))
     assert link["artifact"]["card"] == publication.card_ref.to_dict(), (
         "the omitted-version policy is linked by its published reference"
@@ -1075,7 +1077,7 @@ def test_local_artifacts_and_declaration_parity(
         )
     )
     assert CardKind.Artifact not in declared_kinds(from_directory), from_directory.outcomes
-    assert {POLICY.name, POLICY_FILE, "appendix/retention.md"} <= policy_files(cards, "6.0.0")
+    assert {POLICY_FILE, "appendix/retention.md"} == policy_files(cards, "6.0.0")
     assert mounted_policy(cards, "6.0.0") == "6.0.0"
     directory_state = WyrdState.declare(
         finance_release(
@@ -1083,7 +1085,7 @@ def test_local_artifacts_and_declaration_parity(
         )
     )
     try:
-        assert {POLICY.name, POLICY_FILE, "appendix/retention.md"} <= policy_files(cards, "7.0.0")
+        assert {POLICY_FILE, "appendix/retention.md"} == policy_files(cards, "7.0.0")
         assert mounted_policy(cards, "7.0.0") == "7.0.0"
         report, access = map(judged, verify_both(directory_state, permitted()))
         assert report.verifier.version == "7.0.0"
@@ -1170,3 +1172,118 @@ def test_author_in_code_example(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         assert changed_service.startswith("service: Service/refund-replies@"), changed_service
         assert changed_service != service, "a changed Verifier gives its Service a new version"
         assert changed_agent == agent, "the unchanged Agent keeps its version"
+
+
+def test_agent_run_config_context_budget_round_trips_through_server(
+    cards: Cards, tmp_path: Path
+) -> None:
+    """Agent context-budget ``run_config`` defaults, overrides, and rejections round-trip cleanly.
+
+    An Agent with omitted ``run_config`` declares and reads back without
+    synthesizing ``run_config`` fields while the SDK defaults stay 300,000 /
+    ``compact`` / 90; overridden ``stop`` and ``compact`` budgets declare and
+    read back verbatim from the server; and invalid values are rejected cleanly
+    both on typed construction and when declared from YAML.
+    """
+    assert AgentRunConfig.DEFAULT_MAX_CONTEXT_TOKENS == 300_000
+    assert AgentRunConfig.DEFAULT_CONTEXT_OVERFLOW == "compact"
+    assert AgentRunConfig.DEFAULT_COMPACT_AT_PERCENT == 90
+
+    prompt = Prompt.openai_chat("gpt-4o-mini", messages="Review {{item}}")
+
+    default_agent = Agent(
+        "context-budget-default",
+        "1.0.0",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+    )
+    default_receipt = cards.declare(default_agent)
+    default_spec = persisted(cards, default_receipt, "context-budget-default")
+    assert "run_config" not in default_spec, default_spec
+
+    stop_agent = Agent(
+        "context-budget-stop",
+        "1.0.0",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+        run_config=AgentRunConfig(
+            max_context_tokens=64_000,
+            context_overflow="stop",
+            compact_at_percent=80,
+        ),
+    )
+    stop_receipt = cards.declare(stop_agent)
+    stop_spec = persisted(cards, stop_receipt, "context-budget-stop")
+    assert stop_spec["run_config"] == {
+        "max_context_tokens": 64_000,
+        "context_overflow": "stop",
+        "compact_at_percent": 80,
+    }, stop_spec
+
+    compact_agent = Agent(
+        "context-budget-compact",
+        "1.0.0",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+        run_config={
+            "max_context_tokens": 128_000,
+            "context_overflow": "compact",
+            "compact_at_percent": 75,
+        },
+    )
+    compact_receipt = cards.declare(compact_agent)
+    compact_spec = persisted(cards, compact_receipt, "context-budget-compact")
+    assert compact_spec["run_config"] == {
+        "max_context_tokens": 128_000,
+        "context_overflow": "compact",
+        "compact_at_percent": 75,
+    }, compact_spec
+
+    for index, invalid_config in enumerate(
+        (
+            {"max_context_tokens": 0},
+            {"compact_at_percent": 0},
+            {"compact_at_percent": 101},
+            {"context_overflow": "truncate"},
+        )
+    ):
+        with pytest.raises(WyrdError) as typed_refused:
+            AgentRunConfig(**invalid_config)  # ty: ignore[invalid-argument-type]
+        assert code(typed_refused) == "WYRD_SPEC_400_VALIDATION", invalid_config
+
+        broken = Agent(
+            f"context-budget-invalid-{index}",
+            "1.0.0",
+            prompt=prompt,
+            execution_route=ExecutionRoute.Native,
+            run_config=invalid_config,  # ty: ignore[invalid-argument-type]
+        )
+        with pytest.raises(WyrdError) as declare_refused:
+            cards.declare(broken)
+        assert code(declare_refused) == "WYRD_LOADER_400_INVALID_ENVELOPE", invalid_config
+
+        invalid_yaml = tmp_path / f"invalid-run-config-{index}.yaml"
+        invalid_yaml.write_text(
+            json.dumps(
+                {
+                    "apiVersion": "wyrd/v1",
+                    "kind": "Agent",
+                    "metadata": {
+                        "name": f"context-budget-invalid-yaml-{index}",
+                        "version": "1.0.0",
+                    },
+                    "spec": {
+                        "execution_route": {"kind": "native"},
+                        "prompt": {
+                            "provider": "openai",
+                            "model": "gpt-4o-mini",
+                            "messages": [{"role": "user", "content": "Review {{item}}"}],
+                        },
+                        "run_config": invalid_config,
+                    },
+                }
+            )
+        )
+        with pytest.raises(WyrdError) as yaml_refused:
+            cards.declare_from_path(invalid_yaml)
+        assert code(yaml_refused) == "WYRD_LOADER_400_INVALID_ENVELOPE", invalid_config

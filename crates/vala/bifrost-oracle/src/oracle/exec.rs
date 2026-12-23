@@ -119,7 +119,7 @@ pub fn remote_partition_attempts_for_test() -> u64 {
 /// opening them are counted separately, so a planned file count can be reduced
 /// to the files opened.
 fn fold_scan_metrics(metrics: &MetricsSet) -> (PruningEvidence, Option<u64>, Option<u64>) {
-    let mut files_pruned = 0_u64;
+    let files_pruned = files_pruned(metrics);
     let mut statistics_pruned = 0_u64;
     let mut statistics_matched = 0_u64;
     let mut bloom_pruned = 0_u64;
@@ -133,9 +133,6 @@ fn fold_scan_metrics(metrics: &MetricsSet) -> (PruningEvidence, Option<u64>, Opt
                 name,
                 pruning_metrics,
             } => match name.as_ref() {
-                "files_ranges_pruned_statistics" => {
-                    files_pruned = files_pruned.saturating_add(pruning_metrics.pruned() as u64);
-                }
                 "row_groups_pruned_statistics" => {
                     statistics_pruned =
                         statistics_pruned.saturating_add(pruning_metrics.pruned() as u64);
@@ -180,6 +177,33 @@ fn fold_scan_metrics(metrics: &MetricsSet) -> (PruningEvidence, Option<u64>, Opt
         output_rows,
         bytes_scanned,
     )
+}
+
+/// Counts the files of one scan its `FilePruner` skipped, per file.
+fn files_pruned(metrics: &MetricsSet) -> u64 {
+    let mut opened = std::collections::HashMap::<&str, bool>::new();
+    for metric in metrics.iter() {
+        let MetricValue::PruningMetrics {
+            name,
+            pruning_metrics,
+        } = metric.value()
+        else {
+            continue;
+        };
+        if name.as_ref() != "row_groups_pruned_statistics" {
+            continue;
+        }
+        let Some(file) = metric
+            .labels()
+            .iter()
+            .find(|label| label.name() == "filename")
+        else {
+            continue;
+        };
+        let recorded = pruning_metrics.pruned() + pruning_metrics.matched() > 0;
+        *opened.entry(file.value()).or_default() |= recorded;
+    }
+    opened.values().filter(|opened| !**opened).count() as u64
 }
 
 /// Returns only the [`PruningEvidence`] component extracted by
@@ -472,6 +496,9 @@ impl OracleQueryScanStats {
         }
         if let Some(top_k) = plan.downcast_ref::<super::fused::VortexTopKScanExec>() {
             Self::record_file_scan_config(top_k.file_scan_config(), local_metrics, stats);
+            if local_metrics {
+                stats.physical_metrics.push(top_k.metrics_set().clone());
+            }
         }
         if let Some(fused) = plan.downcast_ref::<super::aggregate_exec::VortexAggregateExec>() {
             Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
@@ -556,7 +583,7 @@ pub(crate) async fn record_distributed_scan_metrics(
     )
     .await?;
     let metrics = datafusion_distributed::aggregate_plan_metrics(&with_metrics);
-    let pruning = parquet_pruning(&metrics);
+    let pruning = parquet_pruning(&labelled_plan_metrics(&with_metrics));
     sink.record_footer(WorkerScanStats {
         bytes_scanned: sum_named_count(&metrics, "bytes_scanned"),
         row_groups_scanned: pruning.row_groups_scanned,
@@ -567,6 +594,19 @@ pub(crate) async fn record_distributed_scan_metrics(
     });
     sink.record_pruned_files(pruning.files_pruned);
     Ok(with_metrics)
+}
+
+/// Every metric of `plan` and its descendants with its labels kept.
+fn labelled_plan_metrics(plan: &Arc<dyn ExecutionPlan>) -> MetricsSet {
+    let mut all = MetricsSet::new();
+    let mut pending = vec![Arc::clone(plan)];
+    while let Some(node) = pending.pop() {
+        for metric in node.metrics().iter().flat_map(MetricsSet::iter) {
+            all.push(Arc::clone(metric));
+        }
+        pending.extend(node.children().into_iter().cloned());
+    }
+    all
 }
 
 /// Reads the completed plan's own physical shape and retained spill evidence.

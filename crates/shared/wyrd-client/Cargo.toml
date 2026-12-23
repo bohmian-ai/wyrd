@@ -32,8 +32,10 @@ chrono = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 indicatif = { workspace = true }
+jpeg-decoder = { workspace = true }
 oauth2 = { workspace = true }
 opentelemetry = { workspace = true }
+png = { workspace = true }
 reqwest = { workspace = true }
 schemars = { workspace = true }
 secrecy = { workspace = true }
@@ -44,6 +46,7 @@ serde_urlencoded = { workspace = true }
 serde_yaml = { workspace = true }
 skald-prompt = { workspace = true }
 skald-spec = { workspace = true }
+sysinfo = { workspace = true, features = ["network"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -76,12 +79,12 @@ workspace-hack.workspace = true
 # The ambient OpenTelemetry span a gateway call propagates.
 opentelemetry_sdk = { workspace = true }
 secrecy = { workspace = true }
-bifrost-oracle = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
-wyrd-testing = { workspace = true }
-wyrd-tonic = { path = "../../wyrd/wyrd-tonic", features = ["client", "server"] }
+# Client HTTP timing observations are proved by this crate's own integration tests.
+wyrd-benchmark = { workspace = true, features = ["bench"] }
+wyrd-dev-fixtures = { workspace = true, features = ["peer-ca"] }
 
 [lints]
 workspace = true

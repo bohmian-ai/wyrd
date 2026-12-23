@@ -739,13 +739,29 @@ async fn execution_pages_are_stable_and_tenant_scoped() {
             .expect("the execution handle connects")
     };
     let cards_only = json!({"resource": "cards", "action": "read", "scope": "all"});
-    let reader = as_key(deployment.granted_key("pages_cards", &[cards_only]).await).await;
+    let cards_reader = as_key(deployment.granted_key("pages_cards", &[cards_only]).await).await;
+    assert_eq!(
+        refused(
+            cards_reader
+                .invocations(&ExecutionPageQuery::default())
+                .await
+        ),
+        "WYRD_PERMISSION_403_DENIED_RBAC",
+        "cards:read never implies executions:read"
+    );
+    let all_executions = json!({"resource": "executions", "action": "read", "scope": "all"});
+    let reader = as_key(
+        deployment
+            .granted_key("pages_executions_all", &[all_executions])
+            .await,
+    )
+    .await;
     assert!(
         reader
             .invocations(&ExecutionPageQuery::default())
             .await
             .is_ok(),
-        "tenant-wide Card read includes every parent's executions"
+        "tenant-wide executions:read includes every parent's executions"
     );
     let run_only = json!({"resource": "verifier", "action": "run", "scope": "all"});
     let nobody = as_key(deployment.granted_key("pages_run", &[run_only]).await).await;

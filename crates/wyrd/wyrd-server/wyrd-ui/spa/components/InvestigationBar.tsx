@@ -1,0 +1,324 @@
+/**
+ * Shared investigation toolbar controls: timezone-aware time range picker,
+ * brush reset, live polling with hold, arrival count and resume, Share, and
+ * the Open in Query handoff. Also the typed control for one query variable.
+ */
+import { useState } from 'react';
+import { Link } from '@tanstack/react-router';
+import { Calendar, Clock, ExternalLink, Pause, Play, RotateCcw } from 'lucide-react';
+import { ShareDialog } from '@spa/components/ShareDialog';
+import { Badge, Button, Input, Modal, Notice, Select, cn } from '@spa/components/ui/core';
+import type { QueryParam, ScalarType, ShortLinkTarget } from '@spa/generated/contracts';
+import {
+  TIME_PRESETS,
+  fmtTimestamp,
+  fromDateTimeInput,
+  presetRange,
+  toDateTimeInput,
+  type TimeZoneMode,
+  type UtcRange,
+} from '@spa/lib/time';
+
+export interface InvestigationBarProps {
+  readonly tenantKey: string;
+  readonly range: UtcRange;
+  readonly onRangeChange: (next: UtcRange) => void;
+  readonly canResetRange?: boolean;
+  readonly onResetRange?: () => void;
+  readonly timeZone: TimeZoneMode;
+  readonly onTimeZoneChange: (next: TimeZoneMode) => void;
+  readonly live?: boolean;
+  readonly onLiveToggle?: (next: boolean) => void;
+  readonly liveHeld?: boolean;
+  readonly liveArrivals?: number;
+  readonly onLiveResume?: () => void;
+  /** The view to share as displayed now, or null when it cannot be shared. */
+  readonly shareTarget: () => ShortLinkTarget | null;
+  readonly shareDisabledReason?: string | null;
+  readonly openInQuery?: { readonly sql: string; readonly params?: readonly QueryParam[] };
+}
+
+export function InvestigationBar({
+  tenantKey,
+  range,
+  onRangeChange,
+  canResetRange = false,
+  onResetRange,
+  timeZone,
+  onTimeZoneChange,
+  live,
+  onLiveToggle,
+  liveHeld = false,
+  liveArrivals = 0,
+  onLiveResume,
+  shareTarget,
+  shareDisabledReason,
+  openInQuery,
+}: InvestigationBarProps) {
+  const [customOpen, setCustomOpen] = useState(false);
+  const [draftFrom, setDraftFrom] = useState(() => toDateTimeInput(range.from, timeZone));
+  const [draftTo, setDraftTo] = useState(() => toDateTimeInput(range.to, timeZone));
+  const [rangeError, setRangeError] = useState<string | null>(null);
+
+  const base = `/t/${encodeURIComponent(tenantKey)}`;
+
+  function openCustom() {
+    setDraftFrom(toDateTimeInput(range.from, timeZone));
+    setDraftTo(toDateTimeInput(range.to, timeZone));
+    setRangeError(null);
+    setCustomOpen(true);
+  }
+
+  function applyCustom() {
+    const parsedFrom = fromDateTimeInput(draftFrom, timeZone);
+    const parsedTo = fromDateTimeInput(draftTo, timeZone);
+    if (!parsedFrom || !parsedTo || Date.parse(parsedFrom) >= Date.parse(parsedTo)) {
+      setRangeError('Start time must precede end time.');
+      return;
+    }
+    setCustomOpen(false);
+    onRangeChange({ from: parsedFrom, to: parsedTo });
+  }
+
+  const querySearch = openInQuery
+    ? {
+        sql: openInQuery.sql,
+        ...(openInQuery.params && openInQuery.params.length > 0
+          ? { params: JSON.stringify(openInQuery.params) }
+          : {}),
+      }
+    : undefined;
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <div className="inline-flex items-center gap-1">
+        <Select
+          aria-label="Time range preset"
+          value=""
+          onChange={(event) => {
+            const preset = TIME_PRESETS.find((p) => p.id === event.currentTarget.value);
+            if (preset) onRangeChange(presetRange(preset.durationMs));
+          }}
+          className="h-8 w-auto min-w-[108px] text-[12px]"
+        >
+          <option value="" disabled>
+            Range presets
+          </option>
+          {TIME_PRESETS.map((preset) => (
+            <option key={preset.id} value={preset.id}>
+              {preset.label}
+            </option>
+          ))}
+        </Select>
+
+        <Button
+          type="button"
+          size="xs"
+          onClick={openCustom}
+          aria-label="Custom time range"
+          title={`${fmtTimestamp(range.from, timeZone)} → ${fmtTimestamp(range.to, timeZone)}`}
+          className="h-8 font-mono text-[11.5px]"
+        >
+          <Calendar size={13} aria-hidden="true" />
+          <span className="max-w-[260px] truncate">
+            {fmtTimestamp(range.from, timeZone)} → {fmtTimestamp(range.to, timeZone)}
+          </span>
+        </Button>
+
+        {canResetRange && onResetRange && (
+          <Button type="button" size="xs" onClick={onResetRange} className="h-8">
+            <RotateCcw size={13} aria-hidden="true" />
+            Reset zoom
+          </Button>
+        )}
+
+        <Button
+          type="button"
+          size="xs"
+          aria-label={`Timezone ${timeZone.toUpperCase()}`}
+          onClick={() => onTimeZoneChange(timeZone === 'utc' ? 'local' : 'utc')}
+          className="h-8 font-mono text-[11px]"
+        >
+          <Clock size={12} aria-hidden="true" />
+          {timeZone === 'utc' ? 'UTC' : 'Local'}
+        </Button>
+      </div>
+
+      {onLiveToggle !== undefined && (
+        <div className="inline-flex items-center gap-1.5">
+          <Button
+            type="button"
+            size="xs"
+            variant={live ? 'primary' : 'default'}
+            aria-pressed={live}
+            onClick={() => onLiveToggle(!live)}
+            className="h-8"
+          >
+            {live ? <Pause size={12} aria-hidden="true" /> : <Play size={12} aria-hidden="true" />}
+            {live ? 'Pause live' : 'Live'}
+          </Button>
+          {live && liveHeld && (
+            <Badge tone="warn" className="gap-1.5">
+              <span>Held{liveArrivals > 0 ? ` · ${liveArrivals} new` : ''}</span>
+              {onLiveResume && (
+                <button
+                  type="button"
+                  onClick={onLiveResume}
+                  className="cursor-pointer border-0 bg-transparent p-0 font-semibold text-[var(--declare)] underline"
+                >
+                  Resume
+                </button>
+              )}
+            </Badge>
+          )}
+        </div>
+      )}
+
+      {openInQuery && querySearch && (
+        <Link
+          to={`${base}/query` as never}
+          search={querySearch as never}
+          className={cn(
+            'inline-flex h-8 items-center gap-1.5 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] font-medium text-[var(--text)] no-underline hover:bg-[var(--surface-hover)]',
+          )}
+        >
+          <ExternalLink size={12} aria-hidden="true" />
+          Open in Query
+        </Link>
+      )}
+
+      <ShareDialog
+        tenantKey={tenantKey}
+        buildTarget={shareTarget}
+        disabledReason={shareDisabledReason}
+        rangeSummary={`${fmtTimestamp(range.from, timeZone)} → ${fmtTimestamp(range.to, timeZone)}`}
+      />
+
+      <Modal
+        open={customOpen}
+        onOpenChange={setCustomOpen}
+        title={`Custom range (${timeZone === 'utc' ? 'UTC' : 'Local time'})`}
+        subtitle="Start and end timestamps resolve independently and persist as exact UTC bounds."
+        footer={
+          <>
+            <Button type="button" onClick={() => setCustomOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="button" variant="primary" onClick={applyCustom}>
+              Apply range
+            </Button>
+          </>
+        }
+      >
+        <div className="grid gap-3">
+          {rangeError && <Notice tone="warn" title="Invalid range" detail={rangeError} />}
+          <label className="grid gap-1 text-[12.5px] font-medium">
+            From ({timeZone.toUpperCase()})
+            <Input
+              type="datetime-local"
+              value={draftFrom}
+              onChange={(event) => setDraftFrom(event.currentTarget.value)}
+            />
+          </label>
+          <label className="grid gap-1 text-[12.5px] font-medium">
+            To ({timeZone.toUpperCase()})
+            <Input
+              type="datetime-local"
+              value={draftTo}
+              onChange={(event) => setDraftTo(event.currentTarget.value)}
+            />
+          </label>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+/** The value `text` spells for `valueType`, or undefined when it spells none. */
+function parseScalar(text: string, valueType: ScalarType): QueryParam | undefined {
+  if (valueType === 'string') return text;
+  if (valueType === 'boolean') return text === 'true' ? true : text === 'false' ? false : undefined;
+  if (text.trim() === '') return undefined;
+  const value = Number(text);
+  const valid = valueType === 'integer' ? Number.isSafeInteger(value) : Number.isFinite(value);
+  return valid ? value : undefined;
+}
+
+/**
+ * One declared variable. Until the user selects a value the declared default
+ * applies, so a selected `false`, `0` or empty text stays distinct from none.
+ */
+export function VariableControl({
+  name,
+  valueType,
+  defaultValue,
+  value,
+  onCommit,
+}: {
+  readonly name: string;
+  readonly valueType: ScalarType;
+  readonly defaultValue: QueryParam | undefined;
+  readonly value: QueryParam | undefined;
+  readonly onCommit: (next: QueryParam | undefined) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const fallback = defaultValue ?? null;
+  const placeholder = fallback === null ? 'Required' : `Default ${JSON.stringify(fallback)}`;
+  const text = draft ?? (value === undefined || value === null ? '' : String(value));
+  const invalid = draft !== null && draft !== '' && parseScalar(draft, valueType) === undefined;
+
+  function commit() {
+    if (draft === null || invalid) return;
+    const next = parseScalar(draft, valueType);
+    setDraft(null);
+    if (next !== value) onCommit(next);
+  }
+
+  return (
+    <div className="inline-flex items-center gap-1.5 text-[12px]">
+      <label className="inline-flex items-center gap-1.5">
+        <span className="font-mono text-[var(--muted)]">{name}</span>
+        {valueType === 'boolean' ? (
+          <Select
+            value={value === undefined || value === null ? '' : String(value)}
+            onChange={(event) => onCommit(parseScalar(event.currentTarget.value, valueType))}
+            className="h-8 w-auto text-[12px]"
+          >
+            <option value="">{placeholder}</option>
+            <option value="true">true</option>
+            <option value="false">false</option>
+          </Select>
+        ) : (
+          <Input
+            value={text}
+            placeholder={value === undefined ? placeholder : '""'}
+            inputMode={valueType === 'string' ? undefined : 'decimal'}
+            aria-invalid={invalid || undefined}
+            title={invalid ? `Enter ${valueType === 'integer' ? 'a whole number' : 'a number'}` : undefined}
+            onChange={(event) => setDraft(event.currentTarget.value)}
+            onBlur={commit}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') commit();
+              if (event.key === 'Escape') setDraft(null);
+            }}
+            className="w-[150px] font-mono text-[12px]"
+          />
+        )}
+      </label>
+      {value !== undefined && valueType !== 'boolean' && (
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          aria-label={`Clear ${name}`}
+          onClick={() => {
+            setDraft(null);
+            onCommit(undefined);
+          }}
+        >
+          Clear
+        </Button>
+      )}
+    </div>
+  );
+}

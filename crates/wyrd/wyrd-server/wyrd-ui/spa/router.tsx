@@ -1,0 +1,472 @@
+/**
+ * Typed TanStack Router tree for the embedded Wyrd SPA.
+ * Every page route is code-split and guarded by `ensureChunkLoaded` so a stale
+ * deployment's missing chunk notifies `PreloadErrorBanner` and keeps the active
+ * URL and unsaved form draft intact until explicit manual reload.
+ * Router caching is disabled (`defaultStaleTime: 0`, `defaultGcTime: 0`) so
+ * TanStack Query owns all remote data lifetime inside the active session's `QueryClient`.
+ * Every investigation route parses its URL strictly before its page mounts, so a
+ * malformed link shows its problem and starts no read.
+ */
+import { useMemo, type ComponentType, type ReactNode } from 'react';
+import {
+  Outlet,
+  createRootRouteWithContext,
+  createRoute,
+  createRouter,
+  parseSearchWith,
+  redirect,
+  stringifySearchWith,
+  useParams,
+  useSearch,
+} from '@tanstack/react-router';
+import { PageHeader, ProblemNotice } from './components/ui/core';
+import {
+  OBSERVE_DEFAULT_RANGE_MS,
+  VERIFY_DEFAULT_RANGE_MS,
+  parseDashboardSearch,
+  parseExecutionSearch,
+  parseHomeSearch,
+  parseObserveSearch,
+  parseQuerySearch,
+  parseSearchValue,
+  parseShortLinkRoute,
+  parseTraceSearch,
+  parseVerifySearch,
+  type ObserveSearch,
+  type RawSearch,
+  type SearchResult,
+  type VerifySearch,
+} from './lib/investigation';
+import { selectedSessionQueryOptions } from './lib/queries';
+import { isValidTenantKey, type SessionController } from './lib/session';
+import { presetRange, type UtcRange } from './lib/time';
+
+type ResolvedLocationLike = { pathname: string; search: Record<string, unknown>; hash: string };
+type RouteLoaderRef = { state: { resolvedLocation?: ResolvedLocationLike } };
+
+/**
+ * Guard a lazy route chunk import in `beforeLoad`: when a stale deployment
+ * returns 404 for a chunk, notify `PreloadErrorBanner` and cancel navigation
+ * back to the currently resolved SPA location (without reloading or unmounting)
+ * so mounted dirty inputs stay intact at the current URL.
+ */
+async function ensureChunkLoaded(
+  load: () => Promise<unknown>,
+  getResolved: () => ResolvedLocationLike | undefined,
+): Promise<void> {
+  try {
+    await load();
+  } catch (error) {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('vite:preloadError', { cancelable: true, detail: error }));
+      const resolved = getResolved();
+      if (resolved) {
+        throw redirect({
+          to: resolved.pathname as never,
+          search: resolved.search as never,
+          hash: resolved.hash || undefined,
+          replace: true,
+        });
+      }
+    }
+    throw error;
+  }
+}
+
+/**
+ * Cache a dynamic route import alongside a render wrapper so `beforeLoad` can
+ * cancel failed chunk loads for EVERY split route (not only placeholders)
+ * without losing unsaved drafts or triggering reload loops.
+ */
+function createGuardedLoader<P extends object>(
+  importer: () => Promise<{ default: ComponentType<P> }>,
+  getRouter: () => RouteLoaderRef | undefined,
+) {
+  let loaded: ComponentType<P> | null = null;
+  let pending: Promise<ComponentType<P>> | null = null;
+
+  const load = async (): Promise<ComponentType<P>> => {
+    if (loaded) return loaded;
+    pending ??= importer()
+      .then((mod) => {
+        loaded = mod.default;
+        return loaded;
+      })
+      .catch((error: unknown) => {
+        pending = null;
+        throw error;
+      });
+    return pending;
+  };
+
+  return {
+    guard: () => ensureChunkLoaded(load, () => getRouter()?.state.resolvedLocation),
+    render: (props: P) => {
+      const Component = loaded;
+      return Component ? <Component {...props} /> : null;
+    },
+  };
+}
+
+type SearchParser<T> = (params: RawSearch, search: RawSearch) => SearchResult<T>;
+
+/**
+ * Canonicalize a valid search in the URL and keep an invalid one exactly as
+ * linked, so `ValidatedSearch` can show what was refused.
+ */
+function canonicalSearch(parse: (search: RawSearch) => SearchResult<object>) {
+  return (search: Record<string, unknown>): Record<string, unknown> => {
+    const parsed = parse(search);
+    return parsed.ok ? { ...parsed.value } : search;
+  };
+}
+
+/** Keep the supplied search; `ValidatedSearch` decides whether the page may read it. */
+const suppliedSearch = (search: Record<string, unknown>): Record<string, unknown> => search;
+
+/** Replace a URL without a range by the same URL with the default window as absolute UTC bounds. */
+function resolveDefaultRange(
+  parse: (search: RawSearch) => SearchResult<Partial<UtcRange>>,
+  durationMs: number,
+  location: ResolvedLocationLike,
+): void {
+  const parsed = parse(location.search);
+  if (!parsed.ok || parsed.value.from !== undefined) return;
+  throw redirect({
+    to: location.pathname as never,
+    search: { ...presetRange(durationMs), ...parsed.value } as never,
+    hash: location.hash || undefined,
+    replace: true,
+  });
+}
+
+/** Mount an investigation page only for a URL it can honor; otherwise show why and read nothing. */
+function ValidatedSearch<T>({
+  title,
+  parse,
+  children,
+}: {
+  readonly title: string;
+  readonly parse: SearchParser<T>;
+  readonly children: (value: T) => ReactNode;
+}) {
+  const params: RawSearch = useParams({ strict: false });
+  const search: RawSearch = useSearch({ strict: false });
+  const parsed = useMemo(() => parse(params, search), [params, parse, search]);
+  if (parsed.ok) return children(parsed.value);
+  return (
+    <>
+      <PageHeader title={title} />
+      <div className="max-w-[640px] p-6">
+        <ProblemNotice problem={parsed.problem} />
+      </div>
+    </>
+  );
+}
+
+const verifySearch: SearchParser<VerifySearch> = (_params, search) => parseVerifySearch(search);
+const observeSearch: SearchParser<ObserveSearch> = (_params, search) => parseObserveSearch(search);
+const homeSearch: SearchParser<RawSearch> = (_params, search) => parseHomeSearch(search);
+const querySearch: SearchParser<RawSearch> = (_params, search) => parseQuerySearch(search);
+
+export type RouterContext = {
+  controller: SessionController;
+};
+
+export function createSpaRouter(controller: SessionController) {
+  let routerRef: RouteLoaderRef | undefined;
+  const getRouter = () => routerRef;
+
+  const rootRoute = createRootRouteWithContext<RouterContext>()({
+    component: () => <Outlet />,
+  });
+
+  // Signed-out root entry routes.
+  const homeEntry = createGuardedLoader(() => import('./routes/entry/HomeEntry'), getRouter);
+  const indexRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/',
+    beforeLoad: homeEntry.guard,
+    component: () => homeEntry.render({}),
+  });
+
+  const signupEntry = createGuardedLoader(() => import('./routes/entry/SignupPage'), getRouter);
+  const signupRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/signup',
+    beforeLoad: signupEntry.guard,
+    component: () => signupEntry.render({}),
+  });
+
+  const signupVerifyEntry = createGuardedLoader(() => import('./routes/entry/SignupVerifyPage'), getRouter);
+  const signupVerifyRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/signup/verify',
+    beforeLoad: signupVerifyEntry.guard,
+    component: () => signupVerifyEntry.render({}),
+  });
+
+  const signupWorkspaceEntry = createGuardedLoader(() => import('./routes/entry/SignupWorkspacePage'), getRouter);
+  const signupWorkspaceRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/signup/workspace',
+    beforeLoad: signupWorkspaceEntry.guard,
+    component: () => signupWorkspaceEntry.render({}),
+  });
+
+  const workspacesEntry = createGuardedLoader(() => import('./routes/entry/WorkspacesPage'), getRouter);
+  const workspacesRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/workspaces',
+    beforeLoad: workspacesEntry.guard,
+    component: () => workspacesEntry.render({}),
+  });
+
+  const workspacesVerifyEntry = createGuardedLoader(() => import('./routes/entry/WorkspacesVerifyPage'), getRouter);
+  const workspacesVerifyRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/workspaces/verify',
+    beforeLoad: workspacesVerifyEntry.guard,
+    component: () => workspacesVerifyEntry.render({}),
+  });
+
+  // Signed-out tenant entry routes.
+  const loginEntry = createGuardedLoader(() => import('./routes/tenant/LoginPage'), getRouter);
+  const tenantLoginRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/t/$tenantKey/login',
+    validateSearch: (search: Record<string, unknown>) => ({
+      next: typeof search.next === 'string' ? search.next : undefined,
+      login: typeof search.login === 'string' ? search.login : undefined,
+      reset: typeof search.reset === 'string' ? search.reset : undefined,
+    }),
+    beforeLoad: loginEntry.guard,
+    component: () => loginEntry.render({ controller }),
+  });
+
+  const invitationEntry = createGuardedLoader(() => import('./routes/tenant/InvitationPage'), getRouter);
+  const tenantSignupRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/t/$tenantKey/signup',
+    beforeLoad: invitationEntry.guard,
+    component: () => invitationEntry.render({ controller }),
+  });
+
+  const resetEntry = createGuardedLoader(() => import('./routes/tenant/ResetPage'), getRouter);
+  const tenantResetRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/t/$tenantKey/reset',
+    beforeLoad: resetEntry.guard,
+    component: () => resetEntry.render({ controller }),
+  });
+
+  const contactVerifyEntry = createGuardedLoader(() => import('./routes/tenant/ContactVerifyPage'), getRouter);
+  const tenantContactVerifyRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/t/$tenantKey/contact/verify',
+    beforeLoad: contactVerifyEntry.guard,
+    component: () => contactVerifyEntry.render({}),
+  });
+
+  // Authenticated tenant shell layout route.
+  const tenantLayoutEntry = createGuardedLoader(() => import('./routes/tenant/TenantLayout'), getRouter);
+  const tenantLayoutRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/t/$tenantKey',
+    // Start selected-session lookup BEFORE awaiting the lazy chunk on cold entry
+    // or tenant change so session verification and route-module download overlap.
+    // Reuse the already-confirmed session on ordinary same-tenant navigation.
+    beforeLoad: ({ params }) => {
+      if (
+        isValidTenantKey(params.tenantKey) &&
+        (controller.activeTenant !== params.tenantKey || !controller.activeViewer || controller.hidden)
+      ) {
+        void controller.queryClient.prefetchQuery(selectedSessionQueryOptions(params.tenantKey));
+      }
+      return tenantLayoutEntry.guard();
+    },
+    loader: () => null,
+    component: () => tenantLayoutEntry.render({ controller }),
+  });
+
+  const tenantHomeEntry = createGuardedLoader(() => import('./features/home/HomePage'), getRouter);
+  const tenantHomeRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/',
+    validateSearch: suppliedSearch,
+    beforeLoad: tenantHomeEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Home" parse={homeSearch}>
+        {() => tenantHomeEntry.render({})}
+      </ValidatedSearch>
+    ),
+  });
+
+  const verifyEntry = createGuardedLoader(() => import('./features/verify/VerifyPage'), getRouter);
+  const tenantVerifyRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/verify',
+    validateSearch: canonicalSearch(parseVerifySearch),
+    beforeLoad: ({ location }) => {
+      resolveDefaultRange(parseVerifySearch, VERIFY_DEFAULT_RANGE_MS, location);
+      return verifyEntry.guard();
+    },
+    component: () => (
+      <ValidatedSearch title="Verify" parse={verifySearch}>
+        {(search) => verifyEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const executionEntry = createGuardedLoader(() => import('./features/execution/ExecutionPage'), getRouter);
+  const tenantExecutionRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/verify/executions/$executionId',
+    validateSearch: suppliedSearch,
+    beforeLoad: executionEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Execution" parse={parseExecutionSearch}>
+        {() => executionEntry.render({})}
+      </ValidatedSearch>
+    ),
+  });
+
+  const observeEntry = createGuardedLoader(() => import('./features/observe/ObservePage'), getRouter);
+  const tenantObserveRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/observe',
+    validateSearch: canonicalSearch(parseObserveSearch),
+    beforeLoad: ({ location }) => {
+      resolveDefaultRange(parseObserveSearch, OBSERVE_DEFAULT_RANGE_MS, location);
+      return observeEntry.guard();
+    },
+    component: () => (
+      <ValidatedSearch title="Observe" parse={observeSearch}>
+        {(search) => observeEntry.render({ search })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const traceEntry = createGuardedLoader(() => import('./features/trace/TracePage'), getRouter);
+  const tenantTraceRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/observe/traces/$traceId',
+    validateSearch: suppliedSearch,
+    beforeLoad: traceEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Trace" parse={parseTraceSearch}>
+        {(selection) => traceEntry.render({ selection })}
+      </ValidatedSearch>
+    ),
+  });
+
+  const queryEntry = createGuardedLoader(() => import('./features/query/QueryPage'), getRouter);
+  const tenantQueryRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/query',
+    validateSearch: suppliedSearch,
+    beforeLoad: queryEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Query" parse={querySearch}>
+        {() => queryEntry.render({})}
+      </ValidatedSearch>
+    ),
+  });
+
+  const dashboardEntry = createGuardedLoader(() => import('./features/dashboards/DashboardPage'), getRouter);
+  const tenantDashboardRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/dashboards/$dashboardId',
+    validateSearch: suppliedSearch,
+    beforeLoad: dashboardEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Dashboard" parse={parseDashboardSearch}>
+        {() => dashboardEntry.render({})}
+      </ValidatedSearch>
+    ),
+  });
+
+  const shortLinkEntry = createGuardedLoader(() => import('./features/shortlink/ShortLinkPage'), getRouter);
+  const tenantShortLinkRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/s/$linkId',
+    validateSearch: suppliedSearch,
+    beforeLoad: shortLinkEntry.guard,
+    component: () => (
+      <ValidatedSearch title="Shared link" parse={parseShortLinkRoute}>
+        {() => shortLinkEntry.render({})}
+      </ValidatedSearch>
+    ),
+  });
+
+  const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
+  const tenantSettingsIndexRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings',
+    validateSearch: (search: Record<string, unknown>) => ({
+      after: typeof search.after === 'string' ? search.after : undefined,
+    }),
+    beforeLoad: accountEntry.guard,
+    component: () => accountEntry.render({ controller }),
+  });
+  const tenantAccountRoute = createRoute({
+    getParentRoute: () => tenantLayoutRoute,
+    path: '/settings/account',
+    validateSearch: (search: Record<string, unknown>) => ({
+      after: typeof search.after === 'string' ? search.after : undefined,
+    }),
+    beforeLoad: accountEntry.guard,
+    component: () => accountEntry.render({ controller }),
+  });
+
+  // Honest destination routes for the remaining 6 rail links (no fabricated data).
+  const placeholderEntry = createGuardedLoader(() => import('./routes/tenant/PlaceholderPage'), getRouter);
+  const placeholder = (path: string, title: string) =>
+    createRoute({
+      getParentRoute: () => tenantLayoutRoute,
+      path,
+      beforeLoad: placeholderEntry.guard,
+      component: () => placeholderEntry.render({ title }),
+    });
+
+  const routeTree = rootRoute.addChildren([
+    indexRoute,
+    signupRoute,
+    signupVerifyRoute,
+    signupWorkspaceRoute,
+    workspacesRoute,
+    workspacesVerifyRoute,
+    tenantLoginRoute,
+    tenantSignupRoute,
+    tenantResetRoute,
+    tenantContactVerifyRoute,
+    tenantLayoutRoute.addChildren([
+      tenantHomeRoute,
+      tenantSettingsIndexRoute,
+      tenantAccountRoute,
+      tenantVerifyRoute,
+      tenantExecutionRoute,
+      tenantObserveRoute,
+      tenantTraceRoute,
+      tenantQueryRoute,
+      tenantDashboardRoute,
+      tenantShortLinkRoute,
+      placeholder('/cards', 'Registry'),
+      placeholder('/pulls', 'Review'),
+      placeholder('/settings/gateway', 'Gateway'),
+    ]),
+  ]);
+
+  const router = createRouter({
+    routeTree,
+    context: { controller },
+    parseSearch: parseSearchWith(parseSearchValue),
+    stringifySearch: stringifySearchWith(JSON.stringify, parseSearchValue),
+    defaultStaleTime: 0,
+    defaultGcTime: 0,
+    defaultPreloadStaleTime: 0,
+  });
+  routerRef = router;
+  return router;
+}

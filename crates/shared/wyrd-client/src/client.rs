@@ -16,14 +16,14 @@
 use std::sync::Arc;
 
 use secrecy::SecretString;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use serde::Serialize;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use serde::de::DeserializeOwned;
 use wyrd_spec::auth::{SecretBearer, TokenAudience};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use wyrd_spec::request_id::RequestId;
 
 use crate::auth::{AuthError, AuthMiddleware};
@@ -33,7 +33,7 @@ use crate::error::WyrdClientError;
 use crate::global_config::GlobalConfig;
 use crate::transport::config::{GrpcConfig, HttpConfig};
 use crate::transport::credential::{BrowserSession, ResolvedCredential};
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use crate::transport::http::ArrowResponse;
 use crate::transport::http::HttpTransport;
 
@@ -224,7 +224,7 @@ impl WyrdClient {
     /// * `http` - HTTP transport already bound to `auth`.
     /// * `grpc_config` - gRPC settings used when a capability dials the gRPC transport.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn from_parts(
         auth: Arc<AuthMiddleware>,
         http: HttpTransport,
@@ -250,7 +250,7 @@ impl WyrdClient {
     /// # Errors
     /// Non-`2xx` server responses map to [`WyrdError`]; transport failures
     /// become [`WyrdError::Internal`].
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn request_json<S, D>(
         &self,
         method: reqwest::Method,
@@ -277,7 +277,7 @@ impl WyrdClient {
     /// # Errors
     /// Non-`2xx` server responses map to [`WyrdError`]; transport failures
     /// become [`WyrdError::Internal`].
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn request_arrow<S>(
         &self,
         method: reqwest::Method,
@@ -304,7 +304,7 @@ impl WyrdClient {
     /// # Errors
     /// Non-`2xx` server responses map to [`WyrdError`]; transport failures
     /// become [`WyrdError::Internal`].
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn submit_idempotent<S, D>(
         &self,
         method: reqwest::Method,
@@ -333,7 +333,7 @@ impl WyrdClient {
     /// # Errors
     /// Non-`2xx` server responses map to [`WyrdError`]; serialization and transport failures
     /// become [`WyrdError::Internal`].
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn submit_with_idempotency_key<S, D>(
         &self,
         method: reqwest::Method,
@@ -361,7 +361,7 @@ impl WyrdClient {
     /// # Errors
     /// Returns a stable Wyrd error for URL, authentication, transport, or HTTP problem
     /// responses.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn request_stream(
         &self,
         method: reqwest::Method,
@@ -386,7 +386,7 @@ impl WyrdClient {
     /// # Errors
     /// Returns a stable Wyrd error for URL, authentication, transport, or HTTP problem
     /// responses.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn request_stream_with_headers(
         &self,
         method: reqwest::Method,
@@ -409,7 +409,7 @@ impl WyrdClient {
     /// # Errors
     /// Returns a stable Wyrd error for URL, authentication, transport, or HTTP problem
     /// responses.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn request_raw(
         &self,
         method: reqwest::Method,
@@ -433,7 +433,7 @@ impl WyrdClient {
     ///
     /// # Errors
     /// Transport failures become [`WyrdError::Internal`].
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn request_external_stream(
         &self,
         method: reqwest::Method,
@@ -459,7 +459,7 @@ impl WyrdClient {
     ///
     /// Returns a stable Wyrd error for serialization, authentication,
     /// transport, HTTP problem, or response media-type failures.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn request_json_stream<S>(
         &self,
         method: reqwest::Method,
@@ -488,7 +488,7 @@ impl WyrdClient {
     /// # Errors
     ///
     /// Returns a stable request, authentication, transport, response, or ID-mismatch error.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn request_json_stream_with_id<S>(
         &self,
         method: reqwest::Method,
@@ -611,7 +611,7 @@ impl WyrdClient {
     /// Use this to obtain the current bearer for a transport the façade does
     /// not wrap, or to share one token path across hand-built clients.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn auth(&self) -> Arc<AuthMiddleware> {
         Arc::clone(&self.auth)
     }
@@ -648,7 +648,7 @@ impl WyrdClient {
 
     /// Borrow the underlying [`HttpTransport`].
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn http(&self) -> &HttpTransport {
         &self.http
     }
@@ -664,7 +664,7 @@ impl WyrdClient {
     /// # Errors
     /// Returns [`WyrdClientError::TransportDown`] when the endpoint URI is
     /// invalid or the dial fails on all attempts.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn connect_grpc(
         &self,
     ) -> Result<crate::transport::grpc::GrpcConnection, WyrdClientError> {
@@ -875,7 +875,7 @@ mod tests {
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .and(path("/v1/cards"))
+            .and(path("/v1/tenants/acme/cards"))
             .and(header("cookie", "wyrd_session_acme=opaque.1"))
             .and(header("origin", "https://ui.example.com:8443"))
             .and(header("x-forwarded-host", "ui.example.com:8443"))

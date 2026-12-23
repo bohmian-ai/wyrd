@@ -147,13 +147,15 @@ class AccessGrant(TypedDict):
     permissions: list[Permission]
 
 class AccessSummary(TypedDict):
-    """One account's current access and its sources."""
+    """One account's current access: one page of at most 50 grants with their
+    sources, and the permissions of every grant on every page."""
 
     principal_id: str
     kind: PrincipalKind
     status: str
     workload_restriction: NotRequired[WorkloadRestriction]
     grants: list[AccessGrant]
+    next_cursor: str | None
     permissions: list[Permission]
 
 class Role(TypedDict):
@@ -169,9 +171,11 @@ class Role(TypedDict):
     member_count: int
 
 class RoleList(TypedDict):
-    """Roles ordered by name."""
+    """One page of at most 50 roles ordered by name; pass ``next_cursor`` as
+    ``after`` for the next page."""
 
     roles: list[Role]
+    next_cursor: str | None
 
 class _PutRoleOptional(TypedDict, total=False):
     """Optional fields of ``PutRoleRequest``."""
@@ -505,14 +509,18 @@ class Principals:
         """
         ...
 
-    def access(self, principal_id: str) -> AccessSummary:
-        """One account's bindings, their sources, and compiled permissions.
+    def access(self, principal_id: str, *, after: str | None = None) -> AccessSummary:
+        """One page of an account's bindings with their sources, and the
+        compiled permissions of every binding.
 
         Args:
             principal_id: the account to read.
+            after: the previous page's ``next_cursor`` for this account; the
+                first page when omitted.
 
         Raises:
-            WyrdError: ``WYRD_PERMISSION_403_DENIED_RBAC`` without
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` for a cursor not issued
+                for this account; ``WYRD_PERMISSION_403_DENIED_RBAC`` without
                 ``service_accounts:write``;
                 ``WYRD_AUTH_404_PRINCIPAL_NOT_FOUND`` for an account that is
                 not assignable.
@@ -520,11 +528,24 @@ class Principals:
         """
         ...
 
-    def roles(self) -> RoleList:
-        """Every role and the operations it bundles.
+    def roles(
+        self,
+        *,
+        q: str | None = None,
+        name: str | None = None,
+        after: str | None = None,
+    ) -> RoleList:
+        """One page of roles and the operations they bundle, in name order.
+
+        Args:
+            q: only names starting with this text, case-insensitively.
+            name: exactly this role; excludes ``q`` and ``after``.
+            after: the previous page's ``next_cursor`` from the same ``q``.
 
         Raises:
-            WyrdError: ``WYRD_PERMISSION_403_DENIED_RBAC`` without
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` for ``name`` beside ``q``
+                or ``after``, or a cursor of another search;
+                ``WYRD_PERMISSION_403_DENIED_RBAC`` without
                 ``service_accounts:write``.
 
         """

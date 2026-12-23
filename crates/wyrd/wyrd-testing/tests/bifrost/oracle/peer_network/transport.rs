@@ -1,6 +1,6 @@
 //! One outbound peer transport, and the immutable destinations it may address.
 
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 
 use super::support::{PeerJourneyError, ReservationPlane, reserve, stamped};
 use crate::peer_cluster::{PeerCluster, PeerProbePlan, PeerProbeService, PeerProbeTransport};

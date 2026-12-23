@@ -1,26 +1,8 @@
-//! Unit tests for Scribe WAL framing, rollover, group sync, retention, and recovery.
-
-use super::format::*;
-use super::reader::*;
-use super::segment::*;
-use super::writer::*;
 use super::*;
 
-use std::fs::OpenOptions;
-use std::io::{IoSlice, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-
-use bytes::Bytes;
 use tempfile::TempDir;
-use uuid::Uuid;
-use wyrd_spec::ids::DataTenantId;
-use wyrd_spec::vala::ids::TableVersion;
 
-use crate::catalog::TableRef;
 use crate::namespaces::BifrostNamespace;
-use crate::scribe::seal_key::SealKey;
 
 /// The shard that appends every batch of `key`, as the test append
 /// helpers route it; WAL-tier tests retire as that shard.

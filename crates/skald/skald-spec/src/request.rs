@@ -3,6 +3,7 @@ use serde_json::{Map, Value};
 
 use crate::wire::anthropic_messages::AnthropicMessagesRequest;
 use crate::wire::anthropic_messages::AnthropicTool;
+use crate::wire::google_decisions::GoogleDecisionsRequest;
 use crate::wire::google_embeddings::GoogleBatchEmbedRequest;
 use crate::wire::google_generate::{
     GoogleFunctionDeclaration, GoogleGenerateContentRequest, GoogleTool,
@@ -45,6 +46,8 @@ pub enum ProviderRequest {
     VertexPredict(VertexPredictRequest),
     /// TypeSafe Jev `systemone` keyed questions about a state.
     JevSystemOne(JevRequest),
+    /// Google Gemini Decisions keyed questions about one shared input.
+    GeminiDecisions(GoogleDecisionsRequest),
     /// Raw provider request body that no typed variant models.
     RawV1 {
         /// Provider dispatch target for the raw body.
@@ -204,7 +207,9 @@ impl ProviderRequest {
             | Self::OpenAiResponses(_)
             | Self::OpenAiEmbeddings(_) => ProviderName::OpenAi,
             Self::AnthropicMessage(_) => ProviderName::Anthropic,
-            Self::GeminiGenerateContent(_) | Self::GoogleBatchEmbed(_) => ProviderName::Google,
+            Self::GeminiGenerateContent(_)
+            | Self::GoogleBatchEmbed(_)
+            | Self::GeminiDecisions(_) => ProviderName::Google,
             Self::VertexPredict(_) => ProviderName::Vertex,
             Self::JevSystemOne(_) => ProviderName::Jev,
             Self::RawV1 { provider, .. } => provider.clone(),
@@ -220,7 +225,7 @@ impl ProviderRequest {
     /// Prompt.
     pub const fn answers_structured(&self) -> bool {
         match self {
-            Self::JevSystemOne(_) => true,
+            Self::JevSystemOne(_) | Self::GeminiDecisions(_) => true,
             Self::OpenAiChatCompletion(_)
             | Self::OpenAiResponses(_)
             | Self::OpenAiEmbeddings(_)
@@ -256,10 +261,45 @@ impl ProviderRequest {
             | Self::GoogleBatchEmbed(_)
             | Self::VertexPredict(_)
             | Self::JevSystemOne(_)
+            | Self::GeminiDecisions(_)
             | Self::RawV1 { .. } => {}
         }
 
         self
+    }
+
+    /// Calculates the conservative input-token bound for this prepared request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ContextAccountingError::Unsupported`] when this request
+    /// dialect or any of its media/content parts cannot be bounded locally.
+    pub fn calculate_input_tokens(
+        &self,
+    ) -> Result<crate::InputTokenCount, crate::ContextAccountingError> {
+        crate::context::calculate_request_input_tokens(self)
+    }
+
+    /// Extracts the reserved output-token budget from this prepared request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ContextAccountingError::Unsupported`] when this request
+    /// dialect does not support conversational Agent context accounting.
+    pub fn reserved_output_tokens(&self) -> Result<u64, crate::ContextAccountingError> {
+        crate::context::extract_reserved_output_tokens(self)
+    }
+
+    /// Computes normalized preflight [`crate::ContextUsage`] for this prepared request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ContextAccountingError::Unsupported`] when this request
+    /// dialect or any of its media/content parts cannot be bounded locally.
+    pub fn calculate_context_usage(
+        &self,
+    ) -> Result<crate::ContextUsage, crate::ContextAccountingError> {
+        crate::context::calculate_request_context_usage(self)
     }
 }
 
@@ -300,6 +340,83 @@ fn anthropic_tool(tool: &ToolDescriptor) -> AnthropicTool {
     }
 }
 
+/// True when a property schema is an open untyped object (`{"type": "object"}`
+/// with no declared `properties` and `additionalProperties` either absent or
+/// `true`). Typed map schemas (`additionalProperties: { ... }`) and closed
+/// objects (`additionalProperties: false`) return `false`.
+fn is_open_untyped_object(prop: &serde_json::Value) -> bool {
+    let Some(obj) = prop.as_object() else {
+        return false;
+    };
+    let is_object = obj.get("type").and_then(serde_json::Value::as_str) == Some("object");
+    let has_props = obj
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|p| !p.is_empty());
+    let open_additional = matches!(
+        obj.get("additionalProperties"),
+        None | Some(serde_json::Value::Bool(true))
+    );
+    is_object && !has_props && open_additional
+}
+
+/// Top-level property names of `schema` that [`google_tool`] projects from an
+/// open untyped object into a JSON-encoded object string for Gemini.
+///
+/// The Gemini execution boundary calls this helper to decode only the exact
+/// properties it projected, keeping declaration and execution in sync.
+#[must_use]
+pub fn gemini_projected_open_object_fields(schema: &serde_json::Value) -> Vec<String> {
+    schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .map(|props| {
+            props
+                .iter()
+                .filter(|(_, prop)| is_open_untyped_object(prop))
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Projects open untyped object properties (`{"type": "object"}` with no
+/// declared `properties` and `additionalProperties` absent or `true`, such as
+/// `wyrd_tool.arguments`) into a JSON-string parameter on Gemini.
+///
+/// Gemini's `VALIDATED` function-calling grammar decoder malfunctions on open
+/// empty object schemas when structured output is combined with tools; normal
+/// typed object schemas and typed map schemas (`additionalProperties: { ... }`)
+/// are left untouched.
+fn gemini_project_parameters(mut schema: serde_json::Value) -> serde_json::Value {
+    let Some(props) = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return schema;
+    };
+    for prop in props.values_mut() {
+        if is_open_untyped_object(prop) {
+            let desc = prop
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(
+                    || "Compact JSON-encoded object matching the tool's input schema.".to_owned(),
+                    |existing| {
+                        format!(
+                            "{existing} Pass as a compact JSON-encoded object string matching the tool's input schema."
+                        )
+                    },
+                );
+            *prop = serde_json::json!({
+                "type": "string",
+                "description": desc,
+            });
+        }
+    }
+    schema
+}
+
 fn google_tool(tools: &[ToolDescriptor]) -> GoogleTool {
     GoogleTool {
         function_declarations: Some(
@@ -309,7 +426,7 @@ fn google_tool(tools: &[ToolDescriptor]) -> GoogleTool {
                     GoogleFunctionDeclaration::json_schema(
                         tool.name.clone(),
                         Some(tool.description.clone()),
-                        tool.parameters.clone(),
+                        gemini_project_parameters(tool.parameters.clone()),
                     )
                 })
                 .collect(),
@@ -337,6 +454,48 @@ mod round_trip {
         let json = serde_json::to_string(value).unwrap();
         let reparsed: T = serde_json::from_str(&json).unwrap();
         assert_eq!(&reparsed, value);
+    }
+
+    /// `gemini_project_parameters` projects open untyped object properties
+    /// (such as `wyrd_tool.arguments`) into a JSON-string schema while leaving
+    /// typed object properties and typed map schemas (`additionalProperties: { ... }`)
+    /// untouched.
+    #[test]
+    fn gemini_project_parameters_rewrites_only_open_untyped_objects() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "tool": {"type": "string"},
+                "arguments": {"type": "object", "additionalProperties": true, "description": "Tool args."},
+                "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+                "card": {"type": "object", "properties": {"name": {"type": "string"}}, "additionalProperties": false}
+            },
+            "required": ["tool", "arguments"],
+            "additionalProperties": false
+        });
+        assert_eq!(
+            super::gemini_projected_open_object_fields(&schema),
+            vec!["arguments"]
+        );
+        let projected = super::gemini_project_parameters(schema);
+        assert_eq!(projected["properties"]["tool"]["type"], "string");
+        assert_eq!(projected["properties"]["arguments"]["type"], "string");
+        assert!(
+            projected["properties"]["arguments"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("JSON-encoded object string")
+        );
+        assert_eq!(projected["properties"]["labels"]["type"], "object");
+        assert_eq!(
+            projected["properties"]["labels"]["additionalProperties"]["type"],
+            "string"
+        );
+        assert_eq!(projected["properties"]["card"]["type"], "object");
+        assert_eq!(
+            projected["properties"]["card"]["properties"]["name"]["type"],
+            "string"
+        );
     }
 
     #[test]

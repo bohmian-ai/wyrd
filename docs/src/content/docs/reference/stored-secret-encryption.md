@@ -123,10 +123,10 @@ Each resource that stores a secret offers three separate actions under its exist
 
 | Resource | Renew encryption | Replace | Revoke |
 | --- | --- | --- | --- |
-| Operator connection | `POST /v1/operator-connections/{connection_id}/renew-encryption`, `wyrd operator-connection renew-encryption` | Update with a new credential | Disable |
-| Gateway managed secret | `POST /v1/admin/gateway/provider-credentials/{name}/renew-encryption`, `wyrd gateway credential renew-encryption` | Put the credential again | Revoke |
-| Human OIDC connection | `POST /v1/identity/oidc/connections/{id}/renew-encryption` | Stage, test, and activate a candidate | Delete the connection |
-| Trusted issuer | `POST /v1/admin/trusted-issuers/renew-encryption?issuer=`, `wyrd auth trusted-issuer renew-encryption` | `PUT /v1/admin/trusted-issuers/client-secret?issuer=` with `{"client_secret": "..."}`, `wyrd auth trusted-issuer replace-secret`; workload bindings are kept | Delete the issuer |
+| Operator connection | `POST /v1/tenants/{tenantKey}/operator-connections/{connection_id}/renew-encryption`, `wyrd operator-connection renew-encryption` | Update with a new credential | Disable |
+| Gateway managed secret | `POST /v1/tenants/{tenantKey}/admin/gateway/provider-credentials/{name}/renew-encryption`, `wyrd gateway credential renew-encryption` | Put the credential again | Revoke |
+| Human OIDC connection | `POST /v1/tenants/{tenantKey}/identity/oidc/connections/{id}/renew-encryption` | Stage, test, and activate a candidate | Delete the connection |
+| Trusted issuer | `POST /v1/tenants/{tenantKey}/admin/trusted-issuers/renew-encryption?issuer=`, `wyrd auth trusted-issuer renew-encryption` | `PUT /v1/tenants/{tenantKey}/admin/trusted-issuers/client-secret?issuer=` with `{"client_secret": "..."}`, `wyrd auth trusted-issuer replace-secret`; workload bindings are kept | Delete the issuer |
 | Platform OIDC connection | `POST /platform/oidc/connection/renew-encryption` | `PUT /platform/oidc/connection` | `DELETE /platform/oidc/connection` |
 
 `wyrd auth trusted-issuer replace-secret` reads the new secret from `--client-secret-file` or `WYRD_ISSUER_CLIENT_SECRET`, never from an argument.

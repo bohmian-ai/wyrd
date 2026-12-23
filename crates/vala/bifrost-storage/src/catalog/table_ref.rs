@@ -49,6 +49,32 @@ impl TableRef {
         }
     }
 
+    /// Whether this is a table the system owner may physically own.
+    ///
+    /// Two internal writers stage under `DataTenantId::SYSTEM_OWNER`:
+    /// system-attributed security decisions (unverified peer and tail
+    /// rejections) into `bifrost.system.audit_log`, and the server's safe
+    /// self-collected diagnostics into `bifrost.traces.spans`. Every other
+    /// table keeps rejecting the system owner, and Gate refuses caller writes
+    /// under the system owner, so only those internal writes use this
+    /// exception.
+    #[must_use]
+    pub fn system_owned(&self) -> bool {
+        match self.namespace {
+            BifrostNamespace::Audit => self.name == "audit_log",
+            BifrostNamespace::Traces => self.name == "spans",
+            _ => false,
+        }
+    }
+
+    /// Whether the system owner may read this table: only its server
+    /// diagnostic spans, `bifrost.traces.spans`. The system-owned audit log is
+    /// written, never read, through Oracle.
+    #[must_use]
+    pub fn reads_as_system_owner(&self) -> bool {
+        self.namespace == BifrostNamespace::Traces && self.name == "spans"
+    }
+
     /// Fully-qualified name: `"bifrost.<ns>.<name>"`.
     #[must_use]
     pub fn fqn(&self) -> String {

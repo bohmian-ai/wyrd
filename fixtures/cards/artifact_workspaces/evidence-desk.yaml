@@ -1,0 +1,9 @@
+# A Service whose one Verifier plays a file probe beside a judge citing what it found; see evidence-desk-check.yaml.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: evidence-desk
+  version: 1.0.0
+spec:
+  verified_by:
+    - verifier: ./evidence-desk-check.yaml

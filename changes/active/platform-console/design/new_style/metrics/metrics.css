@@ -1,0 +1,60 @@
+.metricpage{overflow:auto}
+.lookup,.gridTitle,.queryline,.selector,.metricTitle,.plothead,.legend,.legend button,.metricpage .resultTable button,.preview{display:flex;align-items:center;gap:8px}
+.lookup{border:1px solid var(--edge);background:var(--bg);border-radius:6px;padding:7px 9px;font-size:13px;color:var(--muted);margin:8px 0}
+.lookup input{border:none;background:none;color:var(--fg);min-width:0;width:100%;outline:none}
+.lookup:focus-within{outline:1px solid var(--accent)}
+aside .lookup{margin:6px 4px 9px}
+.metricList{display:grid;gap:3px}
+.metricList button,.catalog button{display:flex;align-items:start;flex-direction:column;gap:4px;text-align:left;white-space:normal;min-width:0;padding:8px 10px}
+.metricList strong,.catalog strong{font-size:13px;font-weight:500;overflow-wrap:anywhere;line-height:1.35}
+.metricList span,.catalog button>span,.preview small,.type{font-size:12px;color:var(--muted)}
+.metricList button:hover,.catalog button:hover{background:var(--soft);color:var(--accent)}
+.metricList .picked{background:var(--soft);color:var(--accent)}
+.gridTitle{padding:12px 20px 5px}
+.gridTitle h2{font-size:17px;font-weight:600;letter-spacing:-.02em}
+.gridTitle .lookup{width:270px}
+.catalog{padding:6px 20px 18px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;overflow:auto}
+.catalog button{border:1px solid var(--edge);border-radius:8px;min-height:165px;padding:16px}
+.catalog strong{font-size:14px;font-weight:600}
+.preview{width:100%;justify-content:space-between;margin-top:auto;gap:18px;padding-top:15px}
+.preview b{display:block;font-size:18px;font-weight:600;white-space:nowrap;letter-spacing:-.025em}
+.preview .spark{min-width:0;width:55%;height:52px}
+.queryline{padding:14px 20px;flex-wrap:wrap;gap:10px;border-bottom:1px solid var(--edge)}
+.selector{padding:7px 10px;border:1px solid var(--edge);border-radius:6px;font-size:13px;min-width:0}
+.selector span,.plothead,.legend>span,.metricaxis,.metricticks{color:var(--muted);font-size:12px}
+.selector b{font-weight:500;overflow-wrap:anywhere}
+.metricTitle{font-weight:600;font-size:16px;letter-spacing:-.02em;text-align:left;overflow-wrap:anywhere;min-width:0}
+.metricTitle svg,.selector svg{flex:none}
+.metricpage .metricplot{padding:17px 22px 12px;flex:none;border-bottom:1px solid var(--edge)}
+.plothead b{font-size:13px;color:var(--fg);font-weight:500}
+.plotbody{position:relative;margin:19px 6px 0 54px;height:clamp(146px,26vh,315px);background:linear-gradient(var(--edge) 1px,transparent 1px) 0 0 /100% 25%;border-bottom:1px solid var(--edge);touch-action:none;cursor:crosshair}
+.plotbody svg{position:absolute;inset:0;width:100%;height:100%}
+.plotbody .metricaxis{position:absolute;top:-8px;bottom:-8px;right:calc(100% + 10px);display:flex;flex-direction:column;justify-content:space-between;text-align:right}
+.metricplot .metricticks{display:flex;justify-content:space-between;margin:8px 0 14px 45px}
+.legend{gap:19px;font-size:13px;flex-wrap:wrap}
+.legend button{font-weight:500}
+.legend i,.metricpage .resultTable i{display:inline-block;background:var(--bar);height:3px;width:15px;border-radius:2px}
+.dim{opacity:.45;text-decoration:line-through}
+.metricpage .resultTable{min-height:168px}
+.metricpage .resultTable tr>*:nth-child(n+3){text-align:right}
+.metricpage .resultTable .spark{width:135px;height:22px;display:block}
+.metricpage .resultTable td{height:38px}
+.metricpage .resultTable tr{cursor:default}
+.metricpage .resultbar{font-size:12px}
+.metricpage .resultbar button{white-space:nowrap}
+.metricpage .mini,.metricpage .reset{font-size:13px;color:var(--accent)}
+#needle,#selectrange,#valuebox{position:absolute;pointer-events:none;top:0;bottom:0;background:var(--muted);width:1px}
+#selectrange{background:var(--bar);opacity:.18}
+#valuebox{top:8px;bottom:auto;width:max-content;max-width:215px;background:var(--fg);color:var(--bg);font-size:13px;padding:12px 16px;border-radius:6px;line-height:1.7}
+.bars{display:flex;align-items:end;gap:5px;height:100%}
+.bars i{background:var(--bar);flex:1;border-radius:2px 2px 0 0}
+#facets:has(.lookup){width:415px;max-height:73vh;overflow:auto}
+#facets .metricList button{width:100%}
+@media(max-width:1310px){.queryline{gap:7px;padding-inline:14px}.selector{gap:5px;padding:6px 7px}.metricTitle{font-size:15px}.legend{gap:12px}}
+@media(max-width:1100px){.catalog{grid-template-columns:repeat(2,minmax(0,1fr))}.legend>span:last-child{display:none}}
+@media(max-width:740px){.metricpage .metricplot{padding:12px}.plotbody{margin-left:43px}.metricticks span:nth-child(even){display:none}.metricplot .metricticks{margin-left:32px}.queryline{padding:10px 12px}.metricpage .resultbar>span:last-child{display:none}.metricpage .resultTable{min-height:210px}.metricpage .resultTable .spark{width:80px}.catalog{grid-template-columns:1fr;overflow:visible;padding:0 12px 15px}.gridTitle{flex-wrap:wrap;padding:12px}.gridTitle .lookup{width:100%}.catalog button{min-height:130px}.metricpage .top .mini{font-size:12px}.metricplot .legend{gap:12px}.metricpage .resultbar{padding:0 12px}.legend .grow{display:none}.metricpage .type{font-size:11px}.metricpage .selector{font-size:12px}}
+aside .metricList strong{font-size:12px;letter-spacing:-.015em}
+aside .metricList button{padding:6px 7px;gap:2px}
+@media(max-width:740px){.metricpage .resultTable table:has(.spark) tr>*:nth-child(2){display:none}.metricpage .resultTable tr>*{padding-inline:8px}.metricpage .resultTable{font-size:12px}.metricpage .resultTable td button{gap:4px}.metricpage .resultTable td i{width:9px}.metricpage .resultTable table:has(.spark) th:first-child{white-space:normal;overflow-wrap:anywhere;max-width:86px}}
+@media(min-width:741px) and (max-height:850px){.plotbody{height:21vh}.metricpage .resultTable{min-height:145px}}
+@media(max-width:740px){.plotbody{height:21vh}.metricpage .resultTable{min-height:132px}}

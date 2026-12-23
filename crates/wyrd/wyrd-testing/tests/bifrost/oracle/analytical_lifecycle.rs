@@ -71,6 +71,8 @@ async fn execute_analytical(
                 params: Vec::new(),
                 sql: sql.to_owned(),
                 deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
             },
         )
         .await?;
@@ -153,6 +155,8 @@ fn request(sql: &str) -> BifrostQueryRequest {
         params: Vec::new(),
         sql: sql.to_owned(),
         deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
     }
 }
 

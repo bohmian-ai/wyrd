@@ -1,0 +1,9 @@
+# A Service whose one Verifier plays the Artifact probe; see outputs-desk-check.yaml.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: outputs-desk
+  version: 1.0.0
+spec:
+  verified_by:
+    - verifier: ./outputs-desk-check.yaml

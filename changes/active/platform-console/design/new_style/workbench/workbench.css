@@ -1,0 +1,26 @@
+.wbSearch,.wbLine,.wbTime,.wbChart>div,.workbenchStudy .resultbar{display:flex;align-items:center;gap:9px}
+.wbSearch{border:1px solid var(--edge);border-radius:6px;margin:8px 10px;padding:7px;color:var(--muted);background:var(--bg)}
+.wbSearch input{width:100%;font-size:12px}.wbSearch:focus-within{outline:1px solid var(--accent)}
+aside .wbTable{padding-left:16px;color:var(--accent)}.wbCols{margin:0 5px 0 31px;padding-left:11px;border-left:1px solid var(--edge)}
+.wbCols div{font-size:12px;line-height:26px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.wbCols small{display:inline-block;width:22px;font:11px var(--font-mono);color:var(--muted)}
+.workbenchStudy .top{height:54px;border-bottom:1px solid var(--edge);gap:9px}.workbenchStudy select.btn{font:inherit;color:inherit;background:var(--bg);padding-inline:9px}.workbenchStudy .primary small{font-size:12px;opacity:.75}
+.wbSplit{flex:1;min-height:0;display:grid;grid-template-rows:47% 1px 1fr;grid-template-columns:minmax(0,1fr)}
+.wb-c{grid-template-rows:clamp(105px,var(--edit),65%) 7px minmax(0,1fr)}
+.wbSplit.solo{grid-template:100% / 100%}
+.wbEdit,.wbOut,.wbRow,.wbGrid{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}
+.wbLine,.workbenchStudy .resultbar{padding:0 16px;height:42px;flex:none;font-size:13px}
+.wbLine{border-bottom:1px solid var(--edge);color:var(--muted);background:var(--sub)}.wbLine strong{font-weight:550;color:var(--fg)}
+.wbText{position:relative;overflow:hidden;flex:1}.wbText pre,.wbText textarea{position:absolute;margin:0;white-space:pre;font:13px/20px var(--font-mono);letter-spacing:0;tab-size:2;padding:13px 0;border:0;inset:0 0 0 56px;outline:none}
+.wbText textarea{color:transparent;caret-color:var(--fg);resize:none;background:transparent;width:calc(100% - 56px);height:100%}
+.wbText textarea::selection{background:color-mix(in srgb,var(--accent) 20%,transparent)}
+#numbers{inset:0 auto 0 0;width:43px;text-align:right;color:var(--muted);background:var(--bg);z-index:1;font-size:12px}
+.kw{color:var(--accent);font-weight:600}.func{color:#076a75}.num{color:#a14521}.dark .func{color:#77dcce}.dark .num{color:#ffb68d}
+#wbDivider{background:var(--edge)}.wb-c #wbDivider{background:linear-gradient(transparent 3px,var(--edge) 3px 4px,transparent 4px);cursor:row-resize;touch-action:none}
+.wb-c #wbDivider:after{content:'';display:block;margin:2px auto;width:50px;height:3px;border-radius:2px;background:var(--muted)}.wb-c #wbDivider:hover{background:var(--soft)}
+.workbenchStudy .resultbar{gap:17px;overflow:auto}.workbenchStudy .resultbar button{font-size:13px;flex:none}.wbTime{color:var(--muted);font-size:12px;white-space:nowrap;gap:5px}.wbTime svg{color:var(--good)}
+.wbGrid{flex:1}.wbGrid.right{flex-direction:row}.wbGrid .resultTable{min-width:0}.wbGrid :is(td,th){font:12px var(--font-mono);height:35px;padding:0 13px}.wbGrid th{font-weight:500}.wbGrid :is(td,th):nth-child(n+6){text-align:right}.wbGrid td:first-child,.wbGrid i{color:var(--muted)}.wbGrid .picked,.wbLine .active{color:var(--accent);background:var(--soft)}.wbName{font-weight:500}
+.wbRow{border-left:1px solid var(--edge);width:320px;max-width:55%}.below .wbRow{border-top:1px solid var(--edge);width:100%;max-width:none;height:46%}
+.wbOut dl,.wbChart{overflow:auto;margin:0;padding:16px 20px}.wbOut dl{display:grid;grid-template-columns:auto 1fr;gap:10px 16px;font:12px var(--font-mono)}.wbOut dt{color:var(--muted)}.wbOut dd{margin:0}.below dl{grid-template-columns:repeat(3,auto 1fr)}
+.wbChart>div{margin:12px 0;font:12px var(--font-mono)}.wbChart span{width:110px}.wbChart em{height:14px;background:var(--bar);border-radius:0 3px 3px 0}
+@media(max-width:950px){.wbTime{display:none}.workbenchStudy .resultbar{gap:10px}.below dl{grid-template-columns:auto 1fr}}
+@media(max-width:740px){#study{overflow:auto;justify-content:flex-start}#study button{flex:none}.workbenchStudy .top{flex-wrap:wrap;height:auto;padding:8px}.workbenchStudy .crumb{width:100%}.wbGrid.right .wbRow{max-width:100%;width:100%}.wbGrid.right:has(.wbRow) .resultTable{display:none}.workbenchStudy .resultbar{padding-inline:8px;gap:8px}.wb-c{grid-template-rows:clamp(98px,var(--edit),47%) 7px minmax(0,1fr)}.wbText pre,.wbText textarea{font-size:12px}}

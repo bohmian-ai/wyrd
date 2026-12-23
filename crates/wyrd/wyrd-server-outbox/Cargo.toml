@@ -1,0 +1,53 @@
+[package]
+name = "wyrd-server-outbox"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+publish = false
+description = "Process Scribe outbox, staged records, diagnostics writer, usage emitter, and field-level audit builders."
+
+[features]
+test-support = []
+
+[dependencies]
+arrow = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bifrost-oracle = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+metrics = { workspace = true }
+serde_jcs = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7"] }
+wyrd-benchmark = { workspace = true }
+wyrd-queue = { workspace = true }
+wyrd-runtime = { workspace = true }
+wyrd-server-foundation = { workspace = true }
+wyrd-spec = { workspace = true }
+wyrd-sql = { workspace = true }
+wyrd-storage = { workspace = true }
+wyrd-telemetry = { workspace = true }
+wyrd-tonic = { workspace = true, features = ["server"] }
+
+[dev-dependencies]
+bifrost-oracle = { workspace = true, features = ["test-support", "cloud"] }
+metrics-exporter-prometheus = { workspace = true }
+workspace-hack.workspace = true
+wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
+wyrd-sql = { workspace = true, features = ["test-support"] }
+wyrd-storage = { workspace = true, features = ["cloud", "emulator"] }
+wyrd-telemetry = { workspace = true, features = ["test-support"] }
+wyrd-tonic = { workspace = true, features = ["client", "server"] }
+
+[lints]
+workspace = true

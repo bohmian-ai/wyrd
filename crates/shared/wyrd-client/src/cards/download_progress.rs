@@ -20,7 +20,7 @@ pub(crate) struct DownloadProgressDisplay {
 
 impl DownloadProgressDisplay {
     /// Construct a display that always targets stdout for one download workflow.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     #[must_use]
     pub(crate) fn stdout() -> Self {
         Self::new(ProgressDrawTarget::stdout())

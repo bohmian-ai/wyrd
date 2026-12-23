@@ -82,7 +82,7 @@ object_store = { workspace = true }
 crc32c = { workspace = true }
 sysinfo = { workspace = true }
 blake3 = { workspace = true }
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["v4", "v7"] }
 base64 = { workspace = true }
 secrecy = { workspace = true }
 wyrd-auth-verify = { workspace = true }
@@ -106,7 +106,7 @@ workspace-hack.workspace = true
 bifrost-execution = { workspace = true, features = ["test-support"] }
 bifrost-storage = { workspace = true, features = ["test-support"] }
 bifrost-ingest = { workspace = true, features = ["test-support"] }
-wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
+wyrd-spec = { workspace = true, features = ["test-utils"] }
 wyrd-sql = { workspace = true, features = ["test-support"] }
 # The benchmark scan and timing tests install the recorder.
 wyrd-benchmark = { workspace = true, features = ["bench"] }

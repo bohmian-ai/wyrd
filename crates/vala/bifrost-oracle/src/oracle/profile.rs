@@ -803,6 +803,15 @@ impl StepTime {
         }
     }
 
+    /// Accumulates `elapsed` in nanoseconds when profiling is enabled.
+    #[inline]
+    pub(crate) fn record_duration(&self, elapsed: std::time::Duration) {
+        if self.enabled {
+            let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            self.nanos.fetch_add(nanos, Ordering::Relaxed);
+        }
+    }
+
     /// Returns the total accumulated nanoseconds.
     #[inline]
     fn value(&self) -> u64 {
@@ -833,8 +842,7 @@ impl StepTimer<'_> {
     #[inline]
     fn record(&mut self) {
         if let Some(started) = self.started.take() {
-            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            self.target.nanos.fetch_add(nanos, Ordering::Relaxed);
+            self.target.record_duration(started.elapsed());
         }
     }
 }
@@ -872,6 +880,10 @@ impl StepCount {
         self.count.load(Ordering::Relaxed)
     }
 }
+
+mod document;
+pub use document::QueryProfileRecorder;
+use document::RequestedProfileState;
 
 /// Accumulated time and counts for one query, emitted once at settlement.
 ///
@@ -931,6 +943,9 @@ pub(crate) struct QueryProfile {
     /// [`work_diagnostics_enabled`] is `false` so disabled execution allocates
     /// no counter state or trace strings.
     work_diagnostics: Option<Box<WorkDiagnostics>>,
+    /// Per-query execution profile document state; `None` when the caller did
+    /// not opt into profiling.
+    requested_doc: Option<Box<RequestedProfileState>>,
     /// Set by the first emission, so [`Self::settle`] and the `Drop`
     /// fallback emit this profile at most once between them.
     emitted: std::sync::atomic::AtomicBool,
@@ -1003,12 +1018,110 @@ impl QueryProfile {
         })
     }
 
+    /// Creates a profile that also snapshots a per-node execution document
+    /// when `requested` carries the caller's request identity.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn requested(requested: Option<wyrd_spec::request_id::RequestId>) -> Self {
+        let work_diag = work_diagnostics_enabled();
+        let enabled = requested.is_some()
+            || work_diag
+            || tracing::enabled!(tracing::Level::DEBUG)
+            || metrics_recorder_installed();
+        let mut profile = Self::with_options_and_trace(enabled, work_diag, None, None);
+        if let Some(request_id) = requested {
+            profile.requested_doc = Some(Box::new(RequestedProfileState::new(request_id)));
+        }
+        profile
+    }
+
+    /// Allocates a [`QueryProfile`] for one attempt, reusing the shared
+    /// disabled instance when neither caller profiling nor diagnostics/metrics
+    /// are active.
+    #[must_use]
+    pub(crate) fn for_attempt(
+        requested: Option<wyrd_spec::request_id::RequestId>,
+        recorder: QueryProfileRecorder,
+        tenant: wyrd_spec::DataTenantId,
+        attribution: wyrd_spec::auth::Attribution,
+        trace_id: Option<&str>,
+        storage: &Arc<BifrostStorage>,
+    ) -> Arc<Self> {
+        let work_diag = work_diagnostics_enabled();
+        let enabled = requested.is_some()
+            || work_diag
+            || tracing::enabled!(tracing::Level::DEBUG)
+            || metrics_recorder_installed();
+        if !enabled {
+            return Self::disabled_shared();
+        }
+        let mut profile =
+            Self::with_options_and_trace(true, work_diag, trace_id, work_diag.then_some(storage));
+        if let Some(request_id) = requested {
+            let mut state = RequestedProfileState::new(request_id);
+            state.set_recording(recorder, tenant, attribution);
+            profile.requested_doc = Some(Box::new(state));
+        }
+        Arc::new(profile)
+    }
+
+    /// Notes the derived query class for unopened-failure reporting.
+    pub(crate) fn classified(&self, class: wyrd_spec::vala::api::QueryClass) {
+        if let Some(doc) = self.requested_doc.as_deref() {
+            doc.classified(class);
+        }
+    }
+
+    /// Records the permissions the pinned cut's resolved tables were read under.
+    pub(crate) fn record_sources(
+        &self,
+        context: &super::AuthorizedQueryContext,
+        resolved: &[(crate::catalog::TenantTableBinding, crate::catalog::TableUid)],
+    ) {
+        if let Some(doc) = self.requested_doc.as_deref() {
+            doc.record_sources(context, resolved);
+        }
+    }
+
+    /// Records that the planned query reaches gateway payload columns.
+    pub(crate) fn record_payload_read(&self) {
+        if let Some(doc) = self.requested_doc.as_deref() {
+            doc.record_payload_read();
+        }
+    }
+
+    /// Snapshots a distributed root whose stage metrics never returned.
+    pub(crate) fn snapshot_unfolded(&self, root: &dyn ExecutionPlan) {
+        if let Some(doc) = self.requested_doc.as_deref() {
+            doc.snapshot(root, true);
+        }
+    }
+
+    /// Produces and optionally records the finished profile document once.
+    pub(crate) fn finish(
+        &self,
+        outcome: wyrd_spec::vala::api::QueryTerminalOutcome,
+        query_class: wyrd_spec::vala::api::QueryClass,
+    ) -> Option<wyrd_spec::vala::query_profile::QueryExecutionProfile> {
+        self.requested_doc
+            .as_deref()
+            .and_then(|doc| doc.finish(self, outcome, query_class))
+    }
+
+    /// Finishes a classified execution that failed before its stream opened.
+    pub(crate) fn finish_unopened(&self) {
+        if let Some(doc) = self.requested_doc.as_deref() {
+            doc.finish_unopened(self);
+        }
+    }
+
     /// Allocates a new [`QueryProfile`] pinned to `trace_id` and `storage` when
     /// profiling is enabled.
     ///
     /// `storage` is only snapshotted and weakly retained when
     /// [`work_diagnostics_enabled`] is `true`, so disabled execution pays zero
     /// snapshot work and zero storage references.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new_if_enabled_with_trace_and_storage(
         trace_id: Option<&str>,
@@ -1211,6 +1324,9 @@ impl QueryProfile {
             };
             let _ = self.fold_remote_contribution(DISTRIBUTED_CONTRIBUTION_ID, &contrib);
         }
+        if let Some(doc) = self.requested_doc.as_deref() {
+            doc.snapshot(root, false);
+        }
     }
 
     /// Returns a snapshot of the schema v2 deterministic work profile when
@@ -1265,6 +1381,7 @@ impl QueryProfile {
             merge_ns: AtomicU64::new(0),
             operators: Mutex::new(BTreeMap::new()),
             work_diagnostics: None,
+            requested_doc: None,
             emitted: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -1317,6 +1434,10 @@ impl QueryProfile {
             !is_substrate_diagnostic_event(event)
                 && (work_diag.is_some() || !is_work_diagnostic_event(event))
         });
+        drop(operators);
+        if let Some(doc) = self.requested_doc.as_deref() {
+            doc.snapshot(root, false);
+        }
     }
 
     /// Returns static `(event_name, nanoseconds)` pairs for all Oracle step

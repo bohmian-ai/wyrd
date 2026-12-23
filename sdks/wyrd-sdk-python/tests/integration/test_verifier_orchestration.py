@@ -29,11 +29,11 @@ from wyrd.client import WyrdClient
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
+from ..upstream import Receiver
 from .support import (
     FIXTURES,
     HOLD_ARRIVED,
     HOLD_RELEASED,
-    Receiver,
     client_of,
     declare,
     prompt_of,

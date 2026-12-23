@@ -73,6 +73,8 @@ pub(super) async fn count_hits_rows(bifrost: &Bifrost) -> Result<u64, String> {
         sql: format!("SELECT COUNT(*) FROM {HITS_TABLE}"),
         params: Vec::new(),
         deadline_ms: Some(QUERY_DEADLINE_MS),
+        row_limit: None,
+        profile: false,
     };
 
     let collected = bifrost

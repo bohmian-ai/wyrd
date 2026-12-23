@@ -67,6 +67,11 @@ macro_rules! id_type {
 
 id_type!(CardName, "Human-visible Card name.", validate_token);
 id_type!(CardUid, "Resolved immutable Card UID.", validate_uuid7);
+id_type!(
+    RumApplicationName,
+    "Tenant-unique name of one browser RUM application.",
+    validate_token
+);
 
 impl CardUid {
     /// Build a [`CardUid`] from a UUIDv7 value.
@@ -355,6 +360,33 @@ macro_rules! uuid7_id_type {
 }
 
 uuid7_id_type!(
+    /// Server-minted identity of one uploaded RUM source artifact.
+    ///
+    /// Keys the artifact's `wyrd.rum_source_artifacts` row and its private
+    /// object; replacing the map for the same identity mints a new one.
+    RumSourceArtifactId
+);
+
+uuid7_id_type!(
+    /// Server-minted identity of one immutable tenant policy revision.
+    ///
+    /// The effective revision pins the tenant's complete evaluated policy,
+    /// including protected operator rules, so a change from either source
+    /// mints a new one. Distinct from the document's `schema_version`.
+    TenantPolicyRevisionId
+);
+
+uuid7_id_type!(
+    /// Server-minted identity of one immutable tenant resource-pricing
+    /// revision.
+    ///
+    /// A usage estimate names the one revision pinned for its UTC calendar
+    /// month. Distinct from the document's `schema_version` and from Gateway
+    /// model-price versions.
+    UsagePricingRevisionId
+);
+
+uuid7_id_type!(
     /// Durable identity of one projected verification binding.
     ///
     /// A binding is an inline `verified_by` entry on a Service, one of its
@@ -445,6 +477,12 @@ uuid7_id_type!(
     AccessGroupId
 );
 
+uuid7_id_type!(
+    /// Durable identity of one saved analytics asset: a saved query, chart,
+    /// or dashboard. Revisions share it; a copy gets a new one.
+    AnalyticsAssetId
+);
+
 /// Generate a UUIDv7 string for Wyrd-owned identifiers.
 #[must_use]
 pub fn uuid7() -> String {
@@ -494,6 +532,25 @@ fn validate_positive_decimal(value: &str) -> Result<(), IdError> {
     }
 }
 
+/// Returns true when `value` matches the ASCII identifier grammar
+/// `[a-zA-Z_][a-zA-Z0-9_]*` with no length cap.
+///
+/// Shared by [`validate_identifier`] (which adds the 64-byte identifier
+/// ceiling) and [`crate::card::prompt::is_valid_parameter_name`] (which
+/// permits arbitrary length), keeping `ids` free of any `card::prompt`
+/// dependency.
+#[must_use]
+pub(crate) fn is_ascii_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
 /// Accepts an identifier matching `[a-zA-Z_][a-zA-Z0-9_]{0,63}`.
 ///
 /// # Errors
@@ -501,15 +558,24 @@ fn validate_positive_decimal(value: &str) -> Result<(), IdError> {
 /// Returns [`IdError::InvalidIdentifier`] for an empty, over-long, or
 /// non-identifier value.
 fn validate_identifier(value: &str) -> Result<(), IdError> {
-    if value.len() <= 64 && crate::card::prompt::is_valid_parameter_name(value) {
+    if value.len() <= 64 && is_ascii_identifier(value) {
         Ok(())
     } else {
         Err(IdError::InvalidIdentifier)
     }
 }
 
+/// Minimum character length of a [`TenantSlug`], shared with generated browser validation.
+pub const TENANT_SLUG_MIN_LEN: usize = 1;
+
+/// Maximum character length of a [`TenantSlug`], shared with generated browser validation.
+pub const TENANT_SLUG_MAX_LEN: usize = 63;
+
+/// Anchored regular expression grammar of [`TenantSlug`], shared with generated browser validation.
+pub const TENANT_SLUG_PATTERN: &str = "^[a-z0-9][a-z0-9_-]{0,62}$";
+
 fn validate_tenant_slug(value: &str) -> Result<(), IdError> {
-    if value.is_empty() || value.len() > 63 {
+    if !(TENANT_SLUG_MIN_LEN..=TENANT_SLUG_MAX_LEN).contains(&value.len()) {
         return Err(IdError::InvalidTenantSlug);
     }
     let mut chars = value.chars();
@@ -642,6 +708,40 @@ mod tests {
         }
     }
 
+    /// Tenant slugs accept 1..=63 lowercase ASCII alphanumeric, underscore, or
+    /// hyphen characters starting with an alphanumeric character and match the
+    /// exported declarative constants.
+    ///
+    /// # Panics
+    /// Panics when `TenantSlug` validation diverges from the declarative bounds.
+    #[test]
+    fn tenant_slug_grammar_matches_declarative_constants() {
+        assert_eq!(TENANT_SLUG_MIN_LEN, 1);
+        assert_eq!(TENANT_SLUG_MAX_LEN, 63);
+        assert_eq!(TENANT_SLUG_PATTERN, "^[a-z0-9][a-z0-9_-]{0,62}$");
+        for valid in [
+            "a",
+            "0",
+            "acme",
+            "team_1-a",
+            &"a".repeat(TENANT_SLUG_MAX_LEN),
+        ] {
+            TenantSlug::new(valid).expect(valid);
+        }
+        for invalid in [
+            "",
+            "Acme",
+            "-acme",
+            "_acme",
+            "acme!",
+            "a/b",
+            "a b",
+            &"a".repeat(TENANT_SLUG_MAX_LEN + 1),
+        ] {
+            assert!(TenantSlug::new(invalid).is_err(), "{invalid}");
+        }
+    }
+
     /// Execution identities are server-minted `UUIDv7` values.
     ///
     /// # Panics
@@ -657,5 +757,36 @@ mod tests {
             minted
         );
         assert!(Uuid::nil().to_string().parse::<ExecutionId>().is_err());
+    }
+
+    /// Both `validate_identifier` and `is_valid_parameter_name` reject the same
+    /// invalid characters, while only the ID path enforces the 64-byte cap.
+    ///
+    /// # Panics
+    /// Panics when an invalid identifier is accepted or the 64-byte cap
+    /// diverges from contract.
+    #[test]
+    fn identifier_and_parameter_name_share_grammar_with_id_length_cap() {
+        use crate::card::prompt::is_valid_parameter_name;
+
+        for valid in ["a", "_", "_a1", "Foo_Bar_9", &"a".repeat(64)] {
+            assert!(is_valid_parameter_name(valid), "{valid}");
+            validate_identifier(valid).expect(valid);
+        }
+
+        for invalid in ["", "0abc", "a-b", "a.b", "a b", "é", "a/b"] {
+            assert!(!is_valid_parameter_name(invalid), "{invalid}");
+            assert!(validate_identifier(invalid).is_err(), "{invalid}");
+        }
+
+        let long = "a".repeat(65);
+        assert!(
+            is_valid_parameter_name(&long),
+            "prompt parameter names are not capped at 64 bytes"
+        );
+        assert!(
+            matches!(validate_identifier(&long), Err(IdError::InvalidIdentifier)),
+            "identifiers enforce the 64-byte ceiling"
+        );
     }
 }

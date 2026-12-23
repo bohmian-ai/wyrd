@@ -37,7 +37,9 @@ test("saved login completes the workflow past token expiry", async ({ server }) 
   const worked = await work(client);
   await sleep((ACCESS_TTL_SECONDS + 1) * 1000);
 
-  const lapsed = await fetch(`${server.baseUrl}/v1/cards`, { headers: { authorization: `Bearer ${original}` } });
+  const lapsed = await fetch(`${server.baseUrl}/v1/tenants/${FIXTURE_TENANT}/cards`, {
+    headers: { authorization: `Bearer ${original}` },
+  });
   expect(lapsed.status).toBe(401);
   expect(await invoke(client)).toBe("hi");
   const run = worked.state.run("agent");

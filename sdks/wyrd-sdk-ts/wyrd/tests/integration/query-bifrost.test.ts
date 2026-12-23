@@ -103,6 +103,59 @@ test("stream yields arrow batches and a terminal", async ({ bifrost }) => {
   expect(stream.terminal).toMatchObject({ outcome: "success", row_count: 3, warnings: [] });
 });
 
+/** The recorded profile of `requestId`, once its history write lands. */
+async function reopened(bifrost: Bifrost, requestId: string): Promise<unknown> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    try {
+      return (await bifrost.profile(requestId)).profile;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND" || Date.now() > deadline) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
+}
+
+test("profiled stream reports and reopens its own execution", async ({ server, bifrost }) => {
+  const query = `SELECT value, COUNT(*) AS n FROM ${QUERY_ROWS} WHERE id >= $1 AND value <> $2 GROUP BY value`;
+  const stream = await bifrost.stream(query, [2, "secret_bind_value"], { profile: true });
+  let rows = 0;
+  for await (const batch of stream) {
+    rows += batch.numRows;
+  }
+
+  const profile = stream.terminal?.profile;
+  expect(rows).toBe(2);
+  expect(profile).toMatchObject({
+    request_id: stream.requestId,
+    outcome: "success",
+    coverage: { metrics: "complete" },
+  });
+  const AGGREGATE_OPERATORS = new Set(["AggregateExec", "VortexAggregateExec", "FusedDictGroupExec"]);
+  expect(profile?.nodes.some((node) => AGGREGATE_OPERATORS.has(node.operator))).toBe(true);
+  expect(JSON.stringify(profile)).not.toContain("secret_bind_value");
+  expect(await reopened(bifrost, stream.requestId)).toEqual(profile);
+
+  const plain = await bifrost.stream(`SELECT id FROM ${QUERY_ROWS}`);
+  for await (const _ of plain) {
+    // drain
+  }
+  expect(plain.terminal?.profile ?? null).toBeNull();
+
+  const stranger = await Bifrost.connect({
+    client: WyrdClient.connect({ credential: server.scopedApiKey("profile_stranger", ["bifrost_query:read"]) }),
+  });
+  await expect(stranger.profile(stream.requestId)).rejects.toMatchObject({
+    code: "WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN",
+  });
+  await stranger.shutdown();
+  await expect(bifrost.profile("00000000-0000-7000-8000-000000000000")).rejects.toMatchObject({
+    code: "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND",
+  });
+});
+
 test("explain returns plans and analyze executes the select", async ({ bifrost }) => {
   const select = `SELECT id FROM ${QUERY_ROWS} WHERE id >= $1 ORDER BY id`;
   const plans = async (sql: string): Promise<[unknown, unknown][]> => {
@@ -137,7 +190,7 @@ test("caller without bifrost read is refused", async ({ server }) => {
   });
 
   await expect(denied.sql(`SELECT id FROM ${QUERY_ROWS}`)).rejects.toMatchObject({
-    code: "WYRD_VALA_403_QUERY_FORBIDDEN",
+    code: "WYRD_PERMISSION_403_DENIED_RBAC",
   });
 });
 

@@ -449,6 +449,46 @@ impl VortexTopKScanExec {
         &self.spec.phase1_source
     }
 
+    /// Returns this operator's live [`ExecutionPlanMetricsSet`] so query-level
+    /// scan statistics can observe its emitted `output_rows` after execution.
+    #[inline]
+    #[must_use]
+    pub const fn metrics_set(&self) -> &ExecutionPlanMetricsSet {
+        &self.metrics
+    }
+
+    /// Reports whether this operator selects the specialized single-sort
+    /// deferred-payload Q23 late-materialization branch.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn uses_q23_late_mat(&self) -> bool {
+        resolve_q23_payload_plan(&self.spec).is_some()
+    }
+
+    /// Test-only forwarding constructor exposing [`Self::try_new`] to downstream
+    /// Oracle execution tests without altering production fusion planning.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn try_new_for_test(
+        sort_exprs: LexOrdering,
+        skip: usize,
+        fetch: usize,
+        file_scan_config: FileScanConfig,
+        vortex_source: VortexSource,
+        scan_schema: SchemaRef,
+        output_projection: Option<(SchemaRef, Vec<usize>)>,
+    ) -> Option<Self> {
+        Self::try_new(
+            sort_exprs,
+            skip,
+            fetch,
+            file_scan_config,
+            vortex_source,
+            scan_schema,
+            output_projection,
+        )
+    }
+
     /// Returns the underlying Phase 2 [`VortexSource`] for attempt-context binding.
     #[inline]
     #[must_use]
@@ -1060,7 +1100,7 @@ impl Debug for VortexTopKScanExec {
 }
 
 impl DisplayAs for VortexTopKScanExec {
-    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "VortexTopKScanExec: skip={}, fetch={}, sort=[{}], skip_phase2={}",
@@ -1068,7 +1108,8 @@ impl DisplayAs for VortexTopKScanExec {
             self.spec.fetch,
             self.spec.sort_exprs,
             self.spec.direct_emit_map.is_some()
-        )
+        )?;
+        self.spec.phase1_source.fmt_extra(t, f)
     }
 }
 

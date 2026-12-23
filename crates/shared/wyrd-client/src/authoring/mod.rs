@@ -129,8 +129,8 @@ impl Captures {
 /// Artifacts, and local code files it references.
 ///
 /// It converts from any JSON [`Value`] or string, from the canonical typed
-/// values a field takes, such as a [`skald_prompt::Prompt`] or an
-/// [`wyrd_spec::ExecutionRoute`], and from every authoring value that can
+/// values a field takes, such as a [`skald_prompt::Prompt`], an
+/// [`wyrd_spec::ExecutionRoute`] or a [`wyrd_spec::ToolSource`], and from every authoring value that can
 /// stand at a reference position: a Card, which becomes a sibling reference
 /// declared in the same graph; a [`CardRef`], which stays an external
 /// reference; an [`ArtifactFile`]; and a [`CodeSource`].
@@ -242,8 +242,10 @@ macro_rules! canonical_values {
 canonical_values!(
     skald_spec::Prompt,
     wyrd_spec::ExecutionRoute,
+    wyrd_spec::ToolSource,
     wyrd_spec::AgentRunConfigSpec,
     wyrd_spec::verification::ComparisonOperator,
+    wyrd_spec::card::verifier::VerdictTransform,
 );
 
 impl From<skald_prompt::Prompt> for FieldValue {
@@ -737,9 +739,6 @@ struct Card {
     /// The local file or directory an Artifact publishes from first, if
     /// any; only an Artifact sets one.
     source: Option<PathBuf>,
-    /// Whether that local source's supported documents are extracted
-    /// beside their originals.
-    extract: bool,
 }
 
 impl Card {
@@ -762,7 +761,6 @@ impl Card {
             metadata: Body::default(),
             spec,
             source: None,
-            extract: false,
         }
     }
 
@@ -901,7 +899,6 @@ impl Card {
             metadata: card.metadata,
             spec,
             source: source.to_path_buf(),
-            extract: self.extract,
         })
     }
 }
@@ -1034,6 +1031,12 @@ pub struct CardDefinition(
 );
 
 impl CardDefinition {
+    /// The kind of this Card.
+    #[must_use]
+    pub fn kind(&self) -> &CardKind {
+        &self.0.kind
+    }
+
     /// The exact reference this Card registers as, when its version is set;
     /// without one, the server selects the version at declaration.
     #[must_use]
@@ -1203,8 +1206,6 @@ pub struct LocalArtifact {
     pub spec: ArtifactSpec,
     /// The regular file or directory to publish.
     pub source: PathBuf,
-    /// Whether supported documents are extracted beside their originals.
-    pub extract: bool,
 }
 
 /// The distinct Cards, local Artifacts included, reachable from one root,
@@ -1317,7 +1318,7 @@ impl<'a> Graph<'a> {
 /// A definition that does not decode compares as authored; its snapshot
 /// refuses later.
 fn same_content(left: &Card, right: &Card) -> bool {
-    if (&left.source, left.extract) != (&right.source, right.extract) {
+    if left.source != right.source {
         return false;
     }
     if left == right {

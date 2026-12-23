@@ -908,11 +908,18 @@ class Bifrost(_BifrostBase):
         self._native.shutdown()
 
     @overload
-    def sql(self, query: str, params: Sequence[QueryParam] | None = None) -> QueryResult: ...
+    def sql(
+        self, query: str, params: Sequence[QueryParam] | None = None, *, profile: bool = False
+    ) -> QueryResult: ...
 
     @overload
     def sql(
-        self, query: str, params: Sequence[QueryParam] | None = None, *, model: type[_Row]
+        self,
+        query: str,
+        params: Sequence[QueryParam] | None = None,
+        *,
+        model: type[_Row],
+        profile: bool = False,
     ) -> list[_Row]: ...
 
     def sql(
@@ -921,6 +928,7 @@ class Bifrost(_BifrostBase):
         params: Sequence[QueryParam] | None = None,
         *,
         model: type[_Row] | None = None,
+        profile: bool = False,
     ) -> QueryResult | list[_Row]:
         """Run one SQL SELECT over any authorized table and collect every batch.
 
@@ -931,10 +939,15 @@ class Bifrost(_BifrostBase):
         the server and describes the columns the query selects, not how a
         table is stored.
 
+        Passing ``profile=True`` returns the executed profile of this one
+        run on ``result.terminal.profile`` and records it in query history
+        for ``profile()``; the query still runs once.
+
         Args:
             query: one SELECT statement.
             params: typed values for the ``$1..$n`` placeholders.
             model: a row model that validates each row.
+            profile: request the run's executed profile.
 
         Returns:
             A ``QueryResult``, or a list of ``model`` instances.
@@ -947,7 +960,7 @@ class Bifrost(_BifrostBase):
                 partially converted is returned.
         """
 
-        result = QueryResult(self._native.sql(query, params))
+        result = QueryResult(self._native.sql(query, params, profile))
         return result if model is None else _validated_rows(result, model)
 
     def stream(
@@ -1003,6 +1016,27 @@ class Bifrost(_BifrostBase):
         """
 
         return cast("RunningQuery", self._native.status(request_id))
+
+    def profile(self, request_id: str) -> QueryProfileHistoryEntry:
+        """Reopen one profiled query's executed profile from query history.
+
+        The query is never run again. Only its creator or a holder of
+        ``audit:read`` may reopen it, and only while still holding read access
+        to everything the query read.
+
+        Args:
+            request_id: the ``request_id`` of a query run with ``profile=True``.
+
+        Returns:
+            The retained profile and when it was recorded.
+
+        Raises:
+            WyrdError: ``WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND`` when no
+                profile is retained, ``WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN``
+                when the caller may not reopen it, or a transport failure.
+        """
+
+        return cast("QueryProfileHistoryEntry", self._native.profile(request_id))
 
     def cancel(self, request_id: str) -> CancelRunningQueryResult:
         """Request server-side cancellation without closing a local stream.
@@ -1253,11 +1287,18 @@ class AsyncBifrost(_BifrostBase):
         await asyncio.to_thread(self._native.shutdown)
 
     @overload
-    async def sql(self, query: str, params: Sequence[QueryParam] | None = None) -> QueryResult: ...
+    async def sql(
+        self, query: str, params: Sequence[QueryParam] | None = None, *, profile: bool = False
+    ) -> QueryResult: ...
 
     @overload
     async def sql(
-        self, query: str, params: Sequence[QueryParam] | None = None, *, model: type[_Row]
+        self,
+        query: str,
+        params: Sequence[QueryParam] | None = None,
+        *,
+        model: type[_Row],
+        profile: bool = False,
     ) -> list[_Row]: ...
 
     async def sql(
@@ -1266,6 +1307,7 @@ class AsyncBifrost(_BifrostBase):
         params: Sequence[QueryParam] | None = None,
         *,
         model: type[_Row] | None = None,
+        profile: bool = False,
     ) -> QueryResult | list[_Row]:
         """Run one SQL SELECT over any authorized table and collect every batch.
 
@@ -1276,6 +1318,7 @@ class AsyncBifrost(_BifrostBase):
             query: one SELECT statement.
             params: typed values for the ``$1..$n`` placeholders.
             model: a row model that validates each row.
+            profile: request the run's executed profile.
 
         Returns:
             A ``QueryResult``, or a list of ``model`` instances.
@@ -1286,7 +1329,7 @@ class AsyncBifrost(_BifrostBase):
                 partially converted is returned.
         """
 
-        result = QueryResult(await asyncio.to_thread(self._native.sql, query, params))
+        result = QueryResult(await asyncio.to_thread(self._native.sql, query, params, profile))
         return result if model is None else _validated_rows(result, model)
 
     async def stream(
@@ -1344,6 +1387,23 @@ class AsyncBifrost(_BifrostBase):
         """
 
         return cast("RunningQuery", await asyncio.to_thread(self._native.status, request_id))
+
+    async def profile(self, request_id: str) -> QueryProfileHistoryEntry:
+        """Reopen one profiled query's executed profile from query history.
+
+        Args:
+            request_id: the ``request_id`` of a query run with ``profile=True``.
+
+        Returns:
+            The retained profile and when it was recorded.
+
+        Raises:
+            WyrdError: As for ``Bifrost.profile()``.
+        """
+
+        return cast(
+            "QueryProfileHistoryEntry", await asyncio.to_thread(self._native.profile, request_id)
+        )
 
     async def cancel(self, request_id: str) -> CancelRunningQueryResult:
         """Request server-side cancellation without closing a local stream.
@@ -1584,13 +1644,15 @@ class TableDescription(_TableDescriptionOptional):
     ``table_version`` is the exact version the schema and layout describe;
     a writer sends it with every batch, and a batch naming any other version
     is refused. ``user_fields`` are the declared columns,
-    ``correlation_fields`` the write-time ``subject_card_uid``/``run_id`` inputs.
+    ``correlation_fields`` the write-time ``subject_card_uid``/``run_id`` inputs,
+    ``envelope_fields`` every managed column the server appends, in stored order.
     """
 
     entry: TableEntry
     table_version: int
     user_fields: list[FieldSpec]
     correlation_fields: list[FieldSpec]
+    envelope_fields: list[FieldSpec]
     physical_layout: PhysicalLayout
 
 
@@ -1611,6 +1673,13 @@ class RunningQuery(TypedDict):
     state: str
     progress: RunningQueryProgress
     cancellation_requested: bool
+
+
+class QueryProfileHistoryEntry(TypedDict):
+    """One retained executed profile reopened from query history."""
+
+    recorded_at: str
+    profile: dict[str, Any]
 
 
 class CancelRunningQueryResult(TypedDict):

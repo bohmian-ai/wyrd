@@ -206,9 +206,43 @@ impl ScribeRejectionCeiling {
 pub(crate) struct RetainedArrowCharge {
     /// Root-backed bytes of the retired generation, set once at retirement.
     retired: std::sync::OnceLock<crate::resources::ScribeMemoryLease>,
+    /// Ensures persistence-lane ingress-budget reconciliation runs at most once
+    /// for this frozen generation across persistence retries.
+    ingress_reconciled: std::sync::atomic::AtomicBool,
+    /// Immutable per-batch append-time O(columns) ingress byte estimates sealed
+    /// once during [`crate::scribe::memtable::MemtableBucket::freeze`] and
+    /// shared lock-free across persistence retries without cloning.
+    estimated_ingress_by_batch: std::sync::OnceLock<Box<[u64]>>,
 }
 
 impl RetainedArrowCharge {
+    /// Seals the generation's ordered append-time O(columns) ingress byte
+    /// estimates once at memtable freeze so persistence reconciliation reads
+    /// them lock-free without cloning or acquiring any append-path lock.
+    pub(crate) fn freeze_estimated_ingress_by_batch(&self, estimates: Box<[u64]>) {
+        let _ = self.estimated_ingress_by_batch.set(estimates);
+    }
+
+    /// Returns the immutable slice of append-time O(columns) ingress byte
+    /// estimates sealed at freeze, or `None` for generations not built via
+    /// live memtable appends.
+    #[must_use]
+    pub(crate) fn estimated_ingress_by_batch(&self) -> Option<&[u64]> {
+        self.estimated_ingress_by_batch.get().map(Box::as_ref)
+    }
+
+    /// Claims the one-shot ingress-budget reconciliation slot for this frozen
+    /// generation.
+    ///
+    /// Returns `true` on the first persistence attempt and `false` on every
+    /// subsequent retry of the same frozen generation so signed budget deltas
+    /// are never applied more than once.
+    pub(crate) fn claim_ingress_reconciliation(&self) -> bool {
+        !self
+            .ingress_reconciled
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
     /// Moves the retiring generation's detached `lease` into this owner.
     ///
     /// # Errors

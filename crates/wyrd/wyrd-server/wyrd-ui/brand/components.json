@@ -1,5 +1,5 @@
 {
-  "$comment": "Machine-readable contracts for Wyrd's Evidence Thread components. `components` lists exactly what is built (every export of packages/ui/src/lib/index.ts plus the host chrome) and approved-but-unbuilt chrome (`status: \"spec\"`). `catalog: true` marks a component a view document may place by name and must equal packages/ui/src/lib/catalog.json; `catalog: false` marks components only trusted code composes, including chrome that resolves tenant identity, session state and navigation, which an authored view must never place, replace or impersonate. `consumers` lists where a component is used. `styles` holds shared visual rules that are not components of their own, with the components that implement them. The rendered reference is ./renders/styleguide.html; gen-theme.test.mjs pins the catalog and export sets.",
+  "$comment": "Machine-readable contracts for Wyrd console's internal SPA components and shared visual styles. Components live under spa/components/ and routes under spa/routes/; brand/palette.json and brand/gen-theme.mjs own every semantic token. The rendered reference is ./renders/styleguide.html.",
   "altitudes": {
     "quiet": "workbench default — 1px --border rule, 2px radius, no elevation",
     "raised": "the page's single attention surface — 1px --text rule, no elevation",
@@ -10,6 +10,7 @@
     "declare": [
       "--declare",
       "--declare-soft",
+      "--declare-fill",
       "--declare-ink"
     ],
     "observe": [
@@ -20,23 +21,47 @@
       "--evidence",
       "--evidence-ink"
     ],
-    "rule": "Indigo (--declare) is Declaration, links, selection, focus, and the primary action. Green (--observe) is observed fact. Lime (--evidence) is reserved for retained Evidence, the Wyrd mark spine, and evidence-capture feedback — never a secondary action, hover, or wash. Lime is a fill carrying --evidence-ink, never text on a light surface.",
+    "rule": "Use --declare for plum links and focus, --declare-soft for selection, and --declare-fill with --declare-ink for primary actions. Use --observe for observed facts and --evidence for the mark spine and retained evidence.",
     "redundancy": "Status carries a glyph, thresholds carry a tick, chart series carry a dash and a marker. Colour is never the sole carrier of a meaning."
   },
   "components": {
-    "Chart": {
+    "WorkspaceShell": {
       "status": "built",
-      "catalog": true,
       "altitude": "quiet",
+      "owner": "spa/components/WorkspaceShell.tsx",
       "consumers": [
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
-        "view documents (WyrdView)"
+        "spa/routes/tenant/TenantLayout.tsx"
       ],
       "tokens": [
+        "--bg",
         "--border",
         "--border-soft",
         "--declare",
         "--declare-soft",
+        "--muted",
+        "--nav-surface",
+        "--r",
+        "--surface",
+        "--surface-hover",
+        "--text"
+      ],
+      "rules": [
+        "Persistent left rail (56px) and collapsible, resizable sidebar (208px default), 48px header, and 24px status line.",
+        "Active navigation item carries both --declare-soft tint and a positional --declare inset marker.",
+        "Theme toggle, workspace switching, Account link, and Sign out remain accessible from the shell without leaving the tenant origin."
+      ]
+    },
+    "PreloadErrorBanner": {
+      "status": "built",
+      "altitude": "quiet",
+      "owner": "spa/components/PreloadErrorBanner.tsx",
+      "consumers": [
+        "spa/routes/tenant/AccountPage.tsx"
+      ],
+      "tokens": [
+        "--border",
+        "--danger",
+        "--danger-soft",
         "--font-mono",
         "--font-sans",
         "--muted",
@@ -45,79 +70,25 @@
         "--text",
         "--warn"
       ],
-      "props": {
-        "input": "ChartInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void",
-        "identity?": "readonly string[]",
-        "summary?": "Loaded<QueryResult>",
-        "shown?": "ReadonlySet<string>",
-        "onseries?": "(shown: ReadonlySet<string>) => void",
-        "compact?": "boolean",
-        "headline?": "{ value: string; detail?: string; tone?: string }",
-        "note?": "string",
-        "bars?": "boolean",
-        "colors?": "Readonly<Record<string, string>>",
-        "heading?": "Snippet"
-      },
       "rules": [
-        "One chart over read-only SQL: timeseries, bar, stat or table.",
-        "A non-populated state renders EmptyState in place of the plot and never a value; a degraded terminal draws the plot with its partial notice.",
-        "The footer names the exact SQL and offers Open in Query with the executed binds.",
-        "A timeseries lists its series with their latest, largest and mean plotted values; unticking a series hides its line, and the series keeps its style while hidden.",
-        "A host may key the series by typed `identity` columns instead: every recorded point stays on its own series, nothing is summed or folded, and the series table shows the exact `summary` rows under the same identity.",
-        "Past twenty series only the first twenty start shown, and the table says so.",
-        "A host that passes `shown` owns which series are drawn and hears each change through `onseries`.",
-        "A `headline` sets its value beside the title with a muted detail, and a `note` reads under the plot.",
-        "`compact` draws a headline overview tile without the table and footer: a 56px plot with no axis text, its time labels beneath, and a key when the host names several `colors`; `bars` stacks a timeseries' series as bars, coloured by `colors` when the host names a colour per caption.",
-        "Series take the palette's series order by position unless the host names a colour, and every fill is drawn at full strength.",
-        "A host `heading` replaces the chart's own header and splits it into two cards: the plot under that heading, then the selectable series summary with Show all and Open in Query in place of the SQL footer.",
-        "A keyed series' caption stays one line; opening it lists every recorded identity cell, and an equal-instant sample keeps its own marker and tooltip value.",
-        "A keyed result's `text` column, when present, is the tooltip's spelling of each value, so a host-qualified value such as a lower bound reads `≥`."
+        "Renders the single problem model from spa/lib/problems.ts: server problem codes verbatim, distinct from local network/malformed states.",
+        "Never renders synthetic WYRD_* codes for local transport failures."
       ]
     },
-    "CardHeader": {
+    "OnboardingSurface": {
       "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
+      "altitude": "raised",
+      "owner": "spa/components/onboarding.tsx",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--border",
-        "--declare",
-        "--declare-soft",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--r",
-        "--selected-border",
-        "--surface-2",
-        "--surface-hover",
-        "--text",
-        "--warn"
-      ],
-      "props": {
-        "input": "CardHeaderInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void",
-        "primary?": "Snippet"
-      },
-      "rules": [
-        "One exact Card version: name, kind, version select, lifecycle status, copyable identity, host tabs and Open in Observe.",
-        "The version listing has its own state, so a failed listing never hides the Card itself."
-      ]
-    },
-    "CardInventory": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/+page.svelte",
-        "view documents (WyrdView)"
+        "spa/routes/entry/HomeEntry.tsx",
+        "spa/routes/entry/SignupPage.tsx",
+        "spa/routes/entry/SignupVerifyPage.tsx",
+        "spa/routes/entry/SignupWorkspacePage.tsx",
+        "spa/routes/entry/WorkspacesPage.tsx",
+        "spa/routes/entry/WorkspacesVerifyPage.tsx",
+        "spa/routes/tenant/InvitationPage.tsx",
+        "spa/routes/tenant/LoginPage.tsx",
+        "spa/routes/tenant/ResetPage.tsx"
       ],
       "tokens": [
         "--bg",
@@ -125,1091 +96,136 @@
         "--border-soft",
         "--danger",
         "--declare",
-        "--declare-soft",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--ok",
-        "--r",
-        "--selected-border",
-        "--surface",
-        "--surface-2",
-        "--surface-hover",
-        "--text",
-        "--weight-strong"
-      ],
-      "props": {
-        "input": "CardInventoryInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "Every registered Card version, one row each in registration order, with the filters cards.list takes.",
-        "Filters and paging are host actions, so the host owns the applied state (its URL) and a reload or Back restores it.",
-        "A whole row opens its exact version."
-      ]
-    },
-    "CardFacts": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--declare",
-        "--font-mono",
-        "--muted"
-      ],
-      "props": {
-        "input": "CardFactsInput (schemas.ts)",
-        "result": "loader result"
-      },
-      "rules": [
-        "An exact Card's server-managed facts, or, with `yaml`, the whole Card as the server returned it.",
-        "Nothing here is editable."
-      ]
-    },
-    "RelationshipList": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--border-soft",
-        "--declare",
-        "--declare-soft",
-        "--font-mono",
-        "--muted",
-        "--r",
-        "--selected-border",
-        "--surface-2",
-        "--text"
-      ],
-      "props": {
-        "input": "RelationshipListInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "An exact Card's server-derived relationships: the Cards it references, then the Cards that reference it, each an exact version the host can open."
-      ]
-    },
-    "ArtifactTable": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [],
-      "props": {
-        "input": "ArtifactTableInput (schemas.ts)",
-        "result": "loader result"
-      },
-      "rules": [
-        "The files registration recorded for one exact Card version, as stored: relative path, size, SHA-256 digest and content type."
-      ]
-    },
-    "PromptMessages": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--border",
-        "--declare",
-        "--declare-soft",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--r",
-        "--surface-2",
-        "--text"
-      ],
-      "props": {
-        "input": "PromptMessagesInput (schemas.ts)",
-        "result": "loader result"
-      },
-      "rules": [
-        "An exact Prompt as authored, which is exactly what the provider receives: provider, model and response format, then portable system text and numbered turns, or the native format's body unchanged, extension fields included."
-      ]
-    },
-    "PromptVariables": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [],
-      "props": {
-        "input": "PromptVariablesInput (schemas.ts)",
-        "result": "loader result"
-      },
-      "rules": [
-        "The variables the server's Prompt compiler derived from an exact Prompt."
-      ]
-    },
-    "UsedBy": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [],
-      "props": {
-        "input": "UsedByInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "The Agents whose spec references an exact Prompt, each with its execution route and the Services that reference it.",
-        "A refused Agent read keeps its row."
-      ]
-    },
-    "VersionDiff": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--border",
-        "--declare",
-        "--font-mono",
-        "--muted",
-        "--r",
-        "--surface-2",
-        "--text"
-      ],
-      "props": {
-        "input": "VersionDiffInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "The authored differences between two registered versions of one Prompt, from the other version to the selected one.",
-        "Choosing the other version is a host action."
-      ]
-    },
-    "VerifierDefinition": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--font-sans",
-        "--muted",
-        "--text"
-      ],
-      "props": {
-        "input": "VerifierInput (schemas.ts)",
-        "result": "loader result"
-      },
-      "rules": [
-        "An exact Verifier as declared: its description, its graph, and the authored declaration of the selected node.",
-        "Definition only: no execution state, and nothing edits the Verifier.",
-        "States: populated, denied, error, loading."
-      ]
-    },
-    "RunsOn": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--border-soft",
-        "--declare-soft",
-        "--font-mono",
-        "--r",
-        "--selected-border"
-      ],
-      "props": {
-        "input": "VerifierInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "The Services and Agents whose bindings pin an exact Verifier version, each binding's subject and when it runs.",
-        "A refused owner read keeps its row.",
-        "States: populated, empty, denied, error, loading. An owner opens through card.open; without a host handler the row is not a control."
-      ]
-    },
-    "RepositoryIndex": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/repositories/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--bg",
-        "--border",
-        "--border-soft",
-        "--danger",
-        "--declare",
+        "--declare-fill",
         "--declare-ink",
         "--declare-soft",
-        "--evidence",
-        "--evidence-ink",
         "--font-mono",
         "--font-sans",
+        "--font-wordmark",
         "--muted",
         "--ok",
         "--r",
-        "--selected-border",
         "--surface",
-        "--surface-hover",
         "--text",
-        "--warn",
-        "--weight-strong"
+        "--warn"
       ],
-      "props": {
-        "input": "RepositoryIndexInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
       "rules": [
-        "One row per Repository Card family or reachable GitHub repository without a Card. Registration, GitHub access and automatic verification are separate columns, each a glyph and a word.",
-        "Access comes from the Card's server-derived status; the connection only explains its absence. A refused connection keeps the Cards; a refused Card keeps its row.",
-        "States: populated, denied, error, loading. Search and Show emit repository.filter; rows open through card.open or repository.declare; the connection through connection.open."
+        "Entry and tenant sign-in surfaces keep one focused card on --bg with the Wyrd wordmark and generated mark geometry.",
+        "Provider sign-in buttons, passkey flows, password recovery, and workspace discovery read only server-returned metadata."
       ]
     },
-    "RepositoryPolicy": {
+    "SettingsControls": {
       "status": "built",
-      "catalog": true,
       "altitude": "quiet",
+      "owner": "spa/components/settings/controls.tsx",
       "consumers": [
-        "src/routes/t/[tenantKey]/repositories/[name]/+page.svelte",
-        "view documents (WyrdView)"
+        "spa/routes/tenant/AccountPage.tsx",
+        "spa/components/settings/RecoveryEmail.tsx"
       ],
       "tokens": [
-        "--bg",
         "--border",
         "--border-soft",
         "--danger",
         "--declare",
+        "--declare-fill",
         "--declare-ink",
-        "--declare-soft",
-        "--evidence",
-        "--evidence-ink",
         "--font-mono",
         "--font-sans",
         "--muted",
         "--ok",
         "--r",
-        "--selected-border",
         "--surface",
         "--surface-hover",
         "--text",
-        "--warn",
-        "--weight-strong"
+        "--warn"
       ],
-      "props": {
-        "input": "RepositoryPolicyInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
       "rules": [
-        "One exact Repository Card version: the viewed version is shown apart from the selected policy, and viewing never selects.",
-        "Bindings name the exact Verifier version and when it starts. The declaration is read-only; the wyrd.toml tab is a labelled projection of the Card.",
-        "No edit, activate, pause or rollback control. States: populated, denied, error, loading. Emits card.version, card.open, repository.declaration, connection.open."
+        "Shared settings sections, definition lists, and dialogs for account security, recovery email, sessions, and personal credentials.",
+        "Destructive actions confirm explicitly and disable repeat submission while pending."
       ]
     },
-    "RepositoryDeclare": {
+    "RecoveryEmail": {
       "status": "built",
-      "catalog": true,
       "altitude": "quiet",
+      "owner": "spa/components/settings/RecoveryEmail.tsx",
       "consumers": [
-        "src/routes/t/[tenantKey]/repositories/github/[repositoryId]/+page.svelte",
-        "view documents (WyrdView)"
+        "spa/routes/tenant/AccountPage.tsx"
       ],
       "tokens": [
-        "--bg",
         "--border",
-        "--border-soft",
         "--danger",
         "--declare",
+        "--declare-fill",
         "--declare-ink",
-        "--declare-soft",
-        "--evidence",
-        "--evidence-ink",
         "--font-mono",
         "--font-sans",
         "--muted",
         "--ok",
         "--r",
-        "--selected-border",
         "--surface",
-        "--surface-hover",
         "--text",
-        "--warn",
-        "--weight-strong"
+        "--warn"
       ],
-      "props": {
-        "input": "RepositoryDeclareInput (schemas.ts)",
-        "result": "loader result"
-      },
       "rules": [
-        "One reachable GitHub repository with no Repository Card: its three facts, then the wyrd.toml and command that declare it. Nothing here registers anything.",
-        "An id the connection does not reach, or one a Card already names, is not found and names no repository.",
-        "States: populated, denied, error, loading. Emits connection.open."
+        "Displays verified/pending recovery email state from the viewer profile and submits changes through spa/lib/http.ts."
       ]
     },
-    "GithubIntegration": {
+    "CorePrimitives": {
       "status": "built",
-      "catalog": true,
       "altitude": "quiet",
+      "owner": "spa/components/ui/core.tsx",
       "consumers": [
-        "src/routes/t/[tenantKey]/settings/integrations/github/+page.svelte",
-        "view documents (WyrdView)"
+        "spa/components/WorkspaceShell.tsx",
+        "spa/components/PreloadErrorBanner.tsx",
+        "spa/components/onboarding.tsx",
+        "spa/components/settings/controls.tsx",
+        "spa/components/settings/RecoveryEmail.tsx",
+        "spa/routes/tenant/AccountPage.tsx",
+        "spa/routes/tenant/ContactVerifyPage.tsx",
+        "spa/routes/tenant/PlaceholderPage.tsx",
+        "spa/routes/tenant/TenantHomePage.tsx"
       ],
       "tokens": [
         "--bg",
         "--border",
         "--border-soft",
-        "--danger",
-        "--declare",
-        "--declare-ink",
-        "--declare-soft",
-        "--evidence",
-        "--evidence-ink",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--ok",
-        "--r",
-        "--selected-border",
-        "--surface",
-        "--surface-hover",
-        "--text",
-        "--warn",
-        "--weight-strong"
-      ],
-      "props": {
-        "input": "GithubIntegrationInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "The tenant's one GitHub App connection from the redacted view: state, installation, App and host, and the repositories it reaches beside their Repository Cards.",
-        "Connect and disconnect are host intents; a pending one takes no second press. Disconnect asks first in a native dialog. Managing access is a link to GitHub.",
-        "States: populated, denied, error, loading. A refused or unconfigured connection shows its problem and no action."
-      ]
-    },
-    "VerificationExecution": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/verify/executions/[executionId]/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--border",
-        "--border-soft",
-        "--danger",
-        "--declare",
-        "--declare-soft",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--r",
-        "--surface",
-        "--surface-hover",
-        "--text",
-        "--warn"
-      ],
-      "props": {
-        "input": "ExecutionInput (schemas.ts)",
-        "result": "loader result (ExecutionData, execution.ts)",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "One exact execution: lifecycle status and verdict as separate pills, the graph of the Verifier it ran marked with recorded state, and an inspector for the selected input, step, requirement, session slot or retained output.",
-        "Status, definition, recorded progress, retained outputs, completed details and the selected output are separate parts: a refused or not-yet-visible part says so in place and never hides a readable one.",
-        "Recorded values only: no outcome, threshold, score or state is recomputed, and a missing judgment reads as not judged, never as passed or running. A drift judgment's baseline and condition are the exact Verifier's declaration, never a current Card status.",
-        "A step lists every recorded invocation by item, iteration and one-based attempt; an output belongs to the invocation that produced it and is never a step's primary result.",
-        "Previews are inert: JSON and the text of one retained file within the preview bound are shown as escaped, bounded text (Markdown as its source), a directory is its manifest, a larger or non-text file says so, and file bytes otherwise leave only through the host's publication.download.",
-        "Completed details load only when asked for; Cancel is offered until the execution settles and runs as the host's execution.cancel.",
-        "States: populated, denied, error, loading. Selection, paging, opening a member or the Verifier Card, and cancelling are host actions."
-      ]
-    },
-    "VerifierGraph": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "packages/ui/src/lib/components/VerifierDefinition.svelte",
-        "packages/ui/src/lib/components/VerificationExecution.svelte"
-      ],
-      "tokens": [
-        "--bg",
-        "--border",
-        "--border-soft",
-        "--danger",
-        "--declare",
-        "--declare-soft",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--ok",
-        "--r",
-        "--selected-border",
-        "--surface",
-        "--surface-hover",
-        "--text",
-        "--warn"
-      ],
-      "props": {
-        "graph": "DefinitionGraph (verifier.ts)",
-        "selected?": "string, bindable: the selected node key",
-        "states?": "Record<node key, NodeState> (execution.ts): recorded state of an execution"
-      },
-      "rules": [
-        "A read-only Svelte Flow drawing of declared inputs, steps, attached and whole-Verifier requirements under stage headings, with labelled dependency arrows.",
-        "Nothing drags, connects or deletes. Without states no execution colour or state is drawn; with them each node shows its recorded state as a glyph and word, and a discarded or unrun node recedes behind a dashed rule.",
-        "Laid out once from topology: selection, focus, zoom and recorded state never move or resize a node.",
-        "Selection and focus use --declare; arrow keys move between nodes."
-      ]
-    },
-    "Panel": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "packages/ui/src/lib/components/ArtifactTable.svelte",
-        "packages/ui/src/lib/components/CardFacts.svelte",
-        "packages/ui/src/lib/components/PromptMessages.svelte",
-        "packages/ui/src/lib/components/PromptVariables.svelte",
-        "packages/ui/src/lib/components/RelationshipList.svelte",
-        "packages/ui/src/lib/components/RunsOn.svelte",
-        "packages/ui/src/lib/components/UsedBy.svelte",
-        "packages/ui/src/lib/components/VerifierDefinition.svelte",
-        "packages/ui/src/lib/components/VerifierGraph.svelte",
-        "packages/ui/src/lib/components/VersionDiff.svelte"
-      ],
-      "tokens": [
-        "--border",
-        "--border-soft",
-        "--declare",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--r",
-        "--surface",
-        "--surface-2",
-        "--text"
-      ],
-      "props": {
-        "title": "string",
-        "note?": "string",
-        "tools?": "Snippet",
-        "children": "Snippet"
-      },
-      "rules": [
-        "One ruled panel: an uppercase title, an optional muted note saying where its facts come from, optional head controls, then the body.",
-        "Tables, code blocks and row buttons inside a panel share these rules."
-      ]
-    },
-    "StatStrip": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--border",
-        "--border-soft",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--r",
-        "--surface",
-        "--text"
-      ],
-      "props": {
-        "input": "StatStripInput (schemas.ts)",
-        "result": "loader result"
-      },
-      "rules": [
-        "A row of totals over the range, each with its per-bucket trend.",
-        "A stat with nothing recorded reads \"—\", never 0; cost shows one amount per recorded currency and never adds currencies together."
-      ]
-    },
-    "FacetRail": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--danger",
-        "--declare",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--r",
-        "--surface-hover",
-        "--text",
-        "--warn"
-      ],
-      "props": {
-        "input": "FacetRailInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "Value counts of each facet column under the list's own WHERE and range.",
-        "Choosing a value asks the host to filter by it; a null value reads \"not set\" and filters by IS NULL.",
-        "Values already in the WHERE render pressed.",
-        "A facet shows its first values and expands to every value read; when the read found more than it returns, the count of hidden values says so with \"+\".",
-        "A severity text value reads in the colour of the highest severity number recorded with it."
-      ]
-    },
-    "RecordTable": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
-        "src/routes/t/[tenantKey]/query/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--border",
-        "--border-soft",
-        "--danger",
-        "--declare",
-        "--declare-soft",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--observe",
-        "--r",
-        "--series-3",
-        "--surface",
-        "--surface-hover",
-        "--text",
-        "--warn"
-      ],
-      "props": {
-        "input": "RecordTableInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void",
-        "paused?": "boolean",
-        "oncolumns?": "(columns: readonly string[]) => void",
-        "controls?": "HTMLElement",
-        "tools?": "Snippet"
-      },
-      "rules": [
-        "Signal rows as typed cells: one row per root span for traces, one per span, log record or metric point otherwise, or the rows of authored SQL.",
-        "Trace rows carry span and error counts read for the visible traces only.",
-        "Only a signal list reads canonical columns: its headings are words and its durations, statuses, instants and services are typed cells.",
-        "Authored SQL keeps its returned headings and values as text, whatever its aliases are called.",
-        "A live list holds what is on screen, rows and counts together, while the reader hovers, focuses or scrolls it, after it opens a record until the reader resumes, or while the host pauses it; it offers \"↑ N new\" instead of moving rows under the pointer.",
-        "The footer states the returned extent and never a total it did not read.",
-        "A trace, span or log list sorts on the server: a sortable heading asks the host to read it again in that column's order, and Newer and Older ask for the page before the first row or after the last.",
-        "Authored SQL is refused rather than truncated, so its rows are complete and sort in the page.",
-        "Columns hides read columns; a host that passes `oncolumns` instead offers every column the signal may show and reads the reader's choice again.",
-        "CSV saves the rows and columns on screen.",
-        "A host that passes `controls` places Wrap, Columns and CSV in that element, such as its list bar, instead of above the table; a host `tools` snippet renders before them.",
-        "Span rows show their shortened trace and parent span ids before Duration, and trace rows their counts before Status; a log record's severity reads in its level's colour, decided by the recorded severity number."
-      ]
-    },
-    "TraceWaterfall": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/observe/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--border",
-        "--border-soft",
-        "--danger",
-        "--declare",
-        "--declare-soft",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--r",
-        "--surface",
-        "--surface-2",
-        "--surface-hover",
-        "--text"
-      ],
-      "props": {
-        "input": "TraceWaterfallInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "Every retained span of one trace as a tree against the trace's timeline.",
-        "Levels below the second start collapsed, except the path to the selected span; a collapsed span shows how many children it holds.",
-        "\"Expand all\" opens every level and \"Errors only\" keeps error spans and their ancestors.",
-        "An axis marks round offsets from the trace start up to its end.",
-        "Names come from data and never colour a span: each recorded service takes the series palette's colour by first appearance, named in the Services key, and an error span takes the failure colour beside its ✕ by recorded status alone."
-      ]
-    },
-    "RecordDetail": {
-      "status": "built",
-      "catalog": true,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/observe/+page.svelte",
-        "view documents (WyrdView)"
-      ],
-      "tokens": [
-        "--bg",
-        "--border",
-        "--code-bg",
-        "--code-text",
         "--danger",
         "--danger-soft",
         "--declare",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--r",
-        "--text",
-        "--warn"
-      ],
-      "props": {
-        "input": "RecordDetailInput (schemas.ts)",
-        "result": "loader result",
-        "actions?": "per-action state",
-        "onaction?": "(intent) => void"
-      },
-      "rules": [
-        "One stored span or log record, whole.",
-        "A span reads as GenAI messages beside its other attributes, with Attributes, Events, Exception and Raw tabs counted from what was recorded; a log record reads as its body and attributes.",
-        "A recorded exception heads either.",
-        "Message roles and parts come from the recorded message attributes; a value that is not the GenAI message shape shows as recorded.",
-        "A section with nothing recorded names the attribute or column that would fill it; nothing is inferred."
-      ]
-    },
-    "EmptyState": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "packages/ui/src/lib/WyrdView.svelte",
-        "packages/ui/src/lib/components/ArtifactTable.svelte",
-        "packages/ui/src/lib/components/CardFacts.svelte",
-        "packages/ui/src/lib/components/CardHeader.svelte",
-        "packages/ui/src/lib/components/Chart.svelte",
-        "packages/ui/src/lib/components/FacetRail.svelte",
-        "packages/ui/src/lib/components/PromptMessages.svelte",
-        "packages/ui/src/lib/components/PromptVariables.svelte",
-        "packages/ui/src/lib/components/RecordDetail.svelte",
-        "packages/ui/src/lib/components/RecordTable.svelte",
-        "packages/ui/src/lib/components/RelationshipList.svelte",
-        "packages/ui/src/lib/components/StatStrip.svelte",
-        "packages/ui/src/lib/components/TraceWaterfall.svelte",
-        "packages/ui/src/lib/components/UsedBy.svelte",
-        "packages/ui/src/lib/components/VersionDiff.svelte",
-        "src/routes/t/[tenantKey]/cards/+page.svelte",
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
-        "src/routes/t/[tenantKey]/observe/+page.svelte",
-        "src/routes/t/[tenantKey]/query/+page.svelte"
-      ],
-      "tokens": [
-        "--border",
-        "--danger",
-        "--font-mono",
-        "--font-sans",
-        "--muted",
-        "--r",
-        "--text",
-        "--warn"
-      ],
-      "props": {
-        "state": "'loading' | 'empty' | 'denied' | 'error'",
-        "title?": "string",
-        "detail?": "string",
-        "problem?": "Problem"
-      },
-      "rules": [
-        "The one place a component says there is nothing to draw and why.",
-        "The state word is always written beside its glyph; `code` is the server's stable Wyrd error code verbatim."
-      ]
-    },
-    "ActionButton": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "packages/ui/src/lib/WyrdView.svelte",
-        "packages/ui/src/lib/components/CardHeader.svelte",
-        "packages/ui/src/lib/components/Chart.svelte",
-        "packages/ui/src/lib/components/RecordDetail.svelte",
-        "packages/ui/src/lib/components/RecordTable.svelte",
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte"
-      ],
-      "tokens": [
-        "--border",
-        "--declare",
+        "--declare-fill",
         "--declare-ink",
+        "--declare-soft",
         "--font-mono",
         "--font-sans",
-        "--r",
-        "--surface-2",
-        "--surface-hover",
-        "--text"
-      ],
-      "props": {
-        "label": "string",
-        "state?": "ActionState",
-        "variant?": "'primary' | 'secondary' | 'link'",
-        "lead?": "string",
-        "icon?": "string",
-        "disabled?": "boolean",
-        "onclick": "() => void"
-      },
-      "rules": [
-        "One typed action control.",
-        "The host reports each action's state: `pending` disables the control so an intent is never sent twice, and a refusal or failure stays visible beside it until the next attempt."
-      ]
-    },
-    "CardRefChip": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/_gallery/+page.svelte (public package component)"
-      ],
-      "tokens": [
-        "--border",
-        "--declare",
-        "--font-mono",
-        "--r",
-        "--surface-2",
-        "--surface-hover",
-        "--text"
-      ],
-      "props": {
-        "cardRef": "CardRef",
-        "href?": "string"
-      },
-      "rules": [
-        "One exact Card reference, `Kind/name@version`; a link only when the host supplies one."
-      ]
-    },
-    "VerdictPill": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/_gallery/+page.svelte (public package component)"
-      ],
-      "tokens": [],
-      "props": {
-        "verdict": "CardTypes.VerificationVerdict"
-      },
-      "rules": [
-        "A verification verdict as a StatusPill: the word and glyph carry the result."
-      ]
-    },
-    "StatusPill": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "packages/ui/src/lib/components/CardHeader.svelte",
-        "packages/ui/src/lib/components/Chart.svelte",
-        "packages/ui/src/lib/components/RecordDetail.svelte",
-        "packages/ui/src/lib/components/RecordTable.svelte",
-        "packages/ui/src/lib/components/VerdictPill.svelte",
-        "src/routes/t/[tenantKey]/observe/+page.svelte"
-      ],
-      "tokens": [
-        "--border",
-        "--danger",
-        "--declare",
-        "--font-mono",
         "--muted",
         "--ok",
-        "--r",
-        "--text",
-        "--warn"
-      ],
-      "props": {
-        "tone?": "Tone",
-        "label": "string"
-      },
-      "rules": [
-        "A status badge.",
-        "Tone drives border, label and tint; every non-neutral tone carries a glyph so status never rests on hue alone."
-      ]
-    },
-    "Sparkline": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "packages/ui/src/lib/components/StatStrip.svelte"
-      ],
-      "tokens": [
-        "--muted"
-      ],
-      "props": {
-        "points": "readonly number[]",
-        "label": "string",
-        "width?": "number",
-        "height?": "number"
-      },
-      "rules": [
-        "A neutral trend polyline beside a labeled value; shape carries the trend, never status."
-      ]
-    },
-    "DurationBar": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "packages/ui/src/lib/components/RecordTable.svelte"
-      ],
-      "tokens": [
-        "--border-soft",
-        "--declare",
-        "--font-mono",
-        "--muted",
-        "--r",
-        "--text"
-      ],
-      "props": {
-        "ms": "number",
-        "max": "number",
-        "label?": "string"
-      },
-      "rules": [
-        "One duration against the longest in its set: the bar is positional, the text carries the value."
-      ]
-    },
-    "Drawer": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
-        "src/routes/t/[tenantKey]/observe/+page.svelte"
-      ],
-      "tokens": [
-        "--border",
-        "--border-soft",
-        "--font-sans",
-        "--muted",
+        "--ok-soft",
         "--r",
         "--surface",
+        "--surface-2",
+        "--surface-hover",
         "--text",
-        "--weight-strong"
-      ],
-      "props": {
-        "open": "boolean",
-        "title": "string",
-        "onclose": "() => void",
-        "children": "Snippet",
-        "width?": "string",
-        "heading?": "Snippet",
-        "tools?": "Snippet"
-      },
-      "rules": [
-        "A side panel on the native modal <dialog>: focus trapping, Escape and the backdrop come from the platform, and a click on the backdrop closes it like Escape.",
-        "The host owns `open`; closing reports through `onclose`.",
-        "A host may widen it with `width` (never past the viewport), replace the title text with a `heading` (the title stays its accessible name) and add header `tools` before Close."
-      ]
-    },
-    "Shell": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/+layout.svelte"
-      ],
-      "tokens": [
-        "--surface",
-        "--border",
-        "--bg"
-      ],
-      "props": {
-        "children": "content"
-      },
-      "variants": [],
-      "anatomy": [
-        "sidebar",
-        "main"
+        "--warn",
+        "--warn-soft"
       ],
       "rules": [
-        "a persistent left rail beside the page; the rail collapses to icons, and below 768px it becomes a top bar",
-        "1px --border rule between rail and page on a neutral --bg canvas",
-        "trusted application chrome, not catalog: it frames every authored view and must never be placeable by one"
-      ]
-    },
-    "Sidebar": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/t/[tenantKey]/+layout.svelte"
-      ],
-      "tokens": [
-        "--surface",
-        "--border",
-        "--declare-soft",
-        "--text",
-        "--muted",
-        "--r"
-      ],
-      "props": {
-        "groups": "Array<Array<{ label: string, href?: string, icon: string }>>"
-      },
-      "variants": [],
-      "anatomy": [
-        "brand",
-        "find",
-        "nav",
-        "foot"
-      ],
-      "rules": [
-        "groups: Home and Cards, then Observe, Verify, and Query, separated by a 1px rule; Settings and the identity menu sit in the foot",
-        "a destination without href is not delivered yet: it stays visible, aria-disabled, and says so in its title; deferred work is not listed at all",
-        "active item takes a --declare-soft wash and a 2px --declare inset marker, positional as well as tinted",
-        "brand slot is the generated Wyrd mark followed by the Wyrd wordmark in --font-sans",
-        "the identity menu holds tenant switch, Account, theme, and Sign out as .app-control buttons",
-        "trusted application chrome, not catalog: it owns navigation, which an authored view must never redirect"
-      ]
-    },
-    "Topbar": {
-      "status": "spec",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "changes/active/verification-workflow-ui/design/mock (approved)"
-      ],
-      "tokens": [
-        "--border",
-        "--font-mono",
-        "--muted",
-        "--text"
-      ],
-      "props": {
-        "crumbs": "Array<{ label: string, href?: string }>"
-      },
-      "anatomy": [
-        "crumbs",
-        "theme"
-      ],
-      "rules": [
-        "min-height 48px, 10px 16px padding, 1px --border bottom rule",
-        "breadcrumb in --font-mono; the last crumb is aria-current=page and every earlier crumb is a link",
-        "the theme control is a small button (30px, 12px) naming the mode it switches to",
-        "trusted application chrome, not catalog"
-      ]
-    },
-    "ModeProvider": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "src/routes/+layout.svelte",
-        "brand/renders/styleguide.html"
-      ],
-      "tokens": [
-        "--bg",
-        "--text"
-      ],
-      "props": {
-        "mode": "light | dark",
-        "children": "content"
-      },
-      "variants": [],
-      "anatomy": [
-        "root"
-      ],
-      "rules": [
-        "the root layout sets data-mode from src/lib/theme.svelte.ts; the wyrd-mode cookie persists the choice so SSR paints the right mode on first byte",
-        "every token resolves beneath data-mode; light and dark change values, never structure",
-        "trusted application chrome, not catalog: it is composed by the layout, never placed by name"
-      ]
-    },
-    "ProductPill": {
-      "status": "built",
-      "catalog": false,
-      "altitude": "quiet",
-      "consumers": [
-        "src/lib/Entry.svelte",
-        "src/routes/+page.svelte"
-      ],
-      "tokens": [
-        "--declare",
-        "--declare-ink",
-        "--border",
-        "--r",
-        "--font-mono",
-        "--weight-strong"
-      ],
-      "props": {},
-      "anatomy": [
-        "label"
-      ],
-      "rules": [
-        "WYRD in --font-mono, 10px, --weight-strong, on a --declare fill with --declare-ink text; 4px 12px padding, 2px --border rule, 2px radius",
-        "sits immediately after the Wyrd wordmark on the sign-in and tenant-entry surfaces",
-        "names the product the surface belongs to; it is identity, never a control",
-        "trusted application chrome, not catalog: an authored view must never label itself as a product"
+        "Internal Tailwind and Radix primitives (Button, Card, Dialog, Input, Select, StatusPill, EmptyState, Banner, Tabs).",
+        "Status pills always pair a glyph with the status word so meaning never depends on hue alone."
       ]
     }
   },
   "styles": {
     "Button": {
       "implementedBy": [
-        ".app-control (src/app.css)",
-        "ActionButton"
+        "spa/components/ui/core.tsx",
+        "spa/app.css"
       ],
       "tokens": [
         "--border",
         "--surface",
         "--text",
         "--declare",
+        "--declare-fill",
         "--declare-ink",
         "--r",
         "--surface-2",
@@ -1218,24 +234,18 @@
       "variants": [
         "primary",
         "secondary",
-        "ghost"
-      ],
-      "anatomy": [
-        "label"
+        "ghost",
+        "danger"
       ],
       "rules": [
-        "primary = --declare fill and border with --declare-ink label, the one strong action on a surface",
-        "default = --surface fill with --text label; lime is reserved for retained Evidence and never marks an action",
-        "1px --border rule, 2px radius, 32px tall, 13px --font-sans; the compact form is 30px and 12px",
-        "hover moves to --surface-hover; disabled drops to 0.6 opacity with a not-allowed cursor",
-        "no lift, sink, or offset motion: state is carried by fill and rule",
-        "focus-visible draws a 2px --declare outline with offset so it stays visible on every fill"
+        "Primary actions use --declare-fill with --declare-ink text.",
+        "Secondary actions use --surface fill with 1px --border and --text label.",
+        "Focus-visible draws a 2px --declare outline with offset so it stays visible in both modes."
       ]
     },
     "Badge": {
       "implementedBy": [
-        "StatusPill",
-        "VerdictPill"
+        "spa/components/ui/core.tsx"
       ],
       "tokens": [
         "--ok",
@@ -1252,118 +262,26 @@
         "danger",
         "running"
       ],
-      "anatomy": [
-        "glyph",
-        "label"
-      ],
       "rules": [
-        "tone is a status signal, not decoration",
-        "tone drives border, label, and tint from one --bc custom property; --ok/--warn/--danger each clear 4.5:1 as text on --surface and --bg in both modes",
-        "1px border in tone colour, 12% tinted fill, 2px radius",
-        "MUST render an aria-hidden glyph before the label — ok=✓ warn=! danger=✕ running=●. Status hues can collapse under colour-vision deficiency, so a colour-only badge makes pass and fail identical for some readers.",
-        "neutral takes no glyph and no tint: 'neutral' means no status, and a 12% --muted wash lands at 4.46:1 in dark, which the contrast contract rejects"
+        "Every non-neutral status badge renders an aria-hidden glyph beside its word (ok=✓, warn=!, danger=✕, running=●).",
+        "Severity badges use --sev-* tokens with glyph + word and never substitute for a verdict."
       ]
     },
-    "Select": {
+    "Theme": {
       "implementedBy": [
-        ".app-input (src/app.css)"
+        "spa/lib/theme.ts",
+        "spa/index.html",
+        "brand/theme.css"
       ],
       "tokens": [
-        "--surface",
-        "--border",
+        "--bg",
         "--text",
-        "--muted",
-        "--r",
-        "--declare-soft",
-        "--declare",
-        "--surface-hover"
-      ],
-      "variants": [],
-      "anatomy": [
-        "label",
-        "select"
-      ],
-      "rules": [
-        "a native <select> styled as .app-input: 1px --border rule, 2px radius, 32px tall, 13px --font-sans",
-        "the visible <label> is bound by id; a control is never labeled by placement alone",
-        "fields holding machine values (keys, issuers, client ids, claim names, tenant keys) add .mono for --font-mono at 12px"
-      ]
-    },
-    "Table": {
-      "implementedBy": [
-        "Panel",
-        "RecordTable",
-        "CardInventory",
-        "ArtifactTable"
-      ],
-      "tokens": [
         "--surface",
-        "--border",
-        "--muted",
-        "--text",
-        "--declare-soft",
-        "--declare",
-        "--r",
-        "--border-soft",
-        "--surface-hover"
-      ],
-      "variants": [],
-      "anatomy": [
-        "scroller",
-        "thead",
-        "tbody"
+        "--nav-surface"
       ],
       "rules": [
-        "header is plain surface (not gray) relying on a 1px --border bottom rule",
-        "selection wash uses --declare-soft plus a 3px --declare inset left marker, never lime — selection is positional as well as tinted",
-        "1px --border-soft row dividers, last row borderless",
-        "an irreducibly wide table scrolls rather than dropping columns; the scroller is role=region with an aria-label and tabindex=0 so a keyboard-only reader can focus and pan it",
-        "a row is interactive only when it carries a link: tbody tr:has(a) takes a --surface-hover wash and an inset --declare marker on focus-visible, and the linked cell underlines. A static readout row gets no hover, so the treatment never promises a click that is not there."
-      ]
-    },
-    "Disclosure": {
-      "implementedBy": [
-        "Panel"
-      ],
-      "tokens": [
-        "--surface",
-        "--surface-2",
-        "--border",
-        "--text",
-        "--muted",
-        "--r"
-      ],
-      "variants": [],
-      "anatomy": [
-        "summary",
-        "body"
-      ],
-      "rules": [
-        "native <details>/<summary>: open state, keyboard operation and the expanded/collapsed announcement come from the platform",
-        "open is the initial state only — the element owns it afterwards",
-        "1px --border-soft divider between summary and body, matching the internal-divider rule"
-      ]
-    },
-    "CodeBlock": {
-      "implementedBy": [
-        "Panel",
-        "RecordDetail"
-      ],
-      "tokens": [
-        "--code-bg",
-        "--code-text",
-        "--r",
-        "--evidence"
-      ],
-      "variants": [],
-      "anatomy": [
-        "pre",
-        "copy"
-      ],
-      "rules": [
-        "--code-bg block with --code-text in --font-mono (Fragment Mono), 2px radius, horizontally scrollable, dark in both modes",
-        "optional copy button via navigator.clipboard; copied feedback is a written word plus glyph, and may take the --evidence fill because it confirms capture",
-        "renders text, never markup: the code prop is escaped content, not HTML"
+        "Inline boot script and spa/lib/theme.ts apply data-mode and .dark before first paint and persist choice in wyrd-mode.",
+        "Every token resolves beneath light and dark blocks generated from brand/palette.json."
       ]
     }
   }

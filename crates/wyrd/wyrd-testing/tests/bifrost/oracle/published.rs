@@ -17,7 +17,7 @@ use bifrost_oracle::namespaces::BifrostNamespace;
 use chrono::{DateTime, Utc};
 use wyrd_client::WyrdClient;
 use wyrd_runtime::Permission;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdProblem;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass, QueryParam};
@@ -102,8 +102,15 @@ async fn prove_published_governance() -> Result<(), JourneyError> {
 
     // 1. Tenant isolation. Two tenants publish under one logical table name;
     //    each public query must return its own rows and only its own rows.
+    //    The owner's object holds two ids: a one-row object's footer bounds
+    //    make every column a constant, which `DataFusion` answers without
+    //    reading the column, and phase 1b proves scanned bytes.
     owner
-        .write(&fqn, &journey_schema(), [journey_row(1, "row-1")])
+        .write(
+            &fqn,
+            &journey_schema(),
+            [journey_row(1, "row-1"), journey_row(6, "row-6")],
+        )
         .await?;
     neighbour
         .write(&fqn, &journey_schema(), [journey_row(2, "row-2")])
@@ -112,7 +119,11 @@ async fn prove_published_governance() -> Result<(), JourneyError> {
     cluster.refresh_oracle_snapshots().await?;
     let owner_rows = query_ids(owner.client(), &fqn, None).await?;
     let neighbour_rows = query_ids(neighbour.client(), &fqn, None).await?;
-    assert_eq!(owner_rows, vec![1], "the owning tenant reads only its row");
+    assert_eq!(
+        owner_rows,
+        vec![1, 6],
+        "the owning tenant reads only its rows"
+    );
     assert_eq!(
         neighbour_rows,
         vec![2],
@@ -301,45 +312,48 @@ async fn prove_cancelled_read_terminates() -> Result<(), JourneyError> {
 /// query timeout keeps cancellation the cause of the terminal.
 const CANCELLED_READ_DRAIN: Duration = Duration::from_secs(15);
 
-/// A read stalled during physical planning ends at the query deadline, for a
-/// SELECT and for its explanations; a cancelled analysis fails and cleans up.
+/// A read stalled during physical planning's cold footer fetch ends at the
+/// query deadline, for a `SELECT` and both of its explanations; a cancelled
+/// analysis fails and cleans up.
 ///
-/// Physical planning reads storage: for every Iceberg-published file it keeps,
-/// the Oracle provider fetches the Parquet footer into the node's metadata
-/// cache before execution starts. With that cache enabled and cold, the first
-/// query's first ranged read is such a planning read; holding it must not hold
-/// the query past its deadline.
+/// Physical planning reads cold file metadata: for every Iceberg-published file
+/// it keeps, the Oracle provider (`OracleTableProvider::cache_footers`) loads
+/// the Vortex footer into the node's metadata cache before execution starts
+/// (so `EXPLAIN` plans physically too, without executing the underlying
+/// `SELECT`, and `EXPLAIN ANALYZE` plans before it executes). With that cache
+/// enabled and cold, the first query's first ranged read is that planning
+/// footer fetch; holding it must not hold the query past its deadline.
 ///
 /// # Panics
 ///
 /// Panics when the stalled query does not end in `QueryTimeout`.
 #[tokio::test]
 #[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
-async fn planning_read_stall_ends_at_query_deadline() {
-    prove_planning_read_stall_times_out()
+async fn footer_read_stall_ends_at_query_deadline() {
+    prove_footer_read_stall_times_out()
         .await
-        .expect("a stalled planning read ends at the query deadline");
+        .expect("a stalled footer read ends at the query deadline");
 }
 
-/// Stalls the first planning footer read and requires a `QueryTimeout`, for
-/// the SELECT and both of its explanations, then cancels a running analysis.
+/// Stalls the first cold planning footer read and requires a `QueryTimeout`,
+/// for the `SELECT` and both of its explanations (`EXPLAIN` and
+/// `EXPLAIN ANALYZE`), then cancels a running analysis.
 ///
 /// Each statement reads its own table, written, promoted to Iceberg and
-/// pinned, so each plans one published file whose footer is not yet cached:
-/// plain `EXPLAIN` plans physically too, and `EXPLAIN ANALYZE` plans before it
-/// executes. The stall is held until the query has ended, so only the deadline
+/// pinned, so each plans one published file whose Vortex footer is not yet
+/// cached. The stall is held until the query has ended, so only the deadline
 /// can end it; an outer bound turns a hang into a failure instead of a stuck
 /// lane. A last analysis, its footer already cached, is held at its data read
 /// after admission, found through the public running list and cancelled
-/// through the public operation: it must fail rather than return a plan, and release every query
-/// resource.
+/// through the public operation: it must fail rather than return a plan, and
+/// release every query resource.
 ///
 /// # Errors
 ///
 /// Returns a client, ingest, Forge, or lifecycle error, and a descriptive error
 /// when the stall is not reached, a query hangs, settles, or fails with any
 /// problem other than the expected one.
-async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
+async fn prove_footer_read_stall_times_out() -> Result<(), JourneyError> {
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -348,9 +362,9 @@ async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
         .server(0)
         .ok_or("the one-pod cluster runs one server")?;
     let tenant = cluster.data_tenant_id();
-    let reader = writer(server, "planning-stall-reader").await?;
+    let reader = writer(server, "footer-stall-reader").await?;
     for explain in ["", "EXPLAIN ", "EXPLAIN ANALYZE "] {
-        let table = unique_table("oracle_planning_stall");
+        let table = unique_table("oracle_footer_stall");
         let fqn = format!("bifrost.bifrost.{table}");
         register_table(server, tenant, &table).await?;
         reader
@@ -369,8 +383,10 @@ async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
                 let mut stream = wyrd_client::Bifrost::query_only(&client)
                     .query(&BifrostQueryRequest {
                         sql,
-                        deadline_ms: Some(PLANNING_STALL_DEADLINE_MS),
+                        deadline_ms: Some(FOOTER_STALL_DEADLINE_MS),
                         params: Vec::new(),
+                        profile: false,
+                        row_limit: None,
                     })
                     .await?;
                 while stream.next_batch().await?.is_some() {}
@@ -379,23 +395,28 @@ async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
         });
         tokio::time::timeout(Duration::from_secs(30), stall.wait_until_reached())
             .await
-            .map_err(|_| format!("{sql} never reached the planning read"))?;
+            .map_err(|_| format!("{sql} never reached the footer read"))?;
         let outcome = tokio::time::timeout(Duration::from_secs(60), query)
             .await
             .map_err(|_| {
-                format!("{sql} stalled in planning must end at its deadline, not hang")
+                format!("{sql} stalled at its footer read must end at its deadline, not hang")
             })??;
         let code = match &outcome {
             Err(error) => sdk_code(error),
-            Ok(()) => return Err(format!("{sql} stalled in planning settled").into()),
+            Ok(()) => return Err(format!("{sql} stalled at its footer read settled").into()),
         };
         if code != "WYRD_VALA_504_QUERY_TIMEOUT" {
-            return Err(format!("{sql} stalled in planning failed as {code}: {outcome:?}").into());
+            return Err(
+                format!("{sql} stalled at its footer read failed as {code}: {outcome:?}").into(),
+            );
         }
         stall.release();
     }
 
     // A cancelled analysis ends as a failure and releases what it held.
+    // Its object holds two ids, so the analysis must read the `id` column:
+    // a one-row object's footer bounds make it a constant, read from no
+    // storage at all.
     let table = unique_table("oracle_cancelled_analysis");
     let fqn = format!("bifrost.bifrost.{table}");
     register_table(server, tenant, &table).await?;
@@ -439,6 +460,8 @@ async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
                     sql,
                     deadline_ms: Some(30_000),
                     params: Vec::new(),
+                    profile: false,
+                    row_limit: None,
                 })
                 .await?;
             let mut plans = 0_usize;
@@ -498,9 +521,9 @@ async fn prove_planning_read_stall_times_out() -> Result<(), JourneyError> {
 /// stream settles a failure terminal, never a cancellation-specific code.
 const CANCELLED_QUERY_CODE: &str = "WYRD_VALA_500_QUERY_EXECUTION_FAILED";
 
-/// Deadline of the query whose planning read is stalled, well inside the
+/// Deadline of the query whose footer read is stalled, well inside the
 /// journey's outer bound.
-const PLANNING_STALL_DEADLINE_MS: i64 = 2_000;
+const FOOTER_STALL_DEADLINE_MS: i64 = 2_000;
 
 /// Gate and Oracle families the query-stream windows print as evidence.
 const QUERY_STREAM_FAMILIES: [&str; 11] = [
@@ -564,6 +587,8 @@ async fn prove_query_stream_telemetry(
             params: Vec::new(),
             sql: format!("SELECT id FROM {fqn} ORDER BY id"),
             deadline_ms: None,
+            profile: false,
+            row_limit: None,
         })
         .await?;
     tokio::time::timeout(Duration::from_secs(30), park.wait_entered())
@@ -640,8 +665,8 @@ async fn prove_query_stream_telemetry(
     drop(stream);
     assert_eq!(
         ids,
-        vec![1],
-        "the parked query returns the owner's exact row"
+        vec![1, 6],
+        "the parked query returns the owner's exact rows"
     );
     wait_for_spans(
         telemetry,
@@ -888,6 +913,8 @@ async fn collect_ids(client: &WyrdClient, sql: String) -> Result<Vec<i64>, Journ
             params: Vec::new(),
             sql,
             deadline_ms: None,
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let mut ids = Vec::new();
@@ -1454,6 +1481,8 @@ async fn run_bound(
             sql: sql.to_owned(),
             deadline_ms: Some(30_000),
             params: params.to_vec(),
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let mut rows = Vec::new();
@@ -2804,7 +2833,7 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
         .ok_or("node 1 composes no Scribe")?
         .fragment_inspection()
         .1;
-    wyrd_server::oracle::reset_local_tail_captures_for_test();
+    wyrd_server_bifrost::oracle::reset_local_tail_captures_for_test();
     crate::distributed::append_live_row(&caller, &fqn, 4, None).await?;
     crate::distributed::append_live_row(&peer_writer, &fqn, 5, None).await?;
     expect_exact(
@@ -2812,7 +2841,7 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
         query_ids(&caller, &fqn, None).await?,
         &[1, 2, 3, 4, 5],
     )?;
-    if wyrd_server::oracle::reset_local_tail_captures_for_test() == 0 {
+    if wyrd_server_bifrost::oracle::reset_local_tail_captures_for_test() == 0 {
         return Err("the co-located Scribe was not captured in-process under TLS".into());
     }
     let peer_footers_after = peer
@@ -2976,8 +3005,8 @@ async fn prove_unvalidated_captures() -> Result<(), JourneyError> {
     captures_released(&cluster, "moved revision").await?;
 
     // A capture lost when its fragment opens fails the query before a row.
-    wyrd_server::oracle::arm_scribe_fragment_fault_for_test(
-        wyrd_server::oracle::ScribeFragmentFault::UnavailableBeforeRows,
+    wyrd_server_bifrost::oracle::arm_scribe_fragment_fault_for_test(
+        wyrd_server_bifrost::oracle::ScribeFragmentFault::UnavailableBeforeRows,
     );
     let lost = crate::distributed::observe_query(&reader, &sql).await?;
     crate::distributed::expect_failed("capture lost at open", &lost)?;

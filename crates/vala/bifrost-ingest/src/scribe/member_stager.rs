@@ -140,6 +140,8 @@ pub struct StagedRuns {
     /// Uncompressed Arrow bytes the frozen bucket held, recorded so the
     /// assembler's size target counts raw data rather than encoded bytes.
     raw_bytes: u64,
+    /// Accepted ingress of the bucket's rows; `None` for an unmetered table.
+    usage: Option<crate::usage::UsageSummary>,
     /// Rows across every run, which the footers' facts also carry.
     rows: u64,
     /// Ready instant the footers' facts carry.
@@ -170,6 +172,13 @@ impl StagedRuns {
     /// that may already be partially removed.
     pub const fn staged_bytes(&self) -> u64 {
         self.staged_bytes
+    }
+
+    /// Returns the canonical metered usage summary computed for these runs,
+    /// or `None` when the table is excluded from ingress metering.
+    #[must_use]
+    pub const fn usage(&self) -> Option<&crate::usage::UsageSummary> {
+        self.usage.as_ref()
     }
 
     /// Returns the uncompressed Arrow bytes the frozen bucket held.
@@ -239,6 +248,21 @@ impl ScribeMemberStager {
         let named = self.stage.member_directory(&key, member);
         let internal = |detail: String| ScribeError::Internal { detail };
         let (raw_bytes, rows) = request.raw_bytes_and_rows()?;
+        // Reuse the canonical usage already computed on the preparation CPU
+        // lane when every batch in this generation was metered there; fall
+        // back to metering on this persistence CPU lane for WAL-recovered or
+        // directly constructed generations.
+        let usage = match &request.frozen.usage {
+            Some(usage) => Some(usage.clone()),
+            None => crate::usage::meter_rows(
+                request.frozen.seal_key.tenant,
+                &request.frozen.seal_key.table,
+                &request.frozen.batches,
+            )
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("meter the staged member's accepted rows: {error}"),
+            })?,
+        };
         let facts = StagedMemberFacts::new(
             &key,
             member,
@@ -246,7 +270,8 @@ impl ScribeMemberStager {
             rows,
             raw_bytes,
             request.ready_at,
-        );
+        )
+        .with_usage(usage.clone());
         // Directory preparation and the preflight wait on the disk, so they
         // run off the CPU lane the persistence job holds; only encoding
         // keeps it.
@@ -320,6 +345,7 @@ impl ScribeMemberStager {
             footers: RunFooters::new(footers),
             staged_bytes,
             raw_bytes,
+            usage,
             rows,
             ready_at: request.ready_at,
         })
@@ -345,6 +371,14 @@ impl ScribeMemberStager {
                 detail: format!("make the staged member durable: {error}"),
             })?;
         crate::scribe::persistence::record_persist_stage("sync_runs", sync_started);
+        let oldest_usage_at = staged.usage.as_ref().and_then(|summary| {
+            summary
+                .entries
+                .iter()
+                .map(|entry| entry.hour_start_micros)
+                .min()
+                .and_then(DateTime::from_timestamp_micros)
+        });
         ReadyMember::new(
             staged.member,
             staged.raw_bytes,
@@ -352,6 +386,7 @@ impl ScribeMemberStager {
             staged.rows,
             staged.ready_at,
         )
+        .map(|member| member.with_oldest_usage_at(oldest_usage_at))
         .map_err(|error| ScribeError::Internal {
             detail: format!("staged member is not a claimable ready member: {error}"),
         })
@@ -432,18 +467,19 @@ pub(crate) mod tests {
     /// Builds one frozen bucket with the managed columns the encoder requires.
     pub(crate) fn frozen_member(tenant: DataTenantId, rows: usize) -> FrozenMemtable {
         let row_count = i64::try_from(rows).expect("test row count fits i64");
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "event_time",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-            false,
-        )]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(
-                TimestampMicrosecondArray::from_iter_values(0..row_count).with_timezone("+00:00"),
-            )],
-        )
-        .expect("frozen member fixture");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                false,
+            ),
+            crate::tables::fields::ts_us_utc(wyrd_spec::vala::WYRD_INGESTED_AT, false),
+        ]));
+        let times: arrow::array::ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from_iter_values(0..row_count).with_timezone("+00:00"),
+        );
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&times), times])
+            .expect("frozen member fixture");
         let arrow_bytes = crate::scribe::memory::retained_arrow_bytes(&batch);
         FrozenMemtable {
             seal_id: 11,
@@ -461,6 +497,8 @@ pub(crate) mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         }
     }
 

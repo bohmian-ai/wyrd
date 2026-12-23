@@ -12,7 +12,10 @@ pub mod mock;
 pub mod provider;
 pub mod runtime;
 
-pub use dispatch::{dispatch, dispatch_stream, genai_provider_name, record_error};
+pub use dispatch::{
+    dispatch, dispatch_compact, dispatch_count_input_tokens, dispatch_stream, genai_provider_name,
+    record_error,
+};
 pub use error::{SkaldRuntimeError, SkaldRuntimeResult};
 pub use mock::{MockExchange, MockExpectation, MockProvider};
 pub use provider::{

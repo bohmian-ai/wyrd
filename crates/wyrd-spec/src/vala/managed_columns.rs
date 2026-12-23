@@ -10,6 +10,12 @@
 pub const WYRD_INGESTED_AT: &str = "wyrd_ingested_at";
 /// Arrow column name for the server-minted request correlation id.
 pub const WYRD_REQUEST_ID: &str = "wyrd_request_id";
+/// Arrow column name for the server-stamped per-row unique identifier.
+///
+/// Stored as a non-null 16-byte `FixedSizeBinary(16)` UUIDv7 minted
+/// monotonically per batch at Scribe admission; never writer-supplied and
+/// excluded from logical batch identity on retry.
+pub const WYRD_ROW_ID: &str = "wyrd_row_id";
 /// Arrow column name for the client-supplied run correlation id.
 pub const RUN_ID: &str = "run_id";
 /// Arrow column name for the exact Card a row observes or judges.

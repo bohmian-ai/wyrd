@@ -223,9 +223,8 @@ async fn stream_yields_arrow_batches_and_a_terminal() {
     deployment.shutdown().await;
 }
 
-/// A caller holding only `cards:read` reaches the query surface for its
-/// Cards' managed verification rows, but an ordinary table its grants do not
-/// name is refused as forbidden with no rows.
+/// A caller holding only `cards:read` has no Bifrost read authority and is
+/// refused at query admission with no rows.
 ///
 /// # Panics
 /// Panics when the query succeeds or is refused with another code.
@@ -247,7 +246,7 @@ async fn caller_without_bifrost_read_is_refused() {
 
     assert_eq!(
         WyrdError::from(refused).code(),
-        "WYRD_VALA_403_QUERY_FORBIDDEN"
+        "WYRD_PERMISSION_403_DENIED_RBAC"
     );
     deployment.shutdown().await;
 }
@@ -680,7 +679,10 @@ async fn subject_actor_rows_and_reserved_columns() {
             .admin()
             .request_json::<_, serde_json::Value>(
                 reqwest::Method::POST,
-                "/v1/bifrost/tables",
+                &format!(
+                    "/v1/tenants/{}/bifrost/tables",
+                    deployment.server().pg_fixture().tenant_slug()
+                ),
                 Some(&wyrd_spec::vala::api::RegisterTableRequest {
                     namespace: "bifrost.datasets".to_owned(),
                     name: "spoofed_rows".to_owned(),
@@ -823,7 +825,7 @@ async fn predicates_are_typed_bounded_and_tenant_scoped() {
                 .await
                 .expect_err("refused")
         ),
-        "WYRD_VALA_403_QUERY_FORBIDDEN"
+        "WYRD_PERMISSION_403_DENIED_RBAC"
     );
 
     let other = Bifrost::connect_with(

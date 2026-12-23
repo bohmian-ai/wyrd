@@ -10,7 +10,7 @@ use wyrd_client::bifrost::BifrostOptions;
 use wyrd_client::bifrost::Correlation;
 use wyrd_runtime::permission::PermissionSet;
 use wyrd_runtime::{Permission, Principal, PrincipalKind};
-use wyrd_server::query::scheduled::ScheduledQueryCaller;
+use wyrd_server_bifrost::AuthorizedQueryRunner;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::request_id::RequestId;
@@ -20,6 +20,8 @@ use wyrd_testing::WyrdTestServer;
 use wyrd_tonic::wyrd::v1 as proto;
 use wyrd_tonic::wyrd::v1::bifrost_query_service_client::BifrostQueryServiceClient;
 
+mod object_denial;
+
 /// Boxed error carried by every helper in this journey.
 pub(super) type ServerJourneyError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -27,11 +29,13 @@ pub(super) type ServerJourneyError = Box<dyn std::error::Error + Send + Sync>;
 const FIXTURE_VALUES: [i64; 4] = [1, 2, 3, 4];
 
 /// Builds one published-only strict request with an explicit deadline.
-fn request(sql: &str) -> BifrostQueryRequest {
+pub(super) fn request(sql: &str) -> BifrostQueryRequest {
     BifrostQueryRequest {
         params: Vec::new(),
         sql: sql.to_owned(),
         deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
     }
 }
 
@@ -445,8 +449,8 @@ async fn prove_shared_query_surfaces() -> Result<(), ServerJourneyError> {
 
     // The same statement through the server's own caller: same entry, same
     // terminal contract, same selected path.
-    let caller = ScheduledQueryCaller::new(
-        server.state().clone(),
+    let caller = AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&server.state().bifrost),
         scheduled_context(tenant)?,
         tokio_util::sync::CancellationToken::new(),
     );
@@ -473,8 +477,8 @@ async fn prove_shared_query_surfaces() -> Result<(), ServerJourneyError> {
     // Cancellation settles the stream rather than abandoning it.
     let cancellation = tokio_util::sync::CancellationToken::new();
     cancellation.cancel();
-    let cancelled = ScheduledQueryCaller::new(
-        server.state().clone(),
+    let cancelled = AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&server.state().bifrost),
         scheduled_context(tenant)?,
         cancellation,
     )
@@ -530,7 +534,7 @@ async fn prove_shared_query_surfaces() -> Result<(), ServerJourneyError> {
 /// # Errors
 ///
 /// Returns a status, decode, or missing-terminal error.
-async fn drain_grpc(
+pub(super) async fn drain_grpc(
     mut frames: wyrd_tonic::tonic::Streaming<proto::QueryStreamFrame>,
 ) -> Result<(usize, QueryClass), ServerJourneyError> {
     let mut decoder = QueryIpcDecoder::new();
@@ -686,8 +690,8 @@ async fn prove_scheduled_analytical_peer_loss() -> Result<(), ServerJourneyError
     let scheduled = {
         let context = scheduled_context(tenant)?;
         tokio::spawn(async move {
-            ScheduledQueryCaller::new(
-                leader_state,
+            AuthorizedQueryRunner::new(
+                std::sync::Arc::clone(&leader_state.bifrost),
                 context,
                 tokio_util::sync::CancellationToken::new(),
             )
@@ -860,8 +864,8 @@ async fn prove_scheduled_analytical_completion(
     let chain = journey_delegation_chain();
     let delegated = scheduled_context(tenant)?.with_delegation_chain(chain.clone());
     let delegated_request_id = delegated.request_id.to_string();
-    let outcome = ScheduledQueryCaller::new(
-        ingress.state().clone(),
+    let outcome = AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&ingress.state().bifrost),
         delegated,
         tokio_util::sync::CancellationToken::new(),
     )
@@ -917,8 +921,8 @@ async fn prove_scheduled_analytical_completion(
         .worker()
         .bind_execute_pause_for_test(std::sync::Arc::clone(&pause));
     let cancellation = tokio_util::sync::CancellationToken::new();
-    let caller = ScheduledQueryCaller::new(
-        ingress.state().clone(),
+    let caller = AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&ingress.state().bifrost),
         scheduled_context(tenant)?,
         cancellation.clone(),
     );
@@ -1130,6 +1134,11 @@ async fn prove_object_scoped_role_matrix() -> Result<(), ServerJourneyError> {
         .into());
     }
 
+    object_denial::prove_scheduled_object_denial(
+        &server,
+        uuid::Uuid::from_bytes(*logs_uid.as_bytes()),
+    )
+    .await?;
     prove_scoped_bearer_over_grpc(&server, &analyst).await?;
 
     server.shutdown().await?;
@@ -1405,7 +1414,7 @@ async fn prove_service_b_acts_for_service_a() -> Result<(), ServerJourneyError> 
     let refused = delegated
         .request_json::<_, serde_json::Value>(
             reqwest::Method::POST,
-            "/v1/bifrost/tables",
+            "/v1/tenants/test-tenant-1/bifrost/tables",
             Some(&register),
         )
         .await
@@ -1416,7 +1425,10 @@ async fn prove_service_b_acts_for_service_a() -> Result<(), ServerJourneyError> 
     let replayed = delegated
         .request_json::<(), serde_json::Value>(
             reqwest::Method::GET,
-            &format!("/v1/principals/{}/credentials", a.id()),
+            &format!(
+                "/v1/tenants/test-tenant-1/principals/{}/credentials",
+                a.id()
+            ),
             None,
         )
         .await
@@ -1429,7 +1441,11 @@ async fn prove_service_b_acts_for_service_a() -> Result<(), ServerJourneyError> 
 
     // B's own token then creates the table, so the refused call left nothing.
     let own: wyrd_spec::vala::api::RegisterTableResponse = b_client
-        .request_json(reqwest::Method::POST, "/v1/bifrost/tables", Some(&register))
+        .request_json(
+            reqwest::Method::POST,
+            "/v1/tenants/test-tenant-1/bifrost/tables",
+            Some(&register),
+        )
         .await?;
     assert_eq!(
         own.outcome,
@@ -1876,9 +1892,9 @@ const EDGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 #[ignore = "requires the serialized Postgres-backed journey lane"]
 async fn query_edge_timeout_yields_to_oracle_deadline() -> Result<(), ServerJourneyError> {
     let server = WyrdTestServer::builder()
-        .with_limits_for_test(wyrd_server::state::LimitsConfig {
+        .with_limits_for_test(wyrd_server_foundation::LimitsConfig {
             timeout: EDGE_LIMIT,
-            ..wyrd_server::state::LimitsConfig::default()
+            ..wyrd_server_foundation::LimitsConfig::default()
         })
         .start_bound()
         .await?;
@@ -1949,8 +1965,11 @@ async fn query_edge_timeout_yields_to_oracle_deadline() -> Result<(), ServerJour
     // Stalled bodies before Oracle handoff keep the generic edge timeout.
     let query_body = serde_json::to_vec(&request(&sql))?;
     for (path, body) in [
-        ("/v1/query", query_body),
-        ("/v1/cards", b"{\"apiVersion\":\"wyrd/v1\"}".to_vec()),
+        ("/v1/tenants/test-tenant-1/query", query_body),
+        (
+            "/v1/tenants/test-tenant-1/cards",
+            b"{\"apiVersion\":\"wyrd/v1\"}".to_vec(),
+        ),
     ] {
         let response = edge.stalled_post(path, body).await?;
         assert_eq!(
@@ -2042,7 +2061,9 @@ async fn silent_remote_oracle_delivery_yields_typed_query_timeout() -> Result<()
     body.deadline_ms = Some(2_000);
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        edge.post("/v1/query").json(&body).send(),
+        edge.post("/v1/tenants/test-tenant-1/query")
+            .json(&body)
+            .send(),
     )
     .await
     .map_err(|_| "a silent remote peer held the HTTP query past its deadline")??;
@@ -2067,7 +2088,11 @@ async fn silent_remote_oracle_delivery_yields_typed_query_timeout() -> Result<()
         peer.set_armed(false);
     }
     let body = request(&format!("SELECT value FROM bifrost.bifrost.{table}"));
-    let response = edge.post("/v1/query").json(&body).send().await?;
+    let response = edge
+        .post("/v1/tenants/test-tenant-1/query")
+        .json(&body)
+        .send()
+        .await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let mut decoder = wyrd_tonic::frame_codec::FrameDecoder::new(16 * 1024 * 1024);
     let terminal = decoder
@@ -2125,7 +2150,7 @@ impl EdgeTimeoutClient {
         let mut body = request(sql);
         body.deadline_ms = Some(deadline_ms);
         let response = tokio::spawn(
-            self.post("/v1/query")
+            self.post("/v1/tenants/test-tenant-1/query")
                 .header("wyrd-request-id", request_id.to_string())
                 .json(&body)
                 .send(),
@@ -2218,9 +2243,9 @@ async fn configured_default_deadline_is_shared_by_local_and_forwarded_queries()
 -> Result<(), ServerJourneyError> {
     let cluster = wyrd_testing::bifrost::WyrdTestCluster::start_spec(
         wyrd_testing::bifrost::BifrostClusterSpec::role_separated().with_oracle_runtime_for_test(
-            wyrd_server::config::OracleRuntimeConfig {
+            wyrd_server_bifrost::config::OracleRuntimeConfig {
                 default_query_deadline_ms: CONFIGURED_DEADLINE_MS.unsigned_abs(),
-                ..wyrd_server::config::OracleRuntimeConfig::default()
+                ..wyrd_server_bifrost::config::OracleRuntimeConfig::default()
             },
         ),
     )
@@ -2279,5 +2304,159 @@ async fn configured_default_deadline_is_shared_by_local_and_forwarded_queries()
         }
     }
     cluster.shutdown().await?;
+    Ok(())
+}
+
+/// One table-listing page is one bounded catalog statement.
+///
+/// With three datasets under one prefix, `GET /v1/tenants/{tenantKey}/bifrost/tables` with that
+/// prefix and `limit=2` returns the first two in name order, and the page
+/// after the last of them returns the third. Each page executes exactly one
+/// statement against `vala.bifrost_tables` inside its handler, apart from the
+/// tenant binding and transaction control, and that statement carries the
+/// `LIMIT`.
+///
+/// # Errors
+/// Returns the server, bootstrap or request failure.
+///
+/// # Panics
+/// Panics when a page exceeds its limit, its order differs, or a page runs
+/// other than one bounded catalog statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn table_page_is_one_bounded_catalog_statement() -> Result<(), ServerJourneyError> {
+    use super::expiration::{admin, call, register};
+    use axum::http::StatusCode;
+
+    let statements = wyrd_testing::StatementCapture::installed(&["bifrost.table.list"]);
+    let server = WyrdTestServer::start_bound().await?;
+    let jwt = admin(&server, "table-page-admin").await?;
+    let prefix = format!("listed_{}_", uuid::Uuid::now_v7().simple());
+    let names = (0..3)
+        .map(|index| format!("{prefix}{index}"))
+        .collect::<Vec<_>>();
+    for name in &names {
+        register(&server, &jwt, name).await?;
+    }
+    let fqn = |name: &str| format!("bifrost.datasets.{name}");
+
+    let mut pages = Vec::new();
+    for after in [None, Some(fqn(&names[1]))] {
+        let after = after
+            .map(|after| format!("&after={after}"))
+            .unwrap_or_default();
+        let uri = format!(
+            "/v1/tenants/test-tenant-1/bifrost/tables?prefix=bifrost.datasets.{prefix}&limit=2{after}"
+        );
+        statements.take();
+        let (status, page) = call(&server, &jwt, "GET", &uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let catalog = statements.take_touching(&["vala.bifrost_tables"]);
+        assert_eq!(
+            catalog.len(),
+            1,
+            "one catalog statement per page: {catalog:?}"
+        );
+        assert!(
+            catalog[0].1.contains("LIMIT"),
+            "the page is bounded: {catalog:?}"
+        );
+        pages.push(
+            page.as_array()
+                .ok_or("a page is an array")?
+                .iter()
+                .map(|table| {
+                    format!(
+                        "{}.{}",
+                        table["namespace"].as_str().unwrap_or_default(),
+                        table["name"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        pages,
+        vec![vec![fqn(&names[0]), fqn(&names[1])], vec![fqn(&names[2])]],
+        "pages follow name order within the prefix"
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// One HTTP analytical read costs the same PostgreSQL work whatever it returns.
+///
+/// Every Observe, Verify and pull request section is one `POST /v1/tenants/{tenantKey}/query`.
+/// Read inside one caller span, authentication, capability admission, stream
+/// authority admission and per-frame revalidation execute PostgreSQL only to
+/// load the caller's authorization snapshot and the read table's cut on the
+/// first read. A later 1-row or 50-row answer executes at most those
+/// statements again (a cached cut may be reread once it ages), so a page's
+/// control cost never grows with its rows.
+///
+/// # Errors
+/// Returns the server, bootstrap, request or frame decoding failure.
+///
+/// # Panics
+/// Panics when a read fails, returns another row count, or a later read runs
+/// a PostgreSQL statement the first did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn an_http_read_runs_the_same_postgres_statements_at_one_and_fifty_rows()
+-> Result<(), ServerJourneyError> {
+    use super::expiration::admin;
+    use tracing::Instrument as _;
+
+    let statements = wyrd_testing::StatementCapture::installed(&["ui.read"]);
+    let server = WyrdTestServer::start_bound().await?;
+    let jwt = admin(&server, "read-cost-admin").await?;
+    let mut costs = Vec::new();
+    for rows in [1_u64, 1, 50] {
+        let values = (1..=rows)
+            .map(|value| format!("({value})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = serde_json::to_vec(&request(&format!(
+            "SELECT v.column1 AS value FROM (VALUES {values}) AS v \
+             CROSS JOIN (SELECT count(*) AS spans FROM bifrost.traces.spans) AS s"
+        )))?;
+        let read = async {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/tenants/test-tenant-1/query")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))?;
+            let response = server.oneshot_authenticated(&jwt, request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16 << 20).await?;
+            assert_eq!(status, axum::http::StatusCode::OK, "{bytes:?}");
+            Ok::<_, ServerJourneyError>(bytes)
+        };
+        statements.take();
+        let bytes = read.instrument(tracing::info_span!("ui.read")).await?;
+        let executed = statements
+            .take()
+            .into_iter()
+            .map(|(_, sql)| sql)
+            .collect::<Vec<_>>();
+        let terminal = wyrd_tonic::frame_codec::FrameDecoder::new(16 << 20)
+            .push::<proto::QueryStreamFrame>(&bytes)?
+            .into_iter()
+            .find_map(|frame| match frame.frame {
+                Some(proto::query_stream_frame::Frame::Terminal(terminal)) => Some(terminal),
+                _ => None,
+            })
+            .ok_or("the read ends with a terminal frame")?;
+        assert_eq!(terminal.row_count, rows, "{executed:?}");
+        costs.push(executed);
+    }
+    assert!(!costs[0].is_empty(), "the first read loads its authority");
+    for cost in &costs[1..] {
+        assert!(
+            cost.len() <= costs[0].len() && cost.iter().all(|sql| costs[0].contains(sql)),
+            "the row count adds no PostgreSQL work: {costs:#?}"
+        );
+    }
+    server.shutdown().await?;
     Ok(())
 }

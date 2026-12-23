@@ -163,7 +163,7 @@ export const runLifecycle: DiagramSpec = {
           74,
           'muted',
           '●',
-          verdict(badge('', '●', 'inconclusive'), 'No judgment was possible. Never a pass.', 'None', 'Common causes: missing required evidence, a failed step, a provider error, a model pass without a valid citation, no applicable requirement, or too little drift data.'),
+          verdict(badge('', '●', 'inconclusive'), 'No judgment was possible. Never a pass.', 'None', 'Common causes: missing required evidence, a failed step, a provider error, no accepted citation where one is required, no applicable requirement, or too little drift data.'),
           140,
           44
         ),

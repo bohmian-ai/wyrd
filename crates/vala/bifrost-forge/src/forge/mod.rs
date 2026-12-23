@@ -17,6 +17,7 @@ use leadership::ForgeLeadership;
 mod clock;
 pub(crate) mod compact;
 pub(crate) mod error;
+mod expiration;
 pub(crate) mod expire;
 mod expiry_gates;
 mod expiry_policy;

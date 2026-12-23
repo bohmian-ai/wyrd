@@ -60,12 +60,22 @@ impl Oracle {
             .swap(false, std::sync::atomic::Ordering::AcqRel)
     }
 
+    /// Loses the next requested profile's history recording while the query
+    /// and its terminal profile complete unchanged.
+    #[cfg(feature = "test-support")]
+    pub fn lose_next_profile_recording_for_test(&self) {
+        self.lose_next_profile_recording
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Constructs a retained Oracle owner from explicit dependency handles.
     ///
     /// # Errors
     /// Returns [`BifrostError::Internal`] when the configured SQL floor is zero.
     pub fn new(config: OracleBuildConfig) -> Result<Self, BifrostError> {
         validate_oracle_config(config.config)?;
+        #[cfg(feature = "test-support")]
+        let lose_next_profile_recording = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let planner = OraclePlanner::new(config.config)
             .with_metadata_resources(config.memory.resources.metadata());
         OracleTelemetry::register();
@@ -116,9 +126,22 @@ impl Oracle {
             resources: config.memory.resources,
             tail_discovery: config.tail_discovery,
             #[cfg(feature = "test-support")]
-            #[cfg(feature = "test-support")]
             fail_next_analytical_plan: std::sync::atomic::AtomicBool::new(false),
             audit: config.audit,
+            #[cfg(feature = "test-support")]
+            profiles: {
+                let recorder = config.profiles;
+                let lose = Arc::clone(&lose_next_profile_recording);
+                Arc::new(move |tenant, attribution, profile| {
+                    if !lose.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        recorder(tenant, attribution, profile);
+                    }
+                })
+            },
+            #[cfg(not(feature = "test-support"))]
+            profiles: config.profiles,
+            #[cfg(feature = "test-support")]
+            lose_next_profile_recording,
             fragment_dispatcher,
             analytical,
             shutdown,
@@ -246,7 +269,7 @@ impl Oracle {
         absolute_deadline_ms: i64,
     ) -> Result<OracleQueryStream, BifrostError> {
         let (roster, planned) = self
-            .prepare_query_attempt(&context, parsed, absolute_deadline_ms)
+            .prepare_query_attempt(&context, parsed, absolute_deadline_ms, request.profile)
             .await?;
         self.run_sql_query(context, request, roster, planned).await
     }
@@ -318,7 +341,7 @@ impl Oracle {
         let deadline_ms = self.capture_query_deadline(&request)?;
         let (request, parsed) = self.parse_query(&context, request, deadline_ms).await?;
         let (roster, prepared) = self
-            .prepare_query_attempt(&context, parsed, deadline_ms)
+            .prepare_query_attempt(&context, parsed, deadline_ms, request.profile)
             .await?;
         let deadline = instant_deadline(roster.deadline())?;
         let ClassifiedAttempt {
@@ -406,6 +429,7 @@ impl Oracle {
             statement, tables, ..
         }: ParsedQuery,
         absolute_deadline_ms: i64,
+        profiled: bool,
     ) -> Result<(OracleQueryAttemptRoster, PlannedSqlCut), BifrostError> {
         if !self.is_ready() {
             return Err(BifrostError::OracleRoleUnavailable);
@@ -427,11 +451,14 @@ impl Oracle {
                 .map_err(|_| BifrostError::QueryExecutionFailed)?,
         );
         let snapshot = self.cluster.snapshot();
-        let profile = profile::QueryProfile::new_if_enabled_with_trace_and_storage(
+        let profile = profile::QueryProfile::for_attempt(
+            profiled.then(|| context.request_id.clone()),
+            Arc::clone(&self.profiles),
+            context.data_tenant_id,
+            query_attribution(context),
             context.trace_id.as_deref(),
             self.catalog.objects().storage(),
-        )
-        .unwrap_or_else(profile::QueryProfile::disabled_shared);
+        );
         let planned = self
             .planner
             .pin_cut(
@@ -581,17 +608,23 @@ impl Oracle {
         }
         let deadline = instant_deadline(roster.deadline())?;
         let mut query_telemetry = None;
-        self.run_sql_attempt(
-            SqlAttemptInput {
-                context: &context,
-                request: &request,
-                deadline,
-                roster,
-                prepared,
-            },
-            &mut query_telemetry,
-        )
-        .await
+        let profile = Arc::clone(&prepared.profile);
+        let started = self
+            .run_sql_attempt(
+                SqlAttemptInput {
+                    context: &context,
+                    request: &request,
+                    deadline,
+                    roster,
+                    prepared,
+                },
+                &mut query_telemetry,
+            )
+            .await;
+        if started.is_err() {
+            profile.finish_unopened();
+        }
+        started
     }
 
     /// Derives one candidate's immutable Analytical identity from the attempt.
@@ -728,6 +761,7 @@ impl Oracle {
                 .await?;
         };
         let query_class = exec::query_class_for_root(retained.root.as_ref());
+        planned.profile.classified(query_class);
         tracing::Span::current().record("query_class", query_class_label(query_class));
         let participant_cut = roster
             .finalize(query_class)
@@ -1412,6 +1446,8 @@ impl Oracle {
             params: &key_parts.params,
             snapshots: &key_parts.snapshots,
             verification_scope: &key_parts.verification_scope,
+            service_population: &key_parts.service_population,
+            row_limit: request.row_limit,
             partition_cap: cap,
         };
         let Some(cached) = self.planner.get_physical_plan_ref(&key_ref) else {
@@ -1642,6 +1678,8 @@ impl Oracle {
                 params: key_parts.params,
                 snapshots: key_parts.snapshots,
                 verification_scope: key_parts.verification_scope,
+                service_population: key_parts.service_population,
+                row_limit: request.row_limit,
                 partition_cap: cap,
             };
             self.planner.put_physical_plan(phys_key, template);
@@ -1704,13 +1742,14 @@ impl Oracle {
         deadline: Instant,
     ) -> Result<(datafusion::logical_expr::LogicalPlan, bool), BifrostError> {
         let logical_planning = planned.profile.physical_planning.timer();
-        let result = Self::before_deadline(
+        let (logical, cacheable) = Self::before_deadline(
             deadline,
             Self::plan_logical_cached(
                 planning,
                 context,
                 &planned.statement,
                 &request.params,
+                request.row_limit,
                 Some(LogicalPlanCacheContext {
                     planner: &self.planner,
                     sql: &request.sql,
@@ -1723,7 +1762,10 @@ impl Oracle {
         .await?
         .map_err(|OracleExecutionError::Public(error)| error)?;
         logical_planning.done();
-        Ok(result)
+        if reaches_payload_columns(&logical)? {
+            planned.profile.record_payload_read();
+        }
+        Ok((logical, cacheable))
     }
 
     /// Runs physical planning and Vortex plan fusion under `deadline`, binding
@@ -2073,8 +2115,9 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         statement: &DfStatement,
         params: &[QueryParam],
+        row_limit: Option<u32>,
     ) -> Result<datafusion::logical_expr::LogicalPlan, OracleExecutionError> {
-        Self::plan_logical_cached(session, context, statement, params, None)
+        Self::plan_logical_cached(session, context, statement, params, row_limit, None)
             .await
             .map(|(plan, _)| plan)
     }
@@ -2089,6 +2132,34 @@ impl Oracle {
     /// (such as `now()` or `random()`) whose results depend on execution time
     /// or call site.
     ///
+    /// Builds the cache key for the optimized logical-plan template cache.
+    fn optimized_logical_plan_cache_key(
+        context: &AuthorizedQueryContext,
+        params: &[QueryParam],
+        row_limit: Option<u32>,
+        ctx: &LogicalPlanCacheContext<'_>,
+    ) -> planner::OptimizedLogicalPlanCacheKey {
+        planner::OptimizedLogicalPlanCacheKey {
+            tenant_id: context.data_tenant_id,
+            sql: ctx.sql.to_owned(),
+            params: planner::CacheableQueryParam::from_slice(params),
+            tables: ctx
+                .cuts
+                .iter()
+                .map(|cut| {
+                    (
+                        cut.table_uid,
+                        cut.iceberg_table.metadata().current_schema_id(),
+                    )
+                })
+                .collect(),
+            verification_scope: planner::VerificationRowScope::for_query(context, ctx.cuts),
+            service_population: planner::ServicePopulationScope::for_context(context),
+            row_limit,
+            is_distributed: ctx.is_distributed,
+        }
+    }
+
     /// # Errors
     ///
     /// Returns [`OracleExecutionError`] when SQL lowering, parameter binding,
@@ -2100,27 +2171,12 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         statement: &DfStatement,
         params: &[QueryParam],
+        row_limit: Option<u32>,
         cache_ctx: Option<LogicalPlanCacheContext<'_>>,
     ) -> Result<(datafusion::logical_expr::LogicalPlan, bool), OracleExecutionError> {
         let opt_key = cache_ctx
             .as_ref()
-            .map(|ctx| planner::OptimizedLogicalPlanCacheKey {
-                tenant_id: context.data_tenant_id,
-                sql: ctx.sql.to_owned(),
-                params: planner::CacheableQueryParam::from_slice(params),
-                tables: ctx
-                    .cuts
-                    .iter()
-                    .map(|cut| {
-                        (
-                            cut.table_uid,
-                            cut.iceberg_table.metadata().current_schema_id(),
-                        )
-                    })
-                    .collect(),
-                verification_scope: planner::VerificationRowScope::for_query(context, ctx.cuts),
-                is_distributed: ctx.is_distributed,
-            });
+            .map(|ctx| Self::optimized_logical_plan_cache_key(context, params, row_limit, ctx));
         if let (Some(ctx), Some(key)) = (&cache_ctx, &opt_key)
             && let Some(template) = ctx.planner.get_optimized_logical_plan(key)
             && let Some(rebound) =
@@ -2177,6 +2233,14 @@ impl Oracle {
         // `current_timestamp()` into timestamp literals.
         let cacheable = logical_plan_is_cacheable(&plan);
         let plan = restrict_verification_rows(context, plan)?;
+        let plan = restrict_service_population(context, plan)?;
+        let plan = match row_limit {
+            Some(limit) => datafusion::logical_expr::LogicalPlanBuilder::from(plan)
+                .limit(0, Some(usize::try_from(limit).unwrap_or(usize::MAX)))
+                .and_then(datafusion::logical_expr::LogicalPlanBuilder::build)
+                .map_err(|error| map_sql_planning_error(&error))?,
+            None => plan,
+        };
         let frame = session
             .execute_logical_plan(plan)
             .await

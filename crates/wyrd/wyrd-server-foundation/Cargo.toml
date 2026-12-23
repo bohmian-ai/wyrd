@@ -1,0 +1,33 @@
+[package]
+name = "wyrd-server-foundation"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+publish = false
+description = "Server-tier foundation: PostgreSQL handles, scalar settings, limits, targets, shared metric names, and lifecycle-neutral errors."
+
+[dependencies]
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+vala-sql = { workspace = true }
+vala-verify = { workspace = true }
+wyrd-auth-oidc = { workspace = true }
+wyrd-kms = { workspace = true }
+wyrd-spec = { workspace = true }
+wyrd-sql = { workspace = true }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
+wyrd-sql = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

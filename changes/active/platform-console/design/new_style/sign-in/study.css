@@ -1,0 +1,39 @@
+.si{max-width:960px;margin:6px auto 36px;container-type:inline-size}
+.si.b,.si.a{max-width:1090px}
+.siTitle{margin-bottom:22px}
+.si h1{font-size:20px;font-weight:600;letter-spacing:-.55px;margin:0 0 5px}
+.si p,.si small{font-size:12.5px;line-height:1.55;color:var(--muted);margin:0}
+.si b{font-weight:570}
+.si .btn,.siStatus,.siRow,.siWarn,.siEnd,.si a,.siSteps{display:flex;align-items:center;gap:10px}
+.si .btn{height:31px;justify-content:center;font-size:12px;gap:5px;white-space:nowrap}
+.siRow{min-height:68px;padding:12px 17px;border-bottom:1px solid var(--edge);gap:14px}
+.siRow:last-child{border:none}
+.siRow>svg{color:var(--muted);flex:none}
+.siRow p,.siWarn p{margin-top:3px}
+.siStatus{gap:5px;color:var(--muted);font-size:12px}
+.siStatus.yes{color:var(--good)}
+.siWarn{padding:16px 18px;background:color-mix(in srgb,var(--warning) 6%,var(--bg));color:var(--warning);align-items:flex-start}
+.siWarn a{color:var(--accent);gap:3px;font-weight:550;white-space:nowrap;align-self:center}
+.si summary{cursor:pointer;font-weight:550;color:var(--muted);padding:10px 0}
+.si .risk{color:var(--bad)}
+.tilesSI,.splitSI{display:grid;gap:14px;margin-bottom:18px;grid-template-columns:repeat(4,1fr)}
+.tilesSI .siRow{border:1px solid var(--edge);border-radius:8px;flex-direction:column;align-items:flex-start;position:relative;gap:10px;padding:18px}
+.tilesSI .btn{position:absolute;bottom:11px;right:12px}
+.splitSI{grid-template-columns:1.9fr 1fr;align-items:start}
+.siSteps{border-bottom:1px solid var(--edge);padding:0 20px;gap:24px;color:var(--muted)}
+.siSteps span{padding:14px 0}
+.siSteps .now{color:var(--accent);border-bottom:2px solid;font-weight:600}
+.siForm{padding:20px;display:grid;gap:15px;max-width:700px}
+.siForm code{display:block;border:1px solid var(--edge);border-radius:5px;padding:8px 10px;margin:6px 0;font:12px var(--font-mono)}
+.siForm .siRow{padding:0 0 12px}
+#siDialog{width:475px;max-width:96%;padding:23px;color:var(--fg);background:var(--bg);border:1px solid var(--edge);border-radius:10px}
+#siDialog[open]{display:grid;gap:16px}
+#siDialog::backdrop{background:#21122466}
+#siDialog h2{font-size:16px}
+#siDialog label{display:flex;gap:7px;align-items:center}
+#siDialog input{flex:none;accent-color:var(--accent);margin:0}
+.si .dangerSI{color:var(--bg);background:var(--bad);border:0}
+.si button:disabled{opacity:.5}
+@container(max-width:920px){.tilesSI{grid-template-columns:1fr 1fr}.splitSI{display:block}}
+@container(max-width:640px){.siRow,.siWarn,.siSteps{flex-wrap:wrap}.siRow>div{max-width:80%}.tilesSI{grid-template-columns:1fr}}
+.gSI{width:17px;text-align:center;font-size:15px;color:var(--muted)}

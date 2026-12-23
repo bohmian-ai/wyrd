@@ -7,6 +7,8 @@ struct PhysicalPlanKeyParts {
     snapshots: Vec<(TableUid, i32, Option<i64>)>,
     /// Verification row-scope discriminator derived from `context` and cuts.
     verification_scope: planner::VerificationRowScope,
+    /// Service population discriminator derived from `context`.
+    service_population: planner::ServicePopulationScope,
 }
 
 impl PhysicalPlanKeyParts {
@@ -30,6 +32,7 @@ impl PhysicalPlanKeyParts {
                 })
                 .collect(),
             verification_scope: planner::VerificationRowScope::for_query(context, cuts),
+            service_population: planner::ServicePopulationScope::for_context(context),
         }
     }
 }
@@ -645,6 +648,7 @@ fn failed_terminal_on_path(
         // A failed stream never finished its Arrow IPC stream, so there is no
         // end-of-stream delta to report.
         arrow_ipc_eos: Vec::new(),
+        profile: None,
     }
 }
 
@@ -1047,9 +1051,17 @@ pub(super) fn authorize_resolved_tables(
         &wyrd_runtime::Action::Read,
     );
     for (binding, table_uid) in resolved {
-        if parent_reader
-            && binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
+        if context.principal.kind != wyrd_runtime::PrincipalKind::System
+            && crate::tables::QueryProfilesTable::is(&binding.table_ref)
         {
+            tracing::warn!(
+                request_id = %context.request_id,
+                table = %binding.table_ref,
+                "Oracle refused a direct query over executed query profiles"
+            );
+            return Err(BifrostError::QueryForbidden);
+        }
+        if parent_reader && is_parent_scoped_table(&binding.table_ref) {
             continue;
         }
         let required = Permission {
@@ -1069,31 +1081,35 @@ pub(super) fn authorize_resolved_tables(
     Ok(())
 }
 
-/// Limits every scan of a managed `bifrost.verification` table to the rows
-/// whose trusted parent the principal's execution read reaches; Card read at
-/// a scope compiles to execution read at the same scope.
-///
-/// Scribe stamps each verification row's `subject_kind`, `subject_name` and
-/// `subject_card_uid` from the Card registry when the row is accepted, never
-/// from row labels: the subject Card, the Verifier of subjectless direct
-/// work, or the Repository of pull-request work. A row without all three has
-/// no provable parent and is read by nobody. Otherwise tenant-wide execution
-/// read keeps every row, a family grant every version's rows, an exact grant
-/// only its UID's, and no execution read none; a table grant alone never adds
-/// rows.
-///
-/// For a restricted reader each scan, including scans inside views, joins
-/// and subqueries, becomes a filter on the visible parents under a
-/// projection that replaces every column of a row outside them with null,
-/// each masked column keeping its own field, extension type included.
-/// The optimizer may push or reorder user predicates below that filter, but
-/// every user expression still reads the masked columns, so no predicate,
-/// projection or aggregate can evaluate, or fail on, a hidden row's values.
-/// The plan stays native, so peers execute the same masking.
-///
-/// # Errors
-///
-/// Returns the mapped planning error when the plan cannot be rewritten.
+/// `exprs` joined by OR as a balanced tree, or `None` when there are none.
+fn any_of(
+    mut exprs: Vec<datafusion::logical_expr::Expr>,
+) -> Option<datafusion::logical_expr::Expr> {
+    while exprs.len() > 1 {
+        let mut paired = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut items = exprs.into_iter();
+        while let Some(left) = items.next() {
+            paired.push(match items.next() {
+                Some(right) => left.or(right),
+                None => left,
+            });
+        }
+        exprs = paired;
+    }
+    exprs.pop()
+}
+
+/// True for every table whose rows are gated by `executions:read` on their
+/// trusted parent: every `bifrost.verification.*` table and
+/// `bifrost.github.pull_request_reviews`.
+pub(super) fn is_parent_scoped_table(table_ref: &crate::catalog::TableRef) -> bool {
+    table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
+        || crate::tables::PullRequestReviewsTable::is(table_ref)
+}
+
+/// Limits every scan of a managed `bifrost.verification` table, and of
+/// `bifrost.github.pull_request_reviews`, to the rows whose trusted parent
+/// the principal's execution read reaches.
 pub(super) fn restrict_verification_rows(
     context: &AuthorizedQueryContext,
     plan: datafusion::logical_expr::LogicalPlan,
@@ -1108,12 +1124,23 @@ pub(super) fn restrict_verification_rows(
         &wyrd_runtime::Resource::Executions,
         &wyrd_runtime::Action::Read,
     );
-    let managed = format!("bifrost.{}.", crate::tables::ResultsTable::NAMESPACE);
+    let managed = [
+        format!("bifrost.{}.", crate::tables::ResultsTable::NAMESPACE),
+        format!(
+            "bifrost.{}.{}",
+            crate::tables::PullRequestReviewsTable::NAMESPACE,
+            crate::tables::PullRequestReviewsTable::NAME
+        ),
+    ];
     plan.transform_up_with_subqueries(|node| {
         let datafusion::logical_expr::LogicalPlan::TableScan(scan) = &node else {
             return Ok(Transformed::no(node));
         };
-        if !scan.table_name.to_string().starts_with(&managed) {
+        let name = scan.table_name.to_string();
+        if !managed
+            .iter()
+            .any(|managed| name.starts_with(managed.as_str()))
+        {
             return Ok(Transformed::no(node));
         }
         let table = scan.table_name.clone();
@@ -1129,31 +1156,28 @@ pub(super) fn restrict_verification_rows(
                 .build()
                 .map(Transformed::yes);
         };
-        let visible = objects
-            .iter()
-            .map(|scope| {
-                let family = column(SUBJECT_KIND)
-                    .eq(lit(scope.kind().wire_name()))
-                    .and(column(SUBJECT_NAME).eq(lit(scope.name().as_str())));
-                match scope {
-                    wyrd_runtime::CardPermissionScope::Family { .. } => family,
-                    wyrd_runtime::CardPermissionScope::Version { uid, .. } => {
-                        family.and(column(SUBJECT_CARD_UID).eq(lit(uid.as_str())))
+        let visible = any_of(
+            objects
+                .iter()
+                .map(|scope| {
+                    let family = column(SUBJECT_KIND)
+                        .eq(lit(scope.kind().wire_name()))
+                        .and(column(SUBJECT_NAME).eq(lit(scope.name().as_str())));
+                    match scope {
+                        wyrd_runtime::CardPermissionScope::Family { .. } => family,
+                        wyrd_runtime::CardPermissionScope::Version { uid, .. } => {
+                            family.and(column(SUBJECT_CARD_UID).eq(lit(uid.as_str())))
+                        }
                     }
-                }
-            })
-            .reduce(Expr::or)
-            .map_or_else(|| lit(false), |visible| known.and(visible));
+                })
+                .collect(),
+        )
+        .map_or_else(|| lit(false), |visible| known.and(visible));
         let masked = scan
             .projected_schema
             .fields()
             .iter()
             .map(|field| {
-                // A CASE drops its column's field metadata. The cast to the
-                // column's own field restores it on the expression itself, so
-                // an extension-typed column such as a Variant still resolves
-                // its functions once the optimizer and the physical planner
-                // discard the alias; the alias keeps it on the output schema.
                 when(visible.clone(), column(field.name()))
                     .end()
                     .map(|expr| {
@@ -1177,29 +1201,101 @@ pub(super) fn restrict_verification_rows(
     .map_err(|error| map_datafusion_error(&error))
 }
 
-/// Refuses a plan reaching `bifrost.gateway.calls` payload content without the
-/// tenant-wide payload-read permission.
+/// Limits every scan of a Service-scoped read to the selected Service's
+/// population, before joins and aggregation.
 ///
-/// Runs on an optimized logical plan, including subqueries, after ordinary
-/// table authorization. A scan reaches payload content when its pushed-down
-/// projection or any pushed-down filter names a payload column; `SELECT *`
-/// therefore reaches it. Metadata-only reads need nothing beyond the scoped
-/// table read, and other tables' sensitive columns are unaffected. Denial
-/// rejects the whole query, so no row is returned.
+/// A scan of a table without the population's column cannot be scoped, so the
+/// whole read is refused rather than returning unscoped rows. The filter sits
+/// directly on each scan, including scans inside views, joins and subqueries,
+/// and only narrows what table authority and [`restrict_verification_rows`]
+/// already admit. A read without a population is unchanged.
 ///
 /// # Errors
 ///
-/// Returns [`BifrostError::QueryForbidden`] when a payload column is reached
-/// without [`Permission::gateway_payload_read`], and the mapped planning error
-/// when the plan cannot be traversed.
+/// Returns [`BifrostError::QueryPopulationUnsupported`] for a scan with no
+/// population column, and the mapped planning error when the plan cannot be
+/// rewritten.
+pub(super) fn restrict_service_population(
+    context: &AuthorizedQueryContext,
+    plan: datafusion::logical_expr::LogicalPlan,
+) -> Result<datafusion::logical_expr::LogicalPlan, BifrostError> {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::common::{Column, DataFusionError};
+    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, lit};
+    use wyrd_spec::analytics::ResolvedPopulation;
+    use wyrd_spec::vala::managed_columns::{SERVICE_NAME, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+
+    let Some(population) = context.population.as_deref() else {
+        return Ok(plan);
+    };
+    let mut unsupported = false;
+    let restricted = plan.transform_up_with_subqueries(|node| {
+        let datafusion::logical_expr::LogicalPlan::TableScan(scan) = &node else {
+            return Ok(Transformed::no(node));
+        };
+        let schema = scan.source.schema();
+        let column = |name: &str| Expr::Column(Column::new(Some(scan.table_name.clone()), name));
+        let has = |name: &str| schema.field_with_name(name).is_ok();
+        let filter = match population {
+            ResolvedPopulation::Exact {
+                service_uid,
+                component_uids,
+                ..
+            } => {
+                if !has(WORKLOAD_CARD_UID) && !has(SUBJECT_CARD_UID) {
+                    unsupported = true;
+                    return Err(DataFusionError::Plan(
+                        "scan has no Service population column".to_owned(),
+                    ));
+                }
+                let workload = has(WORKLOAD_CARD_UID)
+                    .then(|| column(WORKLOAD_CARD_UID).eq(lit(service_uid.as_str())));
+                let subject = (has(SUBJECT_CARD_UID) && !component_uids.is_empty()).then(|| {
+                    column(SUBJECT_CARD_UID).in_list(
+                        component_uids.iter().map(|uid| lit(uid.as_str())).collect(),
+                        false,
+                    )
+                });
+                match (workload, subject) {
+                    (Some(workload), Some(subject)) => workload.or(subject),
+                    (Some(only), None) | (None, Some(only)) => only,
+                    (None, None) => lit(false),
+                }
+            }
+            ResolvedPopulation::Family { service_name } => {
+                if !has(SERVICE_NAME) {
+                    unsupported = true;
+                    return Err(DataFusionError::Plan(
+                        "scan has no Service name column".to_owned(),
+                    ));
+                }
+                column(SERVICE_NAME).eq(lit(service_name.as_str()))
+            }
+        };
+        LogicalPlanBuilder::from(node)
+            .filter(filter)?
+            .build()
+            .map(Transformed::yes)
+    });
+    match restricted {
+        Ok(transformed) => Ok(transformed.data),
+        Err(_) if unsupported => {
+            tracing::info!(
+                request_id = %context.request_id,
+                "Oracle refused a Service-scoped query over a table without a population column"
+            );
+            Err(BifrostError::QueryPopulationUnsupported)
+        }
+        Err(error) => Err(map_datafusion_error(&error)),
+    }
+}
+
+/// Refuses a plan reaching `bifrost.gateway.calls` payload content without the
+/// tenant-wide payload-read permission.
 pub(super) fn authorize_payload_columns(
     context: &AuthorizedQueryContext,
     plan: &datafusion::logical_expr::LogicalPlan,
 ) -> Result<(), BifrostError> {
-    use crate::tables::{CallsTable, DomainTable};
-    use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::logical_expr::LogicalPlan;
-
     if context
         .principal
         .effective_permissions
@@ -1207,6 +1303,25 @@ pub(super) fn authorize_payload_columns(
     {
         return Ok(());
     }
+    if reaches_payload_columns(plan)? {
+        tracing::warn!(
+            request_id = %context.request_id,
+            "Oracle refused a query reaching gateway payload columns without payload-read authority"
+        );
+        return Err(BifrostError::QueryForbidden);
+    }
+    Ok(())
+}
+
+/// Whether an optimized logical plan, subqueries included, reaches
+/// `bifrost.gateway.calls` payload content.
+pub(super) fn reaches_payload_columns(
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> Result<bool, BifrostError> {
+    use crate::tables::{CallsTable, DomainTable};
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::logical_expr::LogicalPlan;
+
     let calls = format!("bifrost.{}.{}", CallsTable::NAMESPACE, CallsTable::NAME);
     let payload = CallsTable::SENSITIVE_PAYLOAD_COLUMNS;
     let mut reached = false;
@@ -1233,14 +1348,7 @@ pub(super) fn authorize_payload_columns(
         })
     })
     .map_err(|error| map_datafusion_error(&error))?;
-    if reached {
-        tracing::warn!(
-            request_id = %context.request_id,
-            "Oracle refused a query reaching gateway payload columns without payload-read authority"
-        );
-        return Err(BifrostError::QueryForbidden);
-    }
-    Ok(())
+    Ok(reached)
 }
 
 /// Returns `true` when `value` contains only plain ASCII non-whitespace,

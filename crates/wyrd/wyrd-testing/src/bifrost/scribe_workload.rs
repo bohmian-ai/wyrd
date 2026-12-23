@@ -1303,6 +1303,8 @@ impl crate::WyrdTestServer {
                 params: Vec::new(),
                 sql: format!("SELECT value FROM {table_fqn}"),
                 deadline_ms: Some(60_000),
+                profile: false,
+                row_limit: None,
             })
             .await
             .map_err(|error| {

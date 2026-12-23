@@ -10,7 +10,6 @@ use crate::card::audit::AuditSpec;
 use crate::card::data::{DataInterface, DataSpec, SplitStrategy};
 use crate::card::drift::{DriftSignal, DriftSpec};
 use crate::card::experiment::ExperimentSpec;
-use crate::card::mcp::McpSpec;
 use crate::card::model::ModelSpec;
 use crate::card::operator::OperatorSpec;
 use crate::card::service::ServiceSpec;
@@ -194,6 +193,7 @@ impl ReferenceSlotVisitor {
             Spec::Model(model) => model.visit(&mut f),
             Spec::Experiment(experiment) => experiment.visit(&mut f),
             Spec::Prompt(_)
+            | Spec::Mcp(_)
             | Spec::Policy(_)
             | Spec::Trigger(_)
             | Spec::Source(_)
@@ -204,7 +204,6 @@ impl ReferenceSlotVisitor {
             Spec::Repository(repository) => {
                 visit_verified_by(&mut repository.verified_by, "spec.verified_by", &mut f);
             }
-            Spec::Mcp(mcp) => mcp.visit(&mut f),
             Spec::Audit(audit) => audit.visit(&mut f),
             Spec::Artifact(artifact) => artifact.visit(&mut f),
         }
@@ -368,7 +367,7 @@ where
     for (i, requirement) in requirements.iter_mut().enumerate() {
         let prefix = format!("{prefix}[{i}].check");
         match &mut requirement.check {
-            Check::Agent(call) => visit_agent_call(call, &prefix, f),
+            Check::Agent(check) => visit_agent_call(&mut check.call, &prefix, f),
             Check::Code(check) => visit_code_call(&mut check.call, &prefix, f),
             Check::Drift(drift) => drift.spec.visit_at(&prefix, f),
             Check::Assert { .. } | Check::Trace(_) => {}
@@ -430,20 +429,6 @@ impl Visit for ServiceSpec {
             );
         }
         visit_verified_by(&mut self.verified_by, "spec.verified_by", f);
-    }
-}
-
-impl Visit for McpSpec {
-    fn visit<F>(&mut self, f: &mut F)
-    where
-        F: FnMut(SlotEntry<'_>),
-    {
-        for (i, card_ref) in self.tool_refs.iter_mut().enumerate() {
-            f(SlotEntry {
-                path: format!("spec.tool_refs[{i}]"),
-                value: SlotValue::Durable(card_ref),
-            });
-        }
     }
 }
 
@@ -607,7 +592,7 @@ mod completeness_tests {
     };
     use crate::card::experiment::ExperimentSpec;
     use crate::card::field::FieldSpec;
-    use crate::card::mcp::McpSpec;
+    use crate::card::mcp::{McpSpec, McpTransport, McpUrl};
     use crate::card::model::{ModelInterface, ModelSignature, ModelSpec, SklearnMeta, TaskType};
     use crate::card::operator::OperatorSpec;
     use crate::card::service::{ServiceComponent, ServiceSpec};
@@ -665,6 +650,7 @@ mod completeness_tests {
             prompt: InlineableRef::Inline(Box::new(prompt())),
             execution_route: crate::card::agent::ExecutionRoute::Native {},
             tool_names: Vec::new(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec {
                 max_iterations: Some(1),
                 ..AgentRunConfigSpec::default()
@@ -738,11 +724,14 @@ mod completeness_tests {
             requirements: vec![Requirement {
                 id: TaskId::new("judge").expect("fixture requirement id is valid"),
                 statement: "The answer is grounded.".to_owned(),
-                check: Check::Agent(AgentCall {
-                    agent: InlineableRef::Inline(Box::new(agent())),
-                    inputs: BTreeMap::new(),
-                    workspace: BTreeMap::new(),
-                }),
+                check: Check::Agent(
+                    AgentCall {
+                        agent: InlineableRef::Inline(Box::new(agent())),
+                        inputs: BTreeMap::new(),
+                        workspace: BTreeMap::new(),
+                    }
+                    .into(),
+                ),
             }],
             decide: Decide::All,
             context_capture: None,
@@ -868,9 +857,11 @@ mod completeness_tests {
             ..AuditSpec::default()
         };
         let mut mcp = McpSpec {
-            server_name: "fixture".to_owned(),
-            tool_refs: vec![Ref::Ref(card_ref(CardKind::Service, "tool"))],
-            ..McpSpec::default()
+            description: None,
+            transport: McpTransport::Http,
+            url: McpUrl::parse("https://mcp.example/mcp").expect("static url is valid"),
+            scopes: Vec::new(),
+            details: BTreeMap::new(),
         };
         let mut service = ServiceSpec {
             components: vec![ServiceComponent {
@@ -916,7 +907,7 @@ mod completeness_tests {
         ] {
             count += visit_paths(spec).len();
         }
-        assert_eq!(count, 24);
+        assert_eq!(count, 23);
         assert!(visit_paths(Spec::Service(service.clone())).contains(&(
             "spec.components[0].verified_by[0].verifier".to_owned(),
             "durable"

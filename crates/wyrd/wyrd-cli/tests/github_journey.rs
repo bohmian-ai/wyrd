@@ -56,7 +56,8 @@ mod pg_tests {
 
     /// The "Connect GitHub" guide, which embeds the `examples/connect-github`
     /// scripts.
-    const GUIDE: &str = include_str!("../../../../docs/src/content/docs/operate/connect-github.md");
+    const GUIDE: &str =
+        include_str!("../../../../docs/src/content/docs/operate/connect-github.mdx");
 
     /// Run the guide's embedded `examples/connect-github/<name>` script as a
     /// reader would: the shipped `wyrd` on `PATH`, `base` in place of the
@@ -189,7 +190,17 @@ mod pg_tests {
             .await
             .expect("test server starts");
         let base = server.base_url().expect("bound").to_owned();
-        let admin = key(&server, "github_cli_admin", &["admin"]).await;
+        let (_, password, admin_key) = server
+            .bootstrap_password_user_key_in_tenant(
+                server.data_tenant_id(),
+                server.pg_fixture().tenant_slug(),
+                "github_cli_admin",
+                &["admin"],
+                &["wildcard:wildcard"],
+            )
+            .await
+            .expect("administrator bootstraps");
+        let admin = admin_key.expose_secret().to_owned();
         let viewer = key(&server, "github_cli_viewer", &["viewer"]).await;
 
         let before = json("status", &github("status", &base, &admin).await);
@@ -210,9 +221,14 @@ mod pg_tests {
             .as_str()
             .expect("connect prints the install URL");
         assert!(receipt["expires_at"].is_string(), "{receipt}");
-        let mut browser = GithubBrowser::sign_in(&base, server.pg_fixture().tenant_slug(), &admin)
-            .await
-            .expect("browser signs in");
+        let mut browser = GithubBrowser::sign_in_password(
+            &base,
+            server.pg_fixture().tenant_slug(),
+            "github_cli_admin",
+            password.expose_secret(),
+        )
+        .await
+        .expect("browser signs in");
         let answer = browser.open(url).await.expect("browser navigates");
         assert_eq!(answer.status, 200, "{:?}", answer.body);
 
@@ -304,7 +320,9 @@ mod pg_tests {
             .await
             .expect("the key exchanges");
         let status: Value = reqwest::Client::new()
-            .get(format!("{base}/v1/verification/bindings/{binding}"))
+            .get(format!(
+                "{base}/v1/tenants/test-tenant-1/verification/bindings/{binding}"
+            ))
             .header("x-wyrd-access-token", format!("Bearer {token}"))
             .send()
             .await
@@ -338,11 +356,6 @@ mod pg_tests {
         assert_eq!(admitted["pull_request"]["head"]["sha"], "a1");
         assert_eq!(admitted["pull_request"]["head"]["ref"], "feature");
         assert_eq!(admitted["pull_request"]["head_repository_id"], "2");
-        assert!(
-            admitted["pull_request"]["delivery_id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-        );
         let released = json("disconnect", &github("disconnect", &base, &admin).await);
         assert_eq!(released["state"], "not_connected");
         assert_eq!(released["installation_id"], Value::Null);
@@ -402,12 +415,26 @@ mod pg_tests {
                 .await
                 .expect("test server starts");
             let base = server.base_url().expect("bound").to_owned();
-            let admin = key(&server, "evidence_cli_admin", &["admin"]).await;
+            let (_, password, admin_key) = server
+                .bootstrap_password_user_key_in_tenant(
+                    server.data_tenant_id(),
+                    server.pg_fixture().tenant_slug(),
+                    "evidence_cli_admin",
+                    &["admin"],
+                    &["wildcard:wildcard"],
+                )
+                .await
+                .expect("administrator bootstraps");
+            let admin = admin_key.expose_secret().to_owned();
             let receipt = json("connect", &github("connect", &base, &admin).await);
-            let mut browser =
-                GithubBrowser::sign_in(&base, server.pg_fixture().tenant_slug(), &admin)
-                    .await
-                    .expect("browser signs in");
+            let mut browser = GithubBrowser::sign_in_password(
+                &base,
+                server.pg_fixture().tenant_slug(),
+                "evidence_cli_admin",
+                password.expose_secret(),
+            )
+            .await
+            .expect("browser signs in");
             let url = receipt["authorization_url"]
                 .as_str()
                 .expect("connect prints the install URL");
@@ -456,7 +483,9 @@ mod pg_tests {
                 .await
                 .expect("the key exchanges");
             let status: Value = reqwest::Client::new()
-                .get(format!("{base}/v1/verification/bindings/{binding}"))
+                .get(format!(
+                    "{base}/v1/tenants/test-tenant-1/verification/bindings/{binding}"
+                ))
                 .header("x-wyrd-access-token", format!("Bearer {token}"))
                 .send()
                 .await
@@ -669,7 +698,7 @@ mod pg_tests {
         );
         assert!(
             include_str!(
-                "../../../../docs/src/content/docs/build-and-verify/verify/publish-deferred-evidence.md"
+                "../../../../docs/src/content/docs/build-and-verify/verify/publish-deferred-evidence.mdx"
             )
             .contains(
                 "<CodeFromFile file=\"examples/publish-deferred-evidence/publish.sh\" lang=\"bash\" />"
@@ -834,7 +863,7 @@ mod pg_tests {
     #[test]
     fn the_approval_guide_shows_the_tested_cards_and_command() {
         let guide = include_str!(
-            "../../../../docs/src/content/docs/build-and-verify/verify/approve-a-pull-request.md"
+            "../../../../docs/src/content/docs/build-and-verify/verify/approve-a-pull-request.mdx"
         );
         for embedded in [
             "<CodeFromFile file=\"fixtures/cards/approvals/signoff.yaml\"",

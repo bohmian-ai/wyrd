@@ -98,7 +98,10 @@ fn reply(request: &Request) -> ResponseTemplate {
             "tool_calls": [{
                 "id": "w1",
                 "type": "function",
-                "function": { "name": "fs_write", "arguments": arguments.to_string() },
+                "function": {
+                    "name": "wyrd_tool",
+                    "arguments": json!({ "tool": "fs.write", "arguments": arguments }).to_string(),
+                },
             }],
         }));
     }
@@ -289,7 +292,7 @@ impl CapacityDesk {
     ///
     /// # Panics
     /// Panics when the server hosts no blocks.
-    fn blocks(&self) -> &wyrd_server::verification::hosted::blocks::HostedBlocks {
+    fn blocks(&self) -> &wyrd_server_verification::hosted::blocks::HostedBlocks {
         self.server
             .state()
             .verification
@@ -367,6 +370,10 @@ impl CapacityDesk {
     /// # Panics
     /// Panics when the flush or the read fails.
     async fn call_subjects(&self) -> Vec<Option<String>> {
+        self.server
+            .settle_bifrost_outbox()
+            .await
+            .expect("gateway outbox settles");
         self.server.flush_bifrost().await.expect("rows publish");
         let rows: Vec<Value> = Bifrost::connect_with(&self.admin, BifrostOptions::default())
             .await

@@ -50,6 +50,10 @@ impl<'a> TenantConn<'a> {
     /// cannot supply a connection or the connection fails.
     pub async fn acquire(pool: &'a PgPool, data_tenant_id: DataTenantId) -> Result<Self, SqlError> {
         let tx = begin_bound(pool, begin_tenant_sql(data_tenant_id)).await?;
+        tracing::trace!(
+            target: "wyrd_sql::tenant_binding",
+            "tenant transaction bound"
+        );
         Ok(Self { tx, data_tenant_id })
     }
 

@@ -10,7 +10,6 @@ use crate::scribe::preprocess::{
     AdmittedAppend, AdmittedRows, NativeAdmittedRows, PreparedAppend, prepare_append,
 };
 use crate::scribe::profile::WriteProfile;
-use crate::tables::AuditLogTable;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -53,8 +52,9 @@ fn validate_decoded_request_size(
 
 /// Validates authenticated identity and the raw transport ceiling.
 ///
-/// The system owner is admitted only for the server's internal audit
-/// publication: the platform audit principal writing the retained audit log.
+/// The system owner is admitted only for the server's internal writer: the
+/// platform audit principal writing a system-owned table, the retained audit
+/// log or the server's diagnostic spans.
 /// Row-carried attribution is admitted only from the server-internal writer's
 /// reserved transport principal, which no token can name, so a client frame
 /// always stamps the one pair its token verified.
@@ -67,11 +67,11 @@ fn validate_logical_transport_frame(
     frame: &ScribeIngressFrame,
     request_limit_bytes: usize,
 ) -> Result<(), ScribeError> {
-    let system_audit_publication = frame.principal.id == PLATFORM_AUDIT_PRINCIPAL
-        && AuditLogTable::admits_system_owner(&frame.table);
+    let system_publication =
+        frame.principal.id == PLATFORM_AUDIT_PRINCIPAL && frame.table.system_owned();
     if frame.authenticated_tenant != frame.principal.tenant_id
         || (frame.authenticated_tenant == wyrd_spec::DataTenantId::SYSTEM_OWNER
-            && !system_audit_publication)
+            && !system_publication)
     {
         return Err(ScribeError::InvalidFrame);
     }
@@ -472,12 +472,11 @@ impl ScribeImpl {
         };
         self.resize_after_pressure_seal(&mut memory, held_bytes, &frame.table.name)?;
         let binding = Self::construct_physical_binding(binding_facts, frame.principal.tenant_id)?;
-        let table = binding.table_ref.fqn();
         let shard = self
             .shards
             .lane_for(frame.principal.tenant_id, &binding.table_ref);
-        self.refuse_at_memtable_budget(&table)?;
-        let reservation = self.admission.try_reserve(table)?;
+        self.refuse_at_memtable_budget(&binding.table_ref)?;
+        let reservation = self.admission.try_reserve(binding.table_ref.fqn())?;
         memory.attach_shard(shard)?;
         #[cfg(any(test, feature = "test-support"))]
         self.pause_admitted_ingest_for_test(&binding.table_ref.fqn())
@@ -785,7 +784,9 @@ impl ScribeImpl {
         if let Some(series) = series {
             self.admit_series_first(series, &prepared).await?;
         }
+        let metered_bytes = prepared.metered_bytes;
         let completion = self.send_and_await_durable(prepared, durable_rx).await?;
+        self.record_ingress_usage(tenant, receipt_micros, metered_bytes, &completion);
         Ok(answer_durable(
             completion,
             frame.batch_id,
@@ -793,6 +794,24 @@ impl ScribeImpl {
             append_started,
             &profile,
         ))
+    }
+
+    /// Notifies the installed ingress observer for a newly committed non-empty
+    /// batch.
+    fn record_ingress_usage(
+        &self,
+        tenant: DataTenantId,
+        receipt_micros: i64,
+        metered_bytes: u64,
+        completion: &super::preprocess::DurableCompletion,
+    ) {
+        if completion.accepted_under.is_none()
+            && completion.first_commit
+            && metered_bytes > 0
+            && let Some(observer) = self.ingress_observer.get()
+        {
+            observer.record(tenant, receipt_micros, metered_bytes);
+        }
     }
 
     /// Queues `prepared` on its shard and waits for its durable completion:
@@ -980,6 +999,19 @@ impl ScribeImpl {
             .store(micros, std::sync::atomic::Ordering::Release);
     }
 
+    /// Shifts Scribe's stamped `wyrd_ingested_at` clock backward by `behind`
+    /// for boundary-crossing watermark tests.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `behind` does not fit in signed microseconds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn shift_receipt_clock_back_for_test(&self, behind: std::time::Duration) {
+        let micros = i64::try_from(behind.as_micros()).expect("receipt shift fits i64 micros");
+        self.receipt_offset_micros_for_test
+            .store(-micros, std::sync::atomic::Ordering::Release);
+    }
+
     /// Overrides the decoded-request ceiling for one bounded test owner.
     ///
     /// Production construction always leaves the atomic at zero and therefore
@@ -1069,7 +1101,10 @@ impl ScribeImpl {
     ///
     /// Returns [`ScribeError::IngestBusy`] naming `table` when held memtable
     /// bytes have reached the memtable budget.
-    fn refuse_at_memtable_budget(&self, table: &str) -> Result<(), ScribeError> {
+    fn refuse_at_memtable_budget(
+        &self,
+        table: &crate::catalog::TableRef,
+    ) -> Result<(), ScribeError> {
         let writable = self
             .memory
             .category_bytes(MemoryCategory::Active)
@@ -1086,9 +1121,7 @@ impl ScribeImpl {
             return Ok(());
         }
         super::record_scribe_rejection("memtable_budget");
-        Err(ScribeError::IngestBusy {
-            table: table.to_owned(),
-        })
+        Err(ScribeError::IngestBusy { table: table.fqn() })
     }
 
     /// Pause one admitted write into `table` at the deterministic
@@ -1548,7 +1581,12 @@ mod tests {
     /// it.
     #[tokio::test]
     async fn the_full_memtable_budget_refuses_writes_as_retryable_pressure() {
+        use crate::namespaces::BifrostNamespace;
+        use crate::tables::{DomainTable as _, UsageHourlyTable};
+
         let scribe = ScribeImpl::new();
+        let table = crate::catalog::TableRef::new(BifrostNamespace::Datasets, "table");
+        let usage = crate::catalog::TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME);
         let budget = usize::try_from(scribe.geometry.memtable_budget_bytes())
             .expect("the budget fits usize");
         let below = scribe
@@ -1556,7 +1594,7 @@ mod tests {
             .try_reserve_ingress(MemoryCategory::Active, budget - 1)
             .expect("writable bytes just below the budget");
         scribe
-            .refuse_at_memtable_budget("table")
+            .refuse_at_memtable_budget(&table)
             .expect("past 7/8 but below the full budget, writes are admitted");
         drop(below);
         let full = scribe
@@ -1565,14 +1603,21 @@ mod tests {
             .expect("writable bytes at the budget");
         assert!(
             matches!(
-                scribe.refuse_at_memtable_budget("table"),
+                scribe.refuse_at_memtable_budget(&table),
                 Err(ScribeError::IngestBusy { .. })
             ),
             "the full budget must refuse as retryable pressure"
         );
+        assert!(
+            matches!(
+                scribe.refuse_at_memtable_budget(&usage),
+                Err(ScribeError::IngestBusy { .. })
+            ),
+            "internal usage deliveries stay bounded by the full memtable ceiling"
+        );
         drop(full);
         scribe
-            .refuse_at_memtable_budget("table")
+            .refuse_at_memtable_budget(&table)
             .expect("admits once writable keys hold less than the budget");
         scribe
             .shutdown(Instant::now() + Duration::from_secs(1))

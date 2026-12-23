@@ -1,0 +1,9 @@
+apiVersion: wyrd/v1
+kind: Mcp
+metadata:
+  name: mlflow
+  version: "1.0.0"
+spec:
+  description: Experiment tracking server reached over MCP.
+  transport: http
+  url: https://mlflow.internal.example/mcp

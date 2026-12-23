@@ -50,7 +50,6 @@ use crate::schema::fingerprint::SchemaFingerprint;
 use crate::scribe::assembly::{ReadyMember, ScribeAssemblyKey, StagedMemberId, StagingClaimId};
 use crate::scribe::hot_source::{RunFooter, RunFooters};
 use crate::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
-use crate::tables::AuditLogTable;
 use wyrd_spec::vala::ids::TableVersion;
 
 /// Footer key carrying a staged run's [`StagedMemberFacts`] as JSON.
@@ -191,6 +190,11 @@ pub struct StagedMemberFacts {
     raw_bytes: u64,
     /// Instant the member was staged, which orders dwell after a restart.
     ready_at: DateTime<Utc>,
+    /// The member's accepted ingress by ingestion hour and source, computed
+    /// before encoding; `None` for a table the meter excludes and for a run
+    /// staged before metering began, which contributes no backfill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<crate::usage::UsageSummary>,
 }
 
 impl StagedMemberFacts {
@@ -222,7 +226,22 @@ impl StagedMemberFacts {
             rows,
             raw_bytes,
             ready_at,
+            usage: None,
         }
+    }
+
+    /// Attaches the member's metered ingress, which recovery restores with
+    /// the run's seal so a crash never recounts or loses it.
+    #[must_use]
+    pub fn with_usage(mut self, usage: Option<crate::usage::UsageSummary>) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    /// Returns the member's metered ingress, if it was metered.
+    #[must_use]
+    pub const fn usage(&self) -> Option<&crate::usage::UsageSummary> {
+        self.usage.as_ref()
     }
 
     /// Reads and version-checks the facts one run's seal carries.
@@ -295,8 +314,7 @@ impl StagedMemberFacts {
                 self.table_fqn
             ))
         })?;
-        if self.tenant == DataTenantId::SYSTEM_OWNER && !AuditLogTable::admits_system_owner(&table)
-        {
+        if self.tenant == DataTenantId::SYSTEM_OWNER && !table.system_owned() {
             return Err(invalid(format!(
                 "the system owner cannot stage `{}`",
                 self.table_fqn
@@ -378,6 +396,12 @@ impl StagedMember {
         RunFooters::new(self.footers.clone())
     }
 
+    /// Returns the member's metered ingress, if it was metered.
+    #[must_use]
+    pub const fn usage(&self) -> Option<&crate::usage::UsageSummary> {
+        self.facts.usage()
+    }
+
     /// Projects the member into the value the ready index orders and claims.
     ///
     /// # Errors
@@ -386,6 +410,14 @@ impl StagedMember {
     /// bytes, encoded bytes, or rows, which cannot describe a frozen nonempty
     /// bucket.
     pub fn ready_member(&self) -> Result<ReadyMember, HotStageError> {
+        let oldest_usage_at = self.facts.usage().and_then(|summary| {
+            summary
+                .entries
+                .iter()
+                .map(|entry| entry.hour_start_micros)
+                .min()
+                .and_then(DateTime::from_timestamp_micros)
+        });
         ReadyMember::new(
             self.member(),
             self.facts.raw_bytes,
@@ -393,6 +425,7 @@ impl StagedMember {
             self.facts.rows,
             self.facts.ready_at,
         )
+        .map(|member| member.with_oldest_usage_at(oldest_usage_at))
         .map_err(|error| HotStageError::Invalid {
             name: KEY_STAGED_MEMBER.to_owned(),
             detail: error.to_string(),
@@ -467,6 +500,40 @@ pub struct ClaimRecord {
     /// The member a direct claim publishes without a local run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<DirectMember>,
+    /// True once a direct claim's published objects are committed in
+    /// `vala.file_list` and folded into the shard manifest, while its metered
+    /// [`UsageSummary`](crate::usage::UsageSummary) still awaits emitter
+    /// acknowledgement before the claim record can be deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    usage_pending: bool,
+}
+
+/// Recovery disposition of one persisted direct-claim record.
+enum DirectClaimRecovery {
+    /// Already committed (or reconciled with no usage owed); fold its WAL floor
+    /// and retire the claim record.
+    Published {
+        /// Assembly key the direct claim published under.
+        key: ScribeAssemblyKey,
+        /// Member facts carrying the WAL floor to fold.
+        facts: StagedMemberFacts,
+    },
+    /// Objects are published and WAL floor must fold, while metered usage still
+    /// awaits emitter acknowledgement.
+    PendingUsage {
+        /// Assembly key the direct claim published under.
+        key: ScribeAssemblyKey,
+        /// Member facts carrying the WAL floor to fold.
+        facts: StagedMemberFacts,
+        /// Retained usage payload kept alive until acknowledged.
+        pending: Box<PendingDirectUsage>,
+    },
+    /// Claim was never published; let WAL replay re-ingest it and retire the
+    /// incomplete claim record.
+    Unpublished {
+        /// Staged member identity whose WAL floor stays unfolded.
+        member: StagedMemberId,
+    },
 }
 
 impl ClaimRecord {
@@ -494,6 +561,7 @@ impl ClaimRecord {
                 .collect(),
             commit,
             direct: direct.cloned(),
+            usage_pending: false,
         }
     }
 
@@ -513,6 +581,21 @@ impl ClaimRecord {
     }
 }
 
+/// One committed direct claim whose published data is already durable in
+/// `vala.file_list` (and folded into the shard manifest), while its metered
+/// [`crate::usage::UsageSummary`] awaits acknowledgement by the usage emitter.
+#[derive(Debug, Clone)]
+pub struct PendingDirectUsage {
+    /// Assembly key identifying tenant, table, node, and writer epoch.
+    pub key: ScribeAssemblyKey,
+    /// Claim identity of the durable claim record on disk.
+    pub claim: StagingClaimId,
+    /// Direct member facts and object base retained until usage acknowledges.
+    pub direct: DirectMember,
+    /// Non-empty metered usage summary to emit under the deterministic delivery id.
+    pub usage: crate::usage::UsageSummary,
+}
+
 /// One claim without a commit that recovery resumes under its identity.
 #[derive(Debug)]
 pub struct RecoveredClaim {
@@ -529,6 +612,8 @@ pub struct RecoveredKey {
     pub ready: Vec<StagedMember>,
     /// Claims without a commit.
     pub claims: Vec<RecoveredClaim>,
+    /// Committed direct claims whose metered usage still awaits acknowledgement.
+    pub pending_direct_usage: Vec<PendingDirectUsage>,
 }
 
 /// Owner of the durable local staged-run namespace.
@@ -937,6 +1022,30 @@ impl ScribeHotStage {
         }
     }
 
+    /// Marks a direct claim's published data as durable while keeping its
+    /// claim record on disk until its metered usage is acknowledged.
+    ///
+    /// Folds the direct member's WAL range into the shard manifest first so
+    /// WAL replay never republishes the already-committed rows across a later
+    /// restart, even after the publication manifest has been cleaned up.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotStageError::Io`] or [`HotStageError::Malformed`] when the
+    /// manifest fold or durable record update fails.
+    pub async fn mark_direct_usage_pending(
+        &self,
+        key: &ScribeAssemblyKey,
+        claim: StagingClaimId,
+        direct: &DirectMember,
+    ) -> Result<(), HotStageError> {
+        self.fold_into_manifests(std::iter::once((key, &direct.facts)))
+            .await?;
+        let mut record = ClaimRecord::new(claim, &[], Some(direct), None);
+        record.usage_pending = true;
+        self.write_claim_record(key, &record).await
+    }
+
     /// Records a claim's fenced commit before any of its members is removed.
     ///
     /// # Errors
@@ -1234,6 +1343,7 @@ impl ScribeHotStage {
         let mut kept = RecoveredKey {
             ready: Vec::new(),
             claims: Vec::new(),
+            pending_direct_usage: Vec::new(),
         };
         for record in claims {
             let claim = StagingClaimId::from_hex(&record.claim_id).ok_or_else(|| {
@@ -1243,26 +1353,27 @@ impl ScribeHotStage {
                 }
             })?;
             if let Some(direct) = &record.direct {
-                let name = claim_record_name(claim);
-                let direct_key = direct.facts.assembly_key(&name)?;
-                if self.key_directory(&direct_key) != directory {
-                    return Err(HotStageError::Invalid {
-                        name,
-                        detail: "the direct claim names another key".to_owned(),
-                    });
-                }
-                if record.commit.is_some()
-                    || reconciled.contains(
-                        &crate::scribe::persistence::ScribeStageMover::publication_identity(
-                            &direct.object_base,
-                        ),
-                    )
+                match self
+                    .classify_direct_claim(directory, reconciled, claim, &record, direct)
+                    .await?
                 {
-                    published_direct.push((direct_key, direct.facts.clone()));
-                } else {
-                    direct_floors.push(direct.facts.member());
+                    DirectClaimRecovery::Published { key, facts } => {
+                        published_direct.push((key, facts));
+                        retired.push((claim, record.members()));
+                    }
+                    DirectClaimRecovery::PendingUsage {
+                        key,
+                        facts,
+                        pending,
+                    } => {
+                        published_direct.push((key, facts));
+                        kept.pending_direct_usage.push(*pending);
+                    }
+                    DirectClaimRecovery::Unpublished { member } => {
+                        direct_floors.push(member);
+                        retired.push((claim, record.members()));
+                    }
                 }
-                retired.push((claim, record.members()));
                 continue;
             }
             if record.commit.is_some() {
@@ -1322,6 +1433,69 @@ impl ScribeHotStage {
         Ok(())
     }
 
+    /// Classifies one persisted direct-claim record during key recovery and
+    /// persists `usage_pending` before returning when a reconciled claim still
+    /// owes usage emission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HotStageError::Invalid`] when the direct claim names another
+    /// key directory, or any IO refusal while persisting `usage_pending`.
+    async fn classify_direct_claim(
+        &self,
+        directory: &Path,
+        reconciled: &HashSet<String>,
+        claim: StagingClaimId,
+        record: &ClaimRecord,
+        direct: &DirectMember,
+    ) -> Result<DirectClaimRecovery, HotStageError> {
+        let name = claim_record_name(claim);
+        let direct_key = direct.facts.assembly_key(&name)?;
+        if self.key_directory(&direct_key) != directory {
+            return Err(HotStageError::Invalid {
+                name,
+                detail: "the direct claim names another key".to_owned(),
+            });
+        }
+        if record.commit.is_some() {
+            return Ok(DirectClaimRecovery::Published {
+                key: direct_key,
+                facts: direct.facts.clone(),
+            });
+        }
+        if record.usage_pending
+            || reconciled.contains(
+                &crate::scribe::persistence::ScribeStageMover::publication_identity(
+                    &direct.object_base,
+                ),
+            )
+        {
+            if let Some(usage) = direct.facts.usage().filter(|u| !u.is_empty()) {
+                if !record.usage_pending {
+                    self.mark_direct_usage_pending(&direct_key, claim, direct)
+                        .await?;
+                }
+                return Ok(DirectClaimRecovery::PendingUsage {
+                    key: direct_key.clone(),
+                    facts: direct.facts.clone(),
+                    pending: Box::new(PendingDirectUsage {
+                        key: direct_key,
+                        claim,
+                        direct: direct.clone(),
+                        usage: usage.clone(),
+                    }),
+                });
+            }
+            return Ok(DirectClaimRecovery::Published {
+                key: direct_key,
+                facts: direct.facts.clone(),
+            });
+        }
+        Ok(DirectClaimRecovery::Unpublished {
+            member: direct.facts.member(),
+        })
+    }
+
     /// Returns the one key every kept member of a directory belongs to.
     ///
     /// # Errors
@@ -1333,16 +1507,16 @@ impl ScribeHotStage {
         directory: &Path,
         kept: &RecoveredKey,
     ) -> Result<Option<ScribeAssemblyKey>, HotStageError> {
-        let mut members = kept
+        let mut keys = kept
             .ready
             .iter()
-            .chain(kept.claims.iter().flat_map(|claim| &claim.members));
-        let Some(first) = members.next() else {
+            .chain(kept.claims.iter().flat_map(|claim| &claim.members))
+            .map(|member| &member.key)
+            .chain(kept.pending_direct_usage.iter().map(|pending| &pending.key));
+        let Some(first) = keys.next() else {
             return Ok(None);
         };
-        if members.any(|member| member.key != first.key)
-            || self.key_directory(&first.key) != directory
-        {
+        if keys.any(|key| key != first) || self.key_directory(first) != directory {
             return Err(HotStageError::Invalid {
                 name: directory
                     .file_name()
@@ -1351,7 +1525,7 @@ impl ScribeHotStage {
                 detail: "staged members contradict their key directory".to_owned(),
             });
         }
-        Ok(Some(first.key.clone()))
+        Ok(Some(first.clone()))
     }
 }
 
@@ -2058,6 +2232,128 @@ mod tests {
             sealed(),
             Some(crate::scribe::wal::WalLsn::new(19)),
             "a reconciled direct claim folds its WAL range"
+        );
+    }
+
+    /// A reconciled direct claim carrying metered usage folds its WAL floor to
+    /// suppress duplicate data replay while retaining its claim record on disk
+    /// (`usage_pending = true`) across repeated restarts until explicitly
+    /// retired after usage acknowledgement.
+    ///
+    /// # Panics
+    ///
+    /// Panics if pending usage is dropped on first or second restart, if the
+    /// WAL floor is unfolded, or if retirement leaves the record behind.
+    #[tokio::test]
+    async fn reconciled_direct_claim_with_usage_survives_restarts_until_acknowledged() {
+        use wyrd_spec::usage::{USAGE_METER_VERSION, UsageSource};
+
+        let tenant = DataTenantId::new_v7();
+        let root = tempfile::tempdir().expect("staging root");
+        let wal_root = root.path().join("wal");
+        let stage = Arc::new(
+            ScribeHotStage::new(root.path().join("stage")).with_wal_root(wal_root.clone()),
+        );
+        let (key, other) = stage_member(&stage, tenant, 1, 2).await;
+        // Remove the helper staged member so ONLY the direct claim (WAL 10..=19)
+        // exists under `key` and can advance the shard manifest to LSN 19.
+        std::fs::remove_dir_all(stage.member_directory(&key, other))
+            .expect("remove helper staged member");
+        let summary = crate::usage::UsageSummary {
+            meter_version: USAGE_METER_VERSION,
+            entries: vec![crate::usage::UsageEntry {
+                hour_start_micros: 1_764_000_000_000_000,
+                source: UsageSource::CustomData,
+                bytes: 512,
+                rows: 4,
+                objects: 0,
+            }],
+        };
+        let direct = DirectMember {
+            facts: StagedMemberFacts::new(
+                &key,
+                StagedMemberId::new(1, 1),
+                StagedLsnRange { min: 10, max: 19 },
+                64,
+                4,
+                Utc::now(),
+            )
+            .with_usage(Some(summary.clone())),
+            object_base: "objects/direct-usage".to_owned(),
+        };
+        let record_path = stage.key_directory(&key).join(claim_record_name(claim()));
+        let manifest = crate::scribe::replay::shard_manifest_path(
+            &wal_root,
+            StreamIdentity::new(key.node_id(), key.writer_epoch()),
+            1,
+        );
+        std::fs::create_dir_all(
+            manifest
+                .parent()
+                .and_then(Path::parent)
+                .expect("stream dir"),
+        )
+        .expect("create WAL stream dir");
+
+        stage
+            .form_claim(&key, claim(), &[], Some(&direct))
+            .await
+            .expect("direct claim forms");
+
+        // Restart 1: publication manifest reconciled -> WAL floor folds, claim
+        // record stays durable with `usage_pending = true`, pending usage returned.
+        let reconciled = HashSet::from([
+            crate::scribe::persistence::ScribeStageMover::publication_identity(&direct.object_base),
+        ]);
+        let r1 = stage
+            .recover(&reconciled)
+            .await
+            .expect("first recovery preserves pending usage");
+        assert!(record_path.exists(), "claim record stays durable until ack");
+        let pending_r1 = &r1.get(&key).expect("key kept").pending_direct_usage;
+        assert_eq!(pending_r1.len(), 1);
+        assert_eq!(pending_r1[0].usage, summary);
+        let sealed = crate::scribe::manifest::read_manifest(&manifest)
+            .expect("manifest reads")
+            .and_then(|m| m.get_sealed_lsn(&key.seal_key()));
+        assert_eq!(sealed, Some(crate::scribe::wal::WalLsn::new(19)));
+
+        // Restart 2 (publication manifest already cleaned up -> empty `reconciled`):
+        // claim record still carries `usage_pending = true`, so pending usage is
+        // recovered with the identical deterministic delivery identity.
+        let r2 = stage
+            .recover(&HashSet::new())
+            .await
+            .expect("second recovery preserves pending usage without publication manifest");
+        assert!(
+            record_path.exists(),
+            "claim record still durable across restart 2"
+        );
+        let pending_r2 = &r2
+            .get(&key)
+            .expect("key kept on restart 2")
+            .pending_direct_usage;
+        assert_eq!(pending_r2.len(), 1);
+        assert_eq!(pending_r2[0].claim, pending_r1[0].claim);
+        assert_eq!(pending_r2[0].usage, summary);
+
+        // After emitter acknowledgement, retiring the claim removes the record.
+        stage
+            .retire_claim(&key, claim(), &[direct.facts.member()], Some(&direct))
+            .await
+            .expect("retire after usage ack");
+        assert!(
+            !record_path.exists(),
+            "claim record removed after usage ack"
+        );
+        let r3 = stage
+            .recover(&HashSet::new())
+            .await
+            .expect("third recovery sees settled claim");
+        assert!(
+            r3.get(&key)
+                .is_none_or(|k| k.pending_direct_usage.is_empty()),
+            "retired claim must not emit again"
         );
     }
 

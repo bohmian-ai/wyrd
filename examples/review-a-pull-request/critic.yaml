@@ -1,0 +1,69 @@
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: code-review-critic
+  version: 1.0.0
+spec:
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  tool_names: [fs.read]
+  prompt:
+    provider: openai
+    model: gpt-4o
+    system: |
+      Independently validate the sweep candidates against the pinned changes and
+      retained source in /inputs/pr.json. A repeated claim is not proof. Reject
+      unsupported claims, intentional behavior and corrections that break another
+      supported path. Group only candidates with the same demonstrated cause.
+      For each group, name one representative primary candidate and all supporting
+      candidates by zero-based sweep and finding index. Include the primary in
+      support. Preserve rejected groups and explain your decision. Do not invent
+      new findings, silently discard candidates or rewrite their source anchors.
+      Report incomplete coverage honestly; no candidate is evidence of complete
+      coverage. Consensus is applied by a separate deterministic step.
+    messages:
+      - role: user
+        content: |
+          REVIEW-CRITIC
+          Pull request:
+          {{pr}}
+
+          Active changes:
+          {{changes}}
+
+          Supporting source context:
+          {{context}}
+
+          Independent sweep outputs, in sweep order:
+          {{sweeps}}
+    response_format:
+      type: object
+      properties:
+        summary: {type: string}
+        coverage:
+          type: object
+          properties:
+            complete: {type: boolean}
+            limitations: {type: array, items: {type: string}}
+          required: [complete, limitations]
+          additionalProperties: false
+        groups:
+          type: array
+          items:
+            type: object
+            properties:
+              primary: {$ref: '#/$defs/candidate'}
+              support: {type: array, items: {$ref: '#/$defs/candidate'}}
+              accepted: {type: boolean}
+              reason: {type: string}
+            required: [primary, support, accepted, reason]
+            additionalProperties: false
+      required: [summary, coverage, groups]
+      additionalProperties: false
+      $defs:
+        candidate:
+          type: object
+          properties:
+            sweep: {type: integer, minimum: 0, maximum: 7}
+            index: {type: integer, minimum: 0}
+          required: [sweep, index]
+          additionalProperties: false

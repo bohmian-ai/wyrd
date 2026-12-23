@@ -1,56 +1,24 @@
-# Wyrd UI Working Map
+# Wyrd console working map
 
-Paths are relative to `crates/wyrd/wyrd-server/wyrd-ui`.
+Paths start at `crates/wyrd/wyrd-server/wyrd-ui` unless noted.
 
-## Brand (`brand/`)
-
-- `DESIGN.md`: doctrine. `palette.json`: canonical tokens. `components.json`: component
-  contracts. `gen-theme.mjs`: emits every token projection and the mark SVGs.
-- `renders/styleguide.html`: the rendered visual reference. `renders/product/`: older
-  route sheets whose visual treatment is superseded (see its README).
-
-A change's approved page mock lives in `changes/active/<slug>/design/mock/`.
-
-## Component package (`packages/ui/src/lib`, published as `wyrd-ai-ui`)
-
-- `components/*.svelte`: every reusable component, exported from `index.ts`.
-- `schemas.ts`: Zod input schemas, the view-document schema, and the layout schema.
-  `scripts/catalog.ts` derives `catalog.json` (and `problems.json` from the Rust error
-  catalog) from them.
-- `contract.ts`: the read contract (`Executor`, `Problem`, `wyrdProblem`) shared by
-  loaders, executors, and components. Domain types come from `wyrd-ai` wire types.
-- `loaders.ts`: portable loaders. They plan reads, run them through an executor, and
-  shape the props. No Node, browser, or credential.
-- `node.ts`: server-only executor over the `wyrd-ai` SDK. `mcp.ts`: the MCP App
-  executor over `App.callServerTool`.
-- `view.ts` and `WyrdView.svelte`: render a view document; `mountView` serves non-Svelte
-  hosts.
-- `format.ts`: display formatting. `theme.css`: generated tokens.
-- `src/app/main.ts`: the standalone MCP App bundle (`wyrd-view.html`).
-
-`examples/ui-app` is a second consumer of the package; keep its contract working.
-
-## Host app (`src/`)
-
-- `hooks.server.ts`: per-request session handling and the browser side of the
-  authorization server.
-- `lib/server/`: server-only code. `auth/` (sessions), `upstream.ts` (the internal
-  server origin), `problem.ts` (safe problem projection), `form.ts`, `routing/`,
-  `development.ts` (local sign-in, unavailable in production builds).
-- `lib/theme.svelte.ts`: the light/dark mode state and its cookie.
-- `lib/cards-host.ts`, `lib/observe-host.ts`, `lib/verify-host.ts`: URL state for the
-  Cards, Observe and Verify pages.
-- `lib/ui-fixtures.ts`: synthetic component data for `_gallery` and the tests.
-- `routes/t/[tenantKey]/`: tenant pages (`cards`, `cards/detail`, `observe`, `verify`,
-  `query`, `settings`). `login`, `signup`, and `reset` use `+page@.svelte` to escape the
-  tenant shell. `ui/load/+server.ts` loads one catalog panel for the browser session.
-- `routes/_gallery`: the dev component gallery.
-
-## Where a change goes
-
-- A reusable visual or data component goes in the package, never in `src/lib/components`.
-- A component used only by one page stays beside that route.
-- Code that must hold a credential or reach the backend goes in `src/lib/server/` or a
-  `+page.server.ts`/`+server.ts`.
-- A type stays with its feature until a second feature needs it. Wire types come from
-  `wyrd-ai`; never redeclare them.
+- `brand/DESIGN.md`, `brand/palette.json`, `brand/gen-theme.mjs` own visual
+  rules, token input and generation. Check all generated consumers.
+- `spa/` owns the single Rust-embedded TanStack Router + TanStack Query SPA:
+  - `spa/generated/contracts.ts` is generated from `wyrd-spec` via
+    `mise run codegen:regen` (never hand-edited).
+  - `spa/lib/http.ts` is the sole same-origin `fetch` and JSON wire owner.
+  - `spa/lib/problems.ts` owns RFC 9457 server problems and local failures.
+  - `spa/lib/queries.ts` owns query keys, fetch options, and invalidations.
+  - `spa/components/ui/core.tsx` and `spa/components/` hold internal reusable
+    presentation components; keep them independent of transport.
+- `tests/` holds the real-server Chromium journeys (`account`, `onboarding`,
+  `production-auth`), `tests/support/`, and TypeScript Compiler API boundary
+  checks (`tests/boundaries.test.ts`).
+- `crates/wyrd-spec` owns wire contracts. `crates/wyrd/wyrd-server` owns
+  authentication, static serving, query compilation and product behavior.
+  Bifrost serves retained evidence. Postgres serves control metadata.
+- Full authored SQL belongs to Workbench and authored dashboard panels.
+  Product searches supply structured inputs and optional bounded predicates.
+- Use the assigned packet's coverage table to locate the selected studies.
+  Keep the host, tests and documentation aligned when retiring a surface.

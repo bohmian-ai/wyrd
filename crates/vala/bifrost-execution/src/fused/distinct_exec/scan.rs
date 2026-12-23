@@ -1371,18 +1371,24 @@ impl PreparedDistinctScan {
             None => CancellationToken::new(),
         };
         let _cancel_on_drop = CancelOnDropGuard(invocation_cancel.clone());
-        let object_store = context
+        let raw_object_store = context
             .runtime_env()
             .object_store(&self.spec.file_scan_config.object_store_url)?;
-        let dict_slice_tasks = self
-            .resolve_scan_queues(
+        let (object_store, read_tracker) =
+            super::memory::TrackedReadStore::wrap(raw_object_store);
+        let dict_slice_tasks = Self::settle_on_err(
+            self.resolve_scan_queues(
                 &object_store,
                 &invocation_cancel,
                 substrate,
                 #[cfg(any(test, feature = "test-support"))]
                 scan_probe.as_ref(),
             )
-            .await?;
+            .await,
+            &invocation_cancel,
+            &read_tracker,
+        )
+        .await?;
         if self.worker_count == 0 {
             return self
                 .execute_empty_merge(layout, substrate.exec_metrics.clone())
@@ -1396,8 +1402,8 @@ impl PreparedDistinctScan {
             self.worker_count,
             &self.pool,
         )?;
-        let workers = self
-            .run_workers(
+        let workers = Self::settle_on_err(
+            self.run_workers(
                 &WorkerSpawnCtx {
                     object_store: &object_store,
                     invocation_cancel: &invocation_cancel,
@@ -1410,7 +1416,11 @@ impl PreparedDistinctScan {
                 #[cfg(any(test, feature = "test-support"))]
                 scan_probe.clone(),
             )
-            .await?;
+            .await,
+            &invocation_cancel,
+            &read_tracker,
+        )
+        .await?;
 
         merge_worker_results(
             layout,
@@ -1423,6 +1433,28 @@ impl PreparedDistinctScan {
             scan_probe,
         )
         .await
+    }
+
+    /// On error, cancels `invocation_cancel` and awaits settlement of every
+    /// tracked [`ObjectStore`] read future before propagating the error.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the original [`DataFusionError`] from `result` once all
+    /// in-flight reads have settled.
+    async fn settle_on_err<T>(
+        result: DataFusionResult<T>,
+        invocation_cancel: &CancellationToken,
+        read_tracker: &super::memory::InFlightReadTracker,
+    ) -> DataFusionResult<T> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                invocation_cancel.cancel();
+                read_tracker.wait_idle().await;
+                Err(err)
+            }
+        }
     }
 
     /// Spawns workers, drains their ingest results, and releases scan queues.

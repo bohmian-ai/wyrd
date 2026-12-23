@@ -6,7 +6,7 @@ import { z } from "zod";
 import { Bifrost, Gateway, type SpanRecord, TableConfig, WyrdClient, type WyrdState } from "wyrd-ai";
 
 import { assistantTest } from "../support/assistant.js";
-import { ancestry, timeline } from "../support/server.js";
+import { ancestry, tenantUrl, timeline } from "../support/server.js";
 
 vi.setConfig({ testTimeout: 120_000 });
 
@@ -228,7 +228,7 @@ test("service action timeline is one connected tree", async ({ server, assistant
 
 test("another tenant cannot read the timeline", async ({ server }) => {
   const token = await WyrdClient.connect().accessToken();
-  const listed = await fetch(`${server.baseUrl}/v1/bifrost/tables`, {
+  const listed = await fetch(`${tenantUrl(server)}/bifrost/tables`, {
     headers: { "x-wyrd-access-token": `Bearer ${token}`, traceparent: `00-${CALLER_TRACE}-${CALLER_SPAN}-01` },
   });
   expect(listed.status).toBe(200);

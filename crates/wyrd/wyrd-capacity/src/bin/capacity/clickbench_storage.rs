@@ -261,6 +261,8 @@ pub(super) async fn measure_cold_startup_time(
         sql: format!("SELECT 1 FROM {HITS_TABLE} LIMIT 0"),
         params: Vec::new(),
         deadline_ms: Some(QUERY_DEADLINE_MS),
+        row_limit: None,
+        profile: false,
     };
     let limits = query_limits();
     let mut samples = [0.0_f64; 3];

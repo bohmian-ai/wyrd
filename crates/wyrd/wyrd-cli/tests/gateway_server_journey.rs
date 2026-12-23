@@ -122,9 +122,11 @@ fn document(dir: &Path, name: &str, value: &Value) -> String {
 }
 
 /// An administrator drives the credential, deployment, and capture lifecycle
-/// through the compiled CLI, renewing a managed credential's encryption without
-/// rotating it; a reader is denied and a referenced credential cannot be
-/// deleted.
+/// through the compiled CLI and reads Gateway status, renewing a managed
+/// credential's encryption without rotating it and including a Gemini
+/// deployment declaring the `decisions` capability and an `OpenAI` one refused
+/// for it; a reader is denied and a
+/// referenced credential cannot be deleted.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the serialized Postgres-backed CLI journey lane"]
 async fn gateway_commands_manage_redacted_tenant_configuration() {
@@ -193,6 +195,77 @@ async fn gateway_commands_manage_redacted_tenant_configuration() {
     let listed = ok_json(&gateway(&endpoint, &token, &["deployment", "list"]));
     assert_eq!(listed.as_array().map(Vec::len), Some(1));
 
+    // Gemini Decisions is an ordinary capability: a Gemini deployment
+    // declares and reads it back, and an adapter that cannot serve it is
+    // refused.
+    ok_json(&gateway_stdin(
+        &endpoint,
+        &token,
+        &["credential", "put", "--file", "-"],
+        &json!({
+            "name": "google",
+            "provider": "gemini",
+            "source": {"managed_secret": {"secret": "google-cli-key"}},
+        })
+        .to_string(),
+    ));
+    let decide = document(
+        dir.path(),
+        "decide.json",
+        &json!({
+            "name": "decide",
+            "adapter": "gemini",
+            "auth": {"api_key_header": {"header": "x-goog-api-key", "credential": "google"}},
+            "capabilities": ["decisions"],
+        }),
+    );
+    ok_json(&gateway(
+        &endpoint,
+        &token,
+        &["deployment", "put", "--file", &decide],
+    ));
+    assert_eq!(
+        ok_json(&gateway(
+            &endpoint,
+            &token,
+            &["deployment", "get", "decide"]
+        ))["capabilities"],
+        json!(["decisions"])
+    );
+    let mismatched = document(
+        dir.path(),
+        "mismatched.json",
+        &json!({
+            "name": "mismatched",
+            "adapter": "openai",
+            "auth": {"bearer": {"credential": "primary"}},
+            "capabilities": ["decisions"],
+        }),
+    );
+    let refused = problem(&gateway(
+        &endpoint,
+        &token,
+        &["deployment", "put", "--file", &mismatched],
+    ));
+    assert_eq!(
+        (&refused["status"], &refused["code"]),
+        (
+            &json!(400),
+            &json!("WYRD_GATEWAY_400_INVALID_CONFIGURATION")
+        ),
+        "{refused}"
+    );
+    ok_json(&gateway(
+        &endpoint,
+        &token,
+        &["deployment", "delete", "decide"],
+    ));
+    ok_json(&gateway(
+        &endpoint,
+        &token,
+        &["credential", "delete", "google"],
+    ));
+
     let conflict = problem(&gateway(
         &endpoint,
         &token,
@@ -235,6 +308,21 @@ async fn gateway_commands_manage_redacted_tenant_configuration() {
     assert_eq!(
         ok_json(&gateway(&endpoint, &token, &["capture-policy", "get"])),
         written
+    );
+
+    // Status reads what enforcement holds: no catalog answers this server,
+    // no quota is configured, and no call has been recorded.
+    let status = ok_json(&gateway(&endpoint, &token, &["status"]));
+    assert_eq!(status["catalog"]["source"], "genai-prices", "{status}");
+    assert_eq!(status["catalog"]["state"], "unavailable", "{status}");
+    assert_eq!(status["quotas"], json!([]), "{status}");
+    assert_eq!(
+        (
+            &status["recording"]["staged"],
+            &status["recording"]["dropped"]
+        ),
+        (&json!(0), &json!(0)),
+        "{status}"
     );
 
     // A managed secret is submitted on stdin, rotated the same way, and is
@@ -337,6 +425,12 @@ async fn gateway_commands_manage_redacted_tenant_configuration() {
         &["credential", "list"],
     ));
     assert_eq!(denied["status"], 403, "{denied}");
+    let denied_status = problem(&gateway(
+        &endpoint,
+        reader.jwt().expect("reader jwt"),
+        &["status"],
+    ));
+    assert_eq!(denied_status["status"], 403, "{denied_status}");
     server.shutdown().await.expect("test server shuts down");
 }
 

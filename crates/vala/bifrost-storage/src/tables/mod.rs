@@ -18,6 +18,7 @@ use wyrd_spec::vala::api::{
     NullOrderWire, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,
     SortDirectionWire, SortKeyWire,
 };
+pub use wyrd_spec::vala::expiration::ExpirationDeclaration;
 use wyrd_spec::vala::managed_columns::{
     DEPLOYMENT_ENVIRONMENT, RUN_ID, SERVICE_NAME, SERVICE_VERSION, SUBJECT_CARD_UID, SUBJECT_KIND,
     SUBJECT_NAME, SUBJECT_VERSION, WORKLOAD_CARD_UID, WYRD_INGESTED_AT,
@@ -27,24 +28,35 @@ use wyrd_types::variant::is_variant;
 
 pub mod audit;
 pub mod drift;
+pub mod experiments;
 pub mod fields;
 pub mod gateway;
+pub mod github;
 pub mod identity;
 pub mod logs;
 pub mod managed_columns;
 pub mod metrics;
+pub mod rum;
 pub mod signal;
 pub mod staged;
 pub mod storage;
 pub mod traces;
 pub mod verification;
 
-pub use audit::AuditLogTable;
+pub use audit::{
+    AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable, StorageHourlyTable,
+    UsageHourlyTable,
+};
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
+pub use experiments::{
+    ArtifactsTable, HardwareTable, MetricsTable, ParametersTable, RunCardsTable, RunsTable,
+};
 pub use gateway::CallsTable;
+pub use github::PullRequestReviewsTable;
 pub use logs::RecordsTable;
 pub use metrics::{PointsTable, SeriesTable};
+pub use rum::EventsTable as RumEventsTable;
 pub use storage::ObjectsTable;
 pub use traces::SpansTable;
 pub use verification::{
@@ -336,6 +348,8 @@ pub struct BuiltinTableDefinition {
     /// row, the Parquet Bloom recipe, and every partition identity — is derived
     /// from that one canonical layout.
     pub physical_layout: fn() -> PhysicalLayoutWire,
+    /// Declared expiration eligibility; see [`DomainTable::EXPIRATION`].
+    pub expiration: ExpirationDeclaration,
 }
 
 /// Enforce the Variant contract over one supplied batch at the trust boundary.
@@ -605,6 +619,16 @@ pub trait DomainTable: Send + Sync + 'static {
     /// The pre-declared validator refuses a row that sets only some children
     /// of one of these columns; see [`refuse_partial_structs`].
     const WHOLE_STRUCTS: &'static [&'static str] = &[];
+
+    /// Whether, and under whose horizon, Forge may expire this table's whole
+    /// UTC time partitions.
+    ///
+    /// Retained by default: Wyrd makes no retention decision for a tenant. A
+    /// table opts in by declaring [`ExpirationDeclaration::Tenant`] (tenant
+    /// administrators set the horizon, optionally bounded below and
+    /// defaulted) or [`ExpirationDeclaration::Deployment`] (deployment
+    /// configuration sets it and tenants cannot write it).
+    const EXPIRATION: ExpirationDeclaration = ExpirationDeclaration::Retained;
 
     /// User-owned fields, excluding correlation and system fields.
     fn arrow_fields() -> Vec<Field>;
@@ -1253,11 +1277,12 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
         canonical_validator: T::CANONICAL_VALIDATOR,
         derived_columns: T::DERIVED_COLUMNS,
         physical_layout: T::physical_layout,
+        expiration: T::EXPIRATION,
     }
 }
 
-/// The single canonical list of fourteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
+/// The single canonical list of twenty-five server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 25] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1270,13 +1295,24 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 14] = [
     definition::<EvidenceTable>(),
     definition::<ApprovalsTable>(),
     definition::<AuditLogTable>(),
+    definition::<QueryProfilesTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
+    definition::<RunsTable>(),
+    definition::<ParametersTable>(),
+    definition::<MetricsTable>(),
+    definition::<HardwareTable>(),
+    definition::<ArtifactsTable>(),
+    definition::<RunCardsTable>(),
+    definition::<RumEventsTable>(),
+    definition::<UsageHourlyTable>(),
+    definition::<StorageHourlyTable>(),
+    definition::<PullRequestReviewsTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 14] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 25] {
     &BUILTIN_TABLES
 }
 
@@ -1288,7 +1324,74 @@ pub fn builtin_table(namespace: &str, name: &str) -> Option<&'static BuiltinTabl
         .find(|definition| definition.namespace == namespace && definition.name == name)
 }
 
-/// Return the fourteen built-in logical FQNs in canonical order.
+/// Resolve the declared expiration eligibility of one logical table.
+///
+/// A built-in answers its own [`DomainTable::EXPIRATION`]; every
+/// caller-registered `bifrost.datasets` table is tenant-owned with no bound or
+/// default, so it is retained until a tenant administrator stores a horizon;
+/// any other name is retained.
+#[must_use]
+pub fn table_expiration(
+    namespace: crate::namespaces::BifrostNamespace,
+    name: &str,
+) -> ExpirationDeclaration {
+    let builtin = BUILTIN_TABLES.iter().find(|definition| {
+        definition.name == name
+            && crate::namespaces::BifrostNamespace::from_domain_namespace(definition.namespace)
+                == Some(namespace)
+    });
+    match builtin {
+        Some(definition) => definition.expiration,
+        None if namespace == crate::namespaces::BifrostNamespace::Datasets => {
+            ExpirationDeclaration::TENANT
+        }
+        None => ExpirationDeclaration::Retained,
+    }
+}
+
+/// The system owner's private platform diagnostics binding,
+/// `bifrost.traces.spans` under [`wyrd_spec::DataTenantId::SYSTEM_OWNER`].
+///
+/// The table definition itself is retained, so every tenant's own spans keep
+/// their existing retention; only this one binding carries a horizon.
+pub const PLATFORM_DIAGNOSTICS: (crate::namespaces::BifrostNamespace, &str) =
+    (crate::namespaces::BifrostNamespace::Traces, "spans");
+
+/// The deployment-owned expiration of the [`PLATFORM_DIAGNOSTICS`] binding:
+/// the fixed platform trace visibility window,
+/// [`wyrd_spec::platform_telemetry::RETENTION_DAYS`], which no tenant can
+/// write or clear.
+pub const PLATFORM_DIAGNOSTICS_EXPIRATION: ExpirationDeclaration =
+    ExpirationDeclaration::Deployment {
+        horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
+            wyrd_spec::platform_telemetry::RETENTION_DAYS,
+        ),
+    };
+
+/// Every built-in table that declares expiration, as `(namespace, name,
+/// declaration)`.
+///
+/// Forge reads this to find tables whose horizon applies without any tenant
+/// policy row: deployment-owned tables and tenant tables with a default.
+pub fn expirable_builtins() -> impl Iterator<
+    Item = (
+        crate::namespaces::BifrostNamespace,
+        &'static str,
+        ExpirationDeclaration,
+    ),
+> {
+    BUILTIN_TABLES.iter().filter_map(|definition| {
+        let namespace =
+            crate::namespaces::BifrostNamespace::from_domain_namespace(definition.namespace)?;
+        (definition.expiration != ExpirationDeclaration::Retained).then_some((
+            namespace,
+            definition.name,
+            definition.expiration,
+        ))
+    })
+}
+
+/// Return the twenty-five built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1297,5 +1400,7 @@ pub fn builtin_fqns() -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+mod expiration_tests;
 #[cfg(test)]
 mod tests;

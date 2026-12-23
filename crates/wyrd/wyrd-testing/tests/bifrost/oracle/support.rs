@@ -5,7 +5,9 @@
 //! reading a journey does not mean reading this file first. Contains no
 //! tests.
 
-use arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
+use arrow::array::{
+    ArrayRef, FixedSizeBinaryArray, Int64Array, StringArray, TimestampMicrosecondArray,
+};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use bifrost_oracle::catalog::{CreateTableRequest, TableRef, TenantTableBinding};
@@ -445,6 +447,9 @@ pub(crate) async fn seed_foreign_hot_row(
                         .clone(),
                 ),
             ),
+            Arc::new(FixedSizeBinaryArray::try_from_iter(
+                [uuid::Uuid::now_v7().into_bytes()].into_iter(),
+            )?),
         ],
     )?;
     let path = format!("{}/{path_tag}.{VORTEX_EXTENSION}", binding.object_prefix);
@@ -496,6 +501,8 @@ pub(crate) async fn query_rows(client: &WyrdClient, table: &str) -> Result<u64, 
                 "SELECT id, filter_key, unused_payload FROM bifrost.bifrost.{table} ORDER BY id"
             ),
             deadline_ms: None,
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let mut rows = 0_u64;
@@ -999,6 +1006,8 @@ pub(crate) async fn run_rows(
             sql: sql.to_owned(),
             deadline_ms: Some(30_000),
             params: Vec::new(),
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let mut rows = Vec::new();

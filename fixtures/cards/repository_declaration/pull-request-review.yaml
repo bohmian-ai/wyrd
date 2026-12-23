@@ -1,0 +1,39 @@
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: pull-request-review
+  version: 1.0.0
+spec:
+  description: Extract the pull request and review it as one code review report.
+  steps:
+    - id: pr
+      action: {kind: extract, extractor: pull_request}
+    - id: review
+      depends_on: [pr]
+      action:
+        kind: code
+        entrypoint: review
+        inputs: {}
+        source:
+          inline: |
+            def review():
+                at = lambda path, start, end: {'path': path, 'commit': 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'start_line': start, 'end_line': end}
+                return {
+                    'format': 'code_review', 'version': 1,
+                    'summary': 'The handler trims ids but still compares them case-sensitively.',
+                    'coverage': {'complete': False, 'limitations': ['Tests were not read.']},
+                    'findings': [
+                        {'id': 'F-1', 'severity': 'high', 'confidence': 'high', 'title': 'Ids are not lower-cased',
+                         'explanation': 'lookupUser compares ids exactly, so mixed-case ids miss.',
+                         'locations': [at('src/handler.ts', 3, 3)], 'evidence': [at('src/user.ts', 2, 2)],
+                         'remediation': {'explanation': 'Lower-case the trimmed id.',
+                                         'suggested_edit': {'location': at('src/handler.ts', 3, 3),
+                                                            'replacement': 'export const handle = (id: string) => lookupUser(id.trim().toLowerCase());'}}},
+                        {'id': 'F-2', 'severity': 'low', 'confidence': 'medium', 'title': 'No test covers trimming',
+                         'explanation': 'Nothing exercises the new trim.', 'locations': [], 'evidence': [], 'remediation': None},
+                    ],
+                }
+  requirements:
+    - id: changes
+      statement: The reviewed change touches a file
+      check: {kind: assert, path: steps.pr.output.changes.files, operator: is_non_empty}

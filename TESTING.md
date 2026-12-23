@@ -10,7 +10,7 @@ works. **A lower tier never substitutes for a missing higher one.**
 
 | Tier | What it drives | Where it lives | Needs |
 |---|---|---|---|
-| 1 — user journey | the real SDK against a real server, client → server → client | `crates/wyrd/wyrd-testing/tests/`, `crates/wyrd/wyrd-mcp/tests/`, `wyrd-client`'s `pg_bifrost_e2e` | Postgres + booted server |
+| 1 — user journey | the real SDK against a real server, client → server → client | `crates/wyrd/wyrd-testing/tests/`, `crates/wyrd/wyrd-mcp/tests/` | Postgres + booted server |
 | 2 — integration | one subsystem against its real dependency, no server | `crates/vala/bifrost-oracle/tests/`, `crates/wyrd/wyrd-sql/tests/`, … | usually Postgres |
 | 3 — unit | one function or type, in isolation | `src/**/mod tests` | nothing |
 
@@ -64,21 +64,33 @@ Keep a module under roughly 40 KB. Splitting costs one file and one `mod` line.
 
 ## Which lane do I run?
 
-Run the narrowest complete capability lane covering what you changed. `mise run
-gate` is the nightly, release, and conservative fallback aggregate: every lane,
-each exactly once, grouped into `gate:*` shards that CI runs as parallel jobs.
-Only the scheduled production-geometry and live-credential lanes sit outside it.
-When using `gate` for final verification, do not also run its component lanes
-as a checklist. Use focused tests while iterating; add a separate final lane
-only if `mise.toml` shows that required proof is outside `gate`.
+Start with the changed behavior and its dependencies. Trace affected callers,
+contracts, shared helpers, fixtures and build inputs. Check the owning `mise`
+tasks before choosing commands. Apply required gates from repository rules and
+the approved change. Include each additional lane only for a concrete uncovered
+risk or required environment. A file in a package alone does not justify every
+lane touching that package.
 
-Scope verification to the work:
+| Stage | Select |
+|---|---|
+| Development | Smallest reproduction or affected tests. Use existing traces before repeating a failure. |
+| Task handoff | Affected assertions and required journeys on changed surfaces, plus applicable format, lint, boundary and generated-output checks. |
+| Review and repair | Inspect the evidence first. Run missing or invalidated checks for the fix and affected consumers, including sibling transitions. |
+| Integrated change | Cover integration seams and run required journey lanes for shipped surfaces and applicable change gates once on the integrated candidate. |
+| CI and release | Use the scheduled or required aggregates. Reserve `mise run gate` for broad, CI or release verification. |
 
-1. **Bounded task:** focused commands for the affected behavior and its exact
-   optional features.
-2. **Milestone integration:** the combined lanes for the integrated dependency
-   closure.
-3. **Whole-change closeout:** the aggregate the approved plan requires.
+When impact is uncertain, widen to the nearest owner or integration lane that
+covers the uncertainty. For shared auth changes include affected consumers
+even outside the diff. A local dashboard Reset fix can use the affected browser
+journey without unrelated SDK or identity lanes. Preserve stricter approved
+checks. Never omit a gate because it failed.
+
+Reuse a passing result across stages when the tested behavior, dependencies,
+fixtures, assertion, configuration, features and environment remain equivalent.
+Recheck the affected subset after relevant changes. Record the command, tested
+revision and result once. A required aggregate covers its component lanes when
+it actually executes them with the required setup. Avoid overlapping final
+runs. A focused development run does not discharge a required integrated gate.
 
 The complete non-credentialed suite runs nightly on `main`. Credentialed S3,
 GCS, and Azure tests run locally through the ignored `mise.local.toml` tasks as
@@ -90,8 +102,12 @@ Run Cargo-backed commands sequentially across agents sharing a checkout or
 
 ### Named tests
 
-A specifically named test runs through its exact command, never only through a
-package-wide lane:
+Use exact focused selectors during iteration or when coverage is uncertain.
+An existing run counts if its output identifies each required case as executed
+and passing under the required conditions. Do not rerun just to get a separate
+command. Missing, skipped, empty and ambiguous selections do not count.
+Related named tests may share one invocation, for example a nextest filter
+joining exact `test(=...)` expressions with `or`.
 
 ```bash
 mise exec -- cargo nextest run --locked -p <crate> --lib \
@@ -103,12 +119,12 @@ mise exec -- cargo nextest run --locked -p <crate> --test <target> \
 Confirm target and test names from source or `mise exec -- cargo nextest list`.
 For new tests, planning identifies the test owner, tier, existing runner and
 needed setup without inventing names or selectors. After adding a test, the
-implementer confirms and records its actual focused command before RED.
+implementer confirms the actual selection and records the covering command.
 Include the repository-managed setup wrapper, or use the narrowest
 environment-owning `mise` task, when the test needs Postgres, storage
 emulators, or a live server. Never use a positional filter that can pass after
-selecting no test. Named Python and TypeScript tests likewise carry the exact
-pytest or package-runner command, path, and selector.
+selecting no test. For focused Python and TypeScript runs record the actual
+pytest or package-runner command, path and selector.
 
 Use default features or the exact feature set the behavior needs.
 `--all-features` in a test command forces the heavy feature union to recompile
@@ -138,6 +154,7 @@ mise run verify:python-sdk               # checks + unit, TensorFlow, harness, e
 mise run verify:rust-sdk                 # checks + wyrd-sdk-rust unit and every story journey
 mise run verify:typescript-sdk           # checks + napi/package/types, unit, every integration journey
 mise run test:identity:journey           # every identity journey against Keycloak and Dex (needs Docker)
+mise run test:ingress:journey            # three-SDK traffic and stream disconnect through Caddy (needs caddy)
 ```
 
 The identity journeys need Keycloak and Dex, so they run only in
@@ -188,30 +205,56 @@ how reviewed same-method references are qualified and promoted.
 
 ### What CI selects
 
-`.github/scripts/select-ci.py` plans the `ci` jobs. It maps each changed file to its workspace package
-and expands it to that package's consumers via `cargo metadata`. A pull request
-runs `check`, the boundary checks, and the owning lanes of the affected
-packages. Those lanes cover the family lanes, filtered by `WYRD_TEST_PACKAGES`,
-along with codegen, the SDK platform jobs, and the Python, TypeScript,
-Bifrost, gateway, identity, and storage journeys that consume them. The selector writes
-every reason to the job summary. Any global, mixed, or unknown change, or a
-package it cannot place, takes `gate`, run as one job per `gate:*` shard, and
-the SDK platform jobs then run on macOS only because the shards cover Linux. Main pushes build only the affected
-release packages; releases build every package.
+`.github/scripts/select-ci.py` maps changed packages to their consumers via
+`cargo metadata`. Rust changes select workspace checks and the affected family
+lanes, filtered by `WYRD_TEST_PACKAGES`, plus relevant codegen, SDK platform
+jobs and journeys. The selector writes its reasons to the job summary.
+
+Wyrd skill instructions, references and agent metadata alone select no product
+jobs. An isolated UI change selects the dedicated UI job and both required
+browser suites without workspace Rust checks. Shipped SPA assets also select
+server packaging because the server embeds them. Mixed Rust and UI edits
+retain both sets of checks.
+
+Global inputs, Bifrost mixed with other Rust, unknown paths and unclassified
+packages trigger the complete gate. The SDK platform jobs then run on macOS
+only because the shards cover Linux. Main pushes build only the affected
+release packages. Releases build every package.
 `mise run check:ci-selection` pins every route.
+
+The selected `gate:typescript` and `gate:rust:journeys` lanes run in that
+order in one job on a RunsOn 8 CPU / 16 GiB x86_64 runner; every other job,
+including the image and SDK platform jobs, runs on GitHub-hosted runners. A
+complete gate is therefore seven parallel `ci` jobs, and nightly runs the same
+seven plus the isolated Postgres checks. Every job starts after selection with
+no warm-up job, restores one Rust cache (`test`, `clippy`, `napi`, a
+per-architecture `image-*`, or the RunsOn job's `journeys-typescript`), and lets
+Cargo build whatever is still missing. GitHub-hosted jobs use GitHub's cache
+and the RunsOn job uses RunsOn's S3 cache; equal keys on the two never share
+entries. One selected job per cache and backend saves it after success. Pull
+requests restore main's cache and save in their own scope; main updates the
+shared cache for future pull requests. CI
+sets no linker: Rust links with rustc's platform default, except the arm64
+image build, which `scripts/build.sh` links with lld.
 
 ### Checks and codegen
 
-For scoped verification (`gate` already includes its checks):
+Select by affected owner, including any generated consumers. A file extension
+alone does not determine the lane. The TypeScript SDK check builds native
+addons and covers SDK sources, integration types, the support desk app and
+examples. For a local SPA change use the affected UI tests. Add `ui:check`
+when required or when type, component or boundary coverage is missing.
+It runs separately in CI and is outside `gate`. Credit only checks actually
+executed by an aggregate.
 
 ```bash
 mise run fmt lints                       # relevant Rust format and lint checks
 mise run check                           # format check + workspace Clippy together
-mise run py:format py:lints              # when Python changed
-mise run py:typecheck                    # when Python stubs, exports, or typing changed
-mise run ts:typecheck                    # when TypeScript changed
-mise run ui:check                        # when the UI or wyrd-ai-ui changed
-mise run codegen:check                   # TS wire types, error codes, UI examples, theme tokens
+mise run py:format py:lints              # affected Python SDK sources, tests or scripts
+mise run py:typecheck                    # affected Python SDK stubs, exports or typing
+mise run ts:typecheck                    # affected TypeScript SDK, support desk or example types
+mise run ui:check                        # SPA and browser test types, unit, component and boundary tests
+mise run codegen:check                   # TS wire types, browser contracts, error codes, theme tokens
 mise run codegen:regen                   # regenerate every consumed output from source
 ```
 
@@ -228,7 +271,7 @@ Python `.pyi` stubs are authored, not generated; `py:lints` and `py:typecheck`
 prove them. The OpenAPI document is served at runtime from `GET /openapi.json`
 and is not a checked-in artifact; prove an OpenAPI change with
 `mise run test:principals:integration`
-(`crates/wyrd/wyrd-server/tests/integration/pg_openapi_contract.rs`). Runtime
+(`crates/wyrd/wyrd-testing/tests/server_transport/pg_openapi_contract.rs`). Runtime
 MCP catalogs are proven by their owning MCP tests, not by codegen.
 
 ## Family lanes vs. gated journeys
@@ -248,9 +291,20 @@ Bifrost's own lanes pass `--include-ignored`, so an ignored test still runs
 there. Marking a test `#[ignore]` excludes it from the default family lane, not
 from Bifrost.
 
+`mise run test:ingress:journey` owns the public HTTPS gateway proof. It needs
+`caddy` on `PATH` and fails at once, naming it, when Caddy is missing. Under one
+Postgres lifecycle it runs `scripts/server/test-sdk-transport.py gateway`
+(Rust, Python and TypeScript application traffic, HTTP/2, terminal gRPC
+trailers, trusted and untrusted upstreams), then the ignored
+`pg_router_smoke::public_stream_disconnect_releases_its_query` control and
+`pg_router_smoke::gateway_stream_disconnect_releases_its_query`. Neither `gate`
+nor CI provisions Caddy, so run it after any ingress or streaming change.
+
 ## Fixtures and harnesses
 
-`wyrd-dev-fixtures::PgFixture` owns one isolated ephemeral database per test.
+By default, `wyrd-dev-fixtures::PgFixture` owns one isolated ephemeral database
+per test. Only [eligible Rust SDK journeys](#tenant-isolation-for-rust-sdk-journeys)
+may opt into sharing a deployment across nextest processes.
 The Compose superuser `wyrd_test_admin` plays the DBA: it alone creates and
 drops databases, hands each one to the ordinary `wyrd_platform` login, and runs
 the per-database setup in `scripts/postgres/test-database-setup.sql` for the
@@ -264,8 +318,10 @@ multi-process fixtures, Forge fixtures, Bifrost telemetry capture, and the
 capability-target Bifrost journeys. Do not replace them with globally
 serialized shared-container fixtures or in-process engine substitutes.
 
-Storage tests use local emulators (RustFS, fake-gcs, Azurite); providers are
-mocked. Unit tests never need credentials.
+Storage tests use RustFS, Floci GCP and Azurite. Run `mise run test:storage:matrix`
+for local coverage, including GCS XML multipart uploads. The GCS create-only
+test runs against real GCS because Floci 0.14.0 ignores the XML
+`x-goog-if-generation-match` header. Unit tests never need credentials.
 
 ## When a test fails
 
@@ -291,6 +347,20 @@ Two things the lanes deliberately do **not** do:
   the fact has to be asserted or printed during the run.
 
 ## Writing a test
+
+Before adding a test, identify the plausible production regression, the gap
+in existing coverage and the cheapest tier that can observe it. Reuse existing
+proof first. Extend a case or parameterize related inputs before adding another
+setup. Separate cases when triggers, isolation or independent observation
+require it. Multiple acceptance criteria can share a journey. An existing
+failing test can be the regression test for a fix.
+
+Prove shared behavior at its owner. Exercise caller-specific wiring and outcomes
+on each required surface. For example, test filter combinations at the query
+owner and the applied filter, visible results and Back behavior in the real
+browser. Preserve required negative cases, per-surface journeys, independent
+expected values, active measurement controls and read-budget checks under
+[repository rules](AGENTS.md#testing). Never remove coverage to shorten a run.
 
 Tests are maintained as product code. A reader must be able to understand the
 user behavior, setup, action, and expected outcome in one pass without tracing
@@ -345,7 +415,8 @@ against this checklist:
   functions, exactly the six sanctioned test controls (`flush_bifrost`,
   `wait_for_baseline`, `make_binding_due`, `hold_publications`, and for
   contended process memory `occupy_hosted_memory` with
-  `wait_for_hosted_waiters`), and the server's credential
+  `wait_for_hosted_waiters`), the language hooks below, which back approved
+  journeys that no public API can drive, and the server's credential
   fixtures for principals that are not Service accounts. A Service or Agent
   runtime key comes from its family's Service account, created through the
   public `Principals` surface holding `workload`, and its client selects the
@@ -353,6 +424,25 @@ against this checklist:
   effect for a client built from the key after the assignment. No private or extension import,
   subprocess, raw HTTP, SQL against server tables, digest computation, YAML or
   JSON parsing of results, sleep, or polling loop.
+
+  Python and TypeScript (camelCase there: `projectUsage`,
+  `removeSettledExecutionRow`):
+  - `project_usage`: runs the usage projector, which otherwise runs every
+    minute, until every published summary is recorded, so a usage read
+    reports the rows just accepted.
+  - `remove_settled_execution_row`: deletes a settled execution's
+    scheduling row, standing in for terminal-state cleanup no production
+    owner performs yet, so inspection reads the execution from its retained
+    records alone.
+
+  TypeScript only:
+  - `backdateUsagePricing`: moves a tenant's pricing revision months
+    earlier, standing in for the months a revision waits before it applies.
+  - `withdrawPlatformPermission`: withdraws one platform resource from every
+    platform administrator's grant, so a live console session is refused
+    that capability on its next read.
+  - `bifrostReadDecisionCount`: counts a tenant's retained Bifrost read
+    decisions; a before/after pair measures the reads a page caused.
 - [ ] **Readable without repository archaeology.** The test body shows the
   user action and typed assertion directly. Support code uses domain names,
   stays close to the story, and does not force a reader through generic
@@ -374,6 +464,30 @@ against this checklist:
 - [ ] **Written to be owned.** Fixtures, fixture YAML, `conftest`, and
   `tests/support` are minimal, realistic, typed, and named for the domain.
   Fixture YAML reads as the Card a user would author.
+
+### Tenant isolation for Rust SDK journeys
+
+Only explicitly selected, client-only Rust SDK journeys with the same server
+configuration may share one real bound `WyrdTestServer` and one ephemeral
+Postgres database. A short-lived parent owns both for one bounded group in
+one invocation. Keep each test independently named, selectable and reported
+by nextest. A standalone run keeps its own deployment.
+
+- Provision a fresh tenant and Service key for every attempt, including retries.
+  Preserve the original principal type and grants. Never recycle a tenant or
+  expose keys in logs, reports or a production endpoint.
+- Each case must work alone, reordered and alongside its peers. Verify that
+  one tenant cannot list or read another's data. No case may depend on another
+  case's setup or progress, or force publication for the group.
+- Keep dedicated deployments for direct database access, server controls,
+  global counters, cold state, pressure, faults, restart and recovery. Retain
+  isolation if shared caches or background workers change the proof, or if
+  sharing slows the lane.
+- Fail the affected selection if shared setup fails. Never silently start a
+  replacement server. An ordinary test failure leaves unrelated cases runnable.
+  On success, failure or cancellation, the parent reaps its children, shuts
+  down the server and releases its database without disturbing other invocations.
+  Report cleanup errors alongside test failures.
 
 ## Where to look next
 

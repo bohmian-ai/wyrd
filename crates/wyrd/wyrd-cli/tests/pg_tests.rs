@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -30,7 +30,7 @@ use wyrd_testing::reserve_loopback_addr;
 use crate::mcp_journey::{Proxy, list_tables_through_proxy, wyrd};
 
 /// A fresh external database, installed artifacts, and one owned CLI process.
-struct LocalDev {
+pub(crate) struct LocalDev {
     /// Foreground CLI until it has been interrupted and reaped.
     child: Option<Child>,
     /// Captured stdout drained continuously, so logs cannot block the child.
@@ -38,19 +38,17 @@ struct LocalDev {
     /// Redacted stderr drained continuously, independently of stdout.
     stderr: Option<JoinHandle<String>>,
     /// Temporary deployment and user files; survives safe reruns.
-    home: tempfile::TempDir,
+    pub(crate) home: tempfile::TempDir,
     /// Owns the initially empty database until every child has stopped.
     _database: UnmigratedDatabase,
     /// Ordinary database-owner URL passed only through child environments.
     dsn: SecretString,
     /// HTTP socket reserved independently for each fixture.
-    bind: String,
+    pub(crate) bind: String,
     /// Isolated gRPC listener used by the normal server.
     grpc: String,
     /// Isolated Bifrost peer listener used by the normal server.
     peer: String,
-    /// Isolated listener and public origin of the production UI's Node BFF.
-    ui: String,
     /// The JSON readiness result of the current start, when JSON was used.
     ready: Option<serde_json::Value>,
 }
@@ -58,14 +56,14 @@ struct LocalDev {
 impl LocalDev {
     /// Create a deployment with no migrations, root, tenant, or saved key.
     /// The installer is already present, as on a later installed-CLI run,
-    /// with the checkout's built production UI as its `ui/` payload;
-    /// signed-download behavior has its own release-service journeys.
+    /// using the checkout's `wyrd-server` binary compiled with embedded SPA
+    /// assets; signed-download behavior has its own release-service journeys.
     ///
     /// # Panics
-    /// Panics when the managed database, compiled binary, UI build, or fixture
-    /// files cannot be prepared. Build wyrd-server and the UI through mise
-    /// before this target.
-    async fn new() -> Self {
+    /// Panics when the managed database, compiled binary, or fixture files
+    /// cannot be prepared. Build `wyrd-server` with `WYRD_REQUIRE_SPA=1`
+    /// through mise before this target.
+    pub(crate) async fn new() -> Self {
         let database = UnmigratedDatabase::create()
             .await
             .expect("empty managed database");
@@ -76,20 +74,12 @@ impl LocalDev {
             .expect("isolated home");
         let version = env!("CARGO_PKG_VERSION");
         let root = home.path().join("wyrd/server");
-        let installed = root.join("versions").join(version);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&installed)
-            .expect("installation directory");
         let binary = assert_cmd::cargo::cargo_bin("wyrd").with_file_name("wyrd-server");
         assert!(
             binary.is_file(),
             "build the production wyrd-server binary through mise first"
         );
-        symlink(&binary, installed.join("wyrd-server")).expect("installed executable fixture");
-        symlink(ui_build(), installed.join("ui")).expect("installed UI fixture");
-        symlink(format!("versions/{version}"), root.join("current")).expect("active version");
+        install_real_server_bundle(&root, &binary, version).await;
         Self {
             child: None,
             stdout: None,
@@ -100,13 +90,12 @@ impl LocalDev {
             bind: free_bind(),
             grpc: free_bind(),
             peer: free_bind(),
-            ui: free_bind(),
             ready: None,
         }
     }
 
     /// A fresh process resolving only the fixture's saved local files.
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut command = wyrd(self.home.path());
         command
             .current_dir(self.home.path())
@@ -118,7 +107,6 @@ impl LocalDev {
             .env("WYRD_SERVER_BIND", &self.bind)
             .env("WYRD_GRPC_BIND", &self.grpc)
             .env("WYRD_BIFROST_PEER_BIND_ADDR", &self.peer)
-            .env("WYRD_UI_BIND", &self.ui)
             .env("WYRD_METRICS_BIND", "127.0.0.1:0")
             .env_remove("RUST_LOG");
         command
@@ -226,8 +214,8 @@ impl LocalDev {
             "startup stdout carries no secrets"
         );
         assert!(
-            printed.contains(&format!("http://{}", self.ui)),
-            "the ready message names the UI: {printed}"
+            printed.contains(&format!("http://{}", self.bind)),
+            "the ready message names the server/UI origin: {printed}"
         );
         self.stdout = Some(tokio::spawn(async move {
             let mut remainder = String::new();
@@ -290,34 +278,60 @@ impl LocalDev {
             TcpListener::bind(&self.bind).is_ok(),
             "the server's listener is closed after interrupting its CLI"
         );
-        assert!(
-            TcpListener::bind(&self.ui).is_ok(),
-            "the UI's listener is closed after interrupting its CLI"
-        );
         stdout + &stderr
     }
 
-    /// Use the production UI at its own origin as a browser does: the
-    /// authorization server's browser pages answer there under that origin,
-    /// and API-key recovery sign-in with the saved key opens the tenant's page.
+    /// Use the embedded SPA and browser authentication endpoints directly at
+    /// the server's public origin: HTML shell, hashed JS asset, device page,
+    /// and exact-Origin enforcement.
     ///
     /// # Panics
-    /// Panics when `/auth` is not forwarded to the server under the UI's
-    /// origin, the sign-in is refused or sets no session, or the signed-in
-    /// page does not load.
+    /// Panics when the SPA HTML or hashed asset fails to load, `/auth/device`
+    /// fails, or cross-origin requests are not rejected.
     async fn sign_in_through_ui(&self) {
-        let origin = format!("http://{}", self.ui);
+        let origin = format!("http://{}", self.bind);
         let browser = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("browser client");
+        let root = browser
+            .get(format!("{origin}/"))
+            .send()
+            .await
+            .expect("embedded SPA root");
+        assert_eq!(root.status(), 200);
+        assert_eq!(
+            root.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        let html = root.text().await.expect("root html");
+        let script = wyrd_server::http::spa::extract_spa_script(&html)
+            .expect("embedded SPA root references a hashed /assets/*-*.js <script>");
+        let asset = browser
+            .get(format!("{origin}{script}"))
+            .send()
+            .await
+            .expect("hashed SPA asset");
+        assert_eq!(asset.status(), 200);
+        assert!(
+            asset
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.starts_with("text/javascript")),
+            "asset must be JS"
+        );
+        assert!(!asset.bytes().await.expect("asset bytes").is_empty());
+
         let device = browser
             .get(format!(
                 "{origin}/auth/device?tenant=local&user_code=ABCD-EFGH"
             ))
             .send()
             .await
-            .expect("device page at the UI origin");
+            .expect("device page at the server origin");
         assert_eq!(device.status(), 200);
         assert!(
             device
@@ -327,9 +341,6 @@ impl LocalDev {
                 .contains("Approve a Wyrd CLI login"),
             "the server's device page answered"
         );
-        // The server accepts only a form posted from the origin it derives,
-        // so a code refusal rather than a cross-origin 403 proves the UI's
-        // origin reached it.
         let unknown = browser
             .post(format!("{origin}/auth/device"))
             .header("origin", &origin)
@@ -340,27 +351,46 @@ impl LocalDev {
             ])
             .send()
             .await
-            .expect("device approval at the UI origin");
+            .expect("device approval at the server origin");
         assert_eq!(unknown.status(), 400);
-        let key = GlobalConfig::local_api_key(&self.environment())
-            .expect("protected key")
-            .expect("key saved");
-        let signed_in = browser
-            .post(format!("{origin}/t/local/login/api-key"))
-            .header("origin", &origin)
-            .header("accept", "text/html")
-            .form(&[("apiKey", key.expose_secret())])
+        let foreign = browser
+            .post(format!("{origin}/auth/device"))
+            .header("origin", "http://evil.invalid")
+            .form(&[
+                ("tenant", "local"),
+                ("user_code", "ABCD-EFGH"),
+                ("decision", "approve"),
+            ])
             .send()
             .await
-            .expect("API-key sign-in");
-        assert_eq!(signed_in.status(), 303, "API-key sign-in redirects");
-        assert_eq!(
-            signed_in
-                .headers()
-                .get("location")
-                .map(reqwest::header::HeaderValue::as_bytes),
-            Some(b"/t/local".as_slice())
-        );
+            .expect("cross-origin device post");
+        assert_eq!(foreign.status(), 403);
+    }
+
+    /// Sign the first-use `admin` User in with `password` through the direct
+    /// Rust browser password login API, verify session resolution, and fetch
+    /// the tenant SPA page.
+    ///
+    /// # Panics
+    /// Panics when sign-in, session verification, or tenant SPA delivery fails.
+    async fn sign_in_with_password(&self, password: &str) {
+        let origin = format!("http://{}", self.bind);
+        let browser = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("browser client");
+        let signed_in = browser
+            .post(format!("{origin}/auth/browser/password/login"))
+            .header("origin", &origin)
+            .json(&json!({
+                "tenant": "local",
+                "username": "admin",
+                "password": password,
+            }))
+            .send()
+            .await
+            .expect("password sign-in");
+        assert_eq!(signed_in.status(), 200, "password sign-in succeeds");
         let session = signed_in
             .headers()
             .get_all("set-cookie")
@@ -368,50 +398,27 @@ impl LocalDev {
             .filter_map(|cookie| cookie.to_str().ok()?.split(';').next())
             .collect::<Vec<_>>()
             .join("; ");
-        assert!(!session.is_empty(), "sign-in sets the session cookie");
+        assert!(
+            session.contains("wyrd_session_local="),
+            "password sign-in sets the tenant session cookie: {session}"
+        );
+        let checked = browser
+            .get(format!("{origin}/auth/browser/session?tenant=local"))
+            .header("cookie", &session)
+            .send()
+            .await
+            .expect("session check");
+        assert_eq!(checked.status(), 200);
         let page = browser
             .get(format!("{origin}/t/local"))
-            .header("cookie", session)
+            .header("cookie", &session)
             .send()
             .await
-            .expect("signed-in tenant page");
+            .expect("signed-in tenant SPA page");
         assert_eq!(page.status(), 200);
         assert!(
-            !page
-                .text()
-                .await
-                .expect("tenant page")
-                .contains(key.expose_secret()),
+            !page.text().await.expect("tenant page").contains(password),
             "the page carries no credential"
-        );
-    }
-
-    /// Sign the first-use `admin` User in with `password` through the
-    /// production UI's password form, as a browser does.
-    ///
-    /// # Panics
-    /// Panics when the sign-in is refused or sets no session.
-    async fn sign_in_with_password(&self, password: &str) {
-        let origin = format!("http://{}", self.ui);
-        let signed_in = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("browser client")
-            .post(format!("{origin}/t/local/login?/password"))
-            .header("origin", &origin)
-            .header("accept", "text/html")
-            .form(&[("username", "admin"), ("password", password)])
-            .send()
-            .await
-            .expect("password sign-in");
-        assert_eq!(signed_in.status(), 303, "password sign-in redirects");
-        assert!(
-            signed_in
-                .headers()
-                .get_all("set-cookie")
-                .iter()
-                .any(|cookie| !cookie.is_empty()),
-            "password sign-in sets the session cookie"
         );
     }
 
@@ -442,7 +449,7 @@ impl LocalDev {
     /// # Panics
     /// Panics if the temporary home path is not UTF-8, which the fixture's
     /// `tempfile` location never produces on supported hosts.
-    fn environment(&self) -> Environment {
+    pub(crate) fn environment(&self) -> Environment {
         Environment::from([(
             "WYRD_CONFIG_HOME",
             self.home.path().join("wyrd").to_str().expect("UTF-8 home"),
@@ -456,19 +463,6 @@ impl LocalDev {
     fn client(&self) -> WyrdClient {
         WyrdClient::from_environment(self.environment()).expect("fresh client resolves saved key")
     }
-}
-
-/// The checkout's production UI build, installed as the release's `ui/`.
-///
-/// # Panics
-/// Panics when the UI has not been built through mise.
-fn ui_build() -> PathBuf {
-    let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wyrd-server/wyrd-ui");
-    assert!(
-        ui.join("build/index.js").is_file(),
-        "build the production UI through mise first"
-    );
-    ui
 }
 
 /// Reserve one loopback address for a child listener through the shared
@@ -586,7 +580,7 @@ async fn init_first_run_is_client_ready() {
     assert_eq!(ready["endpoint"], format!("http://{}", local.bind));
     assert_eq!(ready["grpc"], format!("http://{}", local.grpc));
     assert_eq!(ready["tenant"], "local");
-    assert_eq!(ready["ui"], format!("http://{}", local.ui));
+    assert_eq!(ready["ui"], format!("http://{}", local.bind));
     assert_eq!(ready["log"], log.to_str().expect("UTF-8 log"));
     assert_eq!(ready["mcp"], serde_json::Value::Null);
     assert_eq!(
@@ -813,7 +807,7 @@ async fn init_repeat_and_partial_failure_preserve_state() {
     assert_eq!(interrupted.status.code(), Some(130));
     assert!(String::from_utf8_lossy(&interrupted.stderr).contains("Local installation stopped"));
     assert!(!local.home.path().join("wyrd/credentials.toml").exists());
-    symlink(retained, &current).expect("restore retained installation");
+    symlink(&retained, &current).expect("restore retained installation");
     let missing = local
         .command()
         .env_remove("WYRD_DATABASE_URL")
@@ -870,66 +864,124 @@ async fn init_repeat_and_partial_failure_preserve_state() {
     let errors = String::from_utf8_lossy(&hardened.stderr);
     assert!(errors.contains("readiness"), "{errors}");
     assert!(TcpListener::bind(&local.bind).is_ok());
-    assert!(TcpListener::bind(&local.ui).is_ok());
-    let tools = tempfile::tempdir().expect("PATH without Node");
-    let refused_ui = |output: std::process::Output, expected: &str| {
-        assert!(!output.status.success());
-        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(errors.contains(expected), "{errors}");
-        assert!(
-            !String::from_utf8_lossy(&output.stdout).contains("Migrating"),
-            "refused before migration"
+
+    // A genuinely Node-free PATH (no `node` executable anywhere on PATH) has zero
+    // effect on `wyrd init`, and a real unembedded `wyrd-server` active binary is
+    // refused as incomplete before migration while leaving recovery intact.
+    let node_free = node_free_path();
+    let unembedded_bin =
+        std::path::PathBuf::from(std::env::var("WYRD_TEST_UNEMBEDDED_SERVER_BIN").expect(
+            "WYRD_TEST_UNEMBEDDED_SERVER_BIN must point to a real unembedded wyrd-server binary",
+        ));
+    assert!(
+        unembedded_bin.is_file(),
+        "real unembedded wyrd-server binary missing at {}",
+        unembedded_bin.display()
+    );
+
+    let active_bin = local.home.path().join("wyrd/server/current/wyrd-server");
+    let backup_bin = local
+        .home
+        .path()
+        .join("wyrd/server/embedded-backup-wyrd-server");
+    fs::rename(&active_bin, &backup_bin).expect("move active embedded binary aside");
+    fs::copy(&unembedded_bin, &active_bin).expect("place real unembedded binary");
+    fs::set_permissions(&active_bin, fs::Permissions::from_mode(0o755)).expect("executable");
+    let unembedded_refused = local
+        .command()
+        .env("PATH", &node_free)
+        .args(["init", "--tenant", "local"])
+        .output()
+        .await
+        .expect("unembedded active binary");
+    assert!(!unembedded_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&unembedded_refused.stderr)
+            .contains("WYRD_CLI_409_SERVER_INSTALL_INCOMPLETE"),
+        "{}",
+        String::from_utf8_lossy(&unembedded_refused.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&unembedded_refused.stdout).contains("Migrating"),
+        "refused before migration"
+    );
+    fs::remove_file(&active_bin).expect("remove real unembedded binary");
+    fs::rename(&backup_bin, &active_bin).expect("restore real embedded binary");
+
+    // A rejected signed upgrade carrying the REAL unembedded wyrd-server binary leaves
+    // `current` pointing at the previous real installation, which still starts and serves
+    // the console on a genuinely Node-free PATH.
+    {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        use sha2::{Digest as _, Sha256};
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wyrd_cli::server::ServerInstaller;
+
+        let target = host_target();
+        let mut next_ver = semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("pkg version");
+        next_ver.patch += 1;
+        let tag = format!("v{next_ver}");
+        let bundle_name = format!("wyrd-server-{target}.tar.gz");
+        let bytes = pack_real_server_bundle(&unembedded_bin);
+        let sums = format!("{:x}  {bundle_name}\n", Sha256::digest(&bytes)).into_bytes();
+        let signing_key = SigningKey::from_bytes(&[9; 32]);
+        let sig = signing_key.sign(&sums).to_bytes().to_vec();
+
+        let mock = MockServer::start().await;
+        for (name, body) in [
+            (bundle_name.as_str(), bytes),
+            ("checksums.txt", sums),
+            ("checksums.txt.sig", sig),
+        ] {
+            Mock::given(method("GET"))
+                .and(wm_path(format!("/dl/{name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                .mount(&mock)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(wm_path("/releases"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                "tag_name": tag,
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    { "name": bundle_name, "browser_download_url": format!("{}/dl/{bundle_name}", mock.uri()) },
+                    { "name": "checksums.txt", "browser_download_url": format!("{}/dl/checksums.txt", mock.uri()) },
+                    { "name": "checksums.txt.sig", "browser_download_url": format!("{}/dl/checksums.txt.sig", mock.uri()) }
+                ]
+            }])))
+            .mount(&mock)
+            .await;
+
+        let installer = ServerInstaller::new(
+            url::Url::parse(&format!("{}/releases", mock.uri())).expect("mock url"),
+            signing_key.verifying_key(),
+            local.home.path().join("wyrd/server"),
+            semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("cli version"),
+            target,
+        )
+        .expect("installer");
+        let rejected = installer
+            .install()
+            .await
+            .expect_err("unembedded signed upgrade must be rejected");
+        assert_eq!(rejected.code(), "WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED");
+        assert_eq!(
+            fs::read_link(&current).expect("current unchanged"),
+            retained
         );
-    };
-    refused_ui(
-        local
-            .command()
-            .env("PATH", tools.path())
-            .args(["init", "--tenant", "local"])
-            .output()
-            .await
-            .expect("missing Node"),
-        "Node.js",
-    );
-    let old_node = tools.path().join("node");
-    fs::write(&old_node, "#!/bin/sh\necho v18.20.0\n").expect("incompatible Node");
-    fs::set_permissions(&old_node, fs::Permissions::from_mode(0o755)).expect("executable");
-    refused_ui(
-        local
-            .command()
-            .env("PATH", tools.path())
-            .args(["init", "--tenant", "local"])
-            .output()
-            .await
-            .expect("incompatible Node"),
-        "Node.js",
-    );
-    let payload = local.home.path().join("wyrd/server/current/ui");
-    fs::remove_file(&payload).expect("release without its UI");
-    refused_ui(
-        local
-            .command()
-            .args(["init", "--tenant", "local"])
-            .output()
-            .await
-            .expect("missing UI payload"),
-        "WYRD_CLI_409_SERVER_INSTALL_INCOMPLETE",
-    );
-    symlink(ui_build(), &payload).expect("restore the UI payload");
-    let occupied = TcpListener::bind(&local.ui).expect("occupy the UI listener");
-    refused_ui(
-        local
-            .command()
-            .args(["init", "--tenant", "local"])
-            .output()
-            .await
-            .expect("occupied UI listener"),
-        "WYRD_UI_BIND",
-    );
-    drop(occupied);
+    }
+
     assert!(!local.home.path().join("wyrd/credentials.toml").exists());
     assert!(TcpListener::bind(&local.bind).is_ok());
-    local.start(&[]).await;
+    let mut start_without_node = local.command();
+    start_without_node
+        .env("PATH", &node_free)
+        .args(["init", "--tenant", "local"]);
+    local.start_with(start_without_node).await;
+    local.sign_in_through_ui().await;
     local.stop("-INT").await;
     let credentials = local.home.path().join("wyrd/credentials.toml");
     let key = fs::read_to_string(&credentials).expect("first key");
@@ -1053,6 +1105,7 @@ async fn init_repeat_and_partial_failure_preserve_state() {
                     expires_in: 3600,
                     refresh_token: Some(SecretBearer::new("unused-refresh".to_owned())),
                     issued_token_type: None,
+                    tenant: Some(slug.clone()),
                 },
             )
             .expect("login record"),
@@ -1429,12 +1482,12 @@ echo "fake agent started"
 exec sleep 600
 "#;
 
-/// A directory holding stand-in agents for `programs`, a `copilot` whose
-/// interpreter is missing so it cannot start, and the system `node` the UI
-/// needs, so a `PATH` of it plus the system directories sees no real agent.
+/// A directory holding stand-in agents for `programs`, and a `copilot` whose
+/// interpreter is missing so it cannot start, so a `PATH` of it plus the
+/// system directories sees no real agent and requires no system Node.
 ///
 /// # Panics
-/// Panics when the directory cannot be written or `node` is not on `PATH`.
+/// Panics when the directory cannot be written.
 fn fake_agents(root: &Path, programs: &[&str]) -> PathBuf {
     let bin = root.join("bin");
     fs::create_dir_all(&bin).expect("fake agent directory");
@@ -1447,21 +1500,12 @@ fn fake_agents(root: &Path, programs: &[&str]) -> PathBuf {
         write(program, FAKE_AGENT);
     }
     write("copilot", "#!/nonexistent/interpreter\n");
-    let node = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
-        .map(|dir| dir.join("node"))
-        .find(|node| node.is_file())
-        .expect("node on PATH");
-    symlink(
-        fs::canonicalize(node).expect("node resolves"),
-        bin.join("node"),
-    )
-    .expect("node");
     bin
 }
 
 /// `wyrd init guided` attached to a pseudo-terminal, as a person runs it:
 /// stdin, stdout, and stderr all share the terminal.
-struct Guided {
+pub(crate) struct Guided {
     /// The CLI process.
     child: Child,
     /// The controlling side, where answers are typed.
@@ -1471,7 +1515,7 @@ struct Guided {
     /// Terminal output read off the controlling side.
     output: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     /// Everything printed so far, with `\r\n` folded to `\n`.
-    printed: String,
+    pub(crate) printed: String,
 }
 
 impl Guided {
@@ -1479,7 +1523,7 @@ impl Guided {
     ///
     /// # Panics
     /// Panics when the pseudo-terminal cannot be opened or the CLI cannot start.
-    fn spawn(mut command: Command) -> Self {
+    pub(crate) fn spawn(mut command: Command) -> Self {
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
         use std::io::Read as _;
         use std::os::unix::ffi::OsStrExt as _;
@@ -1525,7 +1569,7 @@ impl Guided {
     ///
     /// # Panics
     /// Panics when `text` does not appear within the readiness budget.
-    async fn expect(&mut self, text: &str) {
+    pub(crate) async fn expect(&mut self, text: &str) {
         let shown = tokio::time::timeout(Duration::from_secs(150), async {
             while !self.printed.contains(text) {
                 let Some(bytes) = self.output.recv().await else {
@@ -1582,7 +1626,7 @@ impl Guided {
     ///
     /// # Panics
     /// Panics when the CLI cannot be signalled or awaited.
-    async fn interrupt(&mut self) -> Option<i32> {
+    pub(crate) async fn interrupt(&mut self) -> Option<i32> {
         let pid = self.child.id().expect("live CLI");
         assert!(
             Command::new("kill")
@@ -1633,12 +1677,15 @@ async fn serving(endpoint: &str) -> bool {
 /// Panics when the disclosure is missing, repeated, or the password does
 /// not sign in through the UI before and after the rerun.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "launches the built server and production UI; run via `mise run test:local-dev:journey`"]
+#[ignore = "launches the built server and embedded SPA; run via `mise run test:local-dev:journey`"]
 async fn init_first_use_discloses_admin_password_once() {
     let local = LocalDev::new().await;
+    let node_free = node_free_path();
     let init = || {
         let mut command = local.command();
-        command.args(["init", "--tenant", "local", "--non-interactive"]);
+        command
+            .env("PATH", &node_free)
+            .args(["init", "--tenant", "local", "--non-interactive"]);
         Guided::spawn(command)
     };
     let mut first = init();
@@ -1654,9 +1701,10 @@ async fn init_first_use_discloses_admin_password_once() {
     let password = shown("password: ").expect("the initial password is shown");
     assert_eq!(
         shown("sign in: "),
-        Some(format!("http://{}/t/local/login", local.ui))
+        Some(format!("http://{}/t/local/login", local.bind))
     );
     local.sign_in_with_password(&password).await;
+    verify_interactive_chromium_entry(&format!("http://{}", local.bind), "admin", &password);
     first.interrupt().await;
 
     let mut rerun = init();
@@ -1668,6 +1716,178 @@ async fn init_first_use_discloses_admin_password_once() {
     );
     local.sign_in_with_password(&password).await;
     rerun.interrupt().await;
+}
+
+/// Host target triple matching `ServerInstaller` asset naming.
+fn host_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+        _ => "x86_64-unknown-linux-gnu",
+    }
+}
+
+/// Construct a `PATH` containing no `node` executable anywhere on its search
+/// entries, asserting `Command::new("node")` fails with `ErrorKind::NotFound`.
+///
+/// # Panics
+/// Panics if `PATH` cannot be joined or if `node` still resolves on the result.
+fn node_free_path() -> std::ffi::OsString {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let kept: Vec<std::path::PathBuf> = std::env::split_paths(&current)
+        .filter(|dir| !dir.join("node").exists())
+        .collect();
+    let joined = std::env::join_paths(&kept).expect("join node-free PATH");
+    let probe = std::process::Command::new("node")
+        .env("PATH", &joined)
+        .arg("--version")
+        .status();
+    assert!(
+        matches!(probe, Err(ref err) if err.kind() == std::io::ErrorKind::NotFound),
+        "node_free_path must exclude node completely; probe returned {probe:?}"
+    );
+    joined
+}
+
+/// Cached fast-compressed signed bundle bytes for the compiled embedded `wyrd-server`.
+static REAL_EMBEDDED_BUNDLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Pack `binary` into a fast-compressed `.tar.gz` bundle matching release layout.
+fn pack_real_server_bundle(binary: &Path) -> Vec<u8> {
+    let work = tempfile::tempdir().expect("real install bundle scratch");
+    let content = work.path().join("content");
+    fs::create_dir_all(&content).expect("content dir");
+    let staged = content.join("wyrd-server");
+    fs::copy(binary, &staged).expect("copy real wyrd-server binary");
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).expect("exec mode");
+    let archive = work.path().join("bundle.tar.gz");
+    let status = std::process::Command::new("tar")
+        .env("GZIP", "-1")
+        .args(["-czf"])
+        .arg(&archive)
+        .args(["-C"])
+        .arg(&content)
+        .arg(".")
+        .status()
+        .expect("tar packs real wyrd-server");
+    assert!(status.success(), "tar failed packing real wyrd-server");
+    fs::read(&archive).expect("bundle bytes")
+}
+
+/// Install the real compiled `binary` into `root` through `ServerInstaller`
+/// from a signed mock release bundle (matching production installation).
+///
+/// # Panics
+/// Panics if archiving, signing, serving, or installing the bundle fails.
+async fn install_real_server_bundle(root: &Path, binary: &Path, version: &str) {
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use sha2::{Digest as _, Sha256};
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wyrd_cli::server::ServerInstaller;
+
+    let target = host_target();
+    let bundle_name = format!("wyrd-server-{target}.tar.gz");
+    let bytes = REAL_EMBEDDED_BUNDLE
+        .get_or_init(|| pack_real_server_bundle(binary))
+        .clone();
+    let sums = format!("{:x}  {bundle_name}\n", Sha256::digest(&bytes)).into_bytes();
+    let signing_key = SigningKey::from_bytes(&[11; 32]);
+    let sig = signing_key.sign(&sums).to_bytes().to_vec();
+
+    let mock = MockServer::start().await;
+    for (name, body) in [
+        (bundle_name.as_str(), bytes),
+        ("checksums.txt", sums),
+        ("checksums.txt.sig", sig),
+    ] {
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/dl/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+            .mount(&mock)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(wm_path("/releases"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "tag_name": format!("v{version}"),
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                { "name": bundle_name, "browser_download_url": format!("{}/dl/{bundle_name}", mock.uri()) },
+                { "name": "checksums.txt", "browser_download_url": format!("{}/dl/checksums.txt", mock.uri()) },
+                { "name": "checksums.txt.sig", "browser_download_url": format!("{}/dl/checksums.txt.sig", mock.uri()) }
+            ]
+        }])))
+        .mount(&mock)
+        .await;
+
+    let installer = ServerInstaller::new(
+        url::Url::parse(&format!("{}/releases", mock.uri())).expect("mock url"),
+        signing_key.verifying_key(),
+        root.to_path_buf(),
+        semver::Version::parse(version).expect("version"),
+        target,
+    )
+    .expect("real installer");
+    installer
+        .install()
+        .await
+        .expect("real embedded wyrd-server bundle installs");
+}
+
+/// Drive real headless Chromium interactively against the installed local
+/// server started on a Node-free PATH: open `/t/local/login`, sign in with
+/// `username`/`password`, verify `/t/local/settings/account` loads and reloads,
+/// and sign out cleanly.
+///
+/// # Panics
+/// Panics if Playwright/Chromium fails or any interactive assertion fails.
+fn verify_interactive_chromium_entry(origin: &str, username: &str, password: &str) {
+    let ui_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wyrd-server/wyrd-ui");
+    let script = r"
+import { chromium } from 'playwright';
+const [origin, username, password] = process.argv.slice(1);
+const browser = await chromium.launch({ headless: true });
+const context = await browser.newContext();
+const page = await context.newPage();
+try {
+  await page.goto(`${origin}/t/local/login`, { waitUntil: 'networkidle' });
+  await page.getByLabel('Username').fill(username);
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.waitForFunction(() => window.location.pathname === '/t/local', { timeout: 15000 });
+  await page.goto(`${origin}/t/local/settings/account`, { waitUntil: 'networkidle' });
+  await page.getByTestId('profile').waitFor({ timeout: 15000 });
+  const profileText = await page.getByTestId('profile').innerText();
+  if (!profileText.includes(username)) throw new Error(`missing username in profile: ${profileText}`);
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.getByTestId('profile').waitFor({ timeout: 15000 });
+  await page.getByRole('region', { name: 'Session' }).getByRole('button', { name: 'Sign out', exact: true }).click();
+  await page.waitForFunction(() => window.location.pathname === '/t/local/login', { timeout: 15000 });
+} finally {
+  await browser.close();
+}
+";
+    let output = std::process::Command::new("node")
+        .current_dir(&ui_dir)
+        .args([
+            "--input-type=module",
+            "-e",
+            script,
+            origin,
+            username,
+            password,
+        ])
+        .output()
+        .expect("run Playwright Chromium interactive check");
+    assert!(
+        output.status.success(),
+        "interactive Chromium entry failed ({}):\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 /// `wyrd init guided` on a terminal starts only the chosen installed agent,
@@ -1824,7 +2044,7 @@ async fn guided_init_lifecycle_and_prompt() {
         "Wyrd keeps serving after the agent exits"
     );
     assert_eq!(run.interrupt().await, Some(130));
-    assert!(TcpListener::bind(&local.bind).is_ok() && TcpListener::bind(&local.ui).is_ok());
+    assert!(TcpListener::bind(&local.bind).is_ok());
 
     // Without --host the user picks one installed agent. Interruption stops
     // it and restores the terminal it left in raw mode.
@@ -1843,7 +2063,7 @@ async fn guided_init_lifecycle_and_prompt() {
     assert_eq!(run.interrupt().await, Some(130));
     assert!(!alive(&agent).await, "the agent Wyrd started is stopped");
     assert!(run.usable(), "the terminal is usable again");
-    assert!(TcpListener::bind(&local.bind).is_ok() && TcpListener::bind(&local.ui).is_ok());
+    assert!(TcpListener::bind(&local.bind).is_ok());
 
     // A failed connection refuses before starting the agent.
     let mut refused = guided("exit", &["--host", "pi"]);
@@ -1859,7 +2079,7 @@ async fn guided_init_lifecycle_and_prompt() {
     assert!(serving(&endpoint).await);
     assert_eq!(run.interrupt().await, Some(130));
 
-    // An unexpected server exit stops the agent and settles the UI.
+    // An unexpected server exit stops the agent and frees the server listener.
     let mut run = guided("wait", &["--host", "codex"]);
     run.expect("fake agent started").await;
     let agent = record("pid");
@@ -1881,7 +2101,10 @@ async fn guided_init_lifecycle_and_prompt() {
     assert_ne!(run.exit().await, Some(0));
     assert!(!alive(&agent).await, "the agent Wyrd started is stopped");
     assert!(run.usable(), "the terminal is usable again");
-    assert!(TcpListener::bind(&local.ui).is_ok(), "the UI is settled");
+    assert!(
+        TcpListener::bind(&local.bind).is_ok(),
+        "the server listener is settled"
+    );
 }
 
 /// Provider key the quickstart form stores and the mock provider demands.

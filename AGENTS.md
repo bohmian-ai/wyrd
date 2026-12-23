@@ -77,7 +77,7 @@ These are not open for discussion in a task or review.
 - **Verification model.** Cards and Specs identify what is verified;
   bindings attach Verifiers; Runs and Observations record behavior; Verifiers
   judge; lineage ties evidence to exact versions; Bifrost retains it; Audit
-  records accountability; Operators react to failures. Wyrd is
+  records accountability. Bindings select activation and delivery. Wyrd is
   not a passive catalog, observability product, or general agent runtime.
 - **Client/server.** The Rust server owns durable behavior. Contracts live on
   the wire (typed schemas, HTTP/MCP payloads, stable error codes). Rust,
@@ -92,16 +92,20 @@ These are not open for discussion in a task or review.
   enterprise cloud share one code path with full tenant separation.
   "Single-server" means one logical `wyrd-server` surface, possibly many
   replicas and `WYRD_TARGET` pods. No private enterprise code, keys, or gates.
-- **Agent-first.** MCP, CLI, HTTP, schemas, stable errors, and
-  machine-readable docs are primary. The UI never owns a workflow. MCP read
-  tools are always available; write tools need explicit scopes. Design every
+- **Agent-first.** HTTP, CLI, MCP, schemas, stable errors, and
+  machine-readable docs are primary; each capability's approved spec names its
+  surfaces, and not every capability is exposed over MCP. The UI never owns a
+  workflow. Where a capability ships MCP, its read operations are always
+  available, directly or through `wyrd.read` discovery; write operations need
+  explicit scopes. Design every
   surface for ML engineers, data scientists, platform teams, and agents: a
   careful, literal reader who cannot ask for clarification.
 - **Cards.** Envelope `apiVersion: wyrd/v1`, `metadata`, `kind`, `spec`,
   server-derived `relationships`, server-managed `status`; no outer
-  `kind: Card`. 13 kinds: `Data`, `Model`, `Artifact`, `Experiment`, `Prompt`,
-  `Agent`, `Mcp`, `Service`, `Audit`, `Verifier`, `Trigger`, `Operator`,
-  `Repository`. Drift and Agent judging are Verifier check kinds.
+  `kind: Card`. 10 kinds: `Data`, `Model`, `Artifact`, `Experiment`, `Prompt`,
+  `Agent`, `Mcp`, `Service`, `Verifier`,
+  `Repository`. Executions, audit records, inline activations and workspace
+  destinations are outside the Card inventory. Drift and Agent judging are Verifier check kinds.
   `CardKind::External` is not registrable. `Tool`, `Skill`, and `SubAgent` are
   not Card kinds. `CardRef` is `kind`, `name`, one `version`, optional
   `uid`; Card identity is tenant, kind, name, and version.
@@ -130,7 +134,12 @@ These are not open for discussion in a task or review.
 ## Code
 
 - Put the durable contract in `wyrd-spec`, the behavior in the owning server
-  crate, and the projection in each SDK.
+  crate, and projections on the surfaces the user or agent journey needs.
+  An HTTP operation does not by itself require a CLI command, an MCP direct
+  tool, or an SDK convenience method; state the chosen surfaces and why in
+  the spec, and never infer more in planning or review. Explicit existing
+  capability promises stay until revised. Every shipped surface keeps its
+  journey test.
 - Before adding a file, type, trait, helper, dependency, option, or fixture,
   find the existing owner. Stop at the first rung that works: delete, reuse,
   standard library, platform feature, installed dependency, minimum new code.
@@ -188,15 +197,37 @@ Details: `agent_docs/rust.md`, `agent_docs/errors.md`,
   TypeScript; never emulate either in Rust.
 - Debug with tracing on (`WYRD_LOG=info,<crate>=debug`) and read the trace
   before diagnosing. Never generate synthetic host load.
-- Run the narrowest lanes for what you changed, plus the exact nextest command
-  for every test you name. `gate` only for broad, CI, or release changes.
+- Follow [verification scope](TESTING.md#which-lane-do-i-run). Run the
+  smallest set covering affected behavior and required gates. Reuse valid
+  results, including named tests demonstrably covered by a required lane.
+  Reserve `gate` for broad, CI or release work.
 - Benchmarks require an explicit maintainer request for the current change.
   Do not add them to tasks, remediation, or review gates merely because code
   touches a hot path or inherited generic instructions mention benchmarks.
   Continue source-based hot-path wait audits and focused functional checks.
 - Never circumvent a gate: no `#[allow]`, `#[ignore]`, deleted or weakened
-  tests, or widened boundary globs. A red gate is yours to fix whoever turned
-  it red; don't spend effort proving a failure predates you.
+  tests, or widened boundary globs. Resolve required gate failures at their
+  owner. Report unrelated failures outside the required checks separately
+  without expanding the task or claiming the failed check passed.
+- A test must protect behavior a user or caller depends on, at the cheapest
+  tier that catches the failure. Shared machinery is tested once, at its
+  owner; its callers test only their own behavior. Do not re-prove a
+  dependency's guarantees, pin implementation details, or add a case that
+  would fail only alongside another test.
+- **Falsifiable journey proof:** Before declaring work complete or handing off
+  to review, inspect every executed assertion to confirm a broken
+  implementation would fail it. Required journeys must fail closed when
+  fixtures/services are absent (never silent `return`), drive the real trigger
+  and server boundary rather than proxy triggers or mocked happy paths, and
+  keep measurement probes sensitive to prohibited traffic.
+- Reads have budgets. Each spec states, per page or endpoint, the HTTP
+  requests, SQL/Bifrost statements and sequential waves it may cost, and
+  those budgets do not grow with the number of rows. Every new or changed read
+  ships a `StatementCapture` test that pins its statement count at two sizes
+  (for example 1 and 50 rows), plus an EXPLAIN test against a large seeded table
+  showing it uses the intended index without a sort or full scan. Lists are
+  bounded and paged. Reviews reject any per-row read, including a "get one"
+  call made once per row in a list.
 - A new check must protect a property the compiler or a test cannot. Delete a
   check once the failure it prevents is unreachable, and say why.
 
@@ -208,13 +239,18 @@ Planning lives in `changes/`; the workflow is
 
 | Skill | Use |
 |---|---|
-| `$wyrd-design` | explore a change with a design partner; record the problem, outcome, evidence, and simplest implementation proposal before spec |
+| `$wyrd-design` | scope initiatives and features, agree on shared architecture and select the next deliverable change |
 | `$wyrd-spec` | fix intent and expensive decisions; only human approval makes a spec authoritative |
-| `$wyrd-plan` | split an approved spec into outcome-complete tasks |
+| `$wyrd-plan` | plan small, independently testable vertical slices of an approved change |
 | `$wyrd-implement` | implement one task with evidence (add `wyrd-ui` in the UI tree) |
-| `$wyrd-task-review` | independent review of one task; writes remediation if needed |
+| `$wyrd-task-review` | review one slice independently and record any required fixes in place |
 | `$wyrd-change-review` | final integrated review; `PASS` runs `$wyrd-complete` |
 | `$wyrd-advise` | design questions across Wyrd, Vala, and Bifrost |
+
+Keep the unit of review small. Verify and review the first working slice
+before extending its architecture. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence)
+and [remediation limit](changes/spec-driven-development.md#review-and-remediation).
+After two unsuccessful remediation rounds stop for a maintainer decision.
 
 A change is done when it matches the owner's local patterns, has tests at the
 right tier, regenerates contracts cleanly, and passes format, lints, and the

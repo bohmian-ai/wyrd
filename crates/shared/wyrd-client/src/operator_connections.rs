@@ -18,6 +18,7 @@ use crate::client::WyrdClient;
 pub use wyrd_spec::auth::SecretBearer;
 pub use wyrd_spec::error::WyrdError;
 pub use wyrd_spec::ids::{ConnectionName, OperatorConnectionId};
+use wyrd_spec::operator_connection::OperatorConnectionPage;
 pub use wyrd_spec::operator_connection::{
     CreateOperatorConnectionRequest, HttpAuthScheme, HttpConnectionAuth, HttpsOrigin,
     OperatorConnectionConfig, OperatorConnectionStatus, OperatorConnectionView, OperatorProvider,
@@ -96,16 +97,19 @@ impl OperatorConnections {
             .await
     }
 
-    /// List the tenant's connections, redacted.
+    /// List every connection of the tenant, redacted, in provider then name
+    /// order.
     ///
     /// # Errors
     /// Returns a Wyrd error when the caller lacks `operators:read` or the
     /// request fails.
     pub async fn list(&self) -> Result<Vec<OperatorConnectionView>, WyrdError> {
-        self.client
+        let page: OperatorConnectionPage = self
+            .client
             .http
             .request_json::<(), _>(Method::GET, "/v1/operator-connections", None)
-            .await
+            .await?;
+        Ok(page.connections)
     }
 
     /// Read one connection, redacted.

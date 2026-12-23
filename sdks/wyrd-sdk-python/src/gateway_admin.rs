@@ -337,6 +337,16 @@ impl PyGateway {
     fn capture_policy(&self, py: Python<'_>) -> WyrdPyResult<Py<PyAny>> {
         Self::run(py, self.handle(py)?.capture_policy())
     }
+
+    /// Reads the tenant's Gateway status: catalog freshness, prices in
+    /// force, quota consumption, deployment cooldown, and recording health.
+    ///
+    /// # Errors
+    ///
+    /// Raises `WyrdError` for the server's permission or availability error.
+    fn status(&self, py: Python<'_>) -> WyrdPyResult<Py<PyAny>> {
+        Self::run(py, self.handle(py)?.status())
+    }
 }
 
 /// Registers the gateway administration client on `module`.

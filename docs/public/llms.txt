@@ -17,7 +17,7 @@ Set up a local server, run one verification, then choose what to build, in this 
 ## Get started
 
 - [What Wyrd does](/wyrd/get-started/introduction/): The only real-time verification system built for your applications. Your application asks Wyrd whether an action meets your requirements, and acts on the verdict.
-- [Set up Wyrd](/wyrd/get-started/setup/): Install the Wyrd 0.4.2 CLI and SDK for Python, Rust, or TypeScript, start a local server with your coding agent or by hand, and check it with a verification that needs no model.
+- [Set up Wyrd](/wyrd/get-started/setup/): Install the Wyrd CLI and SDK for Python, Rust, or TypeScript, start a local server with your coding agent or by hand, and check it with a verification that needs no model.
 - [Run your first verification](/wyrd/get-started/quickstart/): Verify a finance report against three requirements, including a model that reads a sharing policy PDF, in one call, and release it only when the verdict passes. Python, Rust, or TypeScript.
 - [What can I build?](/wyrd/get-started/what-can-i-build/): Example verification workflows built from Wyrd's primitives - policy documents, agent evaluation, long-running workflows, runtime checks, observability, and drift.
 - [Use with your coding agent](/wyrd/get-started/use-with-your-coding-agent/): Give your coding agent the Wyrd docs through llms.txt and Wyrd's tools through MCP with wyrd mcp install.
@@ -31,6 +31,7 @@ Set up a local server, run one verification, then choose what to build, in this 
 - [Repositories](/wyrd/build-and-verify/declare/declare-a-repository/): Declare a connected GitHub repository's review policy from wyrd.toml, check it offline, watch its pull requests run, and roll it back or empty it.
 - [Runs and observations](/wyrd/build-and-verify/observe/record-a-run-and-observations/): Wrap each request in a Run, call your model through the gateway, record what happened, verify it, and read the whole Run back.
 - [Establish sufficient evidence](/wyrd/build-and-verify/observe/establish-sufficient-evidence/): Give each requirement evidence from its source, with citations, exact versions, and complete inputs, and tell missing evidence apart from a failure.
+- [Track an experiment](/wyrd/build-and-verify/observe/track-an-experiment/): Record a training Run's parameters, metrics, and outputs from Python, Rust, or TypeScript, then read the Run back.
 - [Write a Verifier](/wyrd/build-and-verify/verify/author-a-verifier/): Write a Verifier, bind it to your Service, call it from your code, and read its verdict, then add a Python check and a model judge.
 - [Recipes](/wyrd/build-and-verify/verify/verifier-recipes/): Copyable Verifiers for common checks, each with its YAML and the Python that calls it - assertions, traces, Python checks, model judges, multi-step, uploaded files, grouped sessions, and drift.
 - [Verify during a request](/wyrd/build-and-verify/verify/verify-a-request-in-real-time/): Call the Quickstart's release check from a web API, send a report only after its verdict passes, and hold every other outcome with the reason.
@@ -51,6 +52,7 @@ Set up a local server, run one verification, then choose what to build, in this 
 
 - [Deploy for a team](/wyrd/operate/deploy-wyrd-for-a-team/): Prepare PostgreSQL with one login, migrate it, start the server, and create the first tenant.
 - [Deploy a Service from CI](/wyrd/operate/deploy-a-service-from-ci/): Give CI and each Service its own key, declare and pull the Service in CI, and start the application from the bundle.
+- [Serve Wyrd at a public HTTPS address](/wyrd/operate/serve-wyrd-over-https/): Set the public URL, choose native TLS, a same-host proxy or a gateway, and point browsers and SDKs at one address.
 - [Add people](/wyrd/operate/add-people/): Connect your identity provider, such as Okta or Keycloak, so people sign in to Wyrd, then grant them roles.
 - [Verification runtime](/wyrd/operate/configure-verification-runtime/): Choose which processes run Verifiers, size the worker pool, and diagnose startup refusals.
 - [Permissions](/wyrd/operate/grant-and-inspect-permissions/): See a principal's access, bind or remove a role at an explicit scope, cut a principal off, and confirm the result in the audit log.
@@ -76,7 +78,9 @@ Set up a local server, run one verification, then choose what to build, in this 
 - [Agent tools](/wyrd/reference/agent-tools-and-authorization/): Built-in tools a Verifier's Agent can call and the permissions each call needs.
 - [Runtime limits](/wyrd/reference/verification-runtime-limits/): Server settings that bound Verifier files, extraction, workspaces, Python code, model calls, and direct and queued executions, with defaults and startup rules.
 - [MCP tools](/wyrd/reference/mcp-tools/): Wyrd MCP tool names, permissions, shapes, and query limits.
+- [Experiment commands](/wyrd/reference/experiment-commands/): The wyrd experiment commands that start, record, end, and read Experiment Runs, with their arguments, permissions, and errors.
 - [Stored-secret encryption](/wyrd/reference/stored-secret-encryption/): The [kms] server settings that select the wrapping backend and keys for stored secrets, with provider setup, startup refusals, and runtime errors.
+- [Browser RUM](/wyrd/reference/browser-rum/): Browser collector options, controls and diagnostics, the relay contract, source-map commands, HTTP routes, permissions and errors of Wyrd browser real-user monitoring.
 - [Error codes](/wyrd/api/errors/): Every stable Wyrd error code with its HTTP status, title, and fix.
 - [HTTP API](/wyrd/api/openapi/): Where a Wyrd server serves its OpenAPI document and how to use it.
 

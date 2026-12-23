@@ -23,26 +23,27 @@ use uuid::Uuid;
 use vala_verify::blocks::Checkpoints as _;
 use wyrd_runtime::principal::{Principal, PrincipalId, PrincipalKind};
 use wyrd_runtime::{AcceptedAuthority, Permission, PermissionSet};
-use wyrd_server::components::auth::Caller;
-use wyrd_server::query::scheduled::ScheduledQueryCaller;
-use wyrd_server::scribe_outbox::{ScribeOutbox, ScribeWrite};
-use wyrd_server::verification::authority::SystemReadAuthority;
-use wyrd_server::verification::hosted::HostedLimits;
-use wyrd_server::verification::hosted::publications::{Publications, PublishCall};
-use wyrd_server::verification::hosted::workspace::Workspace;
-use wyrd_server::verification::inputs::InputResolver;
-use wyrd_server::verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
-use wyrd_server::verification::state::{RunState, StateError, StateRow};
-use wyrd_server::{AppState, declare_card};
+use wyrd_server::AppState;
+use wyrd_server_auth::Caller;
+use wyrd_server_auth::SystemReadAuthority;
+use wyrd_server_bifrost::AuthorizedQueryRunner;
+use wyrd_server_outbox::scribe_outbox::{ScribeOutbox, ScribeWrite};
+use wyrd_server_registry::cards::service::declare_card;
+use wyrd_server_verification::hosted::HostedLimits;
+use wyrd_server_verification::hosted::publications::{Publications, PublishCall};
+use wyrd_server_verification::hosted::workspace::Workspace;
+use wyrd_server_verification::inputs::InputResolver;
+use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::state::{RunState, StateError, StateRow, approval_id};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::card::verifier::{OWNER_OCCURRENCE_KEY, VerifierSpec};
 use wyrd_spec::envelope::{Card, CardKind};
-use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, SlotName};
+use wyrd_spec::ids::{ApprovalId, BindingId, CardUid, ExecutionId, SlotName};
 use wyrd_spec::registry::{DeclarationOperationId, DeclareCardRequest};
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::verification::execution::{InputDeclaration, Producer, VerificationRequest};
-use wyrd_spec::verification::state::{ExecutionIdentity, ExecutionState};
+use wyrd_spec::verification::state::{ApprovalOccurrence, ExecutionIdentity, ExecutionState};
 use wyrd_spec::verification::{PublicationName, TaskId};
 use wyrd_sql::queries::cards::{
     NewCardRow, NewDeclarationOperation, get_card_by_uid, insert_card_row,
@@ -74,6 +75,9 @@ pub enum VerificationFixtureError {
     /// accept.
     #[error("submission was not accepted: {0}")]
     NotEnqueued(String),
+    /// The execution has no settled scheduling row to remove.
+    #[error("execution {0} has no settled scheduling row")]
+    NotSettled(ExecutionId),
 }
 
 /// Content [`VerificationFixture::publish`] accepts under one name.
@@ -165,6 +169,16 @@ impl VerificationFixture {
     #[must_use]
     pub fn with_actor_permissions(mut self, permissions: PermissionSet) -> Self {
         self.actor.effective_permissions = permissions.into();
+        self
+    }
+
+    /// Rebinds this fixture to a restarted server's live state, Postgres pool,
+    /// and Scribe outbox while keeping its tenant and provisioned actors.
+    #[must_use]
+    pub fn with_state(mut self, state: &AppState) -> Self {
+        self.state = state.clone();
+        self.postgres = state.postgres.wyrd().clone();
+        self.outbox = Arc::clone(state.bifrost.scribe_outbox());
         self
     }
 
@@ -327,9 +341,14 @@ impl VerificationFixture {
             delegation_chain: Vec::new(),
             executed_by: None,
         };
-        let response = declare_card(&self.state, &caller, &Uuid::now_v7().to_string(), request)
-            .await
-            .map_err(|error| failed(error.to_string()))?;
+        let response = declare_card(
+            self.state.registry(),
+            &caller,
+            &Uuid::now_v7().to_string(),
+            request,
+        )
+        .await
+        .map_err(|error| failed(error.to_string()))?;
         response
             .outcomes
             .into_iter()
@@ -587,6 +606,34 @@ impl VerificationFixture {
         Ok(())
     }
 
+    /// Remove settled `execution`'s scheduling row, standing in for cleanup
+    /// of terminal coordination state, so inspection must read the execution
+    /// from its retained Bifrost records alone.
+    ///
+    /// # Errors
+    /// Returns [`VerificationFixtureError::NotSettled`] when the execution has
+    /// no completed, errored, cancelled or timed-out row, or a connection or
+    /// statement error.
+    pub async fn remove_settled_execution_row(
+        &self,
+        execution: ExecutionId,
+    ) -> Result<(), VerificationFixtureError> {
+        let mut conn = self.postgres.tenant_conn(self.tenant).await?;
+        let deleted = sqlx::query(
+            "DELETE FROM wyrd.verifier_executions WHERE execution_id = $1 \
+                AND status IN ('completed', 'errored', 'cancelled', 'timed_out')",
+        )
+        .bind(execution.as_uuid())
+        .execute(&mut **conn.transaction())
+        .await?
+        .rows_affected();
+        conn.commit().await?;
+        if deleted == 0 {
+            return Err(VerificationFixtureError::NotSettled(execution));
+        }
+        Ok(())
+    }
+
     /// Rewrite `verifier`'s ready fitted profile without its `format`, as a
     /// profile fitted before the current PSI/SPC semantics is stored.
     ///
@@ -662,6 +709,7 @@ impl VerificationFixture {
                 run_id: None,
                 verifier_version: "",
                 card_uid: subject,
+                subject: None,
                 owner_card_uid: None,
                 group_id: None,
                 deployment_environment: None,
@@ -764,7 +812,7 @@ impl VerificationFixture {
             executed_by: None,
         };
         let limits = HostedLimits::default();
-        let backend = Publications::new(state, &caller, &run, limits);
+        let backend = Publications::new(state.verification_state(), &caller, &run, limits);
         let workspace =
             Arc::new(Workspace::materialize(Vec::new(), limits, None).map_err(|e| refused(&e))?);
         for (at, (step, name, content)) in publications.iter().enumerate() {
@@ -809,6 +857,559 @@ impl VerificationFixture {
         }
         run.persisted().await.map_err(|e| refused(&e))?;
         Ok(claimed.lease.execution_id)
+    }
+
+    /// Claim the tenant's next due execution and record one pending approval
+    /// occurrence, `invocation_count` distinct invocation records (spanning
+    /// multiple 200-row pages), and two file publications sharing the same
+    /// `(step_id, name)` at distinct `(item, iteration, attempt)` coordinates.
+    ///
+    /// Returns `(execution_id, approval_id)` once the accepted state revision
+    /// is durable in Bifrost. Only for servers running no verification runtime.
+    ///
+    /// # Errors
+    /// Returns [`VerificationFixtureError`] when claiming, recording,
+    /// publishing, or persisting the execution state fails.
+    pub async fn seed_board_execution_evidence(
+        &self,
+        state: &AppState,
+        invocation_count: u32,
+        approval_step: &str,
+        approval_message: &str,
+        publications: &[(Producer, &str, Vec<u8>)],
+    ) -> Result<(ExecutionId, ApprovalId), VerificationFixtureError> {
+        let refused =
+            |error: &dyn std::fmt::Debug| VerificationFixtureError::Card(format!("{error:?}"));
+        let (claimed, run) = self.claim_state(state).await?;
+        let run = run.map_err(|e| refused(&e))?;
+
+        let batch_step = TaskId::new("batch").map_err(|e| refused(&e))?;
+        for attempt in 1..=invocation_count {
+            run.begin(&Producer {
+                step_id: batch_step.clone(),
+                item_index: None,
+                iteration_index: None,
+                attempt,
+            })
+            .await
+            .map_err(|e| refused(&e))?;
+        }
+
+        let scope = {
+            let mut conn = self.postgres.tenant_conn(self.tenant).await?;
+            let scopes = wyrd_sql::queries::cards::card_scopes(
+                &mut conn,
+                std::slice::from_ref(&claimed.verifier_card_uid),
+            )
+            .await
+            .map_err(|e| refused(&e))?;
+            conn.commit().await?;
+            scopes
+                .get(&claimed.verifier_card_uid)
+                .cloned()
+                .ok_or_else(|| {
+                    VerificationFixtureError::Card(
+                        "the claimed Verifier has no registered Card".to_owned(),
+                    )
+                })?
+        };
+        let principal = granted(&self.actor, Permission::verifier_run(scope));
+        let caller = Caller {
+            data_tenant_id: self.tenant,
+            principal,
+            request_id: RequestId::now_v7(),
+            delegation_chain: Vec::new(),
+            executed_by: None,
+        };
+        let limits = HostedLimits::default();
+        let backend = Publications::new(state.verification_state(), &caller, &run, limits);
+        let workspace =
+            Arc::new(Workspace::materialize(Vec::new(), limits, None).map_err(|e| refused(&e))?);
+        for (at, (producer, name, bytes)) in publications.iter().enumerate() {
+            run.begin(producer).await.map_err(|e| refused(&e))?;
+            let call = PublishCall {
+                id: format!("board-pub-{at}"),
+                producer: producer.clone(),
+                name: PublicationName::new(*name).map_err(|e| refused(&e))?,
+            };
+            let local_name = format!("pub-{at}-{name}");
+            let file_path = workspace.work_dir().join(&local_name);
+            std::fs::write(&file_path, bytes).map_err(|e| refused(&e))?;
+            backend
+                .path(
+                    &call,
+                    &workspace,
+                    &format!("/work/{local_name}"),
+                    &tokio_util::task::TaskTracker::new(),
+                )
+                .await
+                .map_err(|e| refused(&e))?;
+        }
+
+        let occurrence = ApprovalOccurrence {
+            step: TaskId::new(approval_step).map_err(|e| refused(&e))?,
+            item: None,
+            iteration: None,
+            message: approval_message.to_owned(),
+        };
+        run.reached(&occurrence).await.map_err(|e| refused(&e))?;
+        run.persisted().await.map_err(|e| refused(&e))?;
+        let aid = approval_id(claimed.lease.execution_id, &occurrence);
+        Ok((claimed.lease.execution_id, aid))
+    }
+
+    /// Seed the four runner-only pieces of board UI evidence in this tenant:
+    ///
+    /// 1. `group`: a completed group execution (`origin = 'group'`) whose
+    ///    `members` slot records one completed member (`result_id: Some`) and
+    ///    one absent member (`result_id: None`) whose execution completes
+    ///    after the snapshot cutoff.
+    /// 2. `report`: a completed review execution whose Verifier declares both
+    ///    a failed `decoy` step emitting a decoy `code_review` envelope and a
+    ///    succeeded `review` (`foreach: { count: 2 }`) step whose item `1`
+    ///    holds the authoritative `code_review` report and finding.
+    /// 3. `publications`: a leased execution publishing one JSON value and one
+    ///    directory containing a text entry at `(item = 0, iter = 0, attempt = 1)`.
+    /// 4. `expired`: an execution terminated as `timed_out` without a verdict.
+    ///
+    /// Returns the JSON payload matching `tests/support/board.ts::RunnerEvidence`.
+    /// Callers must flush Bifrost after calling this method.
+    ///
+    /// # Errors
+    /// Returns [`VerificationFixtureError`] when registering Cards, staging
+    /// Bifrost rows, publishing artifacts, or terminating the timed-out row fails.
+    pub async fn seed_board_runner_evidence(
+        &self,
+        state: &AppState,
+        subject: &CardUid,
+        verifier: &CardUid,
+    ) -> Result<Value, VerificationFixtureError> {
+        use std::sync::Mutex;
+        use wyrd_server_verification::inputs::{
+            GroupSelector, SelectionRange, SlotSelection, SourceRef,
+        };
+        use wyrd_spec::card::verifier::SourceText;
+        use wyrd_spec::ids::VerificationResultId;
+        use wyrd_spec::verification::execution::{ExecutedOutcome, StepResult, StepStatus};
+        use wyrd_spec::verification::{VerificationError, VerificationVerdict};
+        use wyrd_sql::queries::verifier_executions::TerminalStatus;
+
+        let refused =
+            |error: &dyn std::fmt::Debug| VerificationFixtureError::Card(format!("{error:?}"));
+        let subject_scope = {
+            let mut conn = self.postgres.tenant_conn(self.tenant).await?;
+            let scopes =
+                wyrd_sql::queries::cards::card_scopes(&mut conn, std::slice::from_ref(subject))
+                    .await
+                    .map_err(|e| refused(&e))?;
+            conn.commit().await?;
+            scopes.get(subject).cloned().ok_or_else(|| {
+                VerificationFixtureError::Card(format!("subject {subject} has no Card scope"))
+            })?
+        };
+        let stage_input = |execution_id: ExecutionId,
+                           verifier_uid: &CardUid,
+                           at: chrono::DateTime<Utc>,
+                           record: InputRecord<'_>|
+         -> Result<(), VerificationFixtureError> {
+            let row = ResultPayloadBuilder::new(
+                ResultRun {
+                    execution_id,
+                    run_id: None,
+                    verifier_version: "1.0.0",
+                    card_uid: subject,
+                    subject: Some(&subject_scope),
+                    owner_card_uid: Some(subject),
+                    group_id: None,
+                    deployment_environment: Some("prod"),
+                    binding_id: None,
+                    trigger: None,
+                    window: None,
+                },
+                verifier_uid,
+                at,
+                at,
+            )
+            .inputs(record)
+            .map_err(|e| refused(&e))?;
+            if !self.outbox.stage(
+                self.tenant,
+                ScribeWrite::ExecutionInputs {
+                    row,
+                    attribution: Attribution::new(self.actor.id, self.actor.id),
+                    queued: None,
+                },
+            ) {
+                return Err(VerificationFixtureError::Card(
+                    "scribe outbox refused execution_inputs row".to_owned(),
+                ));
+            }
+            Ok(())
+        };
+        let stage_result = |execution_id: ExecutionId,
+                            verifier_uid: &CardUid,
+                            result_id: VerificationResultId,
+                            at: chrono::DateTime<Utc>,
+                            outcome: &ExecutedOutcome|
+         -> Result<(), VerificationFixtureError> {
+            let payload = ResultPayloadBuilder::new(
+                ResultRun {
+                    execution_id,
+                    run_id: None,
+                    verifier_version: "1.0.0",
+                    card_uid: subject,
+                    subject: Some(&subject_scope),
+                    owner_card_uid: Some(subject),
+                    group_id: None,
+                    deployment_environment: Some("prod"),
+                    binding_id: None,
+                    trigger: None,
+                    window: None,
+                },
+                verifier_uid,
+                at,
+                at,
+            )
+            .build_as(result_id, outcome)
+            .map_err(|e| refused(&e))?;
+            if !self.outbox.stage(
+                self.tenant,
+                ScribeWrite::Result {
+                    payload,
+                    attribution: Attribution::new(self.actor.id, self.actor.id),
+                    acked: Mutex::new(None),
+                },
+            ) {
+                return Err(VerificationFixtureError::Card(
+                    "scribe outbox refused verification result".to_owned(),
+                ));
+            }
+            Ok(())
+        };
+
+        let now = Utc::now();
+        let before_cutoff = now - chrono::Duration::seconds(30);
+        let after_cutoff = now - chrono::Duration::seconds(5);
+        let direct = BTreeMap::new();
+        let passed_outcome = ExecutedOutcome {
+            verdict: VerificationVerdict::Passed,
+            requirements: Vec::new(),
+            steps: Vec::new(),
+            evidence: BTreeMap::new(),
+        };
+
+        // 1. Group snapshot: one recorded member and one absent member that completes later.
+        let recorded_exec_id = ExecutionId::new_v7();
+        let recorded_result_id = VerificationResultId::new_v7();
+        let absent_exec_id = ExecutionId::new_v7();
+        let absent_result_id = VerificationResultId::new_v7();
+        let group_exec_id = ExecutionId::new_v7();
+        let group_result_id = VerificationResultId::new_v7();
+        stage_input(
+            recorded_exec_id,
+            verifier,
+            before_cutoff,
+            InputRecord::Direct(&direct),
+        )?;
+        stage_result(
+            recorded_exec_id,
+            verifier,
+            recorded_result_id,
+            before_cutoff,
+            &passed_outcome,
+        )?;
+        stage_input(
+            absent_exec_id,
+            verifier,
+            before_cutoff,
+            InputRecord::Direct(&direct),
+        )?;
+        let members_slot = SlotName::new("members").map_err(|e| refused(&e))?;
+        let slot_ref: SourceText =
+            serde_json::from_value(serde_json::json!("inputs.members")).map_err(|e| refused(&e))?;
+        let selector = GroupSelector {
+            range: SelectionRange {
+                start: now - chrono::Duration::hours(1),
+                end: now - chrono::Duration::seconds(15),
+            },
+            slots: BTreeMap::from([(
+                members_slot,
+                SlotSelection {
+                    reference: slot_ref,
+                    executions: vec![
+                        SourceRef {
+                            execution_id: recorded_exec_id,
+                            result_id: Some(recorded_result_id),
+                        },
+                        SourceRef {
+                            execution_id: absent_exec_id,
+                            result_id: None,
+                        },
+                    ],
+                },
+            )]),
+        };
+        stage_input(
+            group_exec_id,
+            verifier,
+            now - chrono::Duration::seconds(15),
+            InputRecord::Group(&selector),
+        )?;
+        stage_result(
+            group_exec_id,
+            verifier,
+            group_result_id,
+            now - chrono::Duration::seconds(15),
+            &passed_outcome,
+        )?;
+        // Absent member completes AFTER the group cutoff.
+        stage_result(
+            absent_exec_id,
+            verifier,
+            absent_result_id,
+            after_cutoff,
+            &passed_outcome,
+        )?;
+
+        // 2. Review report: failed decoy step + succeeded fanout step selecting item 1.
+        let review_verifier = self
+            .verifier(
+                "board-review-verifier",
+                &serde_json::json!({
+                    "steps": [
+                        {
+                            "id": "decoy",
+                            "action": { "kind": "approval", "message": "Decoy branch" }
+                        },
+                        {
+                            "id": "review",
+                            "foreach": { "count": 2 },
+                            "action": { "kind": "approval", "message": "Review item" }
+                        }
+                    ]
+                }),
+            )
+            .await?;
+        let finding_id = "F-1";
+        let finding_title = "Authoritative review finding";
+        let decoy_finding_title = "Decoy failed-step finding";
+        let decoy_report = serde_json::json!({
+            "format": "code_review",
+            "version": 1,
+            "summary": "Decoy failed step summary.",
+            "coverage": { "complete": true, "limitations": [] },
+            "findings": [{
+                "id": "D-1",
+                "severity": "medium",
+                "confidence": "medium",
+                "title": decoy_finding_title,
+                "explanation": "Emitted by a failed step that select_report ignores.",
+                "locations": [],
+                "evidence": [],
+                "remediation": null
+            }]
+        });
+        let authoritative_report = serde_json::json!({
+            "format": "code_review",
+            "version": 1,
+            "summary": "Authoritative fanout review summary.",
+            "coverage": { "complete": true, "limitations": [] },
+            "findings": [{
+                "id": finding_id,
+                "severity": "high",
+                "confidence": "high",
+                "title": finding_title,
+                "explanation": "Authoritative finding from review[1].",
+                "locations": [],
+                "evidence": [],
+                "remediation": null
+            }]
+        });
+        let report_exec_id = ExecutionId::new_v7();
+        let report_result_id = VerificationResultId::new_v7();
+        let report_outcome = ExecutedOutcome {
+            verdict: VerificationVerdict::Failed,
+            requirements: Vec::new(),
+            steps: vec![
+                StepResult {
+                    id: TaskId::new("decoy").map_err(|e| refused(&e))?,
+                    status: StepStatus::Failed,
+                    output: Some(decoy_report),
+                    attempts: 1,
+                    duration_ms: 12,
+                    reason: Some("decoy step failed".to_owned()),
+                    provenance: None,
+                    tool_calls: Vec::new(),
+                },
+                StepResult {
+                    id: TaskId::new("review").map_err(|e| refused(&e))?,
+                    status: StepStatus::Succeeded,
+                    output: Some(serde_json::json!([null, authoritative_report])),
+                    attempts: 1,
+                    duration_ms: 25,
+                    reason: None,
+                    provenance: None,
+                    tool_calls: Vec::new(),
+                },
+            ],
+            evidence: BTreeMap::new(),
+        };
+        stage_input(
+            report_exec_id,
+            &review_verifier,
+            after_cutoff,
+            InputRecord::Direct(&direct),
+        )?;
+        stage_result(
+            report_exec_id,
+            &review_verifier,
+            report_result_id,
+            after_cutoff,
+            &report_outcome,
+        )?;
+
+        // 3. Publications: JSON value + directory entry at (item = 0, iter = 0, attempt = 1).
+        self.submit(verifier, subject, BTreeMap::new()).await?;
+        let (pub_claimed, pub_run) = self.claim_state(state).await?;
+        let pub_run = pub_run.map_err(|e| refused(&e))?;
+        let pub_producer = Producer {
+            step_id: TaskId::new("bundle").map_err(|e| refused(&e))?,
+            item_index: Some(0),
+            iteration_index: Some(0),
+            attempt: 1,
+        };
+        pub_run
+            .begin(&pub_producer)
+            .await
+            .map_err(|e| refused(&e))?;
+        let verifier_scope = {
+            let mut conn = self.postgres.tenant_conn(self.tenant).await?;
+            let scopes = wyrd_sql::queries::cards::card_scopes(
+                &mut conn,
+                std::slice::from_ref(&pub_claimed.verifier_card_uid),
+            )
+            .await
+            .map_err(|e| refused(&e))?;
+            conn.commit().await?;
+            scopes
+                .get(&pub_claimed.verifier_card_uid)
+                .cloned()
+                .ok_or_else(|| {
+                    VerificationFixtureError::Card(
+                        "publications Verifier has no Card scope".to_owned(),
+                    )
+                })?
+        };
+        let pub_caller = Caller {
+            data_tenant_id: self.tenant,
+            principal: granted(&self.actor, Permission::verifier_run(verifier_scope)),
+            request_id: RequestId::now_v7(),
+            delegation_chain: Vec::new(),
+            executed_by: None,
+        };
+        let limits = HostedLimits::default();
+        let backend = Publications::new(state.verification_state(), &pub_caller, &pub_run, limits);
+        let workspace =
+            Arc::new(Workspace::materialize(Vec::new(), limits, None).map_err(|e| refused(&e))?);
+        let json_value = serde_json::json!({ "status": "ok", "checks": 3 });
+        backend
+            .json(
+                &PublishCall {
+                    id: "board-runner-json".to_owned(),
+                    producer: pub_producer.clone(),
+                    name: PublicationName::new("summary").map_err(|e| refused(&e))?,
+                },
+                json_value.clone(),
+            )
+            .map_err(|e| refused(&e))?;
+        let dir_rel_path = "notes/detail.txt";
+        let dir_text = "Directory entry exact bytes\n";
+        let dir_file = workspace.work_dir().join("bundle").join(dir_rel_path);
+        if let Some(parent) = dir_file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| refused(&e))?;
+        }
+        std::fs::write(&dir_file, dir_text.as_bytes()).map_err(|e| refused(&e))?;
+        backend
+            .path(
+                &PublishCall {
+                    id: "board-runner-dir".to_owned(),
+                    producer: pub_producer,
+                    name: PublicationName::new("bundle").map_err(|e| refused(&e))?,
+                },
+                &workspace,
+                "/work/bundle",
+                &tokio_util::task::TaskTracker::new(),
+            )
+            .await
+            .map_err(|e| refused(&e))?;
+        pub_run.persisted().await.map_err(|e| refused(&e))?;
+        let pub_exec_id = pub_claimed.lease.execution_id;
+
+        // 4. Expired execution: timed out without a verdict via the queue owner.
+        self.submit(verifier, subject, BTreeMap::new()).await?;
+        let mut conn = self.postgres.tenant_conn(self.tenant).await?;
+        let expired_claimed = VerifierExecutionQueue::default()
+            .claim(
+                &mut conn,
+                chrono::Duration::minutes(30),
+                chrono::Duration::minutes(30),
+                1,
+            )
+            .await?
+            .pop()
+            .ok_or_else(|| {
+                VerificationFixtureError::NotEnqueued("expired execution not claimable".to_owned())
+            })?;
+        let expired_exec_id = expired_claimed.lease.execution_id;
+        VerifierExecutionQueue::default()
+            .terminate(
+                &mut conn,
+                expired_claimed.lease,
+                TerminalStatus::TimedOut,
+                &VerificationError {
+                    code: "WYRD_VERIFY_504_TIMEOUT".to_owned(),
+                    message: "Execution exceeded its verification deadline.".to_owned(),
+                },
+            )
+            .await?;
+        conn.commit().await?;
+
+        Ok(serde_json::json!({
+            "group": {
+                "executionId": group_exec_id.to_string(),
+                "slot": "members",
+                "recordedExecutionId": recorded_exec_id.to_string(),
+                "recordedResultId": recorded_result_id.to_string(),
+                "absentExecutionId": absent_exec_id.to_string(),
+            },
+            "report": {
+                "executionId": report_exec_id.to_string(),
+                "sourceStep": "review",
+                "sourceItem": 1,
+                "findingId": finding_id,
+                "findingTitle": finding_title,
+                "decoyFindingTitle": decoy_finding_title,
+            },
+            "publications": {
+                "executionId": pub_exec_id.to_string(),
+                "json": {
+                    "step": "bundle",
+                    "name": "summary",
+                    "attempt": 1,
+                    "value": json_value,
+                },
+                "directory": {
+                    "step": "bundle",
+                    "name": "bundle",
+                    "attempt": 1,
+                    "path": dir_rel_path,
+                    "text": dir_text,
+                },
+            },
+            "expired": {
+                "executionId": expired_exec_id.to_string(),
+            },
+        }))
     }
 
     /// Read one execution's durable state.
@@ -896,7 +1497,7 @@ impl VerificationFixture {
         conn.commit().await?;
         let query = self.system_query(state).await?;
         let run = RunState::recover(
-            state,
+            state.verification_state(),
             Arc::clone(state.bifrost.scribe_outbox()),
             self.tenant,
             StateRow {
@@ -953,19 +1554,20 @@ impl VerificationFixture {
     async fn system_query(
         &self,
         state: &AppState,
-    ) -> Result<ScheduledQueryCaller, VerificationFixtureError> {
+    ) -> Result<AuthorizedQueryRunner, VerificationFixtureError> {
         let tables = ["execution_inputs", "execution_outputs", "execution_events"]
             .map(|name| TableRef::new(BifrostNamespace::Verification, name));
         let read = SystemReadAuthority::resolve(
-            state,
+            &state.bifrost,
+            &state.postgres,
             self.tenant,
             Some(PrincipalId::new(self.system_principal)),
             &tables,
         )
         .await
         .map_err(|error| VerificationFixtureError::Card(format!("{error:?}")))?;
-        Ok(ScheduledQueryCaller::new(
-            state.clone(),
+        Ok(AuthorizedQueryRunner::new(
+            Arc::clone(&state.bifrost),
             read.into_context(),
             CancellationToken::new(),
         ))
@@ -1081,50 +1683,6 @@ fn granted(principal: &Principal, permission: Permission) -> Principal {
     principal
 }
 
-/// Returns the shared `recipient`, `purpose`, and `destination` JSON Schema
-/// input slots for the `card_authoring` finance-release story.
-#[must_use]
-pub fn card_authoring_release_input_schemas() -> [(&'static str, Value); 3] {
-    [
-        (
-            "recipient",
-            serde_json::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["email", "authorized", "permitted_purposes"],
-                "properties": {
-                    "email": {"type": "string"},
-                    "authorized": {"type": "boolean"},
-                    "permitted_purposes": {"type": "array", "items": {"type": "string"}},
-                },
-            }),
-        ),
-        ("purpose", serde_json::json!({"type": "string"})),
-        (
-            "destination",
-            serde_json::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["url", "encrypted", "restricted_access", "public_sharing"],
-                "properties": {
-                    "url": {"type": "string"},
-                    "encrypted": {"type": "boolean"},
-                    "restricted_access": {"type": "boolean"},
-                    "public_sharing": {"type": "boolean"},
-                },
-            }),
-        ),
-    ]
-}
-
-/// Returns the shared `report` JSON Schema for the `card_authoring`
-/// finance-release story.
-#[must_use]
-pub fn card_authoring_report_schema() -> Value {
-    serde_json::json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["text"],
-        "properties": {"text": {"type": "string"}},
-    })
-}
+pub use wyrd_dev_fixtures::authoring::{
+    card_authoring_release_input_schemas, card_authoring_report_schema,
+};

@@ -4,9 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::WyrdClient;
-#[cfg(feature = "internal")]
 use futures_util::StreamExt;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use reqwest::Method;
 use wyrd_loader::DeclarationInput;
 use wyrd_semver::VersionBlock;
@@ -14,22 +13,24 @@ use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::reference::CardRef;
-#[cfg(feature = "internal")]
+#[cfg(any(test, feature = "internal"))]
 use wyrd_spec::registry::GetCardResponse;
-use wyrd_spec::registry::{ListCardsRequest, ListCardsResponse};
-#[cfg(feature = "internal")]
+use wyrd_spec::registry::{
+    CardInventoryResponse, CardLookupRequest, CardLookupResponse, ListCardsRequest,
+    ListCardsResponse, ListRepositoriesRequest, ListRepositoriesResponse, RelatedCardsRequest,
+    RelatedCardsResponse,
+};
+#[cfg(any(test, feature = "internal"))]
 use wyrd_spec::storage::{DownloadInitRequest, DownloadInitResponse};
 
-#[cfg(feature = "internal")]
 use crate::cards::download;
-#[cfg(feature = "internal")]
 use crate::cards::download_progress::DownloadProgressDisplay;
 use crate::cards::engine::{RegistryContext, RegistryEngine};
-#[cfg(feature = "internal")]
 use crate::cards::error::RegistryEngineError;
 use crate::cards::progress::DeclarationProgressSink;
 use crate::cards::reads;
 use crate::cards::{BundleMode, CardGraphPuller, DeclarationReceipt, PullSummary};
+use crate::storage::DownloadOutcome;
 
 /// A read-time Card lookup request.
 ///
@@ -211,14 +212,32 @@ impl Cards {
     /// # Errors
     /// Returns a Wyrd error when inventory lookup, destination preparation,
     /// transfer, or integrity verification fails.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn download_artifacts_to(
         &self,
         card_uid: &CardUid,
         destination: impl AsRef<Path>,
     ) -> Result<(), WyrdError> {
         ArtifactMaterializer::new(self, card_uid, destination.as_ref())
-            .materialize()
+            .materialize(DownloadProgressDisplay::stdout())
+            .await
+            .map(drop)
+    }
+
+    /// Download, verify and atomically publish every artifact of one Card
+    /// into `destination` without drawing progress, the work of
+    /// [`Self::download_artifacts_to`] that other capabilities of this
+    /// client reuse.
+    ///
+    /// # Errors
+    /// As [`Self::download_artifacts_to`].
+    pub(crate) async fn download_card_artifacts(
+        &self,
+        card_uid: &CardUid,
+        destination: &Path,
+    ) -> Result<DownloadOutcome, WyrdError> {
+        ArtifactMaterializer::new(self, card_uid, destination)
+            .materialize(DownloadProgressDisplay::hidden())
             .await
     }
 
@@ -227,7 +246,7 @@ impl Cards {
     /// The returned context shares this handle's transport, authentication
     /// cache, and storage client without exposing their implementation types.
     #[must_use]
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub fn registry_context(&self) -> RegistryContext {
         RegistryContext::new(Arc::clone(&self.engine))
     }
@@ -302,12 +321,7 @@ impl Cards {
                 let mut published = None;
                 while let Some(artifact) = declaration.artifacts.first().cloned() {
                     let receipt = self
-                        .publish_artifact(
-                            artifact.source,
-                            artifact.metadata,
-                            artifact.spec,
-                            artifact.extract,
-                        )
+                        .publish_artifact(artifact.source, artifact.metadata, artifact.spec)
                         .await?;
                     declaration.bind_published(&receipt.root)?;
                     published = Some(receipt);
@@ -345,17 +359,13 @@ impl Cards {
     /// exact Active reference, UID included.
     ///
     /// A file keeps its basename; a directory keeps every regular file at its
-    /// relative path. With `extract`, each supported document `P` is
-    /// extracted locally first and published beside its original as
-    /// `extracted/P.json`, and `spec.metadata.extraction` records the report;
-    /// [`wyrd_loader::ArtifactUpload`] owns that preparation. Versioning,
+    /// relative path, byte for byte; nothing is parsed or added. Versioning,
     /// transfer, integrity, and activation are the ordinary declaration's.
     ///
     /// # Arguments
     /// * `source` - The regular file or directory to publish.
     /// * `metadata` - The Artifact's name and version or bump.
     /// * `spec` - The Artifact spec; `artifact_kind` must not be blank.
-    /// * `extract` - Prepare extraction outputs before declaring.
     ///
     /// # Errors
     /// Returns [`wyrd_loader::ArtifactUpload::prepare`]'s refusals and the
@@ -376,19 +386,48 @@ impl Cards {
         source: impl AsRef<Path>,
         metadata: crate::cards::Metadata,
         spec: crate::cards::ArtifactSpec,
-        extract: bool,
     ) -> Result<CardRef, WyrdError> {
         let receipt = self
-            .publish_artifact(source.as_ref().to_path_buf(), metadata, spec, extract)
+            .publish_artifact(source.as_ref().to_path_buf(), metadata, spec)
             .await?;
         Ok(receipt.root)
     }
 
+    /// Publish one Artifact as [`Self::upload_artifact`] does and also return
+    /// each uploaded file's server-verified [`wyrd_spec::storage::StoredObjectRef`].
+    ///
+    /// # Errors
+    /// As [`Self::upload_artifact`].
+    pub(crate) async fn upload_artifact_with_objects(
+        &self,
+        source: impl AsRef<Path>,
+        metadata: crate::cards::Metadata,
+        spec: crate::cards::ArtifactSpec,
+    ) -> Result<
+        (
+            CardRef,
+            Vec<(
+                wyrd_spec::registry::RelativeArtifactPath,
+                wyrd_spec::storage::StoredObjectRef,
+            )>,
+        ),
+        WyrdError,
+    > {
+        let source = source.as_ref().to_path_buf();
+        let upload = tokio::task::spawn_blocking(move || {
+            wyrd_loader::ArtifactUpload::prepare(&source, metadata, spec)
+        })
+        .await
+        .map_err(|error| WyrdError::internal(format!("artifact preparation stopped: {error}")))??;
+        let (receipt, objects) =
+            crate::cards::saga::declare_with_objects(&self.engine, &upload.input, None)
+                .await
+                .map_err(WyrdError::from)?;
+        Ok((receipt.root, objects))
+    }
+
     /// Prepare and declare one Artifact upload, returning the ordinary
     /// declaration receipt; the work of [`Self::upload_artifact`].
-    ///
-    /// The prepared upload, and with it any extraction scratch directory,
-    /// lives until the declaration has transferred every file.
     ///
     /// # Errors
     /// As [`Self::upload_artifact`].
@@ -400,10 +439,9 @@ impl Cards {
         source: std::path::PathBuf,
         metadata: crate::cards::Metadata,
         spec: crate::cards::ArtifactSpec,
-        extract: bool,
     ) -> Result<DeclarationReceipt, WyrdError> {
         let upload = tokio::task::spawn_blocking(move || {
-            wyrd_loader::ArtifactUpload::prepare(&source, metadata, spec, extract)
+            wyrd_loader::ArtifactUpload::prepare(&source, metadata, spec)
         })
         .await
         .map_err(|error| WyrdError::internal(format!("artifact preparation stopped: {error}")))??;
@@ -481,7 +519,7 @@ impl Cards {
     /// # Errors
     /// Returns a Wyrd error when the selector is invalid, the Card is absent,
     /// or the server request fails.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn get_response(&self, selector: CardSelector) -> Result<GetCardResponse, WyrdError> {
         reads::get_response(&self.engine.client, &selector)
             .await
@@ -502,6 +540,103 @@ impl Cards {
             .map_err(Into::into)
     }
 
+    /// Count the caller's readable Card versions per kind and return the
+    /// newest registrations.
+    ///
+    /// The counts cover exactly the versions a [`Cards::list`] returns to the
+    /// same caller, prereleases included, in the server's display order.
+    ///
+    /// # Errors
+    /// Returns `WYRD_PERMISSION_403_DENIED_RBAC` when the caller holds no Card
+    /// read grant, and a Wyrd error when the server request fails.
+    pub async fn inventory(&self) -> Result<CardInventoryResponse, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(reqwest::Method::GET, "/v1/cards/inventory", None::<&()>)
+            .await
+    }
+
+    /// Read many Cards by exact identity in one request.
+    ///
+    /// Each ref names one exact `kind`, `name` and `version`, optionally
+    /// pinned to a UID; each UID names one Card. Every live Card the caller
+    /// may read comes back once, ordered by kind, name and version; absent,
+    /// deleted and hidden Cards are omitted rather than refused.
+    /// `include_spec` adds each stored spec, `include_inbound` the first 50
+    /// readable Cards that reference each one, with `more_inbound` when
+    /// there are more.
+    ///
+    /// # Errors
+    /// Returns `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE` above 1000 refs
+    /// and UIDs together, `WYRD_PERMISSION_403_DENIED_RBAC` without a Card
+    /// read grant, and a Wyrd error when the server request fails.
+    pub async fn lookup(
+        &self,
+        request: &CardLookupRequest,
+    ) -> Result<CardLookupResponse, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(reqwest::Method::POST, "/v1/cards/lookup", Some(request))
+            .await
+    }
+
+    /// Read one page of the live, readable Cards related to one exact Card.
+    ///
+    /// `direction` follows the Cards referencing `card_ref` (`Inbound`) or
+    /// the Cards it references (`Outbound`), optionally kept to `kinds`.
+    /// Rows come by kind, name, version and UID, at most 50 per page; pass
+    /// `next_cursor` back unchanged for the next. An absent or unreadable
+    /// `card_ref` yields an empty page.
+    ///
+    /// # Errors
+    /// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign cursor,
+    /// `WYRD_PERMISSION_403_DENIED_RBAC` without a Card read grant, and a
+    /// Wyrd error when the server request fails.
+    pub async fn related(
+        &self,
+        request: &RelatedCardsRequest,
+    ) -> Result<RelatedCardsResponse, WyrdError> {
+        self.engine
+            .client
+            .http
+            .request_json(reqwest::Method::POST, "/v1/cards/related", Some(request))
+            .await
+    }
+
+    /// List one page of Repository Card families with their selected
+    /// version, GitHub `owner/name`, Verifier binding count and readiness.
+    ///
+    /// Undeclared repositories the GitHub connection reaches are included
+    /// when the caller may read the connection, as `undeclared_included`
+    /// reports.
+    ///
+    /// # Errors
+    /// Returns `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE` outside a page of
+    /// 1 to 200, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign cursor,
+    /// `WYRD_PERMISSION_403_DENIED_RBAC` without a Card read grant, and a
+    /// Wyrd error when the server request fails.
+    pub async fn repositories(
+        &self,
+        request: &ListRepositoriesRequest,
+    ) -> Result<ListRepositoriesResponse, WyrdError> {
+        let encoded =
+            serde_urlencoded::to_string(request).map_err(|error| WyrdError::Validation {
+                message: format!("repository listing query does not encode: {error}"),
+                details: serde_json::json!({ "location": "query" }),
+            })?;
+        self.engine
+            .client
+            .http
+            .request_json::<(), _>(
+                reqwest::Method::GET,
+                &format!("/v1/cards/repositories?{encoded}"),
+                None,
+            )
+            .await
+    }
+
     /// Plan one authorized artifact download through the typed storage
     /// contract.
     ///
@@ -511,7 +646,7 @@ impl Cards {
     /// # Errors
     /// Returns a Wyrd error when the Card or artifact is absent, unauthorized,
     /// or the server cannot mint a download plan.
-    #[cfg(feature = "internal")]
+    #[cfg(any(test, feature = "internal"))]
     pub async fn download_init(
         &self,
         request: DownloadInitRequest,
@@ -593,7 +728,6 @@ impl Cards {
 /// random sibling staging directory and renames that complete directory into
 /// place after every transfer verifies, so failed transfers cannot alter a
 /// prior destination.
-#[cfg(feature = "internal")]
 struct ArtifactMaterializer<'a> {
     /// Authenticated registry transport and storage client.
     engine: &'a Arc<RegistryEngine>,
@@ -604,7 +738,6 @@ struct ArtifactMaterializer<'a> {
 }
 
 /// Runs the staged download and atomic publication workflow.
-#[cfg(feature = "internal")]
 impl<'a> ArtifactMaterializer<'a> {
     /// Create a materializer for one Card inventory and destination.
     #[must_use]
@@ -616,7 +749,9 @@ impl<'a> ArtifactMaterializer<'a> {
         }
     }
 
-    /// Fetch, verify, and atomically publish the complete artifact inventory.
+    /// Fetch, verify, and atomically publish the complete artifact
+    /// inventory, drawing transfers on `display`, and return the total
+    /// bytes written.
     ///
     /// # Errors
     /// Returns a Wyrd error when inventory planning, staging creation, any
@@ -629,7 +764,10 @@ impl<'a> ArtifactMaterializer<'a> {
     /// Cancellation drops the unpublished staging directory and may remove the
     /// active display without completing its bars. The prior destination
     /// remains unchanged.
-    async fn materialize(&self) -> Result<(), WyrdError> {
+    async fn materialize(
+        &self,
+        display: DownloadProgressDisplay,
+    ) -> Result<DownloadOutcome, WyrdError> {
         let inventory = reads::list_artifacts(&self.engine.client, self.card_uid)
             .await
             .map_err(WyrdError::from)?;
@@ -654,7 +792,7 @@ impl<'a> ArtifactMaterializer<'a> {
             .await
             .map_err(RegistryEngineError::from)
             .map_err(WyrdError::from)?;
-        let display = Arc::new(DownloadProgressDisplay::stdout());
+        let display = Arc::new(display);
         let downloads =
             futures_util::stream::iter(inventory.artifacts.into_iter().map(|artifact| {
                 let engine = Arc::clone(self.engine);
@@ -682,9 +820,15 @@ impl<'a> ArtifactMaterializer<'a> {
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await;
-        let result = match downloads.into_iter().find_map(Result::err) {
-            Some(error) => Err(WyrdError::from(error)),
-            None => self.publish(&staging_root, staging.path()).await,
+        let written = downloads.into_iter().try_fold(0, |total, outcome| {
+            outcome.map(|outcome| total + outcome.bytes_written)
+        });
+        let result = match written {
+            Err(error) => Err(WyrdError::from(error)),
+            Ok(bytes_written) => self
+                .publish(&staging_root, staging.path())
+                .await
+                .map(|()| DownloadOutcome { bytes_written }),
         };
         display.clear();
         result
@@ -744,6 +888,7 @@ mod tests {
     fn test_client(server: &MockServer) -> crate::WyrdClient {
         crate::WyrdClient::with_config(crate::config::ClientConfig {
             credential: Some(SecretString::from("test-api-key")),
+            tenant: Some("acme".to_owned()),
             http: crate::transport::HttpConfig {
                 base_url: server.uri(),
                 ..crate::transport::HttpConfig::default()
@@ -776,7 +921,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(format!("/v1/cards/{card_uid}/artifacts")))
+            .and(path(format!("/v1/tenants/acme/cards/{card_uid}/artifacts")))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "artifacts": [
                     {
@@ -796,7 +941,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/cards/download/init"))
+            .and(path("/v1/tenants/acme/cards/download/init"))
             .and(body_json(serde_json::json!({
                 "card_uid": card_uid.clone(),
                 "relative_path": "first.bin",
@@ -813,7 +958,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("POST"))
-            .and(path("/v1/cards/download/init"))
+            .and(path("/v1/tenants/acme/cards/download/init"))
             .and(body_json(serde_json::json!({
                 "card_uid": card_uid.clone(),
                 "relative_path": "nested/second.bin",
@@ -1009,7 +1154,7 @@ mod tests {
         let envelopes = supported_kind_envelopes();
         for (kind, card) in &envelopes {
             Mock::given(method("GET"))
-                .and(path("/v1/cards/by-ref"))
+                .and(path("/v1/tenants/acme/cards/by-ref"))
                 .and(query_param("kind", kind.wire_name()))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "card": card,
@@ -1076,7 +1221,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/v1/cards/by-ref"))
+            .and(path("/v1/tenants/acme/cards/by-ref"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "card": {
                     "apiVersion": "wyrd/v1",
@@ -1095,7 +1240,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path(format!("/v1/cards/{uid}/artifacts")))
+            .and(path(format!("/v1/tenants/acme/cards/{uid}/artifacts")))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({"artifacts": []})),
             )

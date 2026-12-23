@@ -14,9 +14,11 @@
 //! - receipt deletion removes only receipts of the named stream shard at or
 //!   below its safe segment and outside the age/count retry history
 //! - a sweep's cutoff bounds deletion to receipts accepted before it
+//! - usage-table receipts stay while their tenant's usage delivery is
+//!   unresolved
 //! - a node's receipt streams are discovered across tenants and epochs
 
-mod pg_tests {
+pub(crate) mod pg_tests {
     use std::sync::{Mutex, OnceLock};
     use std::thread::ThreadId;
 
@@ -45,7 +47,7 @@ mod pg_tests {
     struct StatementCapture(Mutex<Vec<(ThreadId, String)>>);
 
     /// Summaries of the statements one captured future executed.
-    struct StatementLog(Vec<String>);
+    pub(crate) struct StatementLog(Vec<String>);
 
     impl StatementLog {
         /// Runs `work` and returns its output with the statements it executed.
@@ -56,7 +58,7 @@ mod pg_tests {
         /// # Panics
         ///
         /// Panics when another global subscriber is already installed.
-        async fn capture<T>(work: impl Future<Output = T>) -> (T, Self) {
+        pub(crate) async fn capture<T>(work: impl Future<Output = T>) -> (T, Self) {
             let capture = STATEMENTS.get_or_init(|| {
                 let capture: &'static StatementCapture = Box::leak(Box::default());
                 tracing::subscriber::set_global_default(
@@ -77,7 +79,7 @@ mod pg_tests {
         }
 
         /// Counts executed statements whose summary starts with `prefix`.
-        fn count(&self, prefix: &str) -> usize {
+        pub(crate) fn count(&self, prefix: &str) -> usize {
             self.0
                 .iter()
                 .filter(|summary| summary.starts_with(prefix))
@@ -619,6 +621,76 @@ mod pg_tests {
             deleted,
             [before.batch_id],
             "only the receipt before the cutoff goes"
+        );
+    }
+
+    /// A tenant's usage-table receipts survive cleanup while one of its usage
+    /// deliveries is unresolved, so a resend stays a duplicate; its other
+    /// receipts, and the usage receipts once it resolves, are cleaned.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture cannot start, a statement fails, or a usage
+    /// receipt goes while its tenant's delivery is unresolved.
+    #[tokio::test]
+    async fn usage_receipts_stay_while_a_delivery_is_unresolved() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let tenant = fixture.data_tenant_id();
+        let cutoff = Utc::now();
+        let usage = fence(tenant, "bifrost.system.usage_hourly", Uuid::now_v7(), 10);
+        let shard = HandedOffShard {
+            node_id: usage.wal_node_id,
+            writer_epoch: 1,
+            shard_id: 0,
+            safe_segment: 1,
+        };
+        let other = ScribeBatchCommit {
+            wal_node_id: shard.node_id,
+            ..fence(tenant, "bifrost.a", Uuid::now_v7(), 20)
+        };
+        let old = cutoff - chrono::Duration::minutes(5);
+        commit_group(
+            &fixture,
+            &[
+                (usage.clone(), old),
+                (other.clone(), old),
+                (
+                    fence(tenant, "bifrost.system.usage_hourly", Uuid::now_v7(), 30),
+                    cutoff + chrono::Duration::minutes(1),
+                ),
+                (
+                    fence(tenant, "bifrost.a", Uuid::now_v7(), 40),
+                    cutoff + chrono::Duration::minutes(1),
+                ),
+            ],
+        )
+        .await;
+        let sweep = || async {
+            let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+                .await
+                .expect("tenant connection");
+            let deleted = delete_handed_off(
+                &mut conn,
+                &shard,
+                &RetryHistory {
+                    newest: 1,
+                    ..RetryHistory::default()
+                },
+                cutoff,
+                100,
+            )
+            .await
+            .expect("the delete runs");
+            conn.commit().await.expect("commit");
+            deleted
+        };
+        let mut swept = sweep().await;
+        swept.sort();
+        let mut expected = vec![other.batch_id, usage.batch_id];
+        expected.sort();
+        assert_eq!(
+            swept, expected,
+            "both old receipts sweep once handed off without a usage_deliveries hold"
         );
     }
 

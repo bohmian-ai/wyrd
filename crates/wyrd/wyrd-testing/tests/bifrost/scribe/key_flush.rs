@@ -55,7 +55,7 @@ const FULL_BUDGET_SIXTEENTHS: usize = 12;
 
 /// Rows of the one request that fills the rest of the budget: its key is
 /// charged just under 1 MiB, below its own hot target.
-const FULL_BUDGET_TRIGGER_ROWS: usize = 5_000;
+const FULL_BUDGET_TRIGGER_ROWS: usize = 4_000;
 
 /// The dwell the dwell case runs under: a key stays writable this long.
 const SHORT_DWELL: std::time::Duration = std::time::Duration::from_secs(4);
@@ -261,6 +261,30 @@ fn pod_writable_bytes(server: &WyrdTestServer) -> usize {
         .memory_by_bucket
         .iter()
         .map(|bucket| bucket.writable_bytes)
+        .sum()
+}
+
+/// Combined writable and immutable memtable bytes every key of `server` holds.
+fn pod_memtable_bytes(server: &WyrdTestServer) -> usize {
+    server
+        .scribe_inspection_snapshot()
+        .expect("the production Scribe is inspectable")
+        .memory_by_bucket
+        .iter()
+        .map(|bucket| bucket.writable_bytes + bucket.immutable_bytes)
+        .sum()
+}
+
+/// Combined writable and immutable memtable bytes held across all Datasets
+/// (user-data) buckets of `server`, excluding the pressure-exempt audit log.
+fn user_memtable_bytes(server: &WyrdTestServer) -> usize {
+    server
+        .scribe_inspection_snapshot()
+        .expect("the production Scribe is inspectable")
+        .memory_by_bucket
+        .iter()
+        .filter(|bucket| bucket.seal_key.table.namespace == BifrostNamespace::Datasets)
+        .map(|bucket| bucket.writable_bytes + bucket.immutable_bytes)
         .sum()
 }
 
@@ -539,14 +563,20 @@ async fn the_full_memtable_budget_refuses_writes_until_pressure_frees_memory() {
         .await
         .expect("a request below the full budget is acknowledged");
     let full = pod_writable_bytes(&server);
+    let full_total = pod_memtable_bytes(&server);
+    let full_user_total = user_memtable_bytes(&server);
     assert!(
         full >= budget && writable_bytes(&server, &name) < target,
         "one request below its own target fills the budget: {full} of {budget} bytes, {:?}",
         buckets(&server, &name)
     );
+    assert_eq!(
+        full_total, full,
+        "at full pressure with seals paused, combined writable+immutable memory must match writable bytes without hidden immutable overshoot"
+    );
     tables.push((name, table, values));
 
-    let (_, probe_table, probe_rows) = &mut tables[0];
+    let (_probe_name, probe_table, probe_rows) = &mut tables[0];
     let extra: Vec<i64> = (0..16).map(|row| -1 - row).collect();
     let batch = uuid::Uuid::now_v7();
     let refused = append_values(&client, probe_table, batch, &extra)
@@ -557,12 +587,34 @@ async fn the_full_memtable_budget_refuses_writes_until_pressure_frees_memory() {
         INGEST_BUSY,
         "the full budget is retryable pressure: {refused:?}"
     );
+    assert_eq!(
+        user_memtable_bytes(&server),
+        full_user_total,
+        "a refused write at full pressure must not increase combined writable+immutable user memory"
+    );
     scribe.resume_pressure_seals_for_test();
+    let mut peak_user_during_relief = full_user_total;
     until_admitted("the retry after the pressure flush", || {
+        peak_user_during_relief = peak_user_during_relief.max(user_memtable_bytes(&server));
         append_values(&client, probe_table, batch, &extra)
     })
     .await;
+    let after_admitted_total = pod_memtable_bytes(&server);
+    peak_user_during_relief = peak_user_during_relief.max(user_memtable_bytes(&server));
     probe_rows.extend(&extra);
+
+    // Combined writable + immutable ownership must never exceed the full-pressure
+    // level during relief (sealing transfers writable bytes to immutable without
+    // duplicating or growing user memory) and pod-wide combined memory (including
+    // audit) must return within the exact configured ceiling once admission resumes.
+    assert!(
+        peak_user_during_relief <= full_user_total,
+        "combined writable+immutable user memory during relief must never exceed full-pressure level {full_user_total}, observed peak {peak_user_during_relief}"
+    );
+    assert!(
+        after_admitted_total <= budget,
+        "combined pod-wide writable+immutable memory after resumed admission must stay within configured ceiling {budget}, observed {after_admitted_total}"
+    );
 
     for (_, table, values) in &tables {
         let mut expected = values.clone();
@@ -573,5 +625,37 @@ async fn the_full_memtable_budget_refuses_writes_until_pressure_frees_memory() {
             "{table} reads back exactly its acknowledged rows"
         );
     }
+
+    // Real accounting makes progress through the delivery and retirement
+    // lifecycle and counts every accepted custom-dataset row once.
+    server
+        .flush_bifrost()
+        .await
+        .expect("usage emissions settle");
+    let expected_rows: u64 = tables
+        .iter()
+        .map(|(_, _, vals)| u64::try_from(vals.len()).expect("row count fits u64"))
+        .sum();
+    let now = chrono::Utc::now();
+    let report = wyrd_client::usage::Usage::connect_with(&client)
+        .await
+        .expect("usage connects")
+        .read(&wyrd_client::usage::UsageQuery {
+            from: now - chrono::TimeDelta::days(1),
+            to: now,
+            granularity: wyrd_client::usage::UsageGranularity::Hour,
+        })
+        .await
+        .expect("usage report reads settled usage_hourly");
+    let custom_rows: u64 = report
+        .totals
+        .iter()
+        .filter(|t| t.source == wyrd_client::usage::UsageSource::CustomData)
+        .map(|t| t.rows)
+        .sum();
+    assert_eq!(
+        custom_rows, expected_rows,
+        "real usage accounting must count accepted rows exactly once under pressure recovery"
+    );
     server.shutdown().await.expect("the server drains cleanly");
 }

@@ -1,0 +1,294 @@
+{
+  "title": "Verification engine architecture",
+  "status": "Finalized design",
+  "source": "../engine.md",
+  "dependencies": {
+    "wyrd-server": [
+      "wyrd-server-verification"
+    ],
+    "wyrd-server-verification": [
+      "vala-verify",
+      "vala-drift"
+    ],
+    "vala-verify": [
+      "vala-verify-agent",
+      "vala-verify-history",
+      "vala-verify-eval"
+    ],
+    "vala-verify-agent": [
+      "vala-verify-eval",
+      "Skald"
+    ],
+    "vala-drift": [
+      "Arrow"
+    ]
+  },
+  "interfaces": [
+    "Execution resources",
+    "Recording",
+    "Queue"
+  ],
+  "views": [
+    {
+      "name": "Direct execution",
+      "participants": [
+        "Caller",
+        "Server",
+        "Engine",
+        "Evaluator",
+        "Recording"
+      ],
+      "steps": [
+        {
+          "sender": "Caller",
+          "receiver": "Server",
+          "action": "Submit input",
+          "detail": "Authorize and pin the Verifier."
+        },
+        {
+          "sender": "Server",
+          "receiver": "Engine",
+          "action": "Execute",
+          "detail": "Pass authorized execution context."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "Recording",
+          "action": "Reserve recording capacity",
+          "detail": "Refuse immediately only if full."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "Evaluator",
+          "action": "Run graph in memory",
+          "detail": "No recoverable run state."
+        },
+        {
+          "sender": "Evaluator",
+          "receiver": "Engine",
+          "action": "Return judgment",
+          "detail": "Include ordered detail and evidence."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "Recording",
+          "action": "Stage recording",
+          "detail": "Transfer ownership of the buffers."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "Server",
+          "action": "Return outcome",
+          "detail": "No durability acknowledgement."
+        },
+        {
+          "sender": "Server",
+          "receiver": "Caller",
+          "action": "Deliver result",
+          "detail": "Recorded detail can arrive later."
+        }
+      ]
+    },
+    {
+      "name": "Queued execution",
+      "participants": [
+        "Engine",
+        "Evaluator",
+        "Scribe",
+        "PostgreSQL"
+      ],
+      "steps": [
+        {
+          "sender": "Engine",
+          "receiver": "Scribe",
+          "action": "Append pinned input",
+          "detail": "Wait for durable custody."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "PostgreSQL",
+          "action": "Activate revision 0",
+          "detail": "Only now can submit return 202."
+        },
+        {
+          "sender": "PostgreSQL",
+          "receiver": "Engine",
+          "action": "Return claim and pointer",
+          "detail": "Include lease and original deadline."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "Evaluator",
+          "action": "Run the prepared graph",
+          "detail": "Read selected input before effects."
+        },
+        {
+          "sender": "Evaluator",
+          "receiver": "Engine",
+          "action": "Record new facts",
+          "detail": "Coalesce changes in memory."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "Scribe",
+          "action": "Append immutable batch",
+          "detail": "Wait for ACK of these exact bytes."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "PostgreSQL",
+          "action": "Select next revision",
+          "detail": "Match lease and prior digest."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "PostgreSQL",
+          "action": "Settle terminal choice",
+          "detail": "Mark publication pending atomically."
+        },
+        {
+          "sender": "Engine",
+          "receiver": "Scribe",
+          "action": "Publish lifecycle fact",
+          "detail": "Clear this version after its ACK."
+        }
+      ]
+    },
+    {
+      "name": "Recovery",
+      "participants": [
+        "New engine",
+        "PostgreSQL",
+        "Bifrost",
+        "Evaluator"
+      ],
+      "steps": [
+        {
+          "sender": "PostgreSQL",
+          "receiver": "New engine",
+          "action": "Claim selects revision 8",
+          "detail": "Return the full digest and lease."
+        },
+        {
+          "sender": "New engine",
+          "receiver": "Bifrost",
+          "action": "Read the selected range",
+          "detail": "One bounded read for this claim."
+        },
+        {
+          "sender": "Bifrost",
+          "receiver": "New engine",
+          "action": "Only revisions 0\u20137 visible",
+          "detail": "Do not run the model again."
+        },
+        {
+          "sender": "New engine",
+          "receiver": "PostgreSQL",
+          "action": "Defer without spending an attempt",
+          "detail": "Keep the original deadline."
+        },
+        {
+          "sender": "PostgreSQL",
+          "receiver": "New engine",
+          "action": "Acquire another claim",
+          "detail": "Recheck ownership and selection."
+        },
+        {
+          "sender": "New engine",
+          "receiver": "Bifrost",
+          "action": "Read the range again",
+          "detail": "Use the current claim\u2019s anchor."
+        },
+        {
+          "sender": "Bifrost",
+          "receiver": "New engine",
+          "action": "Revision 8 is now visible",
+          "detail": "Validate the chain and fold forward."
+        },
+        {
+          "sender": "New engine",
+          "receiver": "Evaluator",
+          "action": "Resume at the check",
+          "detail": "Reuse the selected model answer."
+        }
+      ]
+    },
+    {
+      "name": "Agent execution",
+      "participants": [
+        "Vala engine",
+        "Agent adapter",
+        "Skald",
+        "Server"
+      ],
+      "steps": [
+        {
+          "sender": "Vala engine",
+          "receiver": "Agent adapter",
+          "action": "Select an Agent check",
+          "detail": "Create the executor on first use."
+        },
+        {
+          "sender": "Agent adapter",
+          "receiver": "Server",
+          "action": "Resolve exact Cards",
+          "detail": "Apply caller and tenant permissions."
+        },
+        {
+          "sender": "Agent adapter",
+          "receiver": "Skald",
+          "action": "Start the Agent loop",
+          "detail": "Bind inputs, route and declared tools."
+        },
+        {
+          "sender": "Skald",
+          "receiver": "Server",
+          "action": "Call the gateway",
+          "detail": "Enforce limits and attribution."
+        },
+        {
+          "sender": "Server",
+          "receiver": "Skald",
+          "action": "Return the model response",
+          "detail": "Release the model permit."
+        },
+        {
+          "sender": "Skald",
+          "receiver": "Agent adapter",
+          "action": "Request a declared tool",
+          "detail": "Example only. Tools are optional."
+        },
+        {
+          "sender": "Agent adapter",
+          "receiver": "Server",
+          "action": "Invoke Python if requested",
+          "detail": "Authorize the tool and data access."
+        },
+        {
+          "sender": "Server",
+          "receiver": "Agent adapter",
+          "action": "Return charged output",
+          "detail": "Release worker after work drains."
+        },
+        {
+          "sender": "Agent adapter",
+          "receiver": "Skald",
+          "action": "Resume the Agent loop",
+          "detail": "Continue under the original deadline."
+        },
+        {
+          "sender": "Skald",
+          "receiver": "Agent adapter",
+          "action": "Return the final response",
+          "detail": "Validate the declared response shape."
+        },
+        {
+          "sender": "Agent adapter",
+          "receiver": "Vala engine",
+          "action": "Settle the requirement",
+          "detail": "Check citations and record progress."
+        }
+      ]
+    }
+  ]
+}

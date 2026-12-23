@@ -164,6 +164,16 @@ pub enum AnthropicContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<AnthropicCacheControl>,
     },
+    /// Opaque provider-native compaction block returned by Anthropic Messages
+    /// compaction and replayed verbatim in subsequent turns.
+    Compaction {
+        /// Compacted continuation payload, when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        /// Encrypted compaction state, when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encrypted_content: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

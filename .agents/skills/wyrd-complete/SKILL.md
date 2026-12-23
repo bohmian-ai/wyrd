@@ -27,8 +27,8 @@ Stop with `BLOCKED` if the review did not return `PASS`, the reviewed target
 changed, the active packet is incomplete, the completion payload lacks credible
 evidence, or lasting behavior is missing from or contradicts current
 architecture authority. Missing required architecture or product documentation
-is a `MISSING` implementation finding requiring a review-produced remediation
-task, not completion cleanup.
+is a `MISSING` implementation finding. Return it to the caller for the
+integrated review entry.
 
 Derive `<slug>` from the single reviewed directory entry under
 `changes/active/`, not from unchecked caller text. Accept only a lowercase
@@ -68,6 +68,11 @@ record and active packet exist, resume only after proving that the record
 represents the same reviewed target and completion payload; otherwise return
 `BLOCKED`. When the active packet is already absent and the record matches the
 passed change, return an idempotent `COMPLETE` without writing.
+
+For an initiative, preserve the shared design and roadmap. Include the
+initiative reference in the completed record. Return the matching roadmap
+entry to the caller for the [delivery update](../../../changes/spec-driven-development.md#delivery-sequence).
+Completion alone does not establish release.
 
 ## Retire the active packet
 

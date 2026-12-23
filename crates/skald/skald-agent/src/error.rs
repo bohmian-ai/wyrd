@@ -146,6 +146,40 @@ pub enum AgentError {
         /// Reason the argument was rejected.
         detail: String,
     },
+    /// Prepared outgoing request exceeded the configured active context budget.
+    #[error(
+        "agent '{agent}' context usage ({total_tokens} tokens: {input_tokens} input + {reserved_output_tokens} reserved output) exceeds max_context_tokens ({max_context_tokens})"
+    )]
+    ContextOverflow {
+        /// Agent id.
+        agent: String,
+        /// Projected input tokens.
+        input_tokens: u64,
+        /// Reserved output tokens.
+        reserved_output_tokens: u64,
+        /// Total projected tokens (`input_tokens + reserved_output_tokens`).
+        total_tokens: u64,
+        /// Configured active context budget.
+        max_context_tokens: u64,
+    },
+    /// Prepared outgoing request could not be accounted for with a supported
+    /// exact or conservative token bound.
+    #[error("agent '{agent}' context accounting unsupported: {detail}")]
+    ContextAccountingUnsupported {
+        /// Agent id.
+        agent: String,
+        /// Reason a hard bound could not be established.
+        detail: String,
+    },
+    /// Context compaction failed, produced invalid output, or could not reduce
+    /// the outgoing request within `max_context_tokens`.
+    #[error("agent '{agent}' context compaction failed: {detail}")]
+    ContextCompactionFailed {
+        /// Agent id.
+        agent: String,
+        /// Reason compaction failed or was rejected.
+        detail: String,
+    },
 }
 
 impl AgentError {
@@ -177,6 +211,11 @@ impl AgentError {
             Self::Timeout { .. } => "SKALD_AGENT_504_TIMEOUT",
             Self::StructuredOutputInvalid { .. } => "SKALD_AGENT_422_STRUCTURED_INVALID",
             Self::InvalidArgument { .. } => "SKALD_AGENT_422_INVALID_ARGUMENT",
+            Self::ContextOverflow { .. } => "SKALD_AGENT_413_CONTEXT_OVERFLOW",
+            Self::ContextAccountingUnsupported { .. } => {
+                "SKALD_AGENT_422_CONTEXT_ACCOUNTING_UNSUPPORTED"
+            }
+            Self::ContextCompactionFailed { .. } => "SKALD_AGENT_422_CONTEXT_COMPACTION_FAILED",
         }
     }
 }
@@ -279,6 +318,41 @@ impl From<&AgentError> for WyrdError {
             AgentError::InvalidArgument { name, detail } => Self::AgentInvalidArgument {
                 message,
                 details: serde_json::json!({ "argument": name, "reason": detail }),
+            },
+            AgentError::ContextOverflow {
+                agent,
+                input_tokens,
+                reserved_output_tokens,
+                total_tokens,
+                max_context_tokens,
+            } => Self::AgentInvalidArgument {
+                message,
+                details: serde_json::json!({
+                    "code": error.code(),
+                    "agent": agent,
+                    "input_tokens": input_tokens,
+                    "reserved_output_tokens": reserved_output_tokens,
+                    "total_tokens": total_tokens,
+                    "max_context_tokens": max_context_tokens,
+                }),
+            },
+            AgentError::ContextAccountingUnsupported { agent, detail } => {
+                Self::AgentInvalidArgument {
+                    message,
+                    details: serde_json::json!({
+                        "code": error.code(),
+                        "agent": agent,
+                        "reason": detail,
+                    }),
+                }
+            }
+            AgentError::ContextCompactionFailed { agent, detail } => Self::AgentInvalidArgument {
+                message,
+                details: serde_json::json!({
+                    "code": error.code(),
+                    "agent": agent,
+                    "reason": detail,
+                }),
             },
         }
     }

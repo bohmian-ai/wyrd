@@ -75,13 +75,27 @@ async fn saved_login_completes_the_workflow_past_token_expiry() {
     )
     .await;
 
-    let lapsed = reqwest::Client::new()
-        .get(format!("{}/v1/cards", server.base_url().expect("URL")))
-        .bearer_auth(original.expose())
-        .send()
-        .await
-        .expect("the server answers");
-    assert_eq!(lapsed.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let cards = local.deployment.tenant_url("/cards");
+    let list_cards = async |token: &str| {
+        reqwest::Client::new()
+            .get(&cards)
+            .header("x-wyrd-access-token", format!("Bearer {token}"))
+            .send()
+            .await
+            .expect("the server answers")
+            .status()
+    };
+    let renewed = client.access_token().await.expect("the saved login renews");
+    assert_ne!(
+        renewed.expose(),
+        original.expose(),
+        "the lapsed token was renewed"
+    );
+    assert_eq!(list_cards(renewed.expose()).await, reqwest::StatusCode::OK);
+    assert_eq!(
+        list_cards(original.expose()).await,
+        reqwest::StatusCode::UNAUTHORIZED
+    );
     assert_eq!(invoke(&local.deployment, &client).await, "hi");
     let run = worked.state.run_for_card("agent").expect("agent run");
     export(&run).await;

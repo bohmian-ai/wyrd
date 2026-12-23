@@ -16,7 +16,7 @@ use bifrost_oracle::oracle::{
 };
 use futures_util::TryStreamExt as _;
 use wyrd_client::WyrdClient;
-use wyrd_server::config::ServerTarget;
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass};
 use wyrd_testing::bifrost::telemetry::{BifrostMetricKind, BifrostTelemetryDelta};
 use wyrd_testing::bifrost::{BifrostClusterSpec, ScribeCacheMode, WyrdTestCluster};
@@ -232,6 +232,8 @@ async fn run_dict_query(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(30_000),
+            row_limit: None,
+            profile: false,
         })
         .await?;
     let mut batches = Vec::new();

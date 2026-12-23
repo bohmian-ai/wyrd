@@ -1,0 +1,111 @@
+---
+title: Serve Wyrd at a public HTTPS address
+description: Set the public URL, choose native TLS, a same-host proxy or a gateway, and point browsers and SDKs at one address.
+pillar: wyrd
+section: Operate
+order: 2
+---
+
+People and SDKs reach Wyrd at one HTTPS address, such as `https://wyrd.example.com`. This page sets that address on the server and connects it to Wyrd for each way of deploying: local development, a single VM, and Kubernetes or SaaS behind a gateway.
+
+## Prerequisites
+
+- A migrated database and the server settings from [Deploy for a team](/operate/deploy-wyrd-for-a-team/).
+- For any address other than localhost: a DNS name you control, or an HTTPS URL your hosting provider assigns.
+
+## 1. Pick the public URL
+
+Two settings name an address, and they are set in different places:
+
+| Setting | Set on | Value |
+| --- | --- | --- |
+| `WYRD_PUBLIC_URL` | the server | The origin people open in a browser. Wyrd builds sign-in redirects and identity provider callbacks from it and accepts browser requests only from exactly this origin. Forwarded headers never change it. Defaults to `http://localhost:8080` |
+| `WYRD_SERVER_URL` | each SDK, CLI or agent | The address a client calls. Use the same public URL. The credential selects the tenant, so every tenant on the deployment shares this one address |
+
+Choose the address before anyone signs in:
+
+- **Custom domain.** Pick the hostname, such as `wyrd.example.com`. Once your gateway, load balancer or VM has an address, point the name's DNS record at it.
+- **Provider-assigned URL.** Create the service first, read the HTTPS URL the provider assigns, then set it as `WYRD_PUBLIC_URL`.
+
+Wyrd reads `WYRD_PUBLIC_URL` at startup. After changing it, restart Wyrd, and register the new callback URL with your identity provider ([Add people](/operate/add-people/)).
+
+For local development set nothing: the server listens on `127.0.0.1:8080` for HTTP and `127.0.0.1:50051` for gRPC, and you open `http://localhost:8080`.
+
+## 2. Connect TLS to Wyrd
+
+Pick one row. Certificate issuance and renewal stay outside Wyrd, in a tool such as cert-manager or certbot, or in your provider.
+
+| Deployment | Who terminates public TLS | What reaches Wyrd |
+| --- | --- | --- |
+| Single VM, native TLS | Wyrd | One HTTPS listener, normally port 443, serving pages, the HTTP API and gRPC |
+| Single VM behind a reverse proxy | The proxy, on the same host | Plain HTTP over loopback only |
+| Kubernetes or SaaS | The gateway or managed load balancer | An authenticated, encrypted connection to Wyrd's native TLS listener |
+
+Without `WYRD_SERVER_TLS_DIR`, a deployed server refuses to start when `WYRD_SERVER_BIND` or `WYRD_GRPC_BIND` names an address other than loopback.
+
+### Single VM with native TLS
+
+Put the certificate chain in `tls.crt` and its private key in `tls.key`, both PEM, in one directory, then start Wyrd with:
+
+```bash
+export WYRD_PUBLIC_URL=https://wyrd.example.com
+export WYRD_SERVER_BIND=0.0.0.0:443
+export WYRD_SERVER_TLS_DIR=/etc/wyrd/tls
+```
+
+Wyrd loads both files at startup and refuses to start when either is missing or invalid. It negotiates HTTP/2 and HTTP/1.1 on that one listener, sends gRPC to Bifrost ingest and everything else to the HTTP API, and opens no second plaintext listener.
+
+To rotate the certificate, replace both files, then restart Wyrd. A single instance drops open connections briefly during the restart; with several replicas, restart them one at a time.
+
+### Single VM behind a reverse proxy
+
+Keep Wyrd on its loopback defaults and make the proxy the only public entry point on the host. Route requests with content type `application/grpc` over HTTP/2 to `127.0.0.1:50051` and everything else to `127.0.0.1:8080`. Set `WYRD_PUBLIC_URL` to the proxy's public URL.
+
+Plain HTTP is allowed only over loopback on one trusted host. A Kubernetes Service, a Docker bridge network or a private subnet does not qualify: bearer credentials cross it in the clear.
+
+### Kubernetes or SaaS behind a gateway
+
+Terminate public TLS at the gateway and encrypt the connection from the gateway to Wyrd:
+
+1. Mount a backend certificate the gateway trusts at `WYRD_SERVER_TLS_DIR` on every replica, and set `WYRD_PUBLIC_URL` to the public HTTPS URL.
+2. Configure the gateway to connect to Wyrd's listener with TLS and verify its name, for example with a Gateway API `BackendTLSPolicy`. A service mesh that encrypts the hop and reaches Wyrd over loopback gives the same protection.
+3. Send gRPC and ordinary HTTPS to the same hostname on 443. The gateway must support gRPC over HTTP/2, including streaming, trailers and cancellation. If it needs a separate gRPC hostname, give it one on 443 and set `WYRD_GRPC_URL` on each client.
+4. Set `WYRD_TRUSTED_INGRESS` to the gateway's addresses and `WYRD_CLIENT_ADDRESS_HEADER` to the header it overwrites with each visitor's address, so sign-in limits apply per visitor.
+
+Renewing the gateway's public certificate needs no Wyrd restart. Replacing the backend certificate needs a rolling restart.
+
+Replica-to-replica Bifrost traffic keeps its own `wyrd-peer` certificates at `WYRD_PEER_TLS_DIR`, separate from these.
+
+## 3. Connect a client
+
+Give every SDK and agent the public URL and a credential:
+
+```bash
+export WYRD_SERVER_URL=https://wyrd.example.com
+export WYRD_API_KEY=<credential>
+```
+
+Clients find the gRPC endpoint for Bifrost writes in this order: the client constructor's `grpc_url` argument, then `[client].grpc_url` in the saved config, then `WYRD_GRPC_URL`. With none set, an `https` server URL uses its own origin, on 443 unless it names a port, and an `http` server URL uses its host on port `50051`:
+
+| `WYRD_SERVER_URL` | gRPC endpoint |
+| --- | --- |
+| `https://wyrd.example.com` | `https://wyrd.example.com:443` |
+| `https://wyrd.example.com:8443/base` | `https://wyrd.example.com:8443` |
+| `http://localhost:8080` | `http://localhost:50051` |
+
+A client never retries another port. A deployment that serves gRPC on a separate HTTPS listener sets `WYRD_GRPC_URL` to it.
+
+Check the deployment with both paths: sign in at the public URL in a browser, then write and read one row in [Bifrost](/understand/bifrost/) from an SDK given only `WYRD_SERVER_URL` and `WYRD_API_KEY`.
+
+## If it fails
+
+| You see | Fix |
+| --- | --- |
+| Startup fails with `would serve plaintext beyond this host` | Set `WYRD_SERVER_TLS_DIR`, or bind loopback behind the host's only proxy |
+| Sign-in returns `403` or redirects to the wrong host | Set `WYRD_PUBLIC_URL` to the exact origin in the browser's address bar, then restart Wyrd |
+| SDK writes fail with `WYRD_CLIENT_503_TRANSPORT_DOWN` while queries work | The gateway is not routing gRPC over HTTP/2 on the public host; fix the route or set `WYRD_GRPC_URL` |
+| The browser shows the old certificate after rotation | Restart Wyrd; it reads `tls.crt` and `tls.key` only at startup |
+
+## Next
+
+- [Add people](/operate/add-people/) connects your identity provider using the callback URL built from `WYRD_PUBLIC_URL`.

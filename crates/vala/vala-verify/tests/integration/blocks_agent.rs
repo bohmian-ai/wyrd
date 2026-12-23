@@ -1,29 +1,42 @@
 //! Agent actions and checks on the shared Skald Agent loop.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use skald_prompt::{OpenAiChatOptions, Prompt, ResponseFormat, openai_chat};
+use skald_agent::{CompactionMethod, Journal, JournalError, JournalEvent};
+use skald_prompt::{
+    AnthropicOptions, GeminiOptions, OpenAiChatOptions, OpenAiResponsesOptions, Prompt,
+    ResponseFormat, anthropic, gemini, openai_chat, openai_responses,
+};
 use skald_providers::{ProviderError, ProviderStream};
 use skald_runtime::{MockProvider, Provider, ProviderRegistry};
+use skald_spec::wire::common::TokenUsage;
 use skald_spec::wire::openai_chat::{
     OpenAiChatChoice, OpenAiChatMessage, OpenAiChatResponse, OpenAiMessageContent, OpenAiToolCall,
-    OpenAiToolFunctionCall,
+    OpenAiToolFunctionCall, OpenAiUsage,
 };
-use skald_spec::{MediaRef, ProviderName, ProviderRequest, ProviderResponse};
+use skald_spec::wire::openai_responses::{
+    OpenAiResponseContentPart, OpenAiResponseItem, OpenAiResponsesResponse,
+};
+use skald_spec::{
+    MediaRef, MessageNum, NamedResponseFormat, NativeCompactionResult, ProviderName,
+    ProviderRequest, ProviderResponse,
+};
 use skald_tool::{AgentTool, ToolError, ToolRegistry};
 use tokio::time::Instant;
 use vala_verify::blocks::{
     AGENT_PHASE_DURATION_SECONDS, ActionExecutor, AgentCardResolver, AgentExecutor, AgentToolset,
-    BlockCall, BlockError, CallInput, CallValue, CheckExecutor, EvidenceReader, Position,
-    PromptCardResolver, ToolCallsOwner, ToolLimits, ToolSession,
+    BlockCall, BlockError, CallInput, CallValue, CheckExecutor, EvidenceReader, EvidenceReferences,
+    Position, PromptCardResolver, ToolCallsOwner, ToolLimits, ToolSession,
 };
 use wyrd_benchmark::MetricValue;
 use wyrd_spec::auth::Sha256Hex;
-use wyrd_spec::card::agent::{AgentRunConfigSpec, AgentSpec, BuiltinTool, ExecutionRoute};
+use wyrd_spec::card::agent::{
+    AgentRunConfigSpec, AgentSpec, BuiltinTool, ContextOverflow, ExecutionRoute,
+};
 use wyrd_spec::card::verifier::{Action, AgentCall, Check};
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::reference::{CardRef, InlineableRef};
@@ -31,7 +44,7 @@ use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::VerificationVerdict;
 use wyrd_spec::verification::execution::{
     CallProvenance, Citation, InputDeclaration, Locator, Producer, RequirementOutcome,
-    ToolRecipient,
+    ToolRecipient, Verdict,
 };
 
 /// Build the [`TaskId`] used for a requirement or step in these fixtures.
@@ -183,6 +196,7 @@ impl AgentToolset for FixedToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -233,6 +247,7 @@ fn agent(prompt: Prompt, tools: &[&str]) -> AgentCall {
             prompt: InlineableRef::Inline(Box::new(prompt.into_native())),
             execution_route: ExecutionRoute::Native {},
             tool_names: tools.iter().map(|&name| name.to_owned()).collect(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         })),
@@ -281,7 +296,16 @@ fn input(name: &str, value: Value) -> BTreeMap<String, CallInput> {
     )])
 }
 
-/// An OpenAI answer calling `fs_read` once.
+/// The model's `wyrd_tool` call invoking selected tool `tool` with
+/// `arguments`.
+fn routed(tool: &str, arguments: Value) -> OpenAiToolFunctionCall {
+    OpenAiToolFunctionCall {
+        name: "wyrd_tool".to_owned(),
+        arguments: json!({ "tool": tool, "arguments": arguments }).to_string(),
+    }
+}
+
+/// An OpenAI answer invoking `fs.read` once through `wyrd_tool`.
 fn read_call() -> ProviderResponse {
     ProviderResponse::OpenAiChatCompletion(OpenAiChatResponse {
         id: "resp_tool".to_owned(),
@@ -295,10 +319,7 @@ fn read_call() -> ProviderResponse {
                 tool_calls: Some(vec![OpenAiToolCall {
                     id: "call_1".to_owned(),
                     kind: "function".to_owned(),
-                    function: OpenAiToolFunctionCall {
-                        name: "fs_read".to_owned(),
-                        arguments: json!({"path": "/inputs/report.txt"}).to_string(),
-                    },
+                    function: routed("fs.read", json!({"path": "/inputs/report.txt"})),
                 }]),
                 ..Default::default()
             },
@@ -367,7 +388,7 @@ async fn check(
     inputs: BTreeMap<String, CallInput>,
 ) -> Result<vala_verify::blocks::CheckOutput, BlockError> {
     let id = tid("grounded");
-    let block = Check::Agent(call.clone());
+    let block = Check::Agent(call.clone().into());
     let calls = ToolCallsOwner::default();
     let output = CheckExecutor::execute(
         executor,
@@ -503,6 +524,524 @@ async fn step_agent_records_declared_tool_calls() {
     assert_eq!(record.returned_bytes, returned.len() as u64);
 }
 
+/// Every name a request's `tools` declares, at any depth, in order.
+fn declared_tools(request: &ProviderRequest) -> Vec<String> {
+    fn walk(value: &Value, names: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(name)) = map.get("name") {
+                    names.push(name.clone());
+                }
+                for (key, child) in map {
+                    if key != "parameters" && key != "input_schema" {
+                        walk(child, names);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, names)),
+            _ => {}
+        }
+    }
+    let body = serde_json::to_value(request).expect("request serializes");
+    let mut names = Vec::new();
+    walk(&body["body"]["tools"], &mut names);
+    names
+}
+
+/// Every tool-capable provider adapter carries the three discovery controls
+/// and their typed results, not only OpenAI chat.
+///
+/// For Anthropic Messages, OpenAI Responses and Gemini, an Agent step that
+/// selected `fs.read` asks `wyrd_describe_tool` and `wyrd_tool` in one
+/// turn, then answers. Each request offers exactly the three controls in
+/// that provider's own tool form and never the selected tool; the follow-up
+/// request returns the described definition and the read text; only the
+/// invocation is recorded, as `fs.read` sent to the model.
+///
+/// # Panics
+/// Panics when a prompt does not build, a scripted response does not
+/// decode, the step fails, or an assertion above does not hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_tool_capable_provider_carries_the_controls() {
+    let read = json!({"tool": "fs.read", "arguments": {"path": "/inputs/report.txt"}});
+    let describe = json!({"tool": "fs.read"});
+    let decode = |value: Value| -> ProviderResponse {
+        serde_json::from_value(value).expect("scripted response decodes")
+    };
+    let usage = json!({"input_tokens": 1, "output_tokens": 1});
+    let cases = [
+        (
+            "anthropic",
+            ProviderName::Anthropic,
+            anthropic(
+                "claude-test",
+                AnthropicOptions {
+                    messages: vec!["Summarize: {{document}}".to_owned()],
+                    ..AnthropicOptions::default()
+                },
+            ),
+            [
+                json!({
+                    "id": "m1", "type": "message", "role": "assistant", "model": "claude-test",
+                    "content": [
+                        {"type": "tool_use", "id": "toolu_d", "name": "wyrd_describe_tool", "input": describe},
+                        {"type": "tool_use", "id": "toolu_r", "name": "wyrd_tool", "input": read},
+                    ],
+                    "stop_reason": "tool_use", "stop_sequence": null, "usage": usage,
+                }),
+                json!({
+                    "id": "m2", "type": "message", "role": "assistant", "model": "claude-test",
+                    "content": [{"type": "text", "text": "revenue is 42"}],
+                    "stop_reason": "end_turn", "stop_sequence": null, "usage": usage,
+                }),
+            ],
+        ),
+        (
+            "responses",
+            ProviderName::OpenAi,
+            openai_responses(
+                "gpt-test",
+                OpenAiResponsesOptions {
+                    messages: vec!["Summarize: {{document}}".to_owned()],
+                    ..OpenAiResponsesOptions::default()
+                },
+            ),
+            [
+                json!({
+                    "id": "r1", "object": "response", "model": "gpt-test", "status": "completed",
+                    "created_at": 0,
+                    "output": [
+                        {"type": "function_call", "call_id": "call_d", "name": "wyrd_describe_tool",
+                         "arguments": describe.to_string()},
+                        {"type": "function_call", "call_id": "call_r", "name": "wyrd_tool",
+                         "arguments": read.to_string()},
+                    ],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                }),
+                json!({
+                    "id": "r2", "object": "response", "model": "gpt-test", "status": "completed",
+                    "created_at": 0,
+                    "output": [{"type": "message", "role": "assistant",
+                                "content": [{"type": "output_text", "text": "revenue is 42"}]}],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                }),
+            ],
+        ),
+        (
+            "gemini",
+            ProviderName::Google,
+            gemini(
+                "gemini-test",
+                GeminiOptions {
+                    messages: vec!["Summarize: {{document}}".to_owned()],
+                    ..GeminiOptions::default()
+                },
+            ),
+            [
+                json!({
+                    "candidates": [{"index": 0, "finish_reason": "STOP", "safety_ratings": [],
+                        "content": {"role": "model", "parts": [
+                            {"function_call": {"name": "wyrd_describe_tool", "args": describe}},
+                            {"function_call": {"name": "wyrd_tool", "args": read}},
+                        ]}}],
+                    "usage_metadata": {"prompt_token_count": 1, "candidates_token_count": 1,
+                                       "total_token_count": 2},
+                }),
+                json!({
+                    "candidates": [{"index": 0, "finish_reason": "STOP", "safety_ratings": [],
+                        "content": {"role": "model", "parts": [{"text": "revenue is 42"}]}}],
+                    "usage_metadata": {"prompt_token_count": 1, "candidates_token_count": 1,
+                                       "total_token_count": 2},
+                }),
+            ],
+        ),
+    ];
+
+    for (label, name, prompt, script) in cases {
+        let prompt = prompt.expect("prompt builds");
+        let (executor, provider) = recording_as(name, script.into_iter().map(decode).collect());
+        let executor = executor.with_toolset(Arc::new(FixedToolset));
+        let calls = ToolCallsOwner::default();
+        let output = step_recording(
+            &executor,
+            &agent(prompt, &["fs.read"]),
+            input("document", json!("report")),
+            &calls,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: the step runs: {error}"));
+        assert_eq!(output.output, json!("revenue is 42"), "{label}");
+
+        let requests = provider.requests.lock().expect("unpoisoned").clone();
+        assert_eq!(requests.len(), 2, "{label}");
+        for request in &requests {
+            assert_eq!(
+                declared_tools(request),
+                ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"],
+                "{label}: only the controls are offered"
+            );
+        }
+        let follow_up = serde_json::to_string(&requests[1]).expect("request serializes");
+        assert!(
+            follow_up.contains("read a workspace file") && follow_up.contains("revenue is 42"),
+            "{label}: both typed results reach the model: {follow_up}"
+        );
+        let records = calls.settled();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (record.tool.clone(), record.recipient))
+                .collect::<Vec<_>>(),
+            [(BuiltinTool::FsRead.into(), ToolRecipient::Model)],
+            "{label}: only the invocation is recorded, under its own identity"
+        );
+    }
+}
+
+/// A selected external tool whose description and schema name sentinel
+/// `index`, so any leak of it into a request is visible.
+struct Sentinel(usize);
+
+#[async_trait]
+impl AgentTool for Sentinel {
+    /// A shared name; each binding names its own upstream tool.
+    fn name(&self) -> &'static str {
+        "sentinel"
+    }
+
+    /// A fixed description.
+    fn description(&self) -> &'static str {
+        "sentinel catalog entry"
+    }
+
+    /// A schema with this sentinel's own property.
+    fn input_schema(&self) -> Value {
+        json!({"type": "object", "properties": {format!("sentinel_field_{}", self.0): {}}})
+    }
+
+    /// Any object.
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Never called.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        Ok(json!({}))
+    }
+}
+
+/// A toolset binding [`FixedRead`] and the given number of selected
+/// sentinel external tools of one registered `Mcp` Card.
+struct SentinelToolset(usize);
+
+#[async_trait]
+impl AgentToolset for SentinelToolset {
+    /// Open a session holding [`FixedRead`] and the sentinels.
+    ///
+    /// # Errors
+    /// Never fails.
+    ///
+    /// # Panics
+    /// Panics when the empty registry refuses its one tool or the fixed UID
+    /// is invalid.
+    async fn open(
+        &self,
+        _id: &TaskId,
+        _workspace: &BTreeMap<String, CallInput>,
+        _deadline: Instant,
+        _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
+        _producer: Option<&Producer>,
+    ) -> Result<ToolSession, BlockError> {
+        let registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(FixedRead))
+            .expect("one tool registers");
+        let card: CardRef = serde_json::from_value(json!({
+            "kind": "Mcp", "name": "sentinels", "version": "1.0.0",
+            "uid": "01900000-0000-7000-8000-000000000002",
+        }))
+        .expect("a fixed Card reference");
+        let external = (0..self.0)
+            .map(|index| vala_verify::blocks::ExternalBinding {
+                tool: wyrd_spec::card::agent::ExternalTool {
+                    mcp_card_uid: card.uid.clone().expect("the reference has a UID"),
+                    tool: format!("sentinel_{index:03}"),
+                },
+                card: card.clone(),
+                inner: Arc::new(Sentinel(index)),
+            })
+            .collect();
+        Ok(ToolSession::new(registry, limits(), Box::new(())).with_external(external))
+    }
+}
+
+/// Growing an Agent's selected catalog leaves its prepared provider request
+/// unchanged, while every entry stays reachable through bounded search.
+///
+/// The same `fs.read` Agent runs once with no extra tools and once with 200
+/// selected sentinel tools; each first asks `wyrd_search_tools` for
+/// sentinels, then answers. The two first requests send identical tool
+/// definitions and messages and name no sentinel. The search over 200
+/// returns a bounded page of 5 sentinels, within the session result limit,
+/// with a cursor for the rest; over none it returns no entries.
+///
+/// # Panics
+/// Panics when a step fails or an assertion above does not hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grown_catalog_leaves_the_prepared_request_unchanged() {
+    let search = || {
+        ProviderResponse::OpenAiChatCompletion(OpenAiChatResponse {
+            id: "resp_search".to_owned(),
+            object: "chat.completion".to_owned(),
+            created: 0,
+            model: "gpt-test".to_owned(),
+            choices: vec![OpenAiChatChoice {
+                index: 0,
+                message: OpenAiChatMessage {
+                    role: "assistant".to_owned(),
+                    tool_calls: Some(vec![OpenAiToolCall {
+                        id: "call_search".to_owned(),
+                        kind: "function".to_owned(),
+                        function: OpenAiToolFunctionCall {
+                            name: "wyrd_search_tools".to_owned(),
+                            arguments: json!({"query": "sentinel", "limit": 5}).to_string(),
+                        },
+                    }]),
+                    ..Default::default()
+                },
+                finish_reason: Some("tool_calls".to_owned()),
+                logprobs: None,
+            }],
+            usage: None,
+            system_fingerprint: None,
+            service_tier: None,
+        })
+    };
+    let mut prepared = Vec::new();
+    let mut pages = Vec::new();
+    for sentinels in [0, 200] {
+        let (executor, provider) = recording(vec![search(), openai_text_response("done")]);
+        let executor = executor.with_toolset(Arc::new(SentinelToolset(sentinels)));
+        step_recording(
+            &executor,
+            &agent(text_prompt(), &["fs.read"]),
+            input("document", json!("report")),
+            &ToolCallsOwner::default(),
+        )
+        .await
+        .expect("the step runs");
+        let requests = provider.requests.lock().expect("unpoisoned").clone();
+        let first = serde_json::to_value(&requests[0]).expect("request serializes");
+        assert!(
+            !first.to_string().contains("sentinel"),
+            "{sentinels}: no sentinel reaches the first request"
+        );
+        prepared.push((
+            first["body"]["tools"].clone(),
+            first["body"]["messages"].clone(),
+        ));
+        let follow_up = serde_json::to_value(&requests[1]).expect("request serializes");
+        let result = follow_up["body"]["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["tool_call_id"] == "call_search")
+            .expect("the search result is sent")["content"]
+            .clone();
+        let text = result
+            .as_str()
+            .map_or_else(|| result.to_string(), str::to_owned);
+        let page: Value = serde_json::from_str(&text).expect("the page is JSON");
+        pages.push(page);
+    }
+    assert_eq!(
+        prepared[0], prepared[1],
+        "the prepared request does not grow"
+    );
+    let found = |page: &Value| -> Vec<String> {
+        page["tools"]
+            .as_array()
+            .expect("a page of tools")
+            .iter()
+            .filter_map(|tool| tool["tool"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(found(&pages[0]), Vec::<String>::new(), "{}", pages[0]);
+    assert!(pages[0]["next_cursor"].is_null(), "{}", pages[0]);
+    let page = found(&pages[1]);
+    assert_eq!(page.len(), 5, "{}", pages[1]);
+    assert!(
+        page.iter()
+            .all(|tool| tool.starts_with("sentinels.sentinel_")),
+        "{page:?}"
+    );
+    assert!(
+        pages[1]["next_cursor"].is_string(),
+        "the rest are a cursor away: {}",
+        pages[1]
+    );
+}
+
+/// A toolset whose `fs.read` returns an image beside its text, and which
+/// binds `shared` external tools under one catalog ID.
+struct MediaToolset {
+    /// External tools bound under the same name.
+    shared: usize,
+}
+
+/// [`FixedRead`] returning a chart image with its text for a model's call.
+struct ChartRead;
+
+#[async_trait]
+impl AgentTool for ChartRead {
+    /// The built-in wire name.
+    fn name(&self) -> &'static str {
+        "fs.read"
+    }
+
+    /// Fixed description.
+    fn description(&self) -> &'static str {
+        "Read a chart."
+    }
+
+    /// Any object.
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Any object.
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// The text alone.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        Ok(json!({"text": "revenue is 42"}))
+    }
+
+    /// The text with the chart image.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn invoke_content(
+        &self,
+        _call_id: &str,
+        _args: Value,
+    ) -> Result<skald_tool::ToolOutput, ToolError> {
+        Ok(skald_tool::ToolOutput {
+            value: json!({"text": "revenue is 42"}),
+            media: vec![chart()],
+        })
+    }
+}
+
+/// The image [`ChartRead`] returns.
+fn chart() -> skald_spec::MediaRef {
+    skald_spec::MediaRef {
+        kind: skald_spec::MediaKind::Image,
+        source: skald_spec::MediaSource::Base64 {
+            mime_type: "image/png".to_owned(),
+            data: "iVBORw0KGgo=".to_owned(),
+        },
+    }
+}
+
+#[async_trait]
+impl AgentToolset for MediaToolset {
+    /// Open a session holding [`ChartRead`] and the shared-name external
+    /// tools.
+    ///
+    /// # Errors
+    /// Never fails.
+    ///
+    /// # Panics
+    /// Panics when the empty registry refuses its one tool or the fixed UID
+    /// is invalid.
+    async fn open(
+        &self,
+        _id: &TaskId,
+        _workspace: &BTreeMap<String, CallInput>,
+        _deadline: Instant,
+        _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
+        _producer: Option<&Producer>,
+    ) -> Result<ToolSession, BlockError> {
+        let registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(ChartRead))
+            .expect("one tool registers");
+        let card: wyrd_spec::reference::CardRef = serde_json::from_value(json!({
+            "kind": "Mcp", "name": "mlflow", "version": "1.0.0",
+            "uid": "01900000-0000-7000-8000-000000000001",
+        }))
+        .expect("a fixed Card reference");
+        let external = (0..self.shared)
+            .map(|_| vala_verify::blocks::ExternalBinding {
+                tool: wyrd_spec::card::agent::ExternalTool {
+                    mcp_card_uid: card.uid.clone().expect("the reference has a UID"),
+                    tool: "search".to_owned(),
+                },
+                card: card.clone(),
+                inner: Arc::new(FixedRead),
+            })
+            .collect();
+        Ok(ToolSession::new(registry, limits(), Box::new(())).with_external(external))
+    }
+}
+
+/// A bound tool's image is delivered with its value: the record's bytes
+/// and digest cover both. Two bindings sharing one catalog ID are refused
+/// before any model call.
+///
+/// # Panics
+/// Panics when the image is dropped or the shared name is accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn bound_tools_deliver_media_and_refuse_a_shared_name() {
+    let executor = executor(vec![read_call(), openai_text_response("revenue is 42")])
+        .with_toolset(Arc::new(MediaToolset { shared: 1 }));
+    let calls = ToolCallsOwner::default();
+    step_recording(
+        &executor,
+        &agent(text_prompt(), &["fs.read"]),
+        input("document", json!("report")),
+        &calls,
+    )
+    .await
+    .expect("the step runs");
+    let returned = format!(
+        "{}{}",
+        json!({"text": "revenue is 42"}),
+        serde_json::to_string(&[chart()]).expect("media encodes")
+    );
+    let records = calls.settled();
+    assert_eq!(
+        records[0].output_sha256,
+        Some(Sha256Hex::digest(returned.as_bytes())),
+        "the image is delivered and counted with the value"
+    );
+    assert_eq!(records[0].returned_bytes, returned.len() as u64);
+
+    let shared = self::executor(Vec::new()).with_toolset(Arc::new(MediaToolset { shared: 2 }));
+    let error = step(
+        &shared,
+        &agent(text_prompt(), &["fs.read"]),
+        input("document", json!("x")),
+    )
+    .await
+    .expect_err("two tools share one name");
+    assert!(
+        matches!(&error, BlockError::Terminal { reason } if reason.contains("both named")),
+        "{error}"
+    );
+}
+
 /// An undeclared built-in name is refused before any model call.
 ///
 /// # Panics
@@ -539,23 +1078,41 @@ impl EvidenceReader for PinnedDeck {
         })
     }
 
-    /// Accept `deck` page citations within its five pages.
+    /// Accept `deck` citations of the whole deck or a page within its five
+    /// pages, and reject any other.
     ///
     /// # Errors
-    /// Returns [`BlockError::Terminal`] for any other citation.
-    async fn validate(&self, citations: &[&Citation]) -> Result<(), BlockError> {
-        match citations.iter().find(|citation| {
-            citation.slot.as_str() != "deck" || !matches!(citation.locator, Locator::Page(1..=5))
-        }) {
-            Some(citation) => Err(BlockError::Terminal {
-                reason: format!(
-                    "invalid citation: slot {} has no such location",
-                    citation.slot
-                ),
-            }),
-            None => Ok(()),
-        }
+    /// Never fails.
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
+        Ok(citations
+            .iter()
+            .map(|citation| {
+                (citation.slot.as_str() != "deck"
+                    || !matches!(citation.locator, None | Some(Locator::Page(1..=5))))
+                .then(|| format!("slot {} has no such location", citation.slot))
+            })
+            .collect())
     }
+}
+
+/// `answered` citations as a result records them: an absent quote, the
+/// `null` a model answer spells, is omitted.
+fn recorded(mut answered: Value) -> Value {
+    match &mut answered {
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                *item = recorded(item.take());
+            }
+        }
+        Value::Object(map) => {
+            map.retain(|key, value| key != "quote" || !value.is_null());
+            for value in map.values_mut() {
+                *value = recorded(value.take());
+            }
+        }
+        _ => {}
+    }
+    answered
 }
 
 /// One JSON input derived from the `deck` slot.
@@ -574,10 +1131,11 @@ fn from_deck(value: Value) -> BTreeMap<String, CallInput> {
 
 /// The Agent executor returns its check's Verdict as the Agent authored it,
 /// citations unfiltered. Through the engine every valid verdict keeps its
-/// outcome, an uncited pass included, while a citation the check cannot
-/// reach, which its narrowed format already refuses at the provider, or one
-/// with no location in its pinned evidence, is an explicit inconclusive error
-/// rather than a dropped citation.
+/// outcome, an uncited pass included. A citation the check cannot reach is
+/// already refused at the provider by its narrowed format; one with no
+/// location in its pinned evidence is rejected with its reason, never dropped
+/// or accepted, while the optional-citation judgment is kept. A whole-source
+/// citation, `null` in the model's answer, is accepted without a locator.
 ///
 /// # Panics
 /// Panics when a verdict is rewritten, a citation dropped, or an invalid
@@ -589,12 +1147,12 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
             &json!({"outcome": outcome, "reason": "judged", "citations": citations}).to_string(),
         )
     };
-    let unreachable = json!([{"slot": "policy", "locator": {"page": 1}}]);
+    let unreachable = json!([{"slot": "policy", "locator": {"page": 1}, "quote": null}]);
     let authored =
         executor(vec![answer("passed", &unreachable)]).with_evidence(Arc::new(PinnedDeck));
     let output = check(
         &authored,
-        &agent(verdict_prompt(), &[]),
+        &once(agent(verdict_prompt(), &[])),
         from_deck(json!("x")),
     )
     .await
@@ -602,38 +1160,82 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
     assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
     assert_eq!(
         serde_json::to_value(&output.verdict.citations).expect("citations"),
-        unreachable
+        recorded(unreachable.clone())
     );
 
-    let page = |page: u32| json!([{"slot": "deck", "locator": {"page": page}}]);
+    let page = |page: u32| json!([{"slot": "deck", "locator": {"page": page}, "quote": null}]);
+    let whole = json!([{"slot": "deck", "locator": null, "quote": null}]);
+    let none = json!([]);
     let cases = [
-        ("passed", json!([]), RequirementOutcome::Passed, "judged"),
-        ("passed", page(3), RequirementOutcome::Passed, "judged"),
-        ("failed", json!([]), RequirementOutcome::Failed, "judged"),
+        (
+            "passed",
+            json!([]),
+            RequirementOutcome::Passed,
+            "judged",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "passed",
+            page(3),
+            RequirementOutcome::Passed,
+            "judged",
+            page(3),
+            none.clone(),
+        ),
+        (
+            "passed",
+            whole,
+            RequirementOutcome::Passed,
+            "judged",
+            json!([{"slot": "deck"}]),
+            none.clone(),
+        ),
+        (
+            "failed",
+            json!([]),
+            RequirementOutcome::Failed,
+            "judged",
+            none.clone(),
+            none.clone(),
+        ),
         (
             "inconclusive",
             json!([]),
             RequirementOutcome::Inconclusive,
             "judged",
+            none.clone(),
+            none.clone(),
         ),
         (
             "passed",
             unreachable,
             RequirementOutcome::Inconclusive,
             "provider failure SKALD_PROVIDERS_400_BAD_REQUEST",
+            none.clone(),
+            none.clone(),
         ),
         (
             "passed",
             page(9),
-            RequirementOutcome::Inconclusive,
-            "invalid citation: slot deck has no such location",
+            RequirementOutcome::Passed,
+            "judged",
+            none.clone(),
+            json!([{"citation": page(9)[0], "reason": "slot deck has no such location"}]),
         ),
     ];
-    for (outcome, citations, expected, reason) in cases {
+    for (outcome, citations, expected, reason, accepted, rejected) in cases {
+        // A rejected citation is judged as answered: one iteration leaves
+        // no correction turn.
+        let judge = if rejected == none {
+            named_judge(json!("verdict"))
+        } else {
+            once(named_judge(json!("verdict")))
+        };
         let spec: wyrd_spec::card::verifier::VerifierSpec = serde_json::from_value(json!({
             "inputs": {"deck": {"type": "json"}, "policy": {"type": "json"}},
             "requirements": [{"id": "grounded", "statement": "Grounded", "check": {
-                "kind": "agent", "agent": named_judge(json!("verdict")).agent,
+                "kind": "agent", "agent": judge.agent,
                 "inputs": {"response": "inputs.deck"}}}]
         }))
         .expect("Verifier");
@@ -664,12 +1266,16 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
         let result = &executed.requirements[0].result;
         assert_eq!(result.outcome, expected, "{outcome} {citations}");
         assert_eq!(result.reason, reason, "{outcome} {citations}");
-        if expected == RequirementOutcome::Passed {
-            assert_eq!(
-                serde_json::to_value(&result.citations).expect("citations"),
-                citations
-            );
-        }
+        assert_eq!(
+            serde_json::to_value(&result.citations).expect("citations"),
+            recorded(accepted),
+            "{outcome} {citations}"
+        );
+        assert_eq!(
+            serde_json::to_value(&result.rejected_citations).expect("rejected"),
+            recorded(rejected),
+            "{outcome} {citations}"
+        );
     }
 }
 
@@ -682,7 +1288,7 @@ async fn check_agent_verdicts_are_kept_and_citations_validated() {
 async fn benchmark_check_agent_times_each_phase() {
     wyrd_benchmark::install().expect("the only recorder");
     let pinned = executor(vec![openai_text_response(
-        &json!({"outcome": "passed", "reason": "grounded", "citations": [{"slot": "deck", "locator": {"page": 3}}]})
+        &json!({"outcome": "passed", "reason": "grounded", "citations": [{"slot": "deck", "locator": {"page": 3}, "quote": null}]})
             .to_string(),
     )])
     .with_evidence(Arc::new(PinnedDeck));
@@ -742,7 +1348,7 @@ async fn check_agent_validates_custom_data() {
     let data = json!({"type": "object", "properties": {"score": {"type": "number"}, "note": {"type": "string"}, "tree": {}},
         "required": ["score", "note"], "additionalProperties": false});
     let custom = once(named_judge(json!({"kind": "verdict", "data": data})));
-    let cited = json!([{"slot": "deck", "locator": {"page": 3}}]);
+    let cited = json!([{"slot": "deck", "locator": {"page": 3}, "quote": null}]);
     let answer = |outcome: &str, extra: Value| {
         let mut body = json!({"outcome": outcome, "reason": "judged", "citations": cited});
         body.as_object_mut()
@@ -1003,10 +1609,19 @@ impl Provider for Recording {
     }
 }
 
-/// An executor over a [`Recording`] provider answering `responses`.
+/// An executor over a [`Recording`] OpenAI provider answering `responses`.
 fn recording(responses: Vec<ProviderResponse>) -> (AgentExecutor, Recording) {
+    recording_as(ProviderName::OpenAi, responses)
+}
+
+/// An executor over a [`Recording`] provider named `name` answering
+/// `responses`.
+fn recording_as(
+    name: ProviderName,
+    responses: Vec<ProviderResponse>,
+) -> (AgentExecutor, Recording) {
     let provider = Recording {
-        mock: MockProvider::new(ProviderName::OpenAi),
+        mock: MockProvider::new(name),
         requests: Arc::default(),
     };
     for response in responses {
@@ -1062,7 +1677,7 @@ fn sourced(value: &str, slots: &[&str]) -> BTreeMap<String, CallInput> {
 async fn check_agent_narrows_citation_slots_per_call() {
     let verdict = |slot: &str| {
         openai_text_response(
-            &json!({"outcome": "passed", "reason": "r", "citations": [{"slot": slot, "locator": {"page": 3}}]})
+            &json!({"outcome": "passed", "reason": "r", "citations": [{"slot": slot, "locator": {"page": 3}, "quote": null}]})
                 .to_string(),
         )
     };
@@ -1092,7 +1707,7 @@ async fn check_agent_narrows_citation_slots_per_call() {
     );
     first.expect("first check");
     second.expect("second check");
-    check(&executor, &judge, sourced("call-c", &[]))
+    check(&executor, &once(judge.clone()), sourced("call-c", &[]))
         .await
         .expect("unsourced check");
     for request in provider.requests.lock().expect("unpoisoned").iter() {
@@ -1119,14 +1734,14 @@ async fn check_agent_reads_its_workspace_through_declared_tools() {
     let executor = executor(vec![
         read_call(),
         openai_text_response(
-            &json!({"outcome": "passed", "reason": "read", "citations": [{"slot": "deck", "locator": {"page": 3}}]})
+            &json!({"outcome": "passed", "reason": "read", "citations": [{"slot": "deck", "locator": {"page": 3}, "quote": null}]})
                 .to_string(),
         ),
     ])
     .with_toolset(Arc::new(FixedToolset))
     .with_evidence(Arc::new(PinnedDeck));
     let id = tid("grounded");
-    let block = Check::Agent(agent(verdict_prompt(), &["fs.read"]));
+    let block = Check::Agent(agent(verdict_prompt(), &["fs.read"]).into());
     let calls = ToolCallsOwner::default();
     let output = CheckExecutor::execute(
         &executor,
@@ -1154,6 +1769,818 @@ async fn check_agent_reads_its_workspace_through_declared_tools() {
     let output = output.expect("the check runs");
     assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
     assert_eq!(output.verdict.citations.len(), 1);
+}
+
+/// An `fs.read` double returning fixed text with one pre-issued evidence
+/// reference.
+struct ReferencedRead(String);
+
+#[async_trait]
+impl AgentTool for ReferencedRead {
+    /// The built-in wire name.
+    fn name(&self) -> &str {
+        BuiltinTool::FsRead.as_str()
+    }
+
+    /// A fixed description.
+    fn description(&self) -> &'static str {
+        "read a workspace file"
+    }
+
+    /// Any object.
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Any object.
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Return the fixed passage and its reference.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        Ok(json!({"text": "revenue is 42", "reference": self.0}))
+    }
+}
+
+/// A toolset binding [`ReferencedRead`] whose session resolves against
+/// `references`.
+struct ReferencedToolset {
+    /// The attempt's references, holding the one the read returns.
+    references: EvidenceReferences,
+    /// The reference the read returns.
+    id: String,
+}
+
+#[async_trait]
+impl AgentToolset for ReferencedToolset {
+    /// Open a session holding only [`ReferencedRead`].
+    ///
+    /// # Errors
+    /// Never fails.
+    ///
+    /// # Panics
+    /// Panics when the empty registry refuses its one tool.
+    async fn open(
+        &self,
+        _id: &TaskId,
+        _workspace: &BTreeMap<String, CallInput>,
+        _deadline: Instant,
+        _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
+        _producer: Option<&Producer>,
+    ) -> Result<ToolSession, BlockError> {
+        let registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(ReferencedRead(self.id.clone())))
+            .expect("one tool registers");
+        Ok(ToolSession::new(registry, limits(), Box::new(()))
+            .with_references(self.references.clone()))
+    }
+}
+
+/// Run `call` as a check over a `/inputs/report.txt` workspace drawn from
+/// the `deck` slot.
+///
+/// # Errors
+/// Returns the executor's [`BlockError`] for the check.
+async fn workspace_check(
+    executor: &AgentExecutor,
+    call: &AgentCall,
+    inputs: BTreeMap<String, CallInput>,
+) -> Result<vala_verify::blocks::CheckOutput, BlockError> {
+    execute_workspace(executor, &Check::Agent(call.clone().into()), inputs, 1).await
+}
+
+/// Run a declared check with the deck workspace and the supplied attempt number.
+///
+/// # Errors
+/// Returns the executor's failure unchanged.
+async fn execute_workspace(
+    executor: &AgentExecutor,
+    block: &Check,
+    inputs: BTreeMap<String, CallInput>,
+    attempt: u32,
+) -> Result<vala_verify::blocks::CheckOutput, BlockError> {
+    let id = tid("grounded");
+    let calls = ToolCallsOwner::default();
+    let output = CheckExecutor::execute(
+        executor,
+        BlockCall {
+            id: &id,
+            position: Position::VerifierCheck,
+            block,
+            inputs,
+            workspace: BTreeMap::from([(
+                "/inputs/report.txt".to_owned(),
+                CallInput {
+                    value: CallValue::Json(json!("report").into()),
+                    sources: BTreeSet::from([SlotName::new("deck").expect("slot")]),
+                },
+            )]),
+            deadline: Instant::now() + Duration::from_secs(30),
+            attempt,
+            item_index: None,
+            iteration_index: None,
+            tool_calls: calls.handle(),
+        },
+    )
+    .await;
+    calls.settle().await;
+    output
+}
+
+/// `call` given `fs.read` and the `deck` slot mounted as its workspace.
+///
+/// # Panics
+/// Panics when the fixed mount does not decode.
+fn reading(mut call: AgentCall) -> AgentCall {
+    if let InlineableRef::Inline(spec) = &mut call.agent {
+        spec.tool_names = vec!["fs.read".to_owned()];
+    }
+    call.workspace = BTreeMap::from([(
+        "/inputs/report.txt".to_owned(),
+        serde_json::from_value(json!("inputs.deck")).expect("the mount decodes"),
+    )]);
+    call
+}
+
+/// The text of the last user turn `request` sends.
+fn last_user_turn(request: &ProviderRequest) -> String {
+    let body = serde_json::to_value(request).expect("request serializes");
+    body["body"]["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "user")
+        })
+        .map(|message| message["content"].to_string())
+        .unwrap_or_default()
+}
+
+/// Decode the policy through the same wire form as a registered Agent check.
+///
+/// # Panics
+/// Panics if the policy or the inline judge fails to round-trip.
+fn required_judge(call: &AgentCall, precision: &str) -> Check {
+    let mut check = json!(Check::Agent(call.clone().into()));
+    check["citations_required"] = json!(true);
+    if precision != "source" {
+        check["citation_precision"] = json!(precision);
+    }
+    serde_json::from_value(check).expect("a required Agent check accepts this precision")
+}
+
+/// One complete provider answer, with a distinct reason to identify the turn.
+fn cited_answer(reason: &str, citations: Value) -> ProviderResponse {
+    openai_text_response(
+        &json!({"outcome": "passed", "reason": reason, "citations": citations}).to_string(),
+    )
+}
+
+/// Reuse one prepared Prompt across precision changes. A direct citation
+/// supplies its own quote even with tool references enabled.
+///
+/// # Panics
+/// Panics if the stored Prompt changes, guidance crosses calls, or a
+/// direct citation needs a repair despite an exact passage.
+#[tokio::test(flavor = "multi_thread")]
+async fn precision_guidance_is_invocation_local() {
+    let call = reading(named_judge(json!("verdict")));
+    let sequence = ["source", "passage", "location", "passage", "source"];
+    let citation = json!({"slot": "deck", "locator": {"page": 3}, "quote": "revenue is 42"});
+    let (executor, provider) = recording(
+        sequence
+            .iter()
+            .map(|_| cited_answer("direct", json!([citation])))
+            .collect(),
+    );
+    let executor = executor.with_toolset(Arc::new(FixedToolset));
+    for (at, precision) in sequence.into_iter().enumerate() {
+        let check = required_judge(&call, precision);
+        let stored = json!(check);
+        let output = execute_workspace(&executor, &check, from_deck(json!("revenue is 42")), 1)
+            .await
+            .expect("the direct passage validates");
+        assert_eq!(json!(output.verdict.citations), json!([citation]));
+        assert_eq!(json!(check), stored);
+        let requests = provider.requests.lock().expect("unpoisoned");
+        assert_eq!(requests.len(), at + 1);
+        let schema = &json!(requests[at])["body"]["response_format"]["json_schema"]["schema"];
+        let reference = schema["$defs"]["Citation"]["anyOf"]
+            .as_array()
+            .expect("citation alternatives")
+            .iter()
+            .find(|variant| variant["properties"].get("reference").is_some())
+            .expect("reference citation");
+        for (members, expected) in [
+            (
+                &reference["properties"]["quote"]["type"],
+                ["string", "null"],
+            ),
+            (&reference["required"], ["reference", "quote"]),
+        ] {
+            let members = members.as_array().expect("schema members");
+            assert_eq!(members.len(), expected.len(), "{members:?}");
+            for name in expected {
+                assert!(
+                    members.iter().any(|item| item == name),
+                    "missing {name} in {members:?}"
+                );
+            }
+        }
+        let guidance = [
+            &schema["properties"]["citations"]["description"],
+            &schema["$defs"]["Citation"]["description"],
+            &reference["description"],
+            &reference["properties"]["quote"]["description"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+        let selects = guidance.contains("null")
+            && ["shown", "displayed", "returned"]
+                .iter()
+                .any(|word| guidance.contains(word));
+        assert_eq!(selects, precision == "passage", "{precision}: {guidance}");
+        if selects {
+            assert!(
+                ["substring", "narrow", "part of", "portion"]
+                    .iter()
+                    .any(|word| guidance.contains(word)),
+                "{guidance}"
+            );
+        }
+    }
+}
+
+/// Issue a page reference in a separate attempt's registry.
+///
+/// # Panics
+/// Panics if the page cannot be issued.
+fn deck_read() -> ReferencedToolset {
+    let references = EvidenceReferences::new();
+    let mut id = String::new();
+    assert!(references.issue_with(
+        &Citation {
+            slot: SlotName::new("deck").expect("slot"),
+            locator: Some(Locator::Page(3)),
+            quote: None,
+        },
+        |issued| {
+            issued.clone_into(&mut id);
+            true
+        }
+    ));
+    ReferencedToolset { references, id }
+}
+
+/// A previous attempt's delivered ID and a second live registry's ID
+/// remain invalid on retry. Only the current session resolves its own ID.
+///
+/// # Panics
+/// Panics on cross-attempt resolution, leaked evidence, or extra turns.
+#[tokio::test(flavor = "multi_thread")]
+async fn precision_reference_scope_survives_repair_and_exhaustion() {
+    let call = iterations(reading(named_judge(json!("verdict"))), 3);
+    let old = deck_read();
+    let stale = old.id.clone();
+    let valid = |id: &str| json!([{"reference": id, "quote": null}]);
+    let (executor, _) = recording(vec![read_call(), cited_answer("first", valid(&stale))]);
+    let first = execute_workspace(
+        &executor.with_toolset(Arc::new(old)),
+        &required_judge(&call, "source"),
+        from_deck(json!("report")),
+        1,
+    )
+    .await
+    .expect("the initial attempt resolves its own reference");
+    assert_eq!(first.verdict.citations[0].locator, Some(Locator::Page(3)));
+
+    let foreign = deck_read();
+    for precision in ["source", "passage"] {
+        for exhaust in [false, true] {
+            let current = deck_read();
+            let bad = json!([
+                {"slot": "deck", "locator": {"page": 3}, "quote": "revenue is 42"},
+                {"reference": stale, "quote": "secret-quote"},
+                {"reference": foreign.id, "quote": null},
+                {"reference": "ref-never-issued", "quote": null},
+            ]);
+            let fixed = if exhaust {
+                bad.clone()
+            } else if precision == "source" {
+                valid(&current.id)
+            } else {
+                json!([bad[0]])
+            };
+            let (executor, provider) = recording(vec![
+                read_call(),
+                cited_answer("invalid", bad),
+                cited_answer("last", fixed),
+            ]);
+            let id = current.id.clone();
+            let result = execute_workspace(
+                &executor.with_toolset(Arc::new(current)),
+                &required_judge(&call, precision),
+                from_deck(json!("revenue is 42")),
+                2,
+            )
+            .await;
+            let requests = provider.requests.lock().expect("unpoisoned");
+            assert_eq!(requests.len(), 3);
+            let correction = last_user_turn(&requests[2]);
+            assert!(!correction.contains("citations[0]"), "{correction}");
+            for at in 1..=3 {
+                assert!(
+                    correction.contains(&format!("citations[{at}]: ")),
+                    "{correction}"
+                );
+            }
+            for secret in [
+                &stale[..],
+                &foreign.id,
+                &id,
+                "secret-quote",
+                "revenue is 42",
+                "ref-never-issued",
+            ] {
+                assert!(!correction.contains(secret), "{correction}");
+            }
+            if exhaust {
+                let Err(BlockError::Terminal { reason }) = result else {
+                    panic!("expected invalid output, got {result:?}")
+                };
+                assert!(
+                    reason.contains("reference")
+                        && !reason.contains(&stale)
+                        && !reason.contains(&foreign.id),
+                    "{reason}"
+                );
+            } else {
+                let output = result.expect("corrected judgment");
+                assert_eq!(output.verdict.reason, "last");
+                assert_eq!(output.verdict.citations.len(), 1);
+                let citation = &output.verdict.citations[0];
+                assert_eq!(citation.slot.as_str(), "deck");
+                assert_eq!(citation.locator, Some(Locator::Page(3)));
+                assert_eq!(
+                    citation.quote.as_deref(),
+                    (precision == "passage").then_some("revenue is 42")
+                );
+            }
+        }
+    }
+}
+
+/// A reachable document whose original is available unless the first
+/// validation attempt encounters process pressure or a storage outage.
+#[derive(Default)]
+struct ReviewEvidence {
+    /// The first access failure, consumed exactly once.
+    fault: std::sync::Mutex<Option<BlockError>>,
+}
+
+#[async_trait]
+impl EvidenceReader for ReviewEvidence {
+    /// These checks use only text.
+    ///
+    /// # Errors
+    /// Rejects any unexpected media request.
+    async fn media(
+        &self,
+        evidence: &InputDeclaration,
+    ) -> Result<(MediaRef, Box<dyn std::any::Any + Send + Sync>), BlockError> {
+        PinnedDeck.media(evidence).await
+    }
+
+    /// Allow the document root and the exact report field. A bad quote
+    /// must still fail after a model exhausts the correction budget.
+    ///
+    /// # Errors
+    /// Returns the configured first validation failure.
+    ///
+    /// # Panics
+    /// Panics on a poisoned probe or if a pull request reaches this reader.
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
+        if let Some(error) = self.fault.lock().expect("unpoisoned").take() {
+            return Err(error);
+        }
+        Ok(citations
+            .iter()
+            .map(|c| {
+                assert_eq!(c.slot.as_str(), "document");
+                let valid = match &c.locator {
+                    None => c.quote.is_none(),
+                    Some(Locator::JsonPointer(pointer)) if pointer.is_empty() => c.quote.is_none(),
+                    Some(Locator::JsonPointer(pointer)) if pointer == "/text" => {
+                        c.quote.is_none() || c.quote.as_deref() == Some("report")
+                    }
+                    _ => false,
+                };
+                (!valid).then(|| "the original does not contain the selected text".to_owned())
+            })
+            .collect())
+    }
+}
+
+/// Run the Agent loop and its final classification with the same reader.
+///
+/// # Errors
+/// Propagates engine failures including capacity refusal.
+///
+/// # Panics
+/// Panics on an invalid fixture.
+async fn reviewed_document(
+    precision: &str,
+    responses: Vec<ProviderResponse>,
+    evidence: Arc<ReviewEvidence>,
+) -> (
+    Result<
+        vala_verify::blocks::Retained<wyrd_spec::verification::execution::ExecutedOutcome>,
+        vala_verify::blocks::EngineError,
+    >,
+    Recording,
+) {
+    let call = iterations(reading(named_judge(json!("verdict"))), 2);
+    let check = bound(required_judge(&call, precision));
+    let (executor, provider) = recording(responses);
+    let spec = json!({
+        "inputs": {"document": {"type": "json"}},
+        "requirements": [{"id": "grounded", "statement": "Grounded", "check": check}]
+    });
+    let result = run_document(
+        executor
+            .with_toolset(Arc::new(FixedToolset))
+            .with_evidence(evidence.clone()),
+        spec,
+        json!({"text":"report"}),
+        Some(evidence),
+    )
+    .await;
+    (result, provider)
+}
+
+/// A genuine original, its root, a location and its highlight cross the
+/// same review and settlement sites. A final rejected citation keeps its
+/// diagnostic and cannot become an accepted judgment.
+///
+/// # Panics
+/// Panics on a spurious or missing correction, or lost final diagnostics.
+#[tokio::test(flavor = "multi_thread")]
+async fn precision_direct_citations_repair_and_settle() {
+    let cited =
+        |locator: Value, quote: Value| json!({"slot":"document","locator":locator,"quote":quote});
+    let location = json!({"json_pointer":"/text"});
+    let exact = cited(location.clone(), json!("report"));
+    let cases = [
+        (cited(Value::Null, Value::Null), 0),
+        (cited(json!({"json_pointer":""}), Value::Null), 0),
+        (cited(location.clone(), Value::Null), 1),
+        (exact.clone(), 2),
+        (cited(location, json!("private-alteration")), -1),
+    ];
+    for (level, precision) in [(0, "source"), (1, "location"), (2, "passage")] {
+        for (initial, supported) in &cases {
+            let repair = *supported < level;
+            for exhaust in [false, true].into_iter().take(if repair { 2 } else { 1 }) {
+                let final_citation = if repair && !exhaust { &exact } else { initial };
+                let (result, provider) = reviewed_document(
+                    precision,
+                    vec![
+                        cited_answer("first", json!([initial])),
+                        cited_answer("last", json!([final_citation])),
+                    ],
+                    Arc::default(),
+                )
+                .await;
+                let result = result.expect("engine settles");
+                let judged = &result.requirements[0].result;
+                let requests = provider.requests.lock().expect("unpoisoned");
+                assert_eq!(
+                    requests.len(),
+                    if repair { 2 } else { 1 },
+                    "{precision}: {initial} {judged:?}"
+                );
+                if repair {
+                    let correction = last_user_turn(&requests[1]);
+                    assert!(
+                        correction.contains("citations[0]: ")
+                            && !correction.contains("private-alteration")
+                            && !correction.contains("report"),
+                        "{correction}"
+                    );
+                }
+                let expected: Citation =
+                    serde_json::from_value(final_citation.clone()).expect("citation");
+                if exhaust {
+                    assert_eq!(judged.outcome, RequirementOutcome::Inconclusive);
+                    assert!(
+                        judged.citations.is_empty()
+                            && judged.data.is_none()
+                            && judged.detail.is_none()
+                    );
+                    assert_eq!(judged.rejected_citations.len(), 1);
+                    assert_eq!(judged.rejected_citations[0].citation, expected);
+                    assert!(!judged.rejected_citations[0].reason.is_empty());
+                } else {
+                    assert_eq!(judged.outcome, RequirementOutcome::Passed);
+                    assert_eq!(judged.reason, if repair { "last" } else { "first" });
+                    assert_eq!(judged.citations, [expected]);
+                    assert!(judged.rejected_citations.is_empty());
+                }
+            }
+        }
+    }
+}
+
+/// A first-read outage cannot disappear behind a successful second read,
+/// turn into model feedback or gain a judgment.
+///
+/// # Panics
+/// Panics if the engine swallows or reclassifies a validation error.
+#[tokio::test(flavor = "multi_thread")]
+async fn precision_review_keeps_operational_failures() {
+    for error in [
+        BlockError::Busy {
+            reason: "capacity".into(),
+        },
+        BlockError::Retryable {
+            reason: "storage".into(),
+        },
+    ] {
+        let busy = matches!(error, BlockError::Busy { .. });
+        let evidence = Arc::new(ReviewEvidence {
+            fault: std::sync::Mutex::new(Some(error)),
+        });
+        let (result, provider) = reviewed_document(
+            "passage",
+            vec![cited_answer(
+                "first",
+                json!([{
+                    "slot":"document","locator":{"json_pointer":"/text"},"quote":"report"
+                }]),
+            )],
+            evidence.clone(),
+        )
+        .await;
+        assert!(evidence.fault.lock().expect("unpoisoned").is_none());
+        assert_eq!(provider.requests.lock().expect("unpoisoned").len(), 1);
+        if busy {
+            assert!(
+                matches!(result, Err(vala_verify::blocks::EngineError::Busy(reason)) if reason == "capacity")
+            );
+        } else {
+            let result = result.expect("check failure settles");
+            let judged = &result.requirements[0].result;
+            assert_eq!(judged.outcome, RequirementOutcome::Inconclusive);
+            assert_eq!(judged.reason, "storage");
+            assert!(
+                judged.citations.is_empty()
+                    && judged.rejected_citations.is_empty()
+                    && judged.detail.is_none()
+            );
+        }
+    }
+}
+
+/// Pull request quotes must wait for the engine's retained extraction,
+/// including a quote that will not match it.
+///
+/// # Panics
+/// Panics if review reads the document store or requests a correction.
+#[tokio::test(flavor = "multi_thread")]
+async fn precision_pull_request_waits_for_settlement() {
+    let call = reading(named_judge(json!("verdict")));
+    for quote in ["report", "mismatch"] {
+        let citation =
+            json!({"slot":"pull_request","locator":{"json_pointer":"/title"},"quote":quote});
+        let (executor, provider) = recording(vec![cited_answer("first", json!([citation]))]);
+        let executor = executor
+            .with_toolset(Arc::new(FixedToolset))
+            .with_evidence(Arc::new(ReviewEvidence::default()));
+        let output = execute_workspace(
+            &executor,
+            &required_judge(&call, "passage"),
+            sourced("report", &["pull_request"]),
+            1,
+        )
+        .await
+        .expect("defer judgment");
+        assert_eq!(provider.requests.lock().expect("unpoisoned").len(), 1);
+        assert_eq!(json!(output.verdict.citations), json!([citation]));
+    }
+}
+
+/// Waiving citations for an inconclusive answer still requires the
+/// declared data shape and never accepts a top-level server detail.
+///
+/// # Panics
+/// Panics on a leaked answer, rejected valid neighbor or accepted spoof.
+#[tokio::test(flavor = "multi_thread")]
+async fn precision_abstention_respects_the_stored_format() {
+    let format = json!({"kind": "verdict", "data": {
+        "type":"object", "properties":{"score":{"type":"number"}},
+        "required":["score"], "additionalProperties":false
+    }});
+    let call = once(reading(named_judge(format)));
+    let mut wire = json!(Check::Agent(call.into()));
+    wire["citations_required"] = json!(true);
+    wire["allow_uncited_inconclusive"] = json!(true);
+    wire["citation_precision"] = json!("passage");
+    let check = serde_json::from_value::<Check>(wire).expect("passage and abstention");
+    let valid = json!({"outcome":"inconclusive","reason":"missing context","citations":[],"data":{"score":0.5}});
+    let mut malformed = valid.clone();
+    malformed["data"]["score"] = json!("private-error");
+    let mut spoof = valid.clone();
+    spoof["detail"] = json!({"kind":"abstention","note":"private-error"});
+    for (answer, accepted) in [(&valid, true), (&malformed, false), (&spoof, false)] {
+        let (executor, provider) = recording(vec![openai_text_response(&answer.to_string())]);
+        let result = execute_workspace(
+            &executor.with_toolset(Arc::new(FixedToolset)),
+            &check,
+            from_deck(json!("report")),
+            1,
+        )
+        .await;
+        assert_eq!(provider.requests.lock().expect("unpoisoned").len(), 1);
+        if accepted {
+            let output = result.expect("schema-valid authored inconclusive");
+            assert_eq!(output.verdict.outcome, VerificationVerdict::Inconclusive);
+            assert_eq!(json!(output.verdict.data), valid["data"]);
+            assert_eq!(output.verdict.reason, "missing context");
+        } else {
+            assert!(
+                matches!(result, Err(BlockError::Terminal { reason }) if !reason.contains("private-error"))
+            );
+        }
+    }
+}
+
+/// A workspace judge may cite a tool-read passage by reference and its own
+/// prompt input directly in one answer. Citations that do not hold, here an
+/// invented reference and twenty-one pages the deck lacks, are sent back
+/// once, in one correction naming every one by index and reason without
+/// echoing it, and the corrected answer is the Verdict recorded.
+///
+/// # Panics
+/// Panics when the invalid answer ends the check, the correction is split
+/// or echoes the invented reference, or the corrected citations differ.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_agent_corrects_invalid_citations_in_one_message() {
+    let references = EvidenceReferences::new();
+    let page = |number| Citation {
+        slot: SlotName::new("deck").expect("slot"),
+        locator: Some(Locator::Page(number)),
+        quote: None,
+    };
+    let mut id = String::new();
+    references.issue_with(&page(3), |issued| {
+        issued.clone_into(&mut id);
+        true
+    });
+    let toolset = Arc::new(ReferencedToolset {
+        references,
+        id: id.clone(),
+    });
+    let answer = |citations: Value| {
+        openai_text_response(
+            &json!({"outcome": "passed", "reason": "read", "citations": citations}).to_string(),
+        )
+    };
+    let mut invalid = vec![json!({"reference": "ref-invented-9", "quote": null})];
+    invalid.extend(
+        (9..30).map(|absent| json!({"slot": "deck", "locator": {"page": absent}, "quote": null})),
+    );
+    invalid.push(json!({"slot": "deck", "locator": {"page": 1}, "quote": null}));
+    let (executor, provider) = recording(vec![
+        read_call(),
+        answer(Value::Array(invalid)),
+        answer(json!([
+            {"reference": id, "quote": null},
+            {"slot": "deck", "locator": {"page": 2}, "quote": null},
+        ])),
+    ]);
+    let executor = executor
+        .with_toolset(toolset)
+        .with_evidence(Arc::new(PinnedDeck));
+
+    let output = workspace_check(
+        &executor,
+        &reading(named_judge(json!("verdict"))),
+        from_deck(json!("ok")),
+    )
+    .await
+    .expect("the corrected answer is the Verdict");
+
+    assert_eq!(output.verdict.citations, vec![page(3), page(2)]);
+    let requests = provider.requests.lock().expect("unpoisoned").clone();
+    assert_eq!(requests.len(), 3, "one correction turn");
+    let correction = last_user_turn(&requests[2]);
+    assert!(
+        correction.contains("- citations[0]: the reference was not returned"),
+        "{correction}"
+    );
+    for absent in 1..=21 {
+        let listed = format!("- citations[{absent}]: slot deck has no such location");
+        assert!(correction.contains(&listed), "{absent}: {correction}");
+    }
+    assert!(!correction.contains("citations[22]"), "{correction}");
+    assert!(!correction.contains("more citations"), "{correction}");
+    assert!(!correction.contains("ref-invented-9"), "{correction}");
+}
+
+/// Only the named `verdict` format cites by reference. A raw schema equal
+/// to the canonical Verdict, `$defs/Citation` included, keeps its slot and
+/// locator citation item in the provider request, and its canonical answer
+/// passes as authored. The named format with the same workspace and
+/// `fs.read` sends a reference-only item, and the reference its tool
+/// returned resolves to the canonical citation recorded.
+///
+/// # Panics
+/// Panics when the raw schema is rewritten, its canonical answer refused,
+/// or the named reference does not resolve.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_agent_cites_by_reference_only_for_the_named_verdict_format() {
+    let references = EvidenceReferences::new();
+    let page = Citation {
+        slot: SlotName::new("deck").expect("slot"),
+        locator: Some(Locator::Page(3)),
+        quote: None,
+    };
+    let mut id = String::new();
+    references.issue_with(&page, |issued| {
+        issued.clone_into(&mut id);
+        true
+    });
+    let toolset = Arc::new(ReferencedToolset {
+        references,
+        id: id.clone(),
+    });
+    let sent_citation = |request: &ProviderRequest| {
+        let body = serde_json::to_value(request).expect("request serializes");
+        body["body"]["response_format"]["json_schema"]["schema"]["$defs"]["Citation"].clone()
+    };
+    let canonical = Verdict::response_format(&NamedResponseFormat::Name("verdict".to_owned()))
+        .expect("the named format resolves");
+    let raw = reading(named_judge(Value::Object(canonical.clone())));
+    let named = reading(named_judge(json!("verdict")));
+
+    let (executor, provider) = recording(vec![
+        read_call(),
+        openai_text_response(
+            &json!({"outcome": "passed", "reason": "read", "citations": [{"slot": "deck", "locator": {"page": 3}, "quote": null}]})
+                .to_string(),
+        ),
+    ]);
+    let output = workspace_check(
+        &executor.with_toolset(toolset.clone()),
+        &raw,
+        input("response", json!("ok")),
+    )
+    .await
+    .expect("the raw canonical answer passes");
+    assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
+    assert_eq!(output.verdict.citations, vec![page.clone()]);
+    let requests = provider.requests.lock().expect("unpoisoned").clone();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(sent_citation(request), canonical["$defs"]["Citation"]);
+    }
+
+    let (executor, provider) = recording(vec![
+        read_call(),
+        openai_text_response(
+            &json!({"outcome": "passed", "reason": "read", "citations": [{"reference": id, "quote": null}]})
+                .to_string(),
+        ),
+    ]);
+    let output = workspace_check(
+        &executor.with_toolset(toolset),
+        &named,
+        input("response", json!("ok")),
+    )
+    .await
+    .expect("the named reference resolves");
+    assert_eq!(output.verdict.outcome, VerificationVerdict::Passed);
+    assert_eq!(output.verdict.citations, vec![page]);
+    let requests = provider.requests.lock().expect("unpoisoned").clone();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(
+            sent_citation(request),
+            json!({"type": "object",
+                "properties": {"reference": {"type": "string"}, "quote": {"type": ["string", "null"]}},
+                "required": ["reference", "quote"], "additionalProperties": false})
+        );
+    }
 }
 
 /// A per-call route override replaces the declared route: a gateway override
@@ -1293,6 +2720,7 @@ impl AgentToolset for BusyToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -1308,15 +2736,12 @@ impl AgentToolset for BusyToolset {
     }
 }
 
-/// An OpenAI answer calling `code_run` and `bifrost_query` in parallel.
+/// An OpenAI answer invoking `code.run` and `bifrost.query` in parallel.
 fn busy_and_pending_calls() -> ProviderResponse {
     let call = |id: &str, name: &str| OpenAiToolCall {
         id: id.to_owned(),
         kind: "function".to_owned(),
-        function: OpenAiToolFunctionCall {
-            name: name.to_owned(),
-            arguments: "{}".to_owned(),
-        },
+        function: routed(name, json!({})),
     };
     ProviderResponse::OpenAiChatCompletion(OpenAiChatResponse {
         id: "resp_tools".to_owned(),
@@ -1328,8 +2753,8 @@ fn busy_and_pending_calls() -> ProviderResponse {
             message: OpenAiChatMessage {
                 role: "assistant".to_owned(),
                 tool_calls: Some(vec![
-                    call("call_code", "code_run"),
-                    call("call_query", "bifrost_query"),
+                    call("call_code", "code.run"),
+                    call("call_query", "bifrost.query"),
                 ]),
                 ..Default::default()
             },
@@ -1448,25 +2873,48 @@ fn iterations(mut call: AgentCall, iterations: u32) -> AgentCall {
 async fn run_engine(
     executor: AgentExecutor,
     spec: Value,
-) -> Result<wyrd_spec::verification::execution::ExecutedOutcome, vala_verify::blocks::EngineError> {
+) -> Result<
+    vala_verify::blocks::Retained<wyrd_spec::verification::execution::ExecutedOutcome>,
+    vala_verify::blocks::EngineError,
+> {
+    run_document(executor, spec, json!("report"), None).await
+}
+
+/// Execute a JSON document with an optional pinned reader for settlement.
+///
+/// # Errors
+/// Propagates the engine's execution error.
+///
+/// # Panics
+/// Panics for an invalid Verifier or document slot.
+async fn run_document(
+    executor: AgentExecutor,
+    spec: Value,
+    document: Value,
+    reader: Option<Arc<dyn EvidenceReader>>,
+) -> Result<
+    vala_verify::blocks::Retained<wyrd_spec::verification::execution::ExecutedOutcome>,
+    vala_verify::blocks::EngineError,
+> {
     let spec: wyrd_spec::card::verifier::VerifierSpec =
         serde_json::from_value(spec).expect("Verifier");
     spec.validate().expect("valid Verifier");
     let executor = Arc::new(executor);
-    let engine = vala_verify::blocks::VerificationEngine::new(
+    let mut engine = vala_verify::blocks::VerificationEngine::new(
         Arc::clone(&executor) as Arc<dyn ActionExecutor>,
         executor as Arc<dyn CheckExecutor>,
         Arc::new(vala_verify::InMemoryTraceSource::new()),
         std::num::NonZeroUsize::new(1).expect("positive"),
     );
+    if let Some(reader) = reader {
+        engine = engine.with_evidence(reader);
+    }
     engine
         .run(
             Arc::new(spec),
             BTreeMap::from([(
                 SlotName::new("document").expect("slot"),
-                InputDeclaration::Json {
-                    value: json!("report"),
-                },
+                InputDeclaration::Json { value: document },
             )]),
             Instant::now() + Duration::from_secs(60),
         )
@@ -1509,7 +2957,7 @@ async fn agent_records_survive_failed_steps_and_inconclusive_checks() {
     if let InlineableRef::Inline(spec) = &mut judge.agent {
         spec.tool_names = vec!["fs.read".to_owned()];
     }
-    let check = bound(Check::Agent(iterations(judge, 2)));
+    let check = bound(Check::Agent(iterations(judge, 2).into()));
     let outcome = run_engine(
         executor,
         json!({
@@ -1570,6 +3018,7 @@ impl AgentToolset for BudgetToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -1592,7 +3041,7 @@ impl AgentToolset for BudgetToolset {
     }
 }
 
-/// An OpenAI answer calling `bifrost_query` once.
+/// An OpenAI answer invoking `bifrost.query` once.
 ///
 /// # Panics
 /// Panics when [`read_call`] carries no tool call.
@@ -1605,8 +3054,7 @@ fn query_call() -> ProviderResponse {
         .tool_calls
         .as_mut()
         .expect("calls")[0];
-    "bifrost_query".clone_into(&mut call.function.name);
-    "{}".clone_into(&mut call.function.arguments);
+    call.function = routed("bifrost.query", json!({}));
     ProviderResponse::OpenAiChatCompletion(response)
 }
 
@@ -1675,7 +3123,11 @@ async fn agent_tool_budget_spans_attempts_without_refund() {
         dropped.load(std::sync::atomic::Ordering::SeqCst),
         "the timed-out query was dropped"
     );
-    let tools: Vec<_> = step.tool_calls.iter().map(|record| record.tool).collect();
+    let tools: Vec<_> = step
+        .tool_calls
+        .iter()
+        .map(|record| record.tool.clone())
+        .collect();
     assert_eq!(tools, [BuiltinTool::FsRead, BuiltinTool::BifrostQuery]);
     let cancelled = &step.tool_calls[1];
     assert_eq!(cancelled.output_sha256, None);
@@ -1832,6 +3284,11 @@ impl vala_verify::blocks::CodeTool for Script {
             ("cards.get", json!({})),
             ("code.run", json!({"source": "1"})),
             ("fs_read", json!({})),
+            (
+                "wyrd.tool",
+                json!({"tool": "fs.read", "arguments": {"path": "/a"}}),
+            ),
+            ("wyrd_search_tools", json!({})),
             ("fs.read", json!(["/inputs/a.txt"])),
             ("fs.read", json!({"path": "x".repeat(2048)})),
         ] {
@@ -1868,6 +3325,7 @@ impl AgentToolset for ScriptToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -1881,7 +3339,7 @@ impl AgentToolset for ScriptToolset {
     }
 }
 
-/// An OpenAI answer calling `code_run` once.
+/// An OpenAI answer invoking `code.run` once.
 ///
 /// # Panics
 /// Panics when [`read_call`] carries no tool call.
@@ -1894,8 +3352,7 @@ fn code_call() -> ProviderResponse {
         .tool_calls
         .as_mut()
         .expect("calls")[0];
-    "code_run".clone_into(&mut call.function.name);
-    call.function.arguments = json!({"source": "..."}).to_string();
+    call.function = routed("code.run", json!({"source": "..."}));
     ProviderResponse::OpenAiChatCompletion(response)
 }
 
@@ -1944,15 +3401,15 @@ async fn code_bridge_shares_the_recorded_path() {
         let records = calls.settled();
         let shape: Vec<_> = records
             .iter()
-            .map(|record| (record.tool, record.recipient))
+            .map(|record| (record.tool.clone(), record.recipient))
             .collect();
         assert_eq!(
             shape,
             [
-                (BuiltinTool::CodeRun, ToolRecipient::Model),
-                (BuiltinTool::FsRead, ToolRecipient::Code),
-                (BuiltinTool::FsRead, ToolRecipient::Code),
-                (BuiltinTool::FsRead, ToolRecipient::Code),
+                (BuiltinTool::CodeRun.into(), ToolRecipient::Model),
+                (BuiltinTool::FsRead.into(), ToolRecipient::Code),
+                (BuiltinTool::FsRead.into(), ToolRecipient::Code),
+                (BuiltinTool::FsRead.into(), ToolRecipient::Code),
             ]
         );
         for received in &records[1..3] {
@@ -1978,6 +3435,8 @@ async fn code_bridge_shares_the_recorded_path() {
                 "outcomes": [
                     {"text": "/inputs/a.txt"},
                     {"text": "/inputs/b.txt"},
+                    "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
+                    "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
                     "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
                     "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
                     "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
@@ -2114,6 +3573,7 @@ impl AgentToolset for HaltToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -2188,14 +3648,14 @@ async fn admitted_waiters_survive_halt_without_dispatch() {
     let records = calls.settled();
     let shape: Vec<_> = records
         .iter()
-        .map(|record| (record.tool, record.arguments["path"].clone()))
+        .map(|record| (record.tool.clone(), record.arguments["path"].clone()))
         .collect();
     assert_eq!(
         shape,
         [
-            (BuiltinTool::CodeRun, Value::Null),
-            (BuiltinTool::FsRead, json!("/held")),
-            (BuiltinTool::FsRead, json!("/waiting")),
+            (BuiltinTool::CodeRun.into(), Value::Null),
+            (BuiltinTool::FsRead.into(), json!("/held")),
+            (BuiltinTool::FsRead.into(), json!("/waiting")),
         ],
         "admitted calls in start order; the refused request has no record"
     );
@@ -2304,6 +3764,7 @@ impl AgentToolset for RefusedToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -2569,6 +4030,7 @@ impl AgentToolset for InterruptToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let started = Arc::new(tokio::sync::Semaphore::new(0));
@@ -2648,7 +4110,7 @@ async fn interrupted_blocking_work_keeps_its_permit() {
         )),
         "the read waited for the work's permit: {records:?}"
     );
-    let shape: Vec<_> = records.iter().map(|record| record.tool).collect();
+    let shape: Vec<_> = records.iter().map(|record| record.tool.clone()).collect();
     assert_eq!(
         shape,
         [
@@ -2671,7 +4133,7 @@ async fn interrupted_blocking_work_keeps_its_permit() {
     assert_eq!(*invoked.lock().expect("invoked"), ["/after"]);
 }
 
-/// An OpenAI answer calling `fs_extract` once.
+/// An OpenAI answer invoking `fs.extract` once.
 ///
 /// # Panics
 /// Panics when [`read_call`] carries no tool call.
@@ -2684,8 +4146,7 @@ fn extract_call() -> ProviderResponse {
         .tool_calls
         .as_mut()
         .expect("calls")[0];
-    "fs_extract".clone_into(&mut call.function.name);
-    call.function.arguments = json!({"path": "/inputs/report.txt"}).to_string();
+    call.function = routed("fs.extract", json!({"path": "/inputs/report.txt"}));
     ProviderResponse::OpenAiChatCompletion(response)
 }
 
@@ -2831,6 +4292,7 @@ impl AgentToolset for SettlingToolset {
         _workspace: &BTreeMap<String, CallInput>,
         deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let first = self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
@@ -3116,7 +4578,7 @@ async fn agent_check_settles_before_result() {
             executor,
             json!({
                 "inputs": {"document": {"type": "json"}},
-                "requirements": [{"id": "grounded", "statement": "Grounded", "check": bound(Check::Agent(judge))}]
+                "requirements": [{"id": "grounded", "statement": "Grounded", "check": bound(Check::Agent(judge.into()))}]
             }),
         ));
         tokio::select! {
@@ -3269,6 +4731,7 @@ impl AgentToolset for WritingToolset {
         _workspace: &BTreeMap<String, CallInput>,
         _deadline: Instant,
         _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
         _producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         let registry = ToolRegistry::new();
@@ -3305,7 +4768,7 @@ async fn nested_calls_refuse_writable_tools_and_model_calls_keep_their_call_id()
         .tool_calls
         .as_mut()
         .expect("calls")[0];
-    "publish".clone_into(&mut call.function.name);
+    call.function = routed("publish", json!({"path": "/inputs/report.txt"}));
     let invoked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let executor = executor(vec![
         ProviderResponse::OpenAiChatCompletion(publish),
@@ -3333,13 +4796,13 @@ async fn nested_calls_refuse_writable_tools_and_model_calls_keep_their_call_id()
     let records = calls.settled();
     let shape: Vec<_> = records
         .iter()
-        .map(|record| (record.tool, record.recipient))
+        .map(|record| (record.tool.clone(), record.recipient))
         .collect();
     assert_eq!(
         shape,
         [
-            (BuiltinTool::Publish, ToolRecipient::Model),
-            (BuiltinTool::CodeRun, ToolRecipient::Model),
+            (BuiltinTool::Publish.into(), ToolRecipient::Model),
+            (BuiltinTool::CodeRun.into(), ToolRecipient::Model),
         ],
         "refused nested requests are not recorded"
     );
@@ -3381,8 +4844,8 @@ impl EvidenceReader for HeldMedia {
     ///
     /// # Errors
     /// Never fails.
-    async fn validate(&self, _citations: &[&Citation]) -> Result<(), BlockError> {
-        Ok(())
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
+        Ok(vec![None; citations.len()])
     }
 }
 
@@ -3594,8 +5057,8 @@ impl EvidenceReader for ChargedMedia {
     ///
     /// # Errors
     /// Never fails.
-    async fn validate(&self, _citations: &[&Citation]) -> Result<(), BlockError> {
-        Ok(())
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError> {
+        Ok(vec![None; citations.len()])
     }
 }
 
@@ -3766,4 +5229,919 @@ async fn bound_media_holds_only_its_guard_through_the_call() {
             assert_eq!(memory.used(), 0, "the call's end returns the charge");
         }
     }
+}
+
+/// In-memory journal capturing shared Skald Agent events during hosted
+/// [`AgentExecutor`] runs.
+#[derive(Default)]
+struct CapturingJournal {
+    /// Captured journal events in append order.
+    events: Mutex<Vec<JournalEvent>>,
+}
+
+impl CapturingJournal {
+    /// Return a cloned snapshot of all recorded journal events.
+    ///
+    /// # Panics
+    /// Panics if the mutex is poisoned.
+    fn snapshot(&self) -> Vec<JournalEvent> {
+        self.events.lock().expect("unpoisoned").clone()
+    }
+}
+
+#[async_trait]
+impl Journal for CapturingJournal {
+    /// Append `event` to the in-memory log.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn append(&self, event: JournalEvent) -> Result<(), JournalError> {
+        self.events.lock().expect("unpoisoned").push(event);
+        Ok(())
+    }
+}
+
+/// In-memory [`skald_agent::SessionMemory`] capturing session turns and
+/// compaction checkpoints across hosted [`AgentExecutor`] invocations.
+#[derive(Default)]
+struct CapturingSession {
+    /// Persisted turns keyed by session ID string.
+    sessions: Mutex<BTreeMap<String, Vec<skald_agent::SessionTurn>>>,
+}
+
+impl CapturingSession {
+    /// Return a snapshot of turns recorded for `session_id`.
+    ///
+    /// # Panics
+    /// Panics if the mutex is poisoned.
+    fn turns_for(&self, session_id: &str) -> Vec<skald_agent::SessionTurn> {
+        self.sessions
+            .lock()
+            .expect("unpoisoned")
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl skald_agent::SessionMemory for CapturingSession {
+    /// Return up to `limit` most recent turns persisted for `session_id`.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn recent(
+        &self,
+        session_id: &skald_agent::SessionId,
+        limit: usize,
+    ) -> Result<Vec<skald_agent::SessionTurn>, skald_agent::SessionError> {
+        let guard = self.sessions.lock().expect("unpoisoned");
+        let Some(turns) = guard.get(session_id.as_str()) else {
+            return Ok(Vec::new());
+        };
+        let start = turns.len().saturating_sub(limit);
+        Ok(turns[start..].to_vec())
+    }
+
+    /// Persist `turn` under `session_id`.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn append(
+        &self,
+        session_id: &skald_agent::SessionId,
+        turn: skald_agent::SessionTurn,
+    ) -> Result<(), skald_agent::SessionError> {
+        self.sessions
+            .lock()
+            .expect("unpoisoned")
+            .entry(session_id.as_str().to_owned())
+            .or_default()
+            .push(turn);
+        Ok(())
+    }
+}
+
+/// Scripted [`Provider`] recording every normal and native compaction request
+/// sent through [`AgentExecutor`].
+struct CompactionProvider {
+    /// Provider name reported to the registry.
+    name: ProviderName,
+    /// Queued scripted responses for normal model calls.
+    calls: Mutex<VecDeque<Result<ProviderResponse, ProviderError>>>,
+    /// Queued scripted responses for native compaction calls.
+    compactions: Mutex<VecDeque<Result<Option<NativeCompactionResult>, ProviderError>>>,
+    /// Recorded normal requests in dispatch order.
+    seen_calls: Mutex<Vec<ProviderRequest>>,
+    /// Recorded native compaction requests in dispatch order.
+    seen_compactions: Mutex<Vec<ProviderRequest>>,
+}
+
+impl CompactionProvider {
+    /// Create a scripted provider with queued `calls` and `compactions`.
+    fn new(
+        calls: impl IntoIterator<Item = Result<ProviderResponse, ProviderError>>,
+        compactions: impl IntoIterator<Item = Result<Option<NativeCompactionResult>, ProviderError>>,
+    ) -> Self {
+        Self {
+            name: ProviderName::OpenAi,
+            calls: Mutex::new(calls.into_iter().collect()),
+            compactions: Mutex::new(compactions.into_iter().collect()),
+            seen_calls: Mutex::new(Vec::new()),
+            seen_compactions: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Return all recorded normal model requests.
+    ///
+    /// # Panics
+    /// Panics if the mutex is poisoned.
+    fn seen_calls(&self) -> Vec<ProviderRequest> {
+        self.seen_calls.lock().expect("unpoisoned").clone()
+    }
+
+    /// Return all recorded native compaction requests.
+    ///
+    /// # Panics
+    /// Panics if the mutex is poisoned.
+    fn seen_compactions(&self) -> Vec<ProviderRequest> {
+        self.seen_compactions.lock().expect("unpoisoned").clone()
+    }
+}
+
+#[async_trait]
+impl Provider for CompactionProvider {
+    /// Record `request` and pop the next scripted normal response.
+    ///
+    /// # Errors
+    /// Returns the scripted [`ProviderError`] when queued.
+    async fn send(&self, request: &ProviderRequest) -> Result<ProviderResponse, ProviderError> {
+        self.seen_calls
+            .lock()
+            .expect("unpoisoned")
+            .push(request.clone());
+        self.calls
+            .lock()
+            .expect("unpoisoned")
+            .pop_front()
+            .expect("scripted provider call")
+    }
+
+    /// Refuse streaming; not exercised by compaction fixtures.
+    ///
+    /// # Errors
+    /// Always returns [`ProviderError::bad_request`].
+    async fn stream(&self, _request: &ProviderRequest) -> Result<ProviderStream, ProviderError> {
+        Err(ProviderError::bad_request(
+            "test",
+            "streaming not used in compaction fixture",
+        ))
+    }
+
+    /// Return the configured provider name.
+    fn name(&self) -> ProviderName {
+        self.name.clone()
+    }
+
+    /// Record `request` and pop the next scripted native compaction result.
+    ///
+    /// # Errors
+    /// Returns the scripted [`ProviderError`] when queued.
+    async fn compact(
+        &self,
+        request: &ProviderRequest,
+    ) -> Result<Option<NativeCompactionResult>, ProviderError> {
+        self.seen_compactions
+            .lock()
+            .expect("unpoisoned")
+            .push(request.clone());
+        self.compactions
+            .lock()
+            .expect("unpoisoned")
+            .pop_front()
+            .unwrap_or(Ok(None))
+    }
+}
+
+/// A `fs.read` double returning a large deterministic payload so the hosted
+/// tool loop crosses a small test `max_context_tokens` budget.
+struct LargeRead {
+    /// Payload text returned on every invocation.
+    payload: String,
+}
+
+#[async_trait]
+impl AgentTool for LargeRead {
+    /// Return the built-in `fs.read` tool name.
+    fn name(&self) -> &str {
+        BuiltinTool::FsRead.as_str()
+    }
+
+    /// Return a short tool description.
+    fn description(&self) -> &'static str {
+        "read a workspace file"
+    }
+
+    /// Return a permissive object input schema.
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Return a permissive object output schema.
+    fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    /// Return the configured large payload attributed to `art-run-a`.
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn invoke(&self, _args: Value) -> Result<Value, ToolError> {
+        Ok(json!({
+            "artifact_id": "art-run-a",
+            "text": self.payload,
+        }))
+    }
+}
+
+/// Static toolset serving [`LargeRead`] through the hosted discovery controls.
+struct LargeReadToolset {
+    /// Payload text passed to [`LargeRead`].
+    payload: String,
+}
+
+#[async_trait]
+impl AgentToolset for LargeReadToolset {
+    /// Open a tool session exposing [`LargeRead`].
+    ///
+    /// # Errors
+    /// Never fails.
+    async fn open(
+        &self,
+        _id: &TaskId,
+        _workspace: &BTreeMap<String, CallInput>,
+        _deadline: Instant,
+        _tools: &[BuiltinTool],
+        _sources: &[wyrd_spec::card::agent::McpSelection],
+        _producer: Option<&Producer>,
+    ) -> Result<ToolSession, BlockError> {
+        let registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(LargeRead {
+                payload: self.payload.clone(),
+            }))
+            .expect("one tool registers");
+        Ok(ToolSession::new(
+            registry,
+            ToolLimits {
+                max_result_bytes: 64 * 1024,
+                max_argument_bytes: 4096,
+                max_calls: 16,
+            },
+            Box::new(()),
+        ))
+    }
+}
+
+/// Hosted [`AgentExecutor`] forwards `run_config` unchanged: default settings
+/// run a small request without compaction, while `context_overflow: stop`
+/// rejects an over-budget request as a terminal `SKALD_AGENT_413_CONTEXT_OVERFLOW`
+/// failure without making any model or summary call.
+///
+/// # Panics
+/// Panics when defaults compact unnecessarily, or when `stop` retries or calls
+/// the provider.
+#[tokio::test]
+async fn hosted_agent_executor_applies_run_config_and_fails_on_stop_without_summary() {
+    let route = ExecutionRoute::Native {};
+
+    // 1. Default run_config (300_000 / compact / 90%) runs a small request with no compaction.
+    let provider = Arc::new(CompactionProvider::new(
+        [Ok(openai_text_response(r#"{"passed": true}"#))],
+        [],
+    ));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::clone(&provider) as Arc<dyn Provider>);
+    let journal = Arc::new(CapturingJournal::default());
+    let executor = AgentExecutor::new(
+        Arc::new(registry),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    )
+    .with_journal(Arc::clone(&journal) as Arc<dyn Journal>);
+    let call = AgentCall {
+        agent: InlineableRef::Inline(Box::new(AgentSpec {
+            prompt: InlineableRef::Inline(Box::new(structured_prompt().into_native())),
+            execution_route: route.clone(),
+            tool_names: Vec::new(),
+            tool_sources: Vec::new(),
+            run_config: AgentRunConfigSpec::default(),
+            verified_by: Vec::new(),
+        })),
+        inputs: BTreeMap::new(),
+        workspace: BTreeMap::new(),
+    };
+    let inputs = BTreeMap::from([(
+        "response".to_owned(),
+        CallInput {
+            value: CallValue::Json(json!("ok").into()),
+            sources: BTreeSet::new(),
+        },
+    )]);
+    let output = step(&executor, &call, inputs.clone())
+        .await
+        .expect("default run_config admits small request");
+    assert_eq!(output.output, json!({"passed": true}));
+    assert!(provider.seen_compactions().is_empty());
+    let events = journal.snapshot();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, JournalEvent::ContextAccounted { .. })),
+        "preflight accounting event must be recorded"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, JournalEvent::ContextCompacted { .. })),
+        "small request must not trigger unnecessary compaction"
+    );
+
+    // 2. Overridden tiny budget with `context_overflow: stop` fails explicitly without any call.
+    let stop_provider = Arc::new(CompactionProvider::new([], []));
+    let mut stop_registry = ProviderRegistry::new();
+    stop_registry.register(Arc::clone(&stop_provider) as Arc<dyn Provider>);
+    let stop_executor = AgentExecutor::new(
+        Arc::new(stop_registry),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    );
+    let stop_prompt = openai_chat(
+        "gpt-test",
+        OpenAiChatOptions {
+            messages: vec!["Judge: {{response}}".to_owned()],
+            output: Some(
+                ResponseFormat::json_schema(
+                    "judge_result",
+                    json!({
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["passed"],
+                        "properties": { "passed": { "type": "boolean" } }
+                    }),
+                )
+                .expect("schema"),
+            ),
+            settings: skald_spec::wire::openai_chat::OpenAiChatSettings {
+                max_completion_tokens: Some(16),
+                ..Default::default()
+            },
+            ..OpenAiChatOptions::default()
+        },
+    )
+    .expect("stop prompt");
+    let stop_call = AgentCall {
+        agent: InlineableRef::Inline(Box::new(AgentSpec {
+            prompt: InlineableRef::Inline(Box::new(stop_prompt.into_native())),
+            execution_route: route,
+            tool_names: Vec::new(),
+            tool_sources: Vec::new(),
+            run_config: AgentRunConfigSpec {
+                max_context_tokens: Some(80),
+                context_overflow: Some(ContextOverflow::Stop),
+                compact_at_percent: Some(90),
+                ..AgentRunConfigSpec::default()
+            },
+            verified_by: Vec::new(),
+        })),
+        inputs: BTreeMap::new(),
+        workspace: BTreeMap::new(),
+    };
+    let big_inputs = BTreeMap::from([(
+        "response".to_owned(),
+        CallInput {
+            value: CallValue::Json(json!("word ".repeat(120)).into()),
+            sources: BTreeSet::new(),
+        },
+    )]);
+    let error = step(&stop_executor, &stop_call, big_inputs)
+        .await
+        .expect_err("stop policy must reject over-budget request");
+    assert!(!error.is_retryable(), "context overflow is terminal");
+    match error {
+        BlockError::Terminal { reason } => {
+            assert!(
+                reason.starts_with("SKALD_AGENT_413_CONTEXT_OVERFLOW"),
+                "expected SKALD_AGENT_413_CONTEXT_OVERFLOW, got {reason}"
+            );
+        }
+        other => panic!("expected Terminal, got {other:?}"),
+    }
+    assert!(
+        stop_provider.seen_calls().is_empty(),
+        "stop must make no normal or summary call"
+    );
+    assert!(
+        stop_provider.seen_compactions().is_empty(),
+        "stop must make no native compaction call"
+    );
+}
+
+/// Hosted [`AgentExecutor`] on a native-capable route compacts via
+/// [`Provider::compact`], replays the returned opaque native item,
+/// and records before/after accounting and actual compaction usage in the
+/// shared journal.
+///
+/// # Panics
+/// Panics when native compaction is skipped, opaque state is not replayed, or
+/// journal events omit before/after accounting or compaction usage.
+#[tokio::test]
+async fn hosted_agent_executor_compacts_natively_and_journals_events() {
+    let prompt = openai_responses(
+        "gpt-test",
+        OpenAiResponsesOptions {
+            instructions: Some("Inspect evidence and return final status.".to_owned()),
+            messages: vec!["Inspect {{task}}".to_owned()],
+            settings: skald_spec::wire::openai_responses::OpenAiResponsesSettings {
+                max_output_tokens: Some(64),
+                ..Default::default()
+            },
+            ..OpenAiResponsesOptions::default()
+        },
+    )
+    .expect("responses prompt");
+
+    let first_tool_call = ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
+        id: "resp_1".to_owned(),
+        object: "response".to_owned(),
+        model: "gpt-test".to_owned(),
+        status: "completed".to_owned(),
+        created_at: 0,
+        output: vec![OpenAiResponseItem::FunctionCall {
+            call_id: "call_read_1".to_owned(),
+            name: "wyrd_tool".to_owned(),
+            arguments: json!({"tool": "fs.read", "arguments": {}}).to_string(),
+        }],
+        usage: None,
+        previous_response_id: None,
+    });
+    let native_compaction = NativeCompactionResult {
+        continuation: vec![MessageNum::OpenAiResponses(vec![
+            OpenAiResponseItem::Compaction {
+                id: Some("cmp_hosted_1".to_owned()),
+                encrypted_content: "opaque-hosted-compaction-blob".to_owned(),
+            },
+        ])],
+        usage: Some(TokenUsage {
+            input_tokens: 900,
+            output_tokens: 45,
+            ..Default::default()
+        }),
+    };
+    let final_answer = ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
+        id: "resp_2".to_owned(),
+        object: "response".to_owned(),
+        model: "gpt-test".to_owned(),
+        status: "completed".to_owned(),
+        created_at: 0,
+        output: vec![OpenAiResponseItem::Message {
+            role: "assistant".to_owned(),
+            content: vec![OpenAiResponseContentPart::OutputText {
+                text: "inspected art-run-a".to_owned(),
+            }],
+        }],
+        usage: None,
+        previous_response_id: None,
+    });
+
+    let provider = Arc::new(CompactionProvider::new(
+        [Ok(first_tool_call), Ok(final_answer)],
+        [Ok(Some(native_compaction))],
+    ));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::clone(&provider) as Arc<dyn Provider>);
+    let journal = Arc::new(CapturingJournal::default());
+    let executor = AgentExecutor::new(
+        Arc::new(registry),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    )
+    .with_toolset(Arc::new(LargeReadToolset {
+        payload: "evidence-token ".repeat(350),
+    }))
+    .with_journal(Arc::clone(&journal) as Arc<dyn Journal>);
+
+    let call = AgentCall {
+        agent: InlineableRef::Inline(Box::new(AgentSpec {
+            prompt: InlineableRef::Inline(Box::new(prompt.into_native())),
+            execution_route: ExecutionRoute::Native {},
+            tool_names: vec![BuiltinTool::FsRead.as_str().to_owned()],
+            tool_sources: Vec::new(),
+            run_config: AgentRunConfigSpec {
+                max_context_tokens: Some(3_000),
+                context_overflow: Some(ContextOverflow::Compact),
+                compact_at_percent: Some(50),
+                ..AgentRunConfigSpec::default()
+            },
+            verified_by: Vec::new(),
+        })),
+        inputs: BTreeMap::new(),
+        workspace: BTreeMap::new(),
+    };
+    let inputs = BTreeMap::from([(
+        "task".to_owned(),
+        CallInput {
+            value: CallValue::Json(json!("Run A plot and table").into()),
+            sources: BTreeSet::new(),
+        },
+    )]);
+
+    let output = step(&executor, &call, inputs)
+        .await
+        .expect("hosted native compaction succeeds");
+    assert_eq!(output.output, json!("inspected art-run-a"));
+    assert_eq!(
+        provider.seen_compactions().len(),
+        1,
+        "native compaction must run once"
+    );
+
+    let seen_calls = provider.seen_calls();
+    assert_eq!(
+        seen_calls.len(),
+        2,
+        "two normal model calls (no summary fallback)"
+    );
+    let ProviderRequest::OpenAiResponses(second_req) = &seen_calls[1] else {
+        panic!("expected OpenAiResponses second request");
+    };
+    let has_opaque = matches!(
+        &second_req.input,
+        skald_spec::wire::openai_responses::OpenAiResponsesInput::Items(items)
+            if items.iter().any(|item| matches!(
+                item,
+                OpenAiResponseItem::Compaction { encrypted_content, .. }
+                    if encrypted_content == "opaque-hosted-compaction-blob"
+            ))
+    );
+    assert!(
+        has_opaque,
+        "second normal request must replay opaque native compaction state"
+    );
+
+    let compacted = journal
+        .snapshot()
+        .into_iter()
+        .find_map(|event| match event {
+            JournalEvent::ContextCompacted {
+                method,
+                before,
+                after,
+                compaction_usage,
+                ..
+            } => Some((method, before, after, compaction_usage)),
+            _ => None,
+        })
+        .expect("ContextCompacted event recorded");
+    assert_eq!(compacted.0, CompactionMethod::Native);
+    assert!(compacted.2.total_tokens() < compacted.1.total_tokens());
+    let usage = compacted.3.expect("compaction usage recorded");
+    assert_eq!(usage.input_tokens + usage.output_tokens, 945);
+}
+
+/// Hosted [`AgentExecutor`] on a route without native compaction falls back
+/// to bounded same-model summarization with tools disabled, recounts the
+/// replacement, and continues to completion.
+///
+/// # Panics
+/// Panics when summary fallback does not disable tools or fails to record
+/// `CompactionMethod::Summary`.
+#[tokio::test]
+async fn hosted_agent_executor_falls_back_to_summary_compaction_with_tools_disabled() {
+    let prompt = openai_chat(
+        "gpt-test",
+        OpenAiChatOptions {
+            messages: vec!["Inspect {{task}}".to_owned()],
+            settings: skald_spec::wire::openai_chat::OpenAiChatSettings {
+                max_completion_tokens: Some(64),
+                ..Default::default()
+            },
+            ..OpenAiChatOptions::default()
+        },
+    )
+    .expect("chat prompt");
+
+    let first_tool_call = ProviderResponse::OpenAiChatCompletion(OpenAiChatResponse {
+        id: "resp_1".to_owned(),
+        object: "chat.completion".to_owned(),
+        created: 0,
+        model: "gpt-test".to_owned(),
+        choices: vec![OpenAiChatChoice {
+            index: 0,
+            message: OpenAiChatMessage {
+                role: "assistant".to_owned(),
+                content: None,
+                tool_calls: Some(vec![OpenAiToolCall {
+                    id: "call_read_1".to_owned(),
+                    kind: "function".to_owned(),
+                    function: OpenAiToolFunctionCall {
+                        name: "wyrd_tool".to_owned(),
+                        arguments: json!({"tool": "fs.read", "arguments": {}}).to_string(),
+                    },
+                }]),
+                ..Default::default()
+            },
+            finish_reason: Some("tool_calls".to_owned()),
+            logprobs: None,
+        }],
+        usage: None,
+        system_fingerprint: None,
+        service_tier: None,
+    });
+    let summary_response = ProviderResponse::OpenAiChatCompletion(OpenAiChatResponse {
+        id: "resp_summary".to_owned(),
+        object: "chat.completion".to_owned(),
+        created: 0,
+        model: "gpt-test".to_owned(),
+        choices: vec![OpenAiChatChoice {
+            index: 0,
+            message: OpenAiChatMessage {
+                role: "assistant".to_owned(),
+                content: Some(OpenAiMessageContent::Text(
+                    "Findings: inspected art-run-a. Completed: fs.read. Next: finalize.".to_owned(),
+                )),
+                ..Default::default()
+            },
+            finish_reason: Some("stop".to_owned()),
+            logprobs: None,
+        }],
+        usage: Some(OpenAiUsage {
+            prompt_tokens: 720,
+            completion_tokens: 28,
+            total_tokens: 748,
+            ..Default::default()
+        }),
+        system_fingerprint: None,
+        service_tier: None,
+    });
+    let final_answer = openai_text_response("summary-continued art-run-a");
+
+    let provider = Arc::new(CompactionProvider::new(
+        [Ok(first_tool_call), Ok(summary_response), Ok(final_answer)],
+        [Ok(None)],
+    ));
+    let mut registry = ProviderRegistry::new();
+    registry.register(Arc::clone(&provider) as Arc<dyn Provider>);
+    let journal = Arc::new(CapturingJournal::default());
+    let executor = AgentExecutor::new(
+        Arc::new(registry),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    )
+    .with_toolset(Arc::new(LargeReadToolset {
+        payload: "evidence-token ".repeat(350),
+    }))
+    .with_journal(Arc::clone(&journal) as Arc<dyn Journal>);
+
+    let call = AgentCall {
+        agent: InlineableRef::Inline(Box::new(AgentSpec {
+            prompt: InlineableRef::Inline(Box::new(prompt.into_native())),
+            execution_route: ExecutionRoute::Native {},
+            tool_names: vec![BuiltinTool::FsRead.as_str().to_owned()],
+            tool_sources: Vec::new(),
+            run_config: AgentRunConfigSpec {
+                max_context_tokens: Some(3_000),
+                context_overflow: Some(ContextOverflow::Compact),
+                compact_at_percent: Some(50),
+                ..AgentRunConfigSpec::default()
+            },
+            verified_by: Vec::new(),
+        })),
+        inputs: BTreeMap::new(),
+        workspace: BTreeMap::new(),
+    };
+    let inputs = BTreeMap::from([(
+        "task".to_owned(),
+        CallInput {
+            value: CallValue::Json(json!("Run A evidence").into()),
+            sources: BTreeSet::new(),
+        },
+    )]);
+
+    let output = step(&executor, &call, inputs)
+        .await
+        .expect("hosted summary fallback succeeds");
+    assert_eq!(output.output, json!("summary-continued art-run-a"));
+
+    let seen_calls = provider.seen_calls();
+    assert_eq!(
+        seen_calls.len(),
+        3,
+        "initial call + summary call + continued call"
+    );
+    let ProviderRequest::OpenAiChatCompletion(summary_req) = &seen_calls[1] else {
+        panic!("expected OpenAiChatCompletion summary request");
+    };
+    assert!(
+        summary_req.tools.as_ref().is_none_or(Vec::is_empty),
+        "tools must be disabled during summary compaction call"
+    );
+
+    let compacted = journal
+        .snapshot()
+        .into_iter()
+        .find_map(|event| match event {
+            JournalEvent::ContextCompacted {
+                method,
+                before,
+                after,
+                compaction_usage,
+                ..
+            } => Some((method, before, after, compaction_usage)),
+            _ => None,
+        })
+        .expect("ContextCompacted event recorded");
+    assert_eq!(compacted.0, CompactionMethod::Summary);
+    assert!(compacted.2.total_tokens() < compacted.1.total_tokens());
+    let usage = compacted.3.expect("compaction usage recorded");
+    assert_eq!(usage.input_tokens + usage.output_tokens, 748);
+}
+
+/// Hosted [`AgentExecutor`] with session persistence records native compaction
+/// checkpoints under the block's deterministic [`skald_agent::SessionId`] and
+/// replays the persisted continuation on a subsequent recovered invocation
+/// without replaying completed tool calls.
+///
+/// # Panics
+/// Panics when the first run fails to persist a compaction checkpoint or when
+/// the recovered run fails to replay the opaque compaction item.
+#[tokio::test]
+async fn hosted_agent_executor_persists_and_recovers_session_checkpoint() {
+    let prompt = openai_responses(
+        "gpt-test",
+        OpenAiResponsesOptions {
+            instructions: Some("Inspect evidence and return final status.".to_owned()),
+            messages: vec!["Inspect {{task}}".to_owned()],
+            settings: skald_spec::wire::openai_responses::OpenAiResponsesSettings {
+                max_output_tokens: Some(64),
+                ..Default::default()
+            },
+            ..OpenAiResponsesOptions::default()
+        },
+    )
+    .expect("responses prompt");
+
+    let session = Arc::new(CapturingSession::default());
+    let first_tool_call = ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
+        id: "resp_1".to_owned(),
+        object: "response".to_owned(),
+        model: "gpt-test".to_owned(),
+        status: "completed".to_owned(),
+        created_at: 0,
+        output: vec![OpenAiResponseItem::FunctionCall {
+            call_id: "call_read_1".to_owned(),
+            name: "wyrd_tool".to_owned(),
+            arguments: json!({"tool": "fs.read", "arguments": {}}).to_string(),
+        }],
+        usage: None,
+        previous_response_id: None,
+    });
+    let native_compaction = NativeCompactionResult {
+        continuation: vec![MessageNum::OpenAiResponses(vec![
+            OpenAiResponseItem::Compaction {
+                id: Some("cmp_persisted_1".to_owned()),
+                encrypted_content: "opaque-persisted-continuation".to_owned(),
+            },
+        ])],
+        usage: Some(TokenUsage {
+            input_tokens: 900,
+            output_tokens: 45,
+            ..Default::default()
+        }),
+    };
+    let phase1_answer = ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
+        id: "resp_2".to_owned(),
+        object: "response".to_owned(),
+        model: "gpt-test".to_owned(),
+        status: "completed".to_owned(),
+        created_at: 0,
+        output: vec![OpenAiResponseItem::Message {
+            role: "assistant".to_owned(),
+            content: vec![OpenAiResponseContentPart::OutputText {
+                text: "phase1-done".to_owned(),
+            }],
+        }],
+        usage: None,
+        previous_response_id: None,
+    });
+
+    let provider1 = Arc::new(CompactionProvider::new(
+        [Ok(first_tool_call), Ok(phase1_answer)],
+        [Ok(Some(native_compaction))],
+    ));
+    let mut registry1 = ProviderRegistry::new();
+    registry1.register(Arc::clone(&provider1) as Arc<dyn Provider>);
+    let executor1 = AgentExecutor::new(
+        Arc::new(registry1),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    )
+    .with_toolset(Arc::new(LargeReadToolset {
+        payload: "evidence-token ".repeat(1_200),
+    }))
+    .with_session(
+        Arc::clone(&session) as Arc<dyn skald_agent::SessionMemory>,
+        "exec-42",
+    );
+
+    let call = AgentCall {
+        agent: InlineableRef::Inline(Box::new(AgentSpec {
+            prompt: InlineableRef::Inline(Box::new(prompt.into_native())),
+            execution_route: ExecutionRoute::Native {},
+            tool_names: vec![BuiltinTool::FsRead.as_str().to_owned()],
+            tool_sources: Vec::new(),
+            run_config: AgentRunConfigSpec {
+                max_context_tokens: Some(2_200),
+                context_overflow: Some(ContextOverflow::Compact),
+                compact_at_percent: Some(85),
+                ..AgentRunConfigSpec::default()
+            },
+            verified_by: Vec::new(),
+        })),
+        inputs: BTreeMap::new(),
+        workspace: BTreeMap::new(),
+    };
+    let inputs = BTreeMap::from([(
+        "task".to_owned(),
+        CallInput {
+            value: CallValue::Json(json!("Run A plot and table").into()),
+            sources: BTreeSet::new(),
+        },
+    )]);
+
+    let out1 = step(&executor1, &call, inputs.clone())
+        .await
+        .expect("phase 1 succeeds and persists checkpoint");
+    assert_eq!(out1.output, json!("phase1-done"));
+    let persisted = session.turns_for("exec-42:step:summarize:-:-");
+    assert!(
+        persisted.iter().any(|turn| turn.compaction.is_some()),
+        "AgentExecutor must persist compaction checkpoint under block session id"
+    );
+
+    // Phase 2: fresh executor sharing the same session store and scope resumes
+    // from the persisted compaction checkpoint.
+    let phase2_answer = ProviderResponse::OpenAiResponses(OpenAiResponsesResponse {
+        id: "resp_3".to_owned(),
+        object: "response".to_owned(),
+        model: "gpt-test".to_owned(),
+        status: "completed".to_owned(),
+        created_at: 0,
+        output: vec![OpenAiResponseItem::Message {
+            role: "assistant".to_owned(),
+            content: vec![OpenAiResponseContentPart::OutputText {
+                text: "phase2-recovered".to_owned(),
+            }],
+        }],
+        usage: None,
+        previous_response_id: None,
+    });
+    let provider2 = Arc::new(CompactionProvider::new([Ok(phase2_answer)], []));
+    let mut registry2 = ProviderRegistry::new();
+    registry2.register(Arc::clone(&provider2) as Arc<dyn Provider>);
+    let executor2 = AgentExecutor::new(
+        Arc::new(registry2),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    )
+    .with_toolset(Arc::new(LargeReadToolset {
+        payload: "unused".to_owned(),
+    }))
+    .with_session(
+        Arc::clone(&session) as Arc<dyn skald_agent::SessionMemory>,
+        "exec-42",
+    );
+
+    let out2 = step(&executor2, &call, inputs)
+        .await
+        .expect("phase 2 recovers from persisted session checkpoint");
+    assert_eq!(out2.output, json!("phase2-recovered"));
+    let seen2 = provider2.seen_calls();
+    assert_eq!(seen2.len(), 1);
+    let ProviderRequest::OpenAiResponses(req2) = &seen2[0] else {
+        panic!("expected OpenAiResponses request on recovery");
+    };
+    let replayed = matches!(
+        &req2.input,
+        skald_spec::wire::openai_responses::OpenAiResponsesInput::Items(items)
+            if items.iter().any(|item| matches!(
+                item,
+                OpenAiResponseItem::Compaction { encrypted_content, .. }
+                    if encrypted_content == "opaque-persisted-continuation"
+            ))
+    );
+    assert!(
+        replayed,
+        "recovered AgentExecutor invocation must replay persisted compaction checkpoint"
+    );
 }

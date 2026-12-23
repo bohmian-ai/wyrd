@@ -11,8 +11,8 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use wyrd_spec::error::WyrdError;
 
-use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
+use wyrd_server_http::error::WyrdErrorResponse;
 
 use axum::Router;
 use axum::routing::get;
@@ -679,7 +679,7 @@ mod tests {
     /// checks, or staying unready logs anything.
     #[test]
     fn readiness_transitions_are_logged() {
-        let logs = wyrd_testing::logs::LogCapture::install();
+        let logs = wyrd_dev_fixtures::logs::LogCapture::install();
 
         log_transition(&ReadinessSnapshot::initial(), &ReadinessSnapshot::initial());
         assert_eq!(logs.text(), "");
@@ -770,14 +770,16 @@ mod pg_tests {
         let app_pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new());
         let wyrd = wyrd_sql::WyrdPostgres::from_pools(app_pool.clone(), None);
         let vala = vala_sql::ValaPostgres::from_pool(app_pool);
-        let postgres = Arc::new(crate::postgres::ServerPostgres::from_parts(wyrd, vala));
+        let postgres = Arc::new(wyrd_server_foundation::ServerPostgres::from_parts(
+            wyrd, vala,
+        ));
         let root = tempfile::tempdir().expect("temp dir");
         let signer = LocalSigner::new(root.path().to_path_buf()).expect("local signer");
         let storage = Arc::new(StorageHandle::new(signer));
         let state = crate::test_support::test_app_state(
             postgres,
             storage,
-            crate::test_support::test_catalog().await,
+            crate::test_support::test_catalog(),
         );
 
         let shutdown = CancellationToken::new();
@@ -802,12 +804,12 @@ mod pg_tests {
     /// fault role-local.
     #[tokio::test]
     async fn scribe_only_wal_fault_is_unready_with_verification_composed() {
-        use crate::verification::health::RuntimeCapability;
+        use wyrd_server_verification::health::RuntimeCapability;
 
         let state = crate::test_support::test_app_state(
             crate::test_support::test_server_postgres(),
             crate::test_support::test_storage(),
-            crate::test_support::test_catalog().await,
+            crate::test_support::test_catalog(),
         );
         state
             .verification

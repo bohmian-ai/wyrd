@@ -1786,6 +1786,130 @@ async fn q23_late_gather_lifts_like_with_raw_positions_and_duplicate_winners()
     Ok(())
 }
 
+/// Finds the underlying `(FileScanConfig, VortexSource)` inside a DataFusion plan.
+fn find_q23_vortex_scan(plan: &Arc<dyn ExecutionPlan>) -> Option<(FileScanConfig, VortexSource)> {
+    if let Some(dse) = (plan.as_ref() as &dyn std::any::Any).downcast_ref::<DataSourceExec>()
+        && let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>()
+        && let Some(vs) = fsc.file_source().downcast_ref::<VortexSource>()
+    {
+        return Some((fsc.clone(), vs.clone()));
+    }
+    for child in plan.children() {
+        if let Some(found) = find_q23_vortex_scan(child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Proves the specialized Q23 late-materialization branch settles the standard
+/// DataFusion `output_rows` counter exactly once for a predicated single-sort
+/// deferred-payload query with a nonzero `OFFSET`, including when optional
+/// diagnostics are disabled, and reports zero for empty results.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or standard `output_rows` disagrees with the
+/// independently collected batch row count.
+#[tokio::test]
+async fn q23_late_mat_settles_standard_output_rows_with_offset_and_diagnostics_off()
+-> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values((1..=256_i64).rev())),
+            Arc::new(StringArray::from_iter_values(
+                (1..=256_i64).map(|i| format!("payload-row-{i}")),
+            )),
+        ],
+    )?;
+    let files = [batch.clone(), batch];
+    let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
+
+    let build_q23_exec = |where_clause: &str| {
+        let ctx = ctx.clone();
+        let sql = format!("SELECT * FROM t WHERE {where_clause}");
+        async move {
+            let scan_plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            let (fsc, vs) = find_q23_vortex_scan(&scan_plan)
+                .ok_or("predicated scan must contain VortexSource")?;
+            let scan_schema = fsc.projected_schema()?;
+            let sort_exprs = LexOrdering::new(vec![PhysicalSortExpr::new(
+                Arc::new(Column::new("event_time", 0)),
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            )])
+            .ok_or("sort ordering")?;
+            let exec = Arc::new(
+                VortexTopKScanExec::try_new(sort_exprs, 1, 2, fsc, vs, scan_schema, None)
+                    .ok_or("Q23 VortexTopKScanExec must construct")?,
+            );
+            Ok::<_, Box<dyn std::error::Error>>(exec)
+        }
+    };
+
+    // Nonzero OFFSET (skip=1, fetch=2) with nonempty winners selecting the
+    // specialized single-sort deferred-payload Q23 branch (`resolve_q23_payload_plan`).
+    let exec = build_q23_exec("event_time > 10").await?;
+    assert!(
+        exec.spec.direct_emit_map.is_none(),
+        "Q23 query must use deferred payload late materialization"
+    );
+    assert!(
+        super::resolve_q23_payload_plan(&exec.spec).is_some(),
+        "Q23 offset query must select the specialized single-sort deferred-payload Q23 branch"
+    );
+    let plan: Arc<dyn ExecutionPlan> = Arc::clone(&exec) as Arc<dyn ExecutionPlan>;
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    let actual_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(actual_rows, 2, "expected 2 winners after OFFSET 1 LIMIT 2");
+    let metrics = exec.metrics_set().clone_inner();
+    let reported_output_rows = metrics
+        .output_rows()
+        .expect("VortexTopKScanExec must always settle standard output_rows");
+    assert_eq!(
+        reported_output_rows, actual_rows,
+        "Q23 late-mat must report exact output_rows matching collected batches"
+    );
+    // Confirm the exact `MetricValue::OutputRows` entry Oracle's
+    // `fold_scan_metrics` folds into `OracleQueryScanStats::physical_rows_scanned`.
+    let folded_output_rows: usize = metrics
+        .iter()
+        .filter_map(|m| match m.value() {
+            datafusion::physical_plan::metrics::MetricValue::OutputRows(count) => {
+                Some(count.value())
+            }
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        folded_output_rows, actual_rows,
+        "Oracle fold_scan_metrics OutputRows observation must match collected winners"
+    );
+
+    // Zero-result control on the same specialized Q23 branch reports 0 output_rows.
+    let empty_exec = build_q23_exec("event_time < 0").await?;
+    assert!(super::resolve_q23_payload_plan(&empty_exec.spec).is_some());
+    let empty_plan: Arc<dyn ExecutionPlan> = Arc::clone(&empty_exec) as Arc<dyn ExecutionPlan>;
+    let empty_batches = collect(empty_plan, ctx.task_ctx()).await?;
+    let empty_rows: usize = empty_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(empty_rows, 0);
+    assert_eq!(
+        empty_exec.metrics_set().clone_inner().output_rows(),
+        Some(0)
+    );
+    Ok(())
+}
+
 /// `(primary value, secondary key, (file, row))` of one reference row.
 type RefRow<'a> = (Option<&'a [u8]>, i64, (u32, u64));
 

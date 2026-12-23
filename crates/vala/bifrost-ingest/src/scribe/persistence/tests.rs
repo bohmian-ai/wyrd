@@ -1,5 +1,3 @@
-//! Unit tests for Scribe persistence runtime, workers, and visibility guards.
-
 /// The claim-merge lane takes the CPUs the persistence lane leaves free.
 ///
 /// # Panics
@@ -27,12 +25,10 @@ fn merge_lane_threads_leave_the_persistence_lane_its_cpus() {
 }
 
 use super::*;
-use crate::scribe::file_list_writer;
-use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 #[cfg(feature = "test-support")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::task::{Context, Poll};
 
 #[cfg(feature = "test-support")]
@@ -54,6 +50,7 @@ fn test_runtime() -> PersistenceRuntime {
         recovery_operator: None,
         recovery_memory: None,
         worker: None,
+        require_usage_emitter: false,
     }
 }
 
@@ -328,6 +325,8 @@ impl IdlePersistenceFixture {
                 geometry: crate::scribe::geometry::ScribeGeometry::default(),
                 hot_sources: Arc::clone(&hot_sources),
                 catalog: None,
+                usage_emitter: Arc::new(std::sync::RwLock::new(None)),
+                ingress_observer: Arc::new(std::sync::OnceLock::new()),
                 variant_layouts: Arc::default(),
                 faults: PersistenceFaults::default(),
             },
@@ -396,6 +395,8 @@ impl IdlePersistenceFixture {
             opened_at: std::time::Instant::now(),
             closed_at: std::time::Instant::now(),
             shard_id: 0,
+            usage: None,
+            oldest_usage_at_micros: None,
         })
     }
 
@@ -415,6 +416,7 @@ impl IdlePersistenceFixture {
                 false,
             ),
             arrow::datatypes::Field::new("value", arrow::datatypes::DataType::Int64, false),
+            crate::tables::fields::ts_us_utc(wyrd_spec::vala::WYRD_INGESTED_AT, false),
         ]))
     }
 
@@ -483,6 +485,12 @@ impl IdlePersistenceFixture {
                         .with_timezone("+00:00"),
                     ),
                     Arc::new(arrow::array::Int64Array::from(vec![1_i64])),
+                    Arc::new(
+                        arrow::array::TimestampMicrosecondArray::from(vec![
+                            1_767_225_600_000_000_i64,
+                        ])
+                        .with_timezone("+00:00"),
+                    ),
                 ],
             )
             .expect("valid persistence fixture batch"),
@@ -811,7 +819,7 @@ impl PublicationRecoveryFixture {
             ),
         }];
         staging
-            .persist_publication(generation, self.actor, &rows)
+            .persist_publication(generation, self.actor, &rows, None)
             .await
             .expect("publication manifest");
         rows
@@ -824,7 +832,7 @@ impl PublicationRecoveryFixture {
     /// Panics when the publication does not commit.
     async fn commit(&self, rows: &[file_list_writer::FileListArtifactInsert]) {
         assert!(matches!(
-            self.reconciler.publish(rows).await,
+            self.reconciler.publish(rows, None).await,
             ScribePublicationOutcome::Committed(_)
         ));
     }

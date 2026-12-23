@@ -6,25 +6,31 @@ record after it is complete. The normative workflow is
 
 ```text
 changes/
-|-- active/
-|   `-- <slug>/
-|       |-- spec.md
-|       |-- tasks/
-|       `-- review/
-|           `-- <review-name>/
-|               |-- verdict.md
-|               `-- TASK-001-R1-<name>.md
-`-- completed/
-    `-- <year>/
-        `-- <slug>.md
+|-- initiatives/<slug>/       shared direction for multi-change work
+|   |-- design.md
+|   `-- roadmap.md
+|-- active/<slug>/            one selected change
+|   |-- design/notes.md
+|   |-- spec.md
+|   |-- tasks/
+|   `-- review.md
+|-- inactive/<slug>/          paused or retired packets
+`-- completed/<year>/<slug>.md
 ```
 
-`$wyrd-spec` creates and revises the active specification. `$wyrd-plan` creates
-small outcome-complete implementation tasks. Implementors append focused
-acceptance evidence. `$wyrd-task-review` writes its verdict and, when needed, a
-self-contained remediation task under the named review directory for a fresh
-`$wyrd-implement` agent. Final `$wyrd-change-review` keeps the complete packet
-available while it performs read-only integrated acceptance review.
+Use `$wyrd-design` to [classify scope](spec-driven-development.md#change-artifact-lifecycle).
+A single change needs no initiative. Link shared decisions and defer future
+features. A roadmap does not authorize implementation. A paused packet does
+not establish completion.
+
+`$wyrd-spec` records one change for human approval. `$wyrd-plan` defines
+small independently testable tasks. `$wyrd-implement` adds evidence to each
+task's acceptance entries. `$wyrd-task-review` updates the current verdict
+and any required corrections in place. Follow the [delivery sequence](spec-driven-development.md#delivery-sequence)
+for independent review, the two-repair limit and authorized Git operations.
+`$wyrd-change-review` checks the immutable integration, combining review for
+a single task where eligible. Existing approved packets retain their explicit
+requirements and can use their existing review locations.
 
 A final `PASS` verdict automatically invokes `$wyrd-complete`. Completion writes
 the compact record, verifies that lasting behavior is already represented by

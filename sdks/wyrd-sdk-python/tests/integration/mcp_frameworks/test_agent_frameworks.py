@@ -66,14 +66,20 @@ PROVIDER_TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 GUIDE_ARGUMENTS = {"topic": "overview"}
 """The ``wyrd.guide`` call every journey makes."""
 
-HIDDEN_WRITE = "verification.execute"
-"""A write tool the reader is not shown and calls anyway."""
+HIDDEN_WRITE = "wyrd.write"
+"""The write facade the reader is not shown and calls anyway."""
 
 HIDDEN_WRITE_ARGUMENTS = {
-    "card_uid": "01890a5d-ac96-774b-bcce-b302099a8057",
-    "verifier_card_uid": "01890a5d-ac96-774b-bcce-b302099a8058",
-    "inputs": {"answer": {"kind": "json", "value": "yes"}},
+    "operation": "verification.execute",
+    "arguments": {
+        "card_uid": "01890a5d-ac96-774b-bcce-b302099a8057",
+        "verifier_card_uid": "01890a5d-ac96-774b-bcce-b302099a8058",
+        "inputs": {"answer": {"kind": "json", "value": "yes"}},
+    },
 }
+
+UNAVAILABLE = "verification.execute is not available to this caller"
+"""The facade's refusal of a write outside the reader's catalog."""
 """Well-formed ``verification.execute`` arguments, so only authorization can refuse them."""
 
 
@@ -299,7 +305,7 @@ def test_openai_agents_reader_sees_and_reaches_no_write_tool(
 
     async def journey() -> list[FunctionTool]:
         async with openai_server(mcp_url, viewer_headers) as server:
-            with pytest.raises(MCPError, match="WYRD_PERMISSION_403_DENIED_RBAC"):
+            with pytest.raises(MCPError, match=UNAVAILABLE):
                 await server.call_tool(HIDDEN_WRITE, HIDDEN_WRITE_ARGUMENTS)
             # The refusal leaves the connection usable.
             return await openai_tools(server)
@@ -326,7 +332,7 @@ def test_pydantic_ai_reader_sees_and_reaches_no_write_tool(
             return await toolset.direct_call_tool(HIDDEN_WRITE, HIDDEN_WRITE_ARGUMENTS)
 
     # Pydantic AI hands a refused call back to the model as a retryable tool error.
-    with pytest.raises(ModelRetry, match="WYRD_PERMISSION_403_DENIED_RBAC"):
+    with pytest.raises(ModelRetry, match=UNAVAILABLE):
         asyncio.run(call_hidden())
 
 
@@ -361,7 +367,7 @@ def test_google_adk_reader_sees_and_reaches_no_write_tool(
     assert sorted(d.name for d in declared) == sorted(provider_name(tool.name) for tool in catalog)
 
     # A descriptor obtained by the administrator lets the reader's agent name
-    # the hidden tool; calling it still runs as the reader.
+    # the hidden write facade; calling it still runs as the reader.
     (hidden,) = [tool for tool in advertised(mcp_url, admin_headers) if tool.name == HIDDEN_WRITE]
     (guide,) = [tool for tool in catalog if tool.name == "wyrd.guide"]
     sessions = MCPSessionManager(
@@ -385,6 +391,6 @@ def test_google_adk_reader_sees_and_reaches_no_write_tool(
     # sessions keep serving the reader.
     refused, read = responses
     assert refused.response is not None
-    assert "WYRD_PERMISSION_403_DENIED_RBAC" in refused.response["error"]
+    assert UNAVAILABLE in refused.response["error"]
     assert read.response is not None
     assert json.loads(read.response["content"][0]["text"])["topic"] == "overview"

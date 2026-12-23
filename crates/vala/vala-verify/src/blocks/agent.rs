@@ -3,7 +3,7 @@
 //! [`AgentExecutor`] resolves each call's exact Agent and Prompt, binds the
 //! call's explicit inputs to the Prompt placeholders, applies the per-call
 //! execution route, attaches only the declared built-in tools, and runs
-//! [`Agent::run_prompt`]. A step Agent returns data shaped by its Prompt's
+//! [`Agent::run_prompt_with_session`]. A step Agent returns data shaped by its Prompt's
 //! response schema; a check Agent gets the same declared tools and
 //! workspace and returns the closed [`Verdict`]. Nothing is cached between calls, so one executor runs
 //! any number of distinct Agents, and no call can see another's media,
@@ -17,27 +17,28 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use skald_agent::{
-    Agent, AgentError, WyrdGatewayCaller, agent_error_retryable,
-    run_config_from_agent_run_config_spec,
+    Agent, AgentError, Journal, ReviewOutputFn, SessionId, SessionMemory, WyrdGatewayCaller,
+    agent_error_retryable, run_config_from_agent_run_config_spec,
 };
 use skald_prompt::Prompt;
 use skald_providers::ProviderError;
 use skald_runtime::{ProviderRegistry, SkaldRuntimeError};
-use skald_spec::{MediaRef, PreparedSchemas, ResponseType};
+use skald_spec::{MediaRef, PreparedSchemas, ProviderResponse, ResponseType, SharedSchema};
 use wyrd_spec::card::agent::{AgentSpec, BuiltinTool, ExecutionRoute};
+use wyrd_spec::card::verifier::pull_request::PULL_REQUEST_SOURCE;
 use wyrd_spec::card::verifier::{Action, AgentCall, Check, InputSlot};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::reference::{CardRef, InlineableRef};
 use wyrd_spec::verification::TaskId;
 use wyrd_spec::verification::execution::{
-    CallProvenance, Citation, InputDeclaration, Producer, Verdict,
+    CallProvenance, Citation, InputDeclaration, Locator, Producer, VERDICT_FORMAT, Verdict,
 };
 
-use super::tools::{AgentToolset, ToolSession};
+use super::tools::{AgentToolset, EvidenceReferences, ToolSession};
 use super::{
     ActionExecutor, ActionOutput, BlockCall, BlockError, CallInput, CallValue, CheckExecutor,
-    CheckOutput, EngineError, Position, verdict_from,
+    CheckOutput, EngineError, Position, VerdictTransformer, verdict_from,
 };
 
 /// Histogram of one Agent call's phases, seconds, labelled `phase`:
@@ -114,15 +115,19 @@ pub trait EvidenceReader: Send + Sync {
         evidence: &InputDeclaration,
     ) -> Result<(MediaRef, Box<dyn Any + Send + Sync>), BlockError>;
 
-    /// Check that each of `citations`, whose slots the engine has already
-    /// found reachable, names a location in that slot's pinned original
-    /// evidence.
+    /// Classify each of `citations`, whose slots the engine has already
+    /// found reachable, against its slot's pinned original evidence: the
+    /// rejection reason of each, in order, `None` for one that names a
+    /// pinned slot and, when it has a locator, a location in it, and, when
+    /// it has a quote, text occurring exactly once there
+    /// ([`Citation::quote_rejection`]). A whole-source citation without a
+    /// quote is never located.
     ///
     /// # Errors
-    /// Returns [`BlockError::Terminal`] naming the first citation of a slot
-    /// that is not pinned, cannot ever be read, or has no such location, and
-    /// [`BlockError::Retryable`] when evidence cannot be read now.
-    async fn validate(&self, citations: &[&Citation]) -> Result<(), BlockError>;
+    /// Returns [`BlockError::Retryable`] or [`BlockError::Busy`] when cited
+    /// evidence cannot be read now; a known-invalid citation is a rejection
+    /// reason, never an error.
+    async fn validate(&self, citations: &[&Citation]) -> Result<Vec<Option<String>>, BlockError>;
 
     /// The inventory paths of exact Artifact `card` that `path` selects:
     /// that file, every file beneath that directory on `/` boundaries, or
@@ -169,6 +174,17 @@ pub trait EvidenceReader: Send + Sync {
     ) -> Result<(), EngineError> {
         Ok(())
     }
+
+    /// The exact sources this execution's tools read beyond its pinned
+    /// evidence, each under the slot their issued references name.
+    ///
+    /// [`VerificationEngine::run`](super::VerificationEngine::run) adds them
+    /// to the outcome's evidence once every block has settled, so a
+    /// recorded citation of one keeps naming the exact original. The
+    /// default reads none.
+    fn consumed(&self) -> BTreeMap<SlotName, InputDeclaration> {
+        BTreeMap::new()
+    }
 }
 
 /// Runs Agent step actions and Agent requirement checks.
@@ -194,6 +210,12 @@ pub struct AgentExecutor {
     /// Response and Verdict schema preparation, shared with the host's other
     /// executions when it lends one.
     schemas: Arc<PreparedSchemas>,
+    /// Optional run journal recording shared Skald Agent events, including
+    /// context accounting and compaction events.
+    journal: Option<Arc<dyn Journal>>,
+    /// Optional session store and execution scope prefix for persisting turns
+    /// and compaction checkpoints across attempts of the same logical block.
+    session: Option<(Arc<dyn SessionMemory>, String)>,
 }
 
 impl AgentExecutor {
@@ -214,7 +236,30 @@ impl AgentExecutor {
             toolset: None,
             routes: BTreeMap::new(),
             schemas: Arc::default(),
+            journal: None,
+            session: None,
         }
+    }
+
+    /// Record shared Skald Agent loop events, including context accounting
+    /// and compaction events, through `journal`.
+    #[must_use]
+    pub fn with_journal(mut self, journal: Arc<dyn Journal>) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    /// Persist Agent turns and compaction checkpoints in `session`, deriving
+    /// a deterministic [`SessionId`] per logical step or check under `scope`
+    /// so a recovered attempt resumes the same compacted continuation.
+    #[must_use]
+    pub fn with_session(
+        mut self,
+        session: Arc<dyn SessionMemory>,
+        scope: impl Into<String>,
+    ) -> Self {
+        self.session = Some((session, scope.into()));
+        self
     }
 
     /// Reuse `schemas` to prepare each call's narrowed response schema and
@@ -315,6 +360,11 @@ impl AgentExecutor {
     /// Non-empty `slots` narrow the copy's Verdict citation slots, so the
     /// provider and the Agent's validation admit only the reachable ones;
     /// the prepared schemas reuse an earlier narrowing to the same slots.
+    /// With `by_reference` the copy instead cites tool-read evidence by
+    /// reference and the original sources of `inputs`, the check's own
+    /// prompt, directly ([`Verdict::cite_by_reference`]), and the declared
+    /// Verdict schema the resolved answer decodes against is returned
+    /// beside it.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] for a placeholder mismatch, evidence
@@ -326,6 +376,7 @@ impl AgentExecutor {
         prompt: Prompt,
         inputs: &BTreeMap<String, CallInput>,
         slots: &BTreeSet<SlotName>,
+        by_reference: bool,
     ) -> Result<Bound, BlockError> {
         let mut bound = prompt.into_native();
         let placeholders: BTreeSet<&str> = bound
@@ -371,7 +422,23 @@ impl AgentExecutor {
                 }
             }
         }
-        if !slots.is_empty() {
+        let mut verdict_schema = None;
+        if by_reference {
+            verdict_schema = ResponseType::schema(&bound.request).map(|(_, schema)| schema.clone());
+            let prompted: BTreeSet<SlotName> = inputs
+                .values()
+                .flat_map(|input| input.sources.iter().cloned())
+                .collect();
+            let names: Vec<&str> = prompted.iter().map(SlotName::as_str).collect();
+            let edit = format!("verdict-references:{}", names.join(","));
+            bound
+                .edit_response_schema_mut(&self.schemas, &edit, |schema| {
+                    Verdict::cite_by_reference(schema, &prompted);
+                })
+                .map_err(|error| BlockError::Terminal {
+                    reason: format!("the Verdict cannot cite by reference: {error}"),
+                })?;
+        } else if !slots.is_empty() {
             // Slot names are identifiers, so the joined set names it exactly.
             let names: Vec<&str> = slots.iter().map(SlotName::as_str).collect();
             let edit = format!("verdict-slots:{}", names.join(","));
@@ -387,6 +454,7 @@ impl AgentExecutor {
             prompt: Prompt::from_native(bound),
             vars,
             media_guards,
+            verdict_schema,
         })
     }
 
@@ -433,31 +501,46 @@ impl AgentExecutor {
         } = block;
         let resolved = self.resolve(&call.agent).await?;
         let route = self.route(id, &resolved.spec.execution_route)?;
-        let (slots, producer) = match role {
-            Role::Step(producer) => (&BTreeSet::new(), Some(producer)),
-            Role::Check(slots) => (*slots, None),
+        let declared = resolved
+            .spec
+            .builtin_tools()
+            .map_err(|reason| BlockError::Terminal { reason })?;
+        let sources = resolved
+            .spec
+            .mcp_selections()
+            .map_err(|reason| BlockError::Terminal { reason })?;
+        if declared.is_empty() && !call.workspace.is_empty() {
+            return Err(terminal("a workspace needs a filesystem or code tool"));
+        }
+        let (slots, producer, verdict, required) = match role {
+            Role::Step(producer) => (&BTreeSet::new(), Some(producer), false, false),
+            Role::Check {
+                slots,
+                verdict,
+                required,
+            } => (*slots, None, *verdict, *required),
         };
+        // A named-Verdict check that searches or reads its workspace cites
+        // the evidence its tools returned, by the reference issued with it;
+        // a raw schema keeps its authored citation contract.
+        let by_reference = verdict
+            && resolved.prompt.native().named_format() == Some(VERDICT_FORMAT)
+            && ((!call.workspace.is_empty()
+                && declared
+                    .iter()
+                    .any(|tool| matches!(tool, BuiltinTool::FsSearch | BuiltinTool::FsRead)))
+                || declared.contains(&BuiltinTool::ArtifactsOpen));
         let started = phase_end("resolve", started);
         let Bound {
             prompt,
             vars,
             media_guards,
-        } = self.bind(resolved.prompt, inputs, slots).await?;
+            verdict_schema,
+        } = self
+            .bind(resolved.prompt, inputs, slots, by_reference)
+            .await?;
         let started = phase_end("bind", started);
-        let declared = resolved
-            .spec
-            .tool_names
-            .iter()
-            .map(|name| {
-                BuiltinTool::from_name(name).ok_or_else(|| BlockError::Terminal {
-                    reason: format!("unknown built-in tool {name}"),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if declared.is_empty() && !call.workspace.is_empty() {
-            return Err(terminal("a workspace needs a filesystem or code tool"));
-        }
-        let session = if declared.is_empty() {
+        let session = if declared.is_empty() && sources.is_empty() {
             None
         } else {
             let toolset = self
@@ -465,7 +548,7 @@ impl AgentExecutor {
                 .as_ref()
                 .ok_or_else(|| terminal("this host provides no built-in tools"))?;
             let session = toolset
-                .open(id, workspace, *deadline, &declared, producer)
+                .open(id, workspace, *deadline, &declared, &sources, producer)
                 .await?;
             session.register_with(calls);
             Some(session)
@@ -488,14 +571,31 @@ impl AgentExecutor {
         if let Some(caller) = &self.gateway {
             agent = agent.with_gateway_caller(Arc::clone(caller));
         }
+        if let Some(journal) = &self.journal {
+            agent = agent.with_journal(Arc::clone(journal));
+        }
+        let session_id = if let Some((memory, scope)) = &self.session {
+            agent = agent.with_session(Arc::clone(memory));
+            Some(block_session_id(scope, block))
+        } else {
+            None
+        };
         if let Some(session) = &session {
             agent = agent.before_model(session.halt_before_model());
+        }
+        if verdict {
+            agent = agent.review_output(citation_review(
+                self.evidence.clone(),
+                session.as_ref().and_then(ToolSession::references).cloned(),
+                Arc::new(slots.clone()),
+                required,
+            ));
         }
         let borrowed: Vec<(&str, &str)> = vars
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        let run = agent.run_prompt(&self.providers, &prompt, &borrowed);
+        let run = agent.run_prompt_with_session(&self.providers, &prompt, &borrowed, session_id);
         let run = match &session {
             Some(session) => tokio::select! {
                 run = run => Some(run),
@@ -503,19 +603,30 @@ impl AgentExecutor {
             },
             None => Some(run.await),
         };
-        let halted = session.as_ref().and_then(ToolSession::halted);
-        drop(session);
-        if let Some(error) = halted {
+        if let Some(error) = session.as_ref().and_then(ToolSession::halted) {
             return Err(error);
         }
-        let run = run
+        let mut run = run
             .expect("the loop only stops early for a stopped session")
             .map_err(block_error)?;
+        let consumed = if by_reference {
+            // The references expire with the session, so they resolve first.
+            resolve_references(
+                run.structured_output.as_mut(),
+                session.as_ref().and_then(ToolSession::references),
+            )?
+        } else {
+            BTreeSet::new()
+        };
+        drop(session);
         phase_end("run", started);
         Ok(Invoked {
             structured: run.structured_output,
             text: run.output,
             prompt,
+            final_response: run.final_response,
+            verdict_schema,
+            consumed,
             _media_guards: media_guards,
             provenance: CallProvenance::Agent {
                 agent: resolved.agent_ref,
@@ -547,7 +658,7 @@ impl ActionExecutor for AgentExecutor {
             .structured
             .map_or(Value::String(invoked.text), Value::Object);
         Ok(ActionOutput {
-            output,
+            output: output.into(),
             provenance: Some(invoked.provenance),
         })
     }
@@ -555,13 +666,16 @@ impl ActionExecutor for AgentExecutor {
 
 #[async_trait]
 impl CheckExecutor for AgentExecutor {
-    /// Run an Agent check and return its Verdict as the Agent authored it;
-    /// the engine validates its citations.
+    /// Run an Agent check and return its Verdict: as the Agent authored it,
+    /// or, for a check declaring a `verdict_transform`, converted from the
+    /// run's typed decision response with the selected answer as the actual
+    /// value. The engine validates citations either way.
     ///
     /// # Errors
     /// Returns [`BlockError::Terminal`] for a non-Agent check, a step-position
-    /// call, or an answer [`verdict_from`] refuses against the Prompt's
-    /// declared format, plus [`Self::invoke`] failures.
+    /// call, an answer [`verdict_from`] refuses against the Prompt's
+    /// declared format, or one [`VerdictTransformer::apply`] refuses, plus
+    /// [`Self::invoke`] failures.
     async fn execute(&self, call: BlockCall<'_, Check>) -> Result<CheckOutput, BlockError> {
         let Check::Agent(agent) = call.block else {
             return Err(terminal("the Agent executor runs only Agent checks"));
@@ -575,14 +689,49 @@ impl CheckExecutor for AgentExecutor {
             .chain(call.workspace.values())
             .flat_map(|input| input.sources.iter().cloned())
             .collect();
-        let invoked = self.invoke(&call, agent, &Role::Check(&reachable)).await?;
+        let invoked = self
+            .invoke(
+                &call,
+                &agent.call,
+                &Role::Check {
+                    slots: &reachable,
+                    verdict: agent.verdict_transform.is_none(),
+                    required: agent.citations_required,
+                },
+            )
+            .await?;
+        if let Some(policy) = &agent.verdict_transform {
+            let response = invoked
+                .final_response
+                .as_deref()
+                .ok_or_else(|| terminal("the check Agent returned no decision response"))?;
+            let started = phase_start();
+            let (verdict, actual) =
+                VerdictTransformer::new(policy, &invoked.prompt.native().request)
+                    .apply(response)?;
+            phase_end("verdict", started);
+            return Ok(CheckOutput {
+                verdict,
+                actual: Some(actual),
+                detail: None,
+                provenance: Some(invoked.provenance),
+                consumed: invoked.consumed,
+            });
+        }
         let answer = invoked
             .structured
             .ok_or_else(|| terminal("the check Agent returned no structured Verdict"))?;
-        let ResponseType::JsonSchema { schema, .. } = &invoked.prompt.native().response_type else {
-            return Err(terminal(
-                "the check Agent's Prompt declares no Verdict format",
-            ));
+        let schema = match (
+            &invoked.verdict_schema,
+            &invoked.prompt.native().response_type,
+        ) {
+            (Some(declared), _) => declared,
+            (None, ResponseType::JsonSchema { schema, .. }) => schema,
+            (None, _) => {
+                return Err(terminal(
+                    "the check Agent's Prompt declares no Verdict format",
+                ));
+            }
         };
         let started = phase_start();
         let verdict = verdict_from(&self.schemas, schema, Value::Object(answer))?;
@@ -592,6 +741,7 @@ impl CheckExecutor for AgentExecutor {
             actual: None,
             detail: None,
             provenance: Some(invoked.provenance),
+            consumed: invoked.consumed,
         })
     }
 }
@@ -613,8 +763,16 @@ enum Role<'a> {
     /// A step action: the attempt the toolset attributes publications to.
     Step(Producer),
     /// A check: the citation slots its Verdict may cite, narrowed by
-    /// [`AgentExecutor::bind`] when non-empty.
-    Check(&'a BTreeSet<SlotName>),
+    /// [`AgentExecutor::bind`] when non-empty, and whether the Agent
+    /// authors the Verdict rather than a `verdict_transform` deriving it.
+    Check {
+        /// Reachable citation slots.
+        slots: &'a BTreeSet<SlotName>,
+        /// The Agent answers the Verdict itself.
+        verdict: bool,
+        /// The check requires an accepted citation.
+        required: bool,
+    },
 }
 
 /// The result of one Agent run.
@@ -625,6 +783,13 @@ struct Invoked {
     text: String,
     /// The bound Prompt that ran.
     prompt: Arc<Prompt>,
+    /// The typed native response the run ended with, shared with the run.
+    final_response: Option<Arc<ProviderResponse>>,
+    /// The declared Verdict schema of a check citing by reference, whose
+    /// resolved answer decodes against it rather than the reference form.
+    verdict_schema: Option<SharedSchema>,
+    /// The slots of the references the answer's citations resolved to.
+    consumed: BTreeSet<SlotName>,
     /// Guards of the media `prompt` carries, released with it.
     _media_guards: Vec<Box<dyn Any + Send + Sync>>,
     /// Agent, Prompt, and effective route.
@@ -639,6 +804,221 @@ struct Bound {
     vars: Vec<(String, String)>,
     /// Guards of the bound media, held while the copy is in use.
     media_guards: Vec<Box<dyn Any + Send + Sync>>,
+    /// The declared Verdict schema, when the copy cites by reference.
+    verdict_schema: Option<SharedSchema>,
+}
+
+/// Replace each `{reference}` citation of a reference-citing check's
+/// `answer` with the canonical citation `references` issued under it, in
+/// the declared form, a whole-source citation spelling its `null` locator,
+/// and return the slots those citations name.
+///
+/// Anything that is not a reference object is left for the declared schema
+/// to refuse. An issued reference names a passage this attempt's own tools
+/// showed it, so its slot is evidence the check reached, even one its
+/// bindings did not supply, such as an Artifact original it discovered and
+/// opened.
+///
+/// # Errors
+/// Returns [`BlockError::Terminal`], which makes the requirement
+/// inconclusive, for a reference this attempt's tools did not issue, such
+/// as an invented, another attempt's, or an expired one. The reason never
+/// echoes it, since it is model output.
+fn resolve_references(
+    answer: Option<&mut Map<String, Value>>,
+    references: Option<&EvidenceReferences>,
+) -> Result<BTreeSet<SlotName>, BlockError> {
+    let mut consumed = BTreeSet::new();
+    let Some(citations) = answer
+        .and_then(|answer| answer.get_mut("citations"))
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(consumed);
+    };
+    for citation in citations {
+        let Some(reference) = citation.get("reference").and_then(Value::as_str) else {
+            continue;
+        };
+        let resolved = references
+            .and_then(|references| references.resolve(reference))
+            .ok_or_else(|| {
+                terminal("the check response cites a reference its evidence tools did not return")
+            })?;
+        let locator = resolved
+            .locator
+            .as_ref()
+            .map_or(Value::Null, |locator| serde_json::json!(locator));
+        let quote = citation.get("quote").cloned().unwrap_or(Value::Null);
+        *citation = serde_json::json!({"slot": resolved.slot, "locator": locator, "quote": quote});
+        consumed.insert(resolved.slot);
+    }
+    Ok(consumed)
+}
+
+/// The rejection reason of each of `citations`, in order, `None` for an
+/// accepted one: its slot must be one of `sources`, the original evidence
+/// the check reaches, and its locator and quote must name a location and
+/// text there. A [`PULL_REQUEST_SOURCE`] citation is located only by a JSON
+/// pointer into `pull_request`, the execution's retained extraction, and
+/// any other through `evidence` when a reader is installed. A whole-source
+/// citation without a quote is never located, and each citation is
+/// classified on its own.
+///
+/// # Errors
+/// Returns the reader's [`BlockError::Retryable`] or [`BlockError::Busy`]
+/// when cited evidence cannot be read now, never a rejection.
+pub(super) async fn citation_reasons(
+    evidence: Option<&dyn EvidenceReader>,
+    citations: &[Citation],
+    sources: &BTreeSet<SlotName>,
+    pull_request: Option<&Value>,
+) -> Result<Vec<Option<String>>, BlockError> {
+    let mut reasons = Vec::with_capacity(citations.len());
+    let mut pinned = Vec::new();
+    for (at, citation) in citations.iter().enumerate() {
+        let reason = if !sources.contains(&citation.slot) {
+            Some(format!(
+                "slot {} is not evidence this check reaches",
+                citation.slot
+            ))
+        } else if let Some(extraction) =
+            pull_request.filter(|_| citation.slot.as_str() == PULL_REQUEST_SOURCE)
+        {
+            let cited = match &citation.locator {
+                None => Ok(None),
+                Some(Locator::JsonPointer(pointer)) => extraction
+                    .pointer(pointer)
+                    .map(Some)
+                    .ok_or_else(|| format!("slot {PULL_REQUEST_SOURCE} has no location {pointer}")),
+                Some(_) => Err(format!(
+                    "slot {PULL_REQUEST_SOURCE} is located only by json_pointer"
+                )),
+            };
+            match (cited, citation.quote.as_deref()) {
+                (Err(reason), _) => Some(reason),
+                (Ok(_), None) => None,
+                // A quote is matched in the string its pointer names.
+                (Ok(cited), Some(quote)) => citation.quote_rejection(
+                    cited
+                        .and_then(Value::as_str)
+                        .map_or(0, |text| Citation::occurrences(text, quote)),
+                ),
+            }
+        } else {
+            pinned.push(at);
+            None
+        };
+        reasons.push(reason);
+    }
+    if let Some(reader) = evidence.filter(|_| !pinned.is_empty()) {
+        let asked: Vec<&Citation> = pinned.iter().map(|&at| &citations[at]).collect();
+        for (at, reason) in pinned.iter().zip(reader.validate(&asked).await?) {
+            reasons[*at] = reason;
+        }
+    }
+    Ok(reasons)
+}
+
+/// Opening of the one correction turn a check's refused citations get.
+const CITATION_CORRECTION: &str = "Some citations in your previous answer were not accepted. \
+    Reply again with the complete answer in the same format, changing only the citations listed \
+    below: correct each one or remove it. A quote must be copied exactly from the cited location \
+    and occur there once; when it repeats, quote more of the surrounding text.";
+
+/// The correction sent when a check requiring a citation answers without one.
+const CITATION_REQUIRED: &str = "This check requires at least one citation of your evidence. \
+    Reply again with the complete answer in the same format, citing the evidence that supports \
+    the judgment.";
+
+/// The reviewer of a check Agent's schema-valid Verdict: it refuses the
+/// answer while any citation fails [`citation_reasons`] against `sources`
+/// and the slots of the issued references it cites, or names a reference
+/// `references` did not issue, and sends every refused
+/// citation back in one correction, each by its index and reason, which
+/// the Agent loop cuts only at its bound on a correction turn. With
+/// `required` an answer citing nothing is sent back too. The correction
+/// never repeats a reference, a quote, or evidence text.
+///
+/// It accepts what it cannot judge now, an answer whose citations are not
+/// in the Verdict form, a [`PULL_REQUEST_SOURCE`] citation, and evidence
+/// that cannot be read: the engine classifies the final answer again and
+/// reports those.
+fn citation_review(
+    evidence: Option<Arc<dyn EvidenceReader>>,
+    references: Option<EvidenceReferences>,
+    sources: Arc<BTreeSet<SlotName>>,
+    required: bool,
+) -> ReviewOutputFn {
+    Arc::new(move |_, answer| {
+        let supplied = answer
+            .get("citations")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let (evidence, references, sources) =
+            (evidence.clone(), references.clone(), Arc::clone(&sources));
+        Box::pin(async move {
+            if supplied.is_empty() {
+                return required.then(|| CITATION_REQUIRED.to_owned());
+            }
+            let mut refused: Vec<(usize, String)> = Vec::new();
+            let mut cited = Vec::new();
+            // A slot an issued reference names is evidence this attempt reached.
+            let mut reachable = BTreeSet::clone(&sources);
+            for (at, value) in supplied.into_iter().enumerate() {
+                let reference = value.get("reference").and_then(Value::as_str);
+                let citation = match reference {
+                    Some(reference) => references
+                        .as_ref()
+                        .and_then(|references| references.resolve(reference))
+                        .inspect(|resolved| {
+                            reachable.insert(resolved.slot.clone());
+                        })
+                        .map(|resolved| Citation {
+                            quote: value
+                                .get("quote")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            ..resolved
+                        }),
+                    None => Some(serde_json::from_value::<Citation>(value).ok()?),
+                };
+                match citation {
+                    // ponytail: pull-request citations are judged only after
+                    // the loop; pass the extraction here if they need repair.
+                    Some(citation) if citation.slot.as_str() == PULL_REQUEST_SOURCE => {}
+                    Some(citation) => cited.push((at, citation)),
+                    None => refused.push((
+                        at,
+                        "the reference was not returned by fs.read, fs.search, or artifacts.open \
+                         in this run"
+                            .to_owned(),
+                    )),
+                }
+            }
+            let (indexes, citations): (Vec<usize>, Vec<Citation>) = cited.into_iter().unzip();
+            let reasons = citation_reasons(evidence.as_deref(), &citations, &reachable, None)
+                .await
+                .ok()?;
+            refused.extend(
+                indexes
+                    .into_iter()
+                    .zip(reasons)
+                    .filter_map(|(at, reason)| Some((at, reason?))),
+            );
+            if refused.is_empty() {
+                return None;
+            }
+            refused.sort_by_key(|(at, _)| *at);
+            let mut lines = vec![CITATION_CORRECTION.to_owned()];
+            lines.extend(
+                refused
+                    .iter()
+                    .map(|(at, reason)| format!("- citations[{at}]: {reason}")),
+            );
+            Some(lines.join("\n"))
+        })
+    })
 }
 
 /// The stable code of a server that cannot take the call now.
@@ -679,6 +1059,11 @@ pub fn block_error(error: AgentError) -> BlockError {
         }
         AgentError::StructuredOutputInvalid { .. } => {
             format!("{}: {error}", WyrdError::from(&error).code())
+        }
+        AgentError::ContextOverflow { .. }
+        | AgentError::ContextAccountingUnsupported { .. }
+        | AgentError::ContextCompactionFailed { .. } => {
+            format!("{}: {error}", error.code())
         }
         other => other.to_string(),
     };
@@ -731,6 +1116,27 @@ pub(crate) fn render(value: &Value) -> String {
     }
 }
 
+/// Derive the deterministic [`SessionId`] for one logical block invocation
+/// under `scope`, independent of `attempt` so retries and recovery resume
+/// the same persisted continuation.
+fn block_session_id<B>(scope: &str, block: &BlockCall<'_, B>) -> SessionId {
+    let kind = match block.position {
+        Position::Step => Cow::Borrowed("step"),
+        Position::StepCheck { step } => Cow::Owned(format!("step_check:{}", step.as_str())),
+        Position::VerifierCheck => Cow::Borrowed("verifier_check"),
+    };
+    let item = block
+        .item_index
+        .map_or_else(|| "-".to_owned(), |index| index.to_string());
+    let iteration = block
+        .iteration_index
+        .map_or_else(|| "-".to_owned(), |index| index.to_string());
+    SessionId::new(format!(
+        "{scope}:{kind}:{}:{item}:{iteration}",
+        block.id.as_str()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use skald_providers::RemoteProblem;
@@ -777,5 +1183,88 @@ mod tests {
             block_error(gateway_problem("WYRD_PERMISSION_403_DENIED_RBAC", 403)),
             BlockError::Terminal { .. }
         ));
+    }
+
+    /// Context budget overflow, unsupported context accounting, and failed
+    /// compaction are terminal block failures carrying their stable codes so
+    /// the verification engine never retries them as transient provider errors.
+    ///
+    /// # Panics
+    /// Panics when any context error is retryable or drops its stable code.
+    #[test]
+    fn context_errors_are_terminal_with_stable_codes() {
+        let cases = [
+            (
+                AgentError::ContextOverflow {
+                    agent: "judge".to_owned(),
+                    input_tokens: 1_100,
+                    reserved_output_tokens: 100,
+                    total_tokens: 1_200,
+                    max_context_tokens: 1_000,
+                },
+                "SKALD_AGENT_413_CONTEXT_OVERFLOW",
+            ),
+            (
+                AgentError::ContextAccountingUnsupported {
+                    agent: "judge".to_owned(),
+                    detail: "unsupported dialect".to_owned(),
+                },
+                "SKALD_AGENT_422_CONTEXT_ACCOUNTING_UNSUPPORTED",
+            ),
+            (
+                AgentError::ContextCompactionFailed {
+                    agent: "judge".to_owned(),
+                    detail: "compacted request still exceeds budget".to_owned(),
+                },
+                "SKALD_AGENT_422_CONTEXT_COMPACTION_FAILED",
+            ),
+        ];
+
+        for (error, expected_code) in cases {
+            let mapped = block_error(error);
+            assert!(
+                !mapped.is_retryable(),
+                "{expected_code} must not be retryable"
+            );
+            match mapped {
+                BlockError::Terminal { reason } => {
+                    assert!(
+                        reason.starts_with(expected_code),
+                        "expected {expected_code} prefix in {reason}"
+                    );
+                }
+                other => panic!("expected Terminal for {expected_code}, got {other:?}"),
+            }
+        }
+    }
+
+    /// A quote in a retained pull-request string is counted as in any other
+    /// evidence: text starting twice there, overlapping itself, is repeated.
+    ///
+    /// # Panics
+    /// Panics when the overlapping quote is accepted or the unique one
+    /// refused.
+    #[tokio::test]
+    async fn pull_request_quotes_count_overlapping_occurrences() {
+        let slot = SlotName::new(PULL_REQUEST_SOURCE).expect("slot");
+        let quoting = |quote: &str| Citation {
+            slot: slot.clone(),
+            locator: Some(Locator::JsonPointer("/title".to_owned())),
+            quote: Some(quote.to_owned()),
+        };
+
+        let reasons = citation_reasons(
+            None,
+            &[quoting("ana"), quoting("ban")],
+            &BTreeSet::from([slot.clone()]),
+            Some(&serde_json::json!({"title": "banana"})),
+        )
+        .await
+        .expect("retained values are always readable");
+
+        assert!(
+            matches!(&reasons[..], [Some(reason), None] if reason.contains("more than once")),
+            "{reasons:?}"
+        );
     }
 }

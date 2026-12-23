@@ -147,7 +147,8 @@ fn positive_property(
 impl Forge {
     /// Runs one leader maintenance pass over the held term's maintenance sets.
     ///
-    /// Manifest rewrite runs for every rewrite member first, so expiry in the
+    /// Partition expiry runs first, over durably discovered tables, so a
+    /// table it changed joins this pass's expiry set. Manifest rewrite runs for every rewrite member first, so expiry in the
     /// same pass can retire the manifests it replaced. Each expiry member then
     /// drains any unconsumed cleanup handoff, expires, and cleans what that
     /// expiry committed. Orphan cleanup runs last for members that owe no
@@ -166,40 +167,99 @@ impl Forge {
         let Some(term) = self.leadership.held() else {
             return;
         };
-        let stop = term.revocation();
         let schedule = term.schedule();
+        self.run_partition_expiry_phase(&term, schedule, executor, shutdown)
+            .await;
         let (rewrite, expire) = schedule.maintenance_tables();
         tracing::info!(
             manifest_rewrite_tables = rewrite.len(),
             snapshot_expiration_tables = expire.len(),
             "Forge leader maintenance pass started"
         );
-        for key in &rewrite {
-            if stop.is_cancelled() {
-                return;
-            }
-            let outcome = self.rewrite_manifests(schedule, executor, key, stop).await;
-            report_member_failure(&term, shutdown, key, "manifest rewrite", outcome);
-        }
-        for key in &expire {
-            if stop.is_cancelled() {
-                return;
-            }
-            let outcome = self.expire_snapshots(schedule, executor, key, stop).await;
-            report_member_failure(&term, shutdown, key, "snapshot expiration", outcome);
+        if self
+            .run_rewrite_and_expiry_members(&term, schedule, executor, shutdown, &rewrite, &expire)
+            .await
+        {
+            return;
         }
         let members = rewrite.into_iter().chain(expire).collect::<BTreeSet<_>>();
+        if self
+            .run_orphan_cleanup_members(&term, schedule, executor, shutdown, members)
+            .await
+        {
+            return;
+        }
+        tracing::info!("Forge leader maintenance pass completed");
+    }
+
+    /// Runs the partition-expiry phase for the held term and logs any failure.
+    async fn run_partition_expiry_phase(
+        &self,
+        term: &ForgeHeldTerm,
+        schedule: &super::leader::ForgeSchedule,
+        executor: &ForgeWorker,
+        shutdown: &CancellationToken,
+    ) {
+        if let Err(error) = self
+            .expire_partitions(schedule, executor, term.revocation())
+            .await
+        {
+            let error = term.attribute(error, shutdown);
+            tracing::error!(error = %error, "Forge partition expiry pass failed");
+        }
+    }
+
+    /// Runs orphan cleanup for maintenance members that do not owe compaction.
+    /// Returns `true` when the term's revocation token was cancelled mid-pass.
+    async fn run_orphan_cleanup_members(
+        &self,
+        term: &ForgeHeldTerm,
+        schedule: &super::leader::ForgeSchedule,
+        executor: &ForgeWorker,
+        shutdown: &CancellationToken,
+        members: BTreeSet<ForgeTableKey>,
+    ) -> bool {
+        let stop = term.revocation();
         for key in members {
             if stop.is_cancelled() {
-                return;
+                return true;
             }
             if schedule.owes_compaction(&key) {
                 continue;
             }
             let outcome = self.clean_orphans(executor, &key, stop).await;
-            report_member_failure(&term, shutdown, &key, "orphan cleanup", outcome);
+            report_member_failure(term, shutdown, &key, "orphan cleanup", outcome);
         }
-        tracing::info!("Forge leader maintenance pass completed");
+        false
+    }
+
+    /// Runs manifest-rewrite and snapshot-expiration phases for the held term.
+    /// Returns `true` when the term's revocation token was cancelled mid-pass.
+    async fn run_rewrite_and_expiry_members(
+        &self,
+        term: &ForgeHeldTerm,
+        schedule: &super::leader::ForgeSchedule,
+        executor: &ForgeWorker,
+        shutdown: &CancellationToken,
+        rewrite: &[ForgeTableKey],
+        expire: &[ForgeTableKey],
+    ) -> bool {
+        let stop = term.revocation();
+        for key in rewrite {
+            if stop.is_cancelled() {
+                return true;
+            }
+            let outcome = self.rewrite_manifests(schedule, executor, key, stop).await;
+            report_member_failure(term, shutdown, key, "manifest rewrite", outcome);
+        }
+        for key in expire {
+            if stop.is_cancelled() {
+                return true;
+            }
+            let outcome = self.expire_snapshots(schedule, executor, key, stop).await;
+            report_member_failure(term, shutdown, key, "snapshot expiration", outcome);
+        }
+        false
     }
 
     /// Resolves one key to its binding and current table and settings.
@@ -207,7 +267,7 @@ impl Forge {
     /// # Errors
     ///
     /// Returns identity, catalog and table-property errors.
-    async fn load_member(
+    pub(super) async fn load_member(
         &self,
         key: &ForgeTableKey,
     ) -> Result<(TenantTableBinding, Table, ForgeTableSettings), ForgeError> {
@@ -589,23 +649,25 @@ impl Forge {
         executor
             .execute_accepted(Uuid::now_v7(), &task, stop)
             .await?;
-        let bulk_scan_prefix = catalog_path_to_object_key(
-            &location,
-            &binding,
-            &self.core.warehouse,
-            &bifrost_storage::catalog::layout::bulk_data_root(&location),
-        )?;
-        let bulk_ttl = self
-            .core
-            .config
-            .orphan_gc_ttl
-            .max(super::orphan_gc::BULK_ORPHAN_GC_GRACE_FLOOR);
-        let pg_now = self.postgres_statement_timestamp(key.tenant).await?;
-        let bulk_task =
-            orphan_cleanup_task(key, base_snapshot_id, bulk_scan_prefix, pg_now, bulk_ttl)?;
-        executor
-            .execute_accepted(Uuid::now_v7(), &bulk_task, stop)
-            .await?;
+        if self.core.config.enable_bulk_orphan_gc {
+            let bulk_scan_prefix = catalog_path_to_object_key(
+                &location,
+                &binding,
+                &self.core.warehouse,
+                &bifrost_storage::catalog::layout::bulk_data_root(&location),
+            )?;
+            let bulk_ttl = self
+                .core
+                .config
+                .orphan_gc_ttl
+                .max(super::orphan_gc::BULK_ORPHAN_GC_GRACE_FLOOR);
+            let pg_now = self.postgres_statement_timestamp(key.tenant).await?;
+            let bulk_task =
+                orphan_cleanup_task(key, base_snapshot_id, bulk_scan_prefix, pg_now, bulk_ttl)?;
+            executor
+                .execute_accepted(Uuid::now_v7(), &bulk_task, stop)
+                .await?;
+        }
         Ok(())
     }
 }

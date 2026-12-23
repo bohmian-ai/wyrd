@@ -30,12 +30,12 @@ use wyrd_client::WyrdClient;
 use wyrd_client::bifrost::BifrostClientError;
 use wyrd_runtime::permission::PermissionSet;
 use wyrd_runtime::{Permission, Principal, PrincipalKind};
-use wyrd_server::config::ServerTarget;
-use wyrd_server::oracle::{
+use wyrd_server_bifrost::oracle::{
     ScribeFragmentFault, ScribeFragmentFaultGate, arm_gated_scribe_fragment_fault_for_test,
     arm_scribe_fragment_fault_for_test, arm_tail_listing_stale_for_test,
     arm_tail_listing_stall_for_test,
 };
+use wyrd_server_foundation::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::PrincipalId;
 use wyrd_spec::error::WyrdError;
@@ -255,11 +255,14 @@ async fn prove_selective_predicate_pruning(
     let table = unique_table("oracle_predicate");
     register_table(ingest_server, tenant, &table).await?;
     let rows = writer(ingest_server, "predicate-writer").await?;
-    for (id, value) in [(1_i64, "alpha"), (2_i64, "target"), (3_i64, "zulu")] {
+    // Each object holds two ids under one key: a one-row object's footer
+    // bounds make every column a constant, which `DataFusion` answers without
+    // reading the column, so it could prove no projected or pruned bytes.
+    for (ids, value) in [([1_i64, 4], "alpha"), ([2, 5], "target"), ([3, 6], "zulu")] {
         rows.write(
             &format!("bifrost.bifrost.{table}"),
             &journey_schema(),
-            [journey_row(id, value)],
+            ids.map(|id| journey_row(id, value)),
         )
         .await?;
         ingest_server.flush_bifrost().await?;
@@ -291,8 +294,8 @@ async fn prove_selective_predicate_pruning(
         .checkpoint()
         .map_err(|error| error.to_string())?;
     let unfiltered_rows = query_rows(&reader, &table).await?;
-    if unfiltered_rows != 3 {
-        return Err(format!("unfiltered baseline expected 3 rows, saw {unfiltered_rows}").into());
+    if unfiltered_rows != 6 {
+        return Err(format!("unfiltered baseline expected 6 rows, saw {unfiltered_rows}").into());
     }
     let unfiltered_delta = cluster
         .telemetry()
@@ -325,9 +328,9 @@ async fn prove_selective_predicate_pruning(
         ),
     )
     .await?;
-    if broad_ids != vec![2_i64] {
+    if broad_ids != vec![2_i64, 5] {
         return Err(format!(
-            "selective predicate expected exactly the one target row, saw {broad_ids:?}"
+            "selective predicate expected exactly the two target rows, saw {broad_ids:?}"
         )
         .into());
     }
@@ -526,6 +529,8 @@ async fn query_terminal_either_surface(
             params: Vec::new(),
             sql,
             deadline_ms: None,
+            profile: false,
+            row_limit: None,
         })
         .await;
     let mut stream = match opened {
@@ -1003,6 +1008,8 @@ async fn query_ids(client: &WyrdClient, sql: String) -> Result<Vec<i64>, Journey
             params: Vec::new(),
             sql,
             deadline_ms: None,
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let mut ids = Vec::new();
@@ -1878,6 +1885,8 @@ async fn grouped_counts(
             params: Vec::new(),
             sql,
             deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let mut rows = Vec::new();
@@ -2345,6 +2354,8 @@ pub(crate) async fn open_paused_live_query(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(LIVE_DEADLINE_MS),
+            profile: false,
+            row_limit: None,
         })
         .await?;
     tokio::time::timeout(LIVE_SETTLE_TIMEOUT, pause.wait_entered())
@@ -2625,6 +2636,8 @@ async fn observe_query_within(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms,
+            profile: false,
+            row_limit: None,
         })
         .await;
     let stream = match opened {
@@ -2973,6 +2986,8 @@ async fn live_query_terminal_failure_matrix() -> Result<(), JourneyError> {
                     params: Vec::new(),
                     sql: sibling_stream_sql.clone(),
                     deadline_ms: Some(LIVE_DEADLINE_MS),
+                    row_limit: None,
+                    profile: false,
                 })
                 .await?;
             tokio::time::timeout(LIVE_SETTLE_TIMEOUT, gate.wait_entered())
@@ -3150,6 +3165,8 @@ async fn r3_refrozen_roster_controls_warm_template() -> Result<(), JourneyError>
                     params: Vec::new(),
                     sql,
                     deadline_ms: None,
+                    row_limit: None,
+                    profile: false,
                 })
                 .await?;
             let mut rows = Vec::new();
@@ -3832,6 +3849,8 @@ async fn rendered_reads(
                 params: Vec::new(),
                 sql: sql.clone(),
                 deadline_ms: None,
+                profile: false,
+                row_limit: None,
             })
             .await?;
         let mut rows = Vec::new();
@@ -3991,9 +4010,11 @@ const CUSTOM_BLOOM_COLUMN: &str = "label";
 /// - **file-level min/max** — an event-time slice opens one file of three,
 ///   because the durable file-list bounds exclude the others before any
 ///   footer is read;
-/// - **row-group min/max** — a custom key and a `wyrd_request_id` lookup open
-///   every file but exclude the other files' only row groups by footer
-///   statistics, with no Bloom exclusion;
+/// - **cached footer min/max** — a custom key lookup skips the other files
+///   unopened by the footer statistics an earlier read cached;
+/// - **row-group min/max** — a `wyrd_request_id` lookup opens every file but
+///   excludes the other files' only row groups by footer statistics, with no
+///   Bloom exclusion;
 /// - **Bloom** — an absent `trace_id`, verified Bloom-negative and inside its
 ///   file's min/max, alone and in a four-value `IN` list, and an absent custom
 ///   label inside every file's bounds, are excluded by the Bloom filter after
@@ -4022,8 +4043,8 @@ async fn hot_filtering_mechanisms_cover_all_table_kinds() -> Result<(), JourneyE
         BifrostClusterSpec::for_targets(&[
             ServerTarget::BifrostIngest,
             ServerTarget::BifrostQuery,
-            ServerTarget::BifrostMaintenance,
             ServerTarget::Direct,
+            ServerTarget::BifrostMaintenance,
         ]),
         ForgeConfig::default(),
         true,
@@ -4048,12 +4069,14 @@ async fn hot_filtering_mechanisms_cover_all_table_kinds() -> Result<(), JourneyE
 /// several row groups, each still spanning more than one 20,000-row page, so
 /// one sorted output file exposes row-group and page pruning together.
 ///
-/// Rewritten rows carry the v3 `_row_id` beside the unique `key_id` and
-/// `score`, and each unique column counts its uncompressed dictionary until
-/// the dictionary page limit forces plain encoding near 32,000 rows. The
-/// target must close each group between 20,000 rows and that fallback; a
-/// larger one is never reached once the estimate turns compressed.
-const REWRITE_ROW_GROUP_BYTES: u64 = 768 * 1024;
+/// Rewritten rows carry the v3 `_row_id` and the 16-byte `wyrd_row_id` beside
+/// the unique `key_id` and `score`, about 47 encoded bytes a row, and each
+/// unique column counts its uncompressed dictionary until the dictionary page
+/// limit forces plain encoding: near 16,000 rows for `wyrd_row_id`, near
+/// 32,000 for the 8-byte columns. The target must close each group above
+/// 20,000 rows and before the 8-byte fallback; a larger one is never reached
+/// once the estimate turns compressed.
+const REWRITE_ROW_GROUP_BYTES: u64 = 1024 * 1024;
 
 /// After an actual Forge promotion, and again after an actual Forge rewrite,
 /// the caller-registered custom dataset and the built-in spans, records, and
@@ -5412,11 +5435,11 @@ impl FilteringFixture {
     /// Runs every table's query matrix and asserts each mechanism's evidence.
     ///
     /// Every case expects the same rows in every cut; only the level at which
-    /// each mechanism acts moves. A hot read opens every file the durable
-    /// event-time bounds keep and prunes their single row groups by footer
-    /// statistics. A promoted read prunes the same disjoint ranges one level
-    /// earlier, from Iceberg's per-file manifest bounds, so fewer files are
-    /// planned. A rewritten read plans one sorted file and prunes its several
+    /// each mechanism acts moves. A hot read skips the files the durable
+    /// event-time bounds or the key statistics of footers an earlier read
+    /// cached exclude, unopened, and prunes the single row groups of the files
+    /// it opens by footer statistics. A promoted read prunes the same disjoint
+    /// ranges at planning, from Iceberg's per-file manifest bounds. A rewritten read plans one sorted file and prunes its several
     /// row groups. Bloom exclusion always lands on row groups whose statistics
     /// cover the probe, so no other mechanism can account for it.
     ///
@@ -6623,6 +6646,8 @@ async fn settle_query(
                 sql: sql.to_owned(),
                 deadline_ms: None,
                 params: Vec::new(),
+                profile: false,
+                row_limit: None,
             },
         )
         .await?;
@@ -6855,6 +6880,8 @@ pub(crate) async fn held_query_ids(
                 sql,
                 deadline_ms: None,
                 params: Vec::new(),
+                profile: false,
+                row_limit: None,
             },
         )
         .await?;

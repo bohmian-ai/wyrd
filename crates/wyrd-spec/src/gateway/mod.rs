@@ -12,18 +12,26 @@
 //! inherent `validate` methods so every surface rejects the same shapes;
 //! persistence, authorization, and lifecycle stay in `wyrd-server`.
 
+mod admin_view;
 mod credential;
 mod deployment;
 pub mod native;
 pub mod openai;
 mod policy;
 mod record;
+mod status;
 
 use std::fmt;
-use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub use admin_view::{
+    GATEWAY_PRICE_HISTORY_PAGE, GATEWAY_VIEW_MAX_PAGE, GatewayControlsView,
+    GatewayDeploymentModels, GatewayDeploymentState, GatewayDeploymentsView,
+    GatewayGovernancePatch, GatewayModelPricingSummary, GatewayOverviewView, GatewayPriceHistory,
+    GatewayPriceRetired, GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView,
+    GatewayViewQuery, ProviderCredentialInventory, ProviderCredentialUse,
+};
 pub use credential::{
     ExternalSecretReference, ProviderCredentialSourceView, ProviderCredentialState,
     ProviderCredentialView, ProviderCredentialWrite, ProviderCredentialWriteSource,
@@ -33,18 +41,26 @@ pub use deployment::{
     ProviderDeploymentsApplied, ProviderDeploymentsApply, VertexLocation,
 };
 pub use policy::{
-    FALLBACK_HEADER, FallbackRule, FallbackScope, GatewayBudget, GatewayBudgetPeriod,
-    GatewayCaptureMode, GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayFallbackOverride,
+    FALLBACK_HEADER, FallbackRule, FallbackScope, GatewayBudget, GatewayCaptureMode,
+    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayFallbackOverride,
     GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayLimit, GatewayLimitSubject,
     GatewayModelPricing, GatewayPayloadField, GatewayPolicySubject, GatewayPolicyTarget,
     GatewayPriceRate, MAX_FALLBACK_HEADER_BYTES, MAX_FALLBACK_JSON_BYTES, UnknownCostPolicy,
 };
 pub use record::{
-    GATEWAY_JSON_MAX_BYTES, GatewayAccountingEntryId, GatewayAccountingEntryV1,
-    GatewayAttemptSpanFieldsV1, GatewayBudgetReservationId, GatewayCallId, GatewayCallOutcome,
-    GatewayCallPayloadV1, GatewayPayloadObjectRefV1, GatewayUsageAmount,
+    GATEWAY_CALL_ATTEMPTS_MAX, GATEWAY_JSON_MAX_BYTES, GATEWAY_USAGE_SUBSETS,
+    GatewayAccountingEntryId, GatewayAccountingEntryV1, GatewayAttemptFailure, GatewayAttemptKind,
+    GatewayAttemptSpanFieldsV1, GatewayBudgetReservationId, GatewayCallAttemptV1, GatewayCallId,
+    GatewayCallOutcome, GatewayCallPayloadV1, GatewayCallTimingV1, GatewayPayloadObjectRefV1,
+    GatewayUsageAmount,
+};
+pub use status::{
+    GatewayCatalogState, GatewayDeploymentHealthView, GatewayModelPriceView,
+    GatewayPriceCatalogStatus, GatewayPriceInForce, GatewayPriceSource, GatewayQuotaMeasure,
+    GatewayQuotaScope, GatewayQuotaView, GatewayRecordingHealth, GatewayStatusView,
 };
 
+use crate::accounting::InvalidDecimal;
 use crate::ids::{ModelId, ProviderDeploymentName};
 
 /// Longest accepted bounded gateway text value, such as a pricing version.
@@ -96,6 +112,13 @@ impl GatewayContractError {
             field: field.into(),
             reason,
         }
+    }
+}
+
+impl From<InvalidDecimal> for GatewayContractError {
+    /// Reports an invalid shared decimal under field `decimal`.
+    fn from(_: InvalidDecimal) -> Self {
+        Self::new("decimal", "must be a non-negative decimal")
     }
 }
 
@@ -195,6 +218,8 @@ pub enum GatewayOperation {
     Batches,
     /// Jev `systemone` keyed questions, served only by the Jev adapter.
     SystemOne,
+    /// Gemini Decisions keyed questions, served only by the Gemini adapter.
+    Decisions,
 }
 
 impl GatewayOperation {
@@ -203,75 +228,6 @@ impl GatewayOperation {
     #[must_use]
     pub const fn streams(self) -> bool {
         matches!(self, Self::ChatCompletions | Self::Responses)
-    }
-}
-
-/// Non-negative decimal amount carried as canonical text.
-///
-/// V1 performs no arithmetic in the contract layer, so the value stays an
-/// exact decimal string rather than a lossy float. Decoding normalizes
-/// redundant leading integer zeros and trailing fractional zeros, so `01.50`
-/// and `1.5` are the same amount and compare equal.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(transparent)]
-pub struct GatewayDecimal(String);
-
-impl GatewayDecimal {
-    /// Builds a normalized non-negative decimal.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`GatewayContractError`] for field `decimal` when `value` is not
-    /// `digits[.digits]` or exceeds 64 bytes.
-    pub fn new(value: &str) -> Result<Self, GatewayContractError> {
-        let invalid = || GatewayContractError::new("decimal", "must be a non-negative decimal");
-        if value.is_empty() || value.len() > 64 {
-            return Err(invalid());
-        }
-        let (integer, fraction) = value.split_once('.').unwrap_or((value, ""));
-        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
-        if integer.is_empty() || !digits(integer) || !digits(fraction) {
-            return Err(invalid());
-        }
-        if value.contains('.') && fraction.is_empty() {
-            return Err(invalid());
-        }
-        let integer = integer.trim_start_matches('0');
-        let fraction = fraction.trim_end_matches('0');
-        let integer = if integer.is_empty() { "0" } else { integer };
-        Ok(Self(if fraction.is_empty() {
-            integer.to_owned()
-        } else {
-            format!("{integer}.{fraction}")
-        }))
-    }
-
-    /// True when the amount is exactly zero.
-    #[must_use]
-    pub fn is_zero(&self) -> bool {
-        self.0 == "0"
-    }
-
-    /// Borrows the normalized decimal text.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl FromStr for GatewayDecimal {
-    type Err = GatewayContractError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-impl<'de> Deserialize<'de> for GatewayDecimal {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Self::new(&value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -315,7 +271,7 @@ impl<'de> Deserialize<'de> for CurrencyCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{CurrencyCode, GatewayDecimal, GatewayOperation, ModelRef};
+    use super::{CurrencyCode, GatewayOperation, ModelRef};
     use serde_json::json;
 
     /// Proves the address splits on the first slash only, preserving the
@@ -351,21 +307,17 @@ mod tests {
             json!("system_one")
         );
         assert!(!GatewayOperation::SystemOne.streams());
+        assert_eq!(
+            serde_json::to_value(GatewayOperation::Decisions).expect("serializes"),
+            json!("decisions")
+        );
+        assert!(!GatewayOperation::Decisions.streams());
         assert!(serde_json::from_value::<GatewayOperation>(json!("rerank")).is_err());
     }
 
-    /// Proves decimals normalize and reject non-decimal text.
+    /// Proves currency codes accept only three uppercase letters.
     #[test]
-    fn decimals_normalize_and_reject_invalid_text() {
-        assert_eq!(
-            GatewayDecimal::new("001.500").expect("valid").as_str(),
-            "1.5"
-        );
-        assert_eq!(GatewayDecimal::new("0.000").expect("valid").as_str(), "0");
-        assert!(GatewayDecimal::new("0").expect("valid").is_zero());
-        for invalid in ["", "-1", "1.", ".5", "1e3", "1,5", "NaN"] {
-            assert!(GatewayDecimal::new(invalid).is_err(), "{invalid}");
-        }
+    fn currency_codes_validate() {
         assert!(CurrencyCode::new("USD").is_ok());
         assert!(CurrencyCode::new("usd").is_err());
     }

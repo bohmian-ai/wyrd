@@ -14,8 +14,8 @@ use wyrd_client::cards::Cards;
 use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_runtime::Permission;
 use wyrd_runtime::principal::PrincipalId;
-use wyrd_server::scribe_outbox::ScribeWrite;
-use wyrd_server::verification::results::{ResultPayloadBuilder, ResultRun};
+use wyrd_server_outbox::scribe_outbox::ScribeWrite;
+use wyrd_server_verification::results::{ResultPayloadBuilder, ResultRun};
 use wyrd_spec::auth::Attribution;
 use wyrd_spec::card::verifier::Check;
 use wyrd_spec::ids::{ExecutionId, VerificationResultId};
@@ -157,6 +157,7 @@ impl EvidenceInvestigation {
                         reason: "seeded failure".to_owned(),
                         actual: None,
                         citations: Vec::new(),
+                        rejected_citations: Vec::new(),
                         data: None,
                         detail,
                     },
@@ -209,6 +210,7 @@ impl EvidenceInvestigation {
                 run_id: None,
                 verifier_version: &version,
                 card_uid: subject_uid,
+                subject: None,
                 owner_card_uid: Some(subject_uid),
                 group_id: None,
                 deployment_environment: None,
@@ -238,7 +240,8 @@ impl EvidenceInvestigation {
     /// # Errors
     /// Returns malformed fixture arguments or MCP transport failures.
     fn request(name: &str, arguments: &Value) -> Result<CallToolRequestParams, McpJourneyError> {
-        Ok(CallToolRequestParams::new(name.to_owned()).with_arguments(
+        Ok(crate::connectivity::operation(
+            name,
             arguments
                 .as_object()
                 .ok_or("tool arguments are an object")?

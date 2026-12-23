@@ -87,7 +87,11 @@ test("execution_pages_are_stable_and_tenant_scoped", async ({ server, state }) =
 
   const as = (credential: string) => verify.Execution.connect(id, { client: WyrdClient.connect({ credential }) });
   const cardsOnly = await as(server.scopedApiKey("pages_cards", [{ resource: "cards", action: "read", scope: "all" }]));
-  expect((await cardsOnly.invocations()).execution_id).toBe(id);
+  await expect(cardsOnly.invocations()).rejects.toMatchObject(DENIED);
+  const allExecutions = await as(
+    server.scopedApiKey("pages_executions_all", [{ resource: "executions", action: "read", scope: "all" }]),
+  );
+  expect((await allExecutions.invocations()).execution_id).toBe(id);
   const runOnly = await as(server.scopedApiKey("pages_run", [{ resource: "verifier", action: "run", scope: "all" }]));
   await expect(runOnly.invocations()).rejects.toMatchObject(DENIED);
   await expect(runOnly.publications()).rejects.toMatchObject(DENIED);

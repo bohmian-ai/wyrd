@@ -33,4 +33,5 @@ pub mod schema;
 pub mod storage;
 pub mod stream_identity;
 pub mod tables;
+pub mod usage;
 pub mod vortex;

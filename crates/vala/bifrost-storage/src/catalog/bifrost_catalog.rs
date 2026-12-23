@@ -37,7 +37,7 @@ use crate::catalog::compaction::{
 use crate::catalog::iceberg_storage::{BifrostIcebergStorage, BifrostIcebergStorageFactory};
 use crate::catalog::storage::{iceberg_catalog_properties, warehouse_uri};
 use crate::catalog::wire::{
-    described_fields_from_stored_schema, entry_from_row, layout_wire_from_row,
+    described_fields_from_stored_schema, entry_from_listing, entry_from_row, layout_wire_from_row,
     reject_reserved_field_names,
 };
 use crate::catalog::{TableAlteration, TableRef, TenantTableBinding};
@@ -425,6 +425,17 @@ pub fn sealed_pin_count_for_test() -> usize {
 /// neither per-table nor unbounded reads.
 #[cfg(any(test, feature = "test-support"))]
 static TEST_CUT_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Cut metadata documents read from object storage, past the node's
+/// metadata cache, in serialized tests.
+#[cfg(any(test, feature = "test-support"))]
+static TEST_METADATA_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Resets and returns the cut metadata documents read from object storage.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_metadata_reads_for_test() -> usize {
+    TEST_METADATA_READS.swap(0, std::sync::atomic::Ordering::SeqCst)
+}
 
 /// Metadata reads still to be failed as object-store `NotFound`.
 #[cfg(any(test, feature = "test-support"))]
@@ -1787,29 +1798,26 @@ impl BifrostCatalog {
     /// fingerprint are derived from it, and the follower re-derives the same
     /// schema after resolution, so a caller that guesses either one is rejected.
     ///
+    /// It is the Arrow form of the current definition's Iceberg schema, the
+    /// same conversion the scan provider applies, so it answers from this
+    /// node's cached registration and definition and issues no statement
+    /// while both are warm. A caller holding a newer fingerprint evicts the
+    /// definition with [`Self::evict_current_definition`] and asks again.
+    ///
     /// # Errors
-    /// Returns a catalog error when the tenant does not own the registration or
-    /// the physical provider cannot be built.
+    /// Returns [`BifrostCatalogError::TableNotFound`] when the tenant does not
+    /// own the registration, and a catalog error when the current definition
+    /// cannot be loaded or its schema has no Arrow form.
     pub async fn assignment_schema(
         &self,
         table: &TableRef,
         tenant: DataTenantId,
     ) -> Result<SchemaRef, BifrostCatalogError> {
-        // Schema only: the provider is built from the loaded metadata document
-        // and dropped here, so this path opens no snapshot object.
-        let fqn = table.fqn();
-        let Some(_row) = self.lookup_table_row(&fqn, tenant).await? else {
-            return Err(BifrostCatalogError::TableNotFound(fqn));
-        };
-        let binding = TenantTableBinding::resolve((tenant, table.clone()))
-            .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))?;
-        let iceberg_table = self.catalog.load_table(&binding.table_ident()).await?;
-        let provider = IcebergStaticTableProvider::try_new_from_table(iceberg_table)
-            .await
-            .map_err(provider_error)?;
-        Ok(crate::schema::promote_utf8_to_view(
-            &datafusion::datasource::TableProvider::schema(&provider),
-        ))
+        self.registration(table, tenant).await?;
+        let definition = self.current_definition(table, tenant).await?;
+        let schema: SchemaRef =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&definition.schema)?);
+        Ok(crate::schema::promote_utf8_to_view(&schema))
     }
 
     /// List registrations visible under the exact tenant RLS bind.
@@ -1830,6 +1838,38 @@ impl BifrostCatalog {
         rows.iter()
             .filter(|row| BifrostNamespace::split_fqn(&row.fqn).is_some())
             .map(entry_from_row)
+            .collect()
+    }
+
+    /// List one bounded page of registrations under the exact tenant RLS
+    /// bind, in byte order of their FQN: those starting with `prefix` and
+    /// sorting after `after`, at most `limit`, in one statement.
+    ///
+    /// A registration whose namespace is no longer a [`BifrostNamespace`] is
+    /// left out, as [`Self::list_tables`] leaves it out, so a page may hold
+    /// fewer than `limit` entries.
+    ///
+    /// # Errors
+    /// Returns a catalog error when SQL or row projection fails.
+    pub async fn list_table_page(
+        &self,
+        tenant: DataTenantId,
+        prefix: &str,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<BifrostTableEntry>, BifrostCatalogError> {
+        let mut conn = self.postgres.tenant_conn(tenant).await?;
+        let rows = vala_sql::queries::olap_catalog::list_table_page(
+            &mut conn,
+            prefix,
+            after,
+            i64::from(limit),
+        )
+        .await?;
+        conn.commit().await?;
+        rows.iter()
+            .filter(|row| BifrostNamespace::split_fqn(&row.fqn).is_some())
+            .map(entry_from_listing)
             .collect()
     }
 
@@ -2236,8 +2276,9 @@ fn describe_metadata(
     Ok(BifrostTableDescription {
         entry: entry_from_row(row)?,
         table_version: definition.table_version,
-        user_fields: described.user_fields,
-        correlation_fields: described.correlation_fields,
+        user_fields: described.user,
+        correlation_fields: described.correlation,
+        envelope_fields: described.envelope,
         canonical_physical_fingerprint: builtin
             .and_then(|definition| (definition.canonical_physical_fingerprint)())
             .map(crate::tables::CanonicalPhysicalFingerprint::to_hex),

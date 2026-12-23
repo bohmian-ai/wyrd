@@ -24,6 +24,7 @@ use bifrost_oracle::catalog::{TableRef, TableUid};
 use bifrost_oracle::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
 use bifrost_oracle::oracle::AuthorizedQueryContext;
 use bifrost_oracle::scribe::ScribeImpl;
+use bifrost_oracle::tables::DomainTable as _;
 use bifrost_oracle::vortex::{SealedRun, VORTEX_EXTENSION};
 use chrono::{DateTime, Datelike as _, Utc};
 use secrecy::ExposeSecret;
@@ -34,15 +35,15 @@ use wyrd_client::{Bifrost, Principals};
 use wyrd_queue::variant::{EncodedVariant, WyrdJsonEncoderFactory};
 use wyrd_runtime::permission::PermissionSet;
 use wyrd_runtime::{Permission, Principal, PrincipalKind};
-use wyrd_server::query::scheduled::ScheduledQueryCaller;
-use wyrd_server::scribe_outbox::{ScribeSink, ScribeWrite};
-use wyrd_server::state::LimitsConfig;
-use wyrd_server::verification::engines::EngineOutcome;
-use wyrd_server::verification::health::RuntimeCapability;
-use wyrd_server::verification::hosted::HostedLimits;
-use wyrd_server::verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
-use wyrd_server::verification::runner::EngineScript;
-use wyrd_server::verification::{RuntimeLimits, VerificationRuntime};
+use wyrd_server_bifrost::AuthorizedQueryRunner;
+use wyrd_server_foundation::LimitsConfig;
+use wyrd_server_outbox::scribe_outbox::{ScribeSink, ScribeWrite};
+use wyrd_server_verification::engines::EngineOutcome;
+use wyrd_server_verification::health::RuntimeCapability;
+use wyrd_server_verification::hosted::HostedLimits;
+use wyrd_server_verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
+use wyrd_server_verification::runner::EngineScript;
+use wyrd_server_verification::{RuntimeLimits, VerificationRuntime};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, PrincipalId, PrincipalKindTag, RevokePrincipalRequest};
 use wyrd_spec::card::verifier::Check;
@@ -135,6 +136,7 @@ fn drift_outcome(report: Option<DriftReport>) -> Result<ExecutedOutcome, ServerJ
                 reason: "scored by the journey".to_owned(),
                 actual: None,
                 citations: Vec::new(),
+                rejected_citations: Vec::new(),
                 data: None,
                 detail: report.map(RequirementDetail::Drift),
             },
@@ -231,7 +233,7 @@ fn observed_in_current_month(now: DateTime<Utc>) -> Result<DateTime<Utc>, Server
 #[ignore = "requires the serialized Postgres-backed journey lane"]
 async fn two_bindings_share_one_client_observation() -> Result<(), ServerJourneyError> {
     let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::for_targets(&[
-        wyrd_server::config::ServerTarget::Combined,
+        wyrd_server_foundation::ServerTarget::Combined,
     ]))
     .await?;
     let tenant = cluster.data_tenant_id();
@@ -303,7 +305,7 @@ async fn two_bindings_share_one_client_observation() -> Result<(), ServerJourney
     scribe.flush_bifrost().await?;
     cluster.refresh_oracle_snapshots().await?;
 
-    let runtime = VerificationRuntime::builder(oracle.state())
+    let runtime = VerificationRuntime::builder(oracle.state().verification_state())
         .build()
         .ok_or("the runtime did not compose")?;
     let stop = CancellationToken::new();
@@ -790,6 +792,7 @@ impl<'a> ResultLayoutJourney<'a> {
                 run_id: None,
                 verifier_version: "1.0.0",
                 card_uid: &self.subject,
+                subject: None,
                 owner_card_uid: Some(&self.subject),
                 group_id: None,
                 deployment_environment: None,
@@ -981,8 +984,8 @@ async fn query_texts(
     sql: String,
 ) -> Result<Vec<Vec<Option<String>>>, ServerJourneyError> {
     let mut batches = Vec::new();
-    ScheduledQueryCaller::new(
-        server.state().clone(),
+    AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&server.state().bifrost),
         scheduled_context(tenant)?,
         CancellationToken::new(),
     )
@@ -991,6 +994,8 @@ async fn query_texts(
             params: Vec::new(),
             sql,
             deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
         },
         |batch| {
             batches.push(batch);
@@ -1015,8 +1020,8 @@ async fn query_rows(
     tenant: DataTenantId,
     sql: String,
 ) -> Result<u64, ServerJourneyError> {
-    let outcome = ScheduledQueryCaller::new(
-        oracle.state().clone(),
+    let outcome = AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&oracle.state().bifrost),
         scheduled_context(tenant)?,
         CancellationToken::new(),
     )
@@ -1024,6 +1029,8 @@ async fn query_rows(
         params: Vec::new(),
         sql,
         deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
     })
     .await?;
     Ok(outcome.rows)
@@ -1161,14 +1168,16 @@ async fn typed_builtin_payloads_are_queryable() -> Result<(), ServerJourneyError
 
 /// Every built-in and a dynamic table share one attribution envelope.
 ///
-/// Each of the ten freshly provisioned built-ins describes, through the
-/// public HTTP route, exactly `subject_card_uid` then `run_id` as writer
-/// correlation inputs, its declared ledger layout as the resolved layout, and
-/// the six shared dimensions once each as nullable text, with no managed or
+/// Each freshly provisioned built-in describes, through the public HTTP
+/// route, exactly `subject_card_uid` then `run_id` as writer correlation
+/// inputs, its declared ledger layout as the resolved layout, and the six
+/// shared dimensions once each as nullable text, except
+/// `bifrost.system.usage_hourly`, which declares none, with no managed or
 /// retired `card_uid`/`owner_card_uid` name among its own fields. A dynamic
 /// table describes its two declared fields and the same correlation inputs,
-/// and no shared dimension. All eleven tables plan a read of the seven managed
-/// columns, and the dynamic table refuses a read of a shared dimension.
+/// and no shared dimension. Every table but the System-only
+/// `bifrost.system.query_profiles` plans a read of the managed columns, and
+/// the dynamic table refuses a read of a shared dimension.
 /// Rows written by three producers carry their own origin: a verification
 /// result names its binding owner as workload and its subject Card, written
 /// by the tenant SYSTEM principal; a gateway call stores its own request as
@@ -1238,6 +1247,20 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
             &description.physical_layout,
             &(table.physical_layout)(),
         )?;
+        let dimensions = if (table.namespace, table.name)
+            == (
+                bifrost_oracle::tables::UsageHourlyTable::NAMESPACE,
+                bifrost_oracle::tables::UsageHourlyTable::NAME,
+            )
+            || (table.namespace, table.name)
+                == (
+                    bifrost_oracle::tables::StorageHourlyTable::NAMESPACE,
+                    bifrost_oracle::tables::StorageHourlyTable::NAME,
+                ) {
+            Vec::new()
+        } else {
+            vec![(wyrd_spec::vala::api::DataTypeSpec::Utf8, true)]
+        };
         for dimension in SHARED_DIMENSIONS {
             let declared: Vec<_> = description
                 .user_fields
@@ -1245,14 +1268,17 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
                 .filter(|field| field.name == dimension)
                 .map(|field| (field.data_type.clone(), field.nullable))
                 .collect();
-            expect_eq(
-                &format!("{fqn} {dimension}"),
-                &declared,
-                &vec![(wyrd_spec::vala::api::DataTypeSpec::Utf8, true)],
-            )?;
+            expect_eq(&format!("{fqn} {dimension}"), &declared, &dimensions)?;
         }
+        let is_run_cards = (table.namespace, table.name)
+            == (
+                bifrost_oracle::tables::RunCardsTable::NAMESPACE,
+                bifrost_oracle::tables::RunCardsTable::NAME,
+            );
         if let Some(field) = description.user_fields.iter().find(|field| {
-            is_managed_column(&field.name) || ["card_uid", "owner_card_uid"].contains(&&*field.name)
+            is_managed_column(&field.name)
+                || (["card_uid", "owner_card_uid"].contains(&&*field.name)
+                    && !(is_run_cards && field.name == "card_uid"))
         }) {
             return Err(format!("{fqn} declares server-owned `{}`", field.name).into());
         }
@@ -1282,7 +1308,12 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
         .map(|column| column.field.name)
         .collect::<Vec<_>>()
         .join(", ");
-    for fqn in &fqns {
+    // Oracle refuses a direct query of executed query profiles to all but the
+    // System principal, so that table's envelope is only described.
+    for fqn in fqns
+        .iter()
+        .filter(|fqn| *fqn != "bifrost.system.query_profiles")
+    {
         journey
             .rows(format!("SELECT {managed} FROM {fqn} LIMIT 1"))
             .await
@@ -1434,6 +1465,7 @@ async fn trusted_delivery_preserves_each_origin() -> Result<(), ServerJourneyErr
                 run_id: None,
                 verifier_version: "1.0.0",
                 card_uid: &agent,
+                subject: None,
                 owner_card_uid: Some(&root),
                 group_id: None,
                 deployment_environment: Some(environment),
@@ -2731,6 +2763,7 @@ impl TypedPayloadJourney {
                     run_id: None,
                     verifier_version: "1.0.0",
                     card_uid: &subject,
+                    subject: None,
                     owner_card_uid: Some(&subject),
                     group_id: None,
                     deployment_environment: None,
@@ -2850,19 +2883,25 @@ async fn query_json(
     sql: String,
 ) -> Result<Vec<Vec<Value>>, ServerJourneyError> {
     let mut batches = Vec::new();
-    ScheduledQueryCaller::new(server.state().clone(), context, CancellationToken::new())
-        .run_with(
-            BifrostQueryRequest {
-                sql,
-                params: Vec::new(),
-                deadline_ms: Some(30_000),
-            },
-            |batch| {
-                batches.push(batch);
-                Ok(())
-            },
-        )
-        .await?;
+    AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&server.state().bifrost),
+        context,
+        CancellationToken::new(),
+    )
+    .run_with(
+        BifrostQueryRequest {
+            sql,
+            params: Vec::new(),
+            deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
+        },
+        |batch| {
+            batches.push(batch);
+            Ok(())
+        },
+    )
+    .await?;
     let Some(schema) = batches.first().map(RecordBatch::schema) else {
         return Ok(Vec::new());
     };
@@ -2911,7 +2950,7 @@ async fn assert_verifier(
         .await?)
 }
 
-/// Body of `POST /v1/verification/enqueue` asking `verifier` to judge
+/// Body of `POST /v1/tenants/{tenantKey}/verification/enqueue` asking `verifier` to judge
 /// `subject` over the caller-supplied `inputs` declarations.
 fn enqueue_body(verifier: &CardUid, subject: &CardUid, inputs: Value) -> Value {
     json!({ "verifier_card_uid": verifier, "card_uid": subject, "inputs": inputs })
@@ -3016,7 +3055,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
     let started: Value = delegated
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
             Some(&enqueue_body(
                 &verifier,
                 &subject,
@@ -3054,7 +3093,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
     let view: Value = delegated
         .request_json::<(), _>(
             reqwest::Method::GET,
-            &format!("/v1/verification/executions/{execution}"),
+            &format!("/v1/tenants/test-tenant-1/verification/executions/{execution}"),
             None,
         )
         .await?;
@@ -3072,7 +3111,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
         async |outcome: EngineOutcome, done: &[&str]| -> Result<ExecutionRow, ServerJourneyError> {
             let script = EngineScript::default();
             script.push_unheld(outcome);
-            let runtime = VerificationRuntime::builder(server.state())
+            let runtime = VerificationRuntime::builder(server.state().verification_state())
                 .engine_script(script)
                 .build()
                 .ok_or("the runtime did not compose")?;
@@ -3096,7 +3135,7 @@ async fn queued_subject_authority_survives_restart() -> Result<(), ServerJourney
     let first = settled(EngineOutcome::Retry(retryable), &["retrying"]).await?;
     seed.make_retry_due(execution).await?;
     let second = settled(
-        EngineOutcome::Completed(drift_outcome(None)?),
+        EngineOutcome::Completed(drift_outcome(None)?.into()),
         &["completed", "errored"],
     )
     .await?;
@@ -3196,7 +3235,7 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
         let accepted: Value = client
             .request_json(
                 reqwest::Method::POST,
-                "/v1/verification/enqueue",
+                "/v1/tenants/test-tenant-1/verification/enqueue",
                 Some(&enqueue_body(
                     &verifier,
                     &subject,
@@ -3244,7 +3283,7 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
     let settle = || tokio::time::sleep(lease / 3);
 
     let script = EngineScript::default();
-    let runtime = VerificationRuntime::builder(server.state())
+    let runtime = VerificationRuntime::builder(server.state().verification_state())
         .limits(RuntimeLimits {
             execution_slots: 1,
             lease,
@@ -3257,7 +3296,7 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
     let stop = CancellationToken::new();
     let task = tokio::spawn(runtime.run(stop.clone()));
 
-    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let done = enqueue().await?;
     let completed = reached(done, "completed").await?;
     if cancel(done).await? || seed.execution(done).await? != completed {
@@ -3265,7 +3304,7 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
     }
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let stopped = enqueue().await?;
     entered(&script, 2).await?;
     if !cancel(stopped).await? || cancel(stopped).await? {
@@ -3284,7 +3323,7 @@ async fn cancel_and_revocation_fence_unfinished_work() -> Result<(), ServerJourn
     }
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let active = enqueue().await?;
     entered(&script, 3).await?;
     let waiting = enqueue().await?;
@@ -3429,16 +3468,18 @@ impl StatusJourney {
     /// # Errors
     /// Returns a description when the runtime does not compose.
     fn runtime(&self, script: &EngineScript) -> Result<VerificationRuntime, ServerJourneyError> {
-        Ok(VerificationRuntime::builder(self.server.state())
-            .limits(RuntimeLimits {
-                execution_slots: 1,
-                lease: Duration::from_secs(3),
-                poll_interval: Duration::from_millis(100),
-                ..RuntimeLimits::default()
-            })
-            .engine_script(script.clone())
-            .build()
-            .ok_or("the runtime did not compose")?)
+        Ok(
+            VerificationRuntime::builder(self.server.state().verification_state())
+                .limits(RuntimeLimits {
+                    execution_slots: 1,
+                    lease: Duration::from_secs(3),
+                    poll_interval: Duration::from_millis(100),
+                    ..RuntimeLimits::default()
+                })
+                .engine_script(script.clone())
+                .build()
+                .ok_or("the runtime did not compose")?,
+        )
     }
 
     /// Enqueue one assertion over the public route and wait until it is
@@ -3451,7 +3492,7 @@ impl StatusJourney {
             .client
             .request_json(
                 reqwest::Method::POST,
-                "/v1/verification/enqueue",
+                "/v1/tenants/test-tenant-1/verification/enqueue",
                 Some(&enqueue_body(
                     &self.verifier,
                     &self.subject,
@@ -3472,7 +3513,7 @@ impl StatusJourney {
             .client
             .request_json(
                 reqwest::Method::POST,
-                &format!("/v1/verification/executions/{execution}/cancel"),
+                &format!("/v1/tenants/test-tenant-1/verification/executions/{execution}/cancel"),
                 None::<&Value>,
             )
             .await?;
@@ -3488,7 +3529,7 @@ impl StatusJourney {
             .admin
             .request_json(
                 reqwest::Method::GET,
-                &format!("/v1/verification/executions/{execution}"),
+                &format!("/v1/tenants/test-tenant-1/verification/executions/{execution}"),
                 None::<&Value>,
             )
             .await?;
@@ -3524,6 +3565,8 @@ impl StatusJourney {
                 params: Vec::new(),
                 sql,
                 deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
             })
             .await?;
         let mut rows = Vec::new();
@@ -3679,8 +3722,9 @@ fn batch_texts(batch: &RecordBatch) -> Result<Vec<Vec<Option<String>>>, ServerJo
 /// With no runner, a Service enqueues one assertion over the public route
 /// and cancels it over the public route. Verify's newest-status query lists
 /// it `cancelled`; its one status row carries `sequence` 0, the execution's
-/// Verifier and stored subject and actor, and no other content or
-/// correlation; the public execution view agrees. Cancelling it again answers `cancelled` and records
+/// Verifier and stored subject and actor, the sanitized cancellation error as
+/// its value, and no other content or correlation; the public execution view
+/// agrees. Cancelling it again answers `cancelled` and records
 /// no second row.
 ///
 /// # Errors
@@ -3727,7 +3771,7 @@ async fn pending_cancellation_records_cancelled_status() -> Result<(), ServerJou
     ];
     expected.extend(std::iter::repeat_n(None, 11));
     expected.extend([Some(journey.subject.to_string()), None]);
-    expected.push(Some("true".to_owned()));
+    expected.push(Some("false".to_owned()));
     expect_eq("the cancelled status row", &rows, &vec![expected])?;
     if journey.inspected(execution).await? != "cancelled" {
         return Err("the execution view disagrees with the listed status".into());
@@ -3767,7 +3811,7 @@ async fn runner_transitions_record_lifecycle_status() -> Result<(), ServerJourne
         message: format!("the scripted attempt failed with {code}"),
     };
 
-    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let completed = journey.enqueue().await?;
     journey.await_newest(completed, "completed").await?;
     journey
@@ -3792,7 +3836,7 @@ async fn runner_transitions_record_lifecycle_status() -> Result<(), ServerJourne
         .await?;
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let held = journey.enqueue().await?;
     journey.await_newest(held, "running").await?;
     script.release();
@@ -3864,7 +3908,7 @@ async fn running_cancellation_and_revocation_record_cancelled_status()
     let task = tokio::spawn(journey.runtime(&script)?.run(stop.clone()));
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let stopped = journey.enqueue().await?;
     journey.await_newest(stopped, "running").await?;
     if journey.cancel(stopped).await? != "cancelled" {
@@ -3873,7 +3917,7 @@ async fn running_cancellation_and_revocation_record_cancelled_status()
     journey.await_newest(stopped, "cancelled").await?;
     script.release();
     // The one slot runs the probe only after the released worker settles.
-    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push_unheld(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let probe = journey.enqueue().await?;
     journey.await_newest(probe, "completed").await?;
     if journey.seed.execution(stopped).await?.status != "cancelled" {
@@ -3884,7 +3928,7 @@ async fn running_cancellation_and_revocation_record_cancelled_status()
         .await?;
 
     script.hold();
-    script.push(EngineOutcome::Completed(drift_outcome(None)?));
+    script.push(EngineOutcome::Completed(drift_outcome(None)?.into()));
     let active = journey.enqueue().await?;
     journey.await_newest(active, "running").await?;
     let waiting = journey.enqueue().await?;
@@ -4028,7 +4072,7 @@ async fn delegated_input_reads_keep_history() -> Result<(), ServerJourneyError> 
     let started: Value = delegated
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
             Some(&enqueue_body(
                 &verifier,
                 &subject,
@@ -4039,7 +4083,7 @@ async fn delegated_input_reads_keep_history() -> Result<(), ServerJourneyError> 
         .await?;
     let execution = await_queued(&seed, &started).await?;
 
-    let runtime = VerificationRuntime::builder(server.state())
+    let runtime = VerificationRuntime::builder(server.state().verification_state())
         .build()
         .ok_or("the runtime did not compose")?;
     let stop = CancellationToken::new();
@@ -4133,7 +4177,7 @@ async fn scheduled_owner_authority_is_retained() -> Result<(), ServerJourneyErro
     seed.activate(owner_principal, &owner).await?;
     seed.make_binding_due(binding).await?;
 
-    let runtime = VerificationRuntime::builder(server.state())
+    let runtime = VerificationRuntime::builder(server.state().verification_state())
         .build()
         .ok_or("the runtime did not compose")?;
     let stop = CancellationToken::new();
@@ -4306,7 +4350,7 @@ async fn reloaded_authority_cannot_widen_gateway_access() -> Result<(), ServerJo
             &initiating,
             axum::http::Request::builder()
                 .method("POST")
-                .uri("/v1/verification/enqueue")
+                .uri("/v1/tenants/test-tenant-1/verification/enqueue")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(serde_json::to_vec(&enqueue_body(
                     &verifier,
@@ -4333,7 +4377,9 @@ async fn reloaded_authority_cannot_widen_gateway_access() -> Result<(), ServerJo
             .oneshot_authenticated(
                 &initiating,
                 axum::http::Request::builder()
-                    .uri(format!("/v1/verification/executions/{execution}"))
+                    .uri(format!(
+                        "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+                    ))
                     .body(axum::body::Body::empty())?,
             )
             .await?;
@@ -4359,7 +4405,7 @@ async fn reloaded_authority_cannot_widen_gateway_access() -> Result<(), ServerJo
         .ok_or("the queued execution is claimable")?;
     conn.commit().await?;
     let system = PrincipalId::new(seed.system_principal());
-    let call = |subject: Option<CardUid>| wyrd_server::components::gateway::GatewayCallRequest {
+    let call = |subject: Option<CardUid>| wyrd_server_gateway::GatewayCallRequest {
         operation: wyrd_spec::gateway::GatewayOperation::ChatCompletions,
         ingress: wyrd_gateway::IngressDialect::OpenAi,
         model: wyrd_spec::gateway::ModelRef::from_projection("openai/gpt-test")
@@ -4375,8 +4421,8 @@ async fn reloaded_authority_cannot_widen_gateway_access() -> Result<(), ServerJo
         usage_bound: None,
         timeout: Duration::from_secs(10),
         subject: subject.map(|card_uid| {
-            wyrd_server::components::gateway::GatewayCallAttribution::Resolved(
-                wyrd_server::components::gateway::GatewayCallContext {
+            wyrd_server_gateway::GatewayCallAttribution::Resolved(
+                wyrd_server_outbox::GatewayCallContext {
                     subject_card_uid: Some(card_uid),
                     ..Default::default()
                 },
@@ -4384,10 +4430,11 @@ async fn reloaded_authority_cannot_widen_gateway_access() -> Result<(), ServerJo
         }),
         prompt_provider: None,
     };
-    let reloaded = wyrd_server::components::auth::Caller::accepted(&claimed.authority, system);
-    if let Ok(response) = wyrd_server::components::gateway::GatewayInvocation::new(server.state())
-        .invoke(&reloaded, call(Some(claimed.card_uid.clone())))
-        .await
+    let reloaded = wyrd_server_auth::Caller::accepted(&claimed.authority, system);
+    if let Ok(response) =
+        wyrd_server_gateway::GatewayInvocation::new(server.state().gateway_state())
+            .invoke(&reloaded, call(Some(claimed.card_uid.clone())))
+            .await
     {
         return Err(format!(
             "the reloaded authority reached the model: {}",
@@ -4540,7 +4587,7 @@ async fn shared_startup_uses_complete_injected_engines() -> Result<(), ServerJou
         .await?;
     let oversized = reqwest::Client::new()
         .post(format!(
-            "{}/v1/cards/upload/init",
+            "{}/v1/tenants/test-tenant-1/cards/upload/init",
             server.base_url().ok_or("the server is bound")?
         ))
         .header("x-wyrd-access-token", format!("Bearer {token}"))
@@ -4673,10 +4720,24 @@ impl RefreshJourney {
     /// # Errors
     /// Returns a request error or a description of a refused write.
     async fn deploy(&self, admin: &str, prefix: &str) -> Result<(), ServerJourneyError> {
+        self.deploy_in(self.server.pg_fixture().tenant_slug(), admin, prefix)
+            .await
+    }
+
+    /// Store `admin`'s tenant deployment `acme` under `tenant_slug`.
+    ///
+    /// # Errors
+    /// Returns a request error or a description of a refused write.
+    async fn deploy_in(
+        &self,
+        tenant_slug: &str,
+        admin: &str,
+        prefix: &str,
+    ) -> Result<(), ServerJourneyError> {
         let response = self
             .http
             .put(format!(
-                "{}/v1/admin/gateway/provider-deployments/acme",
+                "{}/v1/tenants/{tenant_slug}/admin/gateway/provider-deployments/acme",
                 self.base
             ))
             .header("x-wyrd-access-token", format!("Bearer {admin}"))
@@ -4866,7 +4927,7 @@ async fn engine_owned_refresh_preserves_tenant_changes() -> Result<(), ServerJou
         &four,
     )?;
 
-    journey.deploy(&b, "bee").await?;
+    journey.deploy_in("refresh-other", &b, "bee").await?;
     let bee = reaches("bee");
     expect_eq(
         "B's own route",
@@ -4947,7 +5008,7 @@ async fn silent_listener_stall_falls_back_and_recovers() -> Result<(), ServerJou
 
     subscribed(&proxy, SNAPSHOT_CHANNEL).await?;
     journey.deploy(&a, "one").await?;
-    journey.deploy(&b, "bee").await?;
+    journey.deploy_in("stall-other", &b, "bee").await?;
     let (one, bee) = (reaches("one"), reaches("bee"));
     expect_eq(
         "A's cached route",
@@ -5232,7 +5293,7 @@ async fn listener_loss_disables_cache_before_reconnect() -> Result<(), ServerJou
     let listeners: Vec<i32> = sqlx::query_scalar(
         "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND query = $1",
     )
-    .bind(format!("LISTEN \"{CHANNEL}\""))
+    .bind(format!("LISTEN \"{CHANNEL}\";"))
     .fetch_all(&superuser)
     .await?;
     expect_eq("listener backends", &listeners.len(), &1)?;
@@ -5433,7 +5494,10 @@ async fn shared_shutdown_drains_producers_workers_and_acknowledgements()
     let metadata = json!({"mode": "metadata", "payload_fields": []});
     let policy = journey
         .http
-        .put(format!("{}/v1/admin/gateway/capture-policy", journey.base))
+        .put(format!(
+            "{}/v1/tenants/test-tenant-1/admin/gateway/capture-policy",
+            journey.base
+        ))
         .header("x-wyrd-access-token", format!("Bearer {token}"))
         .json(&metadata)
         .send()
@@ -5483,7 +5547,10 @@ async fn shared_shutdown_drains_producers_workers_and_acknowledgements()
     }
     let accepted: Value = journey
         .http
-        .post(format!("{}/v1/verification/enqueue", journey.base))
+        .post(format!(
+            "{}/v1/tenants/test-tenant-1/verification/enqueue",
+            journey.base
+        ))
         .header("x-wyrd-access-token", format!("Bearer {enqueuer}"))
         .json(&enqueue_body(
             &verifier,
@@ -6444,7 +6511,7 @@ fn trace_spec(requirements: &[(&str, &str, Value)]) -> Value {
     json!({ "inputs": { "trace": { "type": "trace" } }, "requirements": requirements })
 }
 
-/// The `POST /v1/verification/{route}` body judging `subject` with
+/// The `POST /v1/tenants/{tenantKey}/verification/{route}` body judging `subject` with
 /// `verifier` over `trace`.
 fn trace_body(verifier: &CardUid, subject: &CardUid, trace: TraceId) -> Value {
     enqueue_body(
@@ -6467,7 +6534,7 @@ async fn execute_trace(
     Ok(client
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/execute",
+            "/v1/tenants/test-tenant-1/verification/execute",
             Some(&trace_body(verifier, subject, trace)),
         )
         .await?)
@@ -6698,9 +6765,12 @@ async fn visible_trace_spans_preserve_binding_ownership() -> Result<(), ServerJo
             .as_array()
             .into_iter()
             .flatten()
-            .all(|requirement| requirement["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.contains("query forbidden"))),
+            .all(
+                |requirement| requirement["reason"].as_str().is_some_and(|reason| {
+                    reason.contains("query forbidden")
+                        || reason.contains("WYRD_PERMISSION_403_DENIED_RBAC")
+                })
+            ),
         "the ordinary query refusal decides: {denied}"
     );
 
@@ -6786,12 +6856,12 @@ async fn late_trace_spans_require_new_verification() -> Result<(), ServerJourney
     let accepted: Value = admin
         .request_json(
             reqwest::Method::POST,
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
             Some(&trace_body(&verifier, &checkout, trace)),
         )
         .await?;
     let execution = await_queued(&seed, &accepted).await?;
-    let runtime = VerificationRuntime::builder(server.state())
+    let runtime = VerificationRuntime::builder(server.state().verification_state())
         .build()
         .ok_or("the runtime did not compose")?;
     let stop = CancellationToken::new();
@@ -7008,8 +7078,11 @@ struct StoredBlooms {
 }
 
 impl StoredBlooms {
-    /// Walk `root` and total the Bloom filters of every Vortex file, apart
-    /// for the audit log, whose writes follow reads rather than the writers.
+    /// Walk `root` and total the Bloom filters of the [`EXPLORED`] tables'
+    /// Vortex files, apart for the audit log, whose writes follow reads
+    /// rather than the writers. Every other table is skipped: background
+    /// owners such as the usage projector publish their own tables, with
+    /// their own Bloom declarations, while a round is measured.
     ///
     /// Returns the eight writer tables' total, then the audit log's.
     ///
@@ -7025,9 +7098,14 @@ impl StoredBlooms {
                     pending.push(path);
                     continue;
                 }
+                let shown = path.to_string_lossy();
                 if path
                     .extension()
                     .is_none_or(|extension| extension != VORTEX_EXTENSION)
+                    || !EXPLORED.iter().any(|explored| {
+                        let table = explored.table.trim_start_matches("bifrost.");
+                        shown.contains(&format!("/{}/", table.replace('.', "/")))
+                    })
                 {
                     continue;
                 }
@@ -7164,7 +7242,7 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
             &gateway_admin,
             axum::http::Request::builder()
                 .method("PUT")
-                .uri("/v1/admin/gateway/capture-policy")
+                .uri("/v1/tenants/test-tenant-1/admin/gateway/capture-policy")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(
                     json!({ "mode": "metadata", "payload_fields": [] }).to_string(),
@@ -7376,6 +7454,7 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
                     run_id: None,
                     verifier_version: "1.0.0",
                     card_uid: subject,
+                    subject: None,
                     owner_card_uid: Some(&release.uid),
                     group_id: None,
                     deployment_environment: Some(release.environment),
@@ -7767,7 +7846,7 @@ async fn settle_all(
     seed: &VerificationFixture,
     count: usize,
 ) -> Result<Vec<ExecutionRow>, ServerJourneyError> {
-    let runtime = VerificationRuntime::builder(server.state())
+    let runtime = VerificationRuntime::builder(server.state().verification_state())
         .build()
         .ok_or("the runtime did not compose")?;
     let stop = CancellationToken::new();
@@ -7858,7 +7937,7 @@ async fn completed_result_lookup_preserves_evidence() -> Result<(), ServerJourne
         let accepted: Value = admin
             .request_json(
                 reqwest::Method::POST,
-                "/v1/verification/enqueue",
+                "/v1/tenants/test-tenant-1/verification/enqueue",
                 Some(&trace_body(&verifier, &checkout, trace)),
             )
             .await?;
@@ -8171,7 +8250,7 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
         let accepted: Value = service
             .request_json(
                 reqwest::Method::POST,
-                "/v1/verification/enqueue",
+                "/v1/tenants/test-tenant-1/verification/enqueue",
                 Some(&json!({
                     "verifier_card_uid": turn_check,
                     "card_uid": agent,
@@ -8230,6 +8309,174 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
         }
     }
     cluster.shutdown().await?;
+    Ok(())
+}
+
+/// Reading one execution costs the same PostgreSQL work whatever its session
+/// holds (REQ-034).
+///
+/// The Verify execution page reads a session execution through
+/// `GET /v1/tenants/{tenantKey}/verification/executions/{id}` once per selection, then pages its
+/// recorded members through one analytical read. The `support` Service
+/// enqueues one conversation of one turn and another of fifty; the
+/// production runtime judges the turns and hands each group off once. Read
+/// inside one caller span, the one-member execution is read twice and the
+/// fifty-member execution once: each lists exactly its own turns, and the
+/// later reads run no PostgreSQL statement the first did not, nor more of
+/// them, so the endpoint's own SQL never grows with the session's members.
+///
+/// # Errors
+/// Returns cluster, declaration, credential, route, runtime, or decoding
+/// errors.
+///
+/// # Panics
+/// Panics when a read fails, lists other members, or a later read runs a
+/// PostgreSQL statement the first did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_members()
+-> Result<(), ServerJourneyError> {
+    use tracing::Instrument as _;
+    use wyrd_client::verify::Execution;
+    use wyrd_spec::verification::execution::VerificationExecutionState;
+
+    let statements = wyrd_testing::StatementCapture::installed(&["ui.execution"]);
+    let started = Box::pin(WyrdTestServer::start_bound()).await?;
+    let server = &started;
+    let tenant = server.data_tenant_id();
+    for table in ["execution_inputs", "results"] {
+        server
+            .ensure_builtin_table_for_test(tenant, "verification", table)
+            .await?;
+    }
+    let seed = VerificationFixture::provision(server.state(), tenant).await?;
+    let bootstrap = server
+        .bootstrap_service("members-admin", &["admin"])
+        .await?;
+    let admin = native_client(
+        server,
+        bootstrap
+            .api_key()
+            .ok_or("the admin has an API key")?
+            .expose_secret(),
+    )?;
+    let receipt = Box::pin(
+        wyrd_client::cards::Cards::connect_with(&admin)
+            .await?
+            .declare_from_path(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../fixtures/cards/verify_in_real_time/support.yaml"
+            )),
+    )
+    .await?;
+    let uid = |name: &str| {
+        receipt
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.card_ref.name.as_str() == name)
+            .and_then(|outcome| outcome.card_ref.uid.clone())
+            .ok_or(format!("the receipt names {name}"))
+    };
+    let (agent, turn_check) = (uid("assistant-agent")?, uid("turn-check")?);
+    let root = receipt.root.uid.clone().ok_or("the Service has a UID")?;
+    let machine = server
+        .credential_registered_service(&receipt.root, &["editor"])
+        .await?;
+    let token = server
+        .exchange_api_key_for_workload(
+            machine.api_key().ok_or("the Service has an API key")?,
+            &root,
+        )
+        .await?;
+    let service = native_client(server, &token)?;
+    let mut turns: BTreeMap<&str, Vec<ExecutionId>> = BTreeMap::new();
+    for (group, count) in [("one", 1), ("fifty", 50)] {
+        for _ in 0..count {
+            let accepted: Value = service
+                .request_json(
+                    reqwest::Method::POST,
+                    "/v1/tenants/test-tenant-1/verification/enqueue",
+                    Some(&json!({
+                        "verifier_card_uid": turn_check,
+                        "card_uid": agent,
+                        "group_id": group,
+                        "inputs": {"turn": {"kind": "json", "value": {"answer": "a"}}},
+                    })),
+                )
+                .await?;
+            turns
+                .entry(group)
+                .or_default()
+                .push(await_queued(&seed, &accepted).await?);
+        }
+    }
+    settle_all(server, &seed, 51 + 2).await?;
+    let mut sessions = BTreeMap::new();
+    for execution in seed.executions().await? {
+        let state = Execution::connect_with(execution, &admin)
+            .await?
+            .status()
+            .await?;
+        if let (Some(group), Some(_)) = (state.group_id, state.group) {
+            sessions.insert(group.to_string(), execution);
+        }
+    }
+
+    let reader = server.bootstrap_user("members-reader", &["admin"]).await?;
+    let jwt = reader.jwt().ok_or("a user carries a token")?.to_owned();
+    let mut costs = Vec::new();
+    for group in ["one", "one", "fifty"] {
+        let execution = sessions
+            .get(group)
+            .ok_or(format!("the {group} session ran: {sessions:?}"))?;
+        let read = async {
+            let request = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/v1/tenants/test-tenant-1/verification/executions/{execution}"
+                ))
+                .body(axum::body::Body::empty())?;
+            let response = server.oneshot_authenticated(&jwt, request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16 << 20).await?;
+            assert_eq!(status, axum::http::StatusCode::OK, "{bytes:?}");
+            Ok::<_, ServerJourneyError>(bytes)
+        };
+        statements.take();
+        let bytes = read.instrument(tracing::info_span!("ui.execution")).await?;
+        let executed = statements
+            .take()
+            .into_iter()
+            .map(|(_, sql)| sql)
+            .collect::<Vec<_>>();
+        let state: VerificationExecutionState = serde_json::from_slice(&bytes)?;
+        let listed: Vec<Vec<ExecutionId>> = state
+            .group
+            .ok_or("a session execution names its members")?
+            .sources
+            .into_values()
+            .map(|source| source.execution_ids)
+            .collect();
+        assert_eq!(
+            listed,
+            vec![turns[group].clone(), turns[group].clone()],
+            "{group} lists exactly its own turns under both slots"
+        );
+        costs.push(executed);
+    }
+    assert!(!costs[0].is_empty(), "the first read loads its execution");
+    for cost in &costs[1..] {
+        assert!(
+            cost.len() <= costs[0].len() && cost.iter().all(|sql| costs[0].contains(sql)),
+            "the member count adds no PostgreSQL work: {costs:#?}"
+        );
+    }
+    assert_eq!(
+        costs[2].len(),
+        costs[1].len(),
+        "fifty members cost what one does: {costs:#?}"
+    );
+    started.shutdown().await?;
     Ok(())
 }
 
@@ -8390,7 +8637,7 @@ async fn queued_origins_share_ack_gated_admission() -> Result<(), ServerJourneyE
     }
     direct().await?;
     seed.make_binding_due(binding).await?;
-    let runtime = VerificationRuntime::builder(server.state())
+    let runtime = VerificationRuntime::builder(server.state().verification_state())
         .build()
         .ok_or("the runtime did not compose")?;
     let stop = CancellationToken::new();
@@ -8686,7 +8933,7 @@ async fn custom_query_preserves_evidence_and_limits() -> Result<(), ServerJourne
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires the serialized Postgres-backed journey lane"]
 async fn scaled_outboxes_preserve_sdk_evidence() -> Result<(), ServerJourneyError> {
-    use wyrd_server::config::ServerTarget;
+    use wyrd_server_foundation::ServerTarget;
     const EXECUTIONS: usize = 40;
     for (targets, cpu) in [
         (&[ServerTarget::Combined][..], 4),
@@ -8736,7 +8983,7 @@ async fn scaled_outboxes_preserve_sdk_evidence() -> Result<(), ServerJourneyErro
         )?
         .request_json::<_, Value>(
             reqwest::Method::POST,
-            "/v1/verification/enqueue",
+            "/v1/tenants/test-tenant-1/verification/enqueue",
             Some(&enqueue_body(&verifier, &subject, inputs.clone())),
         )
         .await;
@@ -8755,13 +9002,13 @@ async fn scaled_outboxes_preserve_sdk_evidence() -> Result<(), ServerJourneyErro
             let started: Value = client
                 .request_json(
                     reqwest::Method::POST,
-                    "/v1/verification/enqueue",
+                    "/v1/tenants/test-tenant-1/verification/enqueue",
                     Some(&enqueue_body(&verifier, &subject, inputs.clone())),
                 )
                 .await?;
             accepted.push(await_queued(&seed, &started).await?);
         }
-        let runtime = VerificationRuntime::builder(producer.state())
+        let runtime = VerificationRuntime::builder(producer.state().verification_state())
             .build()
             .ok_or("the runtime did not compose")?;
         let stop = CancellationToken::new();

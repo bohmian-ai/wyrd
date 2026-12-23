@@ -73,7 +73,7 @@ vortex-onpair = { workspace = true }
 
 [dev-dependencies]
 workspace-hack.workspace = true
-wyrd-spec = { workspace = true, features = ["server", "test-utils"] }
+wyrd-spec = { workspace = true, features = ["test-utils"] }
 wyrd-sql = { workspace = true, features = ["test-support"] }
 wyrd-benchmark = { workspace = true, features = ["bench"] }
 tokio = { workspace = true, features = ["time", "test-util", "net"] }

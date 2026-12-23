@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 // Generates every Evidence Thread projection from brand/palette.json (the one
 // canonical token source):
-//   brand/theme.css                                   workbench Tailwind theme
+//   brand/theme.css                                   SPA Tailwind theme
 //   docs/src/styles/wyrd-tokens.css                   docs site tokens
-//   packages/ui/src/lib/theme.css                     wyrd-ai-ui component tokens
 //   brand/logo.svg, brand/logo-light.svg, brand/app-icon.svg,
 //   docs/src/assets/wyrd-mark.svg, docs/public/favicon.svg   Wyrd mark renderings
 // Usage:
@@ -21,9 +20,9 @@ export function loadPalette() {
   return JSON.parse(readFileSync(join(here, 'palette.json'), 'utf8'));
 }
 
-// Evidence Thread has exactly two faces: Familjen Grotesk for interface and
-// reading, Fragment Mono for machine-shaped values.
-const FONT_KEYS = ['sans', 'mono'];
+// Evidence Thread faces: Inter for interface and reading, IBM Plex Mono for
+// machine-shaped values, and Caprasimo for the Wyrd wordmark only.
+const FONT_KEYS = ['sans', 'mono', 'wordmark'];
 const HEX = /^#[0-9A-Fa-f]{6}$/;
 
 // The README Wyrd mark geometry (docs/src/assets/wyrd-mark.svg as approved).
@@ -144,7 +143,13 @@ function fontLines(scale) {
   return FONT_KEYS.map((k) => `  --font-${k}: ${scale.fonts[k]};`);
 }
 
-/** Workbench: a Tailwind @theme mapping plus one block per [data-mode]. */
+/**
+ * Workbench: a Tailwind @theme mapping plus one block per mode. The host app
+ * imports this file and toggles `.dark` on <html>, so light also covers bare
+ * :root and dark covers `.dark`; [data-mode] still scopes a region to one mode.
+ */
+const WORKBENCH_SELECTORS = { light: ':root,\n[data-mode="light"]', dark: '.dark,\n[data-mode="dark"]' };
+
 function workbenchCss({ modes, scale, tokens }) {
   const theme = ['@theme {', ...fontLines(scale), `  --radius-wy: ${scale.radius};`];
   theme.push('  /* mode-aware color utilities: bg-*, text-*, border-* resolve per [data-mode] */');
@@ -153,7 +158,7 @@ function workbenchCss({ modes, scale, tokens }) {
   }
   theme.push('}');
   const modeBlocks = modes.map(
-    (mode) => `[data-mode="${mode}"] {\n${tokenLines(tokens, mode).join('\n')}\n}`
+    (mode) => `${WORKBENCH_SELECTORS[mode] ?? `[data-mode="${mode}"]`} {\n${tokenLines(tokens, mode).join('\n')}\n}`
   );
   // Plain :root copy so static pages (renders/) that load theme.css without Tailwind get the faces.
   const fonts = `:root {\n${fontLines(scale).join('\n')}\n}`;
@@ -162,24 +167,14 @@ function workbenchCss({ modes, scale, tokens }) {
 
 /**
  * Docs: the same tokens under the docs site's [data-theme] selector. Light also
- * covers bare :root as the no-JS default. Fonts are mode-independent.
+ * covers bare :root as the no-JS default. The docs stylesheet owns its reading faces.
  */
-function docsCss({ modes, scale, tokens }) {
-  const fonts = `:root {\n  /* fonts */\n${fontLines(scale).join('\n')}\n}`;
+function docsCss({ modes, tokens }) {
   const modeBlocks = modes.map((mode) => {
     const selector = mode === 'light' ? ':root,\n:root[data-theme="light"]' : `:root[data-theme="${mode}"]`;
     return `${selector} {\n${tokenLines(tokens, mode).join('\n')}\n}`;
   });
-  return [BANNER, '', fonts, '', ...modeBlocks, ''].join('\n');
-}
-
-/** wyrd-ai-ui: the workbench tokens without the Tailwind mapping, for any host page. */
-function packageCss({ modes, scale, tokens }) {
-  const fonts = `:root {\n${fontLines(scale).join('\n')}\n}`;
-  const modeBlocks = modes.map(
-    (mode) => `[data-mode="${mode}"] {\n${tokenLines(tokens, mode).join('\n')}\n}`
-  );
-  return [BANNER, '', fonts, '', ...modeBlocks, ''].join('\n');
+  return [BANNER, '', ...modeBlocks, ''].join('\n');
 }
 
 const BANNER = [
@@ -193,7 +188,7 @@ const BANNER = [
 /**
  * One Wyrd mark SVG. `mode` is `light`, `dark`, or `adaptive`; adaptive follows
  * the viewer's color scheme and is used where the embedding page cannot pass a
- * mode (favicons, the README). Wings are Declare, the spine is Retained Evidence,
+ * mode (favicons, the README). Wings are plum, the spine is Retained Evidence,
  * and the outline is Ink on light and Canvas on dark.
  */
 function markSvg({ tokens }, mode, size) {
@@ -223,7 +218,6 @@ export function renderTargets(palette) {
   return [
     { path: join(here, 'theme.css'), content: workbenchCss(palette) },
     { path: join(repo, 'docs/src/styles/wyrd-tokens.css'), content: docsCss(palette) },
-    { path: join(here, '../packages/ui/src/lib/theme.css'), content: packageCss(palette) },
     { path: join(here, 'logo.svg'), content: markSvg(palette, 'dark') },
     { path: join(here, 'logo-light.svg'), content: markSvg(palette, 'light') },
     { path: join(here, 'app-icon.svg'), content: markSvg(palette, 'adaptive') },

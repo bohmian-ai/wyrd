@@ -115,6 +115,8 @@ async fn physical_plan_cache_never_executes_template_and_releases_join_reservati
         params: Vec::new(),
         snapshots: vec![(table_uid, 0, Some(1))],
         verification_scope: planner::VerificationRowScope::NotApplicable,
+        service_population: planner::ServicePopulationScope::None,
+        row_limit: None,
         partition_cap: 1,
     };
     planner.put_physical_plan(key.clone(), template);
@@ -296,6 +298,7 @@ async fn bound_values_replace_placeholders_as_data() {
         &context,
         &statement(sql),
         &[QueryParam::String(hostile.to_owned())],
+        None,
     )
     .await
     {
@@ -308,7 +311,7 @@ async fn bound_values_replace_placeholders_as_data() {
         "bound text is not a literal: {shown}"
     );
     assert!(matches!(
-        Oracle::plan_logical(&session, &context, &statement(sql), &[]).await,
+        Oracle::plan_logical(&session, &context, &statement(sql), &[], None).await,
         Err(OracleExecutionError::Public(
             BifrostError::QueryInvalidSql { .. }
         ))
@@ -336,7 +339,9 @@ async fn gateway_payload_columns_require_payload_read_authority() {
         "SELECT count(*) FROM bifrost.gateway.calls",
         "SELECT * FROM bifrost.logs.records",
     ] {
-        if let Err(error) = Oracle::plan_logical(&session, &metadata, &statement(sql), &[]).await {
+        if let Err(error) =
+            Oracle::plan_logical(&session, &metadata, &statement(sql), &[], None).await
+        {
             panic!("metadata read {sql} was refused: {error}");
         }
     }
@@ -349,12 +354,14 @@ async fn gateway_payload_columns_require_payload_read_authority() {
     ] {
         assert!(
             matches!(
-                Oracle::plan_logical(&session, &metadata, &statement(sql), &[]).await,
+                Oracle::plan_logical(&session, &metadata, &statement(sql), &[], None).await,
                 Err(OracleExecutionError::Public(BifrostError::QueryForbidden))
             ),
             "{sql} reached payload without authority"
         );
-        if let Err(error) = Oracle::plan_logical(&session, &payload, &statement(sql), &[]).await {
+        if let Err(error) =
+            Oracle::plan_logical(&session, &payload, &statement(sql), &[], None).await
+        {
             panic!("payload authority was refused for {sql}: {error}");
         }
     }
@@ -425,10 +432,17 @@ fn execution_read_admits_only_managed_verification_tables() {
     let logs = resolved(BifrostNamespace::Logs, "records");
     authorize_resolved_tables(&family, &results)
         .expect("execution read admits the verification table");
-    assert!(matches!(
-        authorize_resolved_tables(&family, &logs),
-        Err(BifrostError::QueryForbidden)
-    ));
+    authorize_resolved_tables(
+        &family,
+        &resolved(BifrostNamespace::Github, "pull_request_reviews"),
+    )
+    .expect("execution read admits the PR review generations");
+    for denied in [logs.clone(), resolved(BifrostNamespace::Github, "other")] {
+        assert!(matches!(
+            authorize_resolved_tables(&family, &denied),
+            Err(BifrostError::QueryForbidden)
+        ));
+    }
     let table = context(&[Permission::bifrost_query_read()]);
     authorize_resolved_tables(&table, &logs).expect("the query grant admits its table");
     authorize_resolved_tables(&table, &results)
@@ -437,6 +451,351 @@ fn execution_read_admits_only_managed_verification_tables() {
         authorize_resolved_tables(&context(&[]), &results),
         Err(BifrostError::QueryForbidden)
     ));
+}
+
+/// Proves only the tenant SYSTEM principal reaches executed query
+/// profiles: a tenant admin holding tenant-wide query read is refused.
+///
+/// # Panics
+///
+/// Panics when a non-SYSTEM principal is admitted or SYSTEM is refused.
+#[test]
+fn executed_query_profiles_admit_only_the_system_principal() {
+    use crate::namespaces::BifrostNamespace;
+    use wyrd_runtime::PrincipalKind;
+
+    let tenant = DataTenantId::new_v7();
+    let binding = TenantTableBinding::resolve((
+        tenant,
+        TableRef::new(BifrostNamespace::Audit, "query_profiles"),
+    ))
+    .expect("tenant table binding");
+    let profiles = vec![(binding, TableUid::from_bytes([7; 16]))];
+    let mut context = payload_context(&[Permission::bifrost_query_read()]);
+    context.principal.tenant_id = tenant;
+    context.data_tenant_id = tenant;
+    context.principal.kind = PrincipalKind::TenantAdmin;
+
+    assert!(matches!(
+        authorize_resolved_tables(&context, &profiles),
+        Err(BifrostError::QueryForbidden)
+    ));
+    context.principal.kind = PrincipalKind::System;
+    authorize_resolved_tables(&context, &profiles).expect("SYSTEM reads executed profiles");
+}
+
+/// A request's row limit bounds the executed root itself: an ordered
+/// read becomes a top-k sort, a grouped read is limited, and a
+/// smaller authored limit stays smaller. Without one the plan is unbounded.
+///
+/// # Panics
+///
+/// Panics when a statement cannot be planned or its root does not carry
+/// the expected bound.
+#[tokio::test]
+async fn row_limit_bounds_the_executed_root() {
+    let session = payload_session();
+    let context = payload_context(&[Permission::bifrost_query_read()]);
+    let root = |sql: &'static str, limit: Option<u32>| {
+        let (session, context) = (&session, &context);
+        async move {
+            let logical = Oracle::plan_logical(session, context, &statement(sql), &[], limit)
+                .await
+                .expect("plans");
+            let root = Oracle::plan_physical(session, &logical)
+                .await
+                .expect("physical root");
+            format!(
+                "{}\n{}",
+                logical.display_indent(),
+                datafusion::physical_plan::displayable(root.as_ref()).indent(false)
+            )
+        }
+    };
+    let ordered = "SELECT severity_text FROM bifrost.logs.records ORDER BY severity_number DESC";
+    let shown = root(ordered, Some(100)).await;
+    assert!(shown.contains("TopK(fetch=100)"), "{shown}");
+    let shown = root(ordered, None).await;
+    assert!(!shown.contains("fetch="), "{shown}");
+    let shown = root(
+        "SELECT severity_text, count(*) AS n FROM bifrost.logs.records GROUP BY severity_text",
+        Some(100),
+    )
+    .await;
+    assert!(shown.contains("Limit: skip=0, fetch=100"), "{shown}");
+    let shown = root(
+        "SELECT severity_text FROM bifrost.logs.records ORDER BY severity_number LIMIT 5",
+        Some(100),
+    )
+    .await;
+    assert!(
+        shown.contains("fetch=5") && !shown.contains("fetch=100"),
+        "{shown}"
+    );
+}
+
+/// Proves a Service-scoped read sees only the selected population in every
+/// scan.
+///
+/// # Panics
+/// Builds the in-memory `bifrost.bifrost` fixture session used by
+/// [`service_scoped_reads_see_only_the_selected_population`].
+fn service_scope_fixture_session(
+    service: &str,
+    other_service: &str,
+    component: &str,
+    other_component: &str,
+) -> SessionContext {
+    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::catalog::{
+        CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider,
+    };
+    use wyrd_spec::vala::managed_columns::{SERVICE_NAME, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+
+    let provider = MemorySchemaProvider::new();
+    for (name, column, values) in [
+        (
+            "spans",
+            WORKLOAD_CARD_UID,
+            vec![service, other_service, service],
+        ),
+        (
+            "events",
+            SUBJECT_CARD_UID,
+            vec![component, other_component, component],
+        ),
+        (
+            "named",
+            SERVICE_NAME,
+            vec!["checkout", "search", "checkout"],
+        ),
+        ("plain", "id_copy", vec!["x", "y", "z"]),
+    ] {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(column, DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["1", "2", "3"])),
+                Arc::new(StringArray::from(values)),
+            ],
+        )
+        .expect("fixture batch builds");
+        let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+            .expect("fixture table builds");
+        provider
+            .register_table(name.to_owned(), Arc::new(table))
+            .expect("table registers");
+    }
+    let both = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new(WORKLOAD_CARD_UID, DataType::Utf8, true),
+        Field::new(SUBJECT_CARD_UID, DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&both),
+        vec![
+            Arc::new(StringArray::from(vec!["1", "2", "3", "4"])),
+            Arc::new(StringArray::from(vec![
+                Some(service),
+                Some(other_service),
+                Some(other_service),
+                None,
+            ])),
+            Arc::new(StringArray::from(vec![
+                other_component,
+                component,
+                other_component,
+                component,
+            ])),
+        ],
+    )
+    .expect("fixture batch builds");
+    provider
+        .register_table(
+            "records".to_owned(),
+            Arc::new(
+                datafusion::datasource::MemTable::try_new(both, vec![vec![batch]])
+                    .expect("fixture table builds"),
+            ),
+        )
+        .expect("table registers");
+    let catalog = MemoryCatalogProvider::new();
+    catalog
+        .register_schema("bifrost", Arc::new(provider))
+        .expect("schema registers");
+    let session = SessionContext::new();
+    session.register_catalog("bifrost", Arc::new(catalog));
+    session
+}
+
+/// Executes one logically planned query and returns its sorted first column.
+async fn collect_scoped_first_column(
+    session: &SessionContext,
+    context: AuthorizedQueryContext,
+    sql: &str,
+) -> Vec<String> {
+    use datafusion::arrow::array::{Array, AsArray};
+    use datafusion::arrow::datatypes::Int64Type;
+
+    let plan = Oracle::plan_logical(session, &context, &statement(sql), &[], None)
+        .await
+        .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
+    let batches = session
+        .execute_logical_plan(plan)
+        .await
+        .expect("plan executes")
+        .collect()
+        .await
+        .expect("plan collects");
+    let mut values = Vec::new();
+    for batch in &batches {
+        let column = batch.column(0);
+        for index in 0..column.len() {
+            values.push(match column.as_string_opt::<i32>() {
+                Some(text) => text.value(index).to_owned(),
+                None => column.as_primitive::<Int64Type>().value(index).to_string(),
+            });
+        }
+    }
+    values.sort();
+    values
+}
+
+///
+/// Panics when a scoped read returns a row outside the population or an
+/// unsupported scan is admitted.
+#[tokio::test]
+async fn service_scoped_reads_see_only_the_selected_population() {
+    use wyrd_spec::analytics::ResolvedPopulation;
+    use wyrd_spec::ids::CardUid;
+
+    const SERVICE: &str = "01927b4c-0000-7000-8000-0000000000a1";
+    const OTHER_SERVICE: &str = "01927b4c-0000-7000-8000-0000000000a2";
+    const COMPONENT: &str = "01927b4c-0000-7000-8000-0000000000b1";
+    const OTHER_COMPONENT: &str = "01927b4c-0000-7000-8000-0000000000b2";
+    let session =
+        service_scope_fixture_session(SERVICE, OTHER_SERVICE, COMPONENT, OTHER_COMPONENT);
+
+    let population = ResolvedPopulation::Exact {
+        service: serde_json::from_value(serde_json::json!({
+            "kind": "Service", "name": "checkout", "version": "1.0.0"
+        }))
+        .expect("service reference"),
+        service_uid: CardUid::new(SERVICE).expect("uid"),
+        component_uids: vec![CardUid::new(COMPONENT).expect("uid")],
+    };
+    let scoped = || {
+        payload_context(&[Permission::bifrost_query_read()]).scoped_to(Some(population.clone()))
+    };
+
+    for (sql, expected) in [
+        ("SELECT id FROM bifrost.bifrost.spans", vec!["1", "3"]),
+        ("SELECT id FROM bifrost.bifrost.events", vec!["1", "3"]),
+        ("SELECT count(*) FROM bifrost.bifrost.spans", vec!["2"]),
+        (
+            "SELECT id FROM bifrost.bifrost.records",
+            vec!["1", "2", "4"],
+        ),
+        (
+            "SELECT id FROM bifrost.bifrost.spans WHERE workload_card_uid <> '01927b4c-0000-7000-8000-0000000000a1'",
+            vec![],
+        ),
+        (
+            "WITH recent AS (SELECT id FROM bifrost.bifrost.spans) SELECT id FROM recent",
+            vec!["1", "3"],
+        ),
+        (
+            "SELECT s.id FROM bifrost.bifrost.spans s JOIN bifrost.bifrost.events e ON s.id = e.id",
+            vec!["1", "3"],
+        ),
+        (
+            "SELECT id FROM bifrost.bifrost.events WHERE id IN (SELECT id FROM bifrost.bifrost.spans)",
+            vec!["1", "3"],
+        ),
+    ] {
+        assert_eq!(
+            collect_scoped_first_column(&session, scoped(), sql).await,
+            expected,
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        collect_scoped_first_column(
+            &session,
+            payload_context(&[Permission::bifrost_query_read()]),
+            "SELECT id FROM bifrost.bifrost.spans",
+        )
+        .await,
+        vec!["1", "2", "3"],
+        "an unscoped read keeps every row"
+    );
+    for sql in [
+        "SELECT id FROM bifrost.bifrost.plain",
+        "SELECT s.id FROM bifrost.bifrost.spans s JOIN bifrost.bifrost.plain p ON s.id = p.id",
+    ] {
+        assert!(
+            matches!(
+                Oracle::plan_logical(&session, &scoped(), &statement(sql), &[], None).await,
+                Err(OracleExecutionError::Public(
+                    BifrostError::QueryPopulationUnsupported
+                ))
+            ),
+            "{sql} must be refused, not unscoped"
+        );
+    }
+
+    assert_family_scoped_reads(&session).await;
+}
+
+/// Verifies `ResolvedPopulation::Family` service scoping and unsupported-table
+/// refusals against the fixture session.
+async fn assert_family_scoped_reads(session: &SessionContext) {
+    use wyrd_spec::analytics::ResolvedPopulation;
+
+    let family = || {
+        payload_context(&[Permission::bifrost_query_read()]).scoped_to(Some(
+            ResolvedPopulation::Family {
+                service_name: "checkout".to_owned(),
+            },
+        ))
+    };
+    for (sql, expected) in [
+        ("SELECT id FROM bifrost.bifrost.named", vec!["1", "3"]),
+        (
+            "SELECT id FROM bifrost.bifrost.named WHERE service_name = 'search'",
+            vec![],
+        ),
+        (
+            "WITH n AS (SELECT id FROM bifrost.bifrost.named) SELECT id FROM n WHERE id IN (SELECT id FROM bifrost.bifrost.named)",
+            vec!["1", "3"],
+        ),
+        ("SELECT count(*) FROM bifrost.bifrost.named", vec!["2"]),
+    ] {
+        assert_eq!(
+            collect_scoped_first_column(session, family(), sql).await,
+            expected,
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT id FROM bifrost.bifrost.spans",
+        "SELECT n.id FROM bifrost.bifrost.named n JOIN bifrost.bifrost.plain p ON n.id = p.id",
+    ] {
+        assert!(
+            matches!(
+                Oracle::plan_logical(session, &family(), &statement(sql), &[], None).await,
+                Err(OracleExecutionError::Public(
+                    BifrostError::QueryPopulationUnsupported
+                ))
+            ),
+            "{sql} must be refused, not unscoped"
+        );
+    }
 }
 
 /// A session whose `bifrost.verification.results` and `.evidence` hold
@@ -475,6 +834,7 @@ async fn masked_verification_columns_keep_their_metadata() {
         &family,
         &statement("SELECT result_id FROM bifrost.verification.results"),
         &[],
+        None,
     )
     .await
     .expect("plan builds");
@@ -573,7 +933,7 @@ async fn query_sorted_first_column(
 ) -> Vec<String> {
     use datafusion::arrow::array::{Array, AsArray};
 
-    let plan = Oracle::plan_logical(session, context, &statement(sql), &[])
+    let plan = Oracle::plan_logical(session, context, &statement(sql), &[], None)
         .await
         .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
     let batches = session
@@ -1247,6 +1607,8 @@ fn query_floor_rejects_non_selects() {
             sql: sql.to_owned(),
             params: Vec::new(),
             deadline_ms: None,
+            row_limit: None,
+            profile: false,
         };
         assert!(
             planner

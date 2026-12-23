@@ -21,13 +21,14 @@ use super::error::ForgeError;
 ///
 /// The gauges are the only handles registered eagerly, so this is the exact
 /// set of per-task-type series that always exports an explicit zero.
-pub(super) const TASK_TYPES: [ForgeTaskStrategy; 6] = [
+pub(super) const TASK_TYPES: [ForgeTaskStrategy; 7] = [
     ForgeTaskStrategy::ScribePromotion,
     ForgeTaskStrategy::SmallFiles,
     ForgeTaskStrategy::SnapshotExpiry,
     ForgeTaskStrategy::ExpiredCleanup,
     ForgeTaskStrategy::OrphanCleanup,
     ForgeTaskStrategy::ManifestRewrite,
+    ForgeTaskStrategy::PartitionExpiry,
 ];
 
 /// Unlabelled gauges [`ForgeTelemetry::new`] publishes as an explicit zero.

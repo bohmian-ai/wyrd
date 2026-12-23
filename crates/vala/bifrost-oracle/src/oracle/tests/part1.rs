@@ -1333,6 +1333,7 @@ async fn physical_planning_reuses_the_optimized_logical_plan() {
         &metadata,
         &statement("SELECT severity_text FROM bifrost.logs.records WHERE severity_number = $1"),
         &[QueryParam::Int(9)],
+        None,
     )
     .await
     .expect("plans");
@@ -1384,6 +1385,7 @@ async fn validated_statement_is_parsed_once_with_fresh_bindings() {
             &payload,
             &parsed,
             &[QueryParam::String(value.to_owned())],
+            None,
         )
         .await
         .expect("payload authority plans the statement");
@@ -1399,7 +1401,8 @@ async fn validated_statement_is_parsed_once_with_fresh_bindings() {
             &session,
             &metadata,
             &parsed,
-            &[QueryParam::String("first".to_owned())]
+            &[QueryParam::String("first".to_owned())],
+            None,
         )
         .await,
         Err(OracleExecutionError::Public(BifrostError::QueryForbidden))
@@ -1409,7 +1412,8 @@ async fn validated_statement_is_parsed_once_with_fresh_bindings() {
             &SessionContext::new(),
             &payload,
             &parsed,
-            &[QueryParam::String("first".to_owned())]
+            &[QueryParam::String("first".to_owned())],
+            None,
         )
         .await
         .is_err(),
@@ -1495,6 +1499,7 @@ async fn plan_single_cut_cached(
         ctx,
         &parsed,
         params,
+        None,
         Some(LogicalPlanCacheContext {
             planner,
             sql,
@@ -1882,6 +1887,8 @@ fn physical_plan_cache_isolates_tenants_snapshots_and_rejects_dynamic_filters() 
         params: Vec::new(),
         snapshots: vec![(table_uid, 0, Some(100))],
         verification_scope: planner::VerificationRowScope::NotApplicable,
+        service_population: planner::ServicePopulationScope::None,
+        row_limit: None,
         partition_cap: 8,
     };
     let key_b_s1 = planner::PhysicalPlanCacheKey {

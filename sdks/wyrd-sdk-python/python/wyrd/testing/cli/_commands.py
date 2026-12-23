@@ -90,13 +90,9 @@ def artifact_upload(
     version: str | None = None,
     bump: Literal["major", "minor", "patch"] | None = None,
     artifact_kind: str = "file",
-    extract: bool = False,
     client: WyrdClient | None = None,
 ) -> CardRef:
     """Publish one file or directory as an Artifact Card (``wyrd artifact upload``).
-
-    ``extract`` also publishes ``extracted/P.json`` for each supported
-    document ``P``.
 
     Args:
         source: The regular file or directory to publish.
@@ -104,7 +100,6 @@ def artifact_upload(
         version: An exact version or version scope. Omitted, the server assigns one.
         bump: The version bump the server applies to the latest version.
         artifact_kind: The Artifact kind, an open vocabulary.
-        extract: Extract supported documents locally and publish the outputs too.
         client: The principal to act as. Omitted, the ambient chain.
 
     Returns:
@@ -112,9 +107,9 @@ def artifact_upload(
 
     Raises:
         WyrdError: ``WYRD_SPEC_400_VALIDATION`` for an invalid name, version,
-            bump, source, or extraction, or the client or server error.
+            bump, or source, or the client or server error.
     """
-    return _native.artifact_upload(source, (name, version, bump), artifact_kind, extract, client)
+    return _native.artifact_upload(source, (name, version, bump), artifact_kind, client)
 
 
 def artifact_files(

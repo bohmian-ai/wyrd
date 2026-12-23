@@ -10,6 +10,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use wyrd_spec::auth::{SecretBearer, TokenAudience};
+use wyrd_spec::ids::TenantSlug;
 
 use crate::auth::AuthMiddleware;
 use crate::environment::Environment;
@@ -25,6 +26,9 @@ pub struct MintedAccessToken {
     pub access_token: SecretBearer,
     /// Expiry the middleware refreshes ahead of by its fixed skew.
     pub expires_at: DateTime<Utc>,
+    /// Route key of the tenant the token belongs to, when the source knows
+    /// it; `None` makes the client discover it once with the token.
+    pub tenant: Option<TenantSlug>,
 }
 
 /// In-process minter of short-lived access tokens for one fixed identity.
@@ -103,14 +107,7 @@ impl BrowserSession {
         }
         let parsed = reqwest::Url::parse(origin)
             .map_err(|_| invalid("origin", "must be an absolute http or https URL"))?;
-        let bare = matches!(parsed.scheme(), "http" | "https")
-            && parsed.host().is_some()
-            && parsed.username().is_empty()
-            && parsed.password().is_none()
-            && parsed.path() == "/"
-            && parsed.query().is_none()
-            && parsed.fragment().is_none();
-        if !bare {
+        if !wyrd_spec::auth::is_bare_http_origin(origin) {
             return Err(invalid(
                 "origin",
                 "must be scheme://host[:port] with no userinfo, path, query or fragment",
@@ -149,6 +146,25 @@ impl BrowserSession {
     /// The secret cookie pair, for credential fingerprinting.
     pub(crate) fn cookie(&self) -> &SecretString {
         &self.cookie
+    }
+
+    /// The route key the session's cookie name carries: the server names
+    /// each tenant's session cookie `wyrd_session_<tenantKey>`.
+    ///
+    /// # Errors
+    /// Returns [`WyrdClientError::Config`] on `browser_session.cookie` when
+    /// the name's label is not a tenant route key.
+    pub(crate) fn tenant(&self) -> Result<TenantSlug, WyrdClientError> {
+        let label = self
+            .cookie
+            .expose_secret()
+            .split_once('=')
+            .and_then(|(name, _)| name.strip_prefix(Self::PREFIX))
+            .unwrap_or_default();
+        TenantSlug::new(label.to_owned()).map_err(|error| WyrdClientError::Config {
+            field: "browser_session.cookie".to_owned(),
+            reason: format!("the session cookie names no tenant route key: {error}"),
+        })
     }
 }
 

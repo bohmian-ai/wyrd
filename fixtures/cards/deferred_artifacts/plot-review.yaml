@@ -1,0 +1,20 @@
+# Waits for the pull request's CI plot, then has an Agent look at its pixels.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: plot-review
+  version: 1.0.0
+spec:
+  description: The pull request's CI plot, published after review starts, is opened by the reviewer.
+  inputs:
+    ci_plot: {type: media, formats: [png], deferred: true}
+  steps:
+    - id: probe
+      action:
+        kind: agent
+        agent: ./ci-plot-probe.yaml
+        workspace: {/inputs/roc.png: inputs.ci_plot}
+  requirements:
+    - id: opened
+      statement: The reviewer opened the CI plot
+      check: {kind: assert, path: steps.probe.output.done, operator: equals, expected: true}

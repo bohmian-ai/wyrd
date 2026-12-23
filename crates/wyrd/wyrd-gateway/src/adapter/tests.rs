@@ -13,8 +13,9 @@ use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wyrd_runtime::resources::{ByteCharge, ByteLedger};
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::gateway::{
-    GATEWAY_JSON_MAX_BYTES, GatewayCallId, GatewayCallOutcome, GatewayDecimal, GatewayOperation,
+    GATEWAY_JSON_MAX_BYTES, GatewayCallId, GatewayCallOutcome, GatewayOperation,
     GatewayUsageAmount, ProviderDeployment,
 };
 use wyrd_spec::ids::ModelId;
@@ -313,12 +314,103 @@ fn tokens(input: u64, output: u64) -> Vec<GatewayUsageAmount> {
     let amount = |dimension: &str, quantity: u64| GatewayUsageAmount {
         dimension: dimension.to_owned(),
         unit: "tokens".to_owned(),
-        quantity: GatewayDecimal::new(&quantity.to_string()).expect("decimal"),
+        quantity: Decimal::new(&quantity.to_string()).expect("decimal"),
     };
     vec![
         amount("input_tokens", input),
         amount("output_tokens", output),
     ]
+}
+
+/// Input and output totals followed by `(dimension, quantity)` subsets.
+fn tokens_with(input: u64, output: u64, subsets: &[(&str, u64)]) -> Vec<GatewayUsageAmount> {
+    let mut amounts = tokens(input, output);
+    amounts.extend(
+        subsets
+            .iter()
+            .map(|(dimension, quantity)| GatewayUsageAmount {
+                dimension: (*dimension).to_owned(),
+                unit: "tokens".to_owned(),
+                quantity: Decimal::new(&quantity.to_string()).expect("decimal"),
+            }),
+    );
+    amounts
+}
+
+/// Each wire's cached, cache-write, audio, and reasoning counts become
+/// subset dimensions of the input and output totals they are part of; zero
+/// or absent counts add none.
+#[test]
+fn provider_usage_details_become_subset_dimensions() {
+    let cases = [
+        (
+            super::Wire::OpenAi,
+            json!({"usage": {"prompt_tokens": 10, "completion_tokens": 6, "total_tokens": 16,
+                "prompt_tokens_details": {"cached_tokens": 4, "audio_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 3, "audio_tokens": 1}}}),
+            tokens_with(
+                10,
+                6,
+                &[
+                    ("cache_read_input_tokens", 4),
+                    ("reasoning_output_tokens", 3),
+                    ("audio_output_tokens", 1),
+                ],
+            ),
+        ),
+        (
+            super::Wire::OpenAi,
+            json!({"usage": {"input_tokens": 8, "output_tokens": 5, "total_tokens": 13,
+                "input_tokens_details": {"cached_tokens": 2},
+                "output_tokens_details": {"reasoning_tokens": 4}}}),
+            tokens_with(
+                8,
+                5,
+                &[
+                    ("cache_read_input_tokens", 2),
+                    ("reasoning_output_tokens", 4),
+                ],
+            ),
+        ),
+        (
+            super::Wire::Anthropic,
+            json!({"usage": {"input_tokens": 1, "output_tokens": 2,
+                "cache_read_input_tokens": 3, "cache_creation_input_tokens": 5}}),
+            tokens_with(
+                9,
+                2,
+                &[
+                    ("cache_read_input_tokens", 3),
+                    ("cache_write_input_tokens", 5),
+                ],
+            ),
+        ),
+        (
+            super::Wire::Google,
+            json!({"usageMetadata": {"promptTokenCount": 7, "candidatesTokenCount": 2,
+                "thoughtsTokenCount": 1, "cachedContentTokenCount": 6}}),
+            tokens_with(
+                7,
+                3,
+                &[
+                    ("cache_read_input_tokens", 6),
+                    ("reasoning_output_tokens", 1),
+                ],
+            ),
+        ),
+        (
+            super::Wire::OpenAi,
+            json!({"usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3}}),
+            tokens(2, 1),
+        ),
+    ];
+    for (wire, body, expected) in cases {
+        assert_eq!(
+            super::usage(wire, &body).normalized,
+            Some(expected),
+            "{body}"
+        );
+    }
 }
 
 /// Single JSON body the mock provider received.
@@ -686,7 +778,7 @@ async fn native_dialects_pass_through_with_adapter_routes_and_auth() {
     )
     .await;
     assert!(
-        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == messages && usage.normalized == Some(tokens(6, 1))),
+        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == messages && usage.normalized == Some(tokens_with(6, 1, &[("cache_read_input_tokens", 4)]))),
         "{result:?}"
     );
 
@@ -705,7 +797,7 @@ async fn native_dialects_pass_through_with_adapter_routes_and_auth() {
     )
     .await;
     assert!(
-        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == google && usage.normalized == Some(tokens(7, 3))),
+        matches!(&result, AttemptResult::Completed { body, usage, .. } if parsed(body) == google && usage.normalized == Some(tokens_with(7, 3, &[("reasoning_output_tokens", 1)]))),
         "{result:?}"
     );
 
@@ -806,7 +898,10 @@ async fn openai_chat_translates_to_anthropic_and_back() {
         body["usage"],
         json!({"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16, "prompt_tokens_details": {"audio_tokens": 0, "cached_tokens": 2}, "completion_tokens_details": null})
     );
-    assert_eq!(usage.normalized, Some(tokens(12, 4)));
+    assert_eq!(
+        usage.normalized,
+        Some(tokens_with(12, 4, &[("cache_read_input_tokens", 2)]))
+    );
 }
 
 /// `OpenAI` Chat Completions ingress translates to Gemini `GenerateContent`,
@@ -880,7 +975,10 @@ async fn openai_chat_translates_to_gemini_and_back() {
         body["usage"]["completion_tokens_details"]["reasoning_tokens"],
         2
     );
-    assert_eq!(usage.normalized, Some(tokens(10, 6)));
+    assert_eq!(
+        usage.normalized,
+        Some(tokens_with(10, 6, &[("reasoning_output_tokens", 2)]))
+    );
 }
 
 /// Compatible, Anthropic, and Gemini deployments of one model each.
@@ -2174,7 +2272,10 @@ fn provider_usage_is_typed_and_bounded() {
         super::Wire::Anthropic,
         &json!({"usage": {"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": 3, "server_tool_use": {"web_search_requests": 9}}}),
     );
-    assert_eq!(anthropic.normalized, Some(tokens(4, 2)));
+    assert_eq!(
+        anthropic.normalized,
+        Some(tokens_with(4, 2, &[("cache_read_input_tokens", 3)]))
+    );
     assert!(
         !anthropic
             .provider_usage_json
@@ -3160,7 +3261,7 @@ fn batches_require_an_openai_protocol_adapter() {
 }
 
 /// Operations in published column order with their column headings.
-const OPERATIONS: [(GatewayOperation, &str); 7] = [
+const OPERATIONS: [(GatewayOperation, &str); 8] = [
     (GatewayOperation::ChatCompletions, "Chat Completions"),
     (GatewayOperation::Responses, "Responses"),
     (GatewayOperation::Embeddings, "Embeddings"),
@@ -3168,6 +3269,7 @@ const OPERATIONS: [(GatewayOperation, &str); 7] = [
     (GatewayOperation::Audio, "Audio"),
     (GatewayOperation::Batches, "Batches"),
     (GatewayOperation::SystemOne, "Jev systemone"),
+    (GatewayOperation::Decisions, "Gemini Decisions"),
 ];
 
 /// One deployment per adapter with its published name.
@@ -3224,6 +3326,7 @@ fn representative(operation: GatewayOperation, stream: bool) -> (Value, Option<M
         ),
         GatewayOperation::Batches => (json!({"input_file_id": "file-1"}), None),
         GatewayOperation::SystemOne => (jev_body(), None),
+        GatewayOperation::Decisions => (decisions_body(), None),
     };
     if stream {
         body["stream"] = Value::Bool(true);
@@ -3245,14 +3348,13 @@ fn preparation_matches_the_typed_capability_source() {
             let served = target.adapter.serves(operation);
             for stream in [false, true] {
                 let (body, media) = representative(operation, stream);
-                let prepared = prepare(
-                    IngressDialect::OpenAi,
-                    operation,
-                    stream,
-                    &body,
-                    &target,
-                    media.as_ref(),
-                );
+                // Decisions has only its native route.
+                let ingress = if operation == GatewayOperation::Decisions {
+                    IngressDialect::GeminiDecisions
+                } else {
+                    IngressDialect::OpenAi
+                };
+                let prepared = prepare(ingress, operation, stream, &body, &target, media.as_ref());
                 assert_eq!(
                     prepared.is_ok(),
                     served && (!stream || operation.streams()),
@@ -4082,7 +4184,10 @@ async fn a_truncated_gemini_candidate_becomes_a_length_choice() {
     let answer = parsed(body);
     assert_eq!(answer["choices"][0]["finish_reason"], json!("length"));
     assert_eq!(answer["choices"][0]["message"]["content"], Value::Null);
-    assert_eq!(usage.normalized, Some(tokens(8, 13)));
+    assert_eq!(
+        usage.normalized,
+        Some(tokens_with(8, 13, &[("reasoning_output_tokens", 13)]))
+    );
 }
 
 /// Native Jev `systemone` body holding one question of each form; the state
@@ -4321,7 +4426,7 @@ fn jev_usage() -> AttemptUsage {
     let amount = |dimension: &str, quantity: &str| GatewayUsageAmount {
         dimension: dimension.to_owned(),
         unit: "tokens".to_owned(),
-        quantity: GatewayDecimal::new(quantity).expect("decimal"),
+        quantity: Decimal::new(quantity).expect("decimal"),
     };
     AttemptUsage {
         provider_usage_json: Some(r#"{"input_tokens":378,"output_tokens":65}"#.to_owned()),
@@ -4563,4 +4668,300 @@ async fn jev_chat_pass_through_carries_the_typed_request_and_answer() {
     expected["model"] = json!("jev-latest");
     let sent: Value = serde_json::from_slice(&requests[1].body).expect("json body");
     assert_eq!(sent, expected, "a native-only bound is not applied");
+}
+
+/// Native Gemini Decisions body asking one question of each form about an
+/// input whose text carries quotes, a newline, and an escaped slash.
+fn decisions_body() -> Value {
+    json!({
+        "model": "gemini-decision-1",
+        "input": [
+            {"type": "text", "text": "Reply: \"refund issued\"\nThanks / bye"},
+            {"type": "image", "uri": "https://example.com/receipt.png", "mime_type": "image/png"},
+        ],
+        "questions": {
+            "billing": {"type": "noul", "instructions": "Is it billing?",
+                        "criteria": {"true_description": "a charge", "false_description": "not one"}},
+            "tone": {"type": "choice", "instructions": "Tone?",
+                     "criteria": {"polite": "courteous", "rude": "curt"}},
+            "quality": {"type": "score", "instructions": "Quality?",
+                        "criteria": ["poor", "ok", "great"]},
+        },
+    })
+}
+
+/// The documented Gemini Decisions answer to [`decisions_body`], with
+/// Google's Noul confidence and modality usage.
+fn decisions_answer() -> Value {
+    json!({
+        "answers": {
+            "billing": {"type": "noul", "noul": 0.97, "confidence": 0.94},
+            "tone": {"type": "choice", "choice": "polite", "confidence": 0.81,
+                     "probabilities": {"polite": 0.81, "rude": 0.19}},
+            "quality": {"type": "score", "score": 1.4, "confidence": 0.6,
+                        "legend": {"0": "poor", "1": "ok", "2": "great"},
+                        "probabilities": {"0": 0.1, "1": 0.4, "2": 0.5}},
+        },
+        "usage": {"total_input_tokens": 310,
+                  "input_tokens_by_modality": [{"modality": "text", "tokens": 52},
+                                               {"modality": "image", "tokens": 258}],
+                  "total_output_tokens": 0, "total_tokens": 310},
+    })
+}
+
+/// Gemini deployment of `gemini/gemini-decision-1` keyed by `x-goog-api-key`.
+fn decisions_deployment() -> ProviderDeployment {
+    deployment(
+        "gemini/gemini-decision-1",
+        json!("gemini"),
+        api_key("x-goog-api-key"),
+    )
+}
+
+/// Runs one buffered Decisions attempt of `body` against `target`.
+async fn decisions_attempt(
+    dispatch: &HttpProviderDispatch,
+    target: &ProviderDeployment,
+    body: &Value,
+) -> AttemptResult {
+    let secret = ProviderSecret::new("g-key".to_owned().into());
+    let cancel = CancellationToken::new();
+    dispatch
+        .dispatch(ProviderAttempt {
+            call_id: GatewayCallId::from_uuid(uuid::Uuid::from_u128(0xdec)),
+            ordinal: NonZeroU32::MIN,
+            operation: GatewayOperation::Decisions,
+            ingress: IngressDialect::GeminiDecisions,
+            deployment: target,
+            model: model_of(target),
+            credential: Some(&secret),
+            body: &request(body),
+            media: None,
+            batch: None,
+            stream: false,
+            capture: false,
+            deadline: later(),
+            cancel: &cancel,
+            memory: &unbounded(),
+        })
+        .await
+}
+
+/// A Decisions call forwards the caller's borrowed body natively with the
+/// deployment's model, to `/v1beta/decisions` under Google's key header,
+/// and returns Google's answer intact, confidence included, with usage
+/// accounted from Google's Decisions usage.
+///
+/// # Panics
+///
+/// Panics when the request, answer, or usage diverge.
+#[tokio::test]
+async fn decisions_forward_natively_and_account_google_usage() {
+    let server = MockServer::start().await;
+    answer(
+        &server,
+        "/v1beta/decisions",
+        "x-goog-api-key",
+        "g-key",
+        decisions_answer(),
+    )
+    .await;
+    let target = decisions_deployment();
+    let prepared = prepare(
+        IngressDialect::GeminiDecisions,
+        GatewayOperation::Decisions,
+        false,
+        &decisions_body(),
+        &target,
+        None,
+    )
+    .expect("a Decisions body prepares for Gemini");
+    assert!(matches!(prepared, Prepared::Native(_)), "{prepared:?}");
+
+    let mut asked = decisions_body();
+    asked["model"] = json!("gemini/gemini-decision-1");
+    let result = decisions_attempt(&dispatch(&server), &target, &asked).await;
+    let AttemptResult::Completed { body, usage, .. } = result else {
+        panic!("completes: {result:?}");
+    };
+    assert_eq!(parsed(&body), decisions_answer());
+    assert_eq!(usage.normalized, Some(tokens(310, 0)));
+    let kept = usage.provider_usage_json.expect("typed usage kept");
+    assert!(kept.contains("input_tokens_by_modality"), "{kept}");
+
+    let requests = server.received_requests().await.expect("recording");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].body,
+        serde_json::to_vec(&decisions_body()).expect("json"),
+        "the caller's body is forwarded byte-for-byte with the deployment's model"
+    );
+}
+
+/// Compact Decisions text as it arrives at ingress and an already-decoded
+/// body pass the same borrowed validation: both forms of a valid body
+/// prepare natively, the compact one borrowed with its text kept rather
+/// than materialized, and both forms of each invalid body name the same
+/// field.
+///
+/// # Panics
+///
+/// Panics when the two forms diverge or a valid body is copied.
+#[test]
+fn decisions_compact_and_decoded_bodies_validate_alike() {
+    let gemini = decisions_deployment();
+    let mut tools = decisions_body();
+    tools["tools"] = json!([]);
+    let mut bound = decisions_body();
+    bound["questions"]["billing"] =
+        json!({"type": "choice", "instructions": "x", "criteria": {"only": "one"}});
+    for (body, field) in [
+        (decisions_body(), None),
+        (tools, Some("body")),
+        (bound, Some("questions.billing.criteria")),
+    ] {
+        let arrived = request(&body);
+        assert!(arrived.text().is_some(), "compact object text is kept");
+        let decoded = RequestJson::from(body.clone());
+        for form in [&arrived, &decoded] {
+            let prepared = super::prepare(
+                IngressDialect::GeminiDecisions,
+                GatewayOperation::Decisions,
+                false,
+                form,
+                &gemini,
+                model_of(&gemini),
+                None,
+            );
+            match (prepared, field) {
+                (Ok(Prepared::Native(native)), None) => assert!(
+                    std::ptr::eq(native.body, std::ptr::from_ref(form)),
+                    "preparation borrows the caller's body"
+                ),
+                (Err(error), Some(field)) => assert_eq!(error.field, field, "{error}"),
+                (other, _) => panic!("{field:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// Decisions bodies with unknown members, Google-undocumented forms, broken
+/// bounds, or streaming are refused by preparation; a Decisions body never
+/// reaches another adapter, and another dialect never reaches Decisions.
+///
+/// # Panics
+///
+/// Panics when an unrepresentable request prepares or names another field.
+#[tokio::test]
+async fn decisions_bad_forms_are_rejected_before_provider_io() {
+    let gemini = decisions_deployment();
+    let decisions = GatewayOperation::Decisions;
+    let with = |member: &str, value: Value| {
+        let mut body = decisions_body();
+        body[member] = value;
+        body
+    };
+    let question = |value: Value| {
+        let mut body = decisions_body();
+        body["questions"]["billing"] = value;
+        body
+    };
+    let cases = [
+        (
+            with("generation_config", json!({"temperature": 0.1})),
+            false,
+            "body",
+        ),
+        (with("tools", json!([])), false, "body"),
+        (with("input", json!([])), false, "input"),
+        (
+            with(
+                "input",
+                json!({"type": "image", "uri": "gs://bucket/a.png", "mime_type": "image/png"}),
+            ),
+            false,
+            "input.uri",
+        ),
+        (
+            question(
+                json!({"type": "noul", "instructions": "x", "criteria": {"true": "a", "false": "b"}}),
+            ),
+            false,
+            "body",
+        ),
+        (
+            question(json!({"type": "choice", "instructions": "x", "criteria": {"only": "one"}})),
+            false,
+            "questions.billing.criteria",
+        ),
+        (
+            with(
+                "questions",
+                json!({"bad key": {"type": "noul", "instructions": "x"}}),
+            ),
+            false,
+            "questions.bad key",
+        ),
+        (decisions_body(), true, "stream"),
+    ];
+    for (body, stream, field) in cases {
+        let error = prepare(
+            IngressDialect::GeminiDecisions,
+            decisions,
+            stream,
+            &body,
+            &gemini,
+            None,
+        )
+        .expect_err(field);
+        assert_eq!(error.field, field, "{error}");
+    }
+    for (name, target) in adapters() {
+        if name == "gemini" {
+            continue;
+        }
+        assert!(
+            prepare(
+                IngressDialect::GeminiDecisions,
+                decisions,
+                false,
+                &decisions_body(),
+                &target,
+                None
+            )
+            .is_err(),
+            "{name} serves no Decisions"
+        );
+    }
+    for (ingress, operation) in [
+        (IngressDialect::OpenAi, decisions),
+        (
+            IngressDialect::GeminiDecisions,
+            GatewayOperation::ChatCompletions,
+        ),
+        (IngressDialect::GeminiGenerateContent, decisions),
+    ] {
+        assert!(
+            prepare(ingress, operation, false, &decisions_body(), &gemini, None).is_err(),
+            "{ingress:?} {operation:?}"
+        );
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(decisions_answer()))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let result = decisions_attempt(&dispatch(&server), &gemini, &with("tools", json!([]))).await;
+    assert!(
+        matches!(
+            result,
+            AttemptResult::Failed {
+                class: FailureClass::Rejected,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
 }

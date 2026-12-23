@@ -160,6 +160,22 @@ test("definitions_edit_offline", () => {
   );
 });
 
+test("agent_selects_tool_sources", () => {
+  const agent = new Agent("sourced", { version: "1.0.0", tool_sources: [{ kind: "wyrd" }] }).addToolSource({
+    kind: "mcp",
+    name: "mlflow",
+    version: "1.2.0",
+    only: ["search_runs"],
+  });
+  expect(spec(agent).tool_sources).toEqual([
+    { kind: "wyrd" },
+    { kind: "mcp", name: "mlflow", version: "1.2.0", only: ["search_runs"] },
+  ]);
+  expect(spec(agent.toolSources([{ kind: "wyrd", only: ["fs.read"] }])).tool_sources).toEqual([
+    { kind: "wyrd", only: ["fs.read"] },
+  ]);
+});
+
 test("schemas_and_slots_are_canonical", () => {
   const schema = { type: "object", properties: { text: { type: "string" } } };
   const verifier = new Verifier("plain", { version: "1.0.0", inputs: { report: schema } });
@@ -230,7 +246,10 @@ test("every_native_family_constructs_canonical_specs", () => {
       ),
       "Experiment",
     ],
-    [new Mcp("authored", { version: "1.0.0", server_name: "files", transport: "stdio" }).addScope("read"), "Mcp"],
+    [
+      new Mcp("authored", { version: "1.0.0", transport: "http", url: "https://files.example/mcp" }).addScope("read"),
+      "Mcp",
+    ],
     [new Audit("authored", { version: "1.0.0", description: "Quarterly review" }), "Audit"],
     [new Trigger("authored", { version: "1.0.0", kind: "schedule", cron: "0 0 * * *" }), "Trigger"],
     [new Operator("authored", { version: "1.0.0" }).action(pager), "Operator"],
@@ -252,12 +271,12 @@ test("every_native_family_constructs_canonical_specs", () => {
     expect(verify, `${kind} is authorable by name`).toHaveProperty(kind);
   }
   expect("CardDefinition" in verify, "no generic constructor admits another kind").toBe(false);
-  expect(singles[3]?.[0].spec()).toEqual({ server_name: "files", transport: "stdio", scopes: ["read"] });
+  expect(singles[3]?.[0].spec()).toEqual({ transport: "http", url: "https://files.example/mcp", scopes: ["read"] });
   expect(singles[6]?.[0].spec(), "an Operator's action is flattened into its spec").toEqual(pager);
   expect(singles[2]?.[0].spec()).toMatchObject({ target_refs: [ref("Model", "ranker")] });
 
-  const policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("extracted/policy.json");
-  const local = Artifact.fromPath("company-sharing-policy", SHARING_POLICY, { version: "2.0.0" }).extract(true);
+  const policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("policy.pdf");
+  const local = Artifact.fromPath("company-sharing-policy", SHARING_POLICY, { version: "2.0.0" });
   expect(policy).toBeInstanceOf(ArtifactFile);
   local.validate();
 
@@ -305,7 +324,7 @@ test("every_native_family_constructs_canonical_specs", () => {
   };
   const inventory = verifier.spec() as Spec;
   expect(inventory.steps[1]?.action.workspace?.["/inputs/policy.json"]).toEqual({
-    artifact: { card: ref("Artifact", "company-sharing-policy"), path: "extracted/policy.json" },
+    artifact: { card: ref("Artifact", "company-sharing-policy"), path: "policy.pdf" },
   });
   expect(inventory.steps[1]?.action.inputs).toEqual({ report: "inputs.report" });
   expect(inventory.requirements[1]?.check.inputs).toEqual({ report: "inputs.report" });
@@ -690,4 +709,32 @@ test("a Zod object as the whole inputs declares one slot per property", () => {
     authorized: { type: "json", schema: properties.authorized },
   });
   expect(() => verifier.plan()).not.toThrow();
+});
+
+test("agent run_config context budget defaults, overrides, and invalid rejection", () => {
+  const defaultAgent = judge();
+  expect("run_config" in (defaultAgent.spec() as Record<string, unknown>)).toBe(false);
+  expect(() => defaultAgent.validate()).not.toThrow();
+
+  const overridden = judge().runConfig({
+    max_context_tokens: 64_000,
+    context_overflow: "stop",
+    compact_at_percent: 80,
+  });
+  expect((overridden.spec() as { run_config?: unknown }).run_config).toEqual({
+    max_context_tokens: 64_000,
+    context_overflow: "stop",
+    compact_at_percent: 80,
+  });
+  expect(() => overridden.validate()).not.toThrow();
+
+  for (const invalidConfig of [
+    { max_context_tokens: 0 },
+    { compact_at_percent: 0 },
+    { compact_at_percent: 101 },
+    { context_overflow: "truncate" as never },
+  ]) {
+    const broken = judge().runConfig(invalidConfig);
+    expect(invalid(broken)).toBeTruthy();
+  }
 });

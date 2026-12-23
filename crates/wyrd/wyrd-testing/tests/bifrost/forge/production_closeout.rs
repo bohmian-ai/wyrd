@@ -26,7 +26,7 @@ use rand::{RngCore, SeedableRng, rngs::StdRng};
 use uuid::Uuid;
 use vala_sql::row_types::forge_tasks::{ForgeTaskStrategy, evidence_from_json};
 use wyrd_client::WyrdClient;
-use wyrd_server::config::BifrostRuntimeRole;
+use wyrd_server_bifrost::config::BifrostRuntimeRole;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
     NodeId, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,
@@ -2880,17 +2880,26 @@ async fn restart_recovers_hot_promotion_with_empty_schedule() {
         Some(1),
         "the recovered promotion is the only counted commit"
     );
-    // The stopping leader's drain sealed the tenant's audit_log rows, so the
-    // new term's sweep may promote that debt too; it uses no rewrite setting.
-    let audit = usize::from(
+    // The stopping leader's drain sealed the tenant's engine-owned tables
+    // (audit_log, usage_hourly, storage_hourly, storage.objects), so the new
+    // term's sweep may promote that debt too; none uses a rewrite setting.
+    let debt = [
+        (BifrostNamespace::Audit, "audit_log"),
+        (BifrostNamespace::Audit, "usage_hourly"),
+        (BifrostNamespace::Audit, "storage_hourly"),
+        (BifrostNamespace::Storage, "objects"),
+    ]
+    .into_iter()
+    .filter(|&(namespace, name)| {
         term.schedule()
-            .track_for_test(&journey.key_in(BifrostNamespace::Audit, "audit_log"))
-            .is_some(),
-    );
+            .track_for_test(&journey.key_in(namespace, name))
+            .is_some()
+    })
+    .count();
     assert_eq!(
         term.schedule().sizes_for_test(),
-        (1 + audit, 1 + audit, 1),
-        "membership holds only the recovered table and the audit debt it swept"
+        (1 + debt, 1 + debt, 1),
+        "membership holds only the recovered table and the engine debt it swept"
     );
     journey.cluster.shutdown().await.expect("cluster drains");
 }

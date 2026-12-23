@@ -251,6 +251,7 @@ async function step(result: VerificationResult, id: string): Promise<CardTypes.S
 const EVERY_TOOL = [
   { resource: "verifier", action: "run", scope: "all" },
   { resource: "verifier", action: "read", scope: "all" },
+  { resource: "executions", action: "read", scope: "all" },
   { resource: "gateway", action: "invoke", scope: "all" },
   { resource: "tool", action: "invoke", scope: "all" },
   { resource: "cards", action: "read", scope: "all" },

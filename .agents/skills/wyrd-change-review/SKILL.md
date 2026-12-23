@@ -12,48 +12,70 @@ The maintainer initiates this review; implementation does not launch it.
 
 ## Establish the subject
 
-Require unambiguous base and target commits, the complete active change packet,
-task-review verdicts, execution evidence, and delivery context when supplied.
-Read these directly from the target. Read `AGENTS.md`, the nested `AGENTS.md` files for every directory the diff touches,
-[spec-driven development](../../../changes/spec-driven-development.md),
-and applicable architecture and testing references. Follow CodeGraph
-instructions and inspect the complete diff plus enough surrounding code to
-evaluate integrated impact.
-Read the diff from git with `git diff <base>...<target>`; never write a diff,
-patch, or source archive into the review directory, which holds reports only.
+Require unambiguous base and target commits. Read the complete active packet,
+available verdicts and evidence from the target. Read `AGENTS.md`, nested rules
+for touched directories, [spec-driven development](../../../changes/spec-driven-development.md)
+and affected architecture and testing references. Follow CodeGraph instructions.
+Inspect `git diff <base>...<target>` and surrounding code directly. Do not
+persist copies of source or patches.
+
+For a previously reviewed task, verify the standalone verdict is in the
+target and matches the accepted source. If it exists only in the worktree,
+return the pending evidence integration to the caller. Do not discard that
+verdict or restart discovery. An evidence-only commit preserves source
+approval when the reviewed inputs are unchanged.
+
+For a single task covering that exact range without prior PASS, conduct
+[combined review](../../../changes/spec-driven-development.md#final-change-verification).
+Use `$wyrd-task-review` requirements with one independent primary and validator
+covering both scopes. Return task closure in the payload without writing to
+the target. Reuse any valid prior PASS. For a repair, use one independent
+validator and check the fix, affected seams and prior findings. Confirm new
+blockers independently and carry forward unchanged conclusions.
 
 The reviewer must be fresh relative to implementation and integration. If the
 current context participated in either, delegate this audit to one fresh
-reviewer; otherwise review directly. Give the reviewer the approved spec,
+reviewer, using that reviewer as primary in a combined pass. Otherwise review
+directly if independent. Use specialists only for concrete integrated risks
+that need them. Give the reviewer the approved spec,
 original tasks, actual integrated diff, relevant repository rules, and
 verification results. Its scope is cross-task seams, resolution drift,
 aggregate behavior, public and durable contracts, security and reliability
 boundaries, required journeys, and integrated regressions. Do not provide an
 intended verdict or rely on implementation summaries.
 
-Change review is where the full user-journey suites and broad aggregates run,
-once, on the integrated candidate. Task verification is deliberately narrow, so
-run the full journey lanes for every surface the change ships before judging
-journey obligations.
+Apply [verification scope](../../../TESTING.md#which-lane-do-i-run) once to
+the integrated candidate. Verify required journeys for shipped surfaces and
+change gates, crediting equivalent results on unchanged inputs. Run only
+missing or invalidated checks. Do not add unrelated lanes or rerun component
+checks already covered by a required aggregate.
 
 ## Audit acceptance
 
-Check that integrated consumers use the selected shared owners, the task reuse
-maps match actual source, and obsolete parallel implementations were removed.
+Check that integrated consumers use the selected shared owners and obsolete
+parallel implementations were removed.
 Independently compare new machinery with existing workflows even when a task
 prescribed it. A task instruction cannot override repository authority or
 justify duplicate state, traversal, validation, transport, or lifecycle logic.
 
-Build a matrix for every `REQ-*`, `INV-*`, `AC-*`, constraint, and non-goal:
+Reconcile each obligation, constraint and non-goal in the final payload.
+Reuse unchanged entries during closure. Do not create another requirements file.
 
 | Obligation | Implementation evidence | Verification evidence | Result |
 |---|---|---|---|
 | `<obligation>` | `<source/diff>` | `<test/check or N/A>` | `PASS | FAIL` |
 
-Confirm every task has a credible `PASS` review bound to code present in the
-integrated target. Re-review an affected task when conflict resolution or other
+Confirm every task has credible `PASS` evidence for code in the integrated
+target, including the task assessment in a combined pass. Re-review an
+affected task when conflict resolution or other
 integration changes prevent ancestry or exact-patch equivalence from proving
 that its approved candidate is unchanged.
+
+Compare integrated tests, fixtures, selectors and measurement sources against
+the reviewed task candidates. Rerun results invalidated by integration,
+including shared dependencies and configuration. Confirm cross-task
+callers still exercise real owners. Reconcile the task inventories of added
+or moved hot-path waits with the integrated diff and sanctioned boundaries.
 
 Use the shared review contract: distinguish implementation defects (`MISSING`,
 `INCORRECT`, `DRIFT`, `VIOLATION`, `REGRESSION`) from `EVIDENCE_GAP` and contract
@@ -77,15 +99,19 @@ contract. A different conventional implementation alone is not a defect.
 
 Return `PASS`, `FIX_REQUIRED`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
 
-- `FIX_REQUIRED`: write a self-contained remediation task under a new
-  `changes/active/<slug>/review/<review-name>/` directory using the same compact
-  contract as `$wyrd-task-review`, then return it to the caller for
-  `$wyrd-implement`. An evidence gap may require only a test or valid execution
-  evidence; do not demand production changes without a code defect.
-- `SPEC_REVISION_REQUIRED`: route to `$wyrd-spec` for explicit human approval.
-- `BLOCKED`: report the exact missing subject, authority, review, or evidence.
-- `PASS`: immediately load and execute `$wyrd-complete` with the reviewed
-  identities, acceptance matrix, task-review closure, and completion evidence.
+After the read-only assessment, the caller [records every non-passing verdict](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
+in the integrated entry before returning, including the exhausted round count,
+open findings and required decision. On resume check this entry before issuing
+an assignment. Preserve the count through combined review.
+
+- `FIX_REQUIRED` returns a bounded assignment under the
+  [review rules](../../../changes/spec-driven-development.md#review-and-remediation).
+- `SPEC_REVISION_REQUIRED` routes material decisions to human approval.
+- `BLOCKED` identifies the missing subject, authority, review or evidence.
+  After two unsuccessful repairs, include the independent diagnosis and
+  options. Wait for a maintainer decision.
+- `PASS` immediately invokes `$wyrd-complete` with the reviewed identities,
+  acceptance matrix, task closure and completion evidence.
 
 Lead with the verdict and list only material findings and verification limits.
 Review does not implement, merge, push, or deploy.

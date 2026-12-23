@@ -87,6 +87,10 @@ pub async fn seed_active_human_connection(
 ///
 /// # Errors
 /// Returns [`SqlError`] when a write fails.
+///
+/// # Panics
+/// Never in practice: each role is named `test_` and a UUID's 32 hex digits,
+/// which always satisfies the role-name rule.
 pub async fn bind_test_permissions(
     conn: &mut TenantConn<'_>,
     subject: wyrd_sql::queries::auth::SubjectColumns,
@@ -104,7 +108,8 @@ pub async fn bind_test_permissions(
         insert_role(
             conn,
             role_id,
-            &format!("test_{}", role_id.simple()),
+            &wyrd_runtime::RoleRef::new(&format!("test_{}", role_id.simple()))
+                .expect("a hex role suffix keeps the name valid"),
             &operations,
             false,
         )

@@ -53,7 +53,8 @@ def test_saved_login_completes_the_workflow_past_token_expiry(
     time.sleep(ACCESS_TTL_SECONDS + 1)
 
     lapsed = httpx.get(
-        f"{server.base_url}/v1/cards", headers={"Authorization": f"Bearer {original}"}
+        f"{server.base_url}/v1/tenants/{FIXTURE_TENANT}/cards",
+        headers={"Authorization": f"Bearer {original}"},
     )
     assert lapsed.status_code == 401
     assert invoke(client) == "hi"

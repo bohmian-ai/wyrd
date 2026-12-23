@@ -7,8 +7,11 @@
 mod pg_tests {
     use std::path::Path;
 
+    use serde_json::json;
+    use wyrd_ai::bifrost::BifrostOptions;
     use wyrd_ai::cards::{
         CardKind, CardRef, CardSelector, Cards, DeclarationReceipt, ListCardsRequest,
+        ListRepositoriesRequest, ListRepositoriesResponse, RepositoryReadiness, RepositoryShow,
     };
     use wyrd_ai::cli;
     use wyrd_ai::github::{
@@ -20,7 +23,7 @@ mod pg_tests {
     use wyrd_spec::verification::VerificationExecutionStatus;
     use wyrd_spec::verification::execution::VerificationExecutionState;
     use wyrd_testing::WyrdTestServer;
-    use wyrd_testing::github::{GithubAppMock, GithubBrowser, PullRequest};
+    use wyrd_testing::github::{GithubAppMock, PullRequest};
 
     use crate::support::{Deployment, declare, declared, fixture};
 
@@ -30,7 +33,12 @@ mod pg_tests {
     ///
     /// # Panics
     /// Panics when the deployment cannot start or the connection fails.
-    async fn connected() -> (GithubAppMock, Deployment, GithubConnection, String) {
+    async fn connected() -> (
+        GithubAppMock,
+        Deployment,
+        GithubConnection,
+        (String, String, String),
+    ) {
         let mock = GithubAppMock::start().expect("the GitHub mock starts");
         mock.add_installation(101, &[(1, "acme/api"), (2, "acme/web")]);
         mock.add_user("octo", &[101]);
@@ -38,32 +46,13 @@ mod pg_tests {
         mock.install_target(101);
         let deployment =
             Deployment::start_with(WyrdTestServer::builder().with_github_app_for_test(&mock)).await;
-        let key = deployment.key("github_admin", &["admin"]).await;
-        let connection = GithubConnection::connect_with(&deployment.client(&key))
-            .await
-            .expect("handle connects");
-        associate(&deployment, &connection, &key).await;
-        (mock, deployment, connection, key)
-    }
-
-    /// Connect the fixture tenant through GitHub's pages as principal `key`.
-    ///
-    /// # Panics
-    /// Panics when the callback does not associate.
-    async fn associate(deployment: &Deployment, connection: &GithubConnection, key: &str) {
-        let receipt = connection.begin().await.expect("connection begins");
-        let mut browser = GithubBrowser::sign_in(
-            deployment.server().base_url().expect("bound"),
-            deployment.server().pg_fixture().tenant_slug(),
-            key,
-        )
-        .await
-        .expect("browser signs in");
-        let answer = browser
-            .open(receipt.authorization_url.as_str())
-            .await
-            .expect("browser navigates");
-        assert_eq!(answer.status, 200, "{:?}", answer.body);
+        let admin = deployment
+            .password_user_key("github_admin", &["admin"])
+            .await;
+        let connection = deployment
+            .connect_github(&admin.0, &admin.1, &admin.2)
+            .await;
+        (mock, deployment, connection, admin)
     }
 
     /// A checkout of the checked-in `repository_declaration` fixtures whose
@@ -214,6 +203,10 @@ mod pg_tests {
             replaced.selected_version,
             Some(changed.root.version.clone())
         );
+        assert_eq!(
+            replaced.selected_bindings, 2,
+            "a replaced version names the selected version's bindings"
+        );
 
         let pinned = declare_toml(&cards, &checkout, "pinned")
             .await
@@ -292,6 +285,151 @@ mod pg_tests {
         deployment.shutdown().await;
     }
 
+    /// The Repositories listing answers each family with its selected
+    /// version, `owner/name` and binding count, and the connection's
+    /// undeclared repositories after it, for a reader of both. It pages,
+    /// filters by repository id and readiness, hides undeclared rows from a
+    /// Cards-only reader, and refuses a bad page size, a foreign cursor and
+    /// a key without Card read.
+    ///
+    /// # Panics
+    /// Panics when a page, filter or refusal differs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the repository-managed Postgres journey lifecycle"]
+    async fn the_repository_listing_joins_selection_access_and_bindings() {
+        let (_mock, deployment, _connection, _key) = connected().await;
+        let cards = deployment.cards().await;
+        let receipt = declare(&cards, "cards/repository_declaration/repository.yaml").await;
+        let rows = |page: &ListRepositoriesResponse| -> Vec<(Option<String>, Option<String>, RepositoryReadiness)> {
+            page.items
+                .iter()
+                .map(|row| {
+                    (
+                        row.name.as_ref().map(ToString::to_string),
+                        row.full_name.clone(),
+                        row.readiness,
+                    )
+                })
+                .collect()
+        };
+
+        let all = cards
+            .repositories(&ListRepositoriesRequest::default())
+            .await
+            .expect("the administrator lists repositories");
+        assert_eq!(
+            rows(&all),
+            [
+                (
+                    Some("web".to_owned()),
+                    Some("acme/web".to_owned()),
+                    RepositoryReadiness::Ready
+                ),
+                (
+                    None,
+                    Some("acme/api".to_owned()),
+                    RepositoryReadiness::Undeclared
+                ),
+            ]
+        );
+        assert_eq!(
+            (
+                all.total,
+                all.undeclared_included,
+                all.next_cursor.as_deref()
+            ),
+            (2, true, None)
+        );
+        let web = &all.items[0];
+        assert_eq!(web.selected_version.as_ref(), Some(&receipt.root.version));
+        assert_eq!(
+            (web.versions, web.bindings, web.repository_id.as_deref()),
+            (1, 1, Some("2"))
+        );
+
+        let first = cards
+            .repositories(&ListRepositoriesRequest {
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("the first page lists");
+        assert_eq!(first.items.len(), 1);
+        let rest = cards
+            .repositories(&ListRepositoriesRequest {
+                limit: Some(1),
+                cursor: first.next_cursor.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("the next page lists");
+        assert_eq!(rows(&rest), [rows(&all)[1].clone()]);
+        assert_eq!(rest.total, 2);
+
+        let one = cards
+            .repositories(&ListRepositoriesRequest {
+                repository_id: Some("2".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("one repository lists");
+        assert_eq!(rows(&one), [rows(&all)[0].clone()]);
+        let undeclared = cards
+            .repositories(&ListRepositoriesRequest {
+                show: Some(RepositoryShow::Undeclared),
+                ..Default::default()
+            })
+            .await
+            .expect("undeclared repositories list");
+        assert_eq!(rows(&undeclared), [rows(&all)[1].clone()]);
+
+        let reader = deployment
+            .scoped_key("repositories_cards_only", &["cards:read"])
+            .await;
+        let reader = Cards::connect_with(&deployment.client(&reader))
+            .await
+            .expect("the key connects")
+            .repositories(&ListRepositoriesRequest::default())
+            .await
+            .expect("a Cards reader lists repositories");
+        assert_eq!(rows(&reader), [rows(&all)[0].clone()]);
+        assert!(!reader.undeclared_included);
+
+        for (request, code) in [
+            (
+                ListRepositoriesRequest {
+                    limit: Some(0),
+                    ..Default::default()
+                },
+                "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE",
+            ),
+            (
+                ListRepositoriesRequest {
+                    cursor: Some("not-a-cursor".to_owned()),
+                    ..Default::default()
+                },
+                "WYRD_REGISTRY_400_INVALID_CARD_SPEC",
+            ),
+        ] {
+            let refused = cards
+                .repositories(&request)
+                .await
+                .expect_err("the request is refused");
+            assert_eq!(refused.code(), code);
+        }
+        let none = deployment
+            .scoped_key("repositories_no_cards", &["executions:read"])
+            .await;
+        let refused = Cards::connect_with(&deployment.client(&none))
+            .await
+            .expect("the key connects")
+            .repositories(&ListRepositoriesRequest::default())
+            .await
+            .expect_err("no Card read is refused");
+        assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+        deployment.shutdown().await;
+    }
+
     /// The remote is only a hint: an unselected repository is refused,
     /// verified name and repository_id overrides win, later inferred
     /// declarations join that family, an explicit name cannot fork it, and a
@@ -342,7 +480,7 @@ mod pg_tests {
 
         mock.add_installation(101, &[(1, "acme/api-renamed"), (2, "acme/web")]);
         connection.disconnect().await.expect("connection releases");
-        associate(&deployment, &connection, &key).await;
+        deployment.connect_github(&key.0, &key.1, &key.2).await;
         let renamed = declare_toml(&cards, &checkout(&mock, "acme/api-renamed"), "minimal")
             .await
             .expect("the renamed repository declares");
@@ -400,6 +538,7 @@ mod pg_tests {
                 include_prerelease: false,
                 limit: None,
                 cursor: None,
+                order: None,
             })
             .await
             .expect("Card summaries list without storage");
@@ -603,6 +742,7 @@ mod pg_tests {
             .await
             .expect("minimal wyrd.toml declares")
             .root;
+        let repository = root.name.to_string();
         let binding = cards
             .get(CardSelector::exact(root))
             .await
@@ -634,10 +774,6 @@ mod pg_tests {
             pins.head_repository_id.as_ref().map(RepositoryId::as_str),
             Some("1")
         );
-        assert!(
-            pins.delivery_id.as_deref().is_some_and(|id| !id.is_empty()),
-            "the admitting delivery is named"
-        );
 
         mock.edit_pull_request(1, 7, |pr| pr.head_sha = "b2".to_owned());
         deliver(&mock, &deployment, "synchronize").await;
@@ -667,20 +803,7 @@ mod pg_tests {
         let fresh = newest(&deployment, &binding).await;
         assert_eq!(requested.executions, [fresh.execution_id]);
         let pins = fresh.pull_request.as_ref().expect("PR pins are served");
-        assert_eq!(
-            (
-                pins.generation,
-                pins.members.as_slice(),
-                pins.request_key.as_deref(),
-                pins.head.sha.as_str()
-            ),
-            (
-                requested.generation,
-                requested.executions.as_slice(),
-                Some("rust-review-7"),
-                "b2"
-            )
-        );
+        assert_eq!(pins.head.sha, "b2");
         assert_eq!(
             connection
                 .review_pull_request(&review, "rust-review-7")
@@ -693,6 +816,52 @@ mod pg_tests {
             inspect(&deployment, pushed.execution_id).await.status,
             VerificationExecutionStatus::Cancelled,
             "the fresh review supersedes the pushed head's set"
+        );
+        deployment
+            .server()
+            .flush_bifrost()
+            .await
+            .expect("rows publish");
+        let reviews: Vec<serde_json::Value> =
+            wyrd_ai::Bifrost::connect_with(&deployment.admin(), BifrostOptions::default())
+                .await
+                .expect("Bifrost connects")
+                .sql_as(
+                    "SELECT generation, request_key, delivery_id IS NOT NULL AS delivered, \
+                     repository_policy_ref['name'] AS repository, \
+                     execution_id AS member, \
+                     verifier_ref['kind'] AS verifier_kind, \
+                     admission_disposition AS disposition \
+                     FROM bifrost.github.pull_request_reviews \
+                     WHERE pr_number = 7 ORDER BY observed_at",
+                    &[],
+                )
+                .await
+                .expect("review generations read back");
+        assert_eq!(
+            reviews
+                .iter()
+                .map(|row| (row["delivered"].clone(), row["request_key"].clone()))
+                .collect::<Vec<_>>(),
+            [
+                (json!(true), json!(null)),
+                (json!(true), json!(null)),
+                (json!(false), json!("rust-review-7")),
+            ],
+            "each admission records one generation, and the retry adds none"
+        );
+        assert_eq!(
+            reviews[2],
+            json!({
+                "generation": requested.generation.to_string(),
+                "request_key": "rust-review-7",
+                "delivered": false,
+                "repository": repository,
+                "member": fresh.execution_id.to_string(),
+                "verifier_kind": "Verifier",
+                "disposition": "reserved",
+            }),
+            "each member row freezes the Repository ref and its own execution"
         );
 
         mock.edit_pull_request(1, 7, |pr| pr.open = false);

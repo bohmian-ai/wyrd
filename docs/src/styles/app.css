@@ -1,0 +1,159 @@
+/* Site stylesheet entry. Order matters: Tailwind and the Fumadocs preset come
+   first, then the generated Wyrd tokens (wyrd-tokens.css, from
+   crates/wyrd/wyrd-server/wyrd-ui/brand/palette.json), then Wyrd's own
+   component grammar. Every color Fumadocs paints is mapped onto a Wyrd token
+   below, so the shell follows the brand in both themes. */
+
+/* `wyrd-ua` sits above Tailwind's reset and below every unlayered Wyrd rule:
+   inside a `.wyrd-ua` region (the landing, the footer, the not-found page) it
+   undoes the reset, so those hand-styled regions start from browser defaults. */
+@layer theme, base, wyrd-ua, components, utilities;
+
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+@import '@fontsource/dm-sans/400.css';
+@import '@fontsource/dm-sans/500.css';
+@import '@fontsource/dm-sans/600.css';
+@import '@fontsource/dm-sans/700.css';
+@import '@fontsource/jetbrains-mono/400.css';
+@import '@fontsource/jetbrains-mono/500.css';
+@import '@fontsource/jetbrains-mono/600.css';
+@import './wyrd-tokens.css';
+@import './docs.css';
+
+:root {
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-wordmark: "Caprasimo", "DM Sans", serif;
+}
+
+/* Evidence Thread corners are 2px everywhere, including every Fumadocs
+   surface that reads a Tailwind radius. */
+@theme {
+  --radius-xs: 2px;
+  --radius-sm: 2px;
+  --radius-md: 2px;
+  --radius-lg: 2px;
+  --radius-xl: 2px;
+  --radius-2xl: 2px;
+  --radius-3xl: 2px;
+}
+
+:root,
+:root[data-theme] {
+  --r: 2px;
+  --ease: 160ms ease-out;
+
+  --color-fd-background: var(--bg);
+  --color-fd-foreground: var(--text);
+  --color-fd-muted: var(--surface-2);
+  --color-fd-muted-foreground: var(--muted);
+  --color-fd-popover: var(--surface);
+  --color-fd-popover-foreground: var(--text);
+  --color-fd-card: var(--surface);
+  --color-fd-card-foreground: var(--text);
+  --color-fd-border: var(--border);
+  --color-fd-primary: var(--declare);
+  --color-fd-primary-foreground: var(--bg);
+  --color-fd-secondary: var(--surface-2);
+  --color-fd-secondary-foreground: var(--text);
+  --color-fd-accent: var(--surface-hover);
+  --color-fd-accent-foreground: var(--text);
+  --color-fd-ring: var(--declare);
+  --color-fd-info: var(--declare);
+  --color-fd-warning: var(--warn);
+  --color-fd-error: var(--danger);
+  --color-fd-success: var(--ok);
+
+  /* One Shiki theme serves both modes: its token colors are the Wyrd code
+     tokens, which the active theme already resolves. */
+  --shiki-foreground: var(--code-text);
+  --shiki-background: var(--code-bg);
+  --shiki-token-comment: var(--code-muted);
+  --shiki-token-punctuation: var(--code-muted);
+  --shiki-token-keyword: var(--code-keyword);
+  --shiki-token-string: var(--code-string);
+  --shiki-token-string-expression: var(--code-string);
+  --shiki-token-constant: var(--code-number);
+  --shiki-token-function: var(--code-number);
+  --shiki-token-parameter: var(--code-text);
+  --shiki-token-link: var(--code-string);
+
+  color-scheme: light;
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+}
+
+html {
+  min-width: 320px;
+}
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  caret-color: var(--declare);
+}
+::selection {
+  background: var(--declare-soft);
+  color: var(--text);
+}
+:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 2px;
+}
+code,
+kbd,
+pre {
+  font-family: var(--font-mono);
+}
+
+/* Code blocks sit on the Wyrd code field, not the page surface. */
+figure.shiki {
+  --color-fd-card: var(--code-bg);
+  --color-fd-secondary: var(--code-bg);
+  --color-fd-muted: var(--code-bg);
+  --color-fd-muted-foreground: var(--code-muted);
+  --color-fd-foreground: var(--code-text);
+  background: var(--code-bg);
+  color: var(--code-text);
+}
+
+@layer wyrd-ua {
+  /* Exclude SVG trees: `all: revert` wipes out SVG presentation attributes
+     (transform, x/y/width/height, d, cx/cy/r) which live in the author origin. */
+  .wyrd-ua,
+  .wyrd-ua :not(svg, svg *),
+  .wyrd-ua :not(svg, svg *)::before,
+  .wyrd-ua :not(svg, svg *)::after {
+    all: revert;
+    box-sizing: border-box;
+  }
+}
+/* Element defaults for those regions. `:where` keeps them at element
+   specificity, so any class rule (`.button`, `.site-foot`) still wins. */
+:where(.wyrd-ua) {
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.6;
+}
+:where(.wyrd-ua) a {
+  color: var(--declare);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+:where(.wyrd-ua) :is(button, input) {
+  font: inherit;
+  color: inherit;
+}
+:where(.wyrd-ua) button {
+  cursor: pointer;
+}
+:where(.wyrd-ua) svg {
+  flex: 0 0 auto;
+}
+@media (max-width: 820px) {
+  :where(.wyrd-ua) {
+    font-size: 16px;
+  }
+}

@@ -1,0 +1,10 @@
+# A Service whose Verifiers cite a raw mounted PDF its judges search and read; see raw-pdf-desk-check.yaml and raw-pdf-desk-code.yaml.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: raw-pdf-desk
+  version: 1.0.0
+spec:
+  verified_by:
+    - verifier: ./raw-pdf-desk-check.yaml
+    - verifier: ./raw-pdf-desk-code.yaml

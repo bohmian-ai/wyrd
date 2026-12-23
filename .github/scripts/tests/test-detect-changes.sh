@@ -28,7 +28,7 @@ expect() {
     case "$token" in
       *~*) name="${token%%~*}"; value="${token#*~}" ;;
       *!*) name="${token%%!*}"; value="${token#*!}" ;;
-      *) grep -qx -- "$token" "$outputs" || { echo "missing $token in: $(tr '\n' ' ' < "$outputs")"; return; }; continue ;;
+      *) grep -Fqx -- "$token" "$outputs" || { echo "missing $token in: $(tr '\n' ' ' < "$outputs")"; return; }; continue ;;
     esac
     got=" $(grep -m1 "^$name=" "$outputs" | cut -d= -f2-) "
     if [[ "$token" == *~* && "$got" != *" $value "* ]]; then
@@ -68,7 +68,7 @@ check_selection "shared crate includes transitive consumers" \
   "full_gate=false rust_packages~wyrd-skald-runtime rust_packages~wyrd-skald-agent rust_packages~wyrd rust_packages~wyrd-server ci_lanes~test:skald ci_lanes~test:wyrd ci_lanes~test:vala" \
   "crates/skald/skald-cache/src/lib.rs"
 check_selection "dev-dependency consumers are tested but not propagated" \
-  "full_gate=false rust_packages~wyrd-cli rust_packages~wyrd-server rust_packages!wyrd-sdk-ts" \
+  "full_gate=false rust_packages~wyrd-cli rust_packages~wyrd-mcp rust_packages!wyrd-server rust_packages!wyrd-sdk-ts" \
   "crates/wyrd/wyrd-testing/src/lib.rs"
 check_selection "rename inside one crate keeps its closure" \
   "full_gate=false changed_packages=wyrd rust_packages=wyrd ci_lanes~test:wyrd" \
@@ -109,9 +109,18 @@ rm -rf "$orphan"
 
 # --- Scenario 2: cross-boundary changes and uncertainty preserve proof -------
 
-check_selection "wire contract selects codegen, SDKs, and journeys" \
-  "full_gate=false rust_client=true typescript=true python=true storage=true identity=true docs=true ci_lanes~codegen:check ci_lanes~py:test:integration ci_lanes~ts:test:integration ci_lanes~ts:napi:check ci_lanes~test:bifrost:gate ci_lanes~test:wyrd ci_lanes~test:shared" \
+check_selection "wire contract selects codegen, SDKs, UI, browser suites, and packaging" \
+  "full_gate=false rust_client=true typescript=true python=true storage=true identity=true docs=true ui=true package_server=true ci_lanes~codegen:check ci_lanes~py:test:integration ci_lanes~ts:test:integration ci_lanes~ts:napi:check ci_lanes~test:bifrost:gate ci_lanes~test:wyrd ci_lanes~test:shared ci_lanes~test:board:ui" \
   "crates/wyrd-spec/src/lib.rs"
+check_selection "schema registration selects codegen, docs, SDKs, UI, browser suites, and packaging" \
+  "full_gate=false rust_client=true typescript=true python=true identity=true docs=true ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui" \
+  "crates/wyrd-spec/examples/gen_schemas.rs"
+check_selection "Python contract generator selects generator drift, docs, SDKs, UI, browser suites, and packaging" \
+  "full_gate=false docs=true typescript=true ui=true package_server=true ci_lanes~codegen:check ci_lanes~ts:napi:check ci_lanes~ts:test:integration ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "scripts/gen_ts_types.py"
+check_selection "Python contract generator tests select generator drift, docs, SDKs, UI, browser suites, and packaging" \
+  "full_gate=false docs=true typescript=true ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "scripts/test_gen_ts_types.py"
 check_selection "shared client selects SDK platforms and journeys" \
   "full_gate=false rust_client=true typescript=true python=true identity=true ci_lanes~codegen:check ci_lanes~py:test:integration ci_lanes~ts:test:integration ci_lanes~test:bifrost:gate" \
   "crates/shared/wyrd-client/src/config.rs"
@@ -130,6 +139,9 @@ check_selection "auth crate selects the identity journey" \
 check_selection "storage crate selects the storage matrix" \
   "full_gate=false storage=true" \
   "crates/wyrd/wyrd-storage/src/lib.rs"
+check_selection "the storage journey selects the storage matrix" \
+  "full_gate=false storage=true ci_lanes~test:storage:matrix" \
+  "crates/wyrd/wyrd-testing/tests/server_registry/storage_e2e.rs"
 check_selection "client storage selects storage" "storage=true" \
   "crates/shared/wyrd-client/src/storage/mod.rs"
 check_selection "Rust-only leaf skips SDK platforms and unrelated journeys" \
@@ -140,7 +152,7 @@ check_selection "Bifrost-only runs the capability gate" \
   "crates/vala/bifrost-forge/src/forge/worker.rs"
 check_selection "Bifrost cross-crate change stays Bifrost-only" "bifrost_only=true full_gate=false" \
   "crates/vala/bifrost-forge/src/forge/worker.rs" \
-  "crates/wyrd/wyrd-server/src/oracle/peer_service.rs"
+  "crates/wyrd/wyrd-server-bifrost/src/oracle/peer_service.rs"
 check_selection "mixed Bifrost and Rust takes the full gate" "bifrost_only=false full_gate=true rust_packages= ci_lanes=" \
   "crates/vala/bifrost-forge/src/forge/worker.rs" \
   "crates/skald/skald-agent/src/lib.rs"
@@ -151,17 +163,53 @@ check_selection "unclassified path takes the full gate" "full_gate=true" \
 check_selection "planning-only change selects nothing" \
   "any=true full_gate=false ci_lanes= rust_client=false python=false typescript=false docs=false" \
   "changes/active/example/spec.md" "README.md"
+check_selection "skill instructions and metadata alone need no product jobs" \
+  "full_gate=false ci_jobs=[] ui=false package_server=false typescript=false python=false" \
+  ".agents/skills/wyrd-implement/SKILL.md" ".agents/skills/wyrd-ui/agents/openai.yaml" \
+  ".agents/skills/wyrd-ui/references/wyrd-testing-verification.md"
+check_selection "unknown skill tooling still takes the full gate" \
+  "full_gate=true" ".agents/skills/wyrd-implement/scripts/run.py"
 check_selection "docs-only change runs docs checks" \
   "full_gate=false docs=true ui=false ci_lanes= rust_client=false identity=false" \
   "docs/src/index.mdx"
-check_selection "UI-only change runs UI checks" \
-  "full_gate=false ui=true ci_lanes= identity=false storage=false rust_client=false" \
-  "crates/wyrd/wyrd-server/wyrd-ui/src/routes/+page.svelte"
-check_selection "Python SDK change runs Python on both platforms and its journey" \
-  "full_gate=false python=true typescript=false ci_lanes~py:test:integration ci_lanes~codegen:check" \
+check_selection "SPA source change selects UI checks, Chromium suites, and server packaging" \
+  "full_gate=false ui=true package_server=true ci_lanes~test:board:ui ci_lanes~test:identity:ui identity=false storage=false rust_client=false" \
+  "crates/wyrd/wyrd-server/wyrd-ui/spa/routes/tenant/AccountPage.tsx"
+check_selection "browser harness change selects UI checks and Chromium suites without server packaging" \
+  "full_gate=false ui=true package_server=false ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "crates/wyrd/wyrd-server/wyrd-ui/tests/account.integration.test.ts"
+check_selection "brand token change selects codegen drift, UI checks, Chromium suites, and server packaging" \
+  "full_gate=false ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "crates/wyrd/wyrd-server/wyrd-ui/brand/palette.json"
+check_selection "generated SPA contracts change selects codegen drift, UI checks, Chromium suites, and server packaging" \
+  "full_gate=false ui=true package_server=true ci_lanes~codegen:check ci_lanes~test:board:ui ci_lanes~test:identity:ui" \
+  "crates/wyrd/wyrd-server/wyrd-ui/spa/generated/contracts.ts"
+check_selection "installer or init change selects CLI suite, local-dev journey, and bundle packaging" \
+  "full_gate=false package_server=true package_server_debian=true package_server_rocky=true ci_lanes~test:wyrd ci_lanes~test:local-dev:journey" \
+  "crates/wyrd/wyrd-cli/src/init.rs"
+check_selection "isolated CLI server installer change selects CLI suite, local-dev journey, and bundle packaging" \
+  "full_gate=false package_server=true package_server_debian=true package_server_rocky=true ci_lanes~test:wyrd ci_lanes~test:local-dev:journey" \
+  "crates/wyrd/wyrd-cli/src/server/install.rs"
+check_selection "bundle script change selects CLI suite, local-dev journey, and image packaging with non-empty wyrd packages" \
+  "full_gate=false package_server=true package_server_debian=true package_server_rocky=true rust_packages~wyrd-cli rust_packages~wyrd-server ci_lanes~test:wyrd ci_lanes~test:local-dev:journey" \
+  "scripts/build.sh"
+check_selection "mixed build script and TypeScript native change preserves non-empty wyrd family package intersection" \
+  "full_gate=false package_server=true typescript=true rust_packages~wyrd-cli rust_packages~wyrd-server rust_packages~wyrd-sdk-ts ci_lanes~test:wyrd ci_lanes~ts:test:integration" \
+  "scripts/build.sh" "sdks/wyrd-sdk-ts/native/src/lib.rs"
+check_selection "Debian Dockerfile change selects Debian image packaging only" \
+  "full_gate=false package_server=true package_server_debian=true package_server_rocky=false ci_lanes=" \
+  "docker/official/debian/Dockerfile"
+check_selection "Rocky Dockerfile change selects Rocky image packaging only" \
+  "full_gate=false package_server=true package_server_debian=false package_server_rocky=true ci_lanes=" \
+  "docker/official/rocky/Dockerfile"
+check_selection "startup identity forwarding script selects both official image jobs" \
+  "full_gate=false package_server=true package_server_debian=true package_server_rocky=true ci_lanes=" \
+  "scripts/server/test-startup-identity.sh"
+check_selection "Python SDK change runs Python on both platforms and its journey without SPA identity coupling" \
+  "full_gate=false python=true typescript=false ui=false ci_lanes~py:test:integration ci_lanes~codegen:check ci_lanes!test:identity:ui" \
   "sdks/wyrd-sdk-python/python/wyrd/__init__.py"
-check_selection "TypeScript SDK change runs TypeScript on both platforms, its journey, and the UI" \
-  "full_gate=false typescript=true ui=true python=false ci_lanes~ts:test:integration ci_lanes~ts:napi:check" \
+check_selection "TypeScript SDK change runs TypeScript on both platforms and its journey without UI or SPA identity coupling" \
+  "full_gate=false typescript=true ui=false package_server=false python=false ci_lanes~ts:test:integration ci_lanes~ts:napi:check ci_lanes~codegen:check ci_lanes!test:identity:ui" \
   "sdks/wyrd-sdk-ts/wyrd/src/index.ts"
 check_selection "Python example runs Python checks" "full_gate=false python=true" \
   "examples/python/demo.py"
@@ -183,40 +231,111 @@ check_selection "Rust SDK change selects its story journeys" \
 check_selection "identity fixture selects the identity journey" "full_gate=false identity=true" \
   "tests/fixtures/identity/dex-config.yaml"
 
-# check_jobs <label> <job-names> <changed-file>...: the ci matrix runs exactly
-# these jobs, in order.
-check_jobs() {
-  local label="$1" want="$2" files outputs got
-  shift 2
+# describe_jobs: reads a ci_jobs matrix on stdin and prints one line per job:
+#   <name>: <lanes> (cache <cache>[, saves cache][, on RunsOn])
+describe_jobs() {
+  python3 -c '
+import json, sys
+for job in json.load(sys.stdin):
+    notes = ["cache " + job["cache"]]
+    if job.get("save"):
+        notes.append("saves cache")
+    if job.get("runs_on"):
+        notes.append("on RunsOn")
+    print("{}: {} ({})".format(job["name"], job["lanes"], ", ".join(notes)))
+'
+}
+
+# jobs_for <changed-file>...: the described ci matrix for a fixed change.
+jobs_for() {
+  local files outputs
   files="$(mktemp)"
   outputs="$(mktemp)"
   printf '%s\n' "$@" > "$files"
   WYRD_CHANGED_FILES="$files" GITHUB_OUTPUT="$outputs" bash "$DETECT" > /dev/null
-  got="$(grep -m1 '^ci_jobs=' "$outputs" | cut -d= -f2- \
-    | python3 -c 'import json,sys; print(" ".join(j["name"] for j in json.load(sys.stdin)))')"
+  grep -m1 '^ci_jobs=' "$outputs" | cut -d= -f2- | describe_jobs
   rm -f "$files" "$outputs"
-  if [[ "$got" == "$want" ]]; then ok "$label"; else fail "$label: got '$got', want '$want'"; fi
 }
 
-gate_shards="$(python3 -c 'import tomllib; print(" ".join(tomllib.load(open("'"$SCRIPT_DIR/../../../mise.toml"'","rb"))["tasks"]["gate"]["depends"]))')"
-check_jobs "full gate runs one job per gate shard" "$gate_shards" "Cargo.lock"
-check_jobs "server change runs its lanes in parallel shard jobs" \
-  "checks rust:families rust:gateway rust:bifrost rust:journeys storage python typescript" \
-  "crates/wyrd/wyrd-server/src/state.rs"
-check_jobs "Rust-only leaf runs only its lanes" "checks rust:families" "crates/wyrd/wyrd/src/lib.rs"
-check_jobs "Bifrost-only runs the Bifrost gate" "bifrost" \
-  "crates/vala/bifrost-forge/src/forge/worker.rs"
-check_jobs "docs-only change runs no ci job" "" "docs/src/index.mdx"
-check_jobs "identity fixture runs only the identity journey" "rust:journeys" \
-  "tests/fixtures/identity/dex-config.yaml"
-check_jobs "TypeScript SDK change runs its lanes and identity" "checks rust:journeys typescript" \
-  "sdks/wyrd-sdk-ts/wyrd/src/index.ts"
-if [[ "$(cd "$SCRIPT_DIR/../../.." && GITHUB_OUTPUT=/dev/stdout python3 .github/scripts/select-ci.py --gate \
-  | cut -d= -f2- | python3 -c 'import json,sys; print(" ".join(j["name"] for j in json.load(sys.stdin)))')" == "$gate_shards" ]]; then
-  ok "nightly runs the same gate shards"
-else
-  fail "select-ci.py --gate must list every gate shard"
-fi
+# expect_jobs <label> <expected> <actual>: the described matrices match exactly.
+expect_jobs() {
+  if [[ "$3" == "$2" ]]; then
+    ok "$1"
+  else
+    fail "$1"
+    printf 'expected:\n%s\nactual:\n%s\n' "$2" "$3"
+  fi
+}
+
+expect_jobs "docs-only change runs no ci job" "" "$(jobs_for docs/src/index.mdx)"
+expect_jobs "planning-only change runs no ci job" "" "$(jobs_for changes/active/example/spec.md)"
+
+expect_jobs "Bifrost-only change runs the Bifrost gate, which saves the test cache" \
+  "bifrost: verify:bifrost (cache test, saves cache)" \
+  "$(jobs_for crates/vala/bifrost-forge/src/forge/worker.rs)"
+
+expect_jobs "SPA edit with review notes keeps both browser suites without workspace Rust checks" \
+  "rust:journeys: test:identity:ui test:board:ui (cache journeys-typescript, saves cache, on RunsOn)" \
+  "$(jobs_for crates/wyrd/wyrd-server/wyrd-ui/spa/features/dashboards/DashboardPage.tsx changes/active/example/review.md)"
+expect_jobs "SPA plus Rust retains workspace checks and owning family" \
+  "checks: check check:deps (cache clippy, saves cache)
+rust:families: test:wyrd (cache test, saves cache)
+rust:journeys: test:identity:ui test:board:ui (cache journeys-typescript, saves cache, on RunsOn)" \
+  "$(jobs_for crates/wyrd/wyrd-server/wyrd-ui/spa/router.tsx crates/wyrd/wyrd/src/lib.rs)"
+expect_jobs "Rust-only leaf runs no RunsOn job" \
+  "checks: check check:deps (cache clippy, saves cache)
+rust:families: test:wyrd (cache test, saves cache)" \
+  "$(jobs_for crates/wyrd/wyrd/src/lib.rs)"
+
+expect_jobs "identity fixture runs both protocol and SPA identity journeys, on RunsOn" \
+  "checks: check check:deps (cache clippy, saves cache)
+rust:journeys: test:identity:journey test:identity:ui (cache journeys-typescript, saves cache, on RunsOn)" \
+  "$(jobs_for tests/fixtures/identity/dex-config.yaml)"
+
+expect_jobs "TypeScript SDK change runs its lanes, then protocol identity journey alone (no SPA identity suite), in one RunsOn job" \
+  "checks: check check:deps codegen:check (cache clippy, saves cache)
+typescript+rust:journeys: ts:napi:check ts:test:integration test:identity:journey (cache journeys-typescript, saves cache, on RunsOn)" \
+  "$(jobs_for sdks/wyrd-sdk-ts/wyrd/src/index.ts)"
+
+expect_jobs "server change runs hosted shard jobs, one RunsOn job, and one writer per cache" \
+  "checks: check check:deps check:examples codegen:check (cache clippy, saves cache)
+rust:families: test:wyrd test:shared (cache test, saves cache)
+rust:gateway: test:gateway:gate (cache test)
+rust:bifrost: test:bifrost:gate (cache test)
+storage: test:storage:matrix (cache test)
+python: py:test:integration (cache test)
+typescript+rust:journeys: ts:napi:check ts:test:integration test:identity:journey test:identity:ui test:rust-sdk:journey test:local-dev:journey test:examples (cache journeys-typescript, saves cache, on RunsOn)" \
+  "$(jobs_for crates/wyrd/wyrd-server/src/state.rs)"
+
+# The complete gate runs every gate shard in mise.toml exactly once: six hosted
+# jobs and one RunsOn job for the TypeScript then Rust journey shards.
+full_gate_jobs="gate:checks: gate:checks (cache clippy, saves cache)
+gate:rust:families: gate:rust:families (cache test, saves cache)
+gate:rust:gateway: gate:rust:gateway (cache test)
+gate:rust:bifrost: gate:rust:bifrost (cache test)
+gate:storage: gate:storage (cache test)
+gate:python: gate:python (cache test)
+gate:typescript+gate:rust:journeys: gate:typescript gate:rust:journeys (cache journeys-typescript, saves cache, on RunsOn)"
+expect_jobs "global change runs the full gate as seven jobs" \
+  "$full_gate_jobs" "$(jobs_for Cargo.lock)"
+expect_jobs "unknown path falls back to the full gate's jobs" \
+  "$full_gate_jobs" "$(jobs_for scripts/postgres/with-test-postgres.sh)"
+expect_jobs "nightly runs the full gate's jobs" "$full_gate_jobs" \
+  "$(cd "$SCRIPT_DIR/../../.." && GITHUB_OUTPUT=/dev/stdout python3 .github/scripts/select-ci.py --gate \
+    | cut -d= -f2- | describe_jobs)"
+
+# No real change selects TypeScript lanes without the identity journey, so the
+# planner is called directly: the lanes still run alone in the RunsOn job.
+typescript_only="$(cd "$SCRIPT_DIR/.." && python3 -c '
+import importlib.util, json
+spec = importlib.util.spec_from_file_location("select_ci", "select-ci.py")
+select_ci = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(select_ci)
+print(json.dumps(select_ci.plan_jobs([("gate:typescript", "typescript", ["ts:test:unit"])])))
+' | describe_jobs)"
+expect_jobs "TypeScript-only selection runs as the RunsOn job" \
+  "typescript: ts:test:unit (cache journeys-typescript, saves cache, on RunsOn)" \
+  "$typescript_only"
 
 zero_outputs="$(mktemp)"
 GITHUB_OUTPUT="$zero_outputs" bash "$DETECT" "$(printf '%040d' 0)" "$(git rev-parse HEAD)" > /dev/null
@@ -237,11 +356,82 @@ job() {
 # on Linux and macOS, and the full gate also selects them.
 ci_job="$(job lints-test.yml ci)"
 if grep -q 'fromJSON(needs.changes.outputs.ci_jobs)' <<< "$ci_job" \
-  && grep -q 'for lane in $CI_LANES' <<< "$ci_job" \
+  && grep -q "for lane in \$CI_LANES" <<< "$ci_job" \
   && grep -q 'WYRD_TEST_PACKAGES' <<< "$ci_job"; then
   ok "ci runs each selected job's lanes in parallel"
 else
   fail "ci must run the ci_jobs matrix and each job's lanes"
+fi
+# Only the planned RunsOn job takes a paid runner; every job starts after
+# selection, with no warm-up job, and the required check aggregates them.
+for workflow in lints-test.yml:ci nightly.yml:gate; do
+  block="$(job "${workflow%%:*}" "${workflow#*:}")"
+  if grep -q "runs-on: \${{ matrix.job.runs_on && format('runs-on={0}/runner=8cpu-linux-x64/ram=16/volume=100gb/extras=s3-cache', github.run_id) || 'ubuntu-24.04' }}" <<< "$block" \
+    && grep -q 'if: matrix.job.runs_on' <<< "$block" \
+    && grep -q "for lane in \$CI_LANES" <<< "$block"; then
+    ok "$workflow runs only the planned RunsOn job on RunsOn, lane by lane"
+  else
+    fail "$workflow must run only the planned RunsOn job on RunsOn, lane by lane"
+  fi
+done
+ci_complete="$(job lints-test.yml ci-complete)"
+if ! grep -q '^  deps:' "$WORKFLOWS/lints-test.yml" "$WORKFLOWS/nightly.yml" \
+  && ! grep -q 'needs\.deps' <<< "$ci_complete" \
+  && grep -q 'needs: \[changes, matrix-plan, ci, rust-client, typescript, python, docs, ui, image, build-rocky-bundle, image-rocky\]' <<< "$ci_complete"; then
+  ok "no warm-up job; ci complete aggregates every job including Debian and Rocky images"
+else
+  fail "ci complete must aggregate every job including build-rocky-bundle and image-rocky and no warm-up job may remain"
+fi
+# Verify test:identity:journey:suite never indirectly runs test:identity:ui:suite
+# so SDK-only changes stay decoupled from the SPA identity browser suite.
+if python3 - "$SCRIPT_DIR/../../../mise.toml" <<'PY'
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    tasks = tomllib.load(f)["tasks"]
+suite = tasks["test:identity:journey:suite"]["run"]
+commands = [line.strip() for line in suite.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+assert all("test:identity:ui" not in cmd for cmd in commands), f"test:identity:journey:suite must not invoke test:identity:ui: {commands}"
+assert "test:identity:ui" in tasks["gate:rust:journeys"]["depends"], "gate:rust:journeys must include test:identity:ui"
+PY
+then
+  ok "test:identity:journey:suite stays decoupled from SPA identity suite while gate:rust:journeys includes both"
+else
+  fail "test:identity:journey:suite must not invoke test:identity:ui and gate:rust:journeys must include test:identity:ui"
+fi
+# Verify mixed build script + TypeScript native change produces a non-empty wyrd family intersection.
+mixed_files="$(mktemp)"
+mixed_outputs="$(mktemp)"
+printf '%s\n' "scripts/build.sh" "sdks/wyrd-sdk-ts/native/src/lib.rs" > "$mixed_files"
+WYRD_CHANGED_FILES="$mixed_files" GITHUB_OUTPUT="$mixed_outputs" bash "$DETECT" > /dev/null
+mixed_pkgs="$(grep -m1 '^rust_packages=' "$mixed_outputs" | cut -d= -f2-)"
+if python3 - "$mixed_pkgs" <<'PY'
+import json, subprocess, sys
+selected = set(sys.argv[1].split())
+meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], text=True))
+root = meta["workspace_root"] + "/"
+wyrd_family = {
+    pkg["name"] for pkg in meta["packages"]
+    if pkg["manifest_path"].removeprefix(root).startswith(("crates/wyrd/", "crates/wyrd-spec/"))
+}
+inter = selected & wyrd_family
+assert inter, f"empty wyrd family intersection for selected={sorted(selected)}"
+PY
+then
+  ok "mixed build.sh + TypeScript native change yields a non-empty wyrd family package intersection"
+else
+  fail "mixed build.sh + TypeScript native change must yield a non-empty wyrd family package intersection"
+fi
+rm -f "$mixed_files" "$mixed_outputs"
+# Verify lints-test.yml gates Debian and Rocky image jobs on their respective flags.
+image_debian_job="$(job lints-test.yml image)"
+image_rocky_job="$(job lints-test.yml image-rocky)"
+if grep -q 'outputs.package_server_debian' <<< "$image_debian_job" \
+  && grep -q 'scripts/build.sh image debian' <<< "$image_debian_job" \
+  && grep -q 'outputs.package_server_rocky' <<< "$image_rocky_job" \
+  && grep -q 'docker/official/rocky/Dockerfile' <<< "$image_rocky_job"; then
+  ok "Debian and Rocky image CI jobs map cleanly to their owning flags and Dockerfiles"
+else
+  fail "image and image-rocky jobs must gate on package_server_debian / package_server_rocky"
 fi
 for sdk_job in rust-client typescript python; do
   block="$(job lints-test.yml "$sdk_job")"
@@ -256,13 +446,11 @@ if grep -q '"macos-15"' <<< "$(job lints-test.yml matrix-plan)"; then
 else
   fail "SDK platform matrix must include macOS"
 fi
-for workflow in lints-test.yml; do
-  if ! grep -q '\${{ *secrets\.' "$WORKFLOWS/$workflow"; then
-    ok "$workflow uses no secrets"
-  else
-    fail "$workflow must not reach secrets from pull-request code"
-  fi
-done
+if ! grep -q "\\\${{ *secrets\\." "$WORKFLOWS/lints-test.yml"; then
+  ok "lints-test.yml uses no secrets"
+else
+  fail "lints-test.yml must not reach secrets from pull-request code"
+fi
 if grep -q '^  push:' "$WORKFLOWS/storage-integration-cloud.yml" \
   && ! grep -q 'pull_request' "$WORKFLOWS/storage-integration-cloud.yml"; then
   ok "real-cloud storage stays push-to-main only"
@@ -281,9 +469,12 @@ check_selection "shared Skald change builds the server image" \
 check_selection "wire contract builds the server image" \
   "package_server=true" \
   "crates/wyrd-spec/src/lib.rs"
-check_selection "UI change leaves the server image alone" \
+check_selection "shipped SPA source builds the server image" \
+  "package_server=true" \
+  "crates/wyrd/wyrd-server/wyrd-ui/spa/routes/tenant/AccountPage.tsx"
+check_selection "browser test harness leaves the server image alone" \
   "package_server=false" \
-  "crates/wyrd/wyrd-server/wyrd-ui/src/routes/+page.svelte"
+  "crates/wyrd/wyrd-server/wyrd-ui/tests/account.integration.test.ts"
 check_selection "TypeScript SDK change leaves the server image alone" \
   "package_server=false" \
   "sdks/wyrd-sdk-ts/wyrd/src/index.ts"
@@ -335,6 +526,37 @@ else
   fail "missing digest record must be rejected"
 fi
 rm -rf "$artifacts"
+
+# Rocky image verification must provision Rust/mise via the shared setup action,
+# and ci-complete must aggregate build-rocky-bundle directly so a failed bundle
+# cannot slip past verify-required-jobs.sh when image-rocky is skipped.
+image_rocky_block="$(job lints-test.yml image-rocky)"
+if grep -q './.github/actions/setup-rust-ci' <<< "$image_rocky_block"; then
+  ok "image-rocky provisions Rust/mise via setup-rust-ci"
+else
+  fail "image-rocky must invoke ./.github/actions/setup-rust-ci"
+fi
+
+ci_complete_block="$(job lints-test.yml ci-complete)"
+if grep -q 'build-rocky-bundle' <<< "$ci_complete_block" \
+  && grep -q 'needs\.build-rocky-bundle\.result' <<< "$ci_complete_block" \
+  && grep -q 'needs\.image-rocky\.result' <<< "$ci_complete_block"; then
+  ok "ci-complete aggregates build-rocky-bundle and image-rocky directly"
+else
+  fail "ci-complete must list and aggregate build-rocky-bundle and image-rocky"
+fi
+
+VERIFY_REQUIRED="$SCRIPT_DIR/../verify-required-jobs.sh"
+if ! bash "$VERIFY_REQUIRED" success success success skipped skipped skipped skipped skipped skipped failure skipped > /dev/null 2>&1; then
+  ok "selected Rocky bundle failure fails required-job aggregation even when image-rocky is skipped"
+else
+  fail "failed build-rocky-bundle with skipped image-rocky must fail verify-required-jobs.sh"
+fi
+if bash "$VERIFY_REQUIRED" success success success skipped skipped skipped skipped skipped skipped skipped skipped > /dev/null 2>&1; then
+  ok "unselected Rocky bundle and image skips pass required-job aggregation"
+else
+  fail "unselected skipped Rocky jobs must pass verify-required-jobs.sh"
+fi
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

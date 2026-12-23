@@ -1,7 +1,7 @@
 //! Redux catalog row and stored-schema projection onto public wire types.
 
 use arrow::datatypes::{Field, Schema};
-use vala_sql::row_types::olap_catalog::BifrostTableRow;
+use vala_sql::row_types::olap_catalog::{BifrostTableListingRow, BifrostTableRow};
 use wyrd_spec::vala::api::{BifrostTableEntry, FieldSpec, PhysicalLayoutWire, TableStatus};
 use wyrd_spec::vala::{RUN_ID, SUBJECT_CARD_UID};
 
@@ -30,7 +30,29 @@ pub fn reject_reserved_field_names(user_fields: &[Field]) -> Result<(), BifrostC
 }
 
 /// Map one tenant-scoped catalog row to its public list entry.
+///
+/// # Errors
+/// Returns [`BifrostCatalogError::MetadataMismatch`] for an FQN without a
+/// namespace separator or a status outside the contract.
 pub fn entry_from_row(row: &BifrostTableRow) -> Result<BifrostTableEntry, BifrostCatalogError> {
+    entry_from_listing(&BifrostTableListingRow {
+        table_uid: row.table_uid.clone(),
+        fqn: row.fqn.clone(),
+        fingerprint: row.fingerprint.clone(),
+        status: row.status.clone(),
+        registered_at: row.registered_at,
+        updated_at: row.updated_at,
+    })
+}
+
+/// Map one compact listing row to its public list entry.
+///
+/// # Errors
+/// Returns [`BifrostCatalogError::MetadataMismatch`] for an FQN without a
+/// namespace separator or a status outside the contract.
+pub fn entry_from_listing(
+    row: &BifrostTableListingRow,
+) -> Result<BifrostTableEntry, BifrostCatalogError> {
     let (namespace, name) = row.fqn.rsplit_once('.').ok_or_else(|| {
         BifrostCatalogError::MetadataMismatch(format!(
             "fqn missing namespace separator: {}",
@@ -68,27 +90,31 @@ pub fn layout_wire_from_row(
     })
 }
 
-/// The two describe field classes projected from one stored physical schema.
+/// The describe field classes projected from one stored physical schema.
 ///
 /// Splitting them is what lets a writer tell what it declares (`user_fields`)
-/// from the correlation inputs it may attach (`correlation_fields`). No other
-/// managed column is writer-supplied, so none is described.
+/// from the correlation inputs it may attach (`correlation_fields`), and a
+/// reader tell the table's own columns from the managed envelope the server
+/// appends (`envelope_fields`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DescribedFields {
     /// The table's own declared columns, in stored order.
-    pub user_fields: Vec<FieldSpec>,
+    pub user: Vec<FieldSpec>,
     /// `subject_card_uid` then `run_id`, the correlation inputs a writer
     /// supplies.
-    pub correlation_fields: Vec<FieldSpec>,
+    pub correlation: Vec<FieldSpec>,
+    /// Every managed column the table stores, in stored order, the
+    /// correlation inputs included.
+    pub envelope: Vec<FieldSpec>,
 }
 
-/// Project a stored physical schema onto the two describe field classes.
+/// Project a stored physical schema onto the describe field classes.
 ///
 /// Every declaration is taken from the stored schema, so its type,
 /// nullability, and registered field id are the table's actual ones rather
-/// than a restatement. Every table stores the managed envelope, so the
-/// correlation inputs are its `subject_card_uid` and `run_id` columns; the
-/// rest of the envelope is server-stamped and described in neither class.
+/// than a restatement. Every table stores the managed envelope: all of it is
+/// described as envelope fields, and its `subject_card_uid` and `run_id`
+/// columns are also the correlation inputs.
 /// Card correlation is optional: a row without one is stored with its
 /// authenticated `sub_principal_id`/`act_principal_id` pair and a null
 /// `subject_card_uid`.
@@ -101,22 +127,22 @@ pub fn described_fields_from_stored_schema(
     schema: &Schema,
 ) -> Result<DescribedFields, BifrostCatalogError> {
     let mut described = DescribedFields {
-        user_fields: Vec::new(),
-        correlation_fields: Vec::new(),
+        user: Vec::new(),
+        correlation: Vec::new(),
+        envelope: Vec::new(),
     };
     for field in schema.fields() {
         let name = field.name().as_str();
-        let correlation = name == SUBJECT_CARD_UID || name == RUN_ID;
-        if !correlation && is_managed_column(name) {
-            continue;
-        }
         let spec = field_to_spec(field)
             .map_err(|error| BifrostCatalogError::MetadataMismatch(error.to_string()))?;
-        if correlation {
-            described.correlation_fields.push(spec);
-        } else {
-            described.user_fields.push(spec);
+        if !is_managed_column(name) {
+            described.user.push(spec);
+            continue;
         }
+        if name == SUBJECT_CARD_UID || name == RUN_ID {
+            described.correlation.push(spec.clone());
+        }
+        described.envelope.push(spec);
     }
     Ok(described)
 }
@@ -177,7 +203,7 @@ mod tests {
     /// Projection splits every stored column into its describe class.
     ///
     /// The split is what tells a client which columns it declares, which it
-    /// supplies as correlation inputs, and which the server stamps. Leaking a
+    /// supplies as correlation inputs, and which form the managed envelope. Leaking a
     /// server-stamped column such as `sub_principal_id` into `user_fields` would
     /// present it as an ordinary declarable column.
     ///
@@ -196,22 +222,34 @@ mod tests {
 
         assert_eq!(
             described
-                .user_fields
+                .user
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["value"],
             "only declarable columns are user fields: {:?}",
-            described.user_fields
+            described.user
         );
         assert_eq!(
             described
-                .correlation_fields
+                .correlation
                 .iter()
                 .map(|spec| spec.name.as_str())
                 .collect::<Vec<_>>(),
             vec![SUBJECT_CARD_UID, RUN_ID],
             "correlation is exactly the card uid and the run id"
+        );
+        assert_eq!(
+            described
+                .envelope
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            MANAGED_COLUMNS
+                .iter()
+                .map(|column| column.field.name)
+                .collect::<Vec<_>>(),
+            "the envelope is every managed column, in stored order"
         );
     }
 }

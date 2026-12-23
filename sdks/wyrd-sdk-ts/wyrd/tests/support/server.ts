@@ -181,6 +181,11 @@ export async function scheduledResult(
   }
 }
 
+/** `server`'s fixture-tenant product mount, `/v1/tenants/{tenantKey}`, for raw HTTP. */
+export function tenantUrl(server: { readonly baseUrl: string; readonly tenantSlug: string }): string {
+  return `${server.baseUrl}/v1/tenants/${server.tenantSlug}`;
+}
+
 /**
  * The newest completed execution of group `bindingId` other than `after`, read
  * as the administrator: publish captured rows so the group poller discovers
@@ -188,7 +193,7 @@ export async function scheduledResult(
  * completes with a result.
  */
 export async function groupExecution(
-  server: { flushBifrost(): void; readonly baseUrl: string },
+  server: { flushBifrost(): void; readonly baseUrl: string; readonly tenantSlug: string },
   bindingId: string,
   timeoutMs: number,
   after?: string,
@@ -197,7 +202,7 @@ export async function groupExecution(
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     server.flushBifrost();
-    const response = await fetch(`${server.baseUrl}/v1/verification/bindings/${bindingId}`, {
+    const response = await fetch(`${tenantUrl(server)}/verification/bindings/${bindingId}`, {
       headers: { "x-wyrd-access-token": `Bearer ${token}` },
     });
     const { last_execution_id: latest } = (await response.json()) as { last_execution_id: string | null };
@@ -232,6 +237,10 @@ export interface ServerOptions {
   readonly googleIssuer?: string;
   /** Start a fresh server for every test instead of one per story file. */
   readonly perTest?: boolean;
+  /** Self-collect the server's safe diagnostics, as `WYRD_SELF_COLLECT_SERVER_TRACES` does. */
+  readonly selfCollectServerTraces?: boolean;
+  /** The Prometheus-compatible HTTP API base the platform metric panels read. */
+  readonly platformMetricsUrl?: string;
 }
 
 /**
@@ -279,6 +288,8 @@ export function serverTest(options: ServerOptions = {}) {
           githubApp: options.githubApp,
           verifyTimeoutMs: options.verifyTimeoutMs,
           googleIssuer: options.googleIssuer,
+          selfCollectServerTraces: options.selfCollectServerTraces,
+          platformMetricsUrl: options.platformMetricsUrl,
         });
         deploy(server);
         await use(server);

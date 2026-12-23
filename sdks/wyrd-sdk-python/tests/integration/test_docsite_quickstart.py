@@ -1,13 +1,13 @@
 """The docsite Quickstart, run as a reader runs it.
 
 ``examples/finance-release`` holds ``finance_service.py``, which uploads the
-company sharing policy PDF with its extraction and declares the
+company sharing policy PDF and declares the
 ``finance-release`` Service with its three-requirement ``release-check``
 Verifier, and ``finance_release.py``, which verifies four proposed releases
 against it and releases only the ones that pass. The journey copies the files
 and the downloaded PDF to an empty directory and runs the program against a
 real server whose gateway forwards the policy judge to a local model that
-reads the policy extraction first.
+reads the policy PDF first.
 """
 
 from __future__ import annotations
@@ -65,9 +65,7 @@ def run_quickstart(directory: Path) -> tuple[dict, str]:
 def policy_file(requirements: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """The policy Artifact file the ``follows-policy`` requirement mounts for its judge."""
     [follows_policy] = [each for each in requirements if each["id"] == "follows-policy"]
-    return follows_policy["check"]["workspace"]["/inputs/company-sharing-policy.pdf.json"][
-        "artifact"
-    ]
+    return follows_policy["check"]["workspace"]["/inputs/company-sharing-policy.pdf"]["artifact"]
 
 
 @pytest.fixture
@@ -132,9 +130,9 @@ def test_docsite_quickstart_verifies_and_repeats(
     assert len(judged) == 8, "one policy judgment per release"
     assert all(
         "external-audit" in json.dumps(body)
-        and "/inputs/company-sharing-policy.pdf.json" in json.dumps(body)
+        and "/inputs/company-sharing-policy.pdf" in json.dumps(body)
         for body in judged
-    ), "each verdict follows a read of the policy extraction"
+    ), "each verdict follows a read of the policy PDF"
     assert any("marketing partnership" in json.dumps(body) for body in judged), (
         "the judge sees each release's purpose"
     )
@@ -198,7 +196,6 @@ def test_yaml_release_check_judges_like_the_code(
     Cards().upload_artifact(
         reader / "company-sharing-policy.pdf",
         {"name": "company-sharing-policy", "version": "0.1.0"},
-        extract=True,
     )
     state = WyrdState.declare(reader / "finance-release.yaml")
     releases = [
@@ -223,7 +220,7 @@ def test_yaml_release_check_judges_like_the_code(
         "the policy does not permit sharing for this purpose",
     ]
     judged = [each.body for each in model.to("/v1/chat/completions")]
-    assert any("/inputs/company-sharing-policy.pdf.json" in json.dumps(body) for body in judged)
+    assert any("/inputs/company-sharing-policy.pdf" in json.dumps(body) for body in judged)
 
 
 def test_docsite_quickstart_refuses_insufficient_authority(

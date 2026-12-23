@@ -18,7 +18,9 @@ use wyrd_spec::error::WyrdError;
 use wyrd_testing::Bootstrap;
 use wyrd_testing::github::GithubAppMock;
 use wyrd_testing::human_login::HumanSso;
-use wyrd_testing::server::{OccupiedForTest, WyrdTestServer, WyrdTestServerError};
+use wyrd_testing::server::{
+    OccupiedForTest, WyrdTestServer, WyrdTestServerBuilder, WyrdTestServerError,
+};
 
 pub mod cli;
 /// Test-tier napi projection of the loopback GitHub App and its browser.
@@ -26,11 +28,18 @@ pub mod github;
 
 /// In-process server handle used only by TypeScript integration tests.
 ///
-/// Journeys steer the server through exactly seven test controls, each backed
+/// Journeys steer the server through exactly eight test controls, each backed
 /// by the production code path: `flushBifrost`, `waitForBaseline`,
-/// `makeBindingDue`, `holdPublications`, `staleConsoleProof`, and, for
-/// contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`. The remaining members
-/// start, address, or credential the server.
+/// `makeBindingDue`, `holdPublications`, `staleConsoleProof`,
+/// `withdrawPlatformPermission`, and, for
+/// contended process memory, `occupyHostedMemory` and `waitForHostedWaiters`.
+/// One more, `removeSettledExecutionRow`, stands in for cleanup of terminal
+/// coordination state, which no production owner performs yet, and
+/// `backdateUsagePricing` for the passage of the months a pricing revision
+/// waits before it applies. One probe,
+/// `bifrostReadDecisionCount`, reads the audited Bifrost reads so a page
+/// journey asserts how many queries it ran. The remaining members start,
+/// address, or credential the server.
 #[napi]
 pub struct NativeWyrdTestServer {
     /// Owned Rust harness dropped only after explicit asynchronous shutdown.
@@ -114,6 +123,72 @@ impl NativeWyrdTestServer {
             .map_err(|error| thrown(env, &error))
     }
 
+    /// Count retained Bifrost read decisions, one per query the server read,
+    /// after every staged decision is retained: the fixture tenant's, or
+    /// tenant `tenant_id`'s when given, such as one from [`Self::seed_tenant`].
+    ///
+    /// The count is cumulative, so a before/after pair measures the reads
+    /// between them.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when `tenant_id` is not a tenant ID; throws a
+    /// `WyrdError`-shaped error when the harness is closed or the retained
+    /// history cannot be read.
+    #[napi]
+    pub fn bifrost_read_decision_count(&self, env: Env, tenant_id: Option<String>) -> Result<i64> {
+        let tenant = tenant_id
+            .map(|id| id.parse::<wyrd_spec::DataTenantId>())
+            .transpose()
+            .map_err(reason)?;
+        self.control(|server| {
+            wyrd_runtime::runtime().block_on(async {
+                match tenant {
+                    Some(tenant) => server.bifrost_read_decision_count_for_tenant(tenant).await,
+                    None => server.bifrost_read_decision_count().await,
+                }
+            })
+        })
+        .map_err(|error| thrown(env, &error))
+    }
+
+    /// Publish every accepted row and record its usage, so a following usage
+    /// read reports it.
+    ///
+    /// Runs the production usage projector, which the pod otherwise runs every
+    /// minute, until every published summary is recorded.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `WyrdError`-shaped error when the harness is closed, the rows
+    /// cannot publish, or a summary is still unrecorded after the harness
+    /// bound.
+    #[napi]
+    pub fn project_usage(&self, env: Env) -> Result<()> {
+        self.control(|server| wyrd_runtime::runtime().block_on(server.project_usage()))
+            .map_err(|error| thrown(env, &error))
+    }
+
+    /// Move every usage pricing revision of tenant `tenant_id` back `months`
+    /// UTC calendar months, as if the operator had written it that much
+    /// earlier, so a journey can read a month it prices.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when `tenant_id` is not a tenant ID; throws a
+    /// `WyrdError`-shaped error when the harness is closed or the update
+    /// fails.
+    #[napi]
+    pub fn backdate_usage_pricing(&self, env: Env, tenant_id: String, months: u32) -> Result<()> {
+        let tenant = tenant_id
+            .parse::<wyrd_spec::DataTenantId>()
+            .map_err(reason)?;
+        self.control(|server| {
+            wyrd_runtime::runtime().block_on(server.backdate_usage_pricing_for_test(tenant, months))
+        })
+        .map_err(|error| thrown(env, &error))
+    }
+
     /// Bring binding `binding_id`'s schedule cursor to database time, so the
     /// verification runtime schedules its next occurrence now.
     ///
@@ -130,6 +205,28 @@ impl NativeWyrdTestServer {
             .and_then(|binding| {
                 self.control(|server| {
                     wyrd_runtime::runtime().block_on(server.make_binding_due(binding))
+                })
+            })
+            .map_err(|error| thrown(env, &error))
+    }
+
+    /// Remove settled execution `execution_id`'s scheduling row, so a journey
+    /// reads the execution from its retained records alone.
+    ///
+    /// # Errors
+    ///
+    /// Throws a `WyrdError`-shaped error when the harness is closed,
+    /// `execution_id` is not an execution ID, the execution has no settled
+    /// row, or the delete fails.
+    #[napi]
+    pub fn remove_settled_execution_row(&self, env: Env, execution_id: String) -> Result<()> {
+        let parsed = execution_id.parse::<wyrd_spec::ids::ExecutionId>();
+        drop(execution_id);
+        parsed
+            .map_err(harness)
+            .and_then(|execution| {
+                self.control(|server| {
+                    wyrd_runtime::runtime().block_on(server.remove_settled_execution_row(execution))
                 })
             })
             .map_err(|error| thrown(env, &error))
@@ -260,6 +357,22 @@ impl NativeWyrdTestServer {
         self.with_server(|server| {
             wyrd_runtime::runtime()
                 .block_on(server.stale_platform_console_proof())
+                .map_err(reason)
+        })
+    }
+
+    /// Withdraw platform resource `resource` (for example
+    /// `platform_telemetry`) from every platform administrator's grant, so a
+    /// live console session is refused that capability on its next read.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when the harness is closed or the update fails.
+    #[napi]
+    pub fn withdraw_platform_permission(&self, resource: String) -> Result<()> {
+        self.with_server(|server| {
+            wyrd_runtime::runtime()
+                .block_on(server.withdraw_platform_permission(&resource))
                 .map_err(reason)
         })
     }
@@ -463,6 +576,80 @@ impl NativeWyrdTestServer {
             ])
         });
         drop((roles, name, ceiling));
+        result
+    }
+
+    /// Create a local password User `name` holding the built-in `roles`, sign
+    /// them in, and create one of their own keys limited to `ceiling` through
+    /// the production routes; returns `[principalId, password, key]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when the harness is closed or a route refuses.
+    #[napi]
+    pub fn bootstrap_password_user_key(
+        &self,
+        roles: Vec<String>,
+        name: String,
+        ceiling: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let result = self.with_server(|server| {
+            let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+            let ceiling: Vec<&str> = ceiling.iter().map(String::as_str).collect();
+            let (id, password, key) = wyrd_runtime::runtime()
+                .block_on(server.bootstrap_password_user_key_in_tenant(
+                    server.data_tenant_id(),
+                    server.pg_fixture().tenant_slug(),
+                    &name,
+                    &roles,
+                    &ceiling,
+                ))
+                .map_err(reason)?;
+            Ok(vec![
+                id.to_string(),
+                secrecy::ExposeSecret::expose_secret(&password).to_owned(),
+                secrecy::ExposeSecret::expose_secret(&key).to_owned(),
+            ])
+        });
+        drop((roles, name, ceiling));
+        result
+    }
+
+    /// Create a local password User `name` in tenant `tenant_id` (route slug
+    /// `slug`) holding `roles`, sign them in, and create one of their own keys
+    /// limited to `ceiling`; returns `[principalId, password, key]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error when `tenant_id` is not a tenant ID, the harness
+    /// is closed, or a route refuses.
+    #[napi]
+    pub fn bootstrap_password_user_key_in_tenant(
+        &self,
+        tenant_id: String,
+        slug: String,
+        roles: Vec<String>,
+        name: String,
+        ceiling: Vec<String>,
+    ) -> Result<Vec<String>> {
+        let tenant = tenant_id.parse::<wyrd_spec::DataTenantId>().map_err(reason);
+        let result = tenant.and_then(|tenant| {
+            self.with_server(|server| {
+                let roles: Vec<&str> = roles.iter().map(String::as_str).collect();
+                let ceiling: Vec<&str> = ceiling.iter().map(String::as_str).collect();
+                let (id, password, key) = wyrd_runtime::runtime()
+                    .block_on(server.bootstrap_password_user_key_in_tenant(
+                        tenant, &slug, &name, &roles, &ceiling,
+                    ))
+                    .map_err(reason)?;
+                Ok(vec![
+                    id.to_string(),
+                    secrecy::ExposeSecret::expose_secret(&password).to_owned(),
+                    secrecy::ExposeSecret::expose_secret(&key).to_owned(),
+                ])
+            })
+        });
+        drop((tenant_id, slug, roles, name, ceiling));
         result
     }
 
@@ -766,6 +953,24 @@ pub struct NativeTestServerOptions {
     /// Google's OpenID Connect issuer, so a journey signs in at a local fake
     /// Google; omitted keeps the real provider.
     pub google_issuer: Option<String>,
+    /// `true` makes the server self-collect its safe diagnostics, as
+    /// `WYRD_SELF_COLLECT_SERVER_TRACES` does; omitted, it collects none.
+    pub self_collect_server_traces: Option<bool>,
+    /// The Prometheus-compatible HTTP API base the platform metric panels
+    /// read, as `WYRD_PLATFORM_METRICS_URL` does; omitted, metrics are
+    /// unconfigured.
+    pub platform_metrics_url: Option<String>,
+}
+
+/// Returns the smallest boot-valid Scribe outbox capacity accepted by the test server.
+///
+/// # Panics
+/// Panics if [`WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY`] exceeds `u32::MAX`.
+#[napi]
+#[must_use]
+pub fn min_scribe_outbox_capacity() -> u32 {
+    u32::try_from(WyrdTestServerBuilder::MIN_SCRIBE_OUTBOX_CAPACITY)
+        .expect("minimum Scribe outbox capacity fits in u32")
 }
 
 /// Starts a real bound Wyrd test server and mints an admin access token.
@@ -788,6 +993,8 @@ pub fn start_test_server(
         github_app: None,
         verify_timeout_ms: None,
         google_issuer: None,
+        self_collect_server_traces: None,
+        platform_metrics_url: None,
     });
     let provider_root = options
         .provider_base_url
@@ -798,37 +1005,38 @@ pub fn start_test_server(
             })
         })
         .transpose()?;
-    wyrd_runtime::runtime().block_on(Box::pin(start_test_server_async(
-        provider_root,
-        options.verification_runtime.unwrap_or(false),
-        options.access_ttl_seconds,
-        options.scribe_outbox_capacity,
-        options.github_app.unwrap_or(false),
-        options.verify_timeout_ms,
-        options.google_issuer,
-    )))
+    wyrd_runtime::runtime().block_on(Box::pin(start_test_server_async(provider_root, options)))
 }
 
-/// Starts the bound harness with the requested test-only capabilities.
-///
-/// `scribe_outbox_capacity` replaces the Scribe outbox capacity and
-/// `verify_timeout_ms` the direct verification deadline when set;
-/// `github_app` configures the GitHub App against a fresh loopback mock, and
-/// `google_issuer` points shared Google sign-in at that issuer.
+/// Starts the bound harness with the test-only capabilities `options`
+/// selects, rooting gateway adapters at `provider_root` when given; each
+/// option is documented on [`NativeTestServerOptions`].
 ///
 /// # Errors
 ///
 /// Returns a napi error when any server setup step fails.
 async fn start_test_server_async(
     provider_root: Option<url::Url>,
-    verification_runtime: bool,
-    access_ttl_seconds: Option<u32>,
-    scribe_outbox_capacity: Option<u32>,
-    github_app: bool,
-    verify_timeout_ms: Option<u32>,
-    google_issuer: Option<String>,
+    options: NativeTestServerOptions,
 ) -> napi::Result<NativeWyrdTestServer> {
+    let NativeTestServerOptions {
+        verification_runtime,
+        access_ttl_seconds,
+        scribe_outbox_capacity,
+        github_app,
+        verify_timeout_ms,
+        google_issuer,
+        self_collect_server_traces,
+        platform_metrics_url,
+        ..
+    } = options;
     let mut builder = WyrdTestServer::builder();
+    if self_collect_server_traces.unwrap_or(false) {
+        builder = builder.with_server_trace_self_collection_for_test();
+    }
+    if let Some(url) = &platform_metrics_url {
+        builder = builder.with_platform_metrics_for_test(url, None);
+    }
     if google_issuer.is_some() {
         builder = builder.with_social_endpoints_for_test(wyrd_testing::SocialConfig {
             google_issuer,
@@ -836,6 +1044,7 @@ async fn start_test_server_async(
         });
     }
     let github = github_app
+        .unwrap_or(false)
         .then(GithubAppMock::start)
         .transpose()
         .map_err(reason)?;
@@ -855,7 +1064,7 @@ async fn start_test_server_async(
                 allowed_clock_skew: Duration::ZERO,
             });
     }
-    if verification_runtime {
+    if verification_runtime.unwrap_or(false) {
         builder = builder.with_verification_runtime_for_test();
     }
     if let Some(root) = provider_root {

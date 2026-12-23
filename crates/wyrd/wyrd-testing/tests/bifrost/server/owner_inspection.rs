@@ -79,8 +79,8 @@ async fn published_values(
     table: &str,
 ) -> Result<Vec<i64>, super::query::ServerJourneyError> {
     let mut batches = Vec::new();
-    wyrd_server::query::scheduled::ScheduledQueryCaller::new(
-        server.state().clone(),
+    wyrd_server_bifrost::AuthorizedQueryRunner::new(
+        std::sync::Arc::clone(&server.state().bifrost),
         super::query::scheduled_context(server.data_tenant_id())?,
         tokio_util::sync::CancellationToken::new(),
     )
@@ -89,6 +89,8 @@ async fn published_values(
             params: Vec::new(),
             sql: format!("SELECT value FROM bifrost.bifrost.{table} ORDER BY value"),
             deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
         },
         |batch| {
             batches.push(batch);
@@ -401,7 +403,7 @@ async fn dedicated_forge_worker_shutdown_drains_its_claim_before_storage_settles
     let observer = bifrost_oracle::forge::ForgeWorkerCompletionObserver::new();
     observer.hold_after_claims_for_test(1);
     let worker = wyrd_testing::WyrdTestServer::builder()
-        .with_forge_process_role_for_test(wyrd_server::ServerTarget::BifrostMaintenance)
+        .with_forge_process_role_for_test(wyrd_server_foundation::ServerTarget::BifrostMaintenance)
         .with_forge_completion_observer_for_test(observer.clone())
         .start_bound()
         .await?;
@@ -618,7 +620,7 @@ fn observation(cpu: usize) -> bifrost_oracle::resources::SystemResourceSnapshot 
 #[ignore = "requires Postgres and object storage"]
 async fn startup_consumers_share_one_resource_configuration() {
     use bifrost_oracle::resources::{ScribeWorkerOverrides, ScribeWorkers};
-    use wyrd_server::config::ServerTarget;
+    use wyrd_server_foundation::ServerTarget;
     use wyrd_testing::bifrost::TestOracleResources;
 
     let assert_node =

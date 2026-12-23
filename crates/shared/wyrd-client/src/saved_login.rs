@@ -73,12 +73,15 @@ impl SavedLogin {
     ///
     /// # Errors
     /// Returns [`WyrdClientError::SavedLogin`] with reason `refresh_refused`
-    /// when the server issued no refresh token, so the login could not renew.
+    /// when the server issued no refresh token, so the login could not renew,
+    /// and with reason `tenant_mismatch` when the response names no tenant or
+    /// a tenant other than `tenant_key`.
     pub fn from_token(
         origin: String,
         tenant_key: TenantSlug,
         token: TokenResponse,
     ) -> Result<Self, WyrdClientError> {
+        issued_for(&token, &tenant_key)?;
         let refresh_token = token.refresh_token.ok_or_else(|| {
             saved_login(
                 "refresh_refused",
@@ -339,6 +342,7 @@ impl SavedLogins {
             return Ok(MintedAccessToken {
                 access_token: login.access_token.clone(),
                 expires_at: login.access_expires_at,
+                tenant: Some(login.tenant_key.clone()),
             });
         }
         let handle = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -359,6 +363,10 @@ impl SavedLogins {
                 ),
                 AuthError::Client(client) => client,
             })?;
+        // Nothing is replaced until the renewal proves it is this login's:
+        // a reply for another tenant, or naming none, leaves the saved
+        // record as it was.
+        issued_for(&rotated, tenant_key)?;
         login.refresh_token = rotated.refresh_token.ok_or_else(|| {
             saved_login(
                 "refresh_refused",
@@ -372,6 +380,7 @@ impl SavedLogins {
         Ok(MintedAccessToken {
             access_token: rotated.access_token,
             expires_at,
+            tenant: Some(tenant_key.clone()),
         })
     }
 
@@ -474,6 +483,30 @@ impl AccessTokenSource for SavedLoginSource {
     fn mint(&self) -> Result<MintedAccessToken, WyrdClientError> {
         self.store
             .renew(&self.origin, &self.tenant_key, &self.exchange)
+    }
+}
+
+/// Check that a tenant grant or renewal `token` names `tenant_key`, the
+/// tenant its saved login is for.
+///
+/// Tenant grants and renewals always return the verified route key, so a
+/// reply naming none is refused like one naming another tenant: a login is
+/// never stored or renewed under a key the server did not confirm.
+///
+/// # Errors
+/// Returns [`WyrdClientError::SavedLogin`] with reason `tenant_mismatch`
+/// when `token.tenant` is absent or differs from `tenant_key`.
+fn issued_for(token: &TokenResponse, tenant_key: &TenantSlug) -> Result<(), WyrdClientError> {
+    match &token.tenant {
+        Some(tenant) if tenant == tenant_key => Ok(()),
+        Some(_) => Err(saved_login(
+            "tenant_mismatch",
+            "the server issued the login for another tenant",
+        )),
+        None => Err(saved_login(
+            "tenant_mismatch",
+            "the server issued the login without naming its tenant",
+        )),
     }
 }
 

@@ -1,0 +1,66 @@
+.homeH{font-size:13px}
+.homeH :is(h2,p){margin:0}
+.homeH :is(b,h2){font-weight:580}
+.homeH h2{font-size:14px;letter-spacing:-.02em}
+.homeH small,.homeH .labelsH{font-size:12px;color:var(--muted)}
+.homeH select{font:inherit;color:var(--fg);padding:5px 9px;border:1px solid var(--edge);background:var(--bg);border-radius:5px}
+.homeH a{color:inherit;text-decoration:none}
+.scrollH{overflow:auto;flex:1;padding:0 22px 22px}
+.summaryH,.hline,.failLink,.incident,.incident summary,.homeH a:not(.svc),.retryH{display:flex;align-items:center;gap:8px}
+.summaryH{height:62px;flex-wrap:wrap}
+.summaryH b{font-size:18px;letter-spacing:-.03em}
+.summaryH span{color:var(--muted);margin-left:6px;padding-left:14px;border-left:1px solid var(--edge)}
+.summaryH svg,.failLink>svg,.badH{color:var(--bad)}
+.listsH,.triageH,.plotsH,.inventoryH,.kindsH{display:grid;gap:16px;grid-template-columns:minmax(0, .9fr) minmax(0,1.14fr)}
+.scrollH section{border:1px solid var(--edge);border-radius:8px;min-width:0;overflow:hidden}
+.scrollH>section,.scrollH>.listsH{margin-bottom:16px}
+.hline{height:43px;padding:0 15px;border-bottom:1px solid var(--edge);background:var(--sub)}
+.homeH .hline a{gap:3px;color:var(--accent);font-weight:550;font-size:12px}
+.hline .btn,.hline .sq{height:25px;font-size:12px}
+.incident{min-height:60px;padding:0 15px;border-bottom:1px solid var(--edge);position:relative}
+.incident:last-child,.svc:last-child{border-bottom:none}
+.failLink{flex:1;min-width:0;height:59px}
+.failLink small{display:block;white-space:nowrap;font-size:11.5px}
+.failLink div{overflow:hidden}
+.failLink div small{overflow:hidden;text-overflow:ellipsis;margin-top:3px;font:11.5px var(--font-mono)}
+.incident details{order:1}
+.incident summary{list-style:none;font-size:12px;cursor:pointer;gap:2px;background:var(--soft);padding:3px 6px;border-radius:4px;color:var(--accent)}
+.incident details>div{position:absolute;right:55px;top:0;z-index:2;padding:6px;background:var(--bg);border:1px solid var(--edge);border-radius:5px}
+.incident:last-of-type details>div,.incident:nth-last-child(2) details>div{top:auto;bottom:0}
+.incident details a{padding:6px}
+.homeH a:hover,.incident:hover{background:var(--sub);color:var(--accent)}
+.svc{display:grid;grid-template-columns:1.5fr 1fr 80px .7fr .9fr .8fr;text-align:right;align-items:center;padding:0 15px;gap:8px;height:41px;border-bottom:1px solid var(--edge);font-size:12.5px}
+.svc>:first-child{text-align:left}
+.svc svg{color:var(--accent);justify-self:end}
+.labelsH{height:35px}
+.retryH{flex-direction:column;justify-content:center;min-height:225px;color:var(--muted)}
+.retryH svg{color:var(--warning)}
+.plotsH{grid-template-columns:repeat(2,minmax(0,1fr));gap:0}
+.plotH{padding:0 16px 14px;min-width:0}
+.plotH+article{border-left:1px solid var(--edge)}
+.plotH:only-child,.plotsH p{grid-column:1/-1}
+.plotsH p{padding:20px;color:var(--muted)}
+.plotH .hline{background:transparent;border:0;padding:0}
+.plotH .sq{border:0;color:var(--muted);width:20px;padding:0}
+.plotH small i{display:inline-block;width:8px;height:8px;background:var(--good);border-radius:2px;margin-right:4px}
+.plotH small i+i,.barsH em{background:var(--failure)}
+.graphH{display:flex;height:103px}
+.graphH>div:first-child{display:flex;flex-direction:column;justify-content:space-between;width:40px}
+.graphH,.ticksH{font-size:11px;color:var(--muted)}
+.barsH{flex:1;display:flex;align-items:end;gap:3px;margin:7px 0;background:linear-gradient(var(--edge) 1px,transparent 1px) 0 0/100% 50%;border-bottom:1px solid var(--edge)}
+.barsH i{background:var(--bar);flex:1;border-radius:2px 2px 0 0;overflow:hidden}
+.verH .barsH i{background:color-mix(in srgb,var(--good) 75%,var(--bg))}
+.barsH em{display:block}
+.ticksH{display:flex;justify-content:space-between;margin-left:40px}
+.inventoryH{grid-template-columns:1.35fr 1fr;gap:0}
+.kindsH{grid-template-columns:1fr 1fr;gap:0 30px;padding:10px 16px}
+.inventoryH a,.registeredH>b{height:27px;font-size:12.5px}
+.registeredH{border-left:1px solid var(--edge);padding:10px 16px}
+.registeredH>b{display:block;line-height:27px}
+.triageH{grid-template-columns:1.8fr 1fr;margin-bottom:16px}
+.triageH .listsH,.triageH .inventoryH{grid-template-columns:1fr}
+.triageH .registeredH{border-left:0;border-top:1px solid var(--edge)}
+.triageH .inventoryH a{height:39px}
+@container(max-width:1040px){.listsH,.triageH{grid-template-columns:1fr}.triageH .inventoryH a{height:27px}}
+@container(max-width:830px){.plotsH,.inventoryH{grid-template-columns:1fr}.plotH+article,.registeredH{border-top:1px solid var(--edge);border-left:none}.scrollH{padding:0 12px 16px}.summaryH{height:auto;padding:14px 0}}
+@container(max-width:600px){.svc{grid-template-columns:1.4fr 1fr .8fr .8fr}.svc>:nth-child(3),.svc>:nth-child(5),.hline>small,.barM small{display:none}.summaryH span{margin:0;border:0;padding:0}.hline{padding:0 10px}.barsH{gap:1px}}

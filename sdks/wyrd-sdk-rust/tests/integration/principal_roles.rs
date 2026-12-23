@@ -11,11 +11,11 @@ use secrecy::ExposeSecret as _;
 use serde::Deserialize;
 use serde_json::json;
 use wyrd_ai::auth::{
-    AccessSummary, AccountAuthentication, BindingSubject, CreateRoleBindingRequest,
+    AccessQuery, AccessSummary, AccountAuthentication, BindingSubject, CreateRoleBindingRequest,
     CreateServicePrincipalRequest, CreateUserInvitationRequest, CreateUserRequest,
     CredentialListQuery, GrantSource, PermissionScope, PrincipalId, PrincipalKindTag,
-    PrincipalQuery, Principals, RevokePrincipalRequest, ScopedRoleAssignment, SecretBearer,
-    WorkloadFamily, WorkloadKind, WorkloadRestriction,
+    PrincipalQuery, Principals, RevokePrincipalRequest, RoleQuery, ScopedRoleAssignment,
+    SecretBearer, WorkloadFamily, WorkloadKind, WorkloadRestriction,
 };
 use wyrd_ai::bifrost::{BifrostOptions, QueryParam};
 use wyrd_ai::cards::Cards;
@@ -110,7 +110,10 @@ async fn bound_editor_reaches_the_next_request_until_unbound() {
         .await
         .expect("handle connects");
 
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(held.kind, PrincipalKindTag::Service);
     assert_eq!(grants(&held), [("workload", &GrantSource::Direct)]);
     let counted: Vec<Count> =
@@ -138,7 +141,10 @@ async fn bound_editor_reaches_the_next_request_until_unbound() {
         .await
         .expect("a repeat bind succeeds");
     assert_eq!(again.id, granted.id);
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(
         grants(&held),
         [
@@ -154,7 +160,10 @@ async fn bound_editor_reaches_the_next_request_until_unbound() {
         .unbind(&granted.id)
         .await
         .expect("the administrator unbinds editor");
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(grants(&held), [("workload", &GrantSource::Direct)]);
     let refused = author(&deployment, &key)
         .await
@@ -200,7 +209,10 @@ async fn an_open_stream_stops_once_its_grant_is_removed() {
         .expect("the stream has a first batch")
         .num_rows();
 
-    let held = principals.access(&principal).await.expect("access reads");
+    let held = principals
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads");
     principals
         .unbind(&held.grants[0].binding_id)
         .await
@@ -246,8 +258,12 @@ async fn only_a_tenant_admin_assigns_roles() {
     let admin = Principals::connect_with(&deployment.admin())
         .await
         .expect("handle connects");
-    let workload_binding =
-        admin.access(&principal).await.expect("access reads").grants[0].binding_id;
+    let workload_binding = admin
+        .access(&principal, &AccessQuery::default())
+        .await
+        .expect("access reads")
+        .grants[0]
+        .binding_id;
     let principals = Principals::connect_with(&deployment.client(&key))
         .await
         .expect("handle connects");
@@ -291,7 +307,7 @@ async fn administrators_create_and_invite_users() {
         .expect("an administrator creates a User");
     assert_eq!(created.username, "development");
     let access = admin
-        .access(&created.principal_id)
+        .access(&created.principal_id, &AccessQuery::default())
         .await
         .expect("access reads");
     assert_eq!(grants(&access), [("admin", &GrantSource::Direct)]);
@@ -393,7 +409,10 @@ async fn direct_and_idp_user_assignments_coexist() {
         .bind(&bind_all(id, PrincipalKindTag::User, "viewer"))
         .await
         .expect("the administrator binds viewer directly");
-    let access = principals.access(&id).await.expect("access reads");
+    let access = principals
+        .access(&id, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(
         grants(&access),
         [
@@ -405,7 +424,10 @@ async fn direct_and_idp_user_assignments_coexist() {
         .unbind(&granted.id)
         .await
         .expect("the administrator unbinds viewer");
-    let access = principals.access(&id).await.expect("access reads");
+    let access = principals
+        .access(&id, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert_eq!(grants(&access), [("viewer", &GrantSource::Provider)]);
     deployment.shutdown().await;
 }
@@ -414,7 +436,11 @@ async fn direct_and_idp_user_assignments_coexist() {
 /// pages Role holders with status counts over the whole filter set, and
 /// reads each Role's description and member count; a custom Role's
 /// description is set and cleared through its PUT and a built-in's is
-/// read-only. Another tenant's Role holders appear in neither.
+/// read-only. Another tenant's Role holders appear in neither. Roles page
+/// 50 at a time by literal, case-insensitive name prefix, a cursor continues
+/// only its own search, and an exact name beyond the first page resolves and
+/// is edited. An account's grants page 50 at a time while every page carries
+/// the complete permissions, including those of a later page's grant.
 ///
 /// # Panics
 /// Panics when a step fails or an outcome differs.
@@ -573,7 +599,11 @@ async fn administrators_read_people_roles_and_counts() {
     assert!(none.principals.is_empty());
     assert_eq!(none.counts, PrincipalStatusCounts::default());
 
-    let roles = admin.roles().await.expect("roles list").roles;
+    let roles = admin
+        .roles(&RoleQuery::default())
+        .await
+        .expect("roles list")
+        .roles;
     let reader = roles
         .iter()
         .find(|role| role.name == "ledger_reader")
@@ -589,6 +619,139 @@ async fn administrators_read_people_roles_and_counts() {
         viewer.description.as_deref(),
         Some("Read Cards, executions, artifacts and tables")
     );
+    for index in 0..55 {
+        admin
+            .put_role(
+                &format!("ledger_page_{index:02}"),
+                &PutRoleRequest {
+                    operations: operations.clone(),
+                    description: None,
+                },
+            )
+            .await
+            .expect("a paged role is stored");
+    }
+    let first = admin
+        .roles(&RoleQuery {
+            q: Some("LEDGER_PAGE_".to_owned()),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect("the first matching page lists");
+    assert_eq!(first.roles.len(), 50, "a page holds 50 roles");
+    let after = first.next_cursor.expect("more matching roles remain");
+    let rest = admin
+        .roles(&RoleQuery {
+            q: Some("ledger_page_".to_owned()),
+            after: Some(after.clone()),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect("the next matching page lists");
+    assert_eq!(
+        first
+            .roles
+            .iter()
+            .chain(&rest.roles)
+            .map(|role| role.name.as_str())
+            .collect::<Vec<_>>(),
+        (0..55)
+            .map(|index| format!("ledger_page_{index:02}"))
+            .collect::<Vec<_>>(),
+        "the pages hold every match once, in name order"
+    );
+    assert_eq!(rest.next_cursor, None);
+    let elsewhere = admin
+        .roles(&RoleQuery {
+            q: Some("ledger_".to_owned()),
+            after: Some(after),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect_err("a cursor continues only its own search");
+    assert_eq!(elsewhere.code(), "WYRD_SPEC_400_VALIDATION");
+    let exact = admin
+        .roles(&RoleQuery {
+            name: Some("ledger_page_54".to_owned()),
+            ..RoleQuery::default()
+        })
+        .await
+        .expect("an exact name beyond the first page resolves");
+    assert_eq!(exact.roles.len(), 1);
+    assert_eq!(exact.roles[0].name, "ledger_page_54");
+    let late = admin
+        .put_role(
+            "ledger_page_54",
+            &PutRoleRequest {
+                operations: operations.clone(),
+                description: Some("Edited beyond the first page".to_owned()),
+            },
+        )
+        .await
+        .expect("a role beyond the first page is edited");
+    assert_eq!(
+        late.description.as_deref(),
+        Some("Edited beyond the first page")
+    );
+
+    for family in 0..49 {
+        let scope: PermissionScope = serde_json::from_value(json!({
+            "card": { "family": { "kind": "Prompt", "name": format!("ledger-{family:02}") } }
+        }))
+        .expect("scope parses");
+        admin
+            .bind(&CreateRoleBindingRequest {
+                subject: BindingSubject::Principal {
+                    id: created.principal_id,
+                    kind: PrincipalKindTag::Service,
+                },
+                role: "ledger_reader".to_owned(),
+                scope,
+            })
+            .await
+            .expect("a family grant is bound");
+    }
+    admin
+        .bind(&bind_all(
+            created.principal_id,
+            PrincipalKindTag::Service,
+            "editor",
+        ))
+        .await
+        .expect("a final grant is bound");
+    let page = admin
+        .access(&created.principal_id, &AccessQuery::default())
+        .await
+        .expect("the first grant page reads");
+    assert_eq!(page.grants.len(), 50);
+    let next = admin
+        .access(
+            &created.principal_id,
+            &AccessQuery {
+                after: page.next_cursor.clone(),
+            },
+        )
+        .await
+        .expect("the next grant page reads");
+    assert_eq!(next.next_cursor, None);
+    assert_eq!(
+        grants(&next).last().map(|grant| grant.0),
+        Some("editor"),
+        "the last binding is on the later page"
+    );
+    assert!(grants(&page).iter().all(|grant| grant.0 != "editor"));
+    assert_eq!(
+        page.permissions, next.permissions,
+        "every page carries the complete permissions"
+    );
+    let editor_permissions = &next.grants.last().expect("editor grant").permissions;
+    assert!(
+        editor_permissions
+            .iter()
+            .all(|permission| page.permissions.contains(permission)),
+        "the first page's permissions include a later page's grant"
+    );
+
     let cleared = admin
         .put_role(
             "ledger_reader",
@@ -930,11 +1093,12 @@ struct SignedIn {
 async fn signed_in(deployment: &Deployment, username: &str, password: &str) -> SignedIn {
     use wyrd_testing::human_login::{FIXTURE_TENANT_SLUG, HumanSso};
 
-    let sso = HumanSso::new(
+    let sso = HumanSso::with_public_origin(
         deployment
             .server()
             .base_url()
             .expect("bound server has a URL"),
+        deployment.server().public_origin(),
     );
     let config = wyrd_testing::human_login::private_config_home();
     sso.save_local_login(config.path(), FIXTURE_TENANT_SLUG, username, password)
@@ -1027,6 +1191,7 @@ async fn a_family_bound_viewer_reads_only_that_family() {
             include_prerelease: false,
             limit: None,
             cursor: None,
+            order: None,
         })
         .await
         .expect("Alice lists Verifiers");
@@ -1317,6 +1482,7 @@ async fn group_custom_and_exact_version_bindings_scope_reads() {
                 include_prerelease: false,
                 limit: None,
                 cursor: None,
+                order: None,
             })
             .await
             .expect("Verifiers list")
@@ -1350,7 +1516,10 @@ async fn group_custom_and_exact_version_bindings_scope_reads() {
         .await
         .expect("the group is bound");
     assert_eq!(verifiers(&carol).await, ["code-review"]);
-    let held = admin.access(&carol_id).await.expect("access reads");
+    let held = admin
+        .access(&carol_id, &AccessQuery::default())
+        .await
+        .expect("access reads");
     assert!(
         held.grants
             .iter()
@@ -1456,6 +1625,402 @@ async fn group_custom_and_exact_version_bindings_scope_reads() {
     deployment.shutdown().await;
 }
 
+/// The Card inventory counts and lists exactly the versions each reader's
+/// grants reach. A `code-review` family reader counts both of its releases,
+/// newest first; an exact-version reader counts 1.0.0 alone; the tenant
+/// administrator counts what its own listing returns and lists the three
+/// newest first among later registrations. A key without Card
+/// read is refused rather than shown zero, and another tenant's
+/// administrator sees none of these Cards.
+///
+/// # Panics
+/// Panics when a step fails or an outcome differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn the_card_inventory_counts_only_readable_versions() {
+    use wyrd_ai::cards::{CardKind, CardKindCount, ListCardsRequest};
+
+    let deployment = Deployment::start().await;
+    let cards = deployment.cards().await;
+    let first = declare(&cards, "cards/repository_declaration/code-review.yaml").await;
+    let unrelated = declare(&cards, "cards/repository_declaration/unrelated.yaml").await;
+    let second = declare(&cards, "cards/repository_declaration/code-review-2.yaml").await;
+    let uid = |receipt: &wyrd_ai::cards::DeclarationReceipt, name: &str| {
+        crate::support::declared(receipt, name)
+            .uid
+            .expect("the server resolves the UID")
+    };
+    let (one, two, other) = (
+        uid(&first, "code-review"),
+        uid(&second, "code-review"),
+        uid(&unrelated, "unrelated-check"),
+    );
+    let inventory = async |key: &str| {
+        Cards::connect_with(&deployment.client(key))
+            .await
+            .expect("the key connects")
+            .inventory()
+            .await
+    };
+    let read = |scope: serde_json::Value| json!({"resource": "cards", "action": "read", "scope": {"card": scope}});
+    let verifiers = |count| {
+        vec![CardKindCount {
+            kind: CardKind::Verifier,
+            count,
+        }]
+    };
+
+    let family = deployment
+        .granted_key(
+            "inventory_family",
+            &[read(
+                json!({"family": {"kind": "Verifier", "name": "code-review"}}),
+            )],
+        )
+        .await;
+    let family = inventory(&family).await.expect("the family reader counts");
+    assert_eq!(family.counts, verifiers(2));
+    let recent: Vec<_> = family
+        .recent
+        .iter()
+        .map(|card| card.card_uid.clone())
+        .collect();
+    assert_eq!(recent, [two.clone(), one.clone()]);
+
+    let version = deployment
+        .granted_key(
+            "inventory_version",
+            &[read(
+                json!({"version": {"kind": "Verifier", "name": "code-review", "uid": one}}),
+            )],
+        )
+        .await;
+    let version = inventory(&version)
+        .await
+        .expect("the version reader counts");
+    assert_eq!(version.counts, verifiers(1));
+    let recent: Vec<_> = version
+        .recent
+        .iter()
+        .map(|card| card.card_uid.clone())
+        .collect();
+    assert_eq!(recent, std::slice::from_ref(&one));
+
+    let admin = cards.inventory().await.expect("the administrator counts");
+    let listed = cards
+        .list(ListCardsRequest {
+            kind: Some(CardKind::Verifier),
+            name: None,
+            version_range: None,
+            status: None,
+            filter: None,
+            include_prerelease: true,
+            limit: Some(200),
+            cursor: None,
+            order: None,
+        })
+        .await
+        .expect("the administrator lists Verifiers");
+    let counted = admin
+        .counts
+        .iter()
+        .find(|count| count.kind == CardKind::Verifier)
+        .expect("Verifiers are counted");
+    assert_eq!(
+        usize::try_from(counted.count).ok(),
+        Some(listed.items.len())
+    );
+    let ours = [two.clone(), other.clone(), one.clone()];
+    let recent: Vec<_> = admin
+        .recent
+        .iter()
+        .map(|card| card.card_uid.clone())
+        .filter(|uid| ours.contains(uid))
+        .collect();
+    assert_eq!(recent, ours, "newest first among the newest registrations");
+
+    let none = deployment
+        .scoped_key("inventory_no_cards", &["executions:read"])
+        .await;
+    let refused = inventory(&none).await.expect_err("no Card read is refused");
+    assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+
+    let outsider = inventory(&deployment.other_tenant_admin("inventory-elsewhere").await)
+        .await
+        .expect("the other tenant counts its own Cards");
+    assert!(
+        outsider
+            .counts
+            .iter()
+            .all(|count| count.kind != CardKind::Verifier),
+        "{outsider:?}"
+    );
+    assert!(
+        !outsider
+            .recent
+            .iter()
+            .any(|card| ours.contains(&card.card_uid)),
+        "{outsider:?}"
+    );
+    deployment.shutdown().await;
+}
+
+/// One Card lookup returns every named Card the reader may see, once, in
+/// kind, name and version order. A `code-review` family reader naming both
+/// releases, an unrelated Verifier and a missing version gets the two
+/// releases alone; the administrator gets the unrelated Verifier by UID with
+/// its stored spec, and no longer after deleting it. A Prompt reader never
+/// learns the Agent that references the Prompt, through inbound refs, by UID
+/// or as a related Card; an exact-version Prompt reader who may read that
+/// Agent family, and the administrator, see it. A key without Card read is
+/// refused, and more than 1000 refs and UIDs are refused before any read.
+///
+/// # Panics
+/// Panics when a step fails or an outcome differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn the_card_lookup_returns_only_live_readable_cards() {
+    use wyrd_ai::cards::{
+        CardKind, CardLookupRequest, CardSelector, RelatedCardsRequest, RelatedCardsResponse,
+        RelatedDirection,
+    };
+
+    let deployment = Deployment::start().await;
+    let cards = deployment.cards().await;
+    let first = declare(&cards, "cards/repository_declaration/code-review.yaml").await;
+    let second = declare(&cards, "cards/repository_declaration/code-review-2.yaml").await;
+    let unrelated = declare(&cards, "cards/repository_declaration/unrelated.yaml").await;
+    let one = crate::support::declared(&first, "code-review");
+    let two = crate::support::declared(&second, "code-review");
+    let other = crate::support::declared(&unrelated, "unrelated-check");
+    let missing = wyrd_ai::cards::CardRef {
+        version: "9.9.9".parse().expect("the version parses"),
+        uid: None,
+        ..one.clone()
+    };
+    let request = CardLookupRequest {
+        refs: vec![two.clone(), other.clone(), one.clone(), missing],
+        uids: Vec::new(),
+        include_spec: false,
+        include_inbound: true,
+    };
+    let names = |response: &wyrd_ai::cards::CardLookupResponse| -> Vec<String> {
+        response
+            .items
+            .iter()
+            .map(|item| format!("{}@{}", item.card.name, item.card.version))
+            .collect()
+    };
+
+    let family = deployment
+        .granted_key(
+            "lookup_family",
+            &[json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Verifier", "name": "code-review"}}}})],
+        )
+        .await;
+    let family = Cards::connect_with(&deployment.client(&family))
+        .await
+        .expect("the key connects");
+    let found = family
+        .lookup(&request)
+        .await
+        .expect("the family reader looks up");
+    assert_eq!(names(&found), ["code-review@1.0.0", "code-review@2.0.0"]);
+    assert!(found.items.iter().all(|item| item.spec.is_none()));
+    assert!(
+        found
+            .items
+            .iter()
+            .all(|item| item.inbound_refs.as_ref().is_some_and(Vec::is_empty)),
+        "{found:?}"
+    );
+
+    let by_uid = CardLookupRequest {
+        refs: Vec::new(),
+        uids: vec![other.uid.clone().expect("the server resolves the UID")],
+        include_spec: true,
+        include_inbound: false,
+    };
+    let admin = cards
+        .lookup(&by_uid)
+        .await
+        .expect("the administrator looks up");
+    assert_eq!(names(&admin), ["unrelated-check@1.0.0"]);
+    let spec = admin.items[0].spec.as_ref().expect("the spec is included");
+    assert_eq!(
+        spec["description"],
+        "Lives beside wyrd.toml but no Repository selects it."
+    );
+    cards
+        .delete(CardSelector::exact(other.clone()))
+        .await
+        .expect("the administrator deletes the unrelated Verifier");
+    let after = cards
+        .lookup(&by_uid)
+        .await
+        .expect("the lookup still answers");
+    assert!(
+        after.items.is_empty(),
+        "a deleted Card is omitted: {after:?}"
+    );
+    let all = cards
+        .lookup(&request)
+        .await
+        .expect("the administrator looks up refs");
+    assert_eq!(names(&all), ["code-review@1.0.0", "code-review@2.0.0"]);
+
+    // A readable Prompt referenced by an Agent its reader may not read.
+    let prompt = crate::support::declared(
+        &declare(&cards, "cards/ui_cards/support-reply-1.1.0.yaml").await,
+        "support-reply",
+    );
+    let agent = crate::support::declared(
+        &declare(&cards, "cards/ui_cards/reply-agent.yaml").await,
+        "reply-agent",
+    );
+    let referred = CardLookupRequest {
+        refs: vec![prompt.clone()],
+        uids: vec![agent.uid.clone().expect("the server resolves the UID")],
+        include_spec: false,
+        include_inbound: true,
+    };
+    let users = RelatedCardsRequest {
+        card_ref: prompt.clone(),
+        direction: RelatedDirection::Inbound,
+        kinds: Vec::new(),
+        include_spec: false,
+        include_inbound: false,
+        cursor: None,
+    };
+    let uses = RelatedCardsRequest {
+        card_ref: agent.clone(),
+        direction: RelatedDirection::Outbound,
+        kinds: vec![CardKind::Prompt],
+        include_spec: true,
+        ..users.clone()
+    };
+    let related = |response: &RelatedCardsResponse| -> Vec<String> {
+        response
+            .items
+            .iter()
+            .map(|item| format!("{}@{}", item.card.name, item.card.version))
+            .collect()
+    };
+    let prompt_reader = deployment
+        .granted_key(
+            "lookup_prompt_family",
+            &[json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Prompt", "name": "support-reply"}}}})],
+        )
+        .await;
+    let prompt_reader = Cards::connect_with(&deployment.client(&prompt_reader))
+        .await
+        .expect("the key connects");
+    let seen = prompt_reader
+        .lookup(&referred)
+        .await
+        .expect("the Prompt reader looks up");
+    assert_eq!(names(&seen), ["support-reply@1.1.0"]);
+    assert_eq!(seen.items[0].inbound_refs, Some(Vec::new()), "{seen:?}");
+    assert!(!seen.items[0].more_inbound);
+    let page = prompt_reader
+        .related(&users)
+        .await
+        .expect("the Prompt reader reads related Cards");
+    assert!(
+        page.items.is_empty() && page.next_cursor.is_none(),
+        "{page:?}"
+    );
+    let page = prompt_reader
+        .related(&uses)
+        .await
+        .expect("a hidden root relates to nothing");
+    assert!(page.items.is_empty(), "{page:?}");
+
+    let exact = deployment
+        .granted_key(
+            "lookup_prompt_version",
+            &[
+                json!({"resource": "cards", "action": "read", "scope": {"card": {"version": {"kind": "Prompt", "name": "support-reply", "uid": prompt.uid}}}}),
+                json!({"resource": "cards", "action": "read", "scope": {"card": {"family": {"kind": "Agent", "name": "reply-agent"}}}}),
+            ],
+        )
+        .await;
+    let exact = Cards::connect_with(&deployment.client(&exact))
+        .await
+        .expect("the key connects");
+    let seen = exact
+        .lookup(&referred)
+        .await
+        .expect("the exact reader looks up");
+    assert_eq!(names(&seen), ["reply-agent@1.0.0", "support-reply@1.1.0"]);
+    let sources = seen.items[1].inbound_refs.clone().unwrap_or_default();
+    assert_eq!(
+        sources
+            .iter()
+            .map(|source| source.uid.clone())
+            .collect::<Vec<_>>(),
+        std::slice::from_ref(&agent.uid)
+    );
+    let page = exact
+        .related(&users)
+        .await
+        .expect("the exact reader reads related Cards");
+    assert_eq!(related(&page), ["reply-agent@1.0.0"]);
+    // A Card read names only what the Card references: the Agent names its
+    // Prompt, and the Prompt's read never lists the Agent paged above.
+    let read = exact
+        .get(CardSelector::Exact(prompt.clone()))
+        .await
+        .expect("the exact reader reads the Prompt");
+    assert!(read.relationships.outbound_refs.is_empty(), "{read:?}");
+    let read = exact
+        .get(CardSelector::Exact(agent.clone()))
+        .await
+        .expect("the exact reader reads the Agent");
+    let referenced: Vec<&str> = read
+        .relationships
+        .outbound_refs
+        .iter()
+        .map(|edge| edge.card_ref.name.as_str())
+        .collect();
+    assert_eq!(referenced, ["support-reply"]);
+
+    let page = cards
+        .related(&uses)
+        .await
+        .expect("the administrator reads the Agent's Prompt");
+    assert_eq!(related(&page), ["support-reply@1.1.0"]);
+    assert!(page.items[0].spec.is_some() && page.next_cursor.is_none());
+
+    let none = deployment
+        .scoped_key("lookup_no_cards", &["executions:read"])
+        .await;
+    let none = Cards::connect_with(&deployment.client(&none))
+        .await
+        .expect("the key connects");
+    let refused = none
+        .lookup(&request)
+        .await
+        .expect_err("no Card read is refused");
+    assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+    let refused = none
+        .related(&users)
+        .await
+        .expect_err("no Card read is refused a related read");
+    assert_eq!(refused.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+
+    let over = CardLookupRequest {
+        refs: vec![one.clone(); 1001],
+        ..CardLookupRequest::default()
+    };
+    let refused = cards
+        .lookup(&over)
+        .await
+        .expect_err("1001 entries are refused");
+    assert_eq!(refused.code(), "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE");
+    deployment.shutdown().await;
+}
+
 /// Family and exact-version editors author, upload and delete only the Cards
 /// their grants cover.
 ///
@@ -1550,6 +2115,7 @@ async fn scoped_editors_change_only_the_cards_they_cover() {
             include_prerelease: false,
             limit: None,
             cursor: None,
+            order: None,
         })
         .await
         .expect("Cards list");

@@ -29,11 +29,14 @@ errors, retry non-idempotent writes, or buffer an unbounded query stream.
 
 ## Network and TLS boundaries
 
-- Every external connection uses TLS. Plaintext listeners are confined to
-  loopback development or a mutually authenticated, policy-enforced local
-  transport boundary.
-- Ingress-to-server transport is authenticated and encrypted. Forwarded client
-  identity metadata is advisory; the Wyrd token remains authoritative.
+- External connections use TLS. Serve native Rust TLS with externally rotated
+  certificates and restart, or terminate at a trusted gateway supporting
+  HTTP/2 gRPC and streaming on the same public HTTPS authority. Authenticate
+  and encrypt upstream connections across hosts. Only the sole public proxy
+  on the same trusted host may use a loopback-only plaintext upstream.
+  Private networking alone is insufficient. Keep local development on loopback
+  and preserve Bifrost peer mTLS. Trust forwarded addresses only from configured
+  ingress. Wyrd credentials remain authoritative.
 - Replica-to-replica Bifrost traffic uses mutual TLS from one dedicated
   cluster CA with the fixed `wyrd-peer` identity, and every private operation
   is checked against the receiver's own state, per
@@ -147,7 +150,7 @@ ownerless. Setup/password login and local CLI device approval work without SMTP/
 
 Private defaults are `password_enabled=true`, `signup_enabled=false`, no relay or
 social credentials. Use existing revisioned platform login-settings and mail
-management to enable acquisition, never another config source or Node secret.
+management to enable acquisition, never another config source or UI secret.
 Local public signup requires password/signup enabled plus configured SMTP; public
 email verification is mandatory, not a bypass setting. Google/GitHub acquisition
 also needs a verified contact (validated provider proof, or bound Wyrd email proof);
@@ -173,21 +176,20 @@ ignore headers from untrusted peers, normalize mapped IPv4, group IPv6 `/64` and
 refuse missing signup source. Preserve revision-5 optional Turnstile settings,
 `WyrdKms`-sealed secret and site key, and per-identity owned-workspace cap (default 3);
 there is no mandatory challenge or deployment-wide cap. Current policy is rechecked
-in Rust, and no new Node credential/encryption configuration is introduced.
+in Rust.
 
 ## Browser-session deployment
 
-First-party UI sessions are Rust-owned and persisted by digest in the existing
-Postgres database. Node forwards the selected tenant's opaque cookie and public
-origin; it needs no separate OAuth client credential or cookie-encryption key.
+Rust serves the embedded SPA. Set `WYRD_PUBLIC_URL` to the external origin
+for callbacks, redirects and exact browser Origin checks. Local development
+defaults to `http://localhost:8080`. Rust persists session digests in Postgres.
 No UI-specific environment variable, secret file, bootstrap step, session
 service, Redis instance or sticky routing is required. This does not remove
 existing server signing keys, stored-secret wrapping keys, database credentials or external-provider
 client configuration.
 
-Every replica uses the existing database authority. Replacing either a Rust or
-Node container, or restarting a native installation, preserves unexpired,
-unrevoked sessions without sharing new Node secrets. Expiry and revocation are
+Every replica uses the same database authority. Restart or replacement
+preserves live sessions. Expiry and revocation are
 checked server-side; unavailable Postgres produces an unavailable response,
 never an anonymous or cached success. Headless server, CLI and SDK deployments
 require no UI-session configuration. Production TLS and host-only Secure/
@@ -281,6 +283,21 @@ all accepted data and audit evidence. Otherwise rollback means restoring the
 verified backup and reconciling object storage under the recovery procedure.
 Destructive best-effort SQL is not rollback.
 
+### Verification queue installation
+
+The verification rebuild targets fresh installations. No earlier
+verification format shipped. Run the ordinary leased migration sequence
+on an empty installation. One forward migration, `verification_progress`,
+renames the queue to `wyrd.verification_queue` in place, updates lease
+renewal and completion, and installs the progress, lifecycle, index and
+constraint changes together. Leave applied migrations and checksums intact.
+
+Provision only the current verification layout and grants. There is no
+supported upgrade from populated pre-release verification stores. Never
+clear or rewrite an existing store implicitly. Verify the current schema
+and forced RLS before serving traffic. Follow the [recovery contract](reliability-and-recovery.md#verification-execution-state-and-recovery)
+for every execution accepted under this layout.
+
 ## Rollout and version skew
 
 Every build publishes an immutable version and contract fingerprint covering
@@ -316,25 +333,23 @@ when both manifests mutually accept the other version for every shared
 contract. Missing or one-sided compatibility fails closed.
 
 The official images (`docker/official/{debian,rocky}/Dockerfile`) run
-`wyrd-server`, the production UI's Node BFF, and nginx; the exit of any one
-stops the container. nginx serves HTTP on 8080, proxying the server's routes
-(`/v1`, `/v1beta`, `/auth`, `/platform`, `/mcp`, `/.well-known`,
-`/openapi.json`, `/healthz`, `/readyz`) to the server's loopback listener and
-every other path to the BFF, and gRPC on 50051. Exact `/platform` and
-`/platform/ui` plus its subtree are explicit page/action exceptions to that prefix
-rule, routed to the BFF with exact matches and a `^~ /platform/ui/` prefix
-that takes precedence over the Rust API regex. All other `/platform/*`
-paths, including `/platform/browser/*`, remain Rust-owned; paths are not rewritten
-and no `admin` alias or content-negotiation routing is used. Each copies a Linux server
-bundle and compiles nothing; the image supplies Node.js from the pinned
-official Node image. Release publishes `bohmian/wyrd:<distro>-<arch>-<version>`
+`wyrd-server` alone. Build the SPA before compiling Rust and embed the
+versioned assets in the signed executable. Images copy the Linux bundle.
+Node is build tooling only. No bundled proxy or separate UI listener runs.
+Rust serves revalidated anonymous HTML for known page routes, including
+`/platform`, `/platform/ui` and its subtree. Other platform routes remain APIs.
+Hashed assets are immutable for one year. Missing assets return 404. API,
+callback, stream and download errors never fall through to the SPA.
+Verify direct and gateway access, streaming, disconnect cancellation and
+bounded shutdown. Release publishes `bohmian/wyrd:<distro>-<arch>-<version>`
 for debian on amd64 and arm64 and rocky on amd64 only, each built on a native
 runner from the bundle its build job recorded, then the multi-arch tags
 `<distro>-<version>` and `<distro>-latest`, with debian also as `<version>` and
-`latest`. The gnu bundles build in the `docker/builder/ubuntu-22.04` image and
-the rocky bundle in `docker/builder/rockylinux-9`, so each links against the
-oldest glibc it supports (2.35 and 2.34) whichever host or runner builds it,
-and runs on its image's newer or equal glibc.
+`latest`. A bundle links the glibc of the system that builds it, so release
+builds the gnu bundles on Ubuntu 22.04 runners (glibc 2.35) and the rocky
+bundle in a Rocky Linux 9 job container (glibc 2.34). The debian image is
+Debian 13 (glibc 2.41), so it also runs a bundle built on any Linux host whose
+glibc is no newer; the rocky image runs only a bundle built on Rocky 9.
 
 No Wyrd image has been published yet. Until the first release, image
 acceptance builds the debian image on Linux with `scripts/build.sh image` from
@@ -366,10 +381,9 @@ Native local servers run on three targets: `aarch64-apple-darwin`,
 `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`; Intel macOS is
 not supported. Each release publishes `wyrd-server-<target>.tar.gz` for those
 targets and for `x86_64-unknown-linux-gnu-rocky`, which only the rocky image
-uses, each built by `scripts/build.sh bundle` (Linux bundles through
-`scripts/build.sh bundle-in <builder>`) and holding `wyrd-server` and the
-production UI under `ui/` (its adapter-node build, `package.json`, and
-production `node_modules`; no Node.js executable), plus
+uses, each built by `scripts/build.sh bundle` on its target system and
+holding the executable with its embedded console. Verify page entry and a
+hashed asset from the built executable before publication. Release also publishes
 `checksums.txt` and `checksums.txt.sig`: a raw Ed25519 signature over the
 checksums made with the `WYRD_RELEASE_SIGNING_KEY` release secret.
 Publication refuses a secret whose public half differs from the key the CLI
@@ -378,11 +392,8 @@ embeds (`crates/wyrd/wyrd-cli/src/server/release-signing-key.pem`).
 release, refuses one outside the CLI's caret-compatible version line, and
 verifies the signature and bundle digest before extracting into a staging
 directory that becomes runnable only by an atomic rename and link swap; a
-bundle without the server or the UI payload never replaces the current
-installation. `wyrd init` runs the UI on the system Node.js (26 or
-newer) at `WYRD_UI_BIND` (default `127.0.0.1:3000`), whose address is the
-browser's public origin; the BFF forwards the browser's `/auth` requests to
-the server.
+bundle missing the executable or its embedded UI cannot replace the current
+installation. `wyrd init` starts the installed server and opens its public origin.
 Rotating the signing key requires a CLI release that embeds the new key.
 `wyrd init` runs the installed bundle with inputs resolved as argument,
 environment, saved `[dev]` setting, then prompt, saves them before any tenant
@@ -392,8 +403,8 @@ starts no coding agent. Only the explicit `wyrd init guided` starts one
 user-selected agent, after readiness and its MCP connection, on the terminal,
 with the agent's own permissions and approvals. Wyrd owns that one child: it
 reports the agent's exit and keeps serving, and on interruption or an
-unexpected server or UI exit it stops and reaps the agent before the bounded
-server and UI shutdown, then restores the terminal. It never stops other
+unexpected server exit it stops and reaps the agent before bounded
+server shutdown, then restores the terminal. It never stops other
 editor or agent processes. Wyrd is not an agent runtime.
 
 ## Release evidence

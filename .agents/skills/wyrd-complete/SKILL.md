@@ -12,16 +12,19 @@ durable completed record. This skill is normally invoked automatically by
 ## Require completion authority
 
 Require the `PASS` output from the immediately preceding final change review,
-including reviewed base and target commits, the complete
+including the pinned target, reviewed base revisions, the complete
 `changes/active/<slug>` packet, task-review closure, acceptance matrix,
-completion payload, and delivery context when available.
+completion payload and any verified merge references. For merged work,
+require the reviewed `main` revision containing the accepted slices. For
+combined review use the pinned candidate before the PR merges.
 
 Read `AGENTS.md` and
 [spec-driven development](../../../changes/spec-driven-development.md).
-Read the active spec's materially relevant architecture links and confirm the
-completion worktree's `HEAD` equals the reviewed target. Require the exact
-active packet to match that target before writing. Do not reinterpret the spec
-or repeat final review.
+Read the active spec's materially relevant architecture links. Work on
+the reviewed PR branch or a separate completion worktree at the pinned
+trunk commit. Require `HEAD` and the active packet to match the reviewed
+target before writing. Leave the caller's `main` checkout alone. Do not
+reinterpret the spec or repeat final review.
 
 Stop with `BLOCKED` if the review did not return `PASS`, the reviewed target
 changed, the active packet is incomplete, the completion payload lacks credible
@@ -42,10 +45,11 @@ Create `changes/completed/<year>/<slug>.md` from only the approved spec, reviewe
 tasks and evidence, and the change-review completion payload. Use proportionate
 Markdown containing:
 
-1. change ID, completed date, reviewed target, and delivery reference, using
-   `not supplied` rather than inventing a missing delivery reference;
+1. change ID, completion date, reviewed target and actual merged PRs with
+   their resulting commits. For a pending merge record the candidate and PR
+   reference if known. Never infer a merge, deployment or release from PASS.
 2. intent and user or operator value;
-3. shipped externally observable behavior;
+3. accepted externally observable behavior and remaining release conditions;
 4. lasting invariants and constraints;
 5. material decisions and rationale;
 6. approved spec revisions and material deviations;
@@ -87,6 +91,11 @@ staged, unstaged, or untracked change at either path returns `BLOCKED`.
 Run `git diff --check`, inspect the complete completion diff, verify that the
 completed record exists and the exact active packet does not, and confirm that
 all repository-relative links resolve. Create a commit only when requested.
+Return the edits for review in the same open PR or, after integration,
+a small documentation PR based on the reviewed `main` revision. Use the
+[delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence)
+without reopening product acceptance for record-only edits. Do not retire
+any other active packet.
 
 Return `COMPLETE` or `BLOCKED` with the completed-record path, reviewed target
 identity, verification status, and any delivery action still requiring human

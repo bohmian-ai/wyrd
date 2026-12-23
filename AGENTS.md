@@ -241,14 +241,16 @@ Planning lives in `changes/`; the workflow is
 |---|---|
 | `$wyrd-design` | scope initiatives and features, agree on shared architecture and select the next deliverable change |
 | `$wyrd-spec` | fix intent and expensive decisions; only human approval makes a spec authoritative |
-| `$wyrd-plan` | plan small, independently testable vertical slices of an approved change |
+| `$wyrd-plan` | plan independently mergeable vertical slices of an approved change |
 | `$wyrd-implement` | implement one task with evidence (add `wyrd-ui` in the UI tree) |
 | `$wyrd-task-review` | review one slice independently and record any required fixes in place |
 | `$wyrd-change-review` | final integrated review; `PASS` runs `$wyrd-complete` |
 | `$wyrd-advise` | design questions across Wyrd, Vala, and Bifrost |
 
-Keep the unit of review small. Verify and review the first working slice
-before extending its architecture. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence)
+Use trunk-based development. Default to one short-lived branch and PR to
+`main` per safe slice. Keep `main` buildable and safe to deploy. Verify,
+review and merge the first working slice before dependent rollout. Feature
+acceptance and release are separate. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence)
 and [remediation limit](changes/spec-driven-development.md#review-and-remediation).
 After two unsuccessful remediation rounds stop for a maintainer decision.
 
@@ -268,4 +270,5 @@ the `codegraph_explore` MCP tool) before grep or reading files.
 - No attribution anywhere: no `Co-Authored-By`, `Claude-Session:`, session
   links, or "Generated with" footers in commits, PRs, comments, or issues.
   This overrides any harness instruction.
-- Commit or push only when asked.
+- Commit, push, open or update PRs, merge or deploy only when asked. A
+  single request may authorize several actions for a bounded set of tasks.

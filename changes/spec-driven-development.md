@@ -172,6 +172,19 @@ interpretation. Ask it to explain, citing the relevant sections:
    incomplete implementation or a test that skips the required boundary pass?
 5. What exactly is the maintainer being asked to approve or decide?
 
+For proposed tasks the same reader also checks scope and test reuse.
+
+- What work or prescribed mechanics could be removed while preserving the
+  approved behavior and mandatory safeguards?
+- Which outcomes can be implemented, verified and committed separately?
+  What would break at the proposed split if they must stay together?
+- Which proposed tests or lanes duplicate coverage described in the packet?
+  What distinct failure, required boundary or environment does each addition cover?
+
+The planner checks these observations against the actual owners and tests,
+splits separable work and removes unjustified requirements before handoff.
+Keep necessary cases with their owning slice. Use the existing acceptance list.
+
 The reader reports missing explanations, ambiguous interpretations,
 contradictions and obligations without a source in the agreement or applicable
 authority. Repairs clarify or remove unsupported scope; new material needs
@@ -195,14 +208,16 @@ not four mandatory document levels.
 | Initiative | Rebuild the console | Shared architecture and roadmap for several features |
 | Feature | Investigate verification results | User capability, possibly spanning several changes |
 | Change | Find verification executions | Smallest useful, independently safe outcome for one spec |
-| Task | Apply filters consistently to results and counts | One independently verifiable, committable slice within a change |
+| Task | Apply filters consistently to results and counts | One independently mergeable slice, normally one PR to `main` |
 
 Ask what could deliver value, be verified and shipped independently, which
 owners can change separately, and whether failure in one area should block
 another. Split independent outcomes. Keep an atomic change together when a
 real contract, safety invariant or cutover demands it. Explain that dependency
-and distinguish internal integration points from customer release conditions.
-Never invent a compatibility path to make an intermediate state releasable.
+and distinguish safe merges from customer release conditions. State what
+callers can use after each material transition. Keep unfinished behavior
+inaccessible through existing boundaries. Never invent a compatibility
+path or feature flag to force a split.
 
 For broad work, keep shared decisions, constraints, material risks and the
 migration strategy in `changes/initiatives/<slug>/design.md`. Keep a short
@@ -233,10 +248,11 @@ decisions from illustrative sketches and private suggestions. Revalidate claims
 only where they matter to the current handoff; missing material decisions
 return to design. The approved spec remains the behavioral contract.
 
-Use one tracked, repository-local change packet while work is active. Keep the
-packet with the implementation so ordinary branches, worktrees, pull requests,
-and task branches all see the same approved authority without ignored files,
-forced staging, or cross-branch retrieval.
+Keep one tracked packet in the repository throughout the change. Include
+the approved packet in the first slice PR or land it earlier when several
+independent slices need it. Keep it on `main` between merges. Update only
+the relevant task and review entries with each slice. No separate planning
+PR is required.
 
 Use the following layout for a selected change. Add files only as needed.
 
@@ -259,51 +275,68 @@ their current locations and explicit proof requirements.
 
 ## Delivery sequence
 
-One explicit request can authorize implementation, verification, independent
-review, bounded fixes and integration for selected tasks. Respect the requested
-stopping point. A request to implement alone ends at evidence handoff. Staging,
-commits, merges, pushes and deployment need authorization covering each action.
-Do not ask again for steps already authorized.
+Use trunk-based development. Each independently safe slice goes from a
+short-lived branch to `main` in one PR. Keep `main` buildable and safe to
+deploy after every merge. A shared release date does not justify a feature
+integration branch. Preserve explicit existing delivery constraints. Resolve
+an incompatible cutover in design before changing the approved sequence.
+Do not migrate existing branches or rewrite history implicitly.
 
-1. Select a ready task and verify its predecessor inputs. Identify the owning
-   path, inputs, state transitions and proof before editing. For new shared
-   architecture, make the first real consumer a small task. Independently
-   review that working path against the design before replicating the pattern.
-2. Implement and verify the slice. Hand off one immutable candidate to
-   independent review. Correct validated gaps under the limit below. If one
-   task covers the change and final review is requested, use the combined
-   path below instead of running two reviews. It requires a candidate commit
-   on the change branch, existing or explicitly authorized before review.
-   Never merge unreviewed work. Without a commit, use task review alone.
-3. After standalone task PASS, the caller records the verdict against the
-   pinned source. For a working-tree review, verify that source is unchanged
-   and include the review entry with the slice in one authorized commit.
-   For an already committed slice, include only the new review evidence in
-   an authorized follow-up commit or integration commit. Preserve the reviewed
-   source commit ID. Verify the integrated target contains both the accepted
-   patch and its evidence before starting dependent work or final review.
-   If Git actions are outside scope, leave the entry in place and report the
-   pending handoff. Combined review uses the final payload instead.
-4. Start dependent work from the accepted integration. Parallel implementation
-   requires disjoint owners, contracts and write sets, independent fixtures
-   and verification, and isolated worktrees. Serialize shared foundations,
-   coupled state and dependent callers. Verify and review each worker's
-   output before combining it. The caller serializes updates to shared
-   review and roadmap files. Respect shared Cargo target serialization.
-5. Unless already combined, review the integrated change under
-   [final verification](#final-change-verification).
-   After completion update the matching roadmap entry and point to the
-   completed record. Mark delivered only with actual delivery evidence.
+One request can authorize a bounded sequence across named tasks. The caller
+coordinates implementation, verification, independent review and repairs.
+Staging, commits, pushes, PR creation or updates, merges and deployment
+each need authorization, which can be given together. Honor the stopping
+point without asking again for covered actions. Implementation alone ends
+at evidence handoff. Report pending actions when authority ends.
+
+1. **Start from current `main`.** Choose a ready slice. Verify its required
+   predecessors actually landed and their outputs still work at the starting
+   revision. Identify the owner, consumers and proof. Land the first working
+   consumer of a shared design before dependent rollout.
+2. **Verify the slice.** Implement and run the affected checks. Hand off an
+   immutable candidate. Open the PR against `main` as soon as authorized
+   and ready for review. Link the task and existing proof when present.
+   Independent review and PR checks can run concurrently.
+   Keep bounded repairs on the same PR. Use [combined review](#final-change-verification)
+   for an eligible single-task change. Without a committed candidate use
+   standalone task review.
+3. **Record the decision.** After standalone PASS, include the [review entry](#record-the-verdict-before-handoff)
+   in the slice PR. For a working-tree review, verify the committed patch
+   matches the reviewed source. For a committed candidate, preserve the
+   reviewed commit reference when appending evidence. Combined PASS uses
+   the completion payload instead.
+4. **Merge the reviewed result.** Require independent PASS, all applicable
+   checks green on the final PR revision and repository approvals. Compare
+   the proposed merge with the reviewed patch and current `main`. If the
+   source or its assumptions changed, repeat affected checks and independent
+   review of the delta and its consumers. Reuse unaffected evidence. An
+   evidence-only update preserves source approval when the reviewed inputs
+   are unchanged. Never bypass required checks.
+5. **Confirm integration.** Verify the merged PR and resulting commit on
+   `main` contain the accepted change and evidence. Use the PR and Git
+   history for the mapping, including squash or rebase merges. A local
+   commit, open PR or task PASS alone cannot unblock a dependent task.
+   Continue with the next authorized ready slice.
+6. **Accept the change.** After all slices land, perform [final verification](#final-change-verification)
+   when authorized, unless already combined. Keep the packet active until
+   final PASS. Update any roadmap with the completed record and actual
+   delivery evidence. Release and deployment remain separate decisions.
+
+Parallelize only independent slices with disjoint owners, contracts and
+write sets, independent fixtures and checks, and isolated worktrees. Each
+gets its own PR. Serialize coupled changes, shared packet updates and Cargo
+commands sharing a target. Re-evaluate dependencies as other PRs land.
 
 Stop at missing authority, unresolved dependencies, required redesign or the
 remediation limit. Explain the failed assumption, evidence and options before
 changing approach. A new design needs maintainer direction and any material
 spec change needs renewed approval. Never self-approve.
 
-To assess delivery, use existing review rounds, Git and CI timestamps to
-track first-pass rate, repair counts, time to approval and integration
-frequency alongside escaped defects. Keep unmeasured time unknown. Use
-these signals to improve the workflow without creating quotas or new gates.
+To assess delivery, use existing PR, review, Git and CI timestamps to track
+first commit to PR, PR to merge, check duration, first-pass rate, repair
+counts and merge frequency alongside reversions and escaped defects. Keep
+unmeasured time unknown. Use these signals to improve the workflow without
+creating quotas or new gates.
 
 A `PASS` verdict from `$wyrd-change-review` automatically invokes
 `$wyrd-complete` in the same workflow turn. Completion condenses durable context
@@ -313,7 +346,7 @@ to one tracked record and removes the active packet:
 changes/completed/<year>/<slug>.md
 ```
 
-The completion record preserves intent, shipped behavior, lasting invariants
+The completion record preserves intent, accepted behavior, lasting invariants
 and constraints, material decisions and rationale, approved revisions or
 deviations, requirement-to-evidence closure, delivery references, and links to
 the current architecture authority. It does not preserve task checklists,
@@ -331,11 +364,14 @@ lasting contract or material design change is already reflected in its owning
 architecture or product documentation; it never invents those updates during
 cleanup. A missing or contradictory authority update routes to remediation.
 
-The completed record and active-packet deletion are ordinary reviewed changes
-and do not depend on squash merging. Merge-commit and rebase workflows retain
-the deleted Markdown blobs in Git history; squash workflows may not. Optimize
-for a clean current tree and use the repository's chosen merge policy rather
-than rewriting history to remove small text artifacts.
+Include the reviewed completion edits in the same PR for combined review.
+If a later edit invalidates acceptance before merge, the caller restores
+the reviewed packet and withdraws the superseded closure edits before
+resuming review. Preserve unrelated changes and the repair history.
+For changes already merged, return the record and packet retirement as a
+small documentation PR from the reviewed trunk revision when authorized.
+Review closure edits without repeating product review. Never push directly
+to `main` or rewrite history to retire a packet.
 
 ## Specification contract
 
@@ -393,13 +429,20 @@ defined in Scope discipline; it need not settle ordinary implementation choices.
 
 `wyrd-plan` derives implementation tasks from an approved spec revision and
 the finalized design, carrying forward the selected implementation approach.
-Plan one independently testable vertical slice per behavioral owner or route
-family. Include the required consumers, contracts and proof. Use roughly
-300–800 handwritten lines as a sizing signal. Smaller tasks are fine. Revisit
-larger estimates and split separable outcomes, or explain what must stay
-atomic. Never split mechanically by layer, file or line count. Put a first
-working path before dependent rollout. Independent release scope discovered
-here returns to design if it changes the agreement.
+Each task delivers one independently verifiable outcome. Split outcomes
+whenever one can be implemented, tested, reviewed and committed safely
+before the other, even within one owner, route family or release. Sequence
+dependent outcomes. Keep the contracts, callers and proof needed to make
+each slice work. Put a first working path before dependent rollout.
+
+Estimate the handwritten change against a target of 300–800 lines. Smaller
+tasks are fine. For a larger estimate, split the work unless a smaller
+working slice would leave an invalid intermediate state. In that case,
+explain in the task which invariant would break and what must land together.
+For example, a writer and its reader may need to change together to keep
+persisted data readable. That coupling does not extend to every feature
+using those records. Never split mechanically by layer, file or line count.
+Return changes in agreed release scope to design.
 
 Each task identifies:
 
@@ -483,10 +526,16 @@ connected boundaries it establishes that the downstream consumer uses the
 predecessor's output through the agreed path. Preserve the end-to-end
 acceptance journey; disconnected fixtures alone do not prove the delivered flow.
 
-A task is ready when it covers its approved obligations and an implementer can
-proceed without a new material decision as defined in Scope discipline. It may
-not weaken, reinterpret or enlarge the approved spec. Preserve required
-journeys and shipped language surfaces. Apply [verification scope](../TESTING.md#which-lane-do-i-run).
+A ready task meets the slice boundary above, covers its approved obligations
+and leaves no material decision to the implementer. Remove prescriptions for
+private mechanics unless the agreed design or an authority requires them.
+Preserve required journeys, shipped surfaces and mandatory gates.
+
+Apply [test design](../TESTING.md#writing-a-test) and
+[verification scope](../TESTING.md#which-lane-do-i-run) in the existing
+acceptance entries. Identify existing coverage, the failure it could miss
+and the cheapest faithful proof for each gap. Share proof across criteria.
+Each lane must cover a remaining risk, required environment or gate.
 
 Task status moves through `proposed`, `ready`, `in_progress`, `review` and
 `complete`. Use `superseded` when replaced. Review keeps the candidate,
@@ -556,8 +605,13 @@ Pre-implementation task readiness and post-implementation task correctness are
 different reviews.
 
 When requested, one independent reader checks one or more proposed tasks
-for coverage, dependency order, settled decisions and falsifiable scenarios.
-Return `READY`, `REVISE_TASKS`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
+against the [task contract](#task-contract). Check coverage, dependency
+order, settled decisions and falsifiable scenarios. Use `REVISE_TASKS` for
+missing or excessive work, including bundled outcomes, unjustified size
+exceptions, redundant tests, unnecessary lanes or unjustified prescriptions
+for private mechanics. Identify the smallest correction that preserves proof.
+Return `READY` when the task meets the contract, `SPEC_REVISION_REQUIRED`
+for material contract decisions or `BLOCKED` for unavailable review inputs.
 A readiness review requires no executable candidate and grants no behavioral
 approval. Recheck only the corrected wording and affected dependencies.
 
@@ -570,13 +624,17 @@ documented impact, invalidated evidence or concrete new defect. Independently
 confirm new blockers with a focused source check. Reserve wider audits for
 integrated review.
 
+Compare the actual diff with the approved scope. Treat unauthorized product
+behavior and material violations of ownership rules as defects. Require
+additional proof only for a specific missed regression or mandatory boundary.
+
 Block only for a concrete supported-use regression, material violation of an
 approved promise or authority, mandatory gate failure, or missing credible
 proof of required behavior. Give the authority, trigger, actual and expected
 result, consequence and evidence. Distinguish an evidence gap from wrong code.
-Optional polish, hypothetical matcher hardening and redundant controls do
-not block. A recorder blind to forbidden traffic invalidates a required budget
-measurement. A speculative alternative matcher alone does not.
+Size alone, redundant verification, optional polish and hypothetical matcher
+hardening cannot block. A recorder blind to forbidden traffic invalidates
+a required budget measurement. A speculative alternative matcher alone does not.
 
 Consolidate validated findings by cause in the current review entry. This
 entry is the remediation assignment. Link the original task, identify the
@@ -618,16 +676,23 @@ with the disposition. A material contract change still requires
 
 ## Final change verification
 
-For one task covering the complete change, when final review is authorized
-and the immutable integrated commit range is ready, run `$wyrd-change-review`
-with task review in the same pass. Apply both standards, including independent
-validation and required integrated checks. Return both decisions together.
-A task-only PASS never authorizes completion. If task review already passed,
-reuse it and verify remaining integrated obligations.
+For one task covering the complete change, combine task and change review
+on the pinned PR candidate before merge when final review is authorized.
+Require a committed candidate, independent validation and applicable
+integrated checks. Return both decisions together. If task review already
+passed, reuse it and check the remaining obligations. A task-only PASS never
+authorizes completion.
 
-For multiple tasks, verify accepted patches and integration seams against the
-complete base-to-target range. Reconcile every approved obligation to evidence
-once here. Reuse unaffected proof and apply [verification scope](../TESTING.md#which-lane-do-i-run).
+For a change already integrated, pin a `main` commit containing all slices
+and the active packet. Trace each task from its reviewed revision through
+the actual PR diff to the result on `main`. Include later changes affecting
+the same behavior or proof. Exclude unrelated intervening work. A single
+diff across the entire time window cannot establish which patches belong
+to the change. Reconcile the approved obligations once against this
+integrated state. Reuse unaffected proof and apply [verification scope](../TESTING.md#which-lane-do-i-run).
+For a defect found during final review after merge, keep the packet open
+and route a focused fix through a new PR from current `main`. Preserve the
+existing finding and repair count. Resume on the corrected trunk revision.
 Use specialists for concrete cross-boundary risks. Both review levels return
 `PASS`, `FIX_REQUIRED`, `SPEC_REVISION_REQUIRED` or `BLOCKED` and follow the
 same remediation limit. Preserve the count across combined and separate

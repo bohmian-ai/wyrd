@@ -32,8 +32,14 @@ Load only references applicable to the changed surface. Follow CodeGraph
 instructions and inspect the nearest owner, callers, consumers, tests,
 manifests, generated projections, and `mise.toml`.
 
-Check that the assigned task has settled outcomes and its required inputs
-are available. Reuse existing tests and prior findings under
+For a new slice use a short-lived branch from current `main`. Confirm
+settled outcomes and verify the actual merged predecessor outputs there.
+Keep pre-merge repairs on the existing PR. For a post-merge repair use a
+fresh branch from `main` and retain the original finding and repair count.
+Respect caller-owned worktrees and explicit delivery constraints. Never
+reset work or change the target silently.
+
+Reuse existing tests and prior findings under
 [implementation and verification](../../../changes/spec-driven-development.md#implementation-and-verification).
 No separate test approval is required.
 
@@ -71,9 +77,9 @@ Never use that exception to bypass an active approved spec.
 
 Trace the real input through its owner, state transitions and storage to the
 consumer. Check the approved architecture, reusable path and invariants first.
-If the task bundles a new foundation with dependent rollout that needs an
-earlier review, return the concrete sequencing conflict for task correction
-before replicating the design. Preserve explicitly approved sequencing.
+If the slice depends on a later PR to build or preserve supported behavior,
+or bundles a new foundation with dependent rollout, return the sequencing
+conflict for task correction. Preserve explicitly approved sequencing.
 
 Implement the smallest cohesive change satisfying the acceptance criteria. Make
 local decisions yourself, including helper decomposition, private signatures,
@@ -209,8 +215,9 @@ the shared task/spec correction rules; do not invent another obligation.
 Only delegate implementation when authorized and the
 [delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence)
 permits independent work. Give each worker its task, isolated owner, relevant
-rules and verification. Inspect returned assertions and evidence. Require
-independent review of each slice before integrating outputs.
+rules and verification. Inspect returned assertions and evidence. Keep each
+independent slice in its own worktree and PR. Never collect worker branches
+on a feature branch for their first review.
 
 ## Verify and record evidence
 
@@ -256,6 +263,8 @@ solution remains because access, authority or a task correction is needed,
 including when the repair limit requires a maintainer decision.
 Name the open requirements and impediment. Return `SPEC_REVISION_REQUIRED`
 under the stop rule in Implement. Include the task path, behavioral results,
-material risks and diff or commit reference. Commit only when requested.
-Return the candidate and evidence to the caller for independent acceptance.
-Implementation does not approve, merge, push, or deploy it.
+material risks and diff or commit reference. Identify the base, what can
+safely run after merge and any remaining exposure or release constraint.
+Use this handoff as the PR summary. The caller handles authorized Git and
+PR actions and can start independent review alongside PR checks.
+Implementation alone never grants approval, merge or deployment authority.

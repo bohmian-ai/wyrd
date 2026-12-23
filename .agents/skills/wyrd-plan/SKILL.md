@@ -40,19 +40,29 @@ Return `SPEC_REVISION_REQUIRED` when an unresolved decision materially changes
 the outcome, public or persisted contract, required ownership, or safety
 boundary. Ordinary implementation uncertainty is not a spec blocker.
 
-## Decompose only as needed
+## Split independently deliverable outcomes
 
 Follow the [task contract](../../../changes/spec-driven-development.md#task-contract).
-Give each independently testable slice one owner and one observable result.
-Keep its necessary contracts, projections, consumers and tests together.
-Reconsider estimates above the sizing guideline. Explain unavoidable coupling.
+Plan one short-lived PR to `main` per independently safe outcome. If another
+outcome can merge separately, give it its own task even when both share an owner,
+fixture or release. Order them by dependency. Keep the necessary contracts,
+projections, consumers and tests with each outcome.
+
+Estimate the handwritten work against the sizing target. Split oversized
+tasks unless a smaller commit would leave an invalid intermediate state.
+Name the invariant it would violate and keep only the inseparable changes
+together. A shared release or test setup cannot justify bundling.
+
 For a shared design, make the first task exercise a real consumer end to end.
 Require its independent acceptance before repeating the pattern. Never make a
 single task the first review point for several independently testable owners.
 
-Identify disjoint work by actual dependencies, state, write sets and proof.
-Sequence the rest. Distinguish internal integration from release constraints.
-Return a material change in delivery promises for approval.
+Use dependencies to name the merged outputs each slice needs. Leave disjoint
+work independent where state, owners, contracts, write sets and proof permit.
+For each intermediate state, check that `main` remains buildable and safe
+to deploy without a later PR. Include the required observation in the
+existing scenario. Preserve agreed release constraints and return material
+changes in delivery promises for approval.
 
 Identify the existing owner and missing behavior. Keep routine reuse references
 brief. When proposing new machinery or a changed ownership boundary, compare
@@ -90,16 +100,12 @@ An input comes from existing repository behavior or an identified predecessor
 task's output. State which output a dependency supplies; do not add placeholder
 tasks for capabilities that already exist or fabricate inputs to hide a gap.
 
-Group the task's changes into user-journey scenarios. A scenario is one
-actor's goal followed from real input through the delivered flow to the result
-that actor observes, covering every agreed change the journey crosses. Write
-one scenario per distinct user outcome; a change with no user outcome of its
-own belongs to the journey it serves. Required variants, negative, tenancy,
-concurrency, restart and lifecycle cases are cases inside their journey, not
-separate scenarios. Within a journey, separate required cases when their
-triggers, observation boundaries or failure conditions differ. Use a compact
-table when prose would obscure those differences. Order journeys by real
-dependencies and identify the first usable input.
+Trace the outcome from the actor's first usable input to the result they
+observe. Keep variants, refusals, tenancy, concurrency, restart and lifecycle
+cases for that outcome together. Distinguish cases with different triggers,
+observation boundaries or failure conditions. A separate case need not
+produce a separate test. Leave private mechanics open unless required by
+the approved design or repository authority.
 
 Map every assigned obligation to proof in the existing acceptance list.
 For structural or documentation outcomes, name the artifact and property to
@@ -117,11 +123,15 @@ For a read budget, for example, specify the expected rows as well as the
 statement ceiling and how to tell the counter was active. At a task boundary
 require the downstream consumer to use the actual predecessor output.
 
-Look for existing proof before assigning new work. For each gap identify
-the missed regression and least expensive faithful boundary. Share one test
-across related criteria and test shared mechanics once at their owner.
-Separate task checks from [integrated checks](../../../TESTING.md#which-lane-do-i-run).
-List only checks needed for the affected behavior and mandatory gates.
+Inspect existing coverage first. In the acceptance list, identify what it
+establishes. For gaps, name the regression that could still pass and the
+[cheapest faithful test](../../../TESTING.md#writing-a-test) that catches it.
+Prefer extending an existing case.
+Share proof across criteria and test shared mechanics once at their owner.
+Preserve distinct caller behavior and mandatory surface journeys. For each
+[lane](../../../TESTING.md#which-lane-do-i-run), identify the risk, required
+environment or gate it covers. Drop redundant runs. Reserve change-wide
+checks for final review unless a gate requires them earlier.
 
 Follow [test command precision](../../../changes/spec-driven-development.md#test-command-precision).
 Identify the existing harness and required checks. Leave new test names,
@@ -141,7 +151,10 @@ clarification. Do not pass an ambiguous behavioral contract to implementation.
 Stop elaborating when the outcome, affected owner, material constraints and credible verification
 are clear. A conceivable failure mode alone does not authorize another requirement.
 
-Complete the shared independent comprehension pass over the spec and tasks.
+Complete the [independent comprehension pass](../../../changes/spec-driven-development.md#independent-comprehension-pass)
+over the spec and tasks. Have the same reader challenge unnecessary work,
+separable outcomes and duplicate verification. Resolve those issues before
+handoff alongside any gaps.
 Ask whether a plausible incomplete implementation or a test that bypasses the
 required boundary could still pass the scenario. If it could, tighten the
 scenario around the required observation.

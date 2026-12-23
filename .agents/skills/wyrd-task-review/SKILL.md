@@ -23,16 +23,29 @@ spec, proposed tasks, applicable authority and
 Check actual owners, consumers and available harnesses where needed. Confirm
 that each task can finish with existing inputs or named predecessor outputs,
 that the order works, and that no material decision is left to the implementer.
-Check the [task boundary](../../../changes/spec-driven-development.md#task-contract).
-Flag combined independent owners, a rollout before its first working path
-has been reviewed, or checks broader than the actual risk and required gates.
-Check planned observations against the spec. Identify any plausible shortcut
-that would satisfy the wording while violating the approved behavior.
+Apply the [task contract](../../../changes/spec-driven-development.md#task-contract)
+to missing and excessive work. For defects the planner can correct within
+the approved contract, return `REVISE_TASKS`.
 
-Return a concise verdict with task references and the smallest necessary
-corrections. Use `READY` for executable plans, `REVISE_TASKS` for missing cases,
-unclear checks or dependency errors, `SPEC_REVISION_REQUIRED` for material
+- **Scope.** Can one outcome be implemented, verified and committed safely
+  before another? Require that split even under one owner. Check likely size
+  against the actual work. Reject an oversized slice unless the task explains
+  which invariant a smaller commit would break and the affected consumers
+  support that explanation. Check that each PR leaves `main` safe to deploy
+  and that dependent work follows the reviewed, merged first working path.
+- **Behavior.** Check for missing cases, unclear observations, dependency
+  errors and shortcuts that bypass the promised behavior. Flag mandates for
+  private mechanics that the design and authority leave open.
+- **Verification.** Compare proposed checks with existing assertions and
+  [lane coverage](../../../TESTING.md#which-lane-do-i-run). Require revision
+  for duplicate test requirements or lanes without a distinct uncovered
+  risk, required environment or mandatory gate. Retain separate proof where
+  caller behavior, trust boundaries or failure modes differ.
+
+Name the affected task and smallest safe correction. Cite the split point
+or existing coverage where relevant. Use `SPEC_REVISION_REQUIRED` for material
 contract decisions and `BLOCKED` for unavailable inputs needed for review.
+Return `READY` only when all checks hold.
 A named predecessor output suffices for planning. Verify it exists before
 implementing the dependent task.
 Do not require test files, runs, checksums, candidate reports or remediation
@@ -60,11 +73,17 @@ instructions when tracing source. Build a compact navigation map of owners,
 changed symbols, callers, consumers, and tests; it is a starting point, not a
 coverage claim or a conclusion.
 
-Prefer Git ranges. Read `git diff <base>...<candidate>` and, for a repair,
+For a slice PR pin the target `main` revision and PR head. Inspect
+`git diff <base>...<candidate>` and, for a repair,
 `git diff <prior-candidate> <candidate>`. For working trees include untracked
 content. Keep cumulative context available and establish patch correspondence
 after rebases. One reproducible candidate reference per repo is enough.
 Use [current review entries](../../../changes/spec-driven-development.md#change-artifact-lifecycle).
+Check the result against current trunk, including changes since the branch
+point that affect the slice. Confirm required predecessors have landed, the
+slice works without future PRs and unfinished behavior stays inaccessible.
+Treat a broken intermediate state as a defect even if the planned final
+state would work.
 
 ## Delegate independent review
 
@@ -143,10 +162,14 @@ conclusions and focus on evidence invalidated by the change.
    boundaries and assertions under
    [equivalent verification](../../../changes/implementation-execution.md#equivalent-verification).
    Leave cases with missing, stale, or inadequate proof open in the verdict.
-5. **Check scope and correction.** Compare new machinery with existing owners
-   and complete workflows. Prefer deletion, reuse, standard-library or native
-   platform behavior, installed dependencies, then minimal new code. A coherent
-   struct or reuse of leaf calls does not justify duplicate orchestration.
+5. **Check scope and correction.** Compare the actual diff with the agreed
+   outcome, exclusions and necessary callers. Require correction of
+   unauthorized product behavior and new machinery that materially violates
+   repository rules. Identify the overreach, authority and consequence. Compare
+   new machinery with existing owners and complete workflows. Prefer deletion,
+   reuse, standard-library or native platform behavior, installed dependencies,
+   then minimal new code. A coherent struct or reuse of leaf calls does not
+   justify duplicate orchestration.
    Convention or a shorter alternative alone is not a defect and cannot
    override approved Wyrd behavior. Check each proposed correction against
    adjacent lifecycle, ownership, security, durability, and availability rules.
@@ -183,10 +206,16 @@ Reference the task's existing acceptance entries. Check assigned obligations
 and cite gaps, carried proof and material exceptions. Reserve full matrix
 reconciliation for final change review. Inspect actual results first and use
 [verification scope](../../../TESTING.md#which-lane-do-i-run) for reruns.
-Challenge redundant tests and unnecessary lanes. Require new coverage only
-for a concrete missed regression or a mandatory boundary. Distinguish a
-blind measurement probe from optional extra hardening. Optional observations
-never enter the remediation queue or prevent PASS.
+Compare added tests and runs with existing proof. Challenge duplication
+and exclude unnecessary reruns from any repair. Before requesting a new
+test, name the concrete regression that existing assertions would miss or
+the required boundary they skip. Prefer extending the closest faithful case.
+If a sufficient test only lacks a valid run, request that run alone.
+Distinguish a blind measurement probe from optional extra hardening.
+
+Apply the same blocking criteria even when readiness review was skipped.
+Size, redundant verification or a simpler alternative alone cannot trigger
+`FIX_REQUIRED`. Keep optional observations out of the remediation queue.
 
 Distinguish:
 
@@ -231,8 +260,10 @@ workarounds. No third assignment without a maintainer decision.
 ## Verdict and remediation assignment
 
 Return one verdict with the reviewed range, spec revision, evidence, limits
-and remaining findings. The caller [records it before handoff](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
-and follows the [commit sequence](../../../changes/spec-driven-development.md#delivery-sequence).
+and remaining findings. Separate code acceptance from pending PR checks
+and approvals. A PASS never grants merge authority. The caller
+[records it before handoff](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
+and follows the [delivery sequence](../../../changes/spec-driven-development.md#delivery-sequence).
 Keep explicit packet locations. In combined review use the integrated entry
 for non-passing outcomes and the completion payload for final PASS.
 

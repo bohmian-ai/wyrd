@@ -23,11 +23,13 @@ only one increment is selected.
 - For a selected change, use `changes/active/<slug>/design/notes.md`. Link
   relevant shared decisions. Skip roadmap files for a single change. Identify
   the smallest meaningful result, what carries forward and what stays on
-  the roadmap. Explain any constraint that prevents independent release.
-- For example, a console rebuild can share session and routing decisions.
-  Verification search can precede dashboards. If a cutover forbids releasing
-  either separately, keep that release constraint explicit while identifying
-  independently reviewable integration points.
+  the roadmap. Identify what can safely merge into `main` before the full
+  feature is available. Separate the conditions for integration, user access
+  and release. Explain which invariant forces any atomic cutover.
+- For example, a read operation may serve an existing caller before a new
+  editor ships. If an intermediate writer would break existing readers,
+  keep that transition together. Use existing exposure controls where
+  needed. Do not introduce temporary compatibility paths to force a split.
 
 Use short lowercase slugs with internal hyphens. Resume supplied work in place.
 Do not overwrite decisions, attach unrelated ideas, create empty packets,

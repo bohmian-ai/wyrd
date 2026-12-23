@@ -12,12 +12,22 @@ The maintainer initiates this review; implementation does not launch it.
 
 ## Establish the subject
 
-Require unambiguous base and target commits. Read the complete active packet,
-available verdicts and evidence from the target. Read `AGENTS.md`, nested rules
-for touched directories, [spec-driven development](../../../changes/spec-driven-development.md)
-and affected architecture and testing references. Follow CodeGraph instructions.
-Inspect `git diff <base>...<target>` and surrounding code directly. Do not
-persist copies of source or patches.
+Use the [final verification boundary](../../../changes/spec-driven-development.md#final-change-verification).
+Read the complete active packet, verdicts and evidence from the pinned
+target. Read `AGENTS.md`, nested rules for affected directories and the
+applicable architecture and testing references. Follow CodeGraph instructions.
+
+- For an unmerged slice, pin its base and committed candidate. Inspect
+  `git diff <base>...<target>`
+  and the resulting behavior against the intended trunk revision.
+- For one or more merged PRs, pin a `main` commit containing the change. Use the
+  task entries and Git history to identify each PR, reviewed revision and
+  actual landed patch, including fixes. Verify the result in the pinned tree.
+  Include intervening changes that affect contracts, consumers or evidence.
+  Exclude unrelated trunk changes from the acceptance matrix. Do not require
+  a reconstructed feature branch or a contiguous history.
+
+Inspect source directly. Do not persist copies of source or patches.
 
 For a previously reviewed task, verify the standalone verdict is in the
 target and matches the accepted source. If it exists only in the worktree,
@@ -25,7 +35,7 @@ return the pending evidence integration to the caller. Do not discard that
 verdict or restart discovery. An evidence-only commit preserves source
 approval when the reviewed inputs are unchanged.
 
-For a single task covering that exact range without prior PASS, conduct
+For a single task covering an unmerged change without prior PASS, conduct
 [combined review](../../../changes/spec-driven-development.md#final-change-verification).
 Use `$wyrd-task-review` requirements with one independent primary and validator
 covering both scopes. Return task closure in the payload without writing to
@@ -65,11 +75,11 @@ Reuse unchanged entries during closure. Do not create another requirements file.
 |---|---|---|---|
 | `<obligation>` | `<source/diff>` | `<test/check or N/A>` | `PASS | FAIL` |
 
-Confirm every task has credible `PASS` evidence for code in the integrated
-target, including the task assessment in a combined pass. Re-review an
-affected task when conflict resolution or other
-integration changes prevent ancestry or exact-patch equivalence from proving
-that its approved candidate is unchanged.
+Confirm each task has credible `PASS` evidence for the integrated result,
+including the task assessment in a combined pass. For squash or rebase,
+compare the landed change with the reviewed patch. Check that later commits
+preserve the behavior even when the original commit remains in history.
+Reopen only affected guarantees when the patch or its assumptions changed.
 
 Compare integrated tests, fixtures, selectors and measurement sources against
 the reviewed task candidates. Rerun results invalidated by integration,
@@ -106,12 +116,16 @@ an assignment. Preserve the count through combined review.
 
 - `FIX_REQUIRED` returns a bounded assignment under the
   [review rules](../../../changes/spec-driven-development.md#review-and-remediation).
+  Fix a merged defect through a new PR from current `main`. Preserve the
+  finding and repair count. Resume on the corrected trunk revision.
 - `SPEC_REVISION_REQUIRED` routes material decisions to human approval.
 - `BLOCKED` identifies the missing subject, authority, review or evidence.
   After two unsuccessful repairs, include the independent diagnosis and
   options. Wait for a maintainer decision.
-- `PASS` immediately invokes `$wyrd-complete` with the reviewed identities,
-  acceptance matrix, task closure and completion evidence.
+- `PASS` immediately invokes `$wyrd-complete` with the pinned target,
+  reviewed PRs and base revisions, verified merge results where landed,
+  acceptance matrix, task closure and completion evidence. Identify any
+  pending merge explicitly.
 
 Lead with the verdict and list only material findings and verification limits.
 Review does not implement, merge, push, or deploy.

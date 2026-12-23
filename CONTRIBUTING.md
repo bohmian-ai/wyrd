@@ -157,24 +157,22 @@ each restart; the harness waits and registers the repository again.
 
 ## Contributing Changes
 
-1. Create a branch for your change.
-2. Make the smallest coherent change that satisfies the phase or issue.
-3. Run the required checks from the repository root:
-
-```console
-mise run pre-pr
-```
-
-4. If your change touches the UI, also run:
-
-```console
-mise run ui:check
-mise run ui:build:spa
-```
-
-5. Open a pull request after local validation passes.
-
-Both CI workflows (`lints-test`, `codegen-check`) must be green before merge.
+1. Start a short-lived branch from current `main` for one independently
+   useful slice. Keep the branch focused on that outcome and its required
+   callers, tests and documentation.
+2. Make sure the result will build and remain safe to deploy on its own.
+   Preserve existing behavior until a planned cutover is complete. Explain
+   any changes that must land together.
+3. Run the [affected checks and mandatory gates](TESTING.md#which-lane-do-i-run)
+   from the repository root. Include the results and relevant constraints
+   in the existing task evidence or PR description.
+4. Open a PR to `main` when the slice is ready. Independent review and PR
+   checks can run together. Address findings on that PR. Merge only after
+   the applicable checks and approvals pass for the final revision.
+5. Start dependent work from the merged result. Independent slices can
+   proceed in separate branches. A feature may span several PRs before
+   [integrated acceptance](changes/spec-driven-development.md#final-change-verification)
+   and release.
 
 ## Coding Conventions
 
@@ -200,7 +198,5 @@ All structured errors carry a stable code in the form
 
 ## Git
 
-- Identity: `Thorrester <sjforrester32@gmail.com>`.
-- `Co-Authored-By:` trailers are allowed when an agentic harness requires
-  them; the author and committer stay the identity above.
-- Branch names: `<short-slug>` for feature branches.
+- Use the locally configured identity and follow the [repository Git rules](AGENTS.md#git).
+- Use a short, descriptive branch name for each slice.

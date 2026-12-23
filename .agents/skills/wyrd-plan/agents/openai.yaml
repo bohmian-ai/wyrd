@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Plan"
   short_description: "Plan small, independently verifiable Wyrd slices"
-  default_prompt: "Use $wyrd-plan to plan the first working path, dependencies and focused proof for each slice of the approved change."
+  default_prompt: "Use $wyrd-plan to plan one PR to main per independently safe slice, starting with a working consumer. Identify dependencies and focused proof."

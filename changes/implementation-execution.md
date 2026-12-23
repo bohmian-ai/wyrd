@@ -270,10 +270,12 @@ Durable execution notes must follow [Execution record](#execution-record).
 non-goal to remain excluded, no unrelated or prohibited change, sequential
 verification, a clean diff audit, and recorded bounded corrections.
 
-Return evidence to the caller. Independent task acceptance follows the
-[delivery sequence](spec-driven-development.md#delivery-sequence). The caller
-can run an authorized sequence in one session. The implementer never accepts
-its own work. A diagnostician reports causes and fix sites only.
+Return the base, candidate, evidence and any constraint on safe deployment
+to the caller. Follow the [delivery sequence](spec-driven-development.md#delivery-sequence)
+for independent review and a short-lived PR to `main`. The caller can run
+an authorized sequence in one session. Confirm integration on `main` before
+dependent work. The implementer never accepts its own work. A diagnostician
+reports causes and fix sites only.
 
 `SPEC_REVISION_REQUIRED` means approved behavior needs clarification or
 correctness requires a new material decision. Name the contract or boundary

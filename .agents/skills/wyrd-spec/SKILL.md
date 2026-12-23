@@ -49,13 +49,18 @@ boundary or implementation approach while converting the design.
 
 ## Declare observable behavior
 
-Write `changes/active/<slug>/spec.md` on the caller's change branch. Keep spec
+Write `changes/active/<slug>/spec.md` in the caller's workspace. Keep spec
 ID, revision, and `draft | approved | superseded` status. Default to:
 
 - the problem and agreed outcome, with an example when useful;
 - required behavior, scope and exclusions;
 - applicable constraints and material decisions; and
 - acceptance observations: the situation exercised and expected result.
+
+Where delivery is staged, specify which existing callers and stored states
+must continue to work on `main`, what must remain unavailable, and what
+permits activation or release. Identify any transition that must be atomic
+and why. Leave PR boundaries and branch mechanics to planning and delivery.
 
 An outcome explains why the change matters; requirements define how the
 system behaves. For each behavioral promise, state the relevant starting

@@ -14,6 +14,9 @@ Implementation alone ends at evidence handoff.
 ## Resume
 
 Read `AGENTS.md`, the approved revision, tasks and current review entries.
+For a pending combined PASS, use the completion record to locate the reviewed
+packet and recover the round. Follow the [reopening rules](../../../changes/spec-driven-development.md#final-change-verification)
+before withdrawing completion edits or assigning a repair.
 Reconcile the worktree, branch, actual PR heads, check results, approvals
 and landed patches on `main`. Preserve newer local evidence and repair counts.
 Resolve conflicting or missing history before repeating an operation.

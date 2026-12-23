@@ -51,6 +51,16 @@ to check metadata, local links, file moves and untracked whitespace.
    candidate. Resuming a failed second repair reads the recorded round and
    blocks for the maintainer.
 
+   **F-001 repair against `9f7de7197`.** Traced a fresh-session scenario
+   where the reviewed packet shows round 1 and the second repair passes.
+   Previously the completion record could omit that combined PASS round.
+   Completion now checks the reviewed commit and round against the handoff.
+   On a confirmed CI defect, delivery recovers round 2 from that record,
+   restores the packet and records `BLOCKED` before withdrawing the pending
+   edits. A third assignment requires a maintainer decision. Rechecked
+   all eight skills, 695 local links including the review entry and diff
+   whitespace successfully.
+
 2. **Compare verification decisions (REQ-002).** Follow
    [TESTING.md](../../../../TESTING.md#which-lane-do-i-run) and the planning,
    implementation and review skills for a focused edit with valid prior

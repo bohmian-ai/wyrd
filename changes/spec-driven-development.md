@@ -272,7 +272,10 @@ and links to the current authorities. Omit exploratory proposals and process
 history. Update initiative references to the completed record so no live
 link depends on a deleted file. Record pending merges honestly.
 
-For combined review include reviewed closure edits in the slice PR.
+For combined review, record the pending merge, reviewed commit and combined
+PASS round together before retiring the packet. The review entry in that
+commit may still show the previous round. Include reviewed closure edits
+in the slice PR.
 For an already merged change use a small documentation PR from the reviewed
 trunk revision when authorized. Check record-only edits without repeating
 product review. Never push directly to `main` or rewrite history.
@@ -522,11 +525,16 @@ authorizes completion. Without a committed candidate, use local task review
 and defer final acceptance.
 
 If changed source or a confirmed CI defect invalidates combined PASS before
-merge, restore the active packet locally from the reviewed commit, even if
-the PR head is unchanged. Withdraw only the matching pending completion
-edits. Reopen the integrated entry with its finding history and the last
-reviewed round. Apply the repair limit before assigning work. Repeat affected
-review and completion before publishing a corrected candidate.
+merge, read the pending completion record even if the PR head is unchanged.
+Match its reviewed commit and PASS round to the candidate and reconcile any
+newer local decisions. Stop if the history cannot be established. Restore
+the active packet locally from that commit and reopen the integrated entry
+with its findings and the reconciled round. An older verdict in the restored
+packet cannot lower the count. Record the outcome under the
+[repair limit](#record-the-verdict-before-handoff) before withdrawing only
+the matching completion edits. An invalidated round 2 PASS requires `BLOCKED`
+before any further assignment. Repeat affected review and completion before
+publishing a corrected candidate.
 
 For a change already integrated, pin a `main` commit containing all slices
 and the active packet. Trace each task from its reviewed revision through

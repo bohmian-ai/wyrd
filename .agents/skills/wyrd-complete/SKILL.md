@@ -13,7 +13,7 @@ authority to commit, push, merge, release or deploy.
 ## Verify the handoff
 
 Require the final review payload with the pinned revision, exact packet
-path, task closure, acceptance evidence and known delivery references.
+path, task closure, review round, acceptance evidence and known delivery references.
 Use only a direct child of `changes/active/` named by the reviewed packet.
 Require a single slug matching `[a-z0-9]+(-[a-z0-9]+)*`. Reject path
 traversal, symlinks that redirect the operation and ambiguous paths.
@@ -39,8 +39,10 @@ missing or contradictory authority to the caller for remediation.
 
 Write the compact record from the approved spec, design rationale, task
 evidence and final payload. Include the reviewed revision, actual landed
-references or pending merge, and any initiative link. Validate it before
-removing only the reviewed packet. Preserve the initiative. Coordinate updates
+references or pending merge, and any initiative link. For a pending combined
+PASS, pair the reviewed commit with the round from the handoff. Validate the
+record against the payload before removing only the reviewed packet.
+Preserve the initiative. Coordinate updates
 to its links with the caller before validating the complete diff.
 Never change production code, tests or architecture during retirement.
 

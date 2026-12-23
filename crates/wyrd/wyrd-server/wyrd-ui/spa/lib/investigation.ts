@@ -1275,6 +1275,8 @@ export function useInvestigationLifecycle<TSearch extends InvestigationSearch, T
       void apply({ cursor: previous } as Partial<TSearch>, trail.slice(0, -1));
     },
     canGoNewer: view.cursor !== undefined,
+    /** Pages before the one on screen, or `undefined` when a link opened partway through. */
+    pagesBefore: view.cursor === undefined ? 0 : trail[0] === null ? trail.length : undefined,
     setLive: toggleLive,
     hold,
     resume,

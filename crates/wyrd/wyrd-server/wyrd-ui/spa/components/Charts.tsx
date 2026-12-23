@@ -483,6 +483,7 @@ function TimeCanvas({
   timeZone,
   partial = false,
   compact = false,
+  timeAxis = true,
   syncKey,
   onBrush,
 }: {
@@ -493,6 +494,7 @@ function TimeCanvas({
   readonly timeZone: TimeZoneMode;
   readonly partial?: boolean;
   readonly compact?: boolean;
+  readonly timeAxis?: boolean;
   readonly syncKey?: string;
   readonly onBrush?: BrushHandler;
 }) {
@@ -536,7 +538,7 @@ function TimeCanvas({
             left: syncKey ? SYNCED_LEFT : 0,
             right: 8,
             top: 8,
-            bottom: syncKey ? TIME_AXIS_HEIGHT + 4 : 0,
+            bottom: syncKey ? (timeAxis ? TIME_AXIS_HEIGHT : 0) + 4 : 0,
             outerBoundsMode: syncKey ? 'none' : 'same',
             outerBoundsContain: 'axisLabel',
           },
@@ -545,11 +547,13 @@ function TimeCanvas({
         show: !compact,
         min: minMs,
         max: maxMs,
+        // By default ECharts widens the axis to fit bar bands, and a lone bar's band is 80% of the plot.
+        containShape: false,
         splitNumber: 5,
         axisLine: { lineStyle: { color: token('--border') } },
         axisTick: { show: false },
         splitLine: { show: false },
-        axisLabel: { ...axisText(token), hideOverlap: true, formatter: TICK_FORMAT },
+        axisLabel: { ...axisText(token), show: timeAxis, hideOverlap: true, formatter: TICK_FORMAT },
       },
       yAxis: {
         type: 'value',
@@ -650,25 +654,46 @@ export interface TimePlotProps {
   readonly syncKey?: string;
 }
 
-/** A compact timeline of a few fixed measurements: the second series reads as failure. */
-export function TimelineChart({ plot, onBrush, height = 128, ariaLabel, timeZone, syncKey }: TimePlotProps) {
+/**
+ * A compact timeline of a few fixed measurements: by default the second series
+ * reads as failure. Of several synchronized lanes only the lowest needs `timeAxis`.
+ */
+export function TimelineChart({
+  plot,
+  onBrush,
+  height = 128,
+  ariaLabel,
+  timeZone,
+  syncKey,
+  colors = TIMELINE_COLORS,
+  timeAxis = true,
+}: TimePlotProps & {
+  /** Series colors as `var(--token)` references. */
+  readonly colors?: readonly string[];
+  /** Whether the time axis is labelled. */
+  readonly timeAxis?: boolean;
+}) {
   if (!hasSamples(plot)) return <PlotEmpty height={height} />;
   return (
     <div className="select-none">
-      <div className="mb-1 flex min-h-4 flex-wrap items-center gap-3 text-[11px] text-[var(--muted)]">
+      <div
+        className="mb-1 flex min-h-4 flex-wrap items-center gap-3 text-[11px] text-[var(--muted)]"
+        style={syncKey ? { paddingLeft: SYNCED_LEFT } : undefined}
+      >
         {plot.series.map((series, index) => (
           <span key={series.id} data-legend-series={series.id} className="inline-flex items-center gap-1">
-            <Swatch color={TIMELINE_COLORS[index % TIMELINE_COLORS.length]} />
+            <Swatch color={colors[index % colors.length]} />
             {series.label}
           </span>
         ))}
       </div>
       <TimeCanvas
         plot={plot}
-        colors={TIMELINE_COLORS}
-        height={height + TIME_AXIS_HEIGHT}
+        colors={colors}
+        height={height + (timeAxis ? TIME_AXIS_HEIGHT : 0)}
         ariaLabel={ariaLabel}
         timeZone={timeZone ?? readTimeZoneMode()}
+        timeAxis={timeAxis}
         syncKey={syncKey}
         onBrush={onBrush}
       />

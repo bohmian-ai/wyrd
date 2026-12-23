@@ -85,7 +85,7 @@ line, grow automatically to four visible lines, then scroll internally.
 Allow manual expansion beyond four lines. Keep the chart visible while editing.
 The mock uses local sample data and a plain text editor for layout review.
 
-[chart study](new_style/charts/review.md) · The maintainer selected [B, Failure detail](new_style/charts/b-light.png),
+[chart study](new_style/charts/review.md) · The maintainer selected [B, Failure detail](new_style/tables/b-light.png),
 for Verify. Show total executions above failed executions on a shared time
 axis with independently labeled count scales. A single selected verdict
 uses one count series. Both charts reuse the same verdict buckets. Keep

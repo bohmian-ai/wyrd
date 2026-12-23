@@ -9,10 +9,10 @@
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { hashKey, useQueries, type UseQueryResult } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight, Search } from 'lucide-react';
-import { Button, Checkbox, Input, ProblemNotice, cn } from '@spa/components/ui/core';
+import { ChevronDown, ChevronRight, Maximize2, Minimize2, Play, Search, X } from 'lucide-react';
+import { Button, Checkbox, FOCUS, Input, ProblemNotice, cn } from '@spa/components/ui/core';
 import { SqlEditor } from '@spa/components/SqlEditor';
-import { fmtCount } from '@spa/lib/format';
+import { fmtCount, fmtNumber } from '@spa/lib/format';
 import { useSettled, type HoldSource, type InvestigationPhase, type LiveState } from '@spa/lib/investigation';
 import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
 import { facetFieldQueryOptions, type FacetKeyInput, type FacetSection } from '@spa/lib/queries';
@@ -21,6 +21,8 @@ export interface FacetRailField<TField extends string> {
   readonly id: TField;
   readonly title: string;
   readonly selected: readonly string[];
+  /** A value as readers know it; without one the server's label or the value itself is shown. */
+  readonly valueLabel?: (value: string) => string | undefined;
 }
 
 export interface FacetRailProps<TField extends string> {
@@ -34,6 +36,12 @@ export interface FacetRailProps<TField extends string> {
   readonly onToggleValue: (fieldId: TField, value: string) => void;
   /** The first unsearched page of one field, exactly as the page itself reads it. */
   readonly facetInput: (fieldId: TField) => FacetKeyInput;
+  /**
+   * `rail` is a boxed column beside the results. `sidebar` is flat rows under a
+   * Filters heading for the shell's sidebar, and `drawer` is the same rows for a
+   * container that already has a title.
+   */
+  readonly variant?: 'rail' | 'sidebar' | 'drawer';
 }
 
 /** Continuation pages of one field, valid only for the population they were read from. */
@@ -52,6 +60,7 @@ export function FacetRail<TField extends string>({
   onToggleField,
   onToggleValue,
   facetInput,
+  variant = 'rail',
 }: FacetRailProps<TField>) {
   const [draftSearch, setDraftSearch] = useState('');
   const search = useSettled(draftSearch.trim());
@@ -79,6 +88,104 @@ export function FacetRail<TField extends string>({
   for (const read of reads) {
     loaded.set(read.id, { ...read, results: results.slice(offset, offset + read.pages.length) });
     offset += read.pages.length;
+  }
+
+  function showMore(field: TField, cursor: string) {
+    const read = loaded.get(field);
+    if (!read) return;
+    setContinuations((current) => ({
+      ...current,
+      [field]: { population: read.population, cursors: [...read.cursors, cursor] },
+    }));
+  }
+
+  if (variant !== 'rail') {
+    // Searching only helps once a field holds more values than it lists.
+    const searchable = draftSearch !== '' || search !== '' || results.some((page) => page.data?.next_cursor);
+    return (
+      <section aria-label="Filters" className="text-[13px]">
+        {variant === 'sidebar' && (
+          <button
+            type="button"
+            aria-expanded={open}
+            onClick={onToggleOpen}
+            className={cn(
+              'flex h-8 w-full cursor-pointer items-center justify-between rounded-md border-0 bg-transparent px-[9px] text-[13px] font-semibold text-[var(--muted)] hover:text-[var(--declare)]',
+              FOCUS,
+              'focus-visible:-outline-offset-2',
+            )}
+          >
+            Filters
+            {!open && <ChevronRight size={14} aria-hidden="true" />}
+          </button>
+        )}
+        {open && (
+          <>
+            {searchable && (
+              <div className="relative my-1 px-1.5">
+                <Search
+                  size={13}
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-[var(--muted)]"
+                />
+                <Input
+                  type="search"
+                  aria-label="Filter facet values"
+                  placeholder="Search values…"
+                  value={draftSearch}
+                  onChange={(event) => setDraftSearch(event.currentTarget.value)}
+                  className="h-7 bg-transparent pl-7 text-[13px]"
+                />
+              </div>
+            )}
+            {fields.map((field) => {
+              const read = loaded.get(field.id);
+              return (
+                <div
+                  key={field.id}
+                  data-facet-field={field.id}
+                  className={cn(read && 'mb-1 border-b border-[var(--border)] pb-1.5 last:border-b-0')}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={read !== undefined}
+                    onClick={() => onToggleField(field.id)}
+                    className={cn(
+                      'flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-md border-0 bg-transparent px-1.5 text-left text-[13px] text-[var(--muted)] hover:text-[var(--declare)]',
+                      read && 'font-semibold text-[var(--text)]',
+                      FOCUS,
+                      'focus-visible:-outline-offset-2',
+                    )}
+                  >
+                    {read ? (
+                      <ChevronDown size={14} aria-hidden="true" className="shrink-0" />
+                    ) : (
+                      <ChevronRight size={14} aria-hidden="true" className="shrink-0" />
+                    )}
+                    <span className="truncate">{field.title}</span>
+                    {field.selected.length > 0 && (
+                      <span className="ml-auto rounded-sm bg-[var(--declare-soft)] px-1.5 text-[12px] font-semibold text-[var(--declare)]">
+                        {field.selected.length}
+                      </span>
+                    )}
+                  </button>
+                  {read && (
+                    <FacetValues
+                      flat
+                      selected={field.selected}
+                      valueLabel={field.valueLabel}
+                      results={read.results}
+                      onToggle={(value) => onToggleValue(field.id, value)}
+                      onMore={(cursor) => showMore(field.id, cursor)}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </>
+        )}
+      </section>
+    );
   }
 
   if (!open) {
@@ -146,14 +253,10 @@ export function FacetRail<TField extends string>({
               {read && (
                 <FacetValues
                   selected={field.selected}
+                  valueLabel={field.valueLabel}
                   results={read.results}
                   onToggle={(value) => onToggleValue(field.id, value)}
-                  onMore={(cursor) =>
-                    setContinuations((current) => ({
-                      ...current,
-                      [field.id]: { population: read.population, cursors: [...read.cursors, cursor] },
-                    }))
-                  }
+                  onMore={(cursor) => showMore(field.id, cursor)}
                 />
               )}
             </div>
@@ -170,12 +273,17 @@ type FacetPageResult = Pick<
 >;
 
 function FacetValues({
+  flat = false,
   selected,
+  valueLabel,
   results,
   onToggle,
   onMore,
 }: {
+  /** Full-width 30px rows with exact counts, for the sidebar. */
+  readonly flat?: boolean;
   readonly selected: readonly string[];
+  readonly valueLabel?: (value: string) => string | undefined;
   readonly results: readonly FacetPageResult[];
   readonly onToggle: (value: string) => void;
   readonly onMore: (cursor: string) => void;
@@ -190,15 +298,17 @@ function FacetValues({
   const nextCursor = last?.data?.next_cursor;
 
   return (
-    <div className="mt-2 grid gap-1.5">
+    <div className={flat ? 'grid min-w-0' : 'mt-2 grid gap-1.5'}>
       {values.map(({ value, label, count }) => {
         const checked = selected.includes(value);
-        const labelText = value === '__null__' ? 'Unfinished (null)' : (label ?? value) || '(empty)';
+        const labelText =
+          valueLabel?.(value) ?? (value === '__null__' ? 'Unfinished (null)' : (label ?? value) || '(empty)');
         return (
           <div
             key={value}
             className={cn(
               'flex items-center justify-between gap-2 rounded-[2px] px-1 py-0.5 text-[12px]',
+              flat && 'h-[30px] min-w-0 rounded-md px-1.5 py-0 text-[13px] hover:bg-[var(--declare-soft)]',
               checked && 'bg-[var(--selected)]',
             )}
           >
@@ -206,15 +316,24 @@ function FacetValues({
               checked={checked}
               onChange={() => onToggle(value)}
               label={
-                <span className="max-w-[140px] truncate" title={labelText}>
+                <span className={cn('truncate', !flat && 'max-w-[140px]')} title={labelText}>
                   {labelText}
                 </span>
               }
-              className="min-w-0 flex-1 text-[12px]"
+              className={cn(
+                'min-w-0 flex-1 text-[12px]',
+                flat && 'h-full cursor-pointer text-[13px] text-[var(--muted)] [&>input]:shrink-0',
+                flat && checked && 'text-[var(--declare)]',
+              )}
             />
             {count !== undefined && (
-              <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--muted)]">
-                {fmtCount(count)}
+              <span
+                className={cn(
+                  'shrink-0 tabular-nums text-[var(--muted)]',
+                  flat ? 'text-[13px]' : 'font-mono text-[11px]',
+                )}
+              >
+                {flat ? fmtNumber(count) : fmtCount(count)}
               </span>
             )}
           </div>
@@ -298,6 +417,83 @@ export function PhaseNotice({ phase }: { readonly phase: InvestigationPhase<unkn
   return null;
 }
 
+/** One WHERE predicate in a tinted strip that grows with its text, or stays tall while expanded. */
+function PredicateStrip({
+  ariaLabel,
+  placeholder,
+  clearable,
+  draft,
+  onDraft,
+  onApply,
+}: {
+  readonly ariaLabel: string;
+  readonly placeholder: string;
+  readonly clearable: boolean;
+  readonly draft: string;
+  readonly onDraft: (value: string) => void;
+  readonly onApply: (value: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const expandLabel = expanded ? 'Collapse filter editor' : 'Expand filter editor';
+  return (
+    <div className="mt-2 flex items-start gap-1 rounded-md border border-[var(--border)] bg-[var(--surface-2)] py-0.5 pr-1.5 pl-2.5 focus-within:border-[var(--declare)]">
+      <span aria-hidden="true" className="shrink-0 pt-[6px] font-mono text-[13px] leading-[20px] text-[var(--code-keyword)]">
+        WHERE
+      </span>
+      <div className="relative min-w-0 flex-1">
+        <SqlEditor
+          mode="where"
+          ariaLabel={ariaLabel}
+          value={draft}
+          onChange={onDraft}
+          onSubmit={onApply}
+          className={cn(
+            'border-0 [&_.monaco-editor]:outline-none!',
+            expanded && '[&_[data-testid=monaco-where-editor]]:h-40!',
+          )}
+        />
+        {draft === '' && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-2 top-[6px] truncate font-mono text-[13px] leading-[20px] text-[var(--code-muted)]"
+          >
+            {placeholder}
+          </span>
+        )}
+      </div>
+      <Button
+        type="button"
+        size="xs"
+        variant="ghost"
+        aria-label={expandLabel}
+        title={expandLabel}
+        aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}
+        className="mt-0.5 w-7 shrink-0 px-0"
+      >
+        {expanded ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
+      </Button>
+      {clearable && (
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          aria-label="Clear filter"
+          title="Clear filter"
+          onClick={() => onApply('')}
+          className="mt-0.5 w-7 shrink-0 px-0"
+        >
+          <X size={15} aria-hidden="true" />
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The WHERE predicate and what applying it did. The `toolbar` variant puts
+ * `children` and Apply in one row above a full-width predicate strip.
+ */
 export function PredicateBar({
   ariaLabel,
   placeholder,
@@ -306,6 +502,7 @@ export function PredicateBar({
   draft,
   onDraft,
   onApply,
+  variant = 'default',
   children,
 }: {
   readonly ariaLabel: string;
@@ -315,8 +512,34 @@ export function PredicateBar({
   readonly draft: string;
   readonly onDraft: (value: string) => void;
   readonly onApply: (value: string) => void;
+  readonly variant?: 'default' | 'toolbar';
   readonly children?: ReactNode;
 }) {
+  if (variant === 'toolbar') {
+    return (
+      // Raised so its menus open over the results below.
+      <div className="relative z-10 shrink-0 border-b border-[var(--border)] bg-[var(--bg)] px-5 py-2.5 max-[900px]:px-3">
+        <div className="flex flex-wrap items-center gap-2">
+          {children}
+          <Button type="button" variant="primary" className="text-[13px]" onClick={() => onApply(draft)}>
+            <Play size={14} aria-hidden="true" />
+            Apply
+          </Button>
+        </div>
+        <PredicateStrip
+          ariaLabel={ariaLabel}
+          placeholder={placeholder}
+          clearable={committed !== undefined || draft !== ''}
+          draft={draft}
+          onDraft={onDraft}
+          onApply={onApply}
+        />
+        <div className="mt-2 empty:hidden">
+          <PhaseNotice phase={phase} />
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="grid gap-2 border-b border-[var(--border-soft)] bg-[var(--surface)] px-6 py-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -377,10 +600,12 @@ export function PageControls({
 export function HoldRegion({
   live,
   onHold,
+  className,
   children,
 }: {
   readonly live: LiveState<unknown>['status'];
   readonly onHold: (source: HoldSource, on: boolean) => void;
+  readonly className?: string;
   readonly children: ReactNode;
 }) {
   const region = useRef<HTMLDivElement>(null);
@@ -403,7 +628,7 @@ export function HoldRegion({
   return (
     <div
       ref={region}
-      className="max-h-[640px] overflow-auto"
+      className={cn('max-h-[640px] overflow-auto', className)}
       onScroll={(event) => {
         if (event.target === event.currentTarget) onHold('scroll', event.currentTarget.scrollTop > 0);
       }}

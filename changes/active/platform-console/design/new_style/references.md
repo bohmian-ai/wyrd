@@ -89,7 +89,7 @@ leaves permission auditing unchanged.
 | --- | --- | --- |
 | [Application shell](shells/index.html) | [c-light](shells/c-light.png) | [study.css](shells/study.css) · [study.js](shells/study.js) |
 | [Stacked filters](filters/index.html) | [b-long](filters/b-long.png) | [filters.css](filters/filters.css) · [filters.js](filters/filters.js) |
-| [Verify charts](charts/index.html) | [b-light](charts/b-light.png) | [charts.css](charts/charts.css) · [charts.js](charts/charts.js) · [review.md](charts/review.md) |
+| [Verify charts](charts/index.html) | [b-light](tables/b-light.png) | [charts.css](charts/charts.css) · [charts.js](charts/charts.js) · [review.md](charts/review.md) |
 | [Verify results](tables/index.html) | [b-light](tables/b-light.png) | [review.md](tables/review.md) · [tables.css](tables/tables.css) · [tables.js](tables/tables.js) |
 | [Execution detail](executions/index.html) | [b-light](executions/b-light.png) | [execution.css](executions/execution.css) · [execution.js](executions/execution.js) · [review.md](executions/review.md) |
 | [Multi-step execution](review-workflow/index.html#sweeps) | [Graph first](review-workflow/sweeps.png) · [Context](review-workflow/context.png) · [Recorded fallback](review-workflow/fallback.png) | [Review](review-workflow/review.md) · [Styles](review-workflow/workflow.css) · [Interaction](review-workflow/workflow.js) |

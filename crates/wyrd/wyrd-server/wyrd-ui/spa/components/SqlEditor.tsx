@@ -30,6 +30,44 @@ function loadMonaco(): Promise<MonacoNamespace> {
   return monacoPromise;
 }
 
+const THEME_NAME = 'wyrd-theme';
+
+/**
+ * Redefines the Wyrd theme from the CSS tokens active now and applies it.
+ * Monaco cannot read CSS variables, and its theme is global to the page.
+ */
+function applyMonacoTheme(monaco: MonacoNamespace, mode: SqlEditorProps['mode']) {
+  const styles = getComputedStyle(document.documentElement);
+  const token = (name: string) => styles.getPropertyValue(name).trim();
+  const text = token('--code-text');
+  const muted = token('--code-muted');
+  const keyword = token('--code-keyword');
+  monaco.editor.defineTheme(THEME_NAME, {
+    base: isDarkTheme() ? 'vs-dark' : 'vs',
+    inherit: true,
+    colors: {
+      'editor.background': token(mode === 'where' ? '--surface-2' : '--code-bg'),
+      'editor.foreground': text,
+      'editorCursor.foreground': token('--declare'),
+      'editor.selectionBackground': token('--declare-soft'),
+      'editor.lineHighlightBorder': token('--border-soft'),
+      'editorLineNumber.foreground': muted,
+      'editorLineNumber.activeForeground': text,
+    },
+    // The base themes color the `.sql` names, which outrank the plain ones.
+    rules: [
+      { token: 'keyword', foreground: keyword },
+      { token: 'operator.sql', foreground: keyword },
+      { token: 'predefined.sql', foreground: keyword },
+      { token: 'string.sql', foreground: token('--code-string') },
+      { token: 'number', foreground: token('--code-number') },
+      { token: 'comment', foreground: muted },
+      { token: 'delimiter', foreground: text },
+    ],
+  });
+  monaco.editor.setTheme(THEME_NAME);
+}
+
 export interface SqlEditorProps {
   readonly value: string;
   readonly onChange: (value: string) => void;
@@ -50,7 +88,7 @@ export function SqlEditor({
   placeholder,
   ariaLabel,
   className,
-  height = mode === 'where' ? 36 : 220,
+  height = mode === 'where' ? 32 : 220,
   readOnly = false,
 }: SqlEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -63,24 +101,38 @@ export function SqlEditor({
   useEffect(() => {
     let disposed = false;
     let instance: MonacoEditorInstance | null = null;
+    let themeObserver: MutationObserver | null = null;
     void loadMonaco()
       .then((monaco) => {
         if (disposed || !containerRef.current) return;
+        applyMonacoTheme(monaco, mode);
+        themeObserver = new MutationObserver(() => applyMonacoTheme(monaco, mode));
+        themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
         instance = monaco.editor.create(containerRef.current, {
           value,
           language: 'sql',
-          theme: isDarkTheme() ? 'vs-dark' : 'vs',
+          theme: THEME_NAME,
           minimap: { enabled: false },
           lineNumbers: mode === 'sql' ? 'on' : 'off',
           glyphMargin: false,
           folding: mode === 'sql',
-          lineDecorationsWidth: mode === 'sql' ? 8 : 4,
+          lineDecorationsWidth: 8,
           lineNumbersMinChars: mode === 'sql' ? 3 : 0,
           scrollBeyondLastLine: false,
           wordWrap: 'on',
           readOnly,
-          fontSize: 12.5,
+          fontSize: mode === 'where' ? 13 : 12.5,
           fontFamily: 'var(--font-mono)',
+          bracketPairColorization: { enabled: false },
+          renderLineHighlight: mode === 'where' ? 'none' : 'line',
+          renderLineHighlightOnlyWhenFocus: false,
+          ...(mode === 'where' && {
+            lineHeight: 20,
+            padding: { top: 6, bottom: 6 },
+            matchBrackets: 'never' as const,
+            occurrencesHighlight: 'off' as const,
+            selectionHighlight: false,
+          }),
           automaticLayout: true,
           overviewRulerLanes: 0,
           hideCursorInOverviewRuler: true,
@@ -95,16 +147,16 @@ export function SqlEditor({
 
         const updateHeight = () => {
           if (!instance || mode !== 'where') return;
-          const contentHeight = Math.max(32, Math.min(96, instance.getContentHeight() + 6));
-          setBoxHeight(contentHeight);
+          // One to four 20px lines plus the 12px padding.
+          setBoxHeight(Math.max(32, Math.min(92, instance.getContentHeight())));
         };
         updateHeight();
+        // Also fires when a width change rewraps the text.
+        instance.onDidContentSizeChange(updateHeight);
 
         instance.onDidChangeModelContent(() => {
           if (!instance) return;
-          const next = instance.getValue();
-          latestRef.current.onChange(next);
-          updateHeight();
+          latestRef.current.onChange(instance.getValue());
         });
 
         instance.onKeyDown((e) => {
@@ -128,6 +180,7 @@ export function SqlEditor({
 
     return () => {
       disposed = true;
+      themeObserver?.disconnect();
       editorRef.current = null;
       instance?.dispose();
     };
@@ -144,7 +197,8 @@ export function SqlEditor({
   return (
     <div
       className={cn(
-        'relative rounded-[2px] border border-[var(--border)] bg-[var(--surface)]',
+        'relative rounded-[2px] border border-[var(--border)]',
+        mode === 'where' ? 'bg-[var(--surface-2)]' : 'bg-[var(--code-bg)]',
         className,
       )}
     >
@@ -166,7 +220,8 @@ export function SqlEditor({
           }
         }}
         className={cn(
-          'w-full resize-none border-0 bg-transparent px-2.5 py-1.5 font-mono text-[12.5px] text-[var(--text)] placeholder:text-[var(--muted)]',
+          'block w-full resize-none border-0 bg-transparent px-2 py-[6px] font-mono text-[var(--code-text)] placeholder:text-[var(--code-muted)]',
+          mode === 'where' ? 'text-[13px] leading-[20px]' : 'text-[12.5px]',
           FOCUS,
           ready && 'sr-only',
         )}

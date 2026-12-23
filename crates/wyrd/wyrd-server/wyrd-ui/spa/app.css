@@ -73,3 +73,10 @@
     scrollbar-width: thin;
   }
 }
+
+@layer components {
+  /* Dotted canvas behind every node graph. */
+  .wyrd-graph-canvas {
+    background: radial-gradient(circle, color-mix(in srgb, var(--series-3) 24%, transparent) 0.85px, transparent 1px) 0 0 / 14px 14px;
+  }
+}

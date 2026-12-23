@@ -1,98 +1,80 @@
 // @vitest-environment node
 import { expect, test } from 'vitest';
-import {
-  HEAD,
-  STATE_ROOM,
-  layoutDefinition,
-  needsText,
-  type DefinitionGraph,
-} from './verifier-layout';
+import { layoutDefinition, type DefinitionGraph, type DefinitionStep } from './verifier-layout';
 
-const sampleGraph: DefinitionGraph = {
-  inputs: [
-    { key: 'input:prompt', id: 'prompt', kind: 'text', detail: 'Customer query' },
-  ],
-  steps: [
-    {
-      key: 'step:extract',
-      id: 'extract',
-      kind: 'code',
-      detail: 'parse fields',
-      needs: [],
-      chips: ['timeout 30s'],
-      requirements: [
-        {
-          key: 'req:non_empty',
-          id: 'non_empty',
-          kind: 'assert',
-          statement: 'Output is non-empty',
-          step: 'extract',
-        },
-      ],
-    },
-    {
-      key: 'step:judge',
-      id: 'judge',
-      kind: 'llm',
-      detail: 'evaluate quality',
-      needs: ['extract'],
-      chips: [],
-      ref: { kind: 'Model', name: 'judge-model', version: '1.0.0' },
-      requirements: [],
-    },
-  ],
-  requirements: [
-    {
-      key: 'req:overall',
-      id: 'overall',
-      kind: 'assert',
-      statement: 'All checks pass',
-    },
-  ],
+const step = (id: string, needs: readonly string[], requirements: readonly string[] = []): DefinitionStep => ({
+  key: `step:${id}`,
+  id,
+  kind: 'code',
+  detail: 'code',
+  needs,
+  chips: [],
+  requirements: requirements.map((each) => ({ key: `req:${each}`, id: each, kind: 'assert', statement: each, step: id })),
+});
+const input = (id: string) => ({ key: `input:${id}`, id, kind: 'text', detail: id });
+const requirement = (id: string) => ({ key: `req:${id}`, id, kind: 'agent', statement: id });
+
+const graph: DefinitionGraph = {
+  inputs: [input('customer_message'), input('agent_response')],
+  steps: [step('left', []), step('right', []), step('release', ['left', 'right'], ['release-answer'])],
+  requirements: [requirement('refund-window'), requirement('no-refund-promise'), requirement('tone')],
   edges: [
-    { source: 'input:prompt', target: 'step:extract', label: 'prompt' },
-    { source: 'step:extract', target: 'step:judge', label: 'fields' },
-    { source: 'step:judge', target: 'req:overall' },
+    ...['left', 'right'].flatMap((id) => [
+      { source: 'input:customer_message', target: `step:${id}` },
+      { source: 'input:agent_response', target: `step:${id}` },
+      { source: `step:${id}`, target: 'step:release', label: 'any succeeded' },
+    ]),
+    ...['left', 'right', 'release'].flatMap((id) =>
+      ['refund-window', 'no-refund-promise', 'tone'].map((each) => ({ source: `step:${id}`, target: `req:${each}` })),
+    ),
   ],
 };
 
-test('layoutDefinition places inputs, ranked steps, and requirements with orthogonal edges and stable targets', () => {
-  const laid = layoutDefinition(sampleGraph, STATE_ROOM);
-  expect(laid.width).toBeGreaterThan(0);
-  expect(laid.height).toBeGreaterThan(HEAD);
+test('layoutDefinition stacks inputs, ranked steps, and requirements downward without overlap', () => {
+  const laid = layoutDefinition(graph);
+  const at = (key: string) => laid.nodes.find((node) => node.key === key)!;
 
-  const byKey = new Map(laid.nodes.map((node) => [node.key, node]));
-  const input = byKey.get('input:prompt')!;
-  const extract = byKey.get('step:extract')!;
-  const judge = byKey.get('step:judge')!;
-  const overall = byKey.get('req:overall')!;
-  expect(input).toBeDefined();
-  expect(extract).toBeDefined();
-  expect(judge).toBeDefined();
-  expect(overall).toBeDefined();
+  const order = ['input:customer_message', 'input:agent_response', 'step:left', 'step:release', 'req:refund-window', 'req:tone'];
+  for (const [index, key] of order.entries()) {
+    if (index > 0) expect(at(key).y, key).toBeGreaterThanOrEqual(at(order[index - 1]).y + at(order[index - 1]).height);
+  }
+  expect(at('step:left').y).toBe(at('step:right').y);
 
-  // Columns advance left-to-right: inputs -> steps -> whole-Verifier requirements.
-  expect(input.x).toBeLessThan(extract.x);
-  expect(extract.x).toBeLessThan(overall.x);
-
-  // Attached requirement rows are included in keyboard focus targets.
-  expect(laid.targets.map((t) => t.key)).toEqual(
-    expect.arrayContaining(['input:prompt', 'step:extract', 'req:non_empty', 'step:judge', 'req:overall']),
-  );
-
-  // Every declared edge produces a multi-point orthogonal polyline.
-  expect(laid.edges).toHaveLength(3);
-  for (const edge of laid.edges) {
-    expect(edge.points.length).toBeGreaterThanOrEqual(2);
-    for (let i = 1; i < edge.points.length; i += 1) {
-      const [x1, y1] = edge.points[i - 1];
-      const [x2, y2] = edge.points[i];
-      expect(x1 === x2 || y1 === y2, `${edge.id} segment ${i} must be orthogonal`).toBe(true);
+  for (const a of laid.nodes) {
+    expect(a.x).toBeGreaterThanOrEqual(0);
+    expect(a.x + a.width).toBeLessThanOrEqual(laid.width);
+    expect(a.y + a.height).toBeLessThanOrEqual(laid.height);
+    for (const b of laid.nodes) {
+      if (a === b) continue;
+      const apart = a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y;
+      expect(apart, `${a.key} overlaps ${b.key}`).toBe(true);
     }
   }
 });
 
-test('needsText formats step dependencies deterministically', () => {
-  expect(needsText(sampleGraph.steps[0])).toBe('no step dependencies');
-  expect(needsText(sampleGraph.steps[1])).toBe('needs extract');
+test('layoutDefinition keeps every dependency and repeats no shared label', () => {
+  const { edges } = layoutDefinition(graph);
+  // A requirement waits for every step, so only the last step's edge is drawn.
+  expect(edges.map(({ id }) => id).sort()).toEqual([
+    'input->step:left',
+    'input->step:right',
+    'step:left->step:release',
+    'step:release->req',
+    'step:right->step:release',
+  ]);
+  expect(edges.filter(({ label }) => label === 'any succeeded')).toHaveLength(2);
+  expect(edges.filter(({ labelAt }) => labelAt)).toHaveLength(1);
+});
+
+test('layoutDefinition keeps many requirements in one narrow column', () => {
+  const requirements = Array.from({ length: 12 }, (_, index) => requirement(`requirement-${index}`));
+  const laid = layoutDefinition({
+    inputs: [input('answer')],
+    steps: [],
+    requirements,
+    edges: requirements.map(({ key }) => ({ source: 'input:answer', target: key })),
+  });
+  expect(laid.width).toBeLessThanOrEqual(300);
+  expect(laid.edges.map(({ id }) => id)).toEqual(['input->req']);
+  expect(laid.frames.map(({ text }) => text)).toEqual(['Inputs', 'Requirements']);
 });

@@ -754,11 +754,21 @@ export function Modal({ className, ...props }: OverlayProps) {
 
 export const TAB_STRIP = 'flex gap-6 overflow-x-auto border-b border-[var(--border)]';
 export const TAB = cn(
-  'inline-flex h-[42px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap border-0 bg-transparent px-0 text-[14px] font-medium text-[var(--muted)] no-underline hover:text-[var(--declare)]disabled:cursor-not-allowed disabled:opacity-55 disabled:hover:text-[var(--muted)]',
+  'inline-flex h-[42px] shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap border-0 bg-transparent px-0 text-[14px] font-medium text-[var(--muted)] no-underline hover:text-[var(--declare)] disabled:cursor-not-allowed disabled:opacity-55 disabled:hover:text-[var(--muted)]',
   FOCUS,
   'focus-visible:-outline-offset-2',
 );
 export const TAB_ACTIVE = 'font-semibold text-[var(--declare)] shadow-[inset_0_-2px_0_var(--declare)]';
+
+/**
+ * Tab strip click handler: releases focus after a pointer press. Browsers turn
+ * a clicked button into `:focus-visible` on the next key press (a shortcut, a
+ * lone modifier), which would ring a tab nobody reached by keyboard. Keyboard
+ * activation has `detail` 0 and keeps its focus and ring.
+ */
+export function dropPointerFocus(event: { readonly detail: number }) {
+  if (event.detail > 0 && document.activeElement instanceof HTMLElement) document.activeElement.blur();
+}
 
 /** Controlled view switcher: the caller owns `value` (state or URL) and renders the body itself. */
 export function Tabs<T extends string>({
@@ -775,7 +785,7 @@ export function Tabs<T extends string>({
   'aria-label': string;
 }) {
   return (
-    <nav aria-label={ariaLabel} className={cn(TAB_STRIP, className)}>
+    <nav aria-label={ariaLabel} onClick={dropPointerFocus} className={cn(TAB_STRIP, className)}>
       {tabs.map((tab) => (
         <button
           key={tab.id}

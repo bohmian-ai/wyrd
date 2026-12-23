@@ -327,7 +327,7 @@ test(
           pubAttempt: String(each.attempt),
         });
       await j.open(at(json));
-      const preview = j.page.locator('pre[data-publication-kind="json"]');
+      const preview = j.page.locator('[data-publication-kind="json"] pre');
       await waitVisible(preview);
       expect(JSON.parse((await preview.textContent()) ?? '')).toEqual(json.value);
       expect(j.requests('POST', '/download')).toEqual([]);

@@ -5,6 +5,7 @@ import { expect, test, vi } from 'vitest';
 import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { createMemoryHistory, RouterProvider } from '@tanstack/react-router';
 import { PasswordInput } from '@spa/components/settings/controls';
+import { CodeBlock } from '@spa/components/ui/CodeBlock';
 import { Field, Input } from '@spa/components/ui/core';
 import { credentialsQueryOptions, profileQueryOptions, queryKeys } from '@spa/lib/queries';
 import { SessionController } from '@spa/lib/session';
@@ -66,6 +67,31 @@ test('Field programmatically associates labels with Input and PasswordInput with
     expect(workspaceLabel.htmlFor).toBe('workspace-id');
     expect(workspaceInput.id).toBe('workspace-id');
     expect(view.container.querySelector('[role="alert"]')?.textContent).toBe('Required');
+  } finally {
+    view.unmount();
+  }
+});
+
+test('CodeBlock colors JSON by role, keeps its text exact and marks a quote that crosses tokens', () => {
+  const code = JSON.stringify({ name: '<b>x</b>', count: 2, ok: true, list: [1] }, null, 2);
+  const quote = '"count": 2';
+  const view = render(<CodeBlock code={code} language="json" quotes={[quote]} copyable />);
+  try {
+    const pre = view.container.querySelector('pre') as HTMLPreElement;
+    expect(pre.textContent).toBe(code);
+    expect(pre.querySelector('b')).toBeNull();
+    expect([...pre.querySelectorAll('mark')].map((mark) => mark.textContent).join('')).toBe(quote);
+
+    const runs = [...pre.querySelectorAll('span > span, span > mark')];
+    const ink = (text: string) => runs.find((run) => run.textContent?.includes(text))?.className;
+    expect(ink('name')).toContain('--code-keyword');
+    expect(ink('<b>')).toContain('--code-string');
+    expect(ink('2')).toContain('--code-number');
+    expect(ink('true')).toContain('--code-number');
+    for (const punctuation of ['{', ':', ',', '[', ']', '}']) {
+      expect(ink(punctuation), punctuation).toContain('--code-muted');
+    }
+    expect(view.container.querySelector('button')?.textContent).toBe('Copy');
   } finally {
     view.unmount();
   }

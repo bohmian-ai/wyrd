@@ -219,6 +219,6 @@ None. This draft is ready for approval review.
 - `architecture/bifrost-design.md` — Telemetry and Measurement meanings.
 - `changes/completed/2026/bifrost-scribe-live-reads.md`
   — operator questions and dashboard measurement contract.
-- `changes/active/wyrd-ui-foundation/spec.md` — tenant navigation and route
+- `changes/inactive/wyrd-ui-foundation/spec.md` — tenant navigation and route
   rules this console must stay outside of.
 - `docs/src/content/docs/self-hosting/kubernetes-production.svx` — scrape job.

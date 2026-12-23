@@ -60,13 +60,13 @@ Most durable UI logic was already framework-agnostic TypeScript: the loaders, sc
 ## Spec revisions and material deviations
 
 - No change-specific specification was approved. The behavioral authority is carried forward from:
-  - [UI main integration](../../active/wyrd-ui-main-integration/spec.md) rev 28 (notably REQ-028, REQ-033, REQ-036, REQ-039, REQ-062, AC-001–004, AC-015, AC-022, AC-041)
-  - [UI refresh](../../active/wyrd-ui-refresh/spec.md) rev 9
-  - [verification workflow UI](../../active/verification-workflow-ui/spec.md) rev 13
-  - [local server bootstrap](../../active/local-server-bootstrap/spec.md) rev 8
-  - [docsite incremental reset](../../active/docsite-incremental-reset/spec.md) rev 9
+  - [UI main integration](../../inactive/wyrd-ui-main-integration/spec.md) rev 28 (notably REQ-028, REQ-033, REQ-036, REQ-039, REQ-062, AC-001–004, AC-015, AC-022, AC-041)
+  - [UI refresh](../../inactive/wyrd-ui-refresh/spec.md) rev 9
+  - [verification workflow UI](../../inactive/verification-workflow-ui/spec.md) rev 13
+  - [local server bootstrap](../../inactive/local-server-bootstrap/spec.md) rev 8
+  - [docsite incremental reset](../../inactive/docsite-incremental-reset/spec.md) rev 9
 
-  The task inputs were the maintainer-approved migration plan and the Step 0B workbench decisions, summarized above. The docs migration plan is [docs-fumadocs-migration](../../active/docs-fumadocs-migration/plan.md).
+  The task inputs were the maintainer-approved migration plan and the Step 0B workbench decisions, summarized above. The docs migration plan is [docs-fumadocs-migration](../../inactive/docs-fumadocs-migration/plan.md).
 - Board deviations:
   - Logs has no sort control, so its sort is entered through the URL.
   - Neither Logs nor Verify shows a rate; Traces does.

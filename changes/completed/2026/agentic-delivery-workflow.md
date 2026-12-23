@@ -32,9 +32,17 @@ grant no implementation authority. CI execution and product code were unchanged.
 [PR CI](https://github.com/bohmian-ai/wyrd/actions/runs/51438442329) failed
 during locked installation. Missing CMake checksums and pnpm dependency
 files also affected the [base run](https://github.com/bohmian-ai/wyrd/actions/runs/51424326296).
-Downstream builds and tests remained unverified. The [baseline CI exception](../../initiatives/test-gate-runtime/design.md#temporary-ci-recovery-policy)
-expired at merge. These installation failures block the startup repair.
+Downstream builds and tests remained unverified. Under REQ-004, the
+baseline exception expired when #251 merged. Locked installation failures
+still block the startup repair.
 
 The repository maintainer personally merged #251, providing
 [human approval](../../spec-driven-development.md#merge-approval).
 GitHub recorded no separate approving review.
+
+## Subsequent policy change
+
+After #251 landed, the maintainer directed that the [Stage 1 recovery policy](../../initiatives/test-gate-runtime/design.md#temporary-ci-recovery-policy)
+apply to every PR, including [this completion PR](https://github.com/bohmian-ai/wyrd/pull/252).
+This replaces REQ-004’s restriction on later process edits. Each PR must
+establish its own acceptance evidence and account for all failures.

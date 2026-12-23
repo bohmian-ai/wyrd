@@ -2,7 +2,7 @@
 
 Status: finalized
 
-**[PR #251](https://github.com/bohmian-ai/wyrd/pull/251) established the delivery baseline.** The [completed workflow change](../../completed/2026/agentic-delivery-workflow.md) records the merged guidance and verification. The one-time CI exception for this PR expired at merge.
+**[PR #251](https://github.com/bohmian-ai/wyrd/pull/251) established the delivery baseline.** The [completed workflow change](../../completed/2026/agentic-delivery-workflow.md) records the merged guidance and verification.
 
 **[CI recovery](../../active/ci-recovery/design/notes.md) is the next change.** Its design is exploring. PR 2 restores [locked startup](../../active/ci-recovery/design/notes.md#locked-startup) from the merged baseline. Subsequent recovery PRs use the same packet until normal PR and nightly verification are trustworthy.
 
@@ -14,7 +14,7 @@ Each stage groups outcomes for one change. The rows describe scope and dependenc
 
 ## 1. Recovery
 
-Land each independently verified repair as soon as its outcome is proven. Follow the [temporary CI recovery policy](design.md#temporary-ci-recovery-policy) for downstream failures. Confirm startup on `main` before relying on downstream results. Collect timings from the first recovered runs and reconcile workflow responsibilities and missing coverage in separate tasks. Group work by owner and behavior, even if several jobs report the same defect.
+Land each independently verified repair as soon as its outcome is proven. Follow the [temporary CI recovery policy](design.md#temporary-ci-recovery-policy) for pre-existing failures on any PR during this stage. Confirm startup on `main` before relying on downstream results. Collect timings from the first recovered runs and reconcile workflow responsibilities and missing coverage in separate tasks. Group work by owner and behavior, even if several jobs report the same defect.
 
 | Outcome | Work and dependency | Scope |
 |---|---|---|

@@ -220,7 +220,7 @@ at evidence handoff. Report pending actions when authority ends.
    respect repository protections and verify required checks pass on the
    final candidate. The temporary
    [CI recovery policy](initiatives/test-gate-runtime/design.md#temporary-ci-recovery-policy)
-   applies only to its named exceptions. Never bypass required checks.
+   governs pre-existing failures during Stage 1. Never bypass required checks.
    If the merge with current `main` changes the patch or its assumptions,
    recheck and review the affected behavior. Recording evidence alone
    preserves source approval.

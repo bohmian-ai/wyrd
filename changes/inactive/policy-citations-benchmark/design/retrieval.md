@@ -1,0 +1,40 @@
+# Faster evidence retrieval for mounted originals
+
+Status: finalized
+
+## Retrieval decision
+
+Start by eliminating redundant byte reads and whole-document copies on the PDF and CSV journey. Keep exact search behavior. Only pursue a lexical index if measured scans still dominate after removing this work. No latency or throughput improvement has been measured.
+
+The application binds pinned evidence once. The Agent searches a policy, reads context, looks up a schedule row and cites the result. Every search should pay for its actual matching and returned text. A warm document should not require another local file read or a fresh owned copy of every page when the server already holds those bytes and pages.
+
+## Where time and memory go today
+
+| Stage | Existing work | Proposed change |
+|---|---|---|
+| Authorized staging | [TenantEvidence](../../../../crates/wyrd/wyrd-server/src/verification/hosted/evidence.rs#L514-L557) streams the file, validates length and digest, and may keep a charged source buffer. | Make that already populated source available to the exact immutable mount. Preserve disk staging for file tools and sandbox semantics. |
+| Each evidence search or read | [units_for](../../../../crates/wyrd/wyrd-server/src/verification/hosted/workspace.rs#L2026-L2085) reopens the staged file. [TenantIndex](../../../../crates/wyrd/wyrd-server/src/verification/hosted/index.rs#L429-L507) hashes bytes before consulting operation and process caches. | Borrow retained bytes and the server-verified digest on eligible mounts. Continue using the same index and lookup accounting. |
+| Projection | [Units](../../../../crates/wyrd/wyrd-extract/src/units.rs#L72-L94) clones PDF page strings and materializes individual text lines. Workspace adds a Citation for every unit before it knows the matches. | Iterate original page text and original UTF-8 lines by reference. Bind the slot and create the citation only for a result being emitted. |
+| Matching | [search_evidence](../../../../crates/wyrd/wyrd-server/src/verification/hosted/workspace.rs#L1907-L1943) finds the first match per unit, in order, until the response fills. | Preserve that traversal, regex behavior, result bounds and snippets. Worst-case scans remain linear in inspected text for a fixed pattern. |
+| Correction and settlement | [TenantEvidence::located](../../../../crates/wyrd/wyrd-server/src/verification/hosted/evidence.rs#L303-L369) independently reconstructs locations per validation batch. | Reuse borrowed projection at the extraction owner while retaining independent checks against pinned originals. Never trust the temporary ID alone. |
+
+## Ownership and limits
+
+1. Only an authorized immutable original with exact mount provenance can use the fast path. Propagate access to an already initialized [source cell](../../../../crates/wyrd/wyrd-server/src/verification/hosted/evidence.rs#L749-L779) without initiating a load. Derive identity from the successfully verified download. Never trust a client digest or use a hash as authority. Preserve authorization per tool call and exact slot identity even for duplicate content. When no resident source is available, keep the bounded staged read and hash path. No new object-store read to fill an optimization.
+2. Keep [Citation Index](../../../../architecture/wyrd-design.md#L3031-L3047) as the sole process owner. Use its tenant, format, extractor profile and verified digest key. Preserve lookup coalescing, LRU eviction, operation-local duplicate reuse and nonresident operation. Do not retain another full representation per attempt. A reader borrows the existing charged owners during synchronous blocking work. Only a successfully delivered reference retains the bounded selected evidence needed for passage resolution. A small reference must not keep a document alive.
+3. Share one borrowed traversal in wyrd-extract for native PDF pages and source-line formats, including CSV. Use the exact [line iterator](../../../../crates/wyrd/wyrd-extract/src/units.rs#L282) rather than parsed and reserialized cells. Preserve original line numbering, CRLF behavior, empty units, supplemental line locations where applicable and continuation boundaries. Adapt existing [location and quote checks](../../../../crates/wyrd/wyrd-extract/src/extract.rs#L765-L832) to the same text semantics with no parallel validator. Verify uniqueness over the full location, including overlapping matches and cross-line ranges. Leave composed Office projections, selected JSON, scratch mutation checks and whole-source-only mappings on their current authorized paths.
+4. Keep shared immutable readers separate from attempt-local references. No mutex across IO or awaits. Reserve before allocation, release after the last reader including cancellation, and retain existing busy and retry semantics. Do not increase the retained source budget. Eviction or failed optional retention must not make a previously serviceable document unusable. Keep the blocking worker and existing tool deadlines. No new SQL, Bifrost, Vault, Scribe, HTTP, persistent index or storage waits.
+
+## Feasibility check
+
+The [staging path](../../../../crates/wyrd/wyrd-server/src/verification/hosted/evidence.rs#L514-L557) currently returns only success. After successful verification and staging, surface an optional read handle from the already populated cell to the matching original mount. Do not call the loading accessor on a miss. A source can be streamed successfully even when its optional buffer is dropped under pressure. Preserve that fallback. Tie the verified digest to the actual source owner, so arbitrary hash/byte pairs cannot enter the optimized lookup. Keep the object, size and digest identity for source custody separate from the tenant and format-specific index key.
+
+[Hosted tools](../../../../crates/wyrd/wyrd-server/src/verification/hosted/tools.rs#L543-L564) already move a workspace reader onto a blocking worker. Preserve that reader's custody and exclusion of concurrent scratch mutations. Traverse borrowed units while the charged owners live on that worker. Return only owned bounded results and references. On validation, retain owners for the document group until checks finish. Avoid returning borrowed slices out of the worker or extending a document's lifetime through a reference. Keep the fallback and resident source paths on the same projection logic. This is a source-based feasibility finding. Equivalence, cancellation and resource release still require the checks below.
+
+## How to tell if it worked
+
+Exercise search → read → correction → final verification with the same pinned documents and requests on both paths. Confirm identical visible content, order, locators, canonical judgments and refusal behavior after accounting for temporary IDs. Include a late match, no match, repeated text, duplicate mounts, oversized and unretained inputs, direct and nested calls, simultaneous readers, cancellation and cross-tenant reuse attempts. Keep [existing index lifecycle proof](../../../../crates/wyrd/wyrd-server/tests/integration/pg_citation_index.rs#L577-L663) meaningful.
+
+For a confirmed resident original, observe no workspace reread, no new full-source digest computation and no owned text copy per untouched PDF page or CSV line during repeated evidence calls. Prove the same observation can see a forced fallback. Count source bytes read, projected bytes allocated, index hits and builds, units scanned and result bytes separately. Compare tool elapsed time, time to sufficient evidence, peak charged memory and complete evidence coverage. No speed claim from cache counters alone. The [competitive benchmark](measurement.md) is the final task.
+
+A second cache of owned views would retain duplicate text even when no subsequent query occurs. A ranked search service changes ordering, visibility and query semantics. Neither is necessary for this first improvement. If matching dominates, evaluate a separate proposal against exact regex and ordering requirements and coordinate with [Artifact search](../../artifact-search/design/notes.md).

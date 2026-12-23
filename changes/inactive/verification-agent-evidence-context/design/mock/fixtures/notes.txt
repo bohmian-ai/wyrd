@@ -1,0 +1,10 @@
+Churn retention evaluation
+
+Run: depth-8 / seed-42
+AUC improved over baseline by 0.031.
+Holdout set: retention-holdout@2.1.0
+
+Review notes
+- Compare calibration for new and returning customers.
+- Inspect the low-frequency cohort before promotion.
+- All values are illustrative fixture data for the design mock.

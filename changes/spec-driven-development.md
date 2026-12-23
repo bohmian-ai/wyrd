@@ -216,10 +216,11 @@ at evidence handoff. Report pending actions when authority ends.
    Inspect record edits and confirm the committed patch matches the reviewed
    work. Open one PR to `main` linking the task and proof. For fixes, repeat
    affected checks and independent review before updating the same PR.
-4. **Merge the reviewed result.** Require human approval, repository protections
-   and passing required checks on the final candidate. The temporary
+4. **Merge the reviewed result.** Require [human approval](#merge-approval),
+   respect repository protections and verify required checks pass on the
+   final candidate. The temporary
    [CI recovery policy](initiatives/test-gate-runtime/design.md#temporary-ci-recovery-policy)
-   applies only to its named exceptions. Never bypass required checks.
+   governs pre-existing failures during Stage 1. Never bypass required checks.
    If the merge with current `main` changes the patch or its assumptions,
    recheck and review the affected behavior. Recording evidence alone
    preserves source approval.
@@ -246,6 +247,17 @@ first commit to PR, PR to merge, check duration, first-pass rate
 and merge frequency alongside reversions and escaped defects. Keep
 unmeasured time unknown. Use these signals to improve the workflow without
 creating quotas or new gates.
+
+### Merge approval
+
+A repository maintainer who personally merges a reviewed PR gives human
+approval through that action, even without a separate GitHub approving
+review. This applies only to the revision they merged. Independent local
+review, required checks and enforced branch protections still apply.
+
+An agent needs explicit merge authorization and must satisfy GitHub's
+review requirements before merging. Using a maintainer account does not
+let an agent supply human approval or bypass protections.
 
 ### Completion
 

@@ -11,7 +11,9 @@ the `main` commit containing the active packet and all merged slices. If a
 slice is missing, report the outstanding work and leave the packet active.
 
 Match the accepted patches to the landed results, including squash or rebase
-merges. For an unchanged single slice, reuse its independent review and
+merges. Apply the [merge approval rules](../../../changes/spec-driven-development.md#merge-approval)
+when a maintainer merged without a separate approving review.
+For an unchanged single slice, reuse its independent review and
 confirm the merge. Have an independent reviewer check any unverified
 interactions between slices or relevant intervening changes. Run only
 missing or invalidated [checks](../../../TESTING.md#which-lane-do-i-run).

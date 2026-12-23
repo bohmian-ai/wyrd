@@ -45,12 +45,9 @@ The ten-minute objective guides optimization, consistent with [DORA's guidance o
 
 ## Temporary CI recovery policy
 
-During Stage 1, only the following PRs may proceed to human review and merge with a red overall CI result under this exception to the [green CI merge rule](../../spec-driven-development.md#delivery-sequence).
+During Stage 1, any PR, including workflow and completion PRs, may proceed to review and merge with red CI only when the change meets its acceptance criteria and every remaining failure is demonstrably present on the base and outside the change’s scope. This temporary exception to the [green CI merge rule](../../spec-driven-development.md#delivery-sequence) needs no per-PR waiver.
 
-- **[PR 1, the delivery baseline](roadmap.md).** This one-time exception covers the carried-over skills, guidance, workflow and planning records listed in the roadmap. Independently review them together for consistency and confirm the diff contains no CI implementation or product changes. Only demonstrated pre-existing CI failures, including locked installation failures, may remain red. The exception for this PR ends at merge.
-- **CI recovery tasks** under the [shared recovery design](../../active/ci-recovery/design/notes.md). Cite this policy in the recovery spec and identify each task’s required proof before implementation. Only demonstrated downstream defects outside the repair may remain red. In particular, locked installation failures block PR 2.
-
-All other work, including subsequent skills and development process edits, follows normal merge rules. Both eligible cases require the following evidence.
+For [CI recovery tasks](../../active/ci-recovery/design/notes.md), cite this policy in the recovery spec and identify each task’s required proof before implementation. A failure the task is meant to fix always blocks that task. For example, locked installation failures can be unrelated to a completion PR but block the startup repair.
 
 - **Before publishing**, run affected checks and obtain independent local PASS. Run all selected CI work on the PR. Preserve failure reporting, repository approvals and branch protection. Never skip work, turn a failure green or bypass a required GitHub check.
 - **Before merging**, verify the final candidate. In the existing PR or task evidence, link the base and candidate revisions, passing proof and remaining failures. Group failures by cause and name the affected owner and remaining recovery outcome. Show the same cause on the base through a matching failure or direct evidence from its source or configuration. A newly reached failure alone proves nothing about its cause.

@@ -23,8 +23,9 @@ uncommitted work and resume from the first unfinished step.
    [fix and escalation rules](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
    for local, CI and PR findings.
 4. Publish or update the same PR only after independent local PASS and
-   authorization. Check the final candidate, required checks and approvals
-   before an authorized merge. Confirm the patch and evidence on `main`.
+   authorization. Apply the [merge approval rules](../../../changes/spec-driven-development.md#merge-approval)
+   before merging or when resuming after a maintainer merged the PR.
+   Confirm the reviewed patch and evidence on `main`.
 5. Continue with eligible tasks. A blocker holds only dependent work.
    After all slices merge, coordinate [integrated review](../wyrd-change-review/SKILL.md)
    when authorized. Keep the packet active until final PASS.

@@ -2075,12 +2075,16 @@ flag "--concurrency <n>" default="8" help="Requests in flight at once"
 run = 'scripts/dev/example-app.sh batch --requests "$usage_requests" --concurrency "$usage_concurrency"'
 
 [tasks."dev:seed-history"]
-description = "Seed multi-hour OTLP traces, logs, and metrics into a running dev:full server for chart and explorer review"
+description = "Seed multi-hour OTLP traces, logs, metrics, and verification executions into a running dev:full server for chart and explorer review"
 usage = """
 flag "--hours <n>" default="6" help="Lookback window in hours"
 flag "--buckets <n>" default="36" help="Time buckets across the window"
 """
-run = 'python3 scripts/dev/seed-history.py --hours "$usage_hours" --buckets "$usage_buckets"'
+run = """
+set -eu
+python3 scripts/dev/seed-history.py --hours "$usage_hours" --buckets "$usage_buckets"
+WYRD_SKIP_SPA_FRESHNESS_CHECK=1 cargo run -p wyrd-testing --bin dev-seed -- --hours "$usage_hours" --buckets "$usage_buckets"
+"""
 
 [tasks."test:dev:example-app"]
 hide = true

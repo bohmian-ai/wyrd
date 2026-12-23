@@ -367,9 +367,15 @@ impl<'scope> ScanSizer<'scope> {
     /// [`VortexFileSizingSummary`] and pre-converted Vortex `filter`,
     /// running `split_pruning_evaluation` only after `VortexFile::can_prune`
     /// keeps the file.
+    ///
+    /// `file` serves only resident segments. When the predicate needs evidence
+    /// that is not resident, `cold` is called once and sizing continues on the
+    /// views it returns, so a cold request reads exactly the predicate's zones
+    /// and applicable Blooms and leaves them cached for the scan.
     pub async fn size_vortex_file_with_summary(
         &self,
         file: &vortex::file::VortexFile,
+        cold: impl FnOnce() -> Option<ColdSizingEvidence>,
         summary: &crate::vortex::evidence::VortexFileSizingSummary,
         filter: &vortex::expr::Expression,
         on_disk: u64,
@@ -389,8 +395,9 @@ impl<'scope> ScanSizer<'scope> {
                 fell_back: false,
             };
         }
-        let (kept, pruned_by, kept_row_ranges, fell_back) =
-            self.kept_rows_and_cause_with_filter(file, filter).await;
+        let (kept, pruned_by, kept_row_ranges, fell_back) = self
+            .kept_rows_and_cause_with_filter(file, cold, filter)
+            .await;
         if kept == 0 {
             return VortexFileSizing {
                 size: ScanSize {
@@ -433,12 +440,19 @@ impl<'scope> ScanSizer<'scope> {
         }
     }
 
-    /// Evaluates file-level statistics and zone-map/Bloom split pruning on
-    /// `file` using the already-converted Vortex `filter`, returning
+    /// Evaluates file-level statistics and zone-map/Bloom split pruning using
+    /// the already-converted Vortex `filter`, returning
     /// `(kept_rows, pruned_by, partial_kept_row_ranges, fell_back)`.
+    ///
+    /// Resident evidence in `file` answers alone when it suffices. Otherwise
+    /// the views from `cold` acquire the rest: zones of every predicate column
+    /// first, and Blooms only while those zones keep a row, because one
+    /// column's zones may exclude a file another column's Bloom would be read
+    /// for. Zones that cannot be acquired end the evaluation. Any remaining error keeps every row and reports a fallback.
     async fn kept_rows_and_cause_with_filter(
         &self,
         file: &vortex::file::VortexFile,
+        cold: impl FnOnce() -> Option<ColdSizingEvidence>,
         filter: &vortex::expr::Expression,
     ) -> (
         u64,
@@ -447,35 +461,17 @@ impl<'scope> ScanSizer<'scope> {
         bool,
     ) {
         let rows = file.row_count();
-        let kept = async {
-            if file.can_prune(filter)? {
-                return Ok((0_usize, Some(FilePrunedBy::Statistics), None));
+        let mut kept = evaluate_kept_rows(file, filter).await;
+        if let Err(error) = &kept
+            && crate::vortex::evidence::is_optional_segment_unavailable(error)
+            && let Some(evidence) = cold()
+        {
+            kept = evaluate_kept_rows(&evidence.zones, filter).await;
+            if matches!(kept, Ok((rows, _, _)) if rows > 0) {
+                kept = evaluate_kept_rows(&evidence.zones_and_blooms, filter).await;
             }
-            let rows_usize = usize::try_from(rows).map_err(vortex::error::VortexError::external)?;
-            let reader = file.layout_reader()?;
-            let usage = Arc::new(vortex::layout::scan::metrics::ScanUsage::default());
-            let mask = reader
-                .split_pruning_evaluation(
-                    &(0..file.row_count()),
-                    &filter.bind(file.dtype())?,
-                    vortex::mask::Mask::new_true(rows_usize),
-                    Some(&usage),
-                )?
-                .await?;
-            let count = mask.true_count();
-            let cause = if count == 0 {
-                if usage.snapshot().splits_pruned_bloom > 0 {
-                    Some(FilePrunedBy::Bloom)
-                } else {
-                    Some(FilePrunedBy::Statistics)
-                }
-            } else {
-                None
-            };
-            let kept_ranges = compact_kept_row_ranges(&mask, rows_usize);
-            Ok::<_, vortex::error::VortexError>((count, cause, kept_ranges))
-        };
-        match kept.await {
+        }
+        match kept {
             Ok((kept, cause, kept_ranges)) => (
                 u64::try_from(kept).unwrap_or(rows),
                 cause,
@@ -565,6 +561,61 @@ impl<'scope> ScanSizer<'scope> {
             })
             .fold(0_u64, u64::saturating_add)
     }
+}
+
+/// Views of one file that acquire the predicate evidence sizing found missing.
+///
+/// Both read through the node's caches, so evidence one view acquires is
+/// resident for the other and for the scan.
+pub struct ColdSizingEvidence {
+    /// Acquires zone maps and treats every Bloom that is not resident as
+    /// absent.
+    pub zones: vortex::file::VortexFile,
+    /// Acquires zone maps and Blooms.
+    pub zones_and_blooms: vortex::file::VortexFile,
+}
+
+/// Rows a filter leaves in one file, what ruled the file out when none are
+/// left, and the surviving row ranges worth scheduling by.
+type KeptRows = (
+    usize,
+    Option<FilePrunedBy>,
+    Option<Vec<std::ops::Range<u64>>>,
+);
+
+/// Evaluates `filter` over `file`'s statistics, then its zone maps and Blooms,
+/// reading whatever `file`'s segment source serves.
+///
+/// # Errors
+///
+/// Returns the Vortex error raised binding the filter or reading evidence.
+async fn evaluate_kept_rows(
+    file: &vortex::file::VortexFile,
+    filter: &vortex::expr::Expression,
+) -> vortex::error::VortexResult<KeptRows> {
+    if file.can_prune(filter)? {
+        return Ok((0, Some(FilePrunedBy::Statistics), None));
+    }
+    let rows = usize::try_from(file.row_count()).map_err(vortex::error::VortexError::external)?;
+    let usage = Arc::new(vortex::layout::scan::metrics::ScanUsage::default());
+    let mask = file
+        .layout_reader()?
+        .split_pruning_evaluation(
+            &(0..file.row_count()),
+            &filter.bind(file.dtype())?,
+            vortex::mask::Mask::new_true(rows),
+            Some(&usage),
+        )?
+        .await?;
+    let count = mask.true_count();
+    let cause = (count == 0).then(|| {
+        if usage.snapshot().splits_pruned_bloom > 0 {
+            FilePrunedBy::Bloom
+        } else {
+            FilePrunedBy::Statistics
+        }
+    });
+    Ok((count, cause, compact_kept_row_ranges(&mask, rows)))
 }
 
 /// What a scan of some files reads: decoded bytes and the kept splits/row
@@ -1020,7 +1071,7 @@ mod tests {
                 if summary.needs_split_pruning(&filter_columns) =>
             {
                 sizer
-                    .size_vortex_file_with_summary(file, summary, filter, on_disk)
+                    .size_vortex_file_with_summary(file, || None, summary, filter, on_disk)
                     .await
             }
             (file, summary, filter) => {
@@ -1209,6 +1260,66 @@ mod tests {
             chunk("id"),
             "a plan's table-qualified filter prunes as the scan's own does"
         );
+
+        assert_cold_evidence_sizes_alike(
+            &file,
+            &ScanSizer::new(&ids_over, &schema),
+            compressed,
+            chunk("id"),
+        )
+        .await;
+    }
+
+    /// Asserts that a handle without its zones sizes as the resident `file`
+    /// does once the cold boundary supplies them, and keeps every row of its
+    /// two chunks when that boundary supplies none.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a resident file asks for cold evidence, or a size differs.
+    async fn assert_cold_evidence_sizes_alike(
+        file: &vortex::file::VortexFile,
+        sizer: &ScanSizer<'_>,
+        compressed: u64,
+        kept: u64,
+    ) {
+        let summary = crate::vortex::evidence::VortexFileSizingSummary::from_footer(file.footer());
+        let filter = sizer.vortex_filter(file.session()).expect("filter");
+        let unread = file.clone().with_segment_source(Arc::new(NothingResident));
+        let supplied = std::cell::Cell::new(0);
+        let supply = || {
+            supplied.set(supplied.get() + 1);
+            Some(ColdSizingEvidence {
+                zones: file.clone(),
+                zones_and_blooms: file.clone(),
+            })
+        };
+        let warm = sizer
+            .size_vortex_file_with_summary(file, supply, &summary, &filter, compressed)
+            .await;
+        assert_eq!((warm.size.bytes, supplied.get()), (kept, 0));
+        let cold = sizer
+            .size_vortex_file_with_summary(&unread, supply, &summary, &filter, compressed)
+            .await;
+        assert_eq!((cold, supplied.get()), (warm, 1));
+        let unknown = sizer
+            .size_vortex_file_with_summary(&unread, || None, &summary, &filter, compressed)
+            .await;
+        assert!(unknown.fell_back && unknown.keep);
+        assert_eq!(unknown.size.bytes, 2 * kept);
+    }
+
+    /// A segment source with nothing cached and no permission to read.
+    struct NothingResident;
+
+    impl vortex::layout::segments::SegmentSource for NothingResident {
+        fn request(
+            &self,
+            id: vortex::layout::segments::SegmentId,
+        ) -> vortex::layout::segments::SegmentFuture {
+            let error = crate::vortex::evidence::OptionalSegmentUnavailable::not_cached(*id);
+            Box::pin(async move { Err(vortex::error::VortexError::external(error)) })
+        }
     }
 
     /// A nanosecond time predicate over the hot path's mixed container
@@ -1680,11 +1791,11 @@ mod tests {
                 .vortex_filter(file.session())
                 .expect("convertible vortex filter");
             let split_sized = sizer
-                .size_vortex_file_with_summary(&file, &summary, &filter, on_disk)
+                .size_vortex_file_with_summary(&file, || None, &summary, &filter, on_disk)
                 .await;
             let production_sized = if summary.needs_split_pruning(&sizer.filter_columns()) {
                 sizer
-                    .size_vortex_file_with_summary(&file, &summary, &filter, on_disk)
+                    .size_vortex_file_with_summary(&file, || None, &summary, &filter, on_disk)
                     .await
             } else {
                 sizer.size_vortex_file_with_summary_sync(

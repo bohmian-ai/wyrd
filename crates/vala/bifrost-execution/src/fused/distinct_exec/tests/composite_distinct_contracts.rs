@@ -568,11 +568,16 @@ async fn run_persisted_hits_sql(
     (plan, batches)
 }
 
-/// P1-04: Persisted front-coded fixture proving (1) ordinary composite grouping
+/// Persisted front-coded fixture proving (1) ordinary composite grouping
 /// reaches lazy front-coded backing, (2) overlapping grouping/DISTINCT selects
 /// admitted general dictionary preparation without front-coded backing, (3)
 /// direct multi-DISTINCT executes fused, and (4) single/multi-DISTINCT match
 /// unfused parity across widths 1, 2, and 4 with zero pool retention.
+///
+/// # Panics
+///
+/// Panics if a query is not fused as described, differs from its unfused
+/// result, or leaves pool memory reserved.
 #[tokio::test]
 async fn grouping_column_reused_as_distinct_argument() {
     let fixture = write_persisted_front_coded_hits_fixture().await;
@@ -585,10 +590,12 @@ async fn grouping_column_reused_as_distinct_argument() {
                        FROM hits GROUP BY "MobilePhone", "MobilePhoneModel""#;
 
     // 1. Control: ordinary composite grouping reaches lazy front-coded backing.
-    let (_, ref_ctrl) = run_persisted_hits_sql(&fixture, control_sql, 2, false, None).await;
+    //    It runs on cold caches: the unfused reference decodes the dictionaries
+    //    into the file cache, and a resident decode is reused instead.
     let ctrl_probe = Arc::new(ParallelScanProbe::default());
     let (ctrl_plan, fused_ctrl) =
         run_persisted_hits_sql(&fixture, control_sql, 2, true, Some(&ctrl_probe)).await;
+    let (_, ref_ctrl) = run_persisted_hits_sql(&fixture, control_sql, 2, false, None).await;
     assert!(plan_contains_fused_distinct(&ctrl_plan));
     assert_eq!(collect_3col(fused_ctrl), collect_3col(ref_ctrl));
     assert!(

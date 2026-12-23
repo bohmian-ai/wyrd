@@ -17,33 +17,42 @@ fn has_evidence_prunable_file(
                 .extensions
                 .get::<super::top_k_scan::PartSortEvidence>()
                 .is_some_and(|ev| {
-                    let has_multi_granules = ev.prepared_index.as_ref().is_some_and(|idx| {
-                        idx.columns
-                            .iter()
-                            .find(|c| c.col_id == leading_field_id)
-                            .is_some_and(|col| col.granules.len() > 1)
+                    let leading = ev.prepared_index.as_ref().and_then(|idx| {
+                        let col = idx.columns.iter().find(|c| c.col_id == leading_field_id)?;
+                        Some((idx, col))
                     });
-                    if (coalesced_files.len() > 1 || has_multi_granules)
-                        && matches!(
-                            super::top_k_scan::evaluate_part_zone_walk(
-                                ev,
-                                leading_field_id,
-                                leading_dt,
-                                leading_sort.options,
-                            ),
-                            super::top_k_scan::ZoneWalkEligibility::Eligible { .. }
-                        )
+                    // Execution acquires the leading column's granules and
+                    // evaluates the walk again, so exact file facts stand in
+                    // for granules nobody has demanded yet. A cold plan then
+                    // has the shape a warm one would.
+                    let undemanded = leading
+                        .is_some_and(|(_, col)| !col.granules.is_resident() && col.file_stats.exact);
+                    let has_multi_granules = leading.is_some_and(|(idx, col)| {
+                        if undemanded {
+                            idx.row_count > u64::from(idx.granule_rows)
+                        } else {
+                            col.granules.len() > 1
+                        }
+                    });
+                    if has_multi_granules
+                        && leading.is_some_and(|(_, col)| col.granules.iter().all(|g| g.exact))
                     {
                         return true;
                     }
-                    ev.prepared_index.as_ref().is_some_and(|idx| {
-                        idx.columns
-                            .iter()
-                            .find(|c| c.col_id == leading_field_id)
-                            .is_some_and(|col| {
-                                col.granules.len() > 1 && col.granules.iter().all(|g| g.exact)
-                            })
-                    })
+                    (coalesced_files.len() > 1 || has_multi_granules)
+                        && match super::top_k_scan::evaluate_part_zone_walk(
+                            ev,
+                            leading_field_id,
+                            leading_dt,
+                            leading_sort.options,
+                        ) {
+                            super::top_k_scan::ZoneWalkEligibility::Eligible { .. } => true,
+                            super::top_k_scan::ZoneWalkEligibility::Declined(reason) => {
+                                undemanded
+                                    && reason
+                                        == super::top_k_scan::ZoneWalkDeclineReason::EmptyGranules
+                            }
+                        }
                 })
     })
 }

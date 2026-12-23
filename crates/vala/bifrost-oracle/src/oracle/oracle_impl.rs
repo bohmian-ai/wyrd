@@ -2127,7 +2127,7 @@ impl Oracle {
                 rebind_logical_plan_sources(template.plan.clone(), ctx.registered)
         {
             authorize_payload_columns(context, &rebound)?;
-            bind_hll_demand_to_plan_providers(&rebound, ctx.registered);
+            bind_hll_demand_to_plan_providers(&rebound);
             return Ok((rebound, true));
         }
 
@@ -2186,10 +2186,7 @@ impl Oracle {
             .into_optimized_plan()
             .map_err(|error| map_sql_planning_error(&error))?;
         authorize_payload_columns(context, &plan)?;
-        bind_hll_demand_to_plan_providers(
-            &plan,
-            cache_ctx.as_ref().map_or(&[], |ctx| ctx.registered),
-        );
+        bind_hll_demand_to_plan_providers(&plan);
         if cacheable
             && let (Some(ctx), Some(key)) = (&cache_ctx, opt_key)
             && let Some(stripped) = strip_logical_plan_sources(plan.clone())
@@ -2223,28 +2220,30 @@ impl Oracle {
     }
 }
 
-/// Binds per-query HLL union demand derived from the optimized `LogicalPlan`
-/// onto every [`OracleTableProvider`] in `registered` and in the plan's
-/// `TableScan` nodes so physical planning reads persisted HLL segments only for
-/// columns that actually need multi-file NDV estimation.
-fn bind_hll_demand_to_plan_providers(
-    plan: &datafusion::logical_expr::LogicalPlan,
-    registered: &[Arc<OracleTableProvider>],
-) {
-    use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+/// Binds onto every [`OracleTableProvider`] that `plan` scans the HLL union
+/// demand its own cardinality keys place on it, so physical planning reads
+/// persisted HLL segments only for columns that need multi-file NDV estimation.
+///
+/// A provider several scans share, as in a self-join, is bound to the union of
+/// what those scans demand.
+fn bind_hll_demand_to_plan_providers(plan: &datafusion::logical_expr::LogicalPlan) {
+    use datafusion::common::tree_node::TreeNodeRecursion;
     use datafusion::datasource::source_as_provider;
+    use datafusion::logical_expr::TableScan;
 
-    let hll_demand = exec::OwnedHllUnionDemand::from_logical_plan(plan);
-    for provider in registered {
-        provider.set_hll_demand(hll_demand.clone());
-    }
-    let _ = plan.apply(|node| {
+    let provider_of = |scan: &TableScan| {
+        let source = source_as_provider(&scan.source).ok()?;
+        (source as Arc<dyn std::any::Any + Send + Sync>)
+            .downcast::<OracleTableProvider>()
+            .ok()
+    };
+    let _ = plan.apply_with_subqueries(|node| {
         if let datafusion::logical_expr::LogicalPlan::TableScan(scan) = node
-            && let Ok(source) = source_as_provider(&scan.source)
-            && let Ok(provider) =
-                (source as Arc<dyn std::any::Any + Send + Sync>).downcast::<OracleTableProvider>()
+            && let Some(provider) = provider_of(scan)
         {
-            provider.set_hll_demand(hll_demand.clone());
+            provider.set_hll_demand(exec::OwnedHllUnionDemand::from_logical_plan(plan, |scan| {
+                provider_of(scan).is_some_and(|other| Arc::ptr_eq(&other, &provider))
+            }));
         }
         Ok(TreeNodeRecursion::Continue)
     });

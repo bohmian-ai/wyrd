@@ -329,7 +329,7 @@ fn make_asc_part_sort_evidence(
             columns: vec![PreparedColumnStats {
                 col_id: 1,
                 file_stats,
-                granules,
+                granules: granules.into(),
             }],
         })),
     }

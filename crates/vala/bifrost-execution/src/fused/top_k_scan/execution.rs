@@ -622,6 +622,7 @@ async fn expand_scheduled_top_k_morsels(
     obs: (Option<&Count>, &CancellationToken),
 ) -> DataFusionResult<(Vec<TopKMorsel>, usize)> {
     let (object_store, target_partitions, raw_sched_bytes) = env;
+    acquire_leading_granules(spec, raw_morsels, object_store, target_partitions, obs.1).await?;
     let (option_a_morsels, declined_morsels) = partition_option_a_morsels(spec, raw_morsels);
     match (
         option_a_morsels.is_empty(),

@@ -334,6 +334,16 @@ impl OptionalSegmentUnavailable {
         }
     }
 
+    /// Constructs a marker error for a segment whose governed acquisition was
+    /// refused or failed.
+    #[must_use]
+    pub const fn not_acquired(segment_id: u32) -> Self {
+        Self {
+            segment_id,
+            reason: "acquisition was refused or failed",
+        }
+    }
+
     /// Constructs a marker error for a metadata-only sizing handle.
     #[must_use]
     pub const fn metadata_only(segment_id: u32) -> Self {

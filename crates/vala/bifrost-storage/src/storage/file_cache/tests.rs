@@ -9,9 +9,9 @@ use wyrd_spec::DataTenantId;
 
 use super::{
     CacheAdmissionError, CacheAdmissionOutcome, CacheOutcome, ChargedEntry, ColumnDict,
-    ColumnDictKey, FlatDict, FlatDictKey, GranuleStats, ImmutableFileCache, ObjectIdentity,
-    PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, StatScalar, UnwrappedSegment,
-    UnwrappedSegmentKey, flat_dict::VARBIN_ARRAY_BUILD_COUNT,
+    ColumnDictKey, DemandedGranules, FlatDict, FlatDictKey, GranuleStats, ImmutableFileCache,
+    ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, StatScalar,
+    UnwrappedSegment, UnwrappedSegmentKey, flat_dict::VARBIN_ARRAY_BUILD_COUNT,
 };
 
 /// Creates a fresh synthetic tenant identifier for unit tests.
@@ -20,6 +20,10 @@ fn tenant() -> DataTenantId {
 }
 
 /// Verifies tenant isolation for unwrapped segments and prepared file indexes.
+///
+/// # Panics
+///
+/// Panics if one tenant's entry is served to the other.
 fn assert_segment_and_index_tenant_isolation(
     cache: &ImmutableFileCache,
     tenant_a: DataTenantId,
@@ -80,7 +84,7 @@ fn assert_segment_and_index_tenant_isolation(
                             dict_code_range: None,
                             exact: true,
                         },
-                        granules: Vec::new(),
+                        granules: DemandedGranules::default(),
                     }],
                 })
             },
@@ -654,6 +658,94 @@ async fn cancelled_waiter_wakes_promptly_sync_and_async() {
         .expect("leader joined")
         .expect("leader ok");
     assert!(matches!(leader_res, CacheAdmissionOutcome::Cached(_)));
+}
+
+/// Concurrent callers of one metadata read, or of one field's statistics, run
+/// it once even when the cache declines to keep the result.
+///
+/// # Panics
+///
+/// Panics if a follower repeats the read or the build.
+#[tokio::test]
+async fn followers_share_a_result_the_cache_declines_to_keep() {
+    use super::{FieldMetadataKey, MetadataKind, PreparedColumnKey, TestFlightPause};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vortex::buffer::ByteBuffer;
+
+    let cache = ImmutableFileCache::new(4 << 20, None);
+    let tenant_id = tenant();
+    let object = ObjectIdentity::from_path("warehouse/declined/part-000.vortex", None);
+
+    let hook = TestFlightPause::new();
+    cache.set_prepared_index_pause(Some(Arc::clone(&hook)));
+    let key = FieldMetadataKey {
+        tenant_id,
+        object,
+        field: 3,
+        kind: MetadataKind::Bloom,
+        segment: 7,
+    };
+    let reads = AtomicUsize::new(0);
+    // Nothing is ever resident: the byte cache declined the segment.
+    let read = || {
+        cache.read_field_metadata(
+            key,
+            64,
+            || None,
+            || async {
+                reads.fetch_add(1, Ordering::SeqCst);
+                hook.wait_for_waiters(2).await;
+                Ok::<_, ()>(ByteBuffer::copy_from(b"oversized"))
+            },
+        )
+    };
+    let (a, b, c) = tokio::join!(read(), read(), read());
+    for shared in [a, b, c] {
+        assert_eq!(
+            shared.expect("read").expect("admitted").as_slice(),
+            b"oversized"
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+    let hook = TestFlightPause::new();
+    hook.release();
+    cache.set_prepared_index_pause(Some(Arc::clone(&hook)));
+    cache.set_prepared_indexes_cap_for_test(Some(1_024));
+    let key = PreparedColumnKey {
+        tenant_id,
+        object,
+        field: 3,
+    };
+    let builds = AtomicUsize::new(0);
+    let build = || {
+        cache.try_get_or_insert_prepared_column_async(key, 64, None, || async {
+            builds.fetch_add(1, Ordering::SeqCst);
+            hook.wait_for_waiters(2).await;
+            Ok::<_, ()>(oversized_granules())
+        })
+    };
+    let (a, b, c) = tokio::join!(build(), build(), build());
+    assert!(matches!(a, Ok(CacheAdmissionOutcome::Uncached(_))));
+    assert!(matches!(b, Ok(CacheAdmissionOutcome::Refused)));
+    assert!(matches!(c, Ok(CacheAdmissionOutcome::Refused)));
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+}
+
+/// Granule statistics retaining more than one kibibyte.
+fn oversized_granules() -> super::PreparedColumnGranules {
+    super::PreparedColumnGranules(vec![GranuleStats {
+        row_range: (0, 8_192),
+        min: Some(StatScalar::Bytes(vec![0; 2_048])),
+        max: None,
+        non_null: None,
+        null_count: None,
+        nan_count: None,
+        sum_i128: None,
+        sum_overflow: false,
+        dict_code_range: None,
+        exact: false,
+    }])
 }
 
 /// Verifies `varbin_array_from_retained_flat_dict` pairs non-nullable and

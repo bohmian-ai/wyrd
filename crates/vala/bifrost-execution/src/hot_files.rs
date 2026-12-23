@@ -126,7 +126,7 @@ fn lookup_prepared_index(
                 .and_then(|fc| {
                     fc.get_prepared_index(&crate::storage::file_cache::PreparedIndexKey {
                         tenant_id: tenant,
-                        object: crate::storage::file_cache::ObjectIdentity::from_path(path, None),
+                        object: crate::storage::dictionary::cache::warehouse_object_identity(path),
                     })
                 })
                 .map(crate::fused::top_k_scan::SharedPreparedFileIndex::from_charged)

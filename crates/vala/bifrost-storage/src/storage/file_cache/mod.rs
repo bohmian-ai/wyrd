@@ -43,6 +43,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 
 use tokio_util::sync::CancellationToken;
+use vortex::buffer::ByteBuffer;
 
 use crate::profile_v2::{CacheOwner, CacheOwnerCounterSnapshot, CacheOwnerCounters};
 use crate::resources::{MetadataReservation, OracleMetadataResources};
@@ -52,17 +53,18 @@ use charged_entry::{FlatDictVarBinViews, SecondaryCacheOwner};
 #[cfg(any(test, feature = "test-support"))]
 pub use clock_state::TestFlightPause;
 use clock_state::{
-    AsyncFlight, CACHE_KIND_COUNT, CacheEntryValue, CacheKind, DictHotPathStats, InFlightGuard,
-    InFlightSlot, MAX_POOL_EVICTION_ROUNDS, ReserveOutcome, UnifiedCacheKey, UnifiedCacheState,
-    UnifiedCacheValue,
+    AsyncFlight, CACHE_KIND_COUNT, CacheEntryValue, CacheKind, DictHotPathStats, FlightEnd,
+    InFlightGuard, InFlightSlot, MAX_POOL_EVICTION_ROUNDS, ReserveOutcome, UnifiedCacheKey,
+    UnifiedCacheState, UnifiedCacheValue,
 };
 pub use clock_state::{
     CacheAdmissionError, CacheAdmissionOutcome, CacheOutcome, CacheStats, CacheStatsSnapshot,
     DictHotPathStatsSnapshot,
 };
 pub use entries::{
-    GranuleStats, ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey,
-    StatScalar, UnwrappedSegment, UnwrappedSegmentKey,
+    DemandedGranules, FieldMetadataKey, GranuleStats, MetadataKind, ObjectIdentity,
+    PreparedColumnGranules, PreparedColumnKey, PreparedColumnStats, PreparedFileIndex,
+    PreparedIndexKey, StatScalar, UnwrappedSegment, UnwrappedSegmentKey,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use flat_dict::flat_dict_fp128_builds;
@@ -82,7 +84,8 @@ pub use flat_dict::{
 /// [`OracleMetadataResources`] pool issuer — with zero static percentage splits
 /// and zero per-shard byte caps:
 /// 1. Layer-1 unwrapped Vortex segments ([`UnwrappedSegment`])
-/// 2. Prepared footer & `8,192`-row granule stats ([`PreparedFileIndex`])
+/// 2. Per-file facts ([`PreparedFileIndex`]) and, separately per demanded
+///    field, granule statistics ([`PreparedColumnGranules`])
 /// 3. Contiguous flat string/binary dictionaries ([`FlatDict`])
 pub struct ImmutableFileCache {
     /// Unified CLOCK cache state (`RwLock` allows concurrent lock-free warm hits).
@@ -531,7 +534,7 @@ impl ImmutableFileCache {
                 .refusals
                 .fetch_add(1, Ordering::Relaxed);
             self.owner_profile[kind_idx].record_refusal();
-            drop(guard);
+            guard.settle(FlightEnd::Refused);
             return CacheOutcome::Uncached(value);
         }
 
@@ -544,7 +547,7 @@ impl ImmutableFileCache {
                         .refusals
                         .fetch_add(1, Ordering::Relaxed);
                     self.owner_profile[kind_idx].record_refusal();
-                    drop(guard);
+                    guard.settle(FlightEnd::Refused);
                     return CacheOutcome::Uncached(value);
                 }
             }
@@ -579,7 +582,7 @@ impl ImmutableFileCache {
                 self.owner_profile[kind_idx]
                     .observe_retained_bytes(u64::try_from(retained).unwrap_or(u64::MAX));
             }
-            guard.settle_cached(unified_value);
+            guard.settle(FlightEnd::Shared(unified_value));
             CacheOutcome::Cached(entry)
         } else {
             drop(unified_value);
@@ -587,7 +590,7 @@ impl ImmutableFileCache {
                 .refusals
                 .fetch_add(1, Ordering::Relaxed);
             self.owner_profile[kind_idx].record_refusal();
-            drop(guard);
+            guard.settle(FlightEnd::Refused);
             Self::unwrap_refused_entry(entry)
         }
     }
@@ -646,7 +649,7 @@ impl ImmutableFileCache {
                         key: unified_key,
                         slot,
                         reserved_in_flight_bytes: 0,
-                        settled: false,
+                        end: FlightEnd::Abandoned,
                     };
                 }
             };
@@ -659,12 +662,12 @@ impl ImmutableFileCache {
                     hook.record_waiter();
                 }
                 match slot.wait(cancel) {
-                    Ok(Some(val)) => {
+                    Ok(FlightEnd::Shared(val)) => {
                         if let Some(typed) = V::from_unified_value(val) {
                             return Ok(CacheAdmissionOutcome::Cached(typed));
                         }
                     }
-                    Ok(None) => {}
+                    Ok(FlightEnd::Refused | FlightEnd::Abandoned) => {}
                     Err(SingleFlightCancelled) => {
                         return Err(CacheAdmissionError::Cancelled);
                     }
@@ -734,7 +737,8 @@ impl ImmutableFileCache {
 
     /// Returns the resident entry under `key`, or this caller's leadership of
     /// its build once no other leader is running. Followers wait on the leader,
-    /// share the entry it admits, and re-elect when it settles without one.
+    /// share the entry it admits, stop when the cache refused what it built, and
+    /// re-elect when it settles without building.
     ///
     /// # Errors
     ///
@@ -780,7 +784,7 @@ impl ImmutableFileCache {
                         key: unified_key,
                         slot,
                         reserved_in_flight_bytes: 0,
-                        settled: false,
+                        end: FlightEnd::Abandoned,
                     }));
                 }
             };
@@ -791,10 +795,14 @@ impl ImmutableFileCache {
             if let Some(hook) = self.flight_pause(kind) {
                 hook.record_waiter();
             }
-            if let Some(val) = slot.wait_async(cancel).await?
-                && let Some(typed) = V::from_unified_value(val)
-            {
-                return Ok(AsyncFlight::Hit(typed));
+            match slot.wait_async(cancel).await? {
+                FlightEnd::Shared(val) => {
+                    if let Some(typed) = V::from_unified_value(val) {
+                        return Ok(AsyncFlight::Hit(typed));
+                    }
+                }
+                FlightEnd::Refused => return Ok(AsyncFlight::Refused),
+                FlightEnd::Abandoned => {}
             }
         }
     }
@@ -819,10 +827,13 @@ impl ImmutableFileCache {
     /// Async counterpart to [`Self::try_get_or_insert_cancellable`] using
     /// [`tokio::sync::Notify`] + `tokio::select!`.
     ///
+    /// A leader whose `cancel` fires abandons its build without publishing and
+    /// hands the flight to a waiting follower.
+    ///
     /// # Errors
     ///
     /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
-    /// waiting on a leader or before running `build`, or
+    /// waiting on a leader or before `build` finishes, or
     /// [`CacheAdmissionError::Build`] if `build` fails.
     async fn try_get_or_insert_async<V: CacheEntryValue, E, Fut>(
         &self,
@@ -837,6 +848,7 @@ impl ImmutableFileCache {
         let unified_key = V::into_unified_key(key);
         let mut guard = match self.hit_or_lead_async::<V>(key, cancel).await {
             Ok(AsyncFlight::Hit(entry)) => return Ok(CacheAdmissionOutcome::Cached(entry)),
+            Ok(AsyncFlight::Refused) => return Ok(CacheAdmissionOutcome::Refused),
             Ok(AsyncFlight::Lead(guard)) => guard,
             Err(SingleFlightCancelled) => return Err(CacheAdmissionError::Cancelled),
         };
@@ -850,7 +862,15 @@ impl ImmutableFileCache {
         if let Some(hook) = self.flight_pause(V::KIND) {
             hook.pause_leader_async().await;
         }
-        let value = build().await.map_err(CacheAdmissionError::Build)?;
+        let value = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(CacheAdmissionError::Cancelled),
+                value = build() => value,
+            },
+            None => build().await,
+        }
+        .map_err(CacheAdmissionError::Build)?;
         match self.commit_entry(unified_key, charge, reservation, value, guard) {
             CacheOutcome::Cached(entry) => Ok(CacheAdmissionOutcome::Cached(entry)),
             CacheOutcome::Uncached(val) => Ok(CacheAdmissionOutcome::Uncached(val)),
@@ -1041,6 +1061,106 @@ impl ImmutableFileCache {
             .await
     }
 
+    /// Looks up or admits one field's granule statistics, coalescing concurrent
+    /// misses per `(tenant, object, field)` and reserving before `build` reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
+    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error;
+    /// neither publishes an entry.
+    pub async fn try_get_or_insert_prepared_column_async<E, Fut>(
+        &self,
+        key: PreparedColumnKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Fut,
+    ) -> Result<CacheAdmissionOutcome<PreparedColumnGranules>, CacheAdmissionError<E>>
+    where
+        Fut: Future<Output = Result<PreparedColumnGranules, E>>,
+    {
+        self.try_get_or_insert_async(key, estimated_bytes, cancel, build)
+            .await
+    }
+
+    /// Reads one metadata segment at most once across concurrent misses for
+    /// `key`, reserving `bytes` before `read` runs.
+    ///
+    /// `resident` looks the segment up in the byte cache that owns it, and
+    /// `read` fetches it and offers it there. The leader hands the bytes it read
+    /// to every follower, so they share one read even when the byte cache
+    /// declines to keep them. When the leader fails, is dropped, or is refused,
+    /// one follower takes over. Returns `None` when the reservation is refused,
+    /// having read nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `read` to the leader that ran it.
+    pub async fn read_field_metadata<E, Fut>(
+        &self,
+        key: FieldMetadataKey,
+        bytes: usize,
+        resident: impl Fn() -> Option<ByteBuffer>,
+        read: impl FnOnce() -> Fut,
+    ) -> Result<Option<ByteBuffer>, E>
+    where
+        Fut: Future<Output = Result<ByteBuffer, E>>,
+    {
+        let key = UnifiedCacheKey::FieldMetadata(key);
+        let kind = key.kind();
+        let mut guard = loop {
+            if let Some(hit) = resident() {
+                return Ok(Some(hit));
+            }
+            let slot = {
+                let mut state = self
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(slot) = state.in_flight.get(&key) {
+                    Arc::clone(slot)
+                } else {
+                    let slot = Arc::new(InFlightSlot::new());
+                    state.in_flight.insert(key, Arc::clone(&slot));
+                    break InFlightGuard {
+                        state: &self.state,
+                        key,
+                        slot,
+                        reserved_in_flight_bytes: 0,
+                        end: FlightEnd::Abandoned,
+                    };
+                }
+            };
+            self.stats[kind.index()]
+                .coalesced
+                .fetch_add(1, Ordering::Relaxed);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(hook) = self.flight_pause(kind) {
+                hook.record_waiter();
+            }
+            // Without a token the wait ends only when the leader settles.
+            if let Ok(FlightEnd::Shared(UnifiedCacheValue::FieldMetadata(shared))) =
+                slot.wait_async(None).await
+            {
+                return Ok(Some(shared));
+            }
+        };
+        // A leader may have settled between the lookup above and this flight.
+        if let Some(hit) = resident() {
+            return Ok(Some(hit));
+        }
+        let ReserveOutcome::Admitted(_reservation) =
+            self.reserve_led_build(bytes.max(1), &mut guard)
+        else {
+            return Ok(None);
+        };
+        let acquired = read().await?;
+        guard.settle(FlightEnd::Shared(UnifiedCacheValue::FieldMetadata(
+            acquired.clone(),
+        )));
+        Ok(Some(acquired))
+    }
+
     /// Looks up a contiguous all-valid [`FlatDict`] if resident.
     #[must_use]
     pub fn get_flat_dict(&self, key: &FlatDictKey) -> Option<Arc<ChargedEntry<FlatDict>>> {
@@ -1117,6 +1237,7 @@ impl ImmutableFileCache {
     {
         let mut guard = match self.hit_or_lead_async::<ColumnDict>(key, cancel).await {
             Ok(AsyncFlight::Hit(entry)) => return Ok(CacheAdmissionOutcome::Cached(entry)),
+            Ok(AsyncFlight::Refused) => return Ok(CacheAdmissionOutcome::Refused),
             Ok(AsyncFlight::Lead(guard)) => guard,
             Err(SingleFlightCancelled) => return Err(CacheAdmissionError::Cancelled),
         };

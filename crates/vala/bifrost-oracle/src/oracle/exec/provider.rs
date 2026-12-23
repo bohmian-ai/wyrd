@@ -87,87 +87,163 @@ pub(crate) struct OracleTableProvider {
 pub(in crate::oracle) enum OwnedHllUnionDemand {
     /// Extrema-only / filter-sort / ungrouped scalar plan: zero HLL lookups.
     None,
-    /// Only the explicitly named grouping / `DISTINCT` columns need HLL unions.
+    /// Only the named cardinality-key columns need HLL unions.
     Columns(Vec<String>),
-    /// General grouping / join / distinct plan: demand HLL for all projected fields.
+    /// No logical plan was bound, so any projected field may be a key.
     AllProjected,
 }
 
 impl OwnedHllUnionDemand {
-    /// Derives minimal multi-file HLL-10 demand from `logical`: pure
-    /// ungrouped non-`DISTINCT` aggregates (e.g. `MIN`/`MAX`/`COUNT`/`SUM`),
-    /// projections, filters, sorts, and limits require zero HLL lookups, while
-    /// `GROUP BY` / `DISTINCT` / `JOIN` / `Window` / hash `Repartition` demand
-    /// HLL only for the columns that drive cardinality estimation.
+    /// Derives the multi-file HLL-10 demand `logical` places on the table scans
+    /// `is_scan` accepts.
+    ///
+    /// Only the columns whose distinct count bounds a cardinality are demanded:
+    /// `GROUP BY` and `DISTINCT` keys, `DISTINCT` aggregate arguments, equi-join
+    /// keys, window `PARTITION BY` keys, and hash-repartition keys. Each key is
+    /// traced through aliases and projections to the scan producing it, so a
+    /// payload column is never demanded, even one that shares a key's name in
+    /// another table.
     pub(in crate::oracle) fn from_logical_plan(
         logical: &datafusion::logical_expr::LogicalPlan,
+        is_scan: impl Fn(&datafusion::logical_expr::TableScan) -> bool,
     ) -> Self {
-        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-        use datafusion::logical_expr::LogicalPlan;
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::logical_expr::{Distinct, LogicalPlan, Partitioning};
 
-        let mut all_projected = false;
-        let mut cols: Vec<String> = Vec::new();
-        let _ = logical.apply(|node| {
-            match node {
-                LogicalPlan::Aggregate(agg) => {
-                    if !agg.group_expr.is_empty() {
-                        for expr in &agg.group_expr {
-                            for col in expr.column_refs() {
-                                if !cols.iter().any(|c| c == col.name()) {
-                                    cols.push(col.name().to_owned());
-                                }
-                            }
-                        }
+        let mut names: Vec<String> = Vec::new();
+        let mut demand = |input: &LogicalPlan, key: &Expr| {
+            for column in key.column_refs() {
+                trace_to_scan(input, column, &mut |scan, name| {
+                    if is_scan(scan) && !names.iter().any(|known| known == name) {
+                        names.push(name.to_owned());
                     }
-                    for expr in &agg.aggr_expr {
-                        if expr_has_distinct(expr) {
-                            let refs = expr.column_refs();
-                            if refs.is_empty() {
-                                all_projected = true;
-                            } else {
-                                for col in refs {
-                                    if !cols.iter().any(|c| c == col.name()) {
-                                        cols.push(col.name().to_owned());
-                                    }
-                                }
+                });
+            }
+        };
+        let _ = logical.apply_with_subqueries(|node| {
+            match node {
+                LogicalPlan::Aggregate(aggregate) => {
+                    for key in aggregate
+                        .group_expr
+                        .iter()
+                        .chain(aggregate.aggr_expr.iter().flat_map(distinct_arguments))
+                    {
+                        demand(&aggregate.input, key);
+                    }
+                }
+                LogicalPlan::Distinct(Distinct::All(input)) => {
+                    for column in input.schema().columns() {
+                        demand(input, &Expr::Column(column));
+                    }
+                }
+                LogicalPlan::Distinct(Distinct::On(distinct)) => {
+                    for key in &distinct.on_expr {
+                        demand(&distinct.input, key);
+                    }
+                }
+                LogicalPlan::Join(join) => {
+                    for (left, right) in &join.on {
+                        demand(&join.left, left);
+                        demand(&join.right, right);
+                    }
+                }
+                LogicalPlan::Window(window) => {
+                    for expr in &window.window_expr {
+                        let mut expr = expr;
+                        while let Expr::Alias(alias) = expr {
+                            expr = &alias.expr;
+                        }
+                        if let Expr::WindowFunction(function) = expr {
+                            for key in &function.params.partition_by {
+                                demand(&window.input, key);
                             }
                         }
                     }
                 }
-                LogicalPlan::Distinct(_)
-                | LogicalPlan::Join(_)
-                | LogicalPlan::Window(_)
-                | LogicalPlan::Repartition(_) => {
-                    all_projected = true;
+                LogicalPlan::Repartition(repartition) => {
+                    if let Partitioning::Hash(keys, _) | Partitioning::DistributeBy(keys) =
+                        &repartition.partitioning_scheme
+                    {
+                        for key in keys {
+                            demand(&repartition.input, key);
+                        }
+                    }
                 }
                 _ => {}
             }
             Ok(TreeNodeRecursion::Continue)
         });
-        if all_projected {
-            Self::AllProjected
-        } else if cols.is_empty() {
+        if names.is_empty() {
             Self::None
         } else {
-            Self::Columns(cols)
+            Self::Columns(names)
         }
     }
 }
 
-/// Returns `true` when `expr` contains a `DISTINCT` aggregate function.
-fn expr_has_distinct(expr: &Expr) -> bool {
+/// Arguments of every `DISTINCT` aggregate function inside `expr`.
+fn distinct_arguments(expr: &Expr) -> Vec<&Expr> {
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    let mut found = false;
+    let mut arguments = Vec::new();
     let _ = expr.apply(|node| {
-        if let Expr::AggregateFunction(agg) = node
-            && agg.params.distinct
+        if let Expr::AggregateFunction(aggregate) = node
+            && aggregate.params.distinct
         {
-            found = true;
-            return Ok(TreeNodeRecursion::Stop);
+            arguments.extend(&aggregate.params.args);
         }
         Ok(TreeNodeRecursion::Continue)
     });
-    found
+    arguments
+}
+
+/// Reports to `found` every table scan and scanned field that `column` of
+/// `plan`'s output is computed from.
+///
+/// Values an aggregate or window function computes have no scanned field whose
+/// distinct count describes them, so the trace ends there.
+fn trace_to_scan(
+    plan: &datafusion::logical_expr::LogicalPlan,
+    column: &datafusion::common::Column,
+    found: &mut dyn FnMut(&datafusion::logical_expr::TableScan, &str),
+) {
+    use datafusion::logical_expr::LogicalPlan;
+    use datafusion::logical_expr::utils::grouping_set_to_exprlist;
+
+    let Some(index) = plan.schema().maybe_index_of_column(column) else {
+        return;
+    };
+    let mut trace_expr = |input: &LogicalPlan, expr: Option<&Expr>| {
+        for column in expr.into_iter().flat_map(Expr::column_refs) {
+            trace_to_scan(input, column, found);
+        }
+    };
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            found(scan, scan.projected_schema.field(index).name());
+        }
+        LogicalPlan::Projection(projection) => {
+            trace_expr(&projection.input, projection.expr.get(index));
+        }
+        LogicalPlan::Aggregate(aggregate) => {
+            if let Ok(keys) = grouping_set_to_exprlist(&aggregate.group_expr) {
+                trace_expr(&aggregate.input, keys.get(index).copied());
+            }
+        }
+        // These rename their inputs' fields but keep their positions.
+        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Union(_) => {
+            for input in plan.inputs() {
+                let column =
+                    datafusion::common::Column::from(input.schema().qualified_field(index));
+                trace_to_scan(input, &column, found);
+            }
+        }
+        // Every other node passes its inputs' fields through by name.
+        _ => {
+            for input in plan.inputs() {
+                trace_to_scan(input, column, found);
+            }
+        }
+    }
 }
 
 /// Maximum number of distinct filter-set entries retained in each per-query
@@ -866,8 +942,12 @@ impl OracleTableProvider {
         let _ = self.hll_demand.set(demand);
     }
 
-    /// Returns `true` when [`Self::scan_size`] encountered any candidate file
-    /// whose footer or pruning metadata segment was not yet cached.
+    /// Returns `true` when sizing or statistics for this scan had to proceed
+    /// without evidence they asked for: an unread footer, or metadata that was
+    /// refused or could not be read.
+    ///
+    /// Evidence acquired during this request does not count, since the plan
+    /// built from it is the plan a warm request would build.
     pub(in crate::oracle) fn had_cold_sizing(&self) -> bool {
         self.cold_sizing.load(Ordering::Acquire)
     }
@@ -909,7 +989,7 @@ impl OracleTableProvider {
                 scope_dropped_bounds += 1;
             }
         }
-        let results = Self::size_candidates(state, &sizer, &candidates).await;
+        let results = self.size_candidates(state, &sizer, &candidates).await;
         let dropped_bounds = planned
             .pre_dropped_bounds
             .saturating_add(scope_dropped_bounds);
@@ -934,6 +1014,7 @@ impl OracleTableProvider {
     /// sizing inline and concurrent split-pruning sizing for files that require
     /// split-level evaluation.
     async fn size_candidates<'a>(
+        &self,
         state: &dyn Session,
         sizer: &crate::scan_sizing::ScanSizer<'_>,
         candidates: &[(
@@ -989,7 +1070,7 @@ impl OracleTableProvider {
         if let Some(filter) = vortex_filter.as_ref()
             && !async_candidates.is_empty()
         {
-            Self::finish_async_candidate_sizing(
+            self.finish_async_candidate_sizing(
                 state,
                 sizer,
                 filter,
@@ -1001,9 +1082,26 @@ impl OracleTableProvider {
         results
     }
 
+    /// Store and node caches for acquiring this tenant's optional file metadata,
+    /// or `None` on a node without the caches that would keep it.
+    fn field_metadata_access(&self) -> Option<super::super::vortex_scan::FieldMetadataAccess<'_>> {
+        let storage = self.objects.storage();
+        Some(super::super::vortex_scan::FieldMetadataAccess {
+            store: storage.objects(),
+            ranges: storage.data_cache()?,
+            file_cache: storage.immutable_file_cache()?,
+            tenant: self.context.data_tenant_id,
+        })
+    }
+
     /// Evaluates split-level pruning sizing for candidates whose cached summary
     /// requires async split inspection, writing each outcome into `results`.
+    ///
+    /// A file whose predicate evidence is not resident acquires it here, at
+    /// most `meta_fetch_concurrency` files at a time, so sizing completes on
+    /// the first request and the scan finds the same segments cached.
     async fn finish_async_candidate_sizing<'a>(
+        &self,
         state: &dyn Session,
         sizer: &crate::scan_sizing::ScanSizer<'_>,
         filter: &vortex::expr::Expression,
@@ -1014,11 +1112,19 @@ impl OracleTableProvider {
         )>,
         results: &mut [(&'a HotFileSource, crate::scan_sizing::VortexFileSizing)],
     ) {
+        let access = self.field_metadata_access();
+        let cold = |cached: &crate::storage::dictionary::cache::CachedOpenedVortexFile| {
+            access
+                .as_ref()
+                .map(|access| super::super::vortex_scan::cold_sizing_evidence(access, cached))
+        };
+        let cold = &cold;
         if let [(slot, file, cached)] = async_candidates.as_slice() {
             let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
             results[*slot].1 = sizer
                 .size_vortex_file_with_summary(
                     cached.file(),
+                    || cold(cached),
                     cached.sizing_summary(),
                     filter,
                     on_disk,
@@ -1034,6 +1140,7 @@ impl OracleTableProvider {
                     let sizing = sizer
                         .size_vortex_file_with_summary(
                             cached.file(),
+                            || cold(cached),
                             cached.sizing_summary(),
                             filter,
                             on_disk,
@@ -1291,7 +1398,16 @@ impl OracleTableProvider {
     }
 
     /// Evaluates verified persisted statistics and heavy-hitter `top_q16`
-    /// shares using this provider's logical-plan-derived HLL-10 demand.
+    /// shares using this provider's logical-plan-derived HLL-10 demand,
+    /// acquiring NDV registers for the demanded columns only.
+    ///
+    /// Registers that are refused or cannot be read leave the statistics
+    /// without them and mark this scan's sizing cold.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::External`] when a file's persisted statistics
+    /// are malformed or a demanded register payload is corrupt.
     pub(in crate::oracle) async fn resolve_exact_persisted_statistics(
         &self,
         files: &[HotFileSource],
@@ -1316,10 +1432,39 @@ impl OracleTableProvider {
                 crate::vortex::evidence::HllUnionDemand::AllProjected
             }
         };
-        match exact_persisted_statistics_and_top_q16(files, planned, required_schema, demand)
-            .await
-            .map_err(|err| DataFusionError::External(Box::new(err)))?
+        // Only a union across files reads registers; one file's distinct count
+        // is already in its footer metadata.
+        let acquiring: Vec<_> = match self.field_metadata_access() {
+            Some(access)
+                if files.len() > 1 && !matches!(owned_demand, OwnedHllUnionDemand::None) =>
+            {
+                planned
+                    .footers
+                    .iter()
+                    .flatten()
+                    .map(|cached| {
+                        super::super::vortex_scan::AcquiringVortexFile::new(&access, cached)
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let statistics = exact_persisted_statistics_and_top_q16(
+            files,
+            planned,
+            &acquiring,
+            required_schema,
+            demand,
+        )
+        .await
+        .map_err(|err| DataFusionError::External(Box::new(err)))?;
+        if acquiring
+            .iter()
+            .any(super::super::vortex_scan::AcquiringVortexFile::incomplete)
         {
+            self.cold_sizing.store(true, Ordering::Release);
+        }
+        match statistics {
             Some((stats, top_q16)) => Ok((Some(stats), top_q16)),
             None => Ok((None, Vec::new())),
         }
@@ -1374,9 +1519,17 @@ impl OracleTableProvider {
 /// when every surviving persisted file has a tenant-proved cached footer,
 /// unioning compatible per-field HLL-10 (`wyrd.ndv.v1`) register segments only
 /// for columns matched by `demand` on multi-file scans.
+///
+/// `acquiring` holds the same files in footer order when registers may be
+/// acquired, and is empty when only resident ones may be used.
+///
+/// # Errors
+///
+/// Returns the format error raised by a corrupt or unreadable register segment.
 async fn exact_persisted_statistics_and_top_q16(
     files: &[HotFileSource],
     planned: &PlannedFiles,
+    acquiring: &[super::super::vortex_scan::AcquiringVortexFile],
     required_schema: &SchemaRef,
     demand: crate::vortex::evidence::HllUnionDemand<'_>,
 ) -> Result<Option<(Statistics, Vec<(String, u16)>)>, bifrost_storage::vortex::VortexFormatError> {
@@ -1386,10 +1539,14 @@ async fn exact_persisted_statistics_and_top_q16(
     let validated: Vec<_> = planned
         .footers
         .iter()
-        .filter_map(|entry| {
-            entry
-                .as_ref()
-                .map(|cached| (cached.file(), cached.storage_schema().as_ref()))
+        .flatten()
+        .enumerate()
+        .map(|(idx, cached)| {
+            let file = acquiring.get(idx).map_or_else(
+                || cached.file(),
+                super::super::vortex_scan::AcquiringVortexFile::file,
+            );
+            (file, cached.storage_schema().as_ref())
         })
         .collect();
     crate::vortex::evidence::exact_vortex_statistics_and_top_q16_from_files_with_demand(
@@ -1883,6 +2040,102 @@ pub(in crate::oracle) mod p0_stats_propagation_tests {
         (files, planned)
     }
 
+    /// Demand follows each cardinality key to the table and field it is scanned
+    /// from, and names nothing a query merely projects, filters, or aggregates.
+    ///
+    /// Both tables hold `k`, `v`, and `w`, so a demand carried by bare column
+    /// name would leak from one table to the other.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a query demands anything but its own keys.
+    #[tokio::test]
+    async fn hll_demand_names_only_the_scanned_keys_of_each_table() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("w", DataType::Int64, false),
+        ]));
+        let ctx = datafusion::prelude::SessionContext::new();
+        for table in ["a", "b"] {
+            let empty = vec![vec![RecordBatch::new_empty(Arc::clone(&schema))]];
+            let table_provider =
+                datafusion::datasource::MemTable::try_new(Arc::clone(&schema), empty)
+                    .expect("mem table");
+            ctx.register_table(table, Arc::new(table_provider))
+                .expect("register");
+        }
+        // Query, then the keys it demands of `a` and of `b`.
+        let cases: [(&str, &[&str], &[&str]); 11] = [
+            ("SELECT k, v FROM a WHERE w > 1 ORDER BY v", &[], &[]),
+            ("SELECT k, MAX(v), SUM(w) FROM a GROUP BY k", &["k"], &[]),
+            ("SELECT COUNT(DISTINCT v), MAX(w) FROM a", &["v"], &[]),
+            ("SELECT DISTINCT v FROM a WHERE k > 1", &["v"], &[]),
+            (
+                "SELECT a.k, a.v, b.k, b.w FROM a JOIN b ON a.k = b.v",
+                &["k"],
+                &["v"],
+            ),
+            (
+                "SELECT x.v, y.w FROM a x JOIN a y ON x.k = y.v",
+                &["k", "v"],
+                &[],
+            ),
+            (
+                "SELECT v, w, ROW_NUMBER() OVER (PARTITION BY k ORDER BY w) FROM a",
+                &["k"],
+                &[],
+            ),
+            (
+                "SELECT d, COUNT(*) FROM (SELECT v AS d, k FROM a) GROUP BY d",
+                &["v"],
+                &[],
+            ),
+            (
+                "SELECT n, COUNT(*) FROM (SELECT k, SUM(v) AS n FROM a GROUP BY k) GROUP BY n",
+                &["k"],
+                &[],
+            ),
+            (
+                "SELECT u, MAX(p) FROM (SELECT k AS u, v AS p FROM a UNION ALL SELECT w, k FROM b) GROUP BY u",
+                &["k"],
+                &["w"],
+            ),
+            (
+                "SELECT v FROM a WHERE k IN (SELECT w FROM b WHERE v > 1)",
+                &["k"],
+                &["w"],
+            ),
+        ];
+        for (sql, of_a, of_b) in cases {
+            let plan = ctx
+                .sql(sql)
+                .await
+                .expect("plan")
+                .into_optimized_plan()
+                .expect("optimize");
+            for (table, expected) in [("a", of_a), ("b", of_b)] {
+                let demand = OwnedHllUnionDemand::from_logical_plan(&plan, |scan| {
+                    scan.table_name.table() == table
+                });
+                let mut names = match demand {
+                    OwnedHllUnionDemand::None => Vec::new(),
+                    OwnedHllUnionDemand::Columns(names) => names,
+                    OwnedHllUnionDemand::AllProjected => panic!("{sql}: demands everything"),
+                };
+                names.sort();
+                assert_eq!(names, expected, "{sql}: keys of {table}");
+            }
+        }
+    }
+
+    /// A failing register read surfaces from a grouped demand, while an
+    /// extrema demand never issues it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if extrema touch the failing source, or a grouped demand hides
+    /// its error.
     #[tokio::test]
     async fn exact_persisted_statistics_propagates_genuine_hll_read_error() {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
@@ -1905,12 +2158,13 @@ pub(in crate::oracle) mod p0_stats_propagation_tests {
             .await
             .expect("extrema plan");
         assert_eq!(
-            OwnedHllUnionDemand::from_logical_plan(&extrema_lp),
+            OwnedHllUnionDemand::from_logical_plan(&extrema_lp, |_| true),
             OwnedHllUnionDemand::None
         );
         let (extrema_stats, _) = exact_persisted_statistics_and_top_q16(
             &files,
             &planned,
+            &[],
             &schema,
             crate::vortex::evidence::HllUnionDemand::None,
         )
@@ -1942,12 +2196,13 @@ pub(in crate::oracle) mod p0_stats_propagation_tests {
             .await
             .expect("grouped plan");
         assert_eq!(
-            OwnedHllUnionDemand::from_logical_plan(&grouped_lp),
+            OwnedHllUnionDemand::from_logical_plan(&grouped_lp, |_| true),
             OwnedHllUnionDemand::Columns(vec!["k".to_owned()])
         );
         let err = exact_persisted_statistics_and_top_q16(
             &files,
             &planned,
+            &[],
             &schema,
             crate::vortex::evidence::HllUnionDemand::Columns(&["k"]),
         )

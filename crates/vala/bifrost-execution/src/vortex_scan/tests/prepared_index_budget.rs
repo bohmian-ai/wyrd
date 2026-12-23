@@ -166,7 +166,7 @@ fn build_wide_prepared_index(num_columns: u32, granules_per_col: usize) -> Prepa
                     dict_code_range: None,
                     exact: true,
                 },
-                granules,
+                granules: granules.into(),
             }
         })
         .collect();
@@ -262,8 +262,11 @@ struct PreparedIndexBudgetHarness {
     tenant_b: DataTenantId,
     /// Cache key for `tenant_a`'s prepared index.
     key_a: PreparedIndexKey,
-    /// Retained byte size of the wide prepared index fixture.
+    /// Retained byte size of the fixture's file facts, without granules.
     index_retained_bytes: usize,
+    /// `index_retained_bytes` plus every field's demanded granules: what one
+    /// deep copy of the fixture would allocate.
+    backing_bytes: usize,
 }
 
 impl PreparedIndexBudgetHarness {
@@ -297,11 +300,16 @@ impl PreparedIndexBudgetHarness {
             row_count: Some(record_count),
             event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
         };
-        let index_retained_bytes =
-            build_wide_prepared_index(Self::NUM_COLUMNS, Self::GRANULES_PER_COL).retained_bytes();
+        let index = build_wide_prepared_index(Self::NUM_COLUMNS, Self::GRANULES_PER_COL);
+        let index_retained_bytes = index.retained_bytes();
+        let backing_bytes = index
+            .columns
+            .iter()
+            .map(|col| std::mem::size_of_val::<[GranuleStats]>(&col.granules))
+            .fold(index_retained_bytes, usize::saturating_add);
         assert!(
-            index_retained_bytes > 1024 * 1024,
-            "fixture PreparedFileIndex must be realistic multi-granule scale (>1 MiB), got {index_retained_bytes}"
+            backing_bytes > 1024 * 1024,
+            "fixture PreparedFileIndex must be realistic multi-granule scale (>1 MiB), got {backing_bytes}"
         );
         let key_a = PreparedIndexKey {
             tenant_id: tenant_a,
@@ -318,6 +326,7 @@ impl PreparedIndexBudgetHarness {
             tenant_b,
             key_a,
             index_retained_bytes,
+            backing_bytes,
         }
     }
 
@@ -430,11 +439,11 @@ impl PreparedIndexBudgetHarness {
             "immutable_file_cache branch",
         );
         assert!(
-            branch2_allocs.allocated_bytes < self.index_retained_bytes / 4,
+            branch2_allocs.allocated_bytes < self.backing_bytes / 4,
             "immutable_file_cache branch must perform 0 PreparedFileIndex deep copies across {} scans: allocated={} vs single_index={}",
             Self::REPEATED_SCANS,
             branch2_allocs.allocated_bytes,
-            self.index_retained_bytes
+            self.backing_bytes
         );
 
         let tenant_b_plan = self.build_scan(self.tenant_b);
@@ -535,11 +544,11 @@ impl PreparedIndexBudgetHarness {
             "metadata_cache branch",
         );
         assert!(
-            branch1_allocs.allocated_bytes < self.index_retained_bytes / 4,
+            branch1_allocs.allocated_bytes < self.backing_bytes / 4,
             "metadata_cache branch must perform 0 PreparedFileIndex deep copies across {} scans: allocated={} vs single_index={}",
             Self::REPEATED_SCANS,
             branch1_allocs.allocated_bytes,
-            self.index_retained_bytes
+            self.backing_bytes
         );
 
         let tenant_b_plan = self.build_scan(self.tenant_b);

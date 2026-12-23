@@ -296,7 +296,14 @@ async fn open_primary_col_zoned_header(
         },
     };
 
-    let opened = Arc::new(opened);
+    // Only `leading_col_name`'s zones are read through this handle before
+    // payload, so acquire them alone rather than as part of a coalesced span.
+    let opened = Arc::new(crate::vortex_scan::acquire_session_metadata(
+        session,
+        object_store,
+        file,
+        opened,
+    ));
     let row_count = opened.row_count();
     if row_count == 0 {
         return Ok(Some(OpenedZonedColumnHeader {
@@ -1191,7 +1198,9 @@ impl ZonedMorselExpander<'_> {
     ///
     /// Morsels whose cached `prepared_index` explicitly marks the column's
     /// statistics as inexact are left as `None` and NOT re-opened from storage
-    /// so conservative inexactness is preserved without extra I/O.
+    /// so conservative inexactness is preserved without extra I/O. A column
+    /// whose granules could not be cached is unknown rather than inexact, so
+    /// its morsel is read live under the query's own reservation.
     fn extract_prepared_index_granules<'a>(
         &self,
         raw_morsels: &'a [TopKMorsel],
@@ -1206,12 +1215,13 @@ impl ZonedMorselExpander<'_> {
                 && let Some(ev) = m.file.extensions.get::<PartSortEvidence>()
                 && let Some(pidx) = ev.prepared_index.as_ref()
                 && let Some(col) = pidx.columns.iter().find(|c| c.col_id == fid)
+                && (col.granules.is_resident() || !col.file_stats.exact)
             {
                 if !col.granules.is_empty()
                     && col.file_stats.exact
                     && col.granules.iter().all(|g| g.exact)
                 {
-                    preloaded[idx] = Some(col.granules.as_slice());
+                    preloaded[idx] = Some(&col.granules);
                 }
                 continue;
             }
@@ -1999,4 +2009,52 @@ fn append_prunable_wave_morsels(
         }
     }
     owned_bytes
+}
+
+/// Acquires the granule statistics of the leading sort column, and of no other
+/// column, for every unsliced file in `raw_morsels` that carries prepared
+/// facts, at most `concurrency` files at a time.
+///
+/// A file whose statistics cannot be acquired keeps empty granules and
+/// declines the granule walk.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] when `cancel` fires.
+async fn acquire_leading_granules(
+    spec: &TopKScanSpec,
+    raw_morsels: &[TopKMorsel],
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    concurrency: usize,
+    cancel: &CancellationToken,
+) -> DataFusionResult<()> {
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+
+    let Some(leading_field_id) = spec.leading_field_id else {
+        return Ok(());
+    };
+    let mut demands = Vec::new();
+    for morsel in raw_morsels {
+        if morsel.file.range.is_none()
+            && morsel.file.extensions.get::<VortexAccessPlan>().is_none()
+            && let Some(evidence) = morsel.file.extensions.get::<PartSortEvidence>()
+            && let Some(index) = evidence.prepared_index.as_deref()
+            && let Some(field) = index
+                .columns
+                .iter()
+                .position(|col| col.col_id == leading_field_id)
+        {
+            demands.push(crate::vortex_scan::acquire_column_granules(
+                spec.phase1_source.vortex_session(),
+                object_store,
+                &morsel.file,
+                (index, field),
+                Some(cancel),
+            ));
+        }
+    }
+    futures_util::stream::iter(demands)
+        .buffer_unordered(concurrency.max(1))
+        .try_collect::<()>()
+        .await
 }

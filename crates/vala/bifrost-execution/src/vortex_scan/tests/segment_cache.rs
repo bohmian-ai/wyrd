@@ -1425,8 +1425,8 @@ fn total_logged_read_bytes(ranges: &[Range<u64>]) -> u64 {
 }
 
 /// Verifies that lightweight footer-only opens (`open_session_footer` and
-/// `open_session_vortex_file`) do NOT issue extra object-store reads for
-/// out-of-tail user metadata segments, whereas
+/// `open_session_vortex_file`) read the contiguous end of the file, in at most
+/// two reads, and no byte of a user metadata segment, whereas
 /// `open_session_vortex_file_with_metadata` fetches the metadata segment.
 ///
 /// # Panics
@@ -1440,9 +1440,8 @@ async fn footer_only_open_skips_out_of_tail_metadata_reads() {
     use vortex::buffer::{Buffer, ByteBuffer, ByteBufferMut};
     use vortex::file::WriteOptionsSessionExt as _;
 
-    // 256 KiB metadata payload lies strictly before Vortex's 64 KiB + 8 B initial tail read.
+    // Far larger than the footer, so an overread of it cannot go unnoticed.
     const META_LEN: usize = 256 * 1024;
-    const INITIAL_TAIL_WINDOW: u64 = 65_544;
 
     let session = oracle_vortex_session();
     let payload = ByteBuffer::copy_from(vec![0x5a_u8; META_LEN]);
@@ -1464,11 +1463,19 @@ async fn footer_only_open_skips_out_of_tail_metadata_reads() {
         .expect("outside metadata locator");
     let raw = Bytes::from(ByteBuffer::from(output).as_slice().to_vec());
     let file_size = u64::try_from(raw.len()).expect("fits u64");
-    assert!(
-        locator.offset < file_size.saturating_sub(INITIAL_TAIL_WINDOW),
-        "metadata segment at offset {} must lie outside tail window for size {file_size}",
-        locator.offset
-    );
+    let outside = locator.offset..locator.offset + u64::from(locator.length);
+    let assert_footer_alone = |reads: &[Range<u64>], open: &str| {
+        assert!(
+            (1..=2).contains(&reads.len()),
+            "{open} reads the tail and at most the rest of the footer: {reads:?}"
+        );
+        let mut end = file_size;
+        for read in reads {
+            assert_eq!(read.end, end, "{open} reads are contiguous: {reads:?}");
+            assert!(read.start >= outside.end, "{open} reads no metadata: {reads:?}");
+            end = read.start;
+        }
+    };
 
     let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let path = Path::from("tenant/out_of_tail_meta.vortex");
@@ -1481,24 +1488,16 @@ async fn footer_only_open_skips_out_of_tail_metadata_reads() {
         log: Arc::clone(&log),
     });
 
-    // 1. `open_session_footer`: single tail read, zero metadata fetches.
+    // 1. `open_session_footer`: the footer alone, zero metadata fetches.
     let footer = open_session_footer(&session, &store, &pf)
         .await
         .expect("footer-only open");
     assert_eq!(footer.row_count(), 3);
     let r1 = log.ranges(file_size);
     assert_eq!(log.head_count(), 0);
-    assert_eq!(
-        r1.len(),
-        1,
-        "open_session_footer must issue strictly 1 tail read, got: {r1:?}"
-    );
-    assert!(
-        total_logged_read_bytes(&r1) < u64::try_from(META_LEN).expect("u64"),
-        "open_session_footer must not read out-of-tail metadata segment"
-    );
+    assert_footer_alone(&r1, "open_session_footer");
 
-    // 2. `open_session_vortex_file`: single tail read, metadata not loaded.
+    // 2. `open_session_vortex_file`: the footer alone, metadata not loaded.
     let lightweight = open_session_vortex_file(&session, &store, &pf)
         .await
         .expect("lightweight open");
@@ -1506,15 +1505,7 @@ async fn footer_only_open_skips_out_of_tail_metadata_reads() {
     let r2_all = log.ranges(file_size);
     let r2 = &r2_all[r1.len()..];
     assert_eq!(log.head_count(), 0);
-    assert_eq!(
-        r2.len(),
-        1,
-        "open_session_vortex_file must issue strictly 1 tail read, got: {r2:?}"
-    );
-    assert!(
-        total_logged_read_bytes(r2) < u64::try_from(META_LEN).expect("u64"),
-        "open_session_vortex_file must not read out-of-tail metadata segment"
-    );
+    assert_footer_alone(r2, "open_session_vortex_file");
 
     // 3. `open_session_vortex_file_with_metadata`: explicitly fetches out-of-tail metadata.
     let with_meta = open_session_vortex_file_with_metadata(&session, &store, &pf)

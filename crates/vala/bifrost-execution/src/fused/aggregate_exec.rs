@@ -1532,6 +1532,14 @@ impl ZonedScalarSummarizer<'_> {
                 }
             },
         };
+        // The walks below read the zones of the aggregates' own columns, and
+        // only when file statistics did not already answer.
+        let opened = crate::vortex_scan::acquire_session_metadata(
+            &self.session,
+            self.object_store,
+            &file,
+            opened,
+        );
 
         let mut file_res = FusedReservation::new("FusedScalarAggregateExec[zoned_file]", self.pool);
         let initial_acc_bytes = self

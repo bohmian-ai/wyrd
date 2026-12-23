@@ -19,6 +19,43 @@ pub fn invalidate_opened_vortex_file_and_sync(path: &Path, tenant: DataTenantId)
     opened_vortex_file_cache().invalidate_and_sync(path, tenant);
 }
 
+/// Publishes the footer-level facts of the validated file `key` names, or
+/// returns the resident ones, without reading any segment.
+///
+/// Returns `None` when the cache refuses them.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` fires while another
+/// caller publishes them.
+async fn publish_file_facts(
+    file_cache: &ImmutableFileCache,
+    key: PreparedIndexKey,
+    footer: &vortex::file::Footer,
+    sealed_schema: Option<&arrow::datatypes::Schema>,
+    cancel: Option<&CancellationToken>,
+) -> DataFusionResult<Option<Arc<ChargedEntry<PreparedFileIndex>>>> {
+    let columns = footer
+        .dtype()
+        .as_struct_fields_opt()
+        .map_or(1, vortex::array::dtype::StructFields::nfields);
+    let estimated = std::mem::size_of::<PreparedFileIndex>()
+        .saturating_add(columns.saturating_mul(std::mem::size_of::<PreparedColumnStats>()));
+    match file_cache
+        .try_get_or_insert_prepared_index_async(key, estimated, cancel, || async {
+            Ok::<_, std::convert::Infallible>(build_prepared_file_facts(footer, sealed_schema))
+        })
+        .await
+    {
+        Ok(CacheAdmissionOutcome::Cached(entry)) => Ok(Some(entry)),
+        Ok(CacheAdmissionOutcome::Uncached(_) | CacheAdmissionOutcome::Refused) => Ok(None),
+        Err(CacheAdmissionError::Cancelled) => Err(DataFusionError::Execution(
+            "prepared index preparation cancelled".to_owned(),
+        )),
+        Err(CacheAdmissionError::Build(never)) => match never {},
+    }
+}
+
 /// Test-only counter recording how many physical scan metadata lookups hit
 /// [`OpenedVortexFileCache`] through [`OpenedFileMetadataCache`].
 #[cfg(test)]
@@ -108,8 +145,8 @@ fn estimate_opened_file_bytes(
 struct ChargedOpenedFileMetadata {
     /// Cached footer and seal metadata segments.
     cached_metadata: Arc<CachedVortexMetadata>,
-    /// Shared once-cell publishing the [`PreparedFileIndex`] to opener
-    /// consumers as soon as a live governed scan prepares it.
+    /// Shared once-cell publishing the file's [`PreparedFileIndex`] facts to
+    /// opener consumers.
     prepared_index: Arc<OnceLock<Arc<ChargedEntry<PreparedFileIndex>>>>,
     /// Shared memory ledger reservation kept alive until the last owner drops.
     _reservation: Option<Arc<MetadataReservation>>,
@@ -1087,16 +1124,13 @@ impl TenantVortexReaderFactory {
         }
     }
 
-    /// Ensures `path`'s [`PreparedFileIndex`] (populating real per-granule
-    /// zoned auxiliary statistics, `sum_i128`/`sum_overflow`, `null_count`,
-    /// `nan_count`, `dict_code_range`, and stable Iceberg field IDs) is
-    /// populated in [`ImmutableFileCache`] for `self.tenant` via async
-    /// single-flight admission, respecting the attempt cancellation token.
+    /// Returns `object`'s footer-level facts, publishing them for this tenant
+    /// under the attempt's cancellation token when they are not resident.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if the query attempt is cancelled
-    /// while awaiting index preparation.
+    /// while another caller publishes them.
     async fn ensure_prepared_index(
         &self,
         object: ObjectIdentity,
@@ -1106,46 +1140,17 @@ impl TenantVortexReaderFactory {
         let Some(file_cache) = self.immutable_file_cache.as_ref() else {
             return Ok(None);
         };
-        let key = PreparedIndexKey {
-            tenant_id: self.tenant,
-            object,
-        };
-        if let Some(hit) = file_cache.get_prepared_index(&key) {
-            return Ok(Some(hit));
-        }
-        let col_count = vortex_file
-            .footer()
-            .statistics()
-            .map_or(0, |stats| stats.aggregates().len());
-        let est_granules = usize::try_from(vortex_file.row_count().div_ceil(8_192)).unwrap_or(1);
-        let estimated =
-            std::mem::size_of::<PreparedFileIndex>().saturating_add(col_count.saturating_mul(
-                std::mem::size_of::<PreparedColumnStats>().saturating_add(
-                    est_granules.saturating_mul(std::mem::size_of::<GranuleStats>()),
-                ),
-            ));
-        let session = oracle_vortex_session();
-        let cancel = self.attempt.cancellation_token();
-        let outcome = match file_cache
-            .try_get_or_insert_prepared_index_async(key, estimated, Some(&cancel), || async {
-                Ok::<_, ()>(
-                    build_prepared_file_index_from_file(vortex_file, sealed_schema, &session).await,
-                )
-            })
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(CacheAdmissionError::Cancelled) => {
-                return Err(DataFusionError::Execution(
-                    "prepared index preparation cancelled".to_owned(),
-                ));
-            }
-            Err(CacheAdmissionError::Build(())) => return Ok(None),
-        };
-        match outcome {
-            CacheAdmissionOutcome::Cached(entry) => Ok(Some(entry)),
-            CacheAdmissionOutcome::Uncached(_) | CacheAdmissionOutcome::Refused => Ok(None),
-        }
+        publish_file_facts(
+            file_cache,
+            PreparedIndexKey {
+                tenant_id: self.tenant,
+                object,
+            },
+            vortex_file.footer(),
+            sealed_schema,
+            Some(&self.attempt.cancellation_token()),
+        )
+        .await
     }
 
     /// Inserts a newly validated [`VortexFile`] into the process-wide
@@ -1275,6 +1280,16 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         )))
     }
 
+    /// Reads the footer and seal alone at open, and optional metadata only when
+    /// the scan asks for it.
+    fn open_options(
+        &self,
+        _file: &PartitionedFile,
+        options: vortex::file::VortexOpenOptions,
+    ) -> vortex::file::VortexOpenOptions {
+        bound_optional_reads(options)
+    }
+
     /// The node's byte cache for `file`'s segments when the leaf reads
     /// warehouse objects; staged runs read every segment from disk.
     fn segment_cache(&self, file: &PartitionedFile) -> Option<Arc<dyn SegmentCache>> {
@@ -1310,6 +1325,9 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
     /// `(file.path(), self.tenant)`, its sealed storage schema is reused
     /// without re-parsing the seal.
     ///
+    /// Publishes only what the footer states. No zone map, Bloom filter or NDV
+    /// segment is read here: each is acquired by the consumer that demands it.
+    ///
     /// # Errors
     ///
     /// Returns [`BifrostError::QueryTenantInvariant`] in its catalog
@@ -1333,7 +1351,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             )
         {
             self.register_dict_slice_entries(cached.dict_slice_coords());
-            // Prepare via live governed `vortex_file` so uncached zoned stats publish cleanly.
+            // The facts were refused or not yet built when the file was cached.
             if cached.prepared_index().is_none()
                 && let Some(prepared) = self
                     .ensure_prepared_index(

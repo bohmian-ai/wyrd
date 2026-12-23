@@ -106,7 +106,7 @@ fn build_nullable_sorted_part_fixture(
         columns: vec![PreparedColumnStats {
             col_id: ORDERED_WALK_EVENT_TIME_FIELD_ID,
             file_stats,
-            granules,
+            granules: granules.into(),
         }],
     });
     let evidence = PartSortEvidence {
@@ -123,6 +123,10 @@ fn build_nullable_sorted_part_fixture(
 /// Verifies `evaluate_part_zone_walk` across all four SQL `ASC/DESC` x
 /// `NULLS FIRST/LAST` combinations and all four decline reasons, returning
 /// `(inexact_evidence, missing_metadata_evidence)` for full-scan parity checks.
+///
+/// # Panics
+///
+/// Panics if a combination is not walked or a decline reports another reason.
 fn assert_zone_walk_decision_matrix(
     ev0: &PartSortEvidence,
 ) -> (PartSortEvidence, PartSortEvidence) {
@@ -205,7 +209,9 @@ fn assert_zone_walk_decision_matrix(
         .expect("prepared index")
         .as_ref()
         .clone();
-    inexact_idx.columns[0].granules[3].exact = false;
+    let mut granules = inexact_idx.columns[0].granules.to_vec();
+    granules[3].exact = false;
+    inexact_idx.columns[0].granules = granules.into();
     let inexact_ev = PartSortEvidence {
         sort_columns: ev0.sort_columns.clone(),
         prepared_index: Some(SharedPreparedFileIndex::from_uncharged(inexact_idx)),

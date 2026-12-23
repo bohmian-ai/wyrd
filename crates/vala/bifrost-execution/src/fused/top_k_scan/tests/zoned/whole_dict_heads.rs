@@ -1290,6 +1290,12 @@ async fn assert_prepared_index_cached_handle_admission(
     let store = warehouse.storage().objects();
     let (metrics, cancel) = (ExecutionPlanMetricsSet::new(), CancellationToken::new());
     let rm = TopKRunMetrics::new(&metrics);
+    // The warming scan reads no zone maps; the first schedule acquires them.
+    drop(
+        build_top_k_schedule(&spec, store, pool, 1, &rm, &cancel)
+            .await
+            .expect("first schedule"),
+    );
     let cold_reads = log.ranges(size).len();
     assert!(
         cold_reads > 0,

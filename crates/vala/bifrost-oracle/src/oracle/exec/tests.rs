@@ -1556,3 +1556,5 @@ async fn collect_int64(mut stream: datafusion::execution::SendableRecordBatchStr
 include!("tests/projection_and_routing.rs");
 
 include!("tests/vortex_stats_and_cache.rs");
+
+include!("tests/cold_evidence.rs");

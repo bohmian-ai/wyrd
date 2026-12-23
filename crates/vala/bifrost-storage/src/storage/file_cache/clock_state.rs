@@ -12,7 +12,8 @@ use tokio::sync::Notify;
 
 use super::charged_entry::ChargedEntry;
 use super::entries::{
-    PreparedFileIndex, PreparedIndexKey, RetainedBytes, UnwrappedSegment, UnwrappedSegmentKey,
+    FieldMetadataKey, PreparedColumnGranules, PreparedColumnKey, PreparedFileIndex,
+    PreparedIndexKey, RetainedBytes, UnwrappedSegment, UnwrappedSegmentKey,
 };
 use super::flat_dict::{ColumnDict, ColumnDictKey, FlatDict, FlatDictKey, NullableFlatDict};
 use crate::resources::MetadataReservation;
@@ -52,7 +53,7 @@ impl<V> CacheOutcome<V> {
 }
 
 /// Outcome of a pre-allocation cache lookup or admission that returns
-/// [`Self::Refused`] **before** invoking `build` when cache admission is
+/// [`Self::Refused`] **before** invoking its own `build` when cache admission is
 /// denied.
 ///
 /// Consumers with an execution `MemoryPool` (such as Layer-1 segment unwrap
@@ -65,9 +66,10 @@ pub enum CacheAdmissionOutcome<V> {
     /// Built after pre-allocation admission, then refused during post-build
     /// size reconciliation; caller must account `V` against its execution pool.
     Uncached(V),
-    /// Unified cache budget or shared metadata pool refused pre-allocation
-    /// admission **before** `build` ran; caller must obtain execution admission
-    /// before running any allocation.
+    /// Unified cache budget or shared metadata pool refused admission
+    /// **before** this caller's `build` ran, or refused what a leader built
+    /// while this caller waited; caller must obtain execution admission before
+    /// running any allocation.
     Refused,
 }
 
@@ -198,7 +200,8 @@ pub enum CacheAdmissionError<E> {
 pub(super) enum CacheKind {
     /// Layer-1 post-Zstd-unwrap logically-encoded Vortex segment.
     UnwrappedSegment = 0,
-    /// Decoded per-file footer and `8,192`-row granule statistics index.
+    /// Per-file facts, one field's granule statistics, or an in-flight
+    /// metadata segment read.
     PreparedIndex = 1,
     /// Contiguous decoded string/binary dictionary slice, or the whole-column
     /// table of a column stored without one.
@@ -217,8 +220,13 @@ impl CacheKind {
 pub(super) enum UnifiedCacheKey {
     /// Layer-1 unwrapped segment key.
     UnwrappedSegment(UnwrappedSegmentKey),
-    /// Prepared file/granule stats index key.
+    /// Per-file facts key.
     PreparedIndex(PreparedIndexKey),
+    /// One field's granule statistics key.
+    PreparedColumn(PreparedColumnKey),
+    /// One metadata segment read, only ever in flight: the segment's bytes
+    /// belong to the range cache.
+    FieldMetadata(FieldMetadataKey),
     /// Contiguous flat dictionary key.
     FlatDict(FlatDictKey),
     /// Whole-column code table key.
@@ -230,7 +238,9 @@ impl UnifiedCacheKey {
     pub(super) const fn kind(self) -> CacheKind {
         match self {
             Self::UnwrappedSegment(_) => CacheKind::UnwrappedSegment,
-            Self::PreparedIndex(_) => CacheKind::PreparedIndex,
+            Self::PreparedIndex(_) | Self::PreparedColumn(_) | Self::FieldMetadata(_) => {
+                CacheKind::PreparedIndex
+            }
             Self::FlatDict(_) | Self::ColumnDict(_) => CacheKind::FlatDict,
         }
     }
@@ -241,8 +251,13 @@ impl UnifiedCacheKey {
 pub(super) enum UnifiedCacheValue {
     /// Layer-1 unwrapped segment entry.
     UnwrappedSegment(Arc<ChargedEntry<UnwrappedSegment>>),
-    /// Prepared file/granule stats index entry.
+    /// Per-file facts entry.
     PreparedIndex(Arc<ChargedEntry<PreparedFileIndex>>),
+    /// One field's granule statistics entry.
+    PreparedColumn(Arc<ChargedEntry<PreparedColumnGranules>>),
+    /// Bytes of one metadata segment, handed to the followers of its read and
+    /// never resident here.
+    FieldMetadata(vortex::buffer::ByteBuffer),
     /// Contiguous all-valid flat dictionary entry.
     FlatDict(Arc<ChargedEntry<FlatDict>>),
     /// Contiguous nullable flat dictionary entry with validity bitmask.
@@ -309,6 +324,26 @@ impl CacheEntryValue for PreparedFileIndex {
     }
 }
 
+impl CacheEntryValue for PreparedColumnGranules {
+    type Key = PreparedColumnKey;
+    const KIND: CacheKind = CacheKind::PreparedIndex;
+
+    fn into_unified_key(key: Self::Key) -> UnifiedCacheKey {
+        UnifiedCacheKey::PreparedColumn(key)
+    }
+
+    fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue {
+        UnifiedCacheValue::PreparedColumn(entry)
+    }
+
+    fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
+        match value {
+            UnifiedCacheValue::PreparedColumn(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
+
 impl CacheEntryValue for FlatDict {
     type Key = FlatDictKey;
     const KIND: CacheKind = CacheKind::FlatDict;
@@ -369,11 +404,20 @@ impl CacheEntryValue for ColumnDict {
     }
 }
 
+/// How a single-flight leader ended, as its followers see it.
+#[derive(Clone)]
+pub(super) enum FlightEnd {
+    /// The leader finished with a value every follower shares.
+    Shared(UnifiedCacheValue),
+    /// The leader built a value the cache then refused to keep, so building it
+    /// again would be refused again.
+    Refused,
+    /// The leader aborted, failed, or was refused before building.
+    Abandoned,
+}
+
 /// Shared synchronization slot for single-flight coalescing of one key.
-///
-/// Resolves to `Some(entry)` when the leader admits an entry into the cache, or
-/// `None` when the leader aborts, fails, or falls back uncached.
-pub(super) type InFlightSlot = SingleFlightGate<Option<UnifiedCacheValue>>;
+pub(super) type InFlightSlot = SingleFlightGate<FlightEnd>;
 
 /// RAII drop guard ensuring an in-flight key and its reserved `in_flight_bytes`
 /// are always removed from the unified cache and waiters are always woken, even
@@ -387,8 +431,8 @@ pub(super) struct InFlightGuard<'a> {
     pub(super) slot: Arc<InFlightSlot>,
     /// Pre-build byte reservation currently counted in `in_flight_bytes`.
     pub(super) reserved_in_flight_bytes: usize,
-    /// Whether `settle_cached` has already resolved this leader.
-    pub(super) settled: bool,
+    /// What followers learn when this guard drops.
+    pub(super) end: FlightEnd,
 }
 
 impl InFlightGuard<'_> {
@@ -409,10 +453,15 @@ impl InFlightGuard<'_> {
         }
     }
 
-    /// Marks the leader finished with a cached entry, clears `in_flight`, and
-    /// releases any remaining `reserved_in_flight_bytes`.
-    pub(super) fn settle_cached(mut self, entry: UnifiedCacheValue) {
-        self.settled = true;
+    /// Ends the flight, clearing `in_flight`, releasing any remaining
+    /// `reserved_in_flight_bytes`, and handing `end` to every follower.
+    pub(super) fn settle(mut self, end: FlightEnd) {
+        self.end = end;
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
         {
             let mut state = self
                 .state
@@ -429,31 +478,8 @@ impl InFlightGuard<'_> {
                 self.reserved_in_flight_bytes = 0;
             }
         }
-        self.slot.resolve(Some(entry));
-    }
-}
-
-impl Drop for InFlightGuard<'_> {
-    fn drop(&mut self) {
-        if !self.settled {
-            {
-                let mut state = self
-                    .state
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.in_flight.remove(&self.key);
-                if self.reserved_in_flight_bytes > 0 {
-                    let kind_idx = self.key.kind().index();
-                    state.in_flight_bytes = state
-                        .in_flight_bytes
-                        .saturating_sub(self.reserved_in_flight_bytes);
-                    state.kind_in_flight_bytes[kind_idx] = state.kind_in_flight_bytes[kind_idx]
-                        .saturating_sub(self.reserved_in_flight_bytes);
-                    self.reserved_in_flight_bytes = 0;
-                }
-            }
-            self.slot.resolve(None);
-        }
+        self.slot
+            .resolve(std::mem::replace(&mut self.end, FlightEnd::Abandoned));
     }
 }
 
@@ -859,10 +885,13 @@ impl TestFlightPause {
     }
 }
 
-/// What an async caller holds after a lookup: the entry, or its build.
+/// What an async caller holds after a lookup: the entry, its refusal, or its
+/// build.
 pub(super) enum AsyncFlight<'a, V> {
     /// The entry was resident or a leader admitted it while this caller waited.
     Hit(Arc<ChargedEntry<V>>),
+    /// The cache refused the entry a leader built while this caller waited.
+    Refused,
     /// This caller builds the entry; dropping the guard passes the build on.
     Lead(InFlightGuard<'a>),
 }

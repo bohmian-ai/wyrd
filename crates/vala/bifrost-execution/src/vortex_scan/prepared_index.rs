@@ -401,15 +401,15 @@ fn resolve_top_level_file_stats(
     acc.finish(row_count, is_float)
 }
 
-/// Builds file-level [`PreparedFileIndex`] entries in top-level physical field
-/// order using [`vortex::file::FileStatistics::get_by_path`] and optional
+/// Builds the footer-level facts of one file in top-level physical field order,
+/// reading no segment, using [`vortex::file::FileStatistics::get_by_path`] and optional
 /// Iceberg `PARQUET:field_id` metadata from `sealed_schema` for stable
 /// `col_id` mapping.
 ///
 /// Preserves unknown slots for top-level fields omitted from Vortex's nested
 /// post-order statistics layout so sibling nested sub-field statistics can
 /// never alias a subsequent top-level column.
-fn build_prepared_file_index_with_schema(
+fn build_prepared_file_facts(
     footer: &vortex::file::Footer,
     sealed_schema: Option<&arrow::datatypes::Schema>,
 ) -> PreparedFileIndex {
@@ -425,7 +425,7 @@ fn build_prepared_file_index_with_schema(
             columns.push(PreparedColumnStats {
                 col_id: resolve_prepared_col_id(sealed_schema, idx),
                 file_stats: stats,
-                granules: Vec::new(),
+                granules: DemandedGranules::default(),
             });
         }
     } else {
@@ -434,58 +434,107 @@ fn build_prepared_file_index_with_schema(
         columns.push(PreparedColumnStats {
             col_id: resolve_prepared_col_id(sealed_schema, 0),
             file_stats: stats,
-            granules: Vec::new(),
+            granules: DemandedGranules::default(),
         });
     }
+    // Files share one zone length across fields; the last zoned field names it.
+    let granule_rows = (0..columns.len())
+        .rev()
+        .filter_map(|field| field_zones(column_layout(footer, field)?))
+        .find_map(|zones| {
+            let zone_len = zones.as_opt::<ZonedLayoutTag>()?.zone_len();
+            u32::try_from(zone_len).ok().filter(|&rows| rows > 0)
+        })
+        .unwrap_or(8_192);
     PreparedFileIndex {
         row_count,
-        granule_rows: 8_192,
+        granule_rows,
         columns,
     }
 }
 
+/// Returns the layout of `footer`'s top-level `field`.
+///
+/// A `Struct` root keeps its validity in slot 0, so fields start at slot 1.
+fn column_layout(
+    footer: &vortex::file::Footer,
+    field: usize,
+) -> Option<vortex::layout::LayoutRef> {
+    let root = footer.layout();
+    if root.is::<StructLayoutTag>() {
+        root.slot(field.checked_add(1)?).ok().flatten()
+    } else {
+        (0..root.nslots())
+            .filter_map(|slot| root.slot(slot).ok().flatten())
+            .nth(field)
+    }
+}
+
+/// Finds the zone map over a column's values, unwrapping any stack of
+/// transparent single-data-child wrappers (`WyrdNdv`, `WyrdBloom`,
+/// `WyrdAutoBloom`). Zones over dictionary codes are not the column's own.
+fn field_zones(column: vortex::layout::LayoutRef) -> Option<vortex::layout::LayoutRef> {
+    let mut cur = column;
+    loop {
+        if cur.is::<ZonedLayoutTag>() {
+            return Some(cur);
+        }
+        let child = (0..cur.nslots())
+            .filter_map(|slot| cur.slot(slot).ok().flatten())
+            .find(|child| child.row_count() == cur.row_count())?;
+        if child.is::<DictLayoutTag>()
+            || child.is::<vortex::layout::layouts::dict::IndexedDict>()
+        {
+            return None;
+        }
+        cur = child;
+    }
+}
+
 /// Reads the per-granule stats `StructArray` from a `Zoned` layout's auxiliary
-/// child layout (slot 1).
+/// child layout (slot 1), or `None` when the layout records no zones.
+///
+/// # Errors
+///
+/// Returns the Vortex error raised reading or decoding the stats segments, so
+/// a failed read is never mistaken for absent statistics.
 async fn read_zoned_stats_struct(
     file: &VortexFile,
     zoned_layout: &vortex::layout::LayoutRef,
     session: &VortexSession,
-) -> Option<(usize, vortex::array::arrays::StructArray)> {
+) -> VortexResult<Option<(usize, vortex::array::arrays::StructArray)>> {
     use vortex::array::VortexSessionExecute as _;
     use vortex::layout::LayoutReaderContext;
-    use vortex::layout::layouts::zoned::Zoned;
     use vortex::mask::Mask;
 
-    let zoned = zoned_layout.as_opt::<Zoned>()?;
+    let Some(zoned) = zoned_layout.as_opt::<ZonedLayoutTag>() else {
+        return Ok(None);
+    };
     let zone_len = zoned.zone_len();
     let nzones = zoned.nzones();
     if zone_len == 0 || nzones == 0 {
-        return None;
+        return Ok(None);
     }
-    let stats_layout = zoned_layout.slot(1).ok().flatten()?;
-    let reader = stats_layout
-        .new_reader(
-            Arc::from("prepared_zones"),
-            file.segment_source(),
-            session,
-            &LayoutReaderContext::default(),
-        )
-        .ok()?;
-    let expr = vortex::expr::root().bind(stats_layout.dtype()).ok()?;
+    let Some(stats_layout) = zoned_layout.slot(1)? else {
+        return Ok(None);
+    };
+    let reader = stats_layout.new_reader(
+        Arc::from("prepared_zones"),
+        file.segment_source(),
+        session,
+        &LayoutReaderContext::default(),
+    )?;
+    let expr = vortex::expr::root().bind(stats_layout.dtype())?;
     let arr = reader
         .projection_evaluation(
             &(0..nzones as u64),
             &expr,
             vortex::array::MaskFuture::ready(Mask::new_true(nzones)),
-        )
-        .ok()?
-        .await
-        .ok()?;
+        )?
+        .await?;
     let mut exec = session.create_execution_ctx();
-    let struct_arr = arr
-        .execute::<vortex::array::arrays::StructArray>(&mut exec)
-        .ok()?;
-    Some((zone_len, struct_arr))
+    let stats = arr.execute::<vortex::array::arrays::StructArray>(&mut exec)?;
+    Ok(Some((zone_len, stats)))
 }
 
 /// Row range and codes layout for one `Dict` slice within a column layout.
@@ -582,43 +631,6 @@ impl GranuleDictRangeState {
     }
 }
 
-/// Computes the `(min_code, max_code)` bounds across `[local_start..local_end)`
-/// of a canonical primitive codes array, skipping nulls in `mask`.
-fn primitive_code_min_max(
-    prim: &vortex::array::arrays::PrimitiveArray,
-    mask: &vortex::mask::Mask,
-    all_valid: bool,
-    local_start: usize,
-    local_end: usize,
-) -> Option<(u32, u32)> {
-    use vortex::array::dtype::PType;
-
-    let mut min_c = u32::MAX;
-    let mut max_c = u32::MIN;
-    let mut any = false;
-    for i in local_start..local_end.min(prim.len()) {
-        if !all_valid && !mask.value(i) {
-            continue;
-        }
-        let code_opt = match prim.ptype() {
-            PType::U32 => prim.as_slice::<u32>().get(i).copied(),
-            PType::U16 => prim.as_slice::<u16>().get(i).map(|&v| u32::from(v)),
-            PType::U8 => prim.as_slice::<u8>().get(i).map(|&v| u32::from(v)),
-            PType::U64 => prim
-                .as_slice::<u64>()
-                .get(i)
-                .and_then(|&v| u32::try_from(v).ok()),
-            _ => None,
-        };
-        if let Some(code) = code_opt {
-            min_c = min_c.min(code);
-            max_c = max_c.max(code);
-            any = true;
-        }
-    }
-    any.then_some((min_c, max_c))
-}
-
 /// Maps dictionary slice code ranges onto parent row granules while enforcing
 /// strict single-slice granule alignment.
 struct DictCodeRangeMapper {
@@ -677,29 +689,27 @@ impl DictCodeRangeMapper {
         any_full_granule
     }
 
-    /// Applies zoned min/max code statistics for `slice`, returning `true` when
-    /// `slice.codes_layout` was a `Zoned` layout with usable min/max columns.
+    /// Applies the min/max code statistics persisted with `slice`, leaving its
+    /// granules without a range when its codes carry none: the codes themselves
+    /// are row payload and are never read for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the Vortex error raised reading the codes' zone map.
     async fn apply_zoned_codes(
         &mut self,
         file: &VortexFile,
         slice: &DictSliceSpan,
         session: &VortexSession,
         exec: &mut vortex::array::ExecutionCtx,
-    ) -> bool {
+    ) -> VortexResult<()> {
         use vortex::array::arrays::struct_::StructArrayExt as _;
-        use vortex::layout::layouts::zoned::Zoned;
 
-        if !slice.codes_layout.is::<Zoned>() {
-            return false;
-        }
         let Some((code_zone_len, stats)) =
-            read_zoned_stats_struct(file, &slice.codes_layout, session).await
+            read_zoned_stats_struct(file, &slice.codes_layout, session).await?
         else {
-            return false;
+            return Ok(());
         };
-        if code_zone_len == 0 {
-            return false;
-        }
         let fields = stats.names();
         let min_col = fields
             .iter()
@@ -708,7 +718,7 @@ impl DictCodeRangeMapper {
             .iter()
             .position(|n| n.as_ref() == "max" || n.as_ref().starts_with("vortex.max"));
         let (Some(min_idx), Some(max_idx)) = (min_col, max_col) else {
-            return false;
+            return Ok(());
         };
         let min_vals = extract_u32_column(stats.unmasked_field(min_idx), exec);
         let max_vals = extract_u32_column(stats.unmasked_field(max_idx), exec);
@@ -740,87 +750,7 @@ impl DictCodeRangeMapper {
                 }
             }
         }
-        true
-    }
-
-    /// Evaluates a small (`<= zone_len`) un-zoned `Flat` dictionary codes slice
-    /// directly for completely covered parent granules, leaving large un-zoned
-    /// slices marked [`GranuleDictRangeState::Unavailable`].
-    async fn apply_flat_codes(
-        &mut self,
-        file: &VortexFile,
-        slice: &DictSliceSpan,
-        session: &VortexSession,
-        exec: &mut vortex::array::ExecutionCtx,
-    ) {
-        use vortex::array::arrays::PrimitiveArray;
-        use vortex::layout::LayoutReaderContext;
-        use vortex::mask::Mask;
-
-        let codes_len = usize::try_from(slice.codes_layout.row_count()).unwrap_or(0);
-        if codes_len == 0 {
-            return;
-        }
-        let (first_g, last_g) = self.granule_span(slice.row_start, slice.row_end);
-        if codes_len > self.zone_len {
-            for state in self
-                .states
-                .iter_mut()
-                .take(last_g.saturating_add(1))
-                .skip(first_g)
-            {
-                *state = GranuleDictRangeState::Unavailable;
-            }
-            return;
-        }
-        let Ok(reader) = slice.codes_layout.new_reader(
-            Arc::from("prepared_dict_codes"),
-            file.segment_source(),
-            session,
-            &LayoutReaderContext::default(),
-        ) else {
-            return;
-        };
-        let Ok(expr) = vortex::expr::root().bind(slice.codes_layout.dtype()) else {
-            return;
-        };
-        let Ok(eval_fut) = reader.projection_evaluation(
-            &(0..codes_len as u64),
-            &expr,
-            vortex::array::MaskFuture::ready(Mask::new_true(codes_len)),
-        ) else {
-            return;
-        };
-        let Ok(codes_arr) = eval_fut.await else {
-            return;
-        };
-        let Ok(prim) = codes_arr.execute::<PrimitiveArray>(exec) else {
-            return;
-        };
-        let Ok(mask) = prim
-            .validity()
-            .and_then(|v| v.execute_mask(prim.len(), exec))
-        else {
-            return;
-        };
-        let all_valid = matches!(mask, Mask::AllTrue(_));
-        for g in first_g..=last_g.min(self.states.len().saturating_sub(1)) {
-            if matches!(self.states[g], GranuleDictRangeState::Unavailable) {
-                continue;
-            }
-            let (g_start, g_end) = self.granule_bounds(g);
-            if slice.row_start > g_start || slice.row_end < g_end {
-                self.states[g] = GranuleDictRangeState::Unavailable;
-                continue;
-            }
-            let local_start = usize::try_from(g_start - slice.row_start).unwrap_or(0);
-            let local_end = usize::try_from(g_end - slice.row_start).unwrap_or(prim.len());
-            if let Some((min_c, max_c)) =
-                primitive_code_min_max(&prim, &mask, all_valid, local_start, local_end)
-            {
-                self.states[g].record_exact(min_c, max_c);
-            }
-        }
+        Ok(())
     }
 
     /// Consumes the mapper and produces per-granule `Option<(min_code, max_code)>`.
@@ -839,22 +769,26 @@ impl DictCodeRangeMapper {
 /// row granules by walking `col_layout` with exact parent-row coordinates so
 /// flat/fallback slices leave `None` and later dictionary slices attach strictly
 /// to the parent granules they cover.
+///
+/// # Errors
+///
+/// Returns the Vortex error raised reading a slice's code zone map.
 async fn map_dict_code_ranges_by_parent_rows(
     file: &VortexFile,
     col_layout: &vortex::layout::LayoutRef,
     zone_len: usize,
     nzones: usize,
     session: &VortexSession,
-) -> Vec<Option<(u32, u32)>> {
+) -> VortexResult<Vec<Option<(u32, u32)>>> {
     use vortex::array::VortexSessionExecute as _;
 
     if zone_len == 0 || nzones == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut slices = Vec::new();
     collect_dict_slices(col_layout, 0, &mut slices);
     if slices.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut mapper = DictCodeRangeMapper::new(nzones, zone_len, col_layout.row_count());
     let mut exec = session.create_execution_ctx();
@@ -865,22 +799,12 @@ async fn map_dict_code_ranges_by_parent_rows(
         if !mapper.mark_partial_overlaps(slice) {
             continue;
         }
-        if mapper
-            .apply_zoned_codes(file, slice, session, &mut exec)
-            .await
-        {
-            continue;
-        }
         mapper
-            .apply_flat_codes(file, slice, session, &mut exec)
-            .await;
+            .apply_zoned_codes(file, slice, session, &mut exec)
+            .await?;
     }
-    mapper.into_ranges()
+    Ok(mapper.into_ranges())
 }
-
-/// Bounded concurrency for fetching per-column zoned statistics during
-/// [`build_prepared_file_index_from_file`].
-const PREPARED_INDEX_COLUMN_CONCURRENCY: usize = 8;
 
 /// Decoded per-zone integer sum state extracted once per stats column.
 #[derive(Clone, Copy)]
@@ -1474,19 +1398,48 @@ impl ExtractedZonedStats {
     }
 }
 
-/// Fetches zoned auxiliary statistics and dictionary code ranges for one
-/// column layout, returning `(granule_rows, granules)`.
+/// Builds the granule statistics of `file`'s top-level `field` from its zone
+/// maps: bounds, null, NaN and sum statistics per parent-row granule, and the
+/// code range of granules one dictionary covers.
+///
+/// Reads the zone maps of this field only, never another field, a Bloom filter,
+/// NDV registers, or dictionary codes. A field without a zone map yields one
+/// inexact granule over the whole file.
+///
+/// # Errors
+///
+/// Returns the Vortex error raised reading a zone map; the caller must publish
+/// nothing for the field.
 async fn build_column_granules(
     file: &VortexFile,
-    col_layout: Option<vortex::layout::LayoutRef>,
-    row_count: u64,
+    field: usize,
     session: &VortexSession,
-) -> (Option<u32>, Vec<GranuleStats>) {
+) -> VortexResult<PreparedColumnGranules> {
     use vortex::array::VortexSessionExecute as _;
-    use vortex::layout::layouts::zoned::Zoned;
 
-    let Some(col_layout) = col_layout else {
-        return (None, fallback_unstats_granules(row_count, None));
+    let row_count = file.row_count();
+    let Some(col_layout) = column_layout(file.footer(), field) else {
+        return Ok(PreparedColumnGranules(fallback_unstats_granules(
+            row_count, None,
+        )));
+    };
+    let Some(zoned_layout) = field_zones(col_layout.clone()) else {
+        let whole_file = usize::try_from(row_count).unwrap_or(8_192);
+        let dict_range =
+            map_dict_code_ranges_by_parent_rows(file, &col_layout, whole_file, 1, session)
+                .await?
+                .first()
+                .copied()
+                .flatten();
+        return Ok(PreparedColumnGranules(fallback_unstats_granules(
+            row_count, dict_range,
+        )));
+    };
+    let Some((zone_len, stats)) = read_zoned_stats_struct(file, &zoned_layout, session).await?
+    else {
+        return Ok(PreparedColumnGranules(fallback_unstats_granules(
+            row_count, None,
+        )));
     };
     let is_float_col = matches!(
         col_layout.dtype(),
@@ -1497,120 +1450,17 @@ async fn build_column_granules(
             _
         )
     );
-    // Locate the top-level `Zoned` layout for this column, unwrapping any
-    // stack of transparent single-data-child wrappers (`WyrdNdv`,
-    // `WyrdBloom`, `WyrdAutoBloom`).
-    let mut cur = col_layout.clone();
-    let zoned_layout = loop {
-        if cur.is::<Zoned>() {
-            break Some(cur);
-        }
-        let next = (0..cur.nslots())
-            .filter_map(|s| cur.slot(s).ok().flatten())
-            .find(|c| c.row_count() == cur.row_count());
-        let Some(child) = next else {
-            break None;
-        };
-        if child.is::<vortex::layout::layouts::dict::Dict>()
-            || child.is::<vortex::layout::layouts::dict::IndexedDict>()
-        {
-            break None;
-        }
-        cur = child;
-    };
-    let Some(zoned_layout) = zoned_layout else {
-        let dict_range = if row_count > 0 {
-            let dict_ranges = map_dict_code_ranges_by_parent_rows(
-                file,
-                &col_layout,
-                usize::try_from(row_count).unwrap_or(8_192),
-                1,
-                session,
-            )
-            .await;
-            dict_ranges.first().copied().flatten()
-        } else {
-            None
-        };
-        return (None, fallback_unstats_granules(row_count, dict_range));
-    };
-    let Some((zone_len, stats)) = read_zoned_stats_struct(file, &zoned_layout, session).await
-    else {
-        return (None, fallback_unstats_granules(row_count, None));
-    };
-    let granule_rows = Some(u32::try_from(zone_len).unwrap_or(8_192));
     let nzones = stats.len();
     let dict_ranges =
-        map_dict_code_ranges_by_parent_rows(file, &zoned_layout, zone_len, nzones, session).await;
+        map_dict_code_ranges_by_parent_rows(file, &zoned_layout, zone_len, nzones, session)
+            .await?;
     let mut exec = session.create_execution_ctx();
     let extracted = ExtractedZonedStats::from_struct(&stats, &mut exec);
-    let granules = extracted.into_granules(nzones, zone_len, row_count, is_float_col, &dict_ranges);
-    (granule_rows, granules)
-}
-
-/// Builds a [`PreparedFileIndex`] from an opened [`VortexFile`], populating
-/// both footer totals and real per-granule (`8,192`-parent-row) auxiliary
-/// statistics (including partial final granules, `null_count`, `nan_count`,
-/// `sum_i128`/`sum_overflow`, parent-row-mapped `dict_code_range`, unknown/inexact
-/// markers, and stable Iceberg field IDs).
-///
-/// Fetches per-column zoned statistics with bounded concurrency
-/// ([`PREPARED_INDEX_COLUMN_CONCURRENCY`]) and canonicalizes each stats column
-/// once per column to avoid per-zone scalar dispatch overhead.
-pub(crate) async fn build_prepared_file_index_from_file(
-    file: &VortexFile,
-    sealed_schema: Option<&arrow::datatypes::Schema>,
-    session: &VortexSession,
-) -> PreparedFileIndex {
-    let mut index = build_prepared_file_index_with_schema(file.footer(), sealed_schema);
-    let row_count = file.row_count();
-    let root_layout = file.footer().layout();
-    let col_count = index.columns.len();
-
-    if col_count == 0 {
-        return index;
-    }
-    let root_col_layout = |col_idx: usize| -> Option<vortex::layout::LayoutRef> {
-        if root_layout.is::<vortex::layout::layouts::struct_::Struct>() {
-            root_layout.slot(col_idx + 1).ok().flatten()
-        } else {
-            (0..root_layout.nslots())
-                .filter_map(|s| root_layout.slot(s).ok().flatten())
-                .nth(col_idx)
-        }
-    };
-    if col_count == 1 {
-        let col_layout = root_col_layout(0);
-        let (granule_rows, granules) =
-            build_column_granules(file, col_layout, row_count, session).await;
-        if let Some(gr) = granule_rows {
-            index.granule_rows = gr;
-        }
-        index.columns[0].granules = granules;
-        return index;
-    }
-
-    let mut col_results: Vec<(usize, Option<u32>, Vec<GranuleStats>)> =
-        futures_util::stream::iter(0..col_count)
-            .map(|col_idx| {
-                let col_layout = root_col_layout(col_idx);
-                async move {
-                    let (granule_rows, granules) =
-                        build_column_granules(file, col_layout, row_count, session).await;
-                    (col_idx, granule_rows, granules)
-                }
-            })
-            .buffer_unordered(PREPARED_INDEX_COLUMN_CONCURRENCY)
-            .collect()
-            .await;
-
-    col_results.sort_unstable_by_key(|(col_idx, _, _)| *col_idx);
-    for (col_idx, granule_rows, granules) in col_results {
-        if let Some(gr) = granule_rows {
-            index.granule_rows = gr;
-        }
-        index.columns[col_idx].granules = granules;
-    }
-
-    index
+    Ok(PreparedColumnGranules(extracted.into_granules(
+        nzones,
+        zone_len,
+        row_count,
+        is_float_col,
+        &dict_ranges,
+    )))
 }

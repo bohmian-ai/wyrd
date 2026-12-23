@@ -278,10 +278,19 @@ mod pg_tests {
     ///
     /// Panics when the query fails or ends without a terminal.
     async fn select_id_values(bifrost: &Bifrost, fqn: &str) -> Vec<IdValueRow> {
+        select_rows(bifrost, format!("SELECT id, value FROM {fqn} ORDER BY id")).await
+    }
+
+    /// Collects one statement projecting `id, value` through the SDK.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the query fails or ends without a successful terminal.
+    async fn select_rows(bifrost: &Bifrost, sql: String) -> Vec<IdValueRow> {
         let mut stream = bifrost
             .query(&BifrostQueryRequest {
                 params: Vec::new(),
-                sql: format!("SELECT id, value FROM {fqn} ORDER BY id"),
+                sql,
                 deadline_ms: None,
             })
             .await
@@ -295,6 +304,172 @@ mod pg_tests {
             QueryTerminalOutcome::Success
         );
         id_value_rows(&batches)
+    }
+
+    /// Commits `rows` as one bulk load, without involving the Scribe.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the batch cannot be built or the load does not commit.
+    async fn bulk_load_rows(bifrost: &Bifrost, fqn: &str, rows: &[IdValueRow]) {
+        let schema = id_value_schema();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::Int64Array::from_iter_values(
+                    rows.iter().map(|row| row.id),
+                )),
+                Arc::new(arrow::array::StringArray::from_iter_values(
+                    rows.iter().map(|row| row.value.as_str()),
+                )),
+            ],
+        )
+        .expect("bulk batch");
+        bifrost
+            .bulk_load(
+                &wyrd_spec::vala::api::BifrostTableName::new(fqn.to_owned()),
+                &schema,
+                futures_util::stream::iter([Ok::<_, std::io::Error>(batch)]),
+                wyrd_client::bifrost::BulkLoadOptions::default(),
+            )
+            .await
+            .expect("bulk load commits");
+    }
+
+    /// Returns every `sqlx::query` statement logged in `log` that is not an
+    /// explicit request-authentication lookup, so no catalog, pointer, or
+    /// metadata SQL statement can escape detection on warm repeated queries.
+    fn non_auth_sql_statements(log: &str) -> Vec<&str> {
+        log.lines()
+            .filter(|line| line.contains("sqlx::query"))
+            .filter(|line| {
+                !line.contains("auth_tokens")
+                    && !line.contains("api_keys")
+                    && !line.contains("service_accounts")
+                    && !line.contains("tenant_memberships")
+            })
+            .collect()
+    }
+
+    /// Runs `sql` as one request, returning its rows, the physical templates it
+    /// restored, and every non-auth SQL statement the process issued meanwhile.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the query fails or ends without a successful terminal.
+    async fn observed_select(
+        bifrost: &Bifrost,
+        logs: &wyrd_testing::logs::LogCapture,
+        sql: &str,
+    ) -> (Vec<IdValueRow>, u64, Vec<String>) {
+        bifrost_oracle::oracle::reset_physical_template_restores_for_test();
+        let before = logs.text().len();
+        let rows = select_rows(bifrost, sql.to_owned()).await;
+        let statements = non_auth_sql_statements(&logs.text()[before..])
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        (
+            rows,
+            bifrost_oracle::oracle::reset_physical_template_restores_for_test(),
+            statements,
+        )
+    }
+
+    /// The first filtered query on a cold server leaves a reusable plan behind,
+    /// and so does the first one after each publication.
+    ///
+    /// The table spans several statistics zones, so sizing the filter reads the
+    /// predicate column's persisted statistics. The first request finds them
+    /// absent and acquires them; the second restores the physical template that
+    /// request published and issues no catalog statement at all. A second bulk
+    /// load moves the cut with persisted files alone, so the next request
+    /// replans, returns the new rows, and publishes a template the one after it
+    /// restores. A Scribe publication then invalidates that template too.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a repeated request replans or issues a catalog statement, or
+    /// when the first request after a publication restores the superseded
+    /// template or omits the published rows.
+    #[tokio::test]
+    async fn first_cold_filtered_query_publishes_its_template_until_the_next_publication() {
+        /// Rows loaded: more than two statistics zones of 8,192 rows.
+        const LOADED: i64 = 20_000;
+
+        let logs = wyrd_testing::logs::LogCapture::install_global()
+            .expect("this test owns its process's subscriber");
+        let srv = WyrdTestServer::start_bound()
+            .await
+            .expect("test server start");
+        let client = service_client(&srv, "sdk-cold-template", &["admin"]).await;
+        let fqn = owned_fqn("cold_template");
+        let bifrost = Bifrost::connect_with(
+            &client,
+            BifrostOptions {
+                table: Some(TableConfig::from_arrow(&fqn, id_value_schema()).expect("table")),
+                ..BifrostOptions::default()
+            },
+        )
+        .await
+        .expect("the writer connects");
+        bifrost.register().await.expect("register the table");
+        let rows = |ids: std::ops::Range<i64>| {
+            ids.map(|id| IdValueRow::new(id, &format!("value-{id}")))
+                .collect::<Vec<_>>()
+        };
+        let sql = format!(
+            "SELECT id, value FROM {fqn} WHERE id >= {} ORDER BY id",
+            LOADED - 2
+        );
+
+        let loads = [0..LOADED, LOADED..2 * LOADED];
+        for (load, ids) in loads.into_iter().enumerate() {
+            let expected = rows(LOADED - 2..ids.end);
+            bulk_load_rows(&bifrost, &fqn, &rows(ids)).await;
+
+            let (first, restored, statements) = observed_select(&bifrost, &logs, &sql).await;
+            assert_eq!(first, expected, "load {load}: the loaded rows are returned");
+            assert_eq!(restored, 0, "load {load}: no template describes this cut");
+            assert!(
+                !statements.is_empty(),
+                "load {load}: reading a new cut is observed as catalog statements"
+            );
+
+            let (repeated, restored, statements) = observed_select(&bifrost, &logs, &sql).await;
+            assert_eq!(
+                repeated, expected,
+                "load {load}: the repeat returns the same rows"
+            );
+            assert_eq!(
+                restored, 1,
+                "load {load}: the repeat restores the first's template"
+            );
+            assert_eq!(
+                statements,
+                Vec::<String>::new(),
+                "load {load}: a warm request issues no catalog statement"
+            );
+        }
+
+        let published = IdValueRow::new(2 * LOADED, "published");
+        bifrost
+            .insert(json_row(&published), Correlation::default())
+            .expect("insert a row");
+        bifrost.flush().await.expect("the durable ACK settles");
+        srv.flush_bifrost()
+            .await
+            .expect("publish the server-owned Scribe");
+        let mut expected = rows(LOADED - 2..2 * LOADED);
+        expected.push(published);
+        let (after, restored, _) = observed_select(&bifrost, &logs, &sql).await;
+        assert_eq!(after, expected);
+        assert_eq!(
+            restored, 0,
+            "a Scribe publication invalidates the superseded template"
+        );
+        bifrost.shutdown().await.expect("shutdown drains and stops");
+        srv.shutdown().await.expect("server shutdown");
     }
 
     /// A warm persisted plan never hides a row the caller was just
@@ -330,28 +505,12 @@ mod pg_tests {
         .await
         .expect("the writer connects");
         bifrost.register().await.expect("register the table");
-        let loaded = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])),
-                Arc::new(arrow::array::StringArray::from(vec!["one", "two", "three"])),
-            ],
-        )
-        .expect("bulk batch");
-        bifrost
-            .bulk_load(
-                &wyrd_spec::vala::api::BifrostTableName::new(fqn.clone()),
-                &schema,
-                futures_util::stream::iter([Ok::<_, std::io::Error>(loaded)]),
-                wyrd_client::bifrost::BulkLoadOptions::default(),
-            )
-            .await
-            .expect("bulk load commits");
         let bulk_rows = vec![
             IdValueRow::new(1, "one"),
             IdValueRow::new(2, "two"),
             IdValueRow::new(3, "three"),
         ];
+        bulk_load_rows(&bifrost, &fqn, &bulk_rows).await;
 
         bifrost_oracle::oracle::reset_physical_template_restores_for_test();
         for _ in 0..2 {

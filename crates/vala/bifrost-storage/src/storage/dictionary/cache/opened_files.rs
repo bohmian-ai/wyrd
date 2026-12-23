@@ -40,8 +40,10 @@ pub struct CachedOpenedVortexFile {
     pub owner: Weak<FileMetadataCache>,
     /// Retained bytes charged to the Oracle metadata memory ledger.
     pub charged_bytes: usize,
-    /// Prepared file and granule statistics index published once resolved via
-    /// a live governed scan, shared with execution-facing `ChargedOpenedFileMetadata`.
+    /// Footer-level file facts published when the file is validated, shared with
+    /// execution-facing `ChargedOpenedFileMetadata`. Each column's granule
+    /// statistics are attached to them only when a consumer demands the field,
+    /// and stay charged as their own `ImmutableFileCache` entry.
     pub prepared_index: Arc<OnceLock<Arc<ChargedEntry<PreparedFileIndex>>>>,
     /// Shared memory ledger reservation held while any `Arc` owner (either
     /// this entry or a handed-out execution-facing `ChargedOpenedFileMetadata`) retains it.

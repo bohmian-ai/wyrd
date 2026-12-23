@@ -1293,6 +1293,8 @@ fn shared_encode_worker_count_honors_effective_cpu_without_arbitrary_cap() {
 pub struct ReadLog {
     ranges: Mutex<Vec<object_store::GetRange>>,
     heads: std::sync::atomic::AtomicUsize,
+    /// Number of non-HEAD, non-ranged full-object `GET` requests served so far.
+    unbounded_gets: std::sync::atomic::AtomicUsize,
     /// While set, every ranged read parks until [`Self::release_reads`].
     held: std::sync::atomic::AtomicBool,
     /// Ranged reads parked on `held` right now; a dropped read unparks.
@@ -1320,6 +1322,12 @@ impl ReadLog {
     /// Number of `HEAD` requests served so far.
     pub fn head_count(&self) -> usize {
         self.heads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Number of non-`HEAD`, unbounded `GET` requests served so far.
+    pub fn unbounded_get_count(&self) -> usize {
+        self.unbounded_gets
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Parks every later ranged read until [`Self::release_reads`].
@@ -1439,6 +1447,10 @@ impl ObjectStore for LoggedStore {
         if let Some(range) = &options.range {
             self.log.push(range.clone());
             self.log.gate().await;
+        } else if !options.head {
+            self.log
+                .unbounded_gets
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         self.inner.get_opts(location, options).await
     }

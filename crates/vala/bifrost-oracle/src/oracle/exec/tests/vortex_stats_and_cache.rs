@@ -1642,12 +1642,21 @@ fn ordinary_metrics_recorder_emits_no_work_diagnostics_for_a_real_query() {
     }
 }
 
-/// P0.1 witness: exercises the real `OracleTableProvider::set_hll_demand` ->
-/// `OracleTableProvider::resolve_exact_persisted_statistics` binding path.
-/// Removing `provider.set_hll_demand(...)` makes the extrema provider default
-/// to `AllProjected`, hit `FailingSegmentSource`, and fail immediately.
+/// Exercises the real `OracleTableProvider::set_hll_demand` ->
+/// `OracleTableProvider::resolve_exact_persisted_statistics` binding path over
+/// files whose registers cannot be read from the provider's store.
+///
+/// A provider that asks for registers keeps its footer statistics and marks
+/// its sizing cold; one that asks for none stays warm. Removing
+/// `provider.set_hll_demand(...)` makes the extrema provider default to
+/// `AllProjected`, ask for registers, and fail the test.
+///
+/// # Panics
+///
+/// Panics if extrema demand asks for registers, or a demand that could not be
+/// met is reported as complete.
 #[tokio::test]
-async fn provider_bound_hll_demand_skips_hll_for_extrema_and_propagates_on_group_by() {
+async fn provider_bound_hll_demand_skips_hll_for_extrema_and_reports_unread_registers() {
     let tenant = DataTenantId::new_v7();
     let (table, write_schema) = projection_table_and_schema().await;
     let batch = exact_stats_batch(&write_schema, &[Some(10)], &[1_700_000_000_000_000]);
@@ -1681,7 +1690,7 @@ async fn provider_bound_hll_demand_skips_hll_for_extrema_and_propagates_on_group
     let provider_extrema =
         spans_provider(table.clone(), Arc::clone(&snapshot), Arc::clone(&objects), tenant).await;
     provider_extrema.set_hll_demand(
-        crate::oracle::exec::OwnedHllUnionDemand::from_logical_plan(&extrema_lp),
+        crate::oracle::exec::OwnedHllUnionDemand::from_logical_plan(&extrema_lp, |_| true),
     );
     let (stats_opt, _) = provider_extrema
         .resolve_exact_persisted_statistics(&files, &planned, &k_schema)
@@ -1699,26 +1708,31 @@ async fn provider_bound_hll_demand_skips_hll_for_extrema_and_propagates_on_group
             8_191
         )))
     );
+    assert!(!provider_extrema.had_cold_sizing(), "extrema ask for no registers");
 
-    // 2. Provider bound with grouped logical plan demands HLL for `k` -> propagates error.
+    // 2. Provider bound with grouped logical plan demands HLL for `k`.
     let provider_grouped =
         spans_provider(table.clone(), Arc::clone(&snapshot), Arc::clone(&objects), tenant).await;
     provider_grouped.set_hll_demand(
-        crate::oracle::exec::OwnedHllUnionDemand::from_logical_plan(&grouped_lp),
+        crate::oracle::exec::OwnedHllUnionDemand::from_logical_plan(&grouped_lp, |_| true),
     );
-    let grouped_err = provider_grouped
+    let (grouped_stats, _) = provider_grouped
         .resolve_exact_persisted_statistics(&files, &planned, &k_schema)
         .await
-        .expect_err("grouped-bound provider must request HLL and propagate error");
-    assert!(grouped_err.to_string().contains("injected storage read failure"));
+        .expect("unread registers leave footer statistics usable");
+    assert_eq!(
+        grouped_stats.expect("footer stats").num_rows,
+        datafusion::common::stats::Precision::Exact(8_192)
+    );
+    assert!(provider_grouped.had_cold_sizing(), "grouping asks for `k`'s registers");
 
     // 3. Unbound provider defaults to AllProjected -> proves set_hll_demand is load-bearing.
     let provider_unbound = spans_provider(table, snapshot, objects, tenant).await;
-    let unbound_err = provider_unbound
+    provider_unbound
         .resolve_exact_persisted_statistics(&files, &planned, &k_schema)
         .await
-        .expect_err("unbound provider defaults to AllProjected and hits failing HLL");
-    assert!(unbound_err.to_string().contains("injected storage read failure"));
+        .expect("unread registers leave footer statistics usable");
+    assert!(provider_unbound.had_cold_sizing(), "an unbound provider asks for every register");
 }
 
 /// Overwrites the on-disk `wyrd.ndv.v1` (`WHL2`) segment bytes for `column` in

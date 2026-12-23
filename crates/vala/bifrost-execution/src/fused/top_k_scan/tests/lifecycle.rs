@@ -751,7 +751,7 @@ fn lifecycle_build_early_stop_batch_and_evidence(
                 Some(0),
                 true,
             ),
-            granules,
+            granules: granules.into(),
         }],
     });
     let evidence = PartSortEvidence {
@@ -1267,7 +1267,7 @@ fn lifecycle_attach_startup_evidence(fsc: &mut FileScanConfig, parts: &[StartupP
                 columns: vec![PreparedColumnStats {
                     col_id: 1,
                     file_stats: g.clone(),
-                    granules: vec![g],
+                    granules: vec![g].into(),
                 }],
             })),
         };

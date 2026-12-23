@@ -1,16 +1,18 @@
 ---
 id: TASK-011
-kind: implementation
+kind: delivery-group
 status: proposed
 spec: SPEC-platform-console
-spec_revision: 5
+spec_revision: 6
 requirements: [RT-1, RT-2, RT-3, RT-4, RT-5, RT-7, VIS-1, STORE-2, AC-1, AC-2, AC-3, AC-4, AC-5, AC-6, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
 depends_on: [TASK-010]
 ---
 
 # Run the guides and release the Rust-hosted console
 
-Use the integrated candidate through 010, real first-owner entry, the final declarations and all registered routes. Follow the [quickstart matrix](../design/new_style/quickstarts/review.md) and [runtime and deployment](../design/ui-architecture.md#agreed-production-runtime). This task owns onboarding and integrated release verification.
+> Scope only. [Plan this group as ordered slices](../design/delivery-sequence.md#execution-target-after-approval) before implementation.
+
+Use the integrated candidate through 010, real first-owner entry, the final declarations and all registered routes. Follow the [quickstart matrix](../design/new_style/quickstarts/review.md) and [runtime and deployment](../design/ui-architecture.md#agreed-production-runtime). This group owns onboarding and integrated release verification.
 
 Follow the [task handoff](../acceptance.md#before-starting-a-task) and
 [approved requirements](../spec.md). Use the [study assignments](../design/delivery-sequence.md#study-coverage)
@@ -42,4 +44,4 @@ Run the [four connected journeys](../design/delivery-sequence.md#evidence-that-c
 
 ## Completion
 
-The clean installation and upgrade checks pass with no runtime Node or bundled NGINX. The three guides produce inspectable results. Submit the whole task for implementation review, then the integrated change for change review.
+The clean installation and upgrade checks pass with no runtime Node or bundled NGINX. The three guides produce inspectable results. After the last slice passes, submit the integrated candidate and existing evidence for change review.

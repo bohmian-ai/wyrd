@@ -20,6 +20,8 @@
   --color-declare-fill: var(--declare-fill);
   --color-declare-soft: var(--declare-soft);
   --color-declare-ink: var(--declare-ink);
+  --color-declare-fill-border: var(--declare-fill-border);
+  --color-declare-fill-hover: var(--declare-fill-hover);
   --color-observe: var(--observe);
   --color-observe-soft: var(--observe-soft);
   --color-observe-text: var(--observe-text);
@@ -34,6 +36,7 @@
   --color-ok-text: var(--ok-text);
   --color-warn-text: var(--warn-text);
   --color-danger-text: var(--danger-text);
+  --color-failure: var(--failure);
   --color-code-bg: var(--code-bg);
   --color-code-text: var(--code-text);
   --color-code-muted: var(--code-muted);
@@ -51,6 +54,12 @@
   --color-series-3: var(--series-3);
   --color-series-4: var(--series-4);
   --color-series-5: var(--series-5);
+  --color-rail: var(--rail);
+  --color-rail-active: var(--rail-active);
+  --color-rail-text: var(--rail-text);
+  --color-rail-mark: var(--rail-mark);
+  --color-avatar-bg: var(--avatar-bg);
+  --color-avatar-ink: var(--avatar-ink);
 }
 
 :root {
@@ -78,6 +87,8 @@
   --declare-fill: #c5e557;
   --declare-soft: #f1e6ef;
   --declare-ink: #131014;
+  --declare-fill-border: #a1b83f;
+  --declare-fill-hover: #d4ed7e;
 
   /* observe */
   --observe: #c5e557;
@@ -98,6 +109,7 @@
   --ok-text: #14603c;
   --warn-text: #94500d;
   --danger-text: #a32630;
+  --failure: #cd5154;
 
   /* code */
   --code-bg: #f7f1ed;
@@ -121,6 +133,14 @@
   --series-3: #926596;
   --series-4: #642d66;
   --series-5: #61751c;
+
+  /* rail */
+  --rail: #311832;
+  --rail-active: #543157;
+  --rail-text: #d3bed5;
+  --rail-mark: #fffcf8;
+  --avatar-bg: #eddae7;
+  --avatar-ink: #4a204e;
 
   /* type */
   --weight-strong: 700;
@@ -151,6 +171,8 @@
   --declare-fill: #c5e557;
   --declare-soft: #3b2941;
   --declare-ink: #131014;
+  --declare-fill-border: #a1b83f;
+  --declare-fill-hover: #d4ed7e;
 
   /* observe */
   --observe: #c5e557;
@@ -171,6 +193,7 @@
   --ok-text: #a9dfb6;
   --warn-text: #ffc07d;
   --danger-text: #ff968d;
+  --failure: #ff8985;
 
   /* code */
   --code-bg: #151219;
@@ -194,6 +217,14 @@
   --series-3: #b98cca;
   --series-4: #e1affb;
   --series-5: #c5e557;
+
+  /* rail */
+  --rail: #241329;
+  --rail-active: #543157;
+  --rail-text: #d3bed5;
+  --rail-mark: #fffcf8;
+  --avatar-bg: #eddae7;
+  --avatar-ink: #4a204e;
 
   /* type */
   --weight-strong: 600;

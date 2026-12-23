@@ -7,12 +7,12 @@
  * owns the single shared logout action used by both shell and Account.
  * Shares the profile query with Account so cold Account executes exactly 1 profile read.
  */
-import { createContext, use, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { flushSync } from 'react-dom';
+import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createPortal, flushSync } from 'react-dom';
 import { Outlet, useLocation, useParams } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { Entry } from '@spa/components/onboarding';
-import { Button, Notice, ProblemNotice } from '@spa/components/ui/core';
+import { Button, CONTROL, Notice, ProblemNotice, cn } from '@spa/components/ui/core';
 import { WorkspaceShell } from '@spa/components/WorkspaceShell';
 import type { BrowserSessionView } from '@spa/generated/contracts';
 import { SpaHttpError, localFailureDisplay, type ShownProblem } from '@spa/lib/problems';
@@ -26,6 +26,33 @@ type RecordRecentHandler = (entry: RecentEntry) => void;
 const TenantSessionContext = createContext<BrowserSessionView | null>(null);
 const TenantLogoutContext = createContext<LogoutHandler | null>(null);
 const TenantRecordRecentContext = createContext<RecordRecentHandler>(() => {});
+const ShellSlotsContext = createContext<{ topBar: HTMLElement | null; sidebar: HTMLElement | null }>({ topBar: null, sidebar: null });
+
+/** Render a page's actions in the shell's top bar, before the account menu. */
+export function TopBarActions({ children }: { children: ReactNode }) {
+  const { topBar } = use(ShellSlotsContext);
+  return topBar && createPortal(children, topBar);
+}
+
+/** Render a page's filters or related links below Recent. Renders nothing while the sidebar is hidden. */
+export function SidebarExtra({ children }: { children: ReactNode }) {
+  const { sidebar } = use(ShellSlotsContext);
+  return sidebar && createPortal(children, sidebar);
+}
+
+/**
+ * The mounted slot element and the ref that tracks it. Cleanup drops only its own
+ * element: the sidebar slot moves between the page and the drawer at the desktop
+ * breakpoint, and the old element may detach after the new one attaches.
+ */
+function useSlot() {
+  const [element, setElement] = useState<HTMLElement | null>(null);
+  const ref = useCallback((mounted: HTMLElement | null) => {
+    setElement(mounted);
+    return () => setElement((current) => (current === mounted ? null : current));
+  }, []);
+  return [element, ref] as const;
+}
 
 export function useTenantSession(): BrowserSessionView {
   const session = use(TenantSessionContext);
@@ -67,6 +94,9 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   const [reconciling, setReconciling] = useState(false);
   const [reconcileProblem, setReconcileProblem] = useState<ShownProblem | null>(null);
   const [logoutProblem, setLogoutProblem] = useState<ShownProblem | null>(null);
+  const [topBar, topBarRef] = useSlot();
+  const [sidebar, sidebarRef] = useSlot();
+  const slots = useMemo(() => ({ topBar, sidebar }), [topBar, sidebar]);
   const hadActiveSessionRef = useRef(false);
   const activeRef = useRef(true);
   const lastReconciledVersionRef = useRef(0);
@@ -282,7 +312,7 @@ export default function TenantLayout({ controller }: { controller: SessionContro
           </p>
           <a
             href={`/t/${encodeURIComponent(tenantKey)}/login`}
-            className="inline-flex h-9 w-full items-center justify-center rounded-[2px] border border-[var(--border)] bg-[var(--surface)] text-[13px] font-medium text-[var(--text)] no-underline hover:bg-[var(--surface-hover)]"
+            className={cn(CONTROL, 'h-9 w-full justify-center')}
           >
             Back to sign-in
           </a>
@@ -324,21 +354,25 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     <TenantSessionContext value={session}>
       <TenantLogoutContext value={handleLogout}>
         <TenantRecordRecentContext value={recordRecent}>
-          <WorkspaceShell
-            tenantKey={session.tenant}
-            tenantName={session.tenant_name}
-            viewerName={viewerName}
-            viewerDetail={viewerDetail}
-            recent={recent}
-            onSignOut={handleShellSignOut}
-          >
-            {logoutProblem && (
-              <div className="px-6 pt-4">
-                <ProblemNotice problem={logoutProblem} />
-              </div>
-            )}
-            <Outlet />
-          </WorkspaceShell>
+          <ShellSlotsContext value={slots}>
+            <WorkspaceShell
+              tenantKey={session.tenant}
+              tenantName={session.tenant_name}
+              viewerName={viewerName}
+              viewerDetail={viewerDetail}
+              recent={recent}
+              onSignOut={handleShellSignOut}
+              topBarActionsRef={topBarRef}
+              sidebarExtraRef={sidebarRef}
+            >
+              {logoutProblem && (
+                <div className="px-6 pt-4">
+                  <ProblemNotice problem={logoutProblem} />
+                </div>
+              )}
+              <Outlet />
+            </WorkspaceShell>
+          </ShellSlotsContext>
         </TenantRecordRecentContext>
       </TenantLogoutContext>
     </TenantSessionContext>

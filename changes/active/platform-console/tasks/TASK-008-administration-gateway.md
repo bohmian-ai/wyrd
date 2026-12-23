@@ -1,14 +1,16 @@
 ---
 id: TASK-008
-kind: implementation
+kind: delivery-group
 status: proposed
 spec: SPEC-platform-console
-spec_revision: 5
+spec_revision: 6
 requirements: [ADM-1, ADM-2, ADM-3, ADM-4, STORE-1, STORE-2, Q-1, VIS-1, AC-5, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
 depends_on: [TASK-007]
 ---
 
 # Administer access, Gateway and platform operations
+
+> Scope only. [Plan this group as ordered slices](../design/delivery-sequence.md#execution-target-after-approval) before implementation.
 
 Use the 002 catalog and compiler, 005 resource operations, 007 integration state and 003B shell. Own Settings navigation and the separate platform session and routes. Preserve 007 links. Supply the eight existing Settings sources and bounded Gateway summary for 009. The complete Settings landing page belongs to 009.
 

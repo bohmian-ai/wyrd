@@ -1,14 +1,16 @@
 ---
 id: TASK-010
-kind: implementation
+kind: delivery-group
 status: proposed
 spec: SPEC-platform-console
-spec_revision: 5
+spec_revision: 6
 requirements: [BILL-2, BILL-3, BILL-4, BILL-5, ADM-3, STORE-1, STORE-2, VIS-1, AC-6, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
 depends_on: [TASK-009]
 ---
 
 # Manage simulated subscriptions and workspace recovery
+
+> Scope only. [Plan this group as ordered slices](../design/delivery-sequence.md#execution-target-after-approval) before implementation.
 
 Use 009’s accepted bytes, coverage and policy revisions plus 008’s platform controls. Preserve exact pricing and the existing policy owner. Use [accounting](../design/new_style/usage/accounting-design.md), [anniversary rules](../design/new_style/usage/anniversary-billing.md), [fixture amounts](../design/new_style/usage/pricing-cases.csv) and [delivery matrix](../design/new_style/usage/delivery-plan.md#acceptance-matrix). Test prices never enable or define a commercial installation.
 

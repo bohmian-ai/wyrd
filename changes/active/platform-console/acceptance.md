@@ -1,23 +1,23 @@
-# Console task handoff · revision 5
+# Console task handoff · revision 6
 
 ## Before starting a task
 
-Follow the [twelve assignments in order](design/delivery-sequence.md#execution-target-after-approval).
-The maintainer approved Tasks 001–003 on 2026-12-18 for sequential
-implementation against spec revision 4. Their original instructions and evidence remain historical. TASK-003B is ready under revision 5, contingent on independent 003 PASS. Tasks 004–011 remain proposed. Use the
-[repository workflow](../../spec-driven-development.md#implementation-and-verification).
+Follow the [approved order](design/delivery-sequence.md#execution-target-after-approval).
+001–003 retain their revision 4 instructions and evidence. 003B and 004 retain
+revision 5. From 005 onward, apply this handoff to one slice at a time.
 
-1. Check the task against the spec, design and actual predecessor output.
-   Start 001 with the existing server and clients. A requested readiness
-   review checks decisions, dependencies and assertions only.
-2. Reuse or write a focused test at the required boundary. Observe the
-   expected failure where practical, implement, rerun and refactor. Repeat
-   within the task. Seed independently through real owners. Preserve planned
-   outcomes, negative cases and ceilings.
-3. Record assertions, commands, results, revision and limitations in the owning
-   journey. Run affected checks. Return the whole candidate for independent
-   review initiated by the maintainer. Require PASS before the next assignment
-   and integrated review after 011.
+1. Check the slice against the spec, the design and the actual reviewed
+   predecessor. Start 005A only after independent 004 PASS and maintainer
+   instruction. A group scope is never an implementation assignment.
+2. Reuse or write a focused test at the required boundary. Seed through real
+   owners. Observe the expected failure where practical, implement, rerun and
+   refactor. Preserve negative cases and ceilings. Restore transferred browser
+   assertions with the first slice delivering the corresponding behavior.
+3. Record the covering checks, results, revision and limitations once in the
+   owning journey. Require independent PASS before the next slice. Follow the
+   [repository workflow](../../spec-driven-development.md#implementation-and-verification)
+   for verification and [remediation](../../spec-driven-development.md#review-and-remediation).
+   Reserve integrated review for the candidate after 011.
 
 ### Orchestrator handoff for 001–003
 
@@ -117,10 +117,10 @@ The following evidence predates revision 4. It records measured behavior and reu
 | 001-2 | 002 human authentication, 003 host and Account, 003B browser transfer, 004 populated identity changes |
 | 001-3 | 001 Oracle submission observation, 003 browser recorder, 004 cancellation, each affected server owner for its statements and waits |
 | 002-1 | 004 typed reads and investigation |
-| 003-1, 004-1 | 005 coordinated declaration change, 006 selected version and binding |
+| 003-1, 004-1 | 005A declaration cutover, 005B scheduling, 006 selected version and binding |
 | 003-2 | 006 Run comparison |
-| 004-2, 004-3 | 005 dispatch, 007 history and GitHub review, 002 existing enforcement |
-| 005-1 | 002 compiler and catalog, 004 retained reads, 005 resource scopes, 008 assignment UI |
+| 004-2, 004-3 | 005A dispatch snapshot, 005C test sends, 005D recovery and history, 007 history and GitHub review, 002 existing enforcement |
+| 005-1 | 002 compiler and catalog, 004 retained reads, 005A grant encodings, 005C resource scopes, 008 assignment UI |
 | 005-2, 005-3 | 008 administration, platform and Gateway |
 | 005-4 | 008 owner counts and 009 composed Overview |
 | 006-1, 006-2, 006-3 | 009 meter and policy, 010 hosted transitions and simulation |
@@ -133,7 +133,7 @@ Compare the palette baseline `95fb880c4708288bbd06eef5e348078160d38adb` with tes
 
 ### Command key
 
-Run from the repository root. After S09–S21 decomposition, domain server paths live in their owning `crates/wyrd/wyrd-server-{foundation,otlp-codec,outbox,bifrost,auth,http,github,registry,analytics,gateway,verification,platform,mcp}/src` packages, composition-root paths live in `crates/wyrd/wyrd-server/src`, server integration modules live in `crates/wyrd/wyrd-testing/tests/{server_transport,server_platform,server_registry,server_verification}` (run via `mise run dev:journey -- <target> <filter>` or `cargo nextest run --locked -p wyrd-testing --test <target>`), UI paths are relative to `crates/wyrd/wyrd-server/wyrd-ui`, and sibling crate names refer to their family directory. Each command below selects the active test sites in the tasks. C3, C4 and C5 share one nextest selection. E includes the shared inline declaration. R separates supported and retired declarations from that positive case.
+Run from the repository root. After S09–S21 decomposition, domain server paths live in their owning `crates/wyrd/wyrd-server-{foundation,otlp-codec,outbox,bifrost,auth,http,github,registry,analytics,gateway,verification,platform,mcp}/src` packages, composition-root paths live in `crates/wyrd/wyrd-server/src`, server integration modules live in `crates/wyrd/wyrd-testing/tests/{server_transport,server_platform,server_registry,server_verification}` (run via `mise run dev:journey -- <target> <filter>` or `cargo nextest run --locked -p wyrd-testing --test <target>`), UI paths are relative to `crates/wyrd/wyrd-server/wyrd-ui`, and sibling crate names refer to their family directory. For 005 onward, use the named selectors for the affected behavior with `mise run dev:journey -- <target> 'test(=module::case)'` for server journeys. The historical batches below identify existing proof. A named case covered by a valid run needs no repeat. C3, C4 and C5 share one nextest selection. E includes the shared inline declaration. R separates supported and retired declarations from that positive case.
 
 ```sh
 # C1
@@ -527,11 +527,11 @@ exit "$failed"'
 
 ## Proof applied to each task entry
 
-Use the [performance and interaction cases](spec.md#evidence) and [counting rules](design/backend-reads.md#counting-rules) with each corresponding operation. Copy measured results and revisions into the owning task entry alongside its baseline. Do not add another checklist.
+Use the [performance and interaction cases](spec.md#evidence) and [counting rules](design/backend-reads.md#counting-rules) with each corresponding operation. Record measured results and revisions alongside the owning baseline. From 005 onward apply each rule only where the slice changes the corresponding behavior. Reuse shared proof and valid covering runs.
 
 - From 003B onward register browser requests and responses for reads and mutations in Rust. Consume `spa/generated/contracts.ts`, shared HTTP, session, problems, Query policy, domain options, internal primitives and Chromium support. Reject duplicate owners and removed-host dependencies.
 - 003 owns Chromium timing and request events. Start before route preload. Capture first useful data and final settlement or cancellation, including retries and failures. Hold one real response to prove independent starts. Compare cold, pending rerender, fresh return, stale return and one changed input. Check control traffic appears and an extra request or serial dependency trips the limit.
 - Each server owner captures SQLx statements at 1 and 50 populated records using `wyrd_testing::StatementCapture`. 001 owns the shared Oracle submission observation. Reuse it from 002 onward. 004 owns stream-drop and analytical cancellation proof. Separately label authorization, metadata, catalog and analytical work. Require a known statement and submission on the same probes, then test omission and extra work. Compare exact IDs with independent source data. Test denied records before aggregation and pagination. Exercise a large seeded EXPLAIN with the intended access path declared before edits. Check tenant-leading lookup, cursor order without full scan or sort on indexed reads, analytical pruning, bounded top-k and actual files for trace joins. Cancel before dispatch and during collection and check resource release.
 - Recheck affected warm direct verification and Oracle with listeners connected and misses separately. Account for each moved or added wait against PERF-2. Delay recording and prove caller success. No benchmark requested. Apply STORE-1 only to named changes, with append-only migrations, PostgreSQL time and tenant-leading forced RLS. Preserve all supported language and headless journeys.
 - Use the assigned [visual studies](design/new_style/references.md#selected-designs) on the real route at 1280, 1440 and narrow widths in both modes. Verify keyboard, focus, local scrolling, browser errors, failure states and no unintended page overflow. Record screenshot differences. Old BFF traffic, CSS classes and React Router internals cannot prove SPA behavior.
-- Repeat affected prior cases after each related change. Run `mise run ui:check`, `mise run fmt:check`, `mise run lints` and as applicable `mise run check:tenant-isolation`, `mise run check:deps`, `mise run codegen:check`, `mise run py:format:check`, `mise run py:lints`, `mise run py:typecheck`, `mise run ts:format:check`, `mise run ts:lints`, `mise run ts:typecheck`, `mise run docs:check` and `mise run check:examples`. Preserve actual example execution including `mise run test:examples`. Reserve full integrated lanes for change review.
+- Repeat affected prior cases after each related change. Select applicable checks and mandatory gates by [verification scope](../../../TESTING.md#which-lane-do-i-run). The available checks include `mise run ui:check`, `mise run fmt:check`, `mise run lints`, `mise run check:tenant-isolation`, `mise run check:deps`, `mise run codegen:check`, `mise run py:format:check`, `mise run py:lints`, `mise run py:typecheck`, `mise run ts:format:check`, `mise run ts:lints`, `mise run ts:typecheck`, `mise run docs:check` and `mise run check:examples`. For changed examples preserve actual execution including `mise run test:examples`. Reserve full integrated lanes for change review.

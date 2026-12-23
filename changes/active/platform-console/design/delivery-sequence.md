@@ -1,20 +1,24 @@
 # Console rebuild delivery sequence
 
-The [finalized design](notes.md#rebuild-handoff) defines six product outcomes. Revision 5 delivers them through twelve sequential assignments. Each task consumes the reviewed result of its predecessor. The order governs development only. Concurrent reads, cancellation and race tests remain mandatory.
+The [finalized design](notes.md#rebuild-handoff) defines six outcomes in one console release. [Revision 6](../spec.md#approval-boundary) preserves the order through 004 and makes 005–011 ordered delivery groups. The sequence governs development only. Concurrent reads, cancellation and race tests remain mandatory.
 
 ## Spec-driven delivery and test-driven tasks
 
-Follow [SDD](../../../spec-driven-development.md) and the
-[task handoff](../acceptance.md#before-starting-a-task). Each task owns
-its scenarios from the first focused test through independent review of
-the complete result. Use existing capabilities or the named predecessor
-output. Keep each task intact and run the twelve tasks sequentially.
+Follow [SDD](../../../spec-driven-development.md#delivery-sequence) and the
+[task handoff](../acceptance.md#before-starting-a-task). After independent
+004 PASS, work one slice at a time. Exercise the first real consumer before
+extending a shared design. Verify the affected behavior, obtain independent
+PASS and commit the reviewed slice with its evidence when authorized.
+Verify integration before dependent work. If Git actions are outside scope,
+hand off the pending integration. Keep the order even where work could
+overlap so each review has a stable predecessor. The last slice proves the handoff with the actual
+predecessor outputs. Reuse earlier verdicts without another group review.
 
-Include [AC-P and AC-I](../spec.md#evidence) with the initial tests.
+Apply [AC-P and AC-I](../spec.md#evidence) to the affected reads and interactions from the first test.
 Pin the inherited per-owner costs before recomposition. Use positive controls
 and show how each distinct measurement detects an omitted or extra operation.
-Use real browser → Rust → storage journeys and applicable SDK, CLI and MCP
-journeys against WyrdTestServer and repository PostgreSQL. Mock external
+Exercise each affected surface through its real journey against WyrdTestServer
+and repository PostgreSQL. Browser slices drive the SPA through Rust to storage. Mock external
 providers only where the journey calls for them. Unit tests, renders and
 intercepted browser responses alone cannot close a server guarantee.
 Keep broad integrated verification at change review. No benchmark run is
@@ -22,7 +26,11 @@ requested by this packet.
 
 ## Execution target after approval
 
-Read down the table. Each link names one complete assignment. Its completion section defines the output available to the next task. AC numbers identify product outcomes independently of task numbers.
+Read down the table. AC numbers identify product outcomes. Plan each remaining
+group when its predecessor closes. The 006–011 links preserve scope and proof
+until then. Replace each group with executable slices in order, transferring
+every case to its first capable owner. Resolve the next group’s dependency to
+the last slice. The boundaries below guide planning within the approved scope.
 
 | Order | Assignment | Product evidence |
 | --- | --- | --- |
@@ -31,15 +39,24 @@ Read down the table. Each link names one complete assignment. Its completion sec
 | 003 | [Enter the TanStack console and manage your account](../tasks/TASK-003-spa-shell.md) | AC-1 |
 | 003B | [Cut over to the embedded SPA and generated contracts](../tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md) | AC-1 foundation, RT-1/2 distribution removal and assertion transfer |
 | 004 | [Investigate a recorded result without losing context](../tasks/TASK-004-investigation.md) | AC-2 |
-| 005 | [Register supported Cards and dispatch from their bindings](../tasks/TASK-005-declaration-cutover.md) | AC-3, AC-4, AC-5 |
-| 006 | [Inspect exact Card versions and compare Runs](../tasks/TASK-006-registry-experiments.md) | AC-3 |
-| 007 | [Configure notifications and review a pull request](../tasks/TASK-007-verification-workflows.md) | AC-4 |
-| 008 | [Administer access, Gateway and platform operations](../tasks/TASK-008-administration-gateway.md) | AC-5 |
-| 009 | [Measure usage, free space and adjust quota](../tasks/TASK-009-usage-capacity.md) | AC-5, AC-6 |
-| 010 | [Manage simulated subscriptions and workspace recovery](../tasks/TASK-010-hosted-lifecycle.md) | AC-6 |
-| 011 | [Run the guides and release the Rust-hosted console](../tasks/TASK-011-onboarding-release.md) | AC-1–6 integrated |
+| 005A | [Promote supported declarations and bindings together](../tasks/TASK-005/TASK-005A-declaration-cutover.md) | AC-3, AC-4, AC-5 |
+| 005B | [Schedule each binding across restart](../tasks/TASK-005/TASK-005B-binding-scheduling.md) | AC-3, AC-4 |
+| 005C | [Manage destinations and send authorized tests](../tasks/TASK-005/TASK-005C-destination-management.md) | AC-4, AC-5 |
+| 005D | [Recover partial delivery and inspect retained outcomes](../tasks/TASK-005/TASK-005D-delivery-recovery.md) | AC-4, AC-5 |
+| 006 | [Inspect exact Card versions and compare Runs](../tasks/TASK-006-registry-experiments.md) — One real Card from list to pinned detail and Back · remaining kind-specific views by distinct behavior · binding selection and file access · Service charts · Run comparison and curves · current outputs and lineage | AC-3. 007 opens the exact Repository, version and Verifier. |
+| 007 | [Configure notifications and review a pull request](../tasks/TASK-007-verification-workflows.md) — Configure and test a destination from the browser · edit a binding and follow delivery history · connect a repository · distinguish two reviews of one commit · inspect findings and return from the exact execution | AC-4. 008 reuses the existing integration state and links. |
+| 008 | [Administer access, Gateway and platform operations](../tasks/TASK-008-administration-gateway.md) — Scoped access and Settings navigation · invitations and Service accounts · SSO and credentials · integration and retention controls · Gateway usage and deployments · budgets and pricing · capture under pressure · platform sign-in and provisioning · operational diagnostics | AC-5. 009 receives the eight measured Settings sources, Gateway summary and platform access. |
+| 009 | [Measure usage, free space and adjust quota](../tasks/TASK-009-usage-capacity.md) — Historical storage versus current capacity · accepted ingress and replay · usage report · operator quotas · eligible cleanup · workspace overview | AC-5, AC-6. 010 consumes measured usage, coverage, acceptance times and policy revisions. |
+| 010 | [Manage simulated subscriptions and workspace recovery](../tasks/TASK-010-hosted-lifecycle.md) — One simulated operation through restart with local startup and CI discovery · plan selection across hosting modes · cycle charges and corrections · delinquency and recovery · voluntary deletion and undo | AC-6. 011 can exercise OSS, priced-only and simulated hosted installations. Follow the [billing order](new_style/usage/delivery-plan.md#7-delivery-order-and-exit-criteria). |
+| 011 | [Run the guides and release the Rust-hosted console](../tasks/TASK-011-onboarding-release.md) — Verification quickstart · Bifrost quickstart · telemetry quickstart · verify the single distribution and required image matrix · run the [four connected journeys](#evidence-that-crosses-workstreams) | AC-1–6 integrated. Final review reconciles the same candidate and evidence once. Product fixes return to the affected owner. |
 
-Transport is verified through existing callers before browser boot. Account exercises the shell before Verify. The declaration change includes its grant encodings and delivery snapshots. Registry consumes that model before review uses it. Administration provides measured sources before Usage composes Overview. Policy and cleanup precede hosted simulation. 011 verifies the integrated distribution across all release targets.
+005A keeps registration, grant encodings and immutable dispatch fields atomic.
+Review the first working promotion and registration path before extending
+scheduling or provider behavior. 005D connects those bindings to delivery.
+006 consumes exact versions and bindings. 007 uses the same destination
+operations and delivery history. It proves browser behavior with the 005
+fixture. After 011, reconcile all journeys, transfers and release results
+against the same candidate once at change review.
 
 003B follows independent 003 PASS immediately and supersedes temporary host retention. It owns removal, adds no study and hands 004 the Rust-served SPA, generated wire contracts, shared Query lifecycle and Chromium harness. Require independent 003B PASS before 004. No intermediate release. Use the [assertion ledger](../acceptance.md#browser-assertion-transfer) for each task’s first available browser proof.
 
@@ -77,7 +94,7 @@ These rows map the 78 approved studies to owners. They are acceptance coverage w
 | 008 | Workspace administration | Grant model and tenant controls. Cover custom roles, scoped grants, people, Service accounts, SSO, credential replacement, integrations and retention. Prove denial outside assigned scope. | settings-navigation, people, roles, service-accounts, sign-in, secrets, integrations, expiration |
 | 008 | Gateway | Typed usage and principal authorization. Exercise deployment state, pricing, Service account budgets and redacted or authorized capture. No platform content access. | gateway-overview, gateway-deployments, gateway-controls, budget-editor, gateway-capture, gateway-pricing |
 | 008 | Platform operations | Separate platform sessions, grants and diagnostics. Confirm sensitive changes as the same admin, provision workspaces and admins, configure mail and providers, inspect server-only traces. | platform-auth, platform-overview, platform-directory, platform-config, platform-performance |
-| 009 | Usage, capacity and cleanup | Correct meter semantics first. Then inventory and deletion can proceed alongside quota overrides. Confirm unknown periods, delayed refresh and no retrospective charge changes. | workspace-overview, usage, storage, quota |
+| 009 | Usage, capacity and cleanup | Correct meter semantics first. Verify quota overrides and eligible cleanup against the measured inventory in order. Confirm unknown periods, delayed refresh and no retrospective charge changes. | workspace-overview, usage, storage, quota |
 | 010 | Hosted lifecycle | Policy boundaries enable the provider simulator. Join correct meters, quotas and cleanup before plan UI acceptance. Prove anniversary charges, grants, tax, corrections, delinquency, cancellation, deletion and recovery. | lifecycle, billing, deletion |
 | 011 | Developer onboarding | Use actual SDK and CLI examples and the new transport. Exercise YAML and native verification, Bifrost create/write/read and OTEL configuration and transmission. | quickstarts |
 

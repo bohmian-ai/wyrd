@@ -4,7 +4,7 @@ Status: finalized
 
 ## Rebuild handoff
 
-[Delivery sequence and coverage](delivery-sequence.md) maps the approved outcomes to eleven sequential tasks for the revised specification.
+Revision 6 keeps one release and the [approved delivery order](delivery-sequence.md#execution-target-after-approval). From 005 onward, review each working slice before extending it. This catches mistakes in shared behavior before dependent work builds on them. Keep incompatible encoding changes together and reuse accepted evidence across slices.
 
 The maintainer approved the design across [all ten review groups](new_style/remaining-reviews.md).
 Use the [approved gallery](new_style/index.html) and
@@ -588,7 +588,7 @@ Omission retains explicit-only activation. Preserve schedule windows and
 timezone defaults, group quiet periods measured from acknowledged evidence,
 Repository-only pull request eligibility, and validation against the bound
 Verifier. Freeze the inline declaration with its owning Card version using
-the [existing digest path](../../../../crates/wyrd/wyrd-server/src/components/cards/service.rs#L1934).
+the [existing digest path](../../../../crates/wyrd/wyrd-server-registry/src/cards/service.rs#L1957).
 Changing one binding must leave every other binding and prior version intact.
 
 Show the rule directly in binding details. Remove Trigger from Card navigation,

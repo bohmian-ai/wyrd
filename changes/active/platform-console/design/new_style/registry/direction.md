@@ -23,37 +23,37 @@ Use C. Keep the [platform navigation rules](../../../spec.md#registry) for Servi
 
 **Start with Runs for the selected Experiment version.** Put search, Run status, selection and Compare above the table. Keep metric columns aligned. A row opens one Run. Checkboxes select two or three for comparison, including selections carried across pages. Show differing and shared values and recorded histories by step or elapsed time. A higher metric alone has no implied quality direction.
 
-Use the [approved Experiment journey](../../../../verification-agent-evidence-context/spec.md#review-results-in-the-ui), [recording model](../../../../../../architecture/wyrd-design.md#experiment) and [current limits and statuses](../../../../../../crates/wyrd/wyrd-server/wyrd-ui/app/lib/experiment-host.ts#L17). Run states are running, finished, failed and killed. Keep the [seven Run tabs](../../../../../../crates/wyrd/wyrd-server/wyrd-ui/app/components/experiments/RunView.tsx#L25). They are Overview, Metrics, Parameters, Artifacts, Plots, Hardware and Lineage. The [older deferred inspection](../../../../wyrd-ui-refresh/design/closeout-001-sql/cards/experiment.md) predates this workspace. PostgreSQL supplies registry identity. Bifrost supplies tracking history and object metadata. Authorized readers serve selected file bytes.
+Use the [approved Experiment journey](../../../../../inactive/verification-agent-evidence-context/spec.md#review-results-in-the-ui), [recording model](../../../../../../architecture/wyrd-design.md#experiment) and [current limits and statuses](../../../../../../crates/wyrd/wyrd-server/wyrd-ui/app/lib/experiment-host.ts#L17). Run states are running, finished, failed and killed. Keep the [seven Run tabs](../../../../../../crates/wyrd/wyrd-server/wyrd-ui/app/components/experiments/RunView.tsx#L25). They are Overview, Metrics, Parameters, Artifacts, Plots, Hardware and Lineage. The [older deferred inspection](../../../../../inactive/wyrd-ui-refresh/design/closeout-001-sql/cards/experiment.md) predates this workspace. PostgreSQL supplies registry identity. Bifrost supplies tracking history and object metadata. Authorized readers serve selected file bytes.
 
 ### 3. Prompt
 
 **Read the exact authored definition first.** Put provider and model by the version. Render portable roles and content in order or preserve the native protocol body. Group derived variables, media variables and response format with the definition. Show exact referencing Agents under Used by. In Versions, compare only after the user chooses a counterpart. Keep Files and YAML. Omit deployment labels, playground controls and performance tiles.
 
-[Prompt contract](../../../../../../architecture/wyrd-design.md#prompt) · [Prompt read and comparison rules](../../../../wyrd-ui-refresh/design/closeout-001-sql/cards/prompt.md) · [Current version comparison](../../../../../../crates/wyrd/wyrd-server/wyrd-ui/app/routes/tenant-cards-detail.tsx#L174)
+[Prompt contract](../../../../../../architecture/wyrd-design.md#prompt) · [Prompt read and comparison rules](../../../../../inactive/wyrd-ui-refresh/design/closeout-001-sql/cards/prompt.md) · [Current version comparison](../../../../../../crates/wyrd/wyrd-server/wyrd-ui/app/routes/tenant-cards-detail.tsx#L174)
 
 ### 4. Model
 
 **Answer “What can I send this model, and what does it return?”** Lead with interface and task, then align declared inputs and outputs. Show artifact references and recorded file information. Use exact relationships for provenance. Retain exact-subject Observe and Verify links where supported. Omit registry promotion stages, fabricated training lineage, automatic telemetry and inline drift charts.
 
-[Model spec](../../../../../../crates/wyrd-spec/src/card/model.rs#L23) · [Model overview](../../../../wyrd-ui-refresh/design/closeout-001-sql/cards/model.md)
+[Model spec](../../../../../../crates/wyrd-spec/src/card/model.rs#L23) · [Model overview](../../../../../inactive/wyrd-ui-refresh/design/closeout-001-sql/cards/model.md)
 
 ### 5. Data
 
 **Lead with the declared schema.** Make column names and types easy to compare. Identify declared targets, then show splits, stats and SQL only when present. Use the existing Files and Relationships paths. A baseline can be referenced by a Verifier judging something else. Follow that Verifier to results. Avoid a dataset preview, inferred quality score or automatic drift query.
 
-[Data spec](../../../../../../crates/wyrd-spec/src/card/data.rs#L21) · [Data baseline distinction](../../../../wyrd-ui-refresh/design/closeout-001-sql/cards/data.md#data-is-a-baseline-not-automatically-the-judged-subject)
+[Data spec](../../../../../../crates/wyrd-spec/src/card/data.rs#L21) · [Data baseline distinction](../../../../../inactive/wyrd-ui-refresh/design/closeout-001-sql/cards/data.md#data-is-a-baseline-not-automatically-the-judged-subject)
 
 ### 6. Agent
 
 **Lead with the exact Prompt and declared execution route.** Keep linked Prompt content readable, followed by declared tool names and sources, Run configuration and verification bindings from the exact declaration. Use the shared version chooser, relationships, Files and YAML. An actual tool invocation, token count, cost or runtime graph requires recorded evidence. Keep these outside the Agent overview.
 
-[Agent spec](../../../../../../crates/wyrd-spec/src/card/agent.rs#L351) · [Current Agent read contract](../../../../wyrd-ui-refresh/design/closeout-001-sql/cards/agent.md)
+[Agent spec](../../../../../../crates/wyrd-spec/src/card/agent.rs#L351) · [Current Agent read contract](../../../../../inactive/wyrd-ui-refresh/design/closeout-001-sql/cards/agent.md)
 
 ### 7. Service
 
 **Show what this version deploys.** Group component aliases with their exact references and declared verification bindings. Follow with deployment and telemetry correlation configuration. Keep Charts separate and label Service family scope across versions. Keep Versions, Files and YAML. A declared binding is not a pass or failure.
 
-[MLflow's trace dashboard](https://www.mlflow.org/docs/latest/genai/tracing/observe-with-traces/dashboard/) and [Langfuse metrics](https://langfuse.com/docs/metrics/overview) are useful references for investigating usage and latency. Neither establishes a direct equivalent to Wyrd's [Service declaration](../../../../../../crates/wyrd-spec/src/card/service.rs#L16). Follow the [current Service and Model/Data rules](../../../../wyrd-ui-refresh/spec.md#L140). They supersede older overview telemetry proposals. Keep Service Overview free of automatic signal queries.
+[MLflow's trace dashboard](https://www.mlflow.org/docs/latest/genai/tracing/observe-with-traces/dashboard/) and [Langfuse metrics](https://langfuse.com/docs/metrics/overview) are useful references for investigating usage and latency. Neither establishes a direct equivalent to Wyrd's [Service declaration](../../../../../../crates/wyrd-spec/src/card/service.rs#L16). Follow the [current Service and Model/Data rules](../../../../../inactive/wyrd-ui-refresh/spec.md#L140). They supersede older overview telemetry proposals. Keep Service Overview free of automatic signal queries.
 
 ## Scope guardrails
 

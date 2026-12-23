@@ -22,17 +22,17 @@ Own `spa/features/{repositories,review,delivery}/`. Restore [007’s transfers](
 
 ### 1. Configure and test a destination (WF-1/2)
 
-Extend `components/operators/{service.rs::OperatorConnectionControl,routes.rs,secrets.rs}` and workspace settings. Test `pg_operator_connection_routes.rs` and B with independent connection use, destination write and invoke grants. Reject wrong workspace, disabled, incompatible, disallowed origin, in-use deletion and rate excess.
+Extend `crates/wyrd/wyrd-server-platform/src/operators/{service.rs::OperatorConnectionControl,routes.rs}`, `crates/wyrd/wyrd-server-auth/src/operators.rs` and workspace settings. Test `pg_operator_connection_routes.rs` and B with independent connection use, destination write and invoke grants. Reject wrong workspace, disabled, incompatible, disallowed origin, in-use deletion and rate excess.
 
 From draft and saved configurations confirm target and real-page warning. Observe synthetic Slack confirmation, PagerDuty acceptance, ambiguous timeout and separate authorized history. Inspect the outbound body and read back config, bindings and executions. No draft save, verification content, execution or automatic resend.
 
-Retain E’s `pg_operator_connection_routes.rs:414` proof of redacted connection lifecycle.
+Retain E’s `pg_operator_connection_routes::admin_manages_redacted_encrypted_connections` proof of redacted connection lifecycle.
 
 From the selected Card, edit one binding and verify the new digest, unchanged sibling and prior version after reload. Reuse 005’s partial delivery fixture. Open history, page outcomes and inspect a retry after a destination change. Compare targets, current permissions, redaction, sibling visibility and provenance with the retained records. Count the directory batch and each selected read separately.
 
 ### 2. Review a commit twice (WF-3)
 
-Use `wyrd-testing/src/github.rs::GithubAppMock` through `components/github/{service.rs::GithubConnections,pull_requests.rs,extraction.rs,delivery.rs}`. Drive `pg_github_{connection,pull_requests,pull_request_extraction,delivery}.rs` and B from installation and selection through local declaration, readiness and real extraction. In `spa/features/repositories/` and Review distinguish selected versus active version, preview across versions via 004, then open `/t/:tenantKey/pulls`.
+Use `wyrd-testing/src/github.rs::GithubAppMock` through `crates/wyrd/wyrd-server-github/src/{connections.rs::GithubConnections,extraction.rs}` and `crates/wyrd/wyrd-server-verification/src/{github_pull_requests,github_delivery}.rs`. Drive `pg_github_{connection,pull_requests,pull_request_extraction,delivery}.rs` and B from installation and selection through local declaration, readiness and real extraction. In `spa/features/repositories/` and Review distinguish selected versus active version, preview across versions via 004, then open `/t/:tenantKey/pulls`.
 
 Verify 30-day, newest-first, 50-row paging and distinct generations for identical heads with multiple admitted and refused Verifiers. Count one list statement, one history and up to three dependent member statements, no empty fan-out. Compare pinned parallel loads with latest dependent loads, page one section, refresh, change scope, restore fresh history and close without fetches.
 
@@ -44,7 +44,7 @@ Follow each selected member into 004’s exact graph, step, invocation and repor
 
 Compare advisory and authored enforcement policies. No inferred verdict, aggregate verdict or new merge switch. Repeat as Card-only, execution-only, unrelated tenant and platform operator. Verify denials in the HTTP response itself.
 
-Retain E’s `pg_github_pull_request_extraction.rs:612` proof of full and incremental extraction from mock commits.
+Retain E’s `pg_github_pull_request_extraction::successive_heads_extract_the_full_then_the_incremental_change` proof of full and incremental extraction from mock commits.
 
 Extend `tests/board.integration.test.ts` for Verify → Card → review and review → execution, exact Verifier version, admitting generation, explicit report and fresh history reuse. Reassert exact selected identities and return state through all linked pages.
 

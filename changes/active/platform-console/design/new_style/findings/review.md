@@ -28,7 +28,7 @@ The 24 findings across eight files are fictional and scoped to api-compatibility
 in set E8C2. They stress the [approved Verifier navigator](../review-navigation/review.md).
 The [report contract](../../../../../../crates/wyrd-spec/src/verification/report.rs#L114)
 supplies severity, confidence, locations and optional remediation. The
-[reader specification](../../../../verification-workflow-ui/spec.md#L551)
+[reader specification](../../../../../inactive/verification-workflow-ui/spec.md#L551)
 governs source availability, feedback permissions, raw output and deep links.
 Filter the selected report locally. Fetch feedback only for the selected
 finding. Do not infer a risk score, generate a guided review or post changes.

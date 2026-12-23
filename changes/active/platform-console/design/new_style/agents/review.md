@@ -14,7 +14,7 @@ Declaration YAML
 
 - The [Agent contract](../../../../../../architecture/wyrd-design.md#agent) owns the exact Prompt, declared route, tool selection, Run configuration and verification bindings. The configured route can be overridden at invocation. [Tool selection](../../../../../../crates/wyrd-spec/src/card/agent.rs#L513) grants no permissions. The example pins an Mcp version and narrows the catalog to two names.
 - [VerificationBinding](../../../../../../crates/wyrd-spec/src/card/verifier/mod.rs#L1136) has no `runs_on` in this example. Explicit only describes activation. No verdict is implied.
-- The [Agent overview contract](../../../../wyrd-ui-refresh/design/closeout-001-sql/cards/agent.md) uses the exact Card, a page of referenced Prompts with definitions and an inbound relationship page. Diagram labels come from the declaration. No tool discovery, nested lookups, runtime metrics or verification aggregates are needed.
+- The [Agent overview contract](../../../../../inactive/wyrd-ui-refresh/design/closeout-001-sql/cards/agent.md) uses the exact Card, a page of referenced Prompts with definitions and an inbound relationship page. Diagram labels come from the declaration. No tool discovery, nested lookups, runtime metrics or verification aggregates are needed.
 - This offline study uses sample records and the approved [Prompt presentation](../prompts/review.md). Files illustrates an empty state. The separate Prompt study has its own sample of referencing Agents. Only the Prompt destination and local section navigation are demonstrated. No production changes.
 
 ## Many attached Verifiers

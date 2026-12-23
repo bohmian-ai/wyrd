@@ -26,7 +26,7 @@ Layout C does not transfer workspace credential ownership to platform administra
 
 ## Approved security revision
 
-Keep C for providers and mail. Remove Stored secrets from platform navigation and remove its browser mutation. Keep the existing HTTP/CLI operator workflow under the [approved stored-secret spec, REQ-010](../../../../stored-secret-encryption/spec.md#deployment-wrapping-key-lifecycle). Workspace Settings → Secrets remains the place to manage resource credentials.
+Keep C for providers and mail. Remove Stored secrets from platform navigation and remove its browser mutation. Keep the existing HTTP/CLI operator workflow under the [approved stored-secret spec, REQ-010](../../../../../inactive/stored-secret-encryption/spec.md#deployment-wrapping-key-lifecycle). Workspace Settings → Secrets remains the place to manage resource credentials.
 
 Reuse [WyrdKms](../../../../../../architecture/wyrd-security-posture.md#stored-secrets). Keep a fresh authenticated data key per value, scoped to its tenant or platform owner, under the configured deployment wrapping key. Use an external KMS for hosted deployments and retain the existing self-hosted options. No intermediate tenant keys, workspace KMS setup, generic decrypt action or customer key revocation promise. Bifrost, object storage and backups have separate coverage. A compromised service identity with sufficient key access and ciphertext can expose multiple tenants.
 

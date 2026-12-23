@@ -17,4 +17,4 @@ The graph groups declared components by kind. Connecting lines mean membership. 
 
 [Backstage](https://backstage.io/docs/getting-started/viewing-entity-relationships/) uses a filterable catalog graph for exploring relationships. [Datadog](https://docs.datadoghq.com/tracing/services/services_map/) derives its service map from observed traffic. Wyrd has a declaration here, so the first pattern fits. The compact grouping in C is a Wyrd design proposal.
 
-These offline examples cover Overview. Only references with companion studies link out. Charts, live verification results and the handoff to Verify remain outside the mock. The [existing Service requirements](../../../../wyrd-ui-refresh/spec.md#L140) keep the recorded Service name and resolved time range for that handoff.
+These offline examples cover Overview. Only references with companion studies link out. Charts, live verification results and the handoff to Verify remain outside the mock. The [existing Service requirements](../../../../../inactive/wyrd-ui-refresh/spec.md#L140) keep the recorded Service name and resolved time range for that handoff.

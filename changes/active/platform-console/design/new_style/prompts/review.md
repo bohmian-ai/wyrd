@@ -14,7 +14,7 @@ Open `Prompt/return-triage@2.3.0`. Find what the model should do when informatio
 
 ## Wyrd boundaries
 
-Use the approved [shared frame](../card-detail/review.md) with [Prompt-specific rules](../../../../wyrd-ui-refresh/design/closeout-001-sql/cards/prompt.md). The [Prompt contract](../../../../../../architecture/wyrd-design.md#prompt) owns authored messages, native format, settings and derived status. Variables come from status, text first and media second when supplied. Color and hover are supplementary. Used by lists exact Agent references. Other relationships exclude those Agents.
+Use the approved [shared frame](../card-detail/review.md) with [Prompt-specific rules](../../../../../inactive/wyrd-ui-refresh/design/closeout-001-sql/cards/prompt.md). The [Prompt contract](../../../../../../architecture/wyrd-design.md#prompt) owns authored messages, native format, settings and derived status. Variables come from status, text first and media second when supplied. Color and hover are supplementary. Used by lists exact Agent references. Other relationships exclude those Agents.
 
 The [current comparison owner](../../../../../../crates/wyrd/wyrd-server/wyrd-ui/packages/ui/src/lib/cards.ts#L385) compares authored fields and derived variable lists after an explicit choice. The example keeps variables unchanged. Overview has no predecessor lookup, playground, deployment labels, usage charts or telemetry reads.
 

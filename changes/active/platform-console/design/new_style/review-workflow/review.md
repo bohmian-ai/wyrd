@@ -81,7 +81,7 @@ Never infer a report by scanning JSON or matching a step name. Use server
 selection and source placement. Present extraction only when its retained
 value is available. Separate captured returns from published artifacts.
 
-Keep the [review reader contract](../../../../verification-workflow-ui/spec.md#L551)
+Keep the [review reader contract](../../../../../inactive/verification-workflow-ui/spec.md#L551)
 and [execution budgets](../../backend-reads.md#L197). Fetch the selected report
 and feedback progressively. A review set must not fetch every member's details.
 Preserve the user's set, execution, result, producer, item, attempt and finding.

@@ -16,10 +16,10 @@ A developer must be able to sign in, verify an exact Card version, inspect a res
 
 | Earlier agreement | Governing behavior for the rebuilt console |
 | --- | --- |
-| [Verification workflow REQ-003](../verification-workflow-ui/spec.md#L116) | Q-1–5 and WF-3 move discovery into typed Rust projections. Keep unfinished rows, pinned identities, authorized facets and retained-parent checks. |
-| [UI integration](../wyrd-ui-main-integration/spec.md#L1524) including REQ-034/035 | RT-1–7 and VIS-1 replace previous rendering, package, browser key recovery, external view authoring, Node executor and MCP App requirements. Preserve console journeys, MCP discovery, tool authorization and headless reads. |
-| [Capture reservation](../benchmark-latency-diagnosis/spec.md#L418) | ADM-4 replaces the standalone capture wait, reservation and saturation refusal. Preserve enforcement, accounting and attributable loss. |
-| [Stored secret lifecycle](../stored-secret-encryption/spec.md#deployment-wrapping-key-lifecycle) | ADM-3 restricts maintenance and emergency recovery to separately authorized headless operators. Workspace-managed credential changes and deployment wrapping remain separate. |
+| [Verification workflow REQ-003](../../inactive/verification-workflow-ui/spec.md#L116) | Q-1–5 and WF-3 move discovery into typed Rust projections. Keep unfinished rows, pinned identities, authorized facets and retained-parent checks. |
+| [UI integration](../../inactive/wyrd-ui-main-integration/spec.md#L1524) including REQ-034/035 | RT-1–7 and VIS-1 replace previous rendering, package, browser key recovery, external view authoring, Node executor and MCP App requirements. Preserve console journeys, MCP discovery, tool authorization and headless reads. |
+| [Capture reservation](../../inactive/benchmark-latency-diagnosis/spec.md#L418) | ADM-4 replaces the standalone capture wait, reservation and saturation refusal. Preserve enforcement, accounting and attributable loss. |
+| [Stored secret lifecycle](../../inactive/stored-secret-encryption/spec.md#deployment-wrapping-key-lifecycle) | ADM-3 restricts maintenance and emergency recovery to separately authorized headless operators. Workspace-managed credential changes and deployment wrapping remain separate. |
 
 ## How to apply this contract
 

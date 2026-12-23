@@ -51,15 +51,19 @@ and alongside the other journeys in its task. The combined historical filters
 below cross task boundaries and are not per-task gates.
 
 ```bash
-# 001 — directory, grants and warm routing. Use 001's identity-provider command for human renewal.
-mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration --no-fail-fast -E "test(/pg_principal_roles::console_(directory_controls|transport_controls|bearer_discovery|known_workspace|changed_workspace|machine_grant|rejects_undiscoverable_bearer)$/)"'
+# 001 — directory, grants and warm routing. Human renewal runs in the identity lifecycle, which must execute
+# identity_e2e::{console_grant_and_refresh_workspace,tenant_callback_refusal_journey,tenant_human_login_journey,revoking_a_human_kills_the_session_refresh_authority}.
+mise run test:identity:journey
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-testing --test server_platform --no-fail-fast -E "test(/pg_principal_roles::console_(directory_controls|transport_controls|bearer_discovery|known_workspace|changed_workspace|machine_grant|rejects_undiscoverable_bearer)$/)"'
 
 # 002 — independent grants, human sessions and current vocabulary. Delivery replacement runs in 005.
 mise exec -- cargo nextest run --locked -p wyrd-spec --lib --no-fail-fast -E 'test(=auth::access::tests::console_independent_reads) | test(=auth::access::tests::compile_applies_operations_at_the_binding_scope)'
-mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-server --test integration --no-fail-fast -E "test(=pg_principal_roles::console_permission_catalog) | test(=pg_browser_sessions::console_service_key_is_headless_only) | test(=pg_browser_sessions::browser_session_requests_enforce_origin_and_bearer_precedence) | test(=pg_browser_sessions::local_signup_login_and_password_lifecycle) | test(=pg_browser_sessions::user_keys_preserve_owner_scope_and_credential_lifecycle)"'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cargo nextest run --locked -p wyrd-testing --test server_platform --no-fail-fast -E "test(=pg_principal_roles::console_permission_catalog) | test(=pg_browser_sessions::console_service_key_is_headless_only) | test(=pg_browser_sessions::browser_session_requests_enforce_origin_and_bearer_precedence) | test(=pg_browser_sessions::local_signup_login_and_password_lifecycle) | test(=pg_browser_sessions::user_keys_preserve_owner_scope_and_credential_lifecycle)"'
 
 # 003 — after embedding the SPA, exercise Account without starting the Node host.
-mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && WYRD_UI_BOARD_FILTER="^Workspace shell keeps" cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-fail-fast -E "test(=pg_router_smoke::console_deep_link) | test(=identity_ui_e2e::board_ui_journey)"'
+# The Board filter is for focused work only; final evidence runs the whole active suite unfiltered.
+mise run dev:journey -- server_transport 'test(=pg_router_smoke::console_deep_link)'
+WYRD_UI_BOARD_FILTER='^Workspace shell keeps' mise run test:board:ui
 ```
 
 003B preserves interactive deep-link login. 004 restores populated Verify entry.
@@ -129,7 +133,7 @@ Compare the palette baseline `95fb880c4708288bbd06eef5e348078160d38adb` with tes
 
 ### Command key
 
-Run from the repository root. Server paths in tasks are relative to `crates/wyrd/wyrd-server/src`, integration modules to `crates/wyrd/wyrd-server/tests/integration`, UI paths to `crates/wyrd/wyrd-server/wyrd-ui` and sibling crate names to their family directory. Each command below selects the test sites in the tasks. C3, C4 and C5 share one nextest selection. E includes the shared inline declaration. R separates supported and retired declarations from that positive case.
+Run from the repository root. After S09–S21 decomposition, domain server paths live in their owning `crates/wyrd/wyrd-server-{foundation,otlp-codec,outbox,bifrost,auth,http,github,registry,analytics,gateway,verification,platform,mcp}/src` packages, composition-root paths live in `crates/wyrd/wyrd-server/src`, server integration modules live in `crates/wyrd/wyrd-testing/tests/{server_transport,server_platform,server_registry,server_verification}` (run via `mise run dev:journey -- <target> <filter>` or `cargo nextest run --locked -p wyrd-testing --test <target>`), UI paths are relative to `crates/wyrd/wyrd-server/wyrd-ui`, and sibling crate names refer to their family directory. Each command below selects the active test sites in the tasks. C3, C4 and C5 share one nextest selection. E includes the shared inline declaration. R separates supported and retired declarations from that positive case.
 
 ```sh
 # C1
@@ -137,31 +141,31 @@ mise exec -- cargo nextest run --locked -p wyrd-client --lib -E 'test(=config::t
 # C3, C4, C5
 mise exec -- cargo nextest run --locked -p wyrd-spec --lib -E 'test(=foundation_contracts_tests::console_card_inventory) | test(=auth::access::tests::console_independent_reads) | test(=auth::access::tests::compile_applies_operations_at_the_binding_scope) | test(=card::verifier::tests::console_binding_activation)'
 # C6
-mise exec -- cargo nextest run --locked -p wyrd-server --lib -E 'test(=components::usage::service::tests::console_storage_minute) | test(=components::usage::service::tests::console_ingress_prices)'
+mise exec -- cargo nextest run --locked -p wyrd-server-analytics --lib -E 'test(=usage::service::tests::console_storage_minute) | test(=usage::service::tests::console_ingress_prices)'
 # E and S, in one isolated repository PostgreSQL lifecycle
 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc '
 mise run db:migrate:all:inner || exit 1
-cargo nextest run --locked -p wyrd-server --test integration -E "test(=pg_verification_routes::local_publication_downloads_redeem_under_verifier_read) |
-  test(=pg_router_smoke::console_deep_link) |
-  test(=pg_principal_roles::console_permission_catalog) |
+failed=0
+cargo nextest run --locked -p wyrd-testing --test server_transport --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_router_smoke::console_deep_link) |
+  test(=pg_openapi_contract::the_served_document_describes_the_composed_surface)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_platform --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_principal_roles::console_permission_catalog) |
   test(=pg_principal_roles::console_overview_owner_costs) |
-  test(=pg_card_declaration_route::console_schedule_belongs_to_binding) |
-  test(=pg_openapi_contract::the_served_document_describes_the_composed_surface) |
   test(=pg_browser_sessions::browser_session_requests_enforce_origin_and_bearer_precedence) |
-  test(=pg_verification_routes::details_preserve_retained_execution_evidence) |
-  test(=pg_analytics::dashboard_panels_run_independently_as_the_viewer) |
+  test(=pg_operator_connection_routes::admin_manages_redacted_encrypted_connections) |
+  test(=platform_admin_e2e::console::platform_console_sessions_end_on_every_replica) |
+  test(=platform_admin_e2e::tenant_policy::policy_reads_cost_fixed_statements_however_many_rules)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_registry --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_analytics::dashboard_panels_run_independently_as_the_viewer) |
   test(=pg_analytics::dashboard_pins_cost_constant_statements_whatever_the_panel_count) |
+  test(=pg_card_declaration_route::console_schedule_belongs_to_binding) |
   test(=pg_experiment_tracking::recorded_reads_survive_a_missing_coordination_row) |
   test(=pg_experiment_tracking::run_files_list_current_completed_outputs_in_path_order) |
-  test(=pg_operator_connection_routes::admin_manages_redacted_encrypted_connections) |
   test(=pg_github_pull_requests::retained_reads_resolve_current_and_history_membership) |
-  test(=pg_github_pull_request_extraction::successive_heads_extract_the_full_then_the_incremental_change) |
-  test(=platform_admin_e2e::console::platform_console_sessions_end_on_every_replica) |
-  test(=platform_admin_e2e::tenant_policy::policy_reads_cost_fixed_statements_however_many_rules)"
-edge=$?
-cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E "test(=usage::console_capacity_is_not_history) |
-  test(=usage::a_read_resolves_its_principal_state_and_accounting_start_once)" || exit 1
-exit "$edge"'
+  test(=pg_github_pull_request_extraction::successive_heads_extract_the_full_then_the_incremental_change)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_verification --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_verification_routes::local_publication_downloads_redeem_under_verifier_read) |
+  test(=pg_verification_routes::details_preserve_retained_execution_evidence)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=usage::console_capacity_is_not_history) |
+  test(=usage::a_read_resolves_its_principal_state_and_accounting_start_once)" || failed=1
+exit "$failed"'
 # B and I, current embedded Chromium journeys
 mise run test:board:ui
 mise run test:identity:ui
@@ -189,34 +193,15 @@ Use the same server test paths as E, S and B. X follows task order, then uses Sc
 ```sh
 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc '
 mise run db:migrate:all:inner || exit 1
+failed=0
 # X
-cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E "test(=pg_router_smoke::console_resource_miss) |
+cargo nextest run --locked -p wyrd-testing --test server_transport --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_router_smoke::console_resource_miss) |
   test(=pg_router_smoke::console_deep_link) |
-  test(=pg_browser_sessions::browser_session_authority_is_tenant_bound_and_revocable) |
+  test(=pg_grpc_ingest_smoke::embedded_ingest_resolves_catalog_and_durably_acknowledges_arrow)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_platform --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_browser_sessions::browser_session_authority_is_tenant_bound_and_revocable) |
   test(=pg_browser_sessions::local_signup_login_and_password_lifecycle) |
   test(=pg_browser_sessions::scoped_invitations_enroll_exactly_their_assignments) |
   test(=pg_browser_sessions::user_keys_preserve_owner_scope_and_credential_lifecycle) |
-  test(=pg_grpc_ingest_smoke::embedded_ingest_resolves_catalog_and_durably_acknowledges_arrow) |
-  test(=pg_analytics::home_points_each_user_at_an_ordinary_dashboard_of_their_own) |
-  test(=pg_analytics::a_list_page_reaches_readable_assets_past_unreadable_ones) |
-  test(=pg_analytics::an_abandoned_or_overdue_family_run_stops_on_the_server) |
-  test(=pg_approvals::a_pending_approval_is_decided_once_and_resumes_the_same_execution) |
-  test(=pg_approvals::a_decision_made_while_stopped_finishes_after_a_restart) |
-  test(=pg_card_declaration_route::family_versions_list_by_semver_precedence_through_the_public_client) |
-  test(=pg_card_declaration_route::card_reads_list_latest_and_delete_are_tenant_safe) |
-  test(=pg_card_declaration_route::versionless_targets_bind_exactly_or_refuse_before_writes) |
-  test(=pg_experiment_tracking::previews_read_published_files_through_the_artifact_reader) |
-  test(=pg_hosted_artifacts::artifact_reads_refuse_before_use) |
-  test(=pg_hosted_artifacts::evidence_metadata_is_resolved_once) |
-  test(=pg_verification_runtime::schedulers_create_one_run_per_occurrence_across_ticks_and_restart) |
-  test(=pg_verification_groups::pending_groups_debounce_and_stop_after_handoff) |
-  test(=pg_operator_delivery::failed_verdict_fans_out_to_every_provider_independently) |
-  test(=pg_operator_delivery::next_attempt_on_another_replica_uses_the_rotated_credential) |
-  test(=pg_operator_delivery::revoked_connection_fails_closed_and_key_outage_retries) |
-  test(=pg_operator_delivery::ambiguous_pagerduty_retry_reuses_the_dedup_key) |
-  test(=pg_github_delivery::a_code_review_report_becomes_one_check_and_one_comment_review) |
-  test(=pg_github_delivery::each_execution_selects_its_report_from_its_accepted_final_outputs) |
-  test(=pg_github_delivery::a_delivered_execution_reads_the_same_after_queue_cleanup) |
   test(=pg_principal_roles::console_overview_owner_costs) |
   test(=pg_principal_roles::direct_service_bindings_are_idempotent) |
   test(=pg_principal_roles::exact_card_grants_must_name_a_registered_version_of_their_family) |
@@ -225,27 +210,48 @@ cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -
   test(=platform_admin_e2e::console::removing_platform_oidc_refuses_a_callback_already_exchanging_its_code) |
   test(=platform_admin_e2e::console::destructive_console_changes_need_fresh_password_proof) |
   test(=platform_admin_e2e::signup::signup_cannot_claim_a_reserved_slug) |
-  test(=platform_admin_e2e::signup::completion_consumes_either_proof_and_recovers_its_own_claim) |
+  test(=platform_admin_e2e::signup::completion_consumes_either_proof_and_recovers_its_own_claim)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_registry --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_analytics::home_points_each_user_at_an_ordinary_dashboard_of_their_own) |
+  test(=pg_analytics::a_list_page_reaches_readable_assets_past_unreadable_ones) |
+  test(=pg_analytics::an_abandoned_or_overdue_family_run_stops_on_the_server) |
+  test(=pg_card_declaration_route::family_versions_list_by_semver_precedence_through_the_public_client) |
+  test(=pg_card_declaration_route::card_reads_list_latest_and_delete_are_tenant_safe) |
+  test(=pg_card_declaration_route::versionless_targets_bind_exactly_or_refuse_before_writes) |
+  test(=pg_experiment_tracking::previews_read_published_files_through_the_artifact_reader) |
+  test(=pg_github_delivery::a_code_review_report_becomes_one_check_and_one_comment_review) |
+  test(=pg_github_delivery::each_execution_selects_its_report_from_its_accepted_final_outputs) |
+  test(=pg_github_delivery::a_delivered_execution_reads_the_same_after_queue_cleanup) |
   test(=pg_card_declaration_route::measured_capacity_refusal_clears_after_explicit_deletion) |
-  test(=pg_card_declaration_route::compensation_records_inventory_deletion)"
-cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E "test(=usage::accepted_rows_are_counted_once_and_read_by_their_tenant) |
+  test(=pg_card_declaration_route::compensation_records_inventory_deletion)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_verification --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_approvals::a_pending_approval_is_decided_once_and_resumes_the_same_execution) |
+  test(=pg_approvals::a_decision_made_while_stopped_finishes_after_a_restart) |
+  test(=pg_hosted_artifacts::artifact_reads_refuse_before_use) |
+  test(=pg_hosted_artifacts::evidence_metadata_is_resolved_once) |
+  test(=pg_verification_runtime::schedulers_create_one_run_per_occurrence_across_ticks_and_restart) |
+  test(=pg_verification_groups::pending_groups_debounce_and_stop_after_handoff) |
+  test(=pg_operator_delivery::failed_verdict_fans_out_to_every_provider_independently) |
+  test(=pg_operator_delivery::next_attempt_on_another_replica_uses_the_rotated_credential) |
+  test(=pg_operator_delivery::revoked_connection_fails_closed_and_key_outage_retries) |
+  test(=pg_operator_delivery::ambiguous_pagerduty_retry_reuses_the_dedup_key)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=usage::accepted_rows_are_counted_once_and_read_by_their_tenant) |
   test(=usage::a_resent_or_taken_over_delivery_counts_once) |
   test(=usage::staged_summaries_survive_restart_and_an_ambiguous_publication_once) |
   test(=usage::late_summaries_update_their_original_hours_and_days) |
   test(=usage::a_read_issues_three_queries_whatever_its_range_sources_or_inventory) |
   test(=usage::storage_reconciler_heals_unrecorded_standalone_creates_and_deletes) |
-  test(=usage::pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage)"
+  test(=usage::pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage)" || failed=1
 # Y
-cargo nextest run --locked -p wyrd-server --lib --run-ignored=all -E "test(=components::gateway::pg_invocation_tests::console_capture_pressure_preserves_dispatch_and_spend) |
-  test(=components::gateway::pg_invocation_tests::gateway_capture_records_metadata_under_every_policy_and_never_affects_the_call) |
-  test(=components::gateway::pg_invocation_tests::gateway_budgets_charge_every_subject_and_target_combination) |
-  test(=components::gateway::pg_invocation_tests::report_only_budgets_leave_unpriced_cost_unknown)"
-cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E "test(=pg_browser_sessions::console_service_key_is_headless_only) |
-  test(=pg_experiment_tracking::run_files_list_current_completed_outputs_in_path_order) |
+cargo nextest run --locked -p wyrd-testing --test server_platform --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_browser_sessions::console_service_key_is_headless_only) |
   test(=platform_admin_e2e::tenant_policy::tenant_and_operator_sources_compose_at_one_revision) |
-  test(=platform_admin_e2e::tenant_policy::member_limit_refuses_users_and_pricing_is_operator_scheduled)"
-cargo nextest run --locked -p wyrd-testing --test scribe -P journey --test-threads=1 --run-ignored=all -E "test(=usage::pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage) |
-  test(=usage::staged_summaries_survive_restart_and_an_ambiguous_publication_once)"'
+  test(=platform_admin_e2e::tenant_policy::member_limit_refuses_users_and_pricing_is_operator_scheduled)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_registry --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_experiment_tracking::run_files_list_current_completed_outputs_in_path_order)" || failed=1
+cargo nextest run --locked -p wyrd-server-gateway --lib --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_invocation_tests::console_capture_pressure_preserves_dispatch_and_spend) |
+  test(=pg_invocation_tests::gateway_capture_records_metadata_under_every_policy_and_never_affects_the_call) |
+  test(=pg_invocation_tests::gateway_budgets_charge_every_subject_and_target_combination) |
+  test(=pg_invocation_tests::report_only_budgets_leave_unpriced_cost_unknown)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all --no-tests=fail --no-fail-fast --test-threads=1 -E "test(=usage::pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage) |
+  test(=usage::staged_summaries_survive_restart_and_an_ambiguous_publication_once)" || failed=1
+exit "$failed"'
 # Historical browser selections are indexed by original title in the ledger.
 ```
 
@@ -262,33 +268,33 @@ Run C1, C3–5 and B above. The direct Rust page check uses the fixture server o
 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc '
 mise run db:migrate:all:inner || exit 1
 failed=0
-cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-fail-fast -E "test(=pg_browser_sessions::browser_session_requests_enforce_origin_and_bearer_precedence) |
+cargo nextest run --locked -p wyrd-testing --test server_transport --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_router_smoke::console_resource_miss) |
+  test(=pg_router_smoke::console_deep_link)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_platform --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_browser_sessions::browser_session_requests_enforce_origin_and_bearer_precedence) |
   test(=pg_browser_sessions::browser_session_authority_is_tenant_bound_and_revocable) |
   test(=pg_browser_sessions::user_keys_preserve_owner_scope_and_credential_lifecycle) |
   test(=pg_browser_sessions::console_service_key_is_headless_only) |
-  test(=pg_router_smoke::console_resource_miss) |
-  test(=pg_router_smoke::console_deep_link) |
-  test(=pg_card_declaration_route::console_schedule_belongs_to_binding) |
-  test(=pg_card_declaration_route::console_retired_declarations) |
-  test(=pg_experiment_tracking::run_files_list_current_completed_outputs_in_path_order) |
-  test(=pg_verification_routes::local_publication_downloads_redeem_under_verifier_read) |
-  test(=pg_github_pull_requests::retained_reads_resolve_current_and_history_membership) |
-  test(=pg_operator_delivery::next_attempt_on_another_replica_uses_the_rotated_credential) |
   test(=pg_principal_roles::console_permission_catalog) |
   test(=pg_principal_roles::console_overview_owner_costs) |
   test(=pg_principal_roles::exact_card_grants_must_name_a_registered_version_of_their_family) |
-  test(=pg_principal_roles::provisioning_a_services_roles_requires_tenant_administration)" || failed=1
-cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E "test(=pg_experiment_tracking::console_zero_is_not_missing) |
-  test(=pg_principal_roles::console_tenant_directory_cutover)" || failed=1
-cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-fail-fast -E "test(=pg_card_declaration_route::console_supported_declarations)" || failed=1
-cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-fail-fast -E "test(=platform_admin_e2e::tenant_policy::either_source_rejects_new_ingress_whatever_the_other_reports)" || failed=1
-cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all -E "test(=platform_telemetry::tenant_work_reads_back_as_a_safe_platform_trace)" || failed=1
-cargo nextest run --locked -p wyrd-server --lib --run-ignored=all -E "test(=components::gateway::pg_invocation_tests::console_ordinary_capture_saturation) |
-  test(=components::gateway::pg_invocation_tests::console_capture_pressure_preserves_dispatch_and_spend) |
-  test(=components::gateway::pg_invocation_tests::gateway_capture_records_metadata_under_every_policy_and_never_affects_the_call) |
-  test(=components::gateway::pg_invocation_tests::gateway_budgets_charge_every_subject_and_target_combination) |
-  test(=components::gateway::pg_invocation_tests::report_only_budgets_leave_unpriced_cost_unknown)" || failed=1
-cargo nextest run --locked -p wyrd-testing --test scribe -P journey --test-threads=1 --run-ignored=all -E "test(=usage::pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage) |
+  test(=pg_principal_roles::provisioning_a_services_roles_requires_tenant_administration) |
+  test(=pg_principal_roles::console_tenant_directory_cutover) |
+  test(=platform_admin_e2e::tenant_policy::either_source_rejects_new_ingress_whatever_the_other_reports)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_registry --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_card_declaration_route::console_schedule_belongs_to_binding) |
+  test(=pg_card_declaration_route::console_retired_declarations) |
+  test(=pg_experiment_tracking::run_files_list_current_completed_outputs_in_path_order) |
+  test(=pg_github_pull_requests::retained_reads_resolve_current_and_history_membership) |
+  test(=pg_experiment_tracking::console_zero_is_not_missing) |
+  test(=pg_card_declaration_route::console_supported_declarations)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server_verification --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_verification_routes::local_publication_downloads_redeem_under_verifier_read) |
+  test(=pg_operator_delivery::next_attempt_on_another_replica_uses_the_rotated_credential)" || failed=1
+cargo nextest run --locked -p wyrd-server-gateway --lib --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=pg_invocation_tests::console_ordinary_capture_saturation) |
+  test(=pg_invocation_tests::console_capture_pressure_preserves_dispatch_and_spend) |
+  test(=pg_invocation_tests::gateway_capture_records_metadata_under_every_policy_and_never_affects_the_call) |
+  test(=pg_invocation_tests::gateway_budgets_charge_every_subject_and_target_combination) |
+  test(=pg_invocation_tests::report_only_budgets_leave_unpriced_cost_unknown)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test server -P journey --run-ignored=all --no-tests=fail --no-fail-fast -E "test(=platform_telemetry::tenant_work_reads_back_as_a_safe_platform_trace)" || failed=1
+cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all --no-tests=fail --no-fail-fast --test-threads=1 -E "test(=usage::pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage) |
   test(=usage::staged_summaries_survive_restart_and_an_ambiguous_publication_once) |
   test(=usage::console_ambiguous_publication) |
   test(=usage::console_storage_lifetime) |
@@ -332,7 +338,7 @@ Use B for Board, Account and Spike interactions, I for provider-dependent Accoun
 
 ### Server evidence key
 
-Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md#embedded-host-and-rust-contracts) for Usage and Experiment until their browser phases return. For other server integration cases use E’s migrated PostgreSQL lifecycle and `mise exec -- cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E 'test(=module::case)'` with the exact selector below. GW uses `--lib` in place of `--test integration`. Telemetry and Usage use the R and S journey selections above. Record added selectors when implemented.
+Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md#embedded-host-and-rust-contracts) for Usage and Experiment until their browser phases return; run both as in [Experiment browser selection](#experiment-browser-selection). After S09–S21, run server integration cases through E’s migrated PostgreSQL lifecycle with `mise exec -- cargo nextest run --locked -p wyrd-testing --test <target> --run-ignored=all -E 'test(=module::case)'` (or `mise run dev:journey -- <target> 'test(=module::case)'`) selecting the owning target (`server_transport`, `server_platform`, `server_registry`, or `server_verification`). GW uses `-p wyrd-server-gateway --lib` (`pg_administration_tests::*` / `pg_invocation_tests::*`). Telemetry and Usage use the `wyrd-testing --test server` and `wyrd-testing --test scribe` journey selections above. Record added selectors when implemented.
 
 **003B server-proof sweep (`2c090fced6a6d25ff7a3da063a720df83ddef85a+003B`, extended in `003B-R1`/`003B-R2` over `ec66c47eff79ddb7cee9c2bc8954754a41145a95`):** All keys below were executed on the 003B candidate prior to deleting the retired application (`26/26` migrated `wyrd-server::integration` cases + `usage_ui_journey` + `experiment_ui_journey` + `GW` + `Telemetry` + `Usage` Scribe + `MCP` + `Pure` all **PASS**). `003B-R1`/`003B-R2` closed displaced server proof gaps (`FIND-003B-12`–`14`) with exact `CardFilePreview` & download refusals, shared-cookie foreign/same-origin cancel, 4-tuple keyset PR membership continuation, exact Experiment native-table values & bidirectional refusal matrix, SDK terminal + exact RBAC refusal parity, and SDK/MCP cancellation (`pg_browser_sessions::displaced_console_server_transfers_preserve_reads_previews_and_refusals`, `pg_durable_verifier_work::terminal_selection_and_inspection_use_run_state`, `pg_github_pull_requests::retained_reads_resolve_current_and_history_membership`, `components::gateway::pg_invocation_tests::gateway_invocation_authorizes_each_model_and_accounts_attempts`, `wyrd-testing::server platform_telemetry::fleet_metrics_are_safe_and_reauthorized_on_every_read`, `pg_experiment_ui_e2e::experiment_ui_journey`, `wyrd-testing::oracle mcp::pg_tests::sdk_and_mcp_agree_on_card_tables_parameterized_query_and_refusal`, `wyrd-testing::oracle mcp::pg_tests::agent_runs_three_table_analytical_query_through_mcp`, and `wyrd-testing::oracle prepared_scalar::prepared_scalar_in_flight_cancellation_retains_charge_and_settles` — all **PASS**).
 
@@ -347,7 +353,7 @@ Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B
 | Mail | `platform_admin_e2e::signup::email_signup_proves_a_mailbox_in_the_browser_that_asked`, `platform_admin_e2e::signup::signup_cannot_claim_a_reserved_slug` and `identity_ui_e2e::onboarding_ui_journey` |
 | SSO | `identity_ui_e2e::production_ui_journey` (real Chromium multi-replica SSO crossing & Keycloak↔Dex switching through test-only transport forwarder), plus `identity_e2e::tenant_provider_switch_journey` and `identity_e2e::tenant_connection_session_cutoff_journey` |
 | G | `pg_principal_roles::access_changes_reach_another_replica_within_the_bound` and `pg_principal_roles::principal_choices_page_and_resolve_referenced_ids` |
-| GW | `components::gateway::pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements`, `components::gateway::pg_invocation_tests::gateway_invocation_authorizes_each_model_and_accounts_attempts`, and 51-model `bifrost.gateway.calls` paging in `pg_browser_sessions::displaced_console_server_transfers_preserve_reads_previews_and_refusals` |
+| GW | `wyrd-server-gateway --lib` `pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements`, `pg_invocation_tests::gateway_invocation_authorizes_each_model_and_accounts_attempts`, and 51-model `bifrost.gateway.calls` paging in `wyrd-testing --test server_platform` `pg_browser_sessions::displaced_console_server_transfers_preserve_reads_previews_and_refusals` |
 | V | `pg_verification_routes::details_preserve_retained_execution_evidence`, `pg_durable_verifier_work::terminal_selection_and_inspection_use_run_state` (`invocations?limit=1` cursor pagination + `limit=200`), and seeded execution inputs/cancel in `pg_browser_sessions::displaced_console_server_transfers_preserve_reads_previews_and_refusals` |
 | O / Query | `pg_browser_sessions::displaced_console_server_transfers_preserve_reads_previews_and_refusals` (OTLP Logs, Metrics, multi-span Traces via `encode(trace_id, 'hex') = $1`, and cards-only `403 WYRD_PERMISSION_403_DENIED_RBAC` refusal). Measure new typed plans in 004. |
 | D | `pg_analytics::dashboard_panels_run_independently_as_the_viewer` and `pg_analytics::saved_assets_persist_as_pinned_immutable_revisions` |
@@ -366,46 +372,46 @@ Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B
 
 | Original line and case | Server | First task | Required observations | Completed browser proof |
 | --- | --- | --- | --- | --- |
-| 216 · `17: with equal bounds and selections, a same-document workspace change shows only the destination, holding its support and dropping the older replies` | V+O | 004 | Equal bounds and facets across tenants on Verify and Logs. Show B rows before B support, clear A labels and counts immediately and discard late A facets. | Open |
-| 282 · `07: drag and reset show only the resulting window, whatever order support replies in` | O+V | 004 | Brush Logs then reset. Remove stale totals while pending and keep reset rows and facets through reversed replies. Repeat with an empty Verify interval. | Open |
-| 355 · `07 traces: Spans / min, totals, timeline and facets follow the brushed and reset window, whatever order support replies in` | O | 004 | Recalculate Spans/min, distinct trace totals, timeline, status and first 50 rows for brushed and reset windows. Hide stale overview and reject late support. | Open |
-| 419 · `08: facets follow the URL through paging, close, Back and Forward at two sizes, and Logs keeps an explicit empty choice` | O | 004 | At 70 and 3 records open one facet, page only the list, close without reads. Back and Forward restore URL, counts and selection. Preserve explicit empty Logs facets through reload. | Open |
-| 525 · `03: the execution resource refuses a cancel from another origin before reading the session, and a same-origin cancel reaches its execution once` | Origin+V | 004 | Foreign cancel returns 403 WYRD_AUTH_403_ORIGIN_REFUSED before session resolution with zero dispatch. Same-origin authorized control targets the selected execution exactly once. Observe durable outcome. | Open |
+| 216 · `17: with equal bounds and selections, a same-document workspace change shows only the destination, holding its support and dropping the older replies` | V+O | 004 | Equal bounds and facets across tenants on Verify and Logs. Show B rows before B support, clear A labels and counts immediately and discard late A facets. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Metrics lifecycle Account workspace replacement`, `Verify population authorization and restoration`, `Verify budgets independent support and probe sensitivity`) via `mise run test:board:ui` |
+| 282 · `07: drag and reset show only the resulting window, whatever order support replies in` | O+V | 004 | Brush Logs then reset. Remove stale totals while pending and keep reset rows and facets through reversed replies. Repeat with an empty Verify interval. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Verify budgets independent support and probe sensitivity`, `Investigation Live hold and brush`, `Logs selected detail and history`) via `mise run test:board:ui` |
+| 355 · `07 traces: Spans / min, totals, timeline and facets follow the brushed and reset window, whatever order support replies in` | O | 004 | Recalculate Spans/min, distinct trace totals, timeline, status and first 50 rows for brushed and reset windows. Hide stale overview and reject late support. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Overview filtered analytical quantities`, `Overview independent service and failure sections`, `Trace origin and exact correlated logs`) via `mise run test:board:ui` |
+| 419 · `08: facets follow the URL through paging, close, Back and Forward at two sizes, and Logs keeps an explicit empty choice` | O | 004 | At 70 and 3 records open one facet, page only the list, close without reads. Back and Forward restore URL, counts and selection. Preserve explicit empty Logs facets through reload. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Facets independent cache and continuation`, `Facets autocomplete and off-page selections`, `Logs selected detail and history`) via `mise run test:board:ui` |
+| 525 · `03: the execution resource refuses a cancel from another origin before reading the session, and a same-origin cancel reaches its execution once` | Origin+V | 004 | Foreign cancel returns 403 WYRD_AUTH_403_ORIGIN_REFUSED before session resolution with zero dispatch. Same-origin authorized control targets the selected execution exactly once. Observe durable outcome. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Investigation transport retries and cancellation`, `Execution recovery distinguishes unknown and terminal outcomes`) via `mise run test:board:ui` |
 | 576 · `05: Home and Account documents read the selected session and the profile once, Account enumerates sessions apart, and the shell names a human or its API key` | S+A | 003B | Cold Account resolves selected session, human profile and all sessions once each. Display username and refuse browser key authentication. | PASS (`2c090fced6+003B`) — `tests/account.integration.test.ts` · `Account cold load overlaps session and route module, proves real cursor continuation, warm reuse, zero-read shell, and live negative controls` + `tests/production-auth.integration.test.ts` · `OIDC-off credential UI` via `mise run test:board:ui` & `mise run test:identity:ui` |
-| 576 · `05: Home and Account documents read the selected session and the profile once, Account enumerates sessions apart, and the shell names a human or its API key` | S+A | 004 | Home resolves selected session and profile once, never enumerates all sessions. Verify the same human label at both widths. | Open |
+| 576 · `05: Home and Account documents read the selected session and the profile once, Account enumerates sessions apart, and the shell names a human or its API key` | S+A | 004 | Home resolves selected session and profile once, never enumerates all sessions. Verify the same human label at both widths. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Home independent sections and selection recovery`) + `tests/account.integration.test.ts` via `mise run test:board:ui` |
 | 609 · `05: the next request after an authority change reflects the current authority` | G | 008 | Deny people listing, grant access and show actual members on the same session’s next request. | Open |
 | 635 · `05: Gateway Overview pages its models through the models resource alone` | GW | 008 | First 50 models exclude m50. Next page shows m50 without m00 and reads only model continuation. | Open |
 | 663 · `10: an execution opens its exact Verifier version and its pull request at the generation that admitted it, from the page and from the Verify row` | V | 006 | Open the exact executed Verifier 1.0.0 despite a newer version from execution and Verify. | Open |
 | 663 · `10: an execution opens its exact Verifier version and its pull request at the generation that admitted it, from the page and from the Verify row` | PR | 007 | Compare grouped Verify row and execution links to repository 4242 and distinct admitting generations for cancelled and queued members. | Open |
-| 714 · `09: Older then Newer returns to the first page, and a population or sort change starts over` | O+V | 004 | Older then Newer restores the identical first 50 Logs IDs and Verify times. Population change drops cursor, reversed sort restarts in correct order. | Open |
-| 765 · `07 dashboard: a drag reruns every panel in one batch, reset reuses the loaded answer, and the final range wins` | D | 004 | Brush all panels in one batch, reset to loaded totals without a run, race two drags and keep final total and errors. | Open |
-| 819 · `13: narrow reading follows saved positions; Escape keeps the saved bounds unwritten; a kept keyboard edit saves and reloads exactly` | D | 004 | Wide saved bounds and narrow reading order survive reload. Escape a keyboard preview without a write. Keep a keyboard resize with one save and reload exact bounds. | Open |
-| 892 · `06: Live holds an investigated list across ticks, counts distinct arrivals, resumes, and stops on Pause or departure` | O | 004 | Logs detail and hover hold rows through ticks. Count two distinct arrivals once, resume to newest, coalesce held refresh, stop after Pause or departure. | Open |
-| 1070 · `metrics isolates workspace and late replies` | O | 004 | Switch Metrics with equal bounds. Clear names, selected gauge, chart, tiers and choices before B resolves. Preserve shared filters and reject stale A replies. | Open |
-| 1212 · `execution opens compact then loads selected parts` | V | 004 | On click and reload resolve status and exact Verifier once, with shell reads accounted separately. Load no invocation or publication before selection. Detect duplicate work. | Open |
+| 714 · `09: Older then Newer returns to the first page, and a population or sort change starts over` | O+V | 004 | Older then Newer restores the identical first 50 Logs IDs and Verify times. Population change drops cursor, reversed sort restarts in correct order. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Investigation Live hold and brush`, `Logs selected detail and history`, `RUM retained continuation and page labels`) + `pg_verify_search::verify_search_summary_values_and_progressive_reads` |
+| 765 · `07 dashboard: a drag reruns every panel in one batch, reset reuses the loaded answer, and the final range wins` | D | 004 | Brush all panels in one batch, reset to loaded totals without a run, race two drags and keep final total and errors. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Dashboard resize and range execution`, `Dashboard immutable pinned and latest revisions`) via `mise run test:board:ui` |
+| 819 · `13: narrow reading follows saved positions; Escape keeps the saved bounds unwritten; a kept keyboard edit saves and reloads exactly` | D | 004 | Wide saved bounds and narrow reading order survive reload. Escape a keyboard preview without a write. Keep a keyboard resize with one save and reload exact bounds. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Dashboard layout equivalence and navigation`, `Dashboard resize and range execution`) via `mise run test:board:ui` |
+| 892 · `06: Live holds an investigated list across ticks, counts distinct arrivals, resumes, and stops on Pause or departure` | O | 004 | Logs detail and hover hold rows through ticks. Count two distinct arrivals once, resume to newest, coalesce held refresh, stop after Pause or departure. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Investigation Live hold and brush`, `Logs selected detail and history`) via `mise run test:board:ui` |
+| 1070 · `metrics isolates workspace and late replies` | O | 004 | Switch Metrics with equal bounds. Clear names, selected gauge, chart, tiers and choices before B resolves. Preserve shared filters and reject stale A replies. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Metrics lifecycle successful late body completion`, `Metrics lifecycle confirmed transport cancellation`, `Metrics lifecycle Account workspace replacement`, `Metrics lifecycle same-user relogin`, `Metrics lifecycle cross-tab logout and Back`, `Metric values identity grouping and overflow`, `Metric values discovery selection and reset`) via `mise run test:board:ui` |
+| 1212 · `execution opens compact then loads selected parts` | V | 004 | On click and reload resolve status and exact Verifier once, with shell reads accounted separately. Load no invocation or publication before selection. Detect duplicate work. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Execution snapshot preserves recorded member identity`, `Execution projection restores authored evidence and findings`, `Execution publication selects exact producers and downloads`, `Execution recovery distinguishes unknown and terminal outcomes`) via `mise run test:board:ui` |
 | 1277 · `review opens explicit report and reuses history` | PR | 007 | Latest loads history once. Queued member has no preview. Pin older members, explicitly preview and close report, return latest without fresh history duplication. | Open |
-| 1405 · `board support streams once and preserves facet errors` | V | 004 | Rows appear before held charts. Load list, two charts and two facets once under typed budgets. One failed facet remains distinct and siblings survive. | Open |
-| 1561 · `verify searches all panels and restores applied SQL` | V | 004 | Bind WHERE across list, charts and facets. Verify 69 of 70 IDs as 50+19, Back/reload, clear expression only, reject invalid edit or link without reads. Include unfinished null verdicts and restricted regrouping after late privileged replies. Compare the restricted three Prompt executions against the full five including two seeded pull members. Use existing server seeds without requiring review pages. | Open |
-| 1770 · `home streams independent results and links exact records` | H | 004 | Hold inventory while failures and Services render. Fail each independently, skip empty trends, batch two Service labels, link exact failed execution and carry executed SQL and ordered binds into Query. | Open |
+| 1405 · `board support streams once and preserves facet errors` | V | 004 | Rows appear before held charts. Load list, two charts and two facets once under typed budgets. One failed facet remains distinct and siblings survive. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Verify budgets independent support and probe sensitivity`, `Facets independent cache and continuation`) via `mise run test:board:ui` |
+| 1561 · `verify searches all panels and restores applied SQL` | V | 004 | Bind WHERE across list, charts and facets. Verify 69 of 70 IDs as 50+19, Back/reload, clear expression only, reject invalid edit or link without reads. Include unfinished null verdicts and restricted regrouping after late privileged replies. Compare the restricted three Prompt executions against the full five including two seeded pull members. Use existing server seeds without requiring review pages. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Investigation validated routes and calendar precision`, `Investigation candidate cancellation and refusal`, `Verify population authorization and restoration`, `Verify budgets independent support and probe sensitivity`) + `pg_verify_search::verify_search_summary_values_and_progressive_reads` |
+| 1770 · `home streams independent results and links exact records` | H | 004 | Hold inventory while failures and Services render. Fail each independently, skip empty trends, batch two Service labels, link exact failed execution and carry executed SQL and ordered binds into Query. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Home independent sections and selection recovery`, `Workbench definition and chart round trip`) + `pg_observe::*` & `pg_analytics::*` |
 | 1770 · `home streams independent results and links exact records` | H | 006 | Verify kind link includes prerelease and Recently registered opens its precise Card version. Follow actual Service relationships. | Open |
-| 1947 · `home retries selection without duplicating creation` | H | 004 | Select dashboard, reload, preserve stale draft on conflict, save empty without running, reset selection without deletion and retry selection without recreating starters. | Open |
-| 2115 · `trace selection and correlated logs stay scoped` | O | 004 | Shared span ID in two traces never mixes trees or logs. Load waterfall and selected span together once, preserve return URL, select child and correlated log, discard obsolete detail. | Open |
-| 2300 · `explorers preserve table controls and executed queries` | O | 004 | Sort, refuse without stale rows, recover, group and ungroup. Preserve column order in URL and CSV. Wrap and keyboard resize locally. Transfer exact Logs and Metrics plans with binds to Query and back. Page points 50/10/50. | Open |
+| 1947 · `home retries selection without duplicating creation` | H | 004 | Select dashboard, reload, preserve stale draft on conflict, save empty without running, reset selection without deletion and retry selection without recreating starters. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Home independent sections and selection recovery`, `Dashboard layout equivalence and navigation`) + `pg_analytics::*` |
+| 2115 · `trace selection and correlated logs stay scoped` | O | 004 | Shared span ID in two traces never mixes trees or logs. Load waterfall and selected span together once, preserve return URL, select child and correlated log, discard obsolete detail. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Trace origin and exact correlated logs`, `Trace tied pagination and malformed hierarchy`) via `mise run test:board:ui` |
+| 2300 · `explorers preserve table controls and executed queries` | O | 004 | Sort, refuse without stale rows, recover, group and ungroup. Preserve column order in URL and CSV. Wrap and keyboard resize locally. Transfer exact Logs and Metrics plans with binds to Query and back. Page points 50/10/50. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Logs selected detail and history`, `Metric values discovery selection and reset`, `Workbench definition and chart round trip`, `Charts authored series gaps and brushing`) + `pg_observe::*` |
 | 2462 · `gateway streams siblings and pages a frozen window` | GW | 008 | Freeze one window before panel work. Show tiles, charts and models while costs wait or fail. Page models alone using identical bounds. | Open |
 | 2582 · `account pages keys without rediscovery or unrelated counts` | K+A | 003B | Create 51 active human keys. Check exact newest 50 then remaining ID/name via returned cursor, disjoint union, zero-read newest return, one initial session enumeration, none repeated and no access counts or profile reload on paging. | PASS (`ec66c47ef+003B-R2`) — `tests/account.integration.test.ts` · `Account pages 51 active personal credentials across the 50-row boundary without rediscovery or unrelated counts` (independent minted `{id, name}` oracle, actual cursor continuation, settled zero-read newest return across `product`, `session`, and enumeration counters) via `mise run test:board:ui` |
 | 2582 · `account pages keys without rediscovery or unrelated counts` | G+GW | 008 | Seed 101 viewers. Append exact principal choices cursor once without first page, counts or Gateway view refresh. Set then clear one 400-day horizon once each without counts. Create Service account and refresh identity and counts once, increment by one. | Open |
-| 2784 · `verify holds distinct live arrivals` | V | 004 | Hold Verify rows on hover, focus or investigation. Count one repeated then two distinct arrivals. Resume even while hovered, clear hold on scope change and stop obsolete polling. | Open |
+| 2784 · `verify holds distinct live arrivals` | V | 004 | Hold Verify rows on hover, focus or investigation. Count one repeated then two distinct arrivals. Resume even while hovered, clear hold on scope change and stop obsolete polling. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Investigation Live hold and brush`) via `mise run test:board:ui` |
 | 2971 · `only Account switches live workspaces` | S | 003B | Only Account enumerates and switches live workspaces. Preserve source tab, reject foreign mutation and send a revoked target to its login after one selection check without leaking tenant content. | PASS (`ec66c47ef+003B-R2`) — `tests/account.integration.test.ts` · `Delayed identity transitions cancel real server reads, preserve source tabs, recover Back retry, and evict only refused resource` + `Rust deep link, ambiguous cookies, foreign origin mutation, workspace switch, and sign-out enforce embedded host isolation` (out-of-band server revocation of `board-b` + `MutationObserver` proving zero transient protected content throughout replacement and 1 selection check) via `mise run test:board:ui` |
-| 2971 · `only Account switches live workspaces` | S | 004 | Populated Home has no chooser at 390 or 1440. Verify correct destination data after switch. | Open |
+| 2971 · `only Account switches live workspaces` | S | 004 | Populated Home has no chooser at 390 or 1440. Verify correct destination data after switch. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Home independent sections and selection recovery`, `Metrics lifecycle Account workspace replacement`) via `mise run test:board:ui` |
 | 3125 · `either sign out clears all tab recents` | S | 003B | Menu and Account sign-out each revoke once, clear Recent and selected cookie, preserve the other live session and require login. | PASS (`5fc1dc9db3+003B-R1`) — `tests/account.integration.test.ts` · `Rust deep link, ambiguous cookies, foreign origin mutation, workspace switch, and sign-out enforce embedded host isolation` (exercises both Account page `Sign out` and shell Account-menu dialog `Sign out`) + `Delayed identity transitions cancel real server reads, preserve source tabs, recover Back retry, and evict only refused resource` via `mise run test:board:ui` |
-| 3125 · `either sign out clears all tab recents` | S | 004 | Populate both tenants’ Recent with executions. Identity replacement and either logout clear entries, including after sign-in, Back and late responses. | Open |
-| 3189 · `service scope hides only the Verify service column` | V | 004 | Service scope binds exact name, shows one removable chip, hides only Service column even for empty results and restores it on removal. | Open |
+| 3125 · `either sign out clears all tab recents` | S | 004 | Populate both tenants’ Recent with executions. Identity replacement and either logout clear entries, including after sign-in, Back and late responses. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Metrics lifecycle cross-tab logout and Back`, `Verify budgets independent support and probe sensitivity`) via `mise run test:board:ui` |
+| 3189 · `service scope hides only the Verify service column` | V | 004 | Service scope binds exact name, shows one removable chip, hides only Service column even for empty results and restores it on removal. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Verify population authorization and restoration`) via `mise run test:board:ui` |
 | 3189 · `service scope hides only the Verify service column` | V | 006 | Enter that scoped Verify result from the actual Service Overview link. | Open |
-| 3296 · `graph keeps directed parents orphans and cycles` | O | 004 | Preserve all ten spans, directed parents, orphans, cycles and repeated names as distinct nodes. No phantom parent 99. Select cycle, orphan and grouped spans by ID with only selected detail work. Sync inspector, list, graph and URL on Back. Switch views and clear locally without waterfall reload. | Open |
+| 3296 · `graph keeps directed parents orphans and cycles` | O | 004 | Preserve all ten spans, directed parents, orphans, cycles and repeated names as distinct nodes. No phantom parent 99. Select cycle, orphan and grouped spans by ID with only selected detail work. Sync inspector, list, graph and URL on Back. Switch views and clear locally without waterfall reload. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Trace tied pagination and malformed hierarchy`, `Trace origin and exact correlated logs`) via `mise run test:board:ui` |
 | 3453 · `Rust deep link boots an interactive sign-in page without the Node host` | S | 003B | Direct protected Verify URL serves 200 and a working password form with retained target and no browser errors. | PASS (`2c090fced6+003B`) — `tests/account.integration.test.ts` · `Rust deep link, ambiguous cookies, foreign origin mutation, workspace switch, and sign-out enforce embedded host isolation` via `mise run test:board:ui` |
-| 3453 · `Rust deep link boots an interactive sign-in page without the Node host` | V | 004 | Submit the real password form from the protected deep link. Render alpha-prompt at the original Verify path with no page errors. | Open |
-| 3470 · `Verify loads the seeded first page through three tenant searches` | V | 004 | One selected-session read then three distinct concurrent tenant POSTs with matching predicate. Compare all 50 ordered seeded IDs and links, no raw SQL or duplicate traffic. | Open |
-| 3548 · `Verify opens the one execution selected by its exact WHERE value` | V | 004 | Exact bound WHERE selects one independently known ID. Open that execution and compare the URL and rendered identity. | Open |
+| 3453 · `Rust deep link boots an interactive sign-in page without the Node host` | V | 004 | Submit the real password form from the protected deep link. Render alpha-prompt at the original Verify path with no page errors. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Verify budgets independent support and probe sensitivity`, `Investigation transport retries and cancellation`) via `mise run test:board:ui` |
+| 3470 · `Verify loads the seeded first page through three tenant searches` | V | 004 | One selected-session read then three distinct concurrent tenant POSTs with matching predicate. Compare all 50 ordered seeded IDs and links, no raw SQL or duplicate traffic. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Verify budgets independent support and probe sensitivity`) via `mise run test:board:ui` |
+| 3548 · `Verify opens the one execution selected by its exact WHERE value` | V | 004 | Exact bound WHERE selects one independently known ID. Open that execution and compare the URL and rendered identity. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Verify population authorization and restoration`, `Sharing exclusive targets and reauthorization`) via `mise run test:board:ui` |
 
 ### `app/lib/account.integration.test.ts`
 
@@ -467,7 +473,7 @@ Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B
 | Original line and case | Server | First task | Required observations | Completed browser proof |
 | --- | --- | --- | --- | --- |
 | 114 · `merged React production host serves authenticated pages, Bifrost query, file preview/download, and tenant/resource refusals` | S+Origin | 003B | Serve embedded document and authenticate human. Reject ambiguous cookies on protected reads, logout and password mutation without changing either session or password. Single logout invalidates selected login. | PASS (`2c090fced6+003B`) — `tests/account.integration.test.ts` · `Rust deep link, ambiguous cookies, foreign origin mutation, workspace switch, and sign-out enforce embedded host isolation` via `mise run test:board:ui` |
-| 114 · `merged React production host serves authenticated pages, Bifrost query, file preview/download, and tenant/resource refusals` | Query | 004 | Render correct tenant Home and run real Bifrost query. Compare ordered alpha/42 and beta/99, deny unauthorized query with RBAC problem. | Open |
+| 114 · `merged React production host serves authenticated pages, Bifrost query, file preview/download, and tenant/resource refusals` | Query | 004 | Render correct tenant Home and run real Bifrost query. Compare ordered alpha/42 and beta/99, deny unauthorized query with RBAC problem. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Home independent sections and selection recovery`, `Workbench target isolation and refusal`, `Workbench definition and chart round trip`) via `mise run test:board:ui` |
 | 114 · `merged React production host serves authenticated pages, Bifrost query, file preview/download, and tenant/resource refusals` | File | 006 | Open exact model name/version. Compare preview and attachment bytes, nosniff and disposition. Reject binary preview with 400, conceal foreign UID with 404, refuse wrong workspace session and deny ungranted artifact access with 403 without disclosure. | Open |
 
 ### `app/lib/server/usage.integration.test.ts`
@@ -489,10 +495,10 @@ Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B
 
 | Original line and case | Server | First task | Required observations | Completed browser proof |
 | --- | --- | --- | --- | --- |
-| 414 · `running approval publication and cursor` | Approval+V | 004 | Refuse viewer without changing pending occurrence. Approve once with reason and resume same execution. Follow exact producer step/item/iteration/attempt/output, reload and verify bytes and digest. Follow invocation cursor and Back, no continuation on complete page. | Open |
+| 414 · `running approval publication and cursor` | Approval+V | 004 | Refuse viewer without changing pending occurrence. Approve once with reason and resume same execution. Follow exact producer step/item/iteration/attempt/output, reload and verify bytes and digest. Follow invocation cursor and Back, no continuation on complete page. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `tests/board.integration.test.ts` (`Execution publication selects exact producers and downloads`, `Execution recovery distinguishes unknown and terminal outcomes`) + `pg_approvals::{a_pending_approval_is_decided_once_and_resumes_the_same_execution,an_approval_expires_with_its_execution}` + `pg_verification_routes::local_publication_downloads_redeem_under_verifier_read` + `pg_verify_search::verify_search_summary_values_and_progressive_reads` |
 | 610 · `latest and pinned member cursors` | PR | 007 | Latest and explicitly pinned sets each return 50+1 unique members. Continue by last name/version/UID/execution tuple pinned to generation without history refetch. Keep latest URL unpinned and pinned URL fixed. Returning to page one reuses fresh data under RT-4, with any required reload scoped to that generation. | Open |
 | 750 · `the time-bound check needs both input bounds and each lower bound, in either operand order` | Pure | 003B | Accept reversed comparisons in logical and physical plans. Reject missing input lower/upper or event/result lower bounds and non-bound operators. | PASS (`2c090fced6+003B`) — retained in `spa/lib/plan-bounds.ts` & `spa/lib/plan-bounds.test.ts` via `mise run ui:check` |
-| 788 · `completed PR feedback and verify explain control` | V | 004 | Compare filtered and plain logical and physical plans for list, two charts, verdict facet and group. Bind ID below aggregation, join checkpoint by result_id, reject newer opposite verdict, no extra sort or unbounded scans. Remove input lower bound and checkpoint join as failing controls. | Open |
+| 788 · `completed PR feedback and verify explain control` | V | 004 | Compare filtered and plain logical and physical plans for list, two charts, verdict facet and group. Bind ID below aggregation, join checkpoint by result_id, reject newer opposite verdict, no extra sort or unbounded scans. Remove input lower bound and checkpoint join as failing controls. | PASS (`b8a0bf4088+TASK-004-OptionB`) — `pg_verify_search::verify_statements_bound_every_scan_and_sort` & `pg_verify_search::verify_search_summary_values_and_progressive_reads` (logical + physical `EXPLAIN` audit across list, timeline, top-verifiers, verdict facet, and grouped list, plain & filtered, with pre-projection `TopK` physical keys and 6 live mutation negative controls against Oracle) |
 | 788 · `completed PR feedback and verify explain control` | PR+V | 007 | Completed PR preview reads explicit report and selected feedback, close locally. Each finding change reads only its feedback. Save once and reload. Check grouped heading, tally, exact execution, verdict and timestamp against independent membership. | Open |
 
 ### `packages/ui/src/lib/mcp.integration.test.ts`
@@ -503,10 +509,20 @@ Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B
 
 ### Experiment browser selection
 
-For 006 select `tests/experiment.integration.test.ts` through the shared launcher with the SPA built and Chromium installed as in B.
+For 006 select `tests/experiment.integration.test.ts` through the shared launcher with the SPA built and Chromium installed as in B. Until 006 restores the browser cases, the two journeys below are direct server proofs: a pass, whatever the environment sets, does not show that Chromium ran.
 
 ```sh
-mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && WYRD_REQUIRE_SPA=1 WYRD_UI_INTEGRATION=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E "test(=pg_experiment_ui_e2e::experiment_ui_journey)"'
+mise run build:server
+WYRD_REQUIRE_SPA=1 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc '
+set -euo pipefail
+mise run db:migrate:all:inner
+failed=0
+for case_name in identity_ui_e2e::usage_ui_journey pg_experiment_ui_e2e::experiment_ui_journey
+do
+  cargo nextest run --locked -p wyrd-testing --test server_platform --run-ignored=all \
+    --no-tests=fail --test-threads=1 -E "test(=${case_name})" || failed=1
+done
+exit "$failed"'
 ```
 
 ## Proof applied to each task entry

@@ -484,7 +484,7 @@ uses a status-dependent interval for active training.
 
 ### Agreed execution actions
 
-Preserve [Wyrd's approval and cancellation rules](../../verification-workflow-ui/spec.md#L212)
+Preserve [Wyrd's approval and cancellation rules](../../../inactive/verification-workflow-ui/spec.md#L212)
 through TanStack Query mutations. Disable duplicate submission while
 pending. Show success only after server confirmation. Refresh affected
 queries and preserve the recorded outcome if another action won the race.
@@ -892,7 +892,7 @@ interactive App, its HTML bundle, executor, dedicated dependencies and
 build steps during implementation. The console introduces no
 MCP discovery operations for rendering views. Shared React components,
 view documents and loaders remain available within the console.
-[The separate App journey](../../wyrd-ui-main-integration/spec.md#L2043)
+[The separate App journey](../../../inactive/wyrd-ui-main-integration/spec.md#L2043)
 is retired by the [replacement scope](../spec.md#approval-boundary) on approval.
 [Sentry](https://github.com/getsentry/toolkit/blob/main/design/mcp-apps.md)
 treats interactive views as optional enhancements.

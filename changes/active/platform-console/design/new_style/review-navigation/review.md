@@ -23,7 +23,7 @@ selection, leaving the entire workspace for one execution. At 1440 × 950 all
 | [CodeRabbit pre-merge checks](https://docs.coderabbit.ai/pr-reviews/pre-merge-checks) | Distinguish advisory findings from enforced conditions. |
 
 The navigation treatment is a Wyrd proposal. Preserve the [review set
-contract](../../../../verification-workflow-ui/spec.md#L272). Use the admitted
+contract](../../../../../inactive/verification-workflow-ui/spec.md#L272). Use the admitted
 set and exact execution identities. Never reconstruct membership from the
 commit. Keep the individual Verifier verdicts. The counts here describe
 a complete visible set. For incomplete or paginated data, scope counts

@@ -16,7 +16,7 @@ Follow the [task handoff](../acceptance.md#before-starting-a-task) and
 [approved requirements](../spec.md). Use the [study assignments](../design/delivery-sequence.md#study-coverage)
 and [command key](../acceptance.md#command-key). Record proof in each journey.
 
-Restore the [006 transfers](../acceptance.md#browser-assertion-transfer) with 004’s evidence navigation and dashboard options plus existing file contracts. Use 003B’s SDK seeds and shared Vitest launcher via `pg_experiment_ui_e2e::experiment_ui_journey` for all four cases in `tests/experiment.integration.test.ts` at the bound Rust origin. Use B for linked Card and Service entry.
+Restore the [006 transfers](../acceptance.md#browser-assertion-transfer) with 004’s evidence navigation and dashboard options plus existing file contracts. Use 003B’s SDK seeds and shared Vitest launcher via `pg_experiment_ui_e2e::experiment_ui_journey` for all four cases in `tests/experiment.integration.test.ts` at the bound Rust origin. Until those browser cases return, `pg_experiment_ui_e2e::experiment_ui_journey` in `server_platform` is a direct server proof only. Use B for linked Card and Service entry.
 
 ## Acceptance in delivery order
 
@@ -34,7 +34,7 @@ Use the approved Card identity row and tabs, keeping version and UID in navigati
 
 ### 3. Compare Runs (REG-3)
 
-Extend `components/experiments/{service.rs::Tracking,history.rs,routes.rs}` and `spa/features/experiments/`. Drive `pg_experiment_tracking.rs` and `pg_experiment_ui_e2e.rs` from recorded Runs with repeated metrics, parameters, plots, hardware and outputs. Compare provisional, absent and measured-zero values. Prove Run and Experiment authorization before aggregation, exact pinned comparison order and independent failed sections. Check the Experiments table row by row, including comparison plus initial curves at two requests/two waves/seven Bifrost statements, and one lineage selection per up to 20 Model UIDs.
+Extend `crates/wyrd/wyrd-server-registry/src/experiments/{service.rs::Tracking,history.rs,routes.rs}` and `spa/features/experiments/`. Drive `pg_experiment_tracking.rs` and `pg_experiment_ui_e2e.rs` from recorded Runs with repeated metrics, parameters, plots, hardware and outputs. Compare provisional, absent and measured-zero values. Prove Run and Experiment authorization before aggregation, exact pinned comparison order and independent failed sections. Check the Experiments table row by row, including comparison plus initial curves at two requests/two waves/seven Bifrost statements, and one lineage selection per up to 20 Model UIDs.
 
 Page only missing curves. Replace a table with a file at one path. Resolve newest sequence and ordinal before kind, reject the obsolete UID before preview and check both table access and Run restriction. Distinguish a registered empty table. Check one batched metadata resolution and no per-file fetch. Preserve the selection on return.
 

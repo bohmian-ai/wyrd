@@ -6,23 +6,35 @@ assignment. [Console revision 5](../spec.md) governs the product and
 [TASK-003B](../tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md)
 owns the cutover between S06 and S07. Keep all evidence in platform-console.
 
+**Progress before TASK-003B.** The [Vortex merge](../review/vortex-merge-05/verdict.md)
+passed and landed in `41608b63e`. [S01–S06](../review/phase0-04/verdict.md)
+passed and landed in `2c090fced`, the base for TASK-003B. Phase 0 moved some
+shared fixtures. S07 covers the remaining test dependencies.
+
+After independent 003B PASS, resume at [S07](#s07--move-standalone-fixtures-below-wyrd-testing).
+Use the [owner map](#53-target-crate-dag) for S10–S21 and the
+[build checks](#10-build-isolation) for acceptance. S22–S25 preserve the
+public contracts and remove demonstrated duplication. S26 closes the build
+work before TASK-004 readiness review.
+
 The investigation found three distinct problems.
 
 1. Cargo is compiling equivalent dependency graphs with different flags, features, and target directories.
 2. `wyrd-server` combines 200,747 lines of Rust into one library, with another 105,818 lines in one integration-test target.
 3. The testing infrastructure makes small changes pay for server, benchmark, analytical engine, and SDK capabilities they do not exercise.
 
-The upstream Bifrost work provides a useful extraction methodology and measurement harness. Its results also demonstrate why splitting crates alone will be insufficient.
-
-**Scope of investigation:** Read-only inspection of the current checkout, Cargo artifacts, manifests, build tasks, upstream history, and upstream measurement records. No files changed. No builds or benchmarks ran.
+The remaining work targets the edit loop. Changing a private handler should
+leave unrelated packages fresh. Splitting a crate can also increase link work
+or put more dependencies on the build's critical path. The checks below
+establish what Cargo actually builds. They do not establish a speedup ratio.
 
 ---
 
-# 1. Executive summary and quantified targets
+# 1. Executive summary and build requirements
 
 ## 1.1 Current baseline
 
-The following inventory is historical, from `556ba5b37` after TASK-001-R2. Recollect it at S00. All pre-merge file counts, graphs and fixture locations below are discovery aids.
+The following inventory is historical, from `556ba5b37` after TASK-001-R2. All pre-merge file counts, graphs and fixture locations below are discovery aids.
 
 ### Verified local disk consumption
 
@@ -106,46 +118,22 @@ Changing that package potentially invalidates most of the workspace.
 
 ## 1.2 Acceptance targets
 
-These are engineering targets, not claims about performance already achieved. Establish the exact local baseline in S00.
+For S07 onward, use observable build boundaries as the acceptance criteria.
 
-Measure on the maintainer's macOS arm64 machine and a dedicated Linux x86_64 reference runner. Require functional parity on Linux arm64.
+| Workflow | Required result |
+|---|---|
+| Pure client, storage or domain library test | Only the selected owner and its required dependencies. No server root or full testing harness. |
+| Focused server journey | One selected journey target and its real prerequisites. The worker uses the same feature family as the journey. |
+| Ordinary server and SDK testing | One test-support server variant, no benchmark features, duplicate host targets or global Python flags. |
+| Public SDK build | No server package. |
+| Incremental server build | A private domain edit leaves unrelated owners fresh under the checks in §10. |
+| Disk | Retain the Phase 0 limits of 35 GiB for development, 50 GiB including release-fast and 60 GiB peak. Reuse the disk report from normal builds. |
 
-| Workflow | Median target | P95 ceiling |
-|---|---:|---:|
-| Warm no-op Cargo check | 1 s | 2 s |
-| Warm no-op focused nextest | 3 s | 5 s |
-| Private domain edit → check | 3 s | 6 s |
-| Private domain edit → focused unit test | **8 s** | **15 s** |
-| HTTP handler edit → focused test | 12 s | 20 s |
-| Router composition edit → server build | 15 s | 30 s |
-| Server edit → focused HTTP journey, excluding fixture provisioning | 25 s | 45 s |
-| Isolated contract edit → focused consumer test | 15 s | 30 s |
-| Foundational `wyrd-spec` edit → server check | 45 s | 90 s |
-| Python-only source edit → focused test | 5 s | 10 s |
-| TypeScript-only edit → focused test | 5 s | 10 s |
-| Native Python binding edit → importable extension | 25 s | 45 s |
-| Native TS binding edit → importable addon | 20 s | 40 s |
-| Warm release-fast leaf edit → server | 30 s | 50 s |
-| Switching Rust → Python → TS → Rust with unchanged sources | 10 s total Cargo work | 20 s |
-
-Additional budgets:
-
-| Resource | Target |
-|---|---:|
-| Ordinary development target directory after the prescribed mixed-language sequence | ≤35 GiB |
-| Development plus active release-fast artifacts | ≤50 GiB |
-| Routine laptop high-water mark | ≤60 GiB |
-| Duplicate host target directories | Zero |
-| Global Python linker flags on ordinary dependencies | Zero |
-| Server variants in ordinary testing/SDK graph | One |
-| Server compilation during a pure domain unit test | Zero |
-| Server compilation during a public SDK-only build | Zero |
-| Cold dev server build | ≥30% reduction against A |
-| Cold published `dist` build | No regression greater than 5% against A |
-
-Require **at least 5×** on the representative loop in §10.1. The 10× figure is aspirational. Measure this through complete developer journeys, including repeated builds and fixture startup. A faster `cargo check` alone does not satisfy the goal.
-
-No architecture can guarantee that every possible six-hour task finishes within a fixed duration. This plan makes repeated compilation of unrelated work an explicit failure.
+The original latency, cold-build and 5× goals remain historical aspirations.
+S07–S26 require no historical timing reconstruction, timing thresholds, new
+measurement harness or dedicated reference hosts. Keep functional coverage
+on macOS arm64, Linux x86_64 and Linux arm64. Report measured times only
+when available and identify the actual command and build configuration.
 
 ---
 
@@ -235,24 +223,8 @@ Preserve these conventions already in the pinned history.
 | `34ba4f71c` | Refresh generated Hakari feature unification |
 | `e6b6ba93e` | Remove self-development dependency and align required test features |
 
-Extend the integrated measurement owner:
-
-```text
-scripts/measure-bifrost-build.py
-```
-
-It already supplies:
-
-- Controlled source mutations.
-- SHA-256 restoration verification.
-- Child-process cleanup.
-- Cargo timing collection.
-- Feature graph capture.
-- Warm-up runs.
-- Repeated measurements.
-- Partial summaries after interruption.
-
-Generalize this implementation once for workspace measurements. Retain the Bifrost-specific measurement classes and their existing invocation.
+Leave `scripts/measure-bifrost-build.py` and its Bifrost-specific invocation
+intact. Workspace extraction uses the existing build and test lanes in §10.
 
 ## 2.4 Merge strategy
 
@@ -303,7 +275,7 @@ their exact incoming revisions above.
    `mise run check:tenant-isolation` and `mise run codegen:check`. In an isolated
    checkout on this machine with a fresh target and access to the six local
    repositories, run `mise exec -- cargo fetch --locked`
-   and the locked build from §10.2. Match each resolved Git URL and
+   and the isolated production build `mise exec -- cargo build --locked -p wyrd-server --bin wyrd-server`. Match each resolved Git URL and
    full revision in Cargo metadata and the lock to the incoming pins. Verify both input commits are ancestors of the integrated revision.
 5. Keep the lanes introduced by `5f68b283c`. Exercise `mise run verify:bifrost:rust`
    and `mise run verify:bifrost:cost-contracts:fast`, preserving their selected
@@ -352,28 +324,15 @@ logical table name must retain its own pointer throughout.
 
 ## S00 — Establish comparable measurements across the merge
 
-Use a clean, isolated snapshot of console A at
-`f9eac4dfec681a92c44c141a2ddaf6ea19a9e577` with its own lockfile and no
-local overrides. Capture A before merging. Capture B on the verified merge
-before S01. Capture C at S26. Use the same external driver on
-both clean trees. Take the pinned measurement script from Git for A without
-changing A. Extend that owner once for workspace classes and preserve its
-existing Bifrost interface. S01 starts only when both captures are reproducible.
+The [merge review scope](../review/vortex-merge-01/verdict.md) removed the
+repeated compilation measurements and S00/B/C timing harness. The
+[final merge verdict](../review/vortex-merge-05/verdict.md) closed all
+18 findings. Do not reconstruct historical timings or reopen Phase 0.
 
-Record the source tree, toolchain, host, flags, Cargo environment, target
-directory, graph, fingerprints, per-package times, link and execution times,
-fixture setup, addon installation and disk bytes deduplicated by inode.
-Freeze real mutations, qualified tests, expected results and commands per class
-before recording A. Keep the same behavior through later path changes.
-Record A→B, B→C and A→C separately on the same host and toolchain. Report
-which changes came from integration and which came from subsequent work.
-An empty selection, failed fixture or missing workflow supplies no sample.
-
-Inventory the [three passed reviews](../HANDOFF.md#1-completed--passed-tasks)
-and their actual selections, including account 10/10 and Board 30/32 with
-the two named failures. Preserve the full exit code separately from focused
-passing timings. Record proof under §10.4. No pre-merge optimization or test
-relocation belongs in S00.
+A identifies the console parent `f9eac4dfec`, B the integrated merge
+`41608b63e` and C the final S26 tree. Report the parent revision, merge verdict and final
+functional and graph evidence in the handoff. Mark unavailable historical
+timings as unmeasured. They do not block the remaining work.
 
 ---
 
@@ -855,9 +814,15 @@ The architecture must allow a developer to test an ordinary Rust function withou
 
 **Entry condition.** TASK-003B has an independent PASS on the Phase 0 workspace. Preserve its assertion ledger and run the embedded SPA through its actual Rust host.
 
+Capture the current test selections and feature flags from the reviewed
+tree before moving them. Use the same selections for the cutover checks.
+The Phase 0 verdict remains closed.
+
 ## S07 — Move standalone fixtures below `wyrd-testing`
 
-`wyrd-server/src` contains 24 references to `wyrd_testing` for capabilities such as:
+Reuse `wyrd-dev-fixtures::gateway_upstream` and `wyrd-dev-fixtures::metrics`
+from Phase 0. Check the remaining `wyrd-server/src` imports of
+`wyrd_testing` for standalone capabilities such as
 
 - `StatementCapture`.
 - KMS transit fixtures.
@@ -890,7 +855,6 @@ peer certificate generation
 GitHub test credentials
 log capture
 server-independent KMS fixtures
-gateway mock response builders
 allocation-count support
 ```
 
@@ -902,7 +866,26 @@ Maintain the existing all-features prohibition against `wyrd-dev-fixtures` depen
 
 Place server-tier-only fixtures that genuinely need server owners in the appropriate owner's test module.
 
-**Exit:** No production server `src` unit test needs `wyrd-testing` solely to obtain a standalone fixture.
+### Storage and other test-only dependencies
+
+`wyrd-storage/tests/integration/handle_crud.rs::configured_handle` reaches
+`wyrd-testing → wyrd-server → wyrd-storage` solely for tracing. The harness
+also gates `capacity::install_tracing` behind `bench`. Reuse server-free
+tracing setup that honors `WYRD_LOG` and `RUST_LOG` and tolerates an existing
+subscriber. Remove the storage manifest's `wyrd-testing` dev-dependency.
+Keep the emulator target independently runnable with its existing features.
+
+For each lower-tier harness consumer, trace normal, build and dev edges for
+the selected target. Record which cases require a live server. Move standalone
+fixtures here and leave the S08 and S09 journeys to their steps. Remove each
+unused manifest edge in the same change as its last caller.
+
+**Exit.** No server unit test uses the harness for a standalone fixture.
+Capture actual `wyrd-storage --lib` and isolated
+`wyrd-storage --features emulator --test integration` compilations. Both must
+exclude `wyrd-testing`, `wyrd-capacity`, `wyrd-server` and its extracted
+packages, including fresh artifacts. Run `mise run test:storage:handle:emulators`
+with its configured services and confirm the local and cloud emulator cases ran.
 
 ---
 
@@ -923,11 +906,24 @@ The client also has real server journeys under `tests/integration`.
 
 Keep the production `wyrd-client` crate intact.
 
-- Move cross-engine schema agreement tests into the existing integration journey owner.
-- Use server-free certificate fixtures for transport unit tests.
-- Move real server and Bifrost integration tests into the harness-owned test targets.
-- Remove unnecessary `wyrd-testing`, Bifrost engine and server-side tonic dev dependencies from the client manifest.
-- Preserve every cross-crate integration assertion.
+- Move `pg_bifrost_e2e` and its children into the existing Bifrost
+  `server` target in `wyrd-testing`. Use its `observe_ingest` coverage to
+  verify client startup against the actual engine's fixed-table schema.
+  Keep private startup, mismatch, retry and shutdown tests in the client.
+  Build their mock descriptions from the client projection, retaining
+  independent reordered, extra, retyped and nullability mutations. A real
+  engine mismatch must still fail the cross-crate test.
+- Establish the S09 `server_transport` target here for
+  `pg_auth_e2e_against_fixture`, `startup_image_journey` and the loopback
+  gRPC cases that instantiate a tonic server. Use the S07 certificate
+  fixture. Keep client-only transport, Cards and storage dispatch assertions
+  in the client target.
+- Update the production startup and Kind scripts, fixture-relative paths,
+  acceptance map and CI selectors in the move. Run the write/restart/read
+  and Kind seed/append/join flows with the original triggers. Verify case
+  parity including explicitly selected ignored phases.
+- Drop the client’s `wyrd-testing`, `bifrost-oracle` and server-side tonic
+  dev edges. Preserve the production tonic client and its feature set.
 
 Cargo compiles declared dev dependencies for test targets even when a test-name filter excludes the test that originally required them. Moving the test body alone is insufficient.
 
@@ -949,16 +945,25 @@ This avoids many giant links, but every change to the integration test source re
 
 Move the integration suite into explicit targets owned by `wyrd-testing`, which already has `autotests = false` and capability-oriented test binaries.
 
-Create exactly four server journey targets initially.
+Extend S08’s `server_transport` and add the other three explicit targets
+under `wyrd-testing/tests/`. Each has a `main.rs` and ordinary child modules.
+Keep the existing Bifrost `server` target separate.
 
-| Target | Existing modules |
+| Target | Modules from the server integration target |
 |---|---|
-| `server_transport` | Router smoke, OpenAPI contract, ingress, gRPC, protected HTTP, sandbox worker |
-| `server_platform` | Identity, browser sessions, platform administration, principals, operator connections |
-| `server_verification` | Verification, approvals, hosted runtime, artifacts, citations, deferred evidence |
-| `server_registry` | Cards, experiments, analytics, GitHub, storage, RUM |
+| `server_transport` | `pg_router_smoke`, `pg_openapi_contract`, `pg_merge_http_protected`, `pg_grpc_smoke`, `pg_grpc_ingest_smoke`, `pg_bifrost_bulk_load_journeys`, `sandbox_worker` |
+| `server_platform` | `identity_e2e`, `identity_ui_e2e`, `pg_experiment_ui_e2e`, `pg_browser_sessions`, `platform_admin_e2e`, `pg_principal_roles`, `pg_operator_connection_routes` |
+| `server_verification` | `pg_approvals`, `pg_citation_index`, `pg_deferred_evidence`, `pg_durable_verifier_work`, `pg_hosted_artifacts`, `pg_hosted_compaction`, `pg_hosted_files`, `pg_operator_delivery`, `pg_verification_groups`, `pg_verification_routes`, `pg_verification_runtime` |
+| `server_registry` | `pg_card_declaration_route`, `pg_code_review_cache`, `pg_experiment_tracking`, `pg_analytics`, `pg_github_connection`, `pg_github_delivery`, `pg_github_pull_request_extraction`, `pg_github_pull_requests`, `pg_rum_admission`, `storage_e2e` |
 
-Assign all remaining modules to the corresponding owner during the same cutover. Preserve the existing feature-conditioned cases and their supported execution modes.
+Keep qualified test names stable. The harness already enables server
+`test-support`. Compile its corresponding modules in the ordinary harness
+without adding a second switch. Keep emulator cases opt-in by forwarding
+`storage-emulator` to the existing server feature only for that family.
+Retain both ordinary and bench-enabled control-route assertions for
+`platform_admin_e2e`. Run benchmark-only cases solely in their existing
+explicit feature family. Reconcile any new modules by the behavior they
+exercise before removing the old target.
 
 Update in the same commit:
 
@@ -981,13 +986,25 @@ build lane and fail if missing. Reconcile test-support and storage-emulator
 selection explicitly. Compare discovered cases before and after by feature
 family, then execute the moved suites. Empty or reduced selections fail.
 
-### Important constraint
+### Exit
 
-Compare against the post-003B suite immediately before relocation. Require
-a ≥25% drop in median focused journey time and a combined cold test build
-within 10% of baseline. If four targets fail, measure two (transport/platform
-and verification/registry) with the same rules and UI grouping. If both fail,
-revert the unsuccessful relocation and report the blocker before continuing.
+Use `pg_openapi_contract::the_served_document_describes_the_composed_surface`
+as the fixed transport journey. Before relocation run it from
+`wyrd-server --test integration`. After relocation run it from
+`wyrd-testing --test server_transport` using the same repository PostgreSQL,
+worker, SPA and exact nextest filter. Confirm exactly one pass against the
+served document. Select the binary explicitly before filtering the case.
+The focused run must exclude the other three journey binaries, including
+when their artifacts are already cached.
+
+Run all four targets through the affected lanes. Compare the union of
+ordinary and test-support cases against the original selections, and the
+emulator additions separately. Account for each case once per supported
+configuration, including ignored cases that require explicit execution.
+Keep the S08 cases in the target inventory without counting them as server
+relocations.
+A missing assertion, fixture, feature or unintended sibling build blocks S09.
+Fix the selection or dependency at its owner before proceeding.
 
 ---
 
@@ -1074,87 +1091,73 @@ crates/wyrd/<package-name>/
 
 Use the existing workspace package metadata, lints and dependency declarations. All are server-tier packages, with `publish = false`.
 
-```text
-                         wyrd-server
-                 boot, lifecycle, composition
-                              │
-              ┌───────────────┴───────────────┐
-              │                               │
-      HTTP domain routers              protocol adapters
-              │                               │
-    ┌─────────┼─────────┐                ┌────┴────┐
-    │         │         │                │         │
- platform   registry   analytics        MCP      OTLP
-    │         │         │                │         │
-    └──────┬──┴────┬────┘                │         │
-           │       │                     │         │
-         gateway   verification ─────────┘         │
-           │       │                               │
-           └───┬───┘                               │
-               │                                   │
-        domain services                       OTLP codec
-               │
-          server-auth
-               │
-        server-bifrost
-               │
-         server-outbox
-               │
-         server-foundation
-               │
-      existing Wyrd owner crates
-```
+Read each row from consumer to dependency. The last column lists allowed
+direct server-tier dependencies. Declare only those actually used. Lower-tier
+dependencies stay with their existing owners. The root constructs handles and
+binds the adapters. No owner may depend on the root or call another owner's
+HTTP handlers.
 
-The following table is authoritative for direction. Dependencies listed are the principal new server-tier edges. Existing lower-tier dependencies remain available only to their rightful owners.
-
-| Package | Moves from `wyrd-server/src` | New server-tier dependencies |
+| Package | Responsibility | Server-tier dependencies |
 |---|---|---|
-| `wyrd-server-foundation` | `postgres.rs`, settings, limits, target values, shared metrics definitions, request timing, lifecycle-neutral errors | None |
-| `wyrd-server-otlp-codec` | Seven `otlp_*` parsing and conversion modules | None |
-| `wyrd-server-outbox` | `scribe_outbox`, shared staged persistence records and sink implementations | Foundation |
-| `wyrd-server-bifrost` | Bifrost composition from `state.rs`, role lifecycle, server Oracle integration, non-HTTP Bifrost adapters | Foundation, outbox |
-| `wyrd-server-auth` | `auth/`, authenticated identities, permission owners, credential extraction, browser-session primitives | Foundation, outbox, Bifrost |
-| `wyrd-server-http` | HTTP error mapping, shared request extraction and middleware primitives | Foundation, auth |
-| `wyrd-server-registry` | Cards, experiments, storage inventory, their domain services and HTTP routes | Foundation, outbox, Bifrost, auth, HTTP |
-| `wyrd-server-gateway` | `components/gateway`, gateway ingress, controls, capture, invocation adapters | Foundation, outbox, Bifrost, auth, HTTP |
-| `wyrd-server-github` | GitHub connection and delivery services, callbacks and webhook handlers | Foundation, outbox, auth, HTTP, registry |
-| `wyrd-server-verification` | `verification/`, `components/verification`, hosted executors and direct execution | Foundation, outbox, Bifrost, auth, HTTP, registry, gateway, GitHub |
-| `wyrd-server-platform` | Platform, principals, admin, operators, tenant-policy routes, platform telemetry | Foundation, outbox, Bifrost, auth, HTTP, registry |
-| `wyrd-server-analytics` | Analytics, query routes, Bifrost HTTP routes, usage and RUM | Foundation, outbox, Bifrost, auth, HTTP |
-| `wyrd-server-mcp` | MCP transport, authenticated dispatch, tool registration | Foundation, auth, registry, verification, Bifrost |
-| `wyrd-server` | Boot, configuration assembly, lifecycle, AppState, router composition, gRPC/OTLP ingress assembly, executable | All required owners |
+| `wyrd-server-foundation` | PostgreSQL handles, scalar settings, limits, targets, shared timing, metrics and lifecycle-neutral errors | None |
+| `wyrd-server-otlp-codec` | OTLP decoding, conversion and decoder-local pooling | None |
+| `wyrd-server-outbox` | Staged records, sinks, diagnostic writes and audit events built from supplied attribution | Foundation |
+| `wyrd-server-bifrost` | Role lifecycle, Oracle integration, peer services and execution of already-authorized queries | Foundation, outbox |
+| `wyrd-server-auth` | Identity and permission services, with separate tenant policy and operator credential modules | Foundation, outbox, Bifrost |
+| `wyrd-server-http` | Shared request extractors, error responses and middleware | Foundation, auth |
+| `wyrd-server-github` | GitHub App and connections from S15, provider operations, webhooks and delivery adapters from S18 | Foundation, outbox, auth, HTTP |
+| `wyrd-server-registry` | Cards, experiments, storage inventory, services and routes | Foundation, outbox, Bifrost, auth, HTTP, GitHub connections |
+| `wyrd-server-analytics` | Public query admission and collection, Bifrost routes, analytics, usage and RUM | Foundation, outbox, Bifrost, auth, HTTP |
+| `wyrd-server-gateway` | Gateway invocation adapters, capture, controls and ingress | Foundation, outbox, Bifrost, auth, HTTP |
+| `wyrd-server-verification` | Direct and queued execution, hosted tools, execution-dependent delivery work and preview | Foundation, outbox, Bifrost, auth, HTTP, registry, analytics, gateway, GitHub |
+| `wyrd-server-platform` | Identity, provisioning, administration, principals, operators, tenant policy routes and telemetry | Foundation, outbox, Bifrost, auth, HTTP, registry, gateway |
+| `wyrd-server-mcp` | Authenticated inbound MCP transport, registration and dispatch | Foundation, auth, HTTP, registry, analytics, gateway, GitHub, verification, platform, Bifrost |
+| `wyrd-server` | Boot, configuration, lifecycle, health, AppState, router composition, gRPC/OTLP ingress assembly, embedded SPA and executable | All required owners |
 
-These are candidate package boundaries subject to §10.4. Keep responsibilities together when a split fails its gate. Avoid creating a separate crate for every HTTP component.
+Use these package boundaries for this change. Within each domain keep
+service methods independent of route registration. Each package builds
+and tests without its consumers. Keep handlers and services together for
+now. Registry consumers may therefore rebuild on a Cards handler edit.
+The integrated checks distinguish those consumers from unrelated owners.
+Separate router packages and an extra hosted package are outside this plan.
 
 ### Size objectives
 
 - Composition root below 25,000 lines.
 - Ordinary extracted packages generally below 25,000 lines.
-- Gateway and verification permitted to exceed that limit until their measured edit paths justify another split.
+- Gateway and verification may exceed that guideline. Keep each execution path with its owner.
 - No package exists solely to reexport moved code.
 
 ---
 
 ## 5.4 Resolve reverse dependencies before moving modules
 
-The current server contains real cycles that prevent straightforward Cargo extraction.
+Before S10, inventory the post-003B production modules, route registrations,
+workers, test hooks and external consumers against this table. For each
+crossing name the current symbol and caller, destination, required handles,
+cutover step and proving journey. Include inherent methods on `AppState`,
+trait implementations, constructors, re-exports and feature-only paths that
+a manifest graph cannot see. Resolve unassigned owners and cycles in the map
+before moving code. Compare actual Cargo edges with §5.3 after each cut.
 
-| Existing dependency | Resolution |
-|---|---|
-| Auth state uses gateway API keys and channel invalidation | Move gateway credential cache and shared invalidation ownership into server-auth |
-| Gateway consumes auth route token types | Move token-grant resolution into the authentication service |
-| Platform extractor reads `platform::console::platform_cookie` | Authentication owns session cookie parsing and constants |
-| Verification calls `cards::routes` helpers | Move operations into registry services and call them from HTTP and verification |
-| Verification hosted execution uses storage inventory | Registry owns the concrete inventory capability |
-| Verification calls experiments tracking | Registry owns `Tracking` |
-| Gateway uses verification telemetry envelopes | Move shared staging envelopes into the outbox owner |
-| GitHub calls verification control | Supply verification submission capability at composition |
-| Verification calls GitHub connections | GitHub exposes its concrete connection service |
-| Verification calls MCP descriptors and helpers | Move tool argument contracts and dispatch operations to the corresponding domain owner |
-| Hosted execution uses `ExternalMcp` | Separate outbound MCP capability from inbound MCP registration |
-| Outbox imports gateway and verification runtime state | Move owned persistence records and staging contracts below producers |
-| Config imports hosted runtime limits and platform facts | Move scalar settings below runtime owners, retain full validation at composition |
-| OTLP parsing references `ServerGate` | Separate parsing from server-owned admission and preparation |
+| Cut | Existing crossing | Resolution |
+|---|---|---|
+| S10 | Settings import hosted limits and platform facts. Workers and gateway import boot types. | Lower scalar values and shared worker handles. Boot starts and drains workers, maps owner errors and validates assembled configuration. |
+| S11 | OTLP parsing references `ServerGate` | Move decoding with `otlp_decode_pool` and decoder tests. Keep admission and Gate preparation at ingress. |
+| S12 | Outbox imports gateway capture, verification results, checkpoints, submissions, platform diagnostics and storage intake | Lower owned records, batch keys, telemetry envelopes and writers. Producers decide what to stage. Move cross-owner fixture setup to its test owner. |
+| S12–14 | Oracle peer audit calls `audit_event_unauthenticated`. Other audit helpers import `Caller`, HTTP and `AppState`. | Outbox builds and stages events from explicit fields. Auth supplies caller attribution, makes permission decisions and returns typed denials. HTTP renders them. Preserve each check's audit boundary. |
+| S13 | `BifrostBuildInputs` takes `TenantPolicies`. Boot binds usage, admission and built-in tables. | Pass the existing admission and budget observer handles. S12 owns usage emission. Boot reconciles tables before activating roles. |
+| S13 | Oracle peer service imports root gRPC query stream and status helpers | Put shared stream framing and status conversion with the peer implementation. Public gRPC reuses them. Root owns listener assembly. |
+| S13–16 | Inventory, experiments, usage, RUM and platform telemetry import verification authority, query helpers or error constants | Bifrost owns authorized execution, settlement, shared SQL quoting and table-absence detection. Auth owns `SystemReadAuthority`. Analytics owns public admission and bounded collection. Keep scheduling and missing-table outcomes with callers. |
+| S14 | Auth and gateway share API keys, invalidation and token grants | Auth owns the credential cache, grant resolution, channel and invalidation. Gateway consumes the same handles. |
+| S14–20 | Platform extractor reads `platform_cookie`. Social and CLI login depend on platform sign-in, directory, provisioning and HTTP responses. | Auth owns session cookie names, parsing and verification. HTTP owns extractor rejection. Platform owns identity routes, sign-in, provisioning and redirects. Root OpenAPI reads the same cookie names. |
+| S14–20 | Analytics imports principal routes. Usage and expiration import tenant policy helpers. Verification uses operator secrets. | Auth owns principal access and assignment checks. The tenant policy module owns budgets, revisions and pricing conversion. The operator credential module owns secret operations. Inject their handles directly. Gateway owns governance and platform owns administrative routes. |
+| S15 | Cards verify repositories and lock associations through `GithubConnections`. GitHub routes import Cards idempotency parsing. | Establish the connection owner before moving Cards. HTTP owns the shared header extractor. GitHub uses the existing tenant connection for association locking. |
+| S15–19 | Storage calls `VerificationControl::authorize_evidence` and `hosted::inspection::preview` | Auth owns the audited File staging grant check. Bind preview with hosted inspection above registry. Registry supplies authorized Card file lookup and inventory. |
+| S15 | Verification and MCP call `cards::routes`, inventory and experiment tracking | Expose concrete registry operations, `ObjectInventory` and `Tracking` to all adapters. |
+| S18–19 | GitHub submits work and reads presented results. Verification uses GitHub extraction and delivery. | Separate provider operations from execution admission, result lookup and recovery as below. |
+| S19–21 | Hosted execution imports MCP descriptors, dispatch and `ExternalMcp` | Move descriptors and operations to their domains. Keep outbound invocation independent of inbound registration. |
+| S21 | Health aggregates runtime probes across HTTP and gRPC | Root lifecycle combines existing owner probes for both protocols. Keep test-only hooks out of shipped features. |
 
 ### Rule for inversion
 
@@ -1162,19 +1165,19 @@ Prefer concrete state handles.
 
 Use a narrow existing queue, sender, sink or callback when runtime direction differs from compile-time dependency direction.
 
-For GitHub and verification:
+For GitHub, keep webhook authentication, installation handling, repository
+access, extraction and provider writes with the GitHub owner. Separate
+pull-request dispatch from the connection methods in `github/service.rs`.
+Bind the existing submission capability at composition. Verification owns
+background authority, admission and staging of the accepted work.
 
-```text
-GitHub delivery event
-    ↓
-Existing verification submission capability
-    ↓
-Verification owner
-    ↓
-GitHub connection service, when required
-```
-
-The submission capability is constructed by the root. GitHub does not depend on the verification engine implementation.
+The return path is independent. `github/delivery.rs` calls
+`VerificationControl::presented` and `InputResolver`, while the runner and
+inspection call `GithubDeliveries`. Keep execution reads, recorded-outcome
+checks, retry and recovery orchestration together on the verification side.
+Pass the required presentation data to GitHub for Check and review writes.
+Keep the same delivery keys, pending-state rules, cancellation and durable
+outcome acknowledgement. A submission callback alone leaves a reverse edge.
 
 Do not introduce a universal `ServerContext` trait, a dependency injection container, a service locator, or one trait per concrete struct.
 
@@ -1231,7 +1234,7 @@ State(state): State<RegistryState>
 
 Use local `FromRef` implementations for narrower extraction where helpful.
 
-The authentication owner implements its shared request extractors through the minimum required authentication state boundary. Use generic extraction only where Axum requires it. Keep substantial business logic in concrete, non-generic methods.
+The HTTP owner implements Axum extraction on local extractor types using the minimum required authentication handles. Auth returns transport-independent identities and errors. Use generic extraction only where Axum requires it. Keep substantial business logic in concrete, non-generic methods.
 
 ### Required invariants
 
@@ -1317,9 +1320,15 @@ This distributes macro expansion across compilation units while retaining one au
 
 Every step follows the upstream atomic-cutover convention.
 
-A step moves ownership, updates all consumers, updates dependency checks and lanes, removes the previous implementation, compiles, runs the affected tests, and records timing evidence.
+Each step moves ownership, updates consumers, checks and lanes, removes the
+old implementation and runs the affected tests. Record the dependency and
+journey results under §10. No step needs a timing comparison to proceed.
 
-No intermediate commit leaves two active implementations.
+No intermediate commit leaves two active implementations. When a later
+owner still lives in the root, call the extracted service from that module
+until its scheduled move. Never bridge the gap with a dependency back to
+`wyrd-server`. Record which consumers still share a compilation unit and
+repeat their isolation checks as soon as they separate.
 
 ## S10 — Foundation and state ownership
 
@@ -1342,7 +1351,7 @@ Keep owner-dependent production validation at the root. `ServerSettings::validat
 
 Extract `wyrd-server-otlp-codec`.
 
-Move all seven codec modules, approximately 12,962 lines.
+Move the seven codec modules with the decoder-local pool and parsing tests.
 
 Keep admission and `ServerGate = Gate<ScribeOutbox>` preparation in the server integration layer.
 
@@ -1359,6 +1368,11 @@ Move the persistence-facing portions of:
 - Submission staging.
 - Diagnostic writes.
 - Object inventory intake records.
+- `ScribeUsageEmitter` and its batch encoder from `components/usage/projector.rs`.
+
+Keep the emitter's weak outbox reference, deterministic delivery ID, bounded
+wait and group-commit acknowledgement before claim retirement. Exercise retry
+and shutdown. This is background delivery. Usage reads remain with analytics.
 
 Keep caller-specific execution and permission decisions with their domain owners.
 
@@ -1388,7 +1402,25 @@ ForgeCompactionRuntime
 BifrostShutdownReport
 ```
 
-Move the associated server-side Oracle adapters.
+Change the inputs before moving composition. Replace the concrete
+`BifrostBuildInputs::tenant_policies` field with the existing
+`IngressAdmission` and `IngressBudgetObserver` handles. Boot derives both
+from the same process cache and existing operator pool. Bind admission at
+Gate and observation at Scribe, retaining the existing role conditions.
+Construct the S12 emitter once the outbox exists. Leave
+`BuiltinTables::reconcile` in the boot sequence before role activation.
+The platform inventory implementation moves with platform at S20.
+
+Build the Bifrost package without server auth, analytics, platform or the
+root. Verify admission refusal, accepted usage accounting and startup with
+the reconciled built-ins. Preserve the existing peer and single-process
+paths without new traits or per-request construction.
+
+Move the associated server-side Oracle adapters and the already-authorized
+execution and settlement path of `ScheduledQueryCaller`. Accept an authorized
+context, cancellation and concrete runtime handles. Keep the authenticated
+entry point with public admission for S16. Neither auth nor HTTP flows back
+into the runtime. Preserve one query dispatch path and terminal accounting.
 
 The current analytical engine remains unchanged.
 
@@ -1398,19 +1430,62 @@ The current analytical engine remains unchanged.
 
 Extract `wyrd-server-auth` and `wyrd-server-http` together.
 
-Close the authentication, gateway credential cache and platform-cookie cycles in the same commit.
+Complete the lower-level work assigned to S14 in §5.4. Separate authentication
+logic from `auth/social.rs` and `auth/cli_login.rs` orchestration, which
+stays in the platform module until S20. Move shared error rendering,
+idempotency parsing and extractors into HTTP. Move identity route
+registration from `components/auth/routes.rs` with the handlers. Neither
+auth nor shared HTTP imports platform routes.
 
-Move authentication extraction, permission handling, shared HTTP error translation and middleware primitives.
+Use three separate owners in `wyrd-server-auth`. They share a package
+because the same lower-level capabilities are needed before platform and
+verification can be extracted. Give callers only the handles they use.
 
-Preserve the server-tier ownership required by `architecture/wyrd-security-posture.md`.
+| Owner | Responsibility | Consumers |
+|---|---|---|
+| Authentication and authorization | Identities, sessions, token grants, credential invalidation, caller permission checks and scoped SYSTEM reads | HTTP, domain services and protocol adapters |
+| `tenant_policy::TenantPolicies` | One process cache, existing refresh lifecycle, admission, budget observation, revision advancement and pricing conversion | Boot, registry, analytics, platform and verification |
+| Operator credential module with `OperatorSecrets` | Seal, renew and open using the configured KMS handle | Operator administration, verification delivery and outbound MCP |
 
-**Proof:** TASK-001 transport journeys, audience isolation, tenant routing, browser sessions, credential cache behavior and audit assertions remain intact.
+Boot owns worker lifecycle and constructs `OperatorSecrets` once. Supply it
+directly to operator administration, verification and `ExternalMcp`. Remove
+the lookup through `state.verification.operator_secrets()` in operator
+service and boot. Preserve absent-KMS behavior, tenant binding and delivery
+retry. Neither policy nor credentials become fields on a universal auth state.
+Keep administration, pricing endpoints and sign-in workflows outside these
+modules.
+
+Extract only the reusable SYSTEM read resolution from
+`verification/authority.rs`. Keep the tenant, registered table UID grants,
+parent visibility checks and existing cache behavior. Execution-specific
+authority remains with verification. Move the audited File staging decision
+from `VerificationControl` here. Any scoped Verifier run grant still permits
+staging. Execution still requires authorization on the exact Verifier.
+
+**Proof.** Build auth without the server HTTP, platform, gateway or verification
+packages. Exercise TASK-001 transport, audience isolation, tenant routing,
+social and CLI sign-in, browser sessions, grant invalidation, scoped and
+denied File staging, parent access, policy refresh, operator credential
+failures and per-decision audit assertions.
 
 ## S15 — Registry
 
-Extract `wyrd-server-registry`.
+First establish `wyrd-server-github` with the GitHub App and concrete
+`GithubConnections` service. Separate its webhook dispatch and any inherent
+methods in `pull_requests.rs` and `extraction.rs` that need later owners.
+Keep those workflows on the caller side using the connection service until
+S18. Keep every inherent implementation with its type. GitHub must compile
+without registry.
+Preserve repository preflight and the association lock on the declaration's
+own transaction. Include disconnect and re-association races in the proof.
 
-Move cards, experiments and storage capabilities.
+Then extract `wyrd-server-registry`.
+
+Move Cards, experiments and storage capabilities. Keep the storage preview
+handler with the verification module until S19. Use registry lookup and
+authorization followed by hosted inspection with the same path validation,
+limits, digest checks and memory accounting. Keep its route, audience,
+OpenAPI operation and audit decision unchanged throughout.
 
 Move reusable operations currently embedded in `cards::routes`, including:
 
@@ -1419,13 +1494,18 @@ list_cards_for
 card_resource
 authorize_card_ref
 get_card_objects_by_ref_for
+get_card_by_ref_for
+get_card_for
 ```
 
 Move them into their owning concrete service implementations.
 
 Bind registry routers before returning them to the root.
 
-**Proof:** Cards, experiments, storage, authorization and hosted-tool journeys pass. A private card handler edit does not recompile gateway implementation or verification implementation solely through HTTP composition.
+**Proof.** Run Cards, repository association, experiments, storage, preview,
+authorization and hosted-tool journeys. Verify registry uses the GitHub
+connection service and builds without gateway, verification, platform or
+inbound MCP. S21 checks the integrated build once all consumers are separate.
 
 ## S16 — Analytics
 
@@ -1433,7 +1513,13 @@ Extract `wyrd-server-analytics`.
 
 Move query HTTP routes, Bifrost HTTP routes, analytics, usage and RUM.
 
-Keep the Bifrost runtime in its server integration owner.
+Keep the Bifrost runtime in its server integration owner. The public query
+service owns the authenticated path currently in
+`ScheduledQueryCaller::authenticated` and the `BoundedQuery` collector.
+Pass admitted streams to S13 settlement without duplicating stream handling
+or extending a type from another crate. Preserve admission, audited denial
+and cancellation for hosted and MCP callers. Use S14 principal and policy operations directly,
+without importing platform routes.
 
 **Proof:** Query admission, delegated audiences, tenant isolation, browser RUM resource budgets, OpenAPI and cancellation journeys pass.
 
@@ -1441,26 +1527,28 @@ Keep the Bifrost runtime in its server integration owner.
 
 Extract `wyrd-server-gateway`.
 
-Move the current 31,567-line gateway component after credential invalidation and staging dependencies have been lowered.
+Move the gateway component after S12 and S14 have taken staging and credential invalidation. Keep gateway configuration failures typed until boot maps them.
 
 Preserve the existing lower-tier `wyrd-gateway` ownership. The new package owns server adapters and HTTP integration.
 
 **Proof:** Direct and streaming invocation, upstream capture, policy enforcement, limits, settlement and protected ingress journeys pass.
 
-No additional wait is permitted on the gateway request path.
+No additional wait is permitted on the gateway request path. Gateway builds
+without registry, verification, platform or inbound MCP.
 
 ## S18 — GitHub and verification dependency inversion
 
-Extract `wyrd-server-github`.
+Complete the S15 GitHub package with callbacks, webhook handling,
+pull-request extraction, provider presentation and delivery writes. Bind
+both directions in §5.4 now. Keep the execution-dependent part of
+`GithubDeliveries` in the verification module for S19. Remove imports of
+verification services, submission internals and Cards route helpers from
+GitHub. Run the S15 repository association journeys with the new webhook path.
 
-Move connection, callback, webhook, delivery and pull-request behavior.
-
-
-Use the narrow verification submission capability described in §5.4.
-
-Expose `GithubConnections` to hosted verification.
-
-**Proof:** GitHub installation, pull-request extraction, delivery, execution and resulting verification evidence remain correct.
+**Proof.** Exercise installation, signed webhook handling, duplicate
+delivery, extraction, admission, execution, cancellation, retry and restart.
+Check the resulting verification evidence and recorded delivery outcome.
+The GitHub package builds without registry or verification.
 
 ## S19 — Verification runtime
 
@@ -1473,23 +1561,21 @@ verification/
 components/verification/
 ```
 
-This starts at approximately 42,011 lines.
+Include the preview handler and delivery orchestration assigned above.
+Use S14 operator credential access and policy handles, S15 registry services,
+S16 query admission and S18 provider operations. Verify the package builds
+without platform or inbound MCP.
 
-Close remaining hosted-tool dependencies on MCP, registry and GitHub through their newly established owners.
+Move `mcp/external.rs::ExternalMcp` into the hosted execution module
+in this step. Boot supplies the existing PostgreSQL, operator credential
+and screened HTTP handles. Keep its outbound permission and destination
+checks. Hosted tools call domain operations directly. S21 registers the same
+descriptors and operations for inbound MCP.
 
-Keep direct execution in the same owner as the initial extraction. Preserve existing engine/executor boundaries.
+Keep direct and hosted execution in this package with distinct modules and
+selectable tests. Preserve existing engine and executor boundaries.
 
 **Proof:** Direct verification, queued work, hosted execution, checkpoints, artifacts, evidence and restart recovery pass.
-
-### Conditional second extraction
-
-Permit a later `wyrd-server-hosted` extraction only when the measurement harness establishes all three:
-
-1. Hosted implementation edits exceed the 15-second focused-test ceiling.
-2. A prototype produces at least a 25% repeated improvement.
-3. The additional package does not regress direct verification or release rebuilds by more than 5%.
-
-The initial plan does not require that extra crate.
 
 ## S20 — Platform
 
@@ -1497,7 +1583,10 @@ Extract `wyrd-server-platform`.
 
 Move platform administration, principals, identity routes, operators, tenant-policy routes and fleet diagnostics.
 
-Keep the concrete tenant-policy cache below consumers that require it. The platform package owns its administrative HTTP surface.
+Finish the S14 sign-in and provisioning move. Platform consumes the shared
+policy cache and gateway governance operations. It owns the administrative
+HTTP surface. Operator administration consumes the S14 credential handle
+directly. Platform builds without verification or inbound MCP.
 
 **Proof:** Platform administration, identity, role assignment, operator connection and managed-tenant journeys pass.
 
@@ -1507,7 +1596,10 @@ This becomes the principal Rust owner for subsequent platform-console implementa
 
 Extract `wyrd-server-mcp`.
 
-Move authenticated MCP registration and dispatch. Keep outbound MCP handling available independently to verification.
+Move authenticated MCP registration and dispatch. Leave outbound invocation
+with S19. Replace remaining handler imports,
+including operator body decoding, with the owning services or shared request
+parsing. Confirm HTTP and gRPC health use the same lifecycle probes.
 
 Reduce `wyrd-server` to:
 
@@ -1517,20 +1609,27 @@ src/
   lib.rs
   app/
   boot/
-  config/
+  config.rs
   state.rs
   http/
     router.rs
     openapi.rs
+    spa.rs
   grpc/
   protocol assembly
 ```
 
-Remove obsolete component module trees and migrate direct consumers in CLI, MCP and testing code.
+Remove obsolete component module trees. Migrate direct server consumers in
+test and integration code. Keep production CLI and SDK dependencies on the
+client side of the boundary.
 
 Retain legitimate root lifecycle exports such as `WyrdServer`, `BootedServer`, `BootExit` and `build_router`. Move domain imports to their actual owners.
 
-**Exit:** The composition root is below 25,000 Rust lines, has no domain implementation backlog, and passes the end-to-end build and journey matrix.
+**Exit.** Reconcile every §5.4 entry, including health, SPA embedding,
+test support, build scripts and conditional exports. Run the two integrated
+edits in §10.2 with all consumers present. The composition root is below
+25,000 Rust lines, owns no domain implementation and passes the affected
+end-to-end journeys.
 
 ---
 
@@ -1589,14 +1688,20 @@ Retain the central error catalog at:
 crates/wyrd-spec/src/error.rs
 ```
 
+**Exit.** Inspect resolved features for each family separately. Run the
+production exclusions, specification tests and code generation check. Preserve
+features required by a package built alone, even when a workspace build
+would supply them. Record a no-change result if all selections are necessary.
+
 ## S23 — Reduce leaf invalidation within `wyrd-spec`
 
-Inspect the dependency paths for RUM, graph, GitHub and experiment edits.
-Remove avoidable coupling within the existing pure contract owner where the
-measurements show a benefit. Keep the same Rust imports, schema generation
-and SDK output. Record the rebuild set even when no change qualifies.
-Separate contract packages and a new public import surface are outside this
-bridge. A required ownership change returns `SPEC_REVISION_REQUIRED`.
+Trace the RUM, graph, GitHub and experiment contracts to their callers.
+Remove only unused feature edges or duplicate validation and conversion
+already owned in `wyrd-spec`. Keep Rust imports, generated schemas and SDK
+output stable. Run affected contract tests and `mise run codegen:check`.
+If no such edge or duplicate exists, record that finding and advance.
+Moving modules inside one crate gives no Cargo-level isolation. Separate
+contract crates or a changed public surface require `SPEC_REVISION_REQUIRED`.
 
 ## S24 — Protect the foundational contract core
 
@@ -1608,7 +1713,12 @@ Keep the following together during this change:
 - Deeply coupled verification and Vala contracts.
 - Shared validation primitives.
 
-Move the parameter-name validator out of the Card implementation dependency if the owning pure validation layer can eliminate the existing `ids` reverse reference.
+Remove the `ids → card::prompt` dependency. Put the shared ASCII identifier
+predicate in `ids` with crate visibility. Use it from `validate_identifier`
+and the existing public `is_valid_parameter_name` function. Keep the 64-byte
+limit on the ID path only. Verify the common invalid-character cases and the
+different length behavior, then run the specification and code generation
+checks. Preserve all public imports and error codes.
 
 Do not attempt a foundational IDs-only crate as a universal speed fix. Its consumers also depend on authentication, audit, storage, Vala and error contracts.
 
@@ -1616,9 +1726,9 @@ A foundational public contract change must legitimately rebuild consuming code. 
 
 ### Platform-console rule
 
-For the passed console and TASK-004 onward, keep approved typed console projections inside the specification authority while isolating their package-level invalidation from unrelated shared contracts where the approved ownership permits it.
-
-Do not make every console projection change a modification to the root specification library.
+Keep approved projections in their owning `wyrd-spec` modules. Route and
+presentation changes alone must not modify foundational IDs, validation
+or public schemas. Keep unrelated product changes outside this work.
 
 ---
 
@@ -1645,317 +1755,100 @@ The build refactoring adds no SQL, permission or storage changes. The incoming V
 
 # 9. Macro expansion and monomorphization
 
-## S25 — Profile compiler work and repair measured hotspots
+## S25 — Remove demonstrated compilation duplication
 
-Use the S00 harness to identify where Rust spends its time.
+Use the S21 build output and the S22 feature audit. If neither shows a
+duplicate unit, redundant macro expansion or repeated generic implementation,
+record that result and proceed to S26. No nightly profile, additional
+package or speculative rewrite is required.
 
-Enable optional diagnostic collection outside the normal compiler cache.
+For a demonstrated duplicate, correct the shared owner. Keep Axum handlers
+thin, bind state once per domain and move repeated generic work into the
+existing concrete service. Keep one schema derive per contract and one
+registration per route. Preserve tracing fields and redaction. Do not add
+boxing, dynamic dispatch or new runtime work to reduce compilation.
 
-```bash
-mise exec -- cargo +nightly rustc \
-  --locked \
-  -p wyrd-server-gateway \
-  --lib \
-  -- \
-  -Zself-profile
-```
-
-Run equivalent captures for the server composition root, verification, HTTP, registry and specification owners.
-
-Use a separately provisioned diagnostic toolchain and target directory. Never switch the ordinary development cache between stable and nightly during measurements.
-
-Collect:
-
-- Macro expansion.
-- Type checking.
-- Trait solving.
-- MIR construction.
-- Monomorphization.
-- LLVM code generation.
-- Linking.
-- Generic instantiation counts.
-- Large generated functions.
-
-### Axum
-
-Make handlers thin.
-
-```text
-Extract request
-    ↓
-Authenticate and authorize
-    ↓
-Invoke concrete service method
-    ↓
-Map typed response or error
-```
-
-Keep substantial work outside generic `Handler`, `Service`, extractor and middleware instantiations.
-
-Bind domain router state before aggregation.
-
-Avoid duplicating large layer stacks across individual routes.
-
-Do not introduce boxing on request paths solely to improve compilation without measuring its runtime impact.
-
-### Utoipa
-
-Keep each schema derive with its owning contract.
-
-- Remove genuinely duplicated DTO definitions.
-- Preserve runtime document generation.
-- Preserve one handler registration per endpoint.
-- Avoid blanket schema enablement in client-only builds.
-- Keep domain-specific OpenAPI expansion inside domain packages.
-
-### Tracing
-
-Preserve mandatory server handler instrumentation.
-
-- Use explicit skipped sensitive inputs.
-- Keep structured fields.
-- Move reusable work outside instrumented wrappers.
-- Avoid formatting expensive data into spans unnecessarily.
-- Remove duplicated internal instrumentation only where observability remains equivalent and measurement establishes a material benefit.
-
-### Generic Rust code
-
-Use the established pattern of a small generic boundary calling a concrete implementation.
-
-Prioritize repeated large instantiations in:
-
-- HTTP response conversion.
-- Serialization.
-- Gateway protocol conversion.
-- Verification executor dispatch.
-- Error mapping.
-- Test fixture construction.
-
-Every optimization must show at least a 10% improvement in its affected compilation unit or a measurable end-to-end developer improvement.
+**Exit.** Show the offending duplicate is gone using the same command that
+exposed it. Re-run its affected tests and the composed OpenAPI journey for
+route or schema changes. Leave intentional feature families intact.
 
 ---
 
-# 10. Verification and measurement harness
+# 10. Build isolation
 
-## 10.1 Measurement classes
+Use the builds already needed for the change. The only controlled source
+edits are the two S21 checks below. No per-crate stopwatch, cold rebuild
+sequence, SDK switching exercise, repeated samples or timing CI lane.
 
-Use the following stable identifiers throughout the change.
+## 10.1 Focused builds and tests
 
-| Class | Source mutation and operation |
-|---|---|
-| `cold_server_dev` | Fresh target, build server |
-| `cold_server_dist` | Fresh target, build distribution server |
-| `warm_noop_check` | No changes, focused check |
-| `warm_noop_test` | No changes, focused nextest |
-| `otlp_private_edit` | Private OTLP parsing implementation |
-| `cards_private_edit` | Card service implementation |
-| `platform_handler_edit` | Platform handler body |
-| `gateway_private_edit` | Gateway request conversion |
-| `verification_private_edit` | Verification implementation |
-| `hosted_private_edit` | Hosted executor implementation |
-| `router_wiring_edit` | Root route composition |
-| `openapi_edit` | Domain operation metadata |
-| `integration_test_edit` | Existing focused journey assertion |
-| `spec_leaf_edit` | Independent leaf contract |
-| `spec_foundation_edit` | Foundational specification implementation |
-| `client_private_edit` | SDK-facing client implementation |
-| `python_source_edit` | Editable Python source → focused pytest without native rebuild |
-| `typescript_source_edit` | TS source → focused test without native rebuild |
-| `server_http_edit` | Server handler → real focused HTTP journey |
-| `python_native_edit` | Python binding |
-| `typescript_native_edit` | TS binding |
-| `sdk_switch` | Rust → Python → TS → Rust |
-| `release_fast_edit` | Optimized private implementation rebuild |
-| `disk_mixed_workflow` | Prescribed mixed development sequence |
+| When | What to inspect | Failure condition |
+|---|---|---|
+| S07–S08 | Selected library test artifacts and the S07 emulator target | The root, full harness, capacity driver or an excluded engine appears even as a fresh artifact. |
+| S09 | Exact OpenAPI journey and before/after case inventory by feature family | The focused run selects another binary, loses a case or bypasses a real prerequisite. |
+| S10–S21 | Each new owner’s normal dependencies plus its actual focused test build | A forbidden edge, full harness, root dependency or unrelated journey binary enters the owner test. |
+| S22–S25 | Resolved features for affected consumers and emitted contracts | A client acquires server schemas, a required standalone feature disappears or generated output changes. |
 
-Each mutation must compile and preserve behavior. Select real private code or existing test assertions, rather than adding comments that may only change parser-level work.
+Use the package and target filters in the owning `mise` lane. Capture Cargo
+artifact or verbose build output for the actual target, including reused
+units. Check package, target kind, profile and enabled features. A normal-edge
+tree alone omits dev dependencies. A test-name filter alone cannot limit
+which binaries Cargo prepares. A missing selection or incomplete log cannot
+prove isolation. Use the locked feature tree to explain unexpected edges.
 
-When an extraction moves an anchor, update its location and validate the new package through Cargo output.
+## 10.2 Integrated edit checks
 
-**Acceptance loop.** On each reference host run, in order, one
-`cards_private_edit` to a focused unit test, one `platform_handler_edit` to
-its focused test and one `server_http_edit` to a real passing TASK-001 ingress
-journey. Use the same qualified cases and successful assertions across A, B
-and C. Sum the three wall times in each repetition, from writing each edit
-through successful command exit, including linking, server and fixture startup,
-execution and teardown. Exclude only the source/cache resets between edits.
-Divide the median A sum by the median C sum on that host. Never average ratios
-or replace a journey with a unit test. For the separate §1.2 HTTP budget also
-report the duration excluding only measured fixture provisioning.
+At S21, warm `mise run build:server` on the tested tree and retain the same
+profile, toolchain, features, SPA inputs and target directory. This task
+prepares the embedded SPA, selects `wyrd-server`, `workspace-hack` and
+`wyrd-testing` together and runs the worker warm-up. A standalone production
+build resolves a different graph.
 
-Time each private-domain edit separately for check and test, restoring the
-warm baseline between them. Apply the §1.2 limits to each applicable owner.
-Measure native edits through successful import in a fresh interpreter or Node
-process. For disk and switching, use one new target per configuration. Warm
-the server, Python testing extension and both TS addons, then repeat the
-unchanged Rust → Python → TS → Rust sequence. Sum Cargo time on the repeat.
-Measure deduplicated development bytes before adding the optimized server,
-combined bytes after it and peak bytes throughout. Keep cold builds separate.
+Make one behavior-preserving private body change at a time on an isolated
+copy of the tested sources. Keep signatures, routes and generated assets
+unchanged. Run the same task with Cargo verbose output. Restore the exact
+source bytes and rebuild the unchanged tree before the second edit. Verify
+restoration even on interruption. Never clean or override the target directory.
 
-## 10.2 Baseline commands
+| Edit | Must rebuild | Must stay fresh | Permitted downstream work |
+|---|---|---|---|
+| Registry `list_cards_http` | Registry | Gateway, analytics, GitHub, auth, Bifrost and outbox | Verification and platform consume registry services. MCP and root may rebuild. |
+| Platform `list_tenants` | Platform | Registry, gateway, verification, analytics, GitHub, auth, Bifrost and outbox | MCP consumes platform services. MCP and root may rebuild. |
 
-Use `wyrd-server` for the registry example at A and B. After extraction use
-the package that actually owns the case. Verify one exact match before timing.
-A has no `release-fast` profile. Use Cargo command-line config for A only,
-matching the integrated release inheritance, incremental setting, 64 codegen
-units and disabled LTO. Do not modify A's manifest.
+Use the actual symbols at their new paths. Verify each required fresh unit is
+in the selected graph and the edited owner ran. The final binary can relink.
+For any other dirty unit, trace its dependency path, feature change or
+build-script input. Fix unrelated invalidation before accepting the cut.
+A dirty Cargo unit can still reuse rustc incremental work. Record observed
+rebuilds without inferring time saved.
 
-### Server build
+## 10.3 Evidence and failure handling
 
-```bash
-mise exec -- cargo build \
-  --locked \
-  -p wyrd-server \
-  --bin wyrd-server \
-  --timings \
-  --message-format=json
-```
+Keep one short build section in the packet's existing implementation
+evidence. Record the tested revision, owner changes, commands, selected
+counts, relevant fresh and rebuilt packages, and functional results.
+Link existing logs. Reuse S21 evidence at S26 unless an intervening change
+alters the checked graph, build inputs or owner boundaries. Repeat only
+affected checks. Inspect disk once with `mise run inspect:rust:disk` on the
+normal build tree. Do not create extra profiles solely to measure them.
 
-### Focused development check
-
-```bash
-mise exec -- cargo check \
-  --locked \
-  -p wyrd-server \
-  --lib \
-  --timings \
-  --message-format=json
-```
-
-### Test compilation
-
-```bash
-mise exec -- cargo test \
-  --locked \
-  -p wyrd-server \
-  --lib \
-  --no-run \
-  --timings \
-  --message-format=json
-```
-
-### Focused test execution
-
-```bash
-mise exec -- cargo nextest run \
-  --locked \
-  -p wyrd-server \
-  --lib \
-  -E 'test(=<existing-qualified-test-name>)'
-```
-
-Use the real qualified name selected and verified during S00.
-
-### Optimized development build
-
-```bash
-mise exec -- cargo build \
-  --locked \
-  --config 'profile.release-fast.inherits="release"' \
-  --config 'profile.release-fast.incremental=true' \
-  --config 'profile.release-fast.codegen-units=64' \
-  --config 'profile.release-fast.lto="off"' \
-  --profile release-fast \
-  -p wyrd-server \
-  --bin wyrd-server \
-  --timings
-```
-
-### Feature graphs
-
-```bash
-mise exec -- cargo tree \
-  --locked \
-  -p wyrd-testing \
-  -e features \
-  --prefix depth
-```
-
-Repeat for server, Python testing, TS testing, client and production graphs.
-
-### Artifact metadata
-
-```bash
-mise exec -- cargo metadata \
-  --locked \
-  --format-version 1 \
-  --no-deps
-```
-
-Use Cargo's reported target directory instead of assuming the repository's `target/` path.
-
-## 10.3 Sampling procedure
-
-For each applicable edit class:
-
-1. Record the immutable revision, toolchain and environment.
-2. Start from a verified clean source snapshot.
-3. Build the selected graph once.
-4. Run one discarded warm-up.
-5. Apply the first controlled mutation.
-6. Measure build, link and test execution separately.
-7. Restore and verify source content.
-8. Return the cache to the baseline source state outside the measurement.
-9. Repeat for five measured samples.
-10. Report all samples and median.
-11. Use 20 repetitions per warm class and acceptance loop at A, B and C. Report the median and nearest-rank P95 (19th sorted value). Five samples are for intermediate decisions only.
-
-Cold builds use genuinely fresh target directories and three repetitions per final configuration.
-
-Record downloaded-dependency preparation separately. Network delays do not count as compilation.
-
-Alternate baseline and candidate measurement batches on the same host when testing close results.
-
-## 10.4 Required evidence per step
-
-```text
-changes/active/platform-console/results/build-timings/<step>/
-  environment.json
-  commands.json
-  graph/
-  timings/
-  samples.json
-  disk.json
-  summary.md
-  decision.md
-```
-
-The decision record contains:
-
-- Relevant before-and-after medians.
-- All affected package names.
-- Unexpected recompilations.
-- Disk change.
-- Functional verification results.
-- Decision to retain or revert the boundary.
-- Any missed target and its actual cause.
-
-### Acceptance policy
-
-| Change | Minimum proof |
-|---|---|
-| Flag or feature repair | The unwanted compilation family disappears |
-| Harness dependency removal | Server disappears from the targeted unit-test graph |
-| Package extraction | Focused edit improves ≥25% or independently removes a required reverse dependency |
-| Macro optimization | Measured compile improvement with equivalent behavior |
-| Linker change | ≥20% complete focused-test improvement on supported affected platforms |
-| Additional package beyond the planned graph | Repeated prototype evidence and no material downstream regression |
-| Final architecture | Meets §1.2 workflow and disk targets |
-
-A dependency-enabling extraction may have neutral immediate timing. Its dependent extraction must demonstrate the combined benefit before the pair is accepted.
+If a required check fails, fix the responsible edge, fixture or build input
+and rerun that check. If the correction requires a different package
+direction or public contract, stop and report the conflicting decision.
+Keep duration data from ordinary commands when useful for diagnosis.
+No percentage threshold selects a package boundary in this change.
 
 ---
 
 # 11. Maintain runtime correctness throughout
 
-At integration run the ingress, identity and browser selections recorded at
-A plus Bifrost ingest, query, role lifecycle and recovery journeys. Re-run
-affected selections after each move. Exercise permitted and denied tenant
-access, credential invalidation, streaming disconnect and usage accounting.
-Compare actual selected cases, assertions and feature combinations. Confirm
-each probe observes a positive control. Missing fixtures, new failures or
-a different cause for a known Board failure block progress. Preserve the
-aggregate exit and the [handoff exceptions](../HANDOFF.md#bridge-to-task-004).
+Use the accepted 003B selections as the starting point. Re-run affected
+ingress, identity, browser, Bifrost ingest, query, role lifecycle and recovery
+journeys after each move. Exercise permitted and denied tenant access,
+credential invalidation, streaming disconnect and usage accounting where
+affected. Compare actual selected cases, assertions and feature combinations.
+Require real prerequisites and a positive control for each probe. Preserve
+aggregate failures. The temporary pre-003B Board exceptions have expired.
 
 Preserve [authorization](../../../../architecture/wyrd-security-posture.md#authorization-and-policy),
 [recording](../../../../architecture/wyrd-design.md#recording-and-eventual-consistency)
@@ -1992,7 +1885,7 @@ Preserve:
 - Generated contracts.
 - SDK and protocol behavior.
 
-Build measurements prove compiler and developer-loop costs only. For every
+Build isolation cannot establish runtime behavior. For every
 affected path, link each added or moved wait to its governing allowance and
 run focused functional checks with active probes. Follow the repository’s
 [testing rules](../../../../AGENTS.md#testing). When the maintainer explicitly
@@ -2005,20 +1898,25 @@ Smoke, `--steps` and `--allow-dirty` runs cannot supply that evidence.
 
 # 12. CI and everyday developer workflow
 
-## 12.1 New development lanes
+## 12.1 Focused development lanes
 
-| Task | Intended operation |
+Reuse existing `mise` tasks first. At S07 supply the missing focused Rust
+library check, test and lint operations in `mise.toml`. At S09 wire focused
+journey selection into the same PostgreSQL and build prerequisites as the
+existing server lane. Use these names for operations with no existing owner.
+
+| Task | Required behavior |
 |---|---|
-| `dev:check <package>` | Focused Cargo check |
-| `dev:test <package> <filter>` | Focused nextest |
-| `dev:lint <package>` | Focused Clippy |
-| `dev:journey <target> <filter>` | Required server build and one isolated journey |
-| `dev:python <filter>` | Current editable extension and focused pytest |
-| `dev:typescript <filter>` | Current host addon and focused TS tests |
-| `build:server` | Ordinary test-support server |
-| `build:server:fast` | Optimized incremental server |
-| `measure:rust:build` | Controlled compilation measurements |
-| `inspect:rust:disk` | Artifact and cache report |
+| `dev:check <package>` | Locked library check for that package only |
+| `dev:test <package> <filter>` | Locked library nextest selection, failing on no matches |
+| `dev:lint <package>` | Focused library Clippy with warnings denied |
+| `dev:journey <target> <filter>` | Prepare the real server and repository PostgreSQL, select one explicit `wyrd-testing` test target and fail on no matches |
+| `build:server` | Preserve the existing test-support feature family, SPA prerequisite and worker warm-up |
+| `inspect:rust:disk` | Reuse the existing artifact and cache report |
+
+A pure library test must not inherit `build:server`, template setup or SDK
+preparation from an aggregate task. Retain the existing Python, TypeScript,
+release and generation lanes.
 
 Ordinary development tasks must not automatically trigger:
 
@@ -2045,7 +1943,21 @@ Required acceptance lanes remain mandatory at the appropriate task boundary.
 | Graph integrity | Hakari, dependencies and tenant isolation |
 | Full workspace | Existing format, lint and aggregate checks |
 | Release | Distribution builds and packaging verification |
-| Build performance | Controlled reference measurements |
+
+At S10 extend `scripts/checks/deps.sh` to cover the root and each
+extracted server package in the applicable production exclusions. The
+current literal `wyrd-server` match misses suffixed names. Compare resolved
+direct normal edges against §5.3 for each new owner. Check forbidden
+transitive paths separately. Keep the existing client,
+SDK, capacity and fixture restrictions. Separately inspect actual test
+artifacts including dev and build dependencies. Normal edges alone miss S07.
+
+Update `.github/scripts/select-ci.py`, its selection tests, path filters,
+`mise` prerequisites, nextest groups and tenant isolation checks with each
+move. Exercise representative changed paths for both owners and consumers,
+including the Bifrost-only selection, embedded SPA and storage emulator.
+Verify the required suites still select real cases and focused unit lanes
+avoid unrelated server builds.
 
 Cache keys must include the compiler version, host, lockfile, relevant profile configuration and feature family.
 
@@ -2056,13 +1968,11 @@ Do not cache arbitrary source-specific incremental directories across unrelated 
 # 13. Platform-console integration
 
 Follow the [handoff](../HANDOFF.md#bridge-to-task-004) as the sole schedule.
-Run one Cargo graph at a time per target directory. Record measurements at
-the same source boundary as the corresponding functional evidence.
+Run one Cargo graph at a time per target directory. Attach build evidence
+to the same source revision as the functional results.
 
-Before TASK-003B, check the existing client startup journey, both Rust UI
-fixtures and the server integration selectors against the merged tree. Keep
-the old hosts until 003B has recorded every transfer. After its independent
-PASS, preserve the generated contracts, shared fetch and Query lifecycle,
+After independent TASK-003B PASS, preserve the recorded browser assertions,
+generated contracts, shared fetch and Query lifecycle,
 embedded SPA and direct server assertions across S07–S25. Future feature
 work consumes these owners. No second set of helpers or proxy host is needed.
 
@@ -2081,27 +1991,31 @@ Do not declare this change complete based on a successful workspace build.
 
 Require all of the following:
 
-- [ ] Both pinned inputs are ancestors, the cold build resolves the six pinned local Git sources and A/B/C records are complete.
+- [ ] Both pinned inputs are ancestors, the cold build resolves the six pinned local Git sources and the accepted merge and Phase 0 verdicts are linked.
 - [ ] TASK-001–003 behavior survives the approved 003B transfers. Independent 003B PASS and current active-suite results are attached.
 - [ ] Full `mise run verify:bifrost` and release `mise run verify:bifrost:cost-contracts` pass alongside the affected SDK and CI checks.
 - [ ] No ordinary Python build contaminates shared Rust compiler flags.
 - [ ] No ordinary TypeScript build creates a duplicate host-target graph.
 - [ ] Ordinary SDK testing does not compile benchmark machinery.
-- [ ] Focused client and domain unit tests do not compile `wyrd-server`.
+- [ ] Focused client, storage and domain unit tests exclude the server root. S07 storage library and emulator artifact checks and the real emulator cases pass.
+- [ ] S09 accounts for every moved case and proves the focused OpenAPI journey selects only its own target.
+- [ ] The two §10.2 edits rebuild the intended owner and leave unrelated packages fresh. Any required recheck reflects the final graph.
 - [ ] All existing SDK, integration and protocol journeys remain covered.
 - [ ] No compatibility crates or transitional reexports remain.
 - [ ] The composition root is below 25,000 Rust lines.
-- [ ] Each extracted package has an enforceable dependency direction.
+- [ ] Every §5.4 caller, worker and route has an owner. The retained graph passes production exclusions and direction checks. CI selects affected owners and journeys at their new paths.
 - [ ] Production and default contract dependency exclusions pass.
 - [ ] Code generation matches the approved post-003B contracts.
-- [ ] Disk usage meets the defined mixed-development budget.
+- [ ] The existing disk report covers the active profiles. Apply §1.2 limits to those present and record any unobserved peak or absent profile separately.
 - [ ] Release and distribution behavior remains intact.
 - [ ] Hot-path verification and wait audits pass.
 - [ ] macOS arm64, Linux x86_64 and Linux arm64 verification passes.
-- [ ] Every §1.2 budget passes and the §10.1 loop improves at least 5× on each reference host.
+- [ ] The §1.2 build boundaries hold. S22–S25 account for each resolved dependency or duplicate and identify where no change was needed.
 - [ ] Active selectors and remaining browser transfers resolve against the tested tree.
 
 Record failures against the affected step and keep 004 on hold until
-resolved. Submit the tested owner map, commands, selected counts, timing
+resolved. Submit the tested owner map, commands, selected counts, build
 evidence and remaining browser transfers for TASK-004 readiness review.
+For A/B/C, provide the parent revision, accepted merge verdict and final
+tree results per S00. No timing reconstruction is required.
 S26 does not itself mark TASK-004 READY.

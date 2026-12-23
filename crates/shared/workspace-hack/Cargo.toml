@@ -20,13 +20,13 @@ ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
 allocator-api2 = { version = "0.2" }
 arrayvec = { version = "0.7" }
-arrow = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
-arrow-array = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
-arrow-buffer = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["pool"] }
-arrow-cast = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["prettyprint"] }
-arrow-data = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi", "pool"] }
-arrow-ipc = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["lz4", "zstd"] }
-arrow-schema = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["canonical_extension_types", "ffi"] }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
+arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["pool"] }
+arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["prettyprint"] }
+arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi", "pool"] }
+arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["lz4", "zstd"] }
+arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["canonical_extension_types", "ffi"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-lc-sys = { version = "0.45", default-features = false, features = ["prebuilt-nasm"] }
 axum = { version = "0.8", features = ["multipart"] }
@@ -48,20 +48,20 @@ crossbeam-epoch = { version = "0.9" }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
 dashmap = { version = "6", default-features = false, features = ["raw-api"] }
-datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["variant"] }
-datafusion-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
-datafusion-datasource = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
-datafusion-datasource-arrow = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["compression", "proto"] }
-datafusion-datasource-csv = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
-datafusion-datasource-json = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
-datafusion-datasource-parquet = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
-datafusion-execution = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
-datafusion-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto", "recursive_protection"] }
-datafusion-functions-nested = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
-datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
-datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto", "recursive_protection"] }
-datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
-datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["variant"] }
+datafusion-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
+datafusion-datasource = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
+datafusion-datasource-arrow = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["compression", "proto"] }
+datafusion-datasource-csv = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-datasource-json = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-datasource-parquet = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-execution = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto", "recursive_protection"] }
+datafusion-functions-nested = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-table = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-physical-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto", "recursive_protection"] }
+datafusion-physical-expr-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
+datafusion-physical-plan = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 fastrand = { version = "2" }
@@ -113,7 +113,7 @@ opentelemetry-proto = { version = "0.31", default-features = false, features = [
 opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
 parking_lot = { version = "0.12", features = ["nightly"] }
 parking_lot_core = { version = "0.9", default-features = false, features = ["nightly"] }
-parquet = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["encryption", "object_store", "variant_experimental"] }
+parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["encryption", "object_store", "variant_experimental"] }
 percent-encoding = { version = "2" }
 petgraph = { version = "0.8" }
 phf = { version = "0.12", features = ["macros"] }
@@ -185,13 +185,13 @@ ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
 allocator-api2 = { version = "0.2" }
 arrayvec = { version = "0.7" }
-arrow = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
-arrow-array = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
-arrow-buffer = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["pool"] }
-arrow-cast = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["prettyprint"] }
-arrow-data = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi", "pool"] }
-arrow-ipc = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["lz4", "zstd"] }
-arrow-schema = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["canonical_extension_types", "ffi"] }
+arrow = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["canonical_extension_types", "chrono-tz", "pool", "prettyprint"] }
+arrow-array = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["chrono-tz", "ffi", "pool"] }
+arrow-buffer = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["pool"] }
+arrow-cast = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["prettyprint"] }
+arrow-data = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["ffi", "pool"] }
+arrow-ipc = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["lz4", "zstd"] }
+arrow-schema = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", default-features = false, features = ["canonical_extension_types", "ffi"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 aws-lc-sys = { version = "0.45", default-features = false, features = ["prebuilt-nasm"] }
 axum = { version = "0.8", features = ["multipart"] }
@@ -214,20 +214,20 @@ crossbeam-epoch = { version = "0.9" }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
 dashmap = { version = "6", default-features = false, features = ["raw-api"] }
-datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["variant"] }
-datafusion-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
-datafusion-datasource = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
-datafusion-datasource-arrow = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["compression", "proto"] }
-datafusion-datasource-csv = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
-datafusion-datasource-json = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
-datafusion-datasource-parquet = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
-datafusion-execution = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
-datafusion-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto", "recursive_protection"] }
-datafusion-functions-nested = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
-datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
-datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto", "recursive_protection"] }
-datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
-datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["variant"] }
+datafusion-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
+datafusion-datasource = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
+datafusion-datasource-arrow = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["compression", "proto"] }
+datafusion-datasource-csv = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-datasource-json = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-datasource-parquet = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-execution = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto", "recursive_protection"] }
+datafusion-functions-nested = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b" }
+datafusion-functions-table = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
+datafusion-physical-expr = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto", "recursive_protection"] }
+datafusion-physical-expr-common = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", features = ["proto"] }
+datafusion-physical-plan = { git = "https://github.com/bohmian-ai/datafusion", rev = "0d3876567c3ae78f39f4f5ae4e6e22c2cf7f838b", default-features = false, features = ["proto"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 fastrand = { version = "2" }
@@ -279,7 +279,7 @@ opentelemetry-proto = { version = "0.31", default-features = false, features = [
 opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
 parking_lot = { version = "0.12", features = ["nightly"] }
 parking_lot_core = { version = "0.9", default-features = false, features = ["nightly"] }
-parquet = { git = "file:///home/thorrester/Documents/GitHub/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["encryption", "object_store", "variant_experimental"] }
+parquet = { git = "https://github.com/bohmian-ai/arrow-rs", rev = "f45d930c50c2513d5a2245cea46b826230536240", features = ["encryption", "object_store", "variant_experimental"] }
 percent-encoding = { version = "2" }
 petgraph = { version = "0.8" }
 phf = { version = "0.12", features = ["macros"] }

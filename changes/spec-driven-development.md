@@ -1,9 +1,7 @@
 # Spec-Driven Development
 
-This file defines Wyrd's human-approved, spec-driven development workflow and
-its verification discipline for change specifications, implementation
-tasks, task review, remediation, and final change verification. Execution
-discipline for one task is in
+Use this workflow for a change from intent through integration. For one
+writer's execution and verification rules see
 [implementation execution](implementation-execution.md).
 
 ## Design to observable proof
@@ -13,21 +11,14 @@ change, proceed from design to specification, planning and verified delivery.
 
 | Skill | Predecessor | Responsibility and handoff |
 |---|---|---|
-| `wyrd-design` | User intent and repository evidence | Identify scope, settle shared decisions and select a deliverable change. |
+| `wyrd-design` | User intent and repository evidence | Settle the outcome, shared decisions and evidence for acceptance. |
 | `wyrd-spec` | Finalized design and supplements | Record the agreement as a concise behavioral contract for human approval. |
 | `wyrd-plan` | Approved spec and finalized design | Carry the agreed approach into cohesive tasks with real inputs, outputs, dependencies and proof. |
+| `wyrd-deliver` | Approved change and planned slices | Deliver the packet in dependency order within the authorized scope. |
 
-Each stage preserves its predecessor's agreement and adds only the detail
-needed for its responsibility. Surface missing material decisions in the
-design conversation instead of silently supplying them. If the approved
-contract changes, revise the spec and obtain renewed approval before affected
-work proceeds. Ordinary private coding choices remain implementation-owned.
-
-The approved spec defines each behavioral requirement once. Tasks reference
-those requirements and define scenarios that exercise them; implementation
-adds execution evidence to those scenarios. Review independently checks the
-requirements, scenario coverage, implementation, and evidence. Neither a task,
-a test, an implementation note, nor a review finding creates product authority.
+The spec owns behavior. Tasks map it to scenarios, writers add evidence
+and reviewers check both against the delivered result. Only explicit human
+approval changes the contract. Preserve valid evidence across handoffs.
 The maintainer can request a single stage or authorize a sequence in one
 instruction. Follow [delivery sequence](#delivery-sequence).
 
@@ -37,8 +28,7 @@ design artifacts. Bounded direct instructions remain valid under
 
 For any Wyrd change, establish what changes, what must still hold, and what
 evidence would distinguish correct work from an incomplete change. Scale that
-evidence to the claim and the affected boundary. Use the existing artifacts and
-review stages for the work in scope.
+evidence to the claim and the affected boundary.
 
 | Work | Proof to look for |
 |---|---|
@@ -61,42 +51,20 @@ instructions alike:
 6. repository conventions consistent with the authorities above;
 7. local implementation preferences.
 
-Tests and code never silently redefine an approved specification. When a task,
-test, repository discovery, or implementation conflicts with a requirement,
-invariant, public behavior, material constraint, or required system boundary,
-stop and route the conflict through a specification revision and renewed human
-approval.
+A defect against a settled contract calls for a correction. Only a material
+change to that contract requires revision and renewed human approval.
 
 ## Scope discipline
 
-Every requirement must come from an explicit user decision, an applicable
-repository authority, or behavior strictly necessary to make the agreed
-outcome correct. Explain necessary inferences where they arise; no separate
-provenance ledger is required. A useful improvement or conceivable failure
-mode alone does not authorize an obligation. Keep optional proposals outside
-requirements until agreed.
+Ground each promise in an explicit decision, governing authority or necessary
+consequence of the agreed outcome. Explain necessary inferences before
+approval. Planning and implementation can add scenarios for an existing
+obligation. Cite it. Keep speculative improvements and unrelated drift out
+of the change.
 
-Resolve inferred behavioral promises during specification, before approval.
-Planning and implementation may derive scenarios needed to prove an existing
-promise, but may not infer additional promises from an outcome label. Cite
-the existing requirement or governing authority for a discovered coverage gap.
-
-Planning may decompose approved obligations and identify their necessary work;
-it may not add guarantees, supported cases, interfaces, operational features or
-acceptance obligations. Newly discovered material needs return to design, then
-specification and human approval when the approved contract must change.
-Existing repository safeguards remain mandatory. Reference
-their relevant consequences without restating policy as new change requirements.
-
-Resolve decisions that materially change the agreed outcome, public or
-persisted contract, required ownership, or safety boundary. Ordinary reversible
-implementation decisions remain implementation-owned. Resolve repository
-contradictions only when they prevent specifying or delivering this change
-correctly; report unrelated documentation drift separately.
-
-Stop elaborating when the agreed outcome, affected owner, material constraints
-and credible verification are clear. Do not fill categories, templates or
-scenario lists with additional scope.
+Settle decisions affecting observable behavior, ownership, persisted state,
+safety and required proof. Leave reversible mechanics to the implementer.
+Stop elaborating when the outcome, constraints and credible proof are clear.
 
 ### Ambiguous wording
 
@@ -112,97 +80,55 @@ a competing interpretation in an implementation ledger or review finding.
 
 ## Write for maintainer approval
 
-Specs and tasks serve two readers: the maintainer deciding what to approve and
-the agent executing the approved work. A maintainer must understand the change,
-its limits and its proof without reading the conversation or implementation.
-Execution completeness and maintainer comprehension are both required.
+Explain the problem, outcome, tradeoffs and limits before implementation
+details. A maintainer should be able to decide from the packet alone.
+Name the actor, trigger, result and failure prevented. Use an example when
+it clarifies a decision. Put source and command references beside the claim
+they support. Explain what the check observes and how it could fail.
 
-Lead with the problem and proposed behavior. Use one concrete before/after
-example when it makes the change easier to understand. Explain the approach,
-why it was chosen, and its material costs before introducing detailed contracts,
-source symbols or commands. For an internal change, explain the effect on the
-system or its contributors; do not invent a user story for mechanical work.
-
-- Name the actor and action: who reads, writes, refuses, retries or releases
-  something. Define specialist terms when first needed, keeping the precise
-  domain name once explained.
-- Give each requirement or invariant one principal promise. State the failure
-  it prevents. Separate independent promises rather than packing migration,
-  concurrency, tenancy and cleanup into one long obligation.
-- Explain verification as an observation: what situation is exercised, what
-  must happen, and what result would show a violation. A command or test name
-  alone does not explain the proof.
-- Describe the situations needed to establish the agreed behavior. Group
-  equivalent cases when useful; do not expand the supported cases while
-  elaborating acceptance or repeat the same promise as several scenarios.
-- Keep IDs in metadata and one requirement-to-proof mapping. Use descriptive
-  names in prose; an acceptance criterion must explain success without making
-  the reader chase IDs through several sections.
-- Put useful source references and verification commands after the behavioral
-  explanation. Record them once. Implementation discovers private mechanics
-  and records actual execution evidence; planning need not predict them.
-
-A compact proof table can connect the decision to its evidence:
-
-| Rule | Failure prevented | Verification and expected result |
-|---|---|---|
-| Replaying an acknowledged batch does not insert its rows again. | A transport retry duplicates evidence. | Submit the same batch twice through the real client; the second acknowledgement succeeds and the query returns the original row count. |
-
-This is an illustrative row, not a new product requirement. Technical detail
-is welcome when it explains a decision, boundary or failure; readability does
-not justify removing constraints, weakening proof or prescribing private code.
+Give each promise one ID and group equivalent examples. Preserve distinct
+boundaries and failure cases. Leave private implementation choices open.
 
 ## Independent comprehension pass
 
-Before handing a new or materially revised spec/task packet to the maintainer,
-obtain one bounded, read-only comprehension pass. Review the current spec and
-all proposed tasks together when tasks exist; a spec-only handoff reviews only
-the spec. Reuse a reader in an already-running document/readiness review when
-it can perform this pass independently. Otherwise use one independent reader;
-do not create a reviewer per task or another approval workflow. Recheck changed
-explanations and their dependencies without rereviewing unchanged material.
+Before handing off a new or materially revised spec or plan, use one
+independent read-only reader for the packet. Provide the spec and any
+proposed tasks together without the author conversation, code or intended
+interpretation. Reuse an existing independent reader when possible.
 
-Give the reader the packet without the author conversation, code or intended
-interpretation. Ask it to explain, citing the relevant sections:
+Ask the reader to explain the change, tradeoffs, invariants, evidence and
+approval decision from the text. Could a broken result pass? For tasks,
+ask where a smaller safe PR, existing proof or narrower lane would suffice.
+Report ambiguity and unsupported obligations without redesigning the work.
 
-1. What problem is fixed, and what behavior changes?
-2. Why this approach, and what costs or limits remain?
-3. What must never happen, and why does each important invariant matter?
-4. What does each important proof exercise and assert? Could a plausible
-   incomplete implementation or a test that skips the required boundary pass?
-5. What exactly is the maintainer being asked to approve or decide?
-
-The reader reports missing explanations, ambiguous interpretations,
-contradictions and obligations without a source in the agreement or applicable
-authority. Repairs clarify or remove unsupported scope; new material needs
-follow spec approval. The reader does not redesign the system, run verification
-or reject wording for subjective style preferences. The author repairs the documents
-before handoff and checks that the repair preserves their technical meaning.
-Meaning-changing discoveries follow the existing spec approval rules.
-
-This pass adds no readiness status, durable review artifact or human approval
-round. Report any remaining comprehension gap in the existing handoff. If an
-independent reader is unavailable, disclose that limitation and perform the
-same author check; never claim independence for a self-review.
+Check findings against the actual owners. Correct the affected wording and
+dependencies only. Route changes to approved behavior through spec approval.
+This pass creates no new record, readiness verdict or approval step. If an
+independent reader is unavailable, perform the same check yourself and
+disclose the limitation. Report any unresolved gap.
 
 ## Change artifact lifecycle
 
-Classify scope before opening a packet. These are decisions about scope,
-not four mandatory document levels.
+Start with the outcome the maintainer can approve and accept as a whole.
+Check existing packets before opening another. Use only the levels needed.
 
-| Scope | Example | Output |
+| Scope | Decision | Example |
 |---|---|---|
-| Initiative | Rebuild the console | Shared architecture and roadmap for several features |
-| Feature | Investigate verification results | User capability, possibly spanning several changes |
-| Change | Find verification executions | Smallest useful, independently safe outcome for one spec |
-| Task | Apply filters consistently to results and counts | One independently verifiable, committable slice within a change |
+| Initiative | Which changes share direction and sequencing? | Improve delivery throughput |
+| Feature | What can the user do? A feature may fit one change or span several. | Investigate verification results |
+| Change | What belongs in one design, one approved spec and one integrated acceptance decision? | Restore trustworthy CI on the current codebase |
+| Task | What is the smallest useful slice that can safely merge into `main` in one PR? | Restore locked tool installation |
 
-Ask what could deliver value, be verified and shipped independently, which
-owners can change separately, and whether failure in one area should block
-another. Split independent outcomes. Keep an atomic change together when a
-real contract, safety invariant or cutover demands it. Explain that dependency
-and distinguish internal integration points from customer release conditions.
-Never invent a compatibility path to make an intermediate state releasable.
+Group work by the outcome and the evidence that establishes it. Split
+packets when outcomes need separate approval and acceptance. Different
+owners, dependencies, branches or PRs alone are reasons to consider separate
+tasks within the same packet. A change may take one task when that task
+delivers the whole outcome.
+
+For example, successful installation lets a runner start its command.
+Recovery also needs correct workflow routing, complete coverage, timing
+evidence and working nightly verification. Plan those slices together.
+Later optimization has a different acceptance decision.
 
 For broad work, keep shared decisions, constraints, material risks and the
 migration strategy in `changes/initiatives/<slug>/design.md`. Keep a short
@@ -233,10 +159,11 @@ decisions from illustrative sketches and private suggestions. Revalidate claims
 only where they matter to the current handoff; missing material decisions
 return to design. The approved spec remains the behavioral contract.
 
-Use one tracked, repository-local change packet while work is active. Keep the
-packet with the implementation so ordinary branches, worktrees, pull requests,
-and task branches all see the same approved authority without ignored files,
-forced staging, or cross-branch retrieval.
+Keep one tracked packet in the repository throughout the change. Include
+the approved packet in the first slice PR or land it earlier when several
+independent slices need it. Keep it on `main` between merges. Update only
+the relevant task and review entries with each slice. No separate planning
+PR is required.
 
 Use the following layout for a selected change. Add files only as needed.
 
@@ -248,90 +175,90 @@ changes/active/<slug>/
 `-- review.md
 ```
 
-The spec owns promises. Each task owns one acceptance list with current proof.
-Use `review.md` for compact current verdicts by task and any integrated fixes.
-Update the relevant entry in place. Keep stable finding IDs, round count,
-candidate references, remaining gaps and short closure references. Preserve
-unrelated entries and uncommitted evidence. Use Git history for superseded
-detail once recorded. Do not require extra ledgers, copied diffs, per-file
-manifests or a new set of reports for each round. Existing packets can keep
-their current locations and explicit proof requirements.
+Keep the current task verdict and any integration findings in `review.md`.
+Update the relevant entry in place. Link the PR to the task and evidence.
+Use Git and PR history for earlier detail. Existing packets can keep their
+current locations and explicit proof requirements.
 
 ## Delivery sequence
 
-One explicit request can authorize implementation, verification, independent
-review, bounded fixes and integration for selected tasks. Respect the requested
-stopping point. A request to implement alone ends at evidence handoff. Staging,
-commits, merges, pushes and deployment need authorization covering each action.
-Do not ask again for steps already authorized.
+Use trunk-based development. Each independently safe slice goes from a
+short-lived branch to `main` in one PR. Keep `main` buildable and safe to
+deploy after every merge. A shared release date does not justify a feature
+integration branch. Preserve explicit existing delivery constraints. Resolve
+an incompatible cutover in design before changing the approved sequence.
+Do not migrate existing branches or rewrite history implicitly.
 
-1. Select a ready task and verify its predecessor inputs. Identify the owning
-   path, inputs, state transitions and proof before editing. For new shared
-   architecture, make the first real consumer a small task. Independently
-   review that working path against the design before replicating the pattern.
-2. Implement and verify the slice. Hand off one immutable candidate to
-   independent review. Correct validated gaps under the limit below. If one
-   task covers the change and final review is requested, use the combined
-   path below instead of running two reviews. It requires a candidate commit
-   on the change branch, existing or explicitly authorized before review.
-   Never merge unreviewed work. Without a commit, use task review alone.
-3. After PASS, commit the reviewed slice and integrate it into the change
-   branch when authorized. Check that the reviewed patch survived integration.
-   Use Git ranges for the next review. If commits are outside scope, return
-   the pinned candidate without accumulating dependent work in a dirty tree.
-   Do not recommit a candidate already reviewed by commit ID.
-4. Start dependent work from the accepted integration. Parallel implementation
-   requires disjoint owners, contracts and write sets, independent fixtures
-   and verification, and isolated worktrees. Serialize shared foundations,
-   coupled state and dependent callers. Verify and review each worker's
-   output before combining it. The caller serializes updates to shared
-   review and roadmap files. Respect shared Cargo target serialization.
-5. Unless already combined, review the integrated change under
-   [final verification](#final-change-verification).
-   After completion update the matching roadmap entry and point to the
-   completed record. Mark delivered only with actual delivery evidence.
+Use [`$wyrd-deliver`](../.agents/skills/wyrd-deliver/SKILL.md) to coordinate
+the whole packet by default. Named tasks limit the scope. Resume from the
+first unfinished step for each task, respecting dependencies, explicit stops
+and action permissions. A task merge advances the plan. Only the complete
+change goes to integrated acceptance.
 
-Stop at missing authority, unresolved dependencies, required redesign or the
-remediation limit. Explain the failed assumption, evidence and options before
-changing approach. A new design needs maintainer direction and any material
-spec change needs renewed approval. Never self-approve.
+The coordinator assigns one writer per slice and an independent reviewer.
+Retain the writer for fixes. Workers return without delegating. Status
+requests are read-only.
 
-To assess delivery, use existing review rounds, Git and CI timestamps to
-track first-pass rate, repair counts, time to approval and integration
-frequency alongside escaped defects. Keep unmeasured time unknown. Use
-these signals to improve the workflow without creating quotas or new gates.
+Staging, commits, pushes, PR creation or updates, merges and deployment
+each need authorization, which can be given together. Honor the stopping
+point without asking again for covered actions. Implementation alone ends
+at evidence handoff. Report pending actions when authority ends.
 
-A `PASS` verdict from `$wyrd-change-review` automatically invokes
-`$wyrd-complete` in the same workflow turn. Completion condenses durable context
-to one tracked record and removes the active packet:
+1. **Start from current `main`.** Choose a ready slice. Verify its required
+   predecessors actually landed and their outputs still work at the starting
+   revision. Identify the owner, consumers and proof. Land the first working
+   consumer of a shared design before dependent rollout.
+2. **Review locally.** Run the affected checks. Have
+   [`$wyrd-task-review`](../.agents/skills/wyrd-task-review/SKILL.md) check the
+   exact candidate. [Record the verdict](#record-the-verdict-before-handoff)
+   and resolve blockers before pushing.
+3. **Publish after independent PASS.** Include the review entry with the slice.
+   Inspect record edits and confirm the committed patch matches the reviewed
+   work. Open one PR to `main` linking the task and proof. For fixes, repeat
+   affected checks and independent review before updating the same PR.
+4. **Merge the reviewed result.** Require human approval, repository protections
+   and passing required checks on the final candidate. The temporary
+   [CI recovery policy](initiatives/test-gate-runtime/design.md#temporary-ci-recovery-policy)
+   applies only to its named exceptions. Never bypass required checks.
+   If the merge with current `main` changes the patch or its assumptions,
+   recheck and review the affected behavior. Recording evidence alone
+   preserves source approval.
+5. **Confirm integration.** Match the landed patch and evidence on `main`
+   to the reviewed PR, including squash or rebase merges. Only then start
+   dependent work. Continue with the next authorized slice.
+6. **Accept the change.** Keep the packet active until all slices have
+   merged and [final verification](#final-change-verification) passes.
+   Release and deployment remain separate decisions.
 
-```text
-changes/completed/<year>/<slug>.md
-```
+Parallelize only independent slices with disjoint owners, contracts and
+write sets, independent fixtures and checks, and isolated worktrees. Each
+gets its own PR. Serialize coupled changes, shared packet updates and Cargo
+commands sharing a target. Re-evaluate dependencies as other PRs land.
 
-The completion record preserves intent, shipped behavior, lasting invariants
-and constraints, material decisions and rationale, approved revisions or
-deviations, requirement-to-evidence closure, delivery references, and links to
-the current architecture authority. It does not preserve task checklists,
-Red-Green mechanics, review conversation, command transcripts, worktree state,
-or agent scheduling.
+Stop the affected slice and its dependents at missing authority, unresolved
+dependencies or a required maintainer decision. Continue other
+independent work within the authorized scope. Explain the failed assumption,
+evidence and options before changing approach. A new design needs maintainer
+direction and any material spec change needs renewed approval. Never self-approve.
 
-When a packet contains design notes or supplements, completion also preserves
-lasting rationale consistent with the approved spec and shipped behavior.
-Exploratory proposals are not shipped facts. Condense useful context into the
-completed record and avoid links to design files that will be deleted with the
-active packet.
+To assess delivery, use existing PR, review, Git and CI timestamps to track
+first commit to PR, PR to merge, check duration, first-pass rate
+and merge frequency alongside reversions and escaped defects. Keep
+unmeasured time unknown. Use these signals to improve the workflow without
+creating quotas or new gates.
 
-Current architecture remains authoritative. Completion verifies that every
-lasting contract or material design change is already reflected in its owning
-architecture or product documentation; it never invents those updates during
-cleanup. A missing or contradictory authority update routes to remediation.
+### Completion
 
-The completed record and active-packet deletion are ordinary reviewed changes
-and do not depend on squash merging. Merge-commit and rebase workflows retain
-the deleted Markdown blobs in Git history; squash workflows may not. Optimize
-for a clean current tree and use the repository's chosen merge policy rather
-than rewriting history to remove small text artifacts.
+After final PASS on `main`, the caller invokes
+[`$wyrd-complete`](../.agents/skills/wyrd-complete/SKILL.md).
+Replace only the accepted packet with `changes/completed/<year>/<slug>.md`.
+Summarize intent, approved revisions, decisions, rationale, lasting constraints,
+acceptance evidence and landed PRs or commits. Link current authorities and
+update initiative references. Leave review history in Git and the PRs.
+
+When authorized, publish the record and retirement in a small documentation
+PR from the reviewed trunk revision. Check the record edits without repeating
+product review. Never push directly to `main` or rewrite history.
 
 ## Specification contract
 
@@ -355,30 +282,11 @@ status: draft
 ---
 ```
 
-Default to the problem and agreed outcome, required behavior and exclusions,
-applicable constraints and material decisions, and acceptance observations.
-Describe each promise once. Add definitions, alternatives, detailed contracts
-or rationale only when they explain an actual material choice. Record material
-revisions briefly and identify unresolved material decisions in drafts.
-
-For each behavioral requirement, state the relevant starting conditions, actor
-or trigger, and observable result or state transition. Include failure behavior
-and prohibited side effects where they are part of the agreement. Specify the
-consumer or artifact when it determines what can establish the claim. Link
-affected guarantees that carry forward to their governing source. Define
-material terms such as completion or visibility; do not substitute an outcome
-label such as "supports retries" for a promise a scenario can falsify.
-Acceptance observations reference requirements rather than redefining them.
-
-Address failure and edge behavior, security, tenancy, durability, performance,
-compatibility, concurrency and persistent formats only where the change affects
-them. Touching an area does not authorize new guarantees for it. Use the
-maintainer-approval guidance above without mandatory boilerplate headings.
-
-Do not prescribe private function signatures, module boundaries, data
-structures, algorithms, internal APIs, persistence mechanics, or concurrency
-mechanisms unless the user explicitly makes one a material constraint or an
-architecture authority already fixes it.
+For each promise, name the starting condition, actor, trigger, consumer
+and observable result. Include relevant failures and prohibited effects.
+Link preserved guarantees to their owner. State exclusions, settlement
+of material constraints and any unresolved decisions in a draft. Specify
+the required observation, leaving scenarios and PR boundaries to planning.
 
 Use `draft`, `approved`, and `superseded` status. Only explicit human approval
 moves a draft to approved. A material edit increments the revision and returns
@@ -387,17 +295,24 @@ defined in Scope discipline; it need not settle ordinary implementation choices.
 
 ## Task contract
 
-`wyrd-plan` derives implementation tasks from an approved spec revision and
-the finalized design, carrying forward the selected implementation approach.
-Plan one independently testable vertical slice per behavioral owner or route
-family. Include the required consumers, contracts and proof. Use roughly
-300–800 handwritten lines as a sizing signal. Smaller tasks are fine. Revisit
-larger estimates and split separable outcomes, or explain what must stay
-atomic. Never split mechanically by layer, file or line count. Put a first
-working path before dependent rollout. Independent release scope discovered
-here returns to design if it changes the agreement.
+`wyrd-plan` maps the entire approved revision to one dependency-ordered
+plan in the existing packet. Give each task a safe merge boundary and
+identify which promises require evidence across several merged tasks.
+Split tasks when one outcome can be implemented, tested and merged safely
+before another, even within one owner or release. Keep the contracts,
+callers and proof needed to make each slice work. Put a first working path
+before dependent rollout.
 
-Each task identifies:
+Estimate the handwritten change against a target of 300–800 lines. Smaller
+tasks are fine. For a larger estimate, split the work unless a smaller
+working slice would leave an invalid intermediate state. In that case,
+explain in the task which invariant would break and what must land together.
+For example, a writer and its reader may need to change together to keep
+persisted data readable. That coupling does not extend to every feature
+using those records. Never split mechanically by layer, file or line count.
+Return changes in agreed release scope to design.
+
+Use compact metadata for each task.
 
 ```yaml
 ---
@@ -411,84 +326,35 @@ depends_on: []
 ---
 ```
 
-- task ID, implementation kind and status;
-- approved spec ID and revision;
-- mapped requirement, invariant, and acceptance IDs;
-- outcome, scope, existing owner and missing behavior;
-- the agreed approach and relevant design references;
-- inputs and their actual sources, outputs and their consumers;
-- an ordered acceptance scenario list mapped once to approved obligations;
-- credible verification at the required test tier, with the test owner and
-  existing runner and known selectors where useful;
-- applicable owner lanes, boundary and format/lint checks;
-- relevant exclusions and any real dependencies or material blockers.
+Describe the outcome, owner, missing behavior, design reference and
+exclusions. Name the actual input, where it comes from, the consumer and
+any predecessor output needed. Do not create a task for an existing input.
 
-Each task implements an agreed part of the flow: input and source → agreed
-change → output and consumer → observable proof. Inputs come from existing
-repository behavior or an identified predecessor task's output. Explain which
-output a dependency supplies; do not add placeholder tasks for existing
-capabilities or fabricate inputs to hide a missing connection.
+List scenarios in order, mapping each to approved obligations. Include
+the starting state, real trigger, expected result, prohibited effects and
+assertion or observation that would expose a defect. Identify the consumer
+or artifact, proof tier, test owner, appropriate runner and applicable
+gates. Cover required variants and failures without dictating test names
+or a separate execution cycle per example.
 
-Use the smallest readable structure and enough of the agreed approach to
-execute without rediscovering the solution. Organize behavioral acceptance
-scenarios around the delivered flow, required variants and failure cases. Each
-scenario references its approved requirement or governing authority and states:
+Planning ends with testable scenarios. Implementation supplies the tests.
+For a specific high-risk invariant the maintainer may assign an independent
+example or test with known expected results. Review it with the task.
 
-- starting state and real input, with its source;
-- actor and action or trigger;
-- expected result or state transition, and required absence of side effects;
-- the actual consumer path or artifact, proof tier, owner, and runner when
-  applicable; and
-- assertions that distinguish correct from missing or incorrect behavior.
+Maintain one acceptance list per task. During implementation add the
+[execution record](implementation-execution.md#execution-record) in place.
+Keep expected results and observation boundaries fixed. Add missing cases
+only for existing obligations and cite them. Confirm downstream consumers
+use actual predecessor outputs. Apply [verification scope](../TESTING.md#which-lane-do-i-run)
+and [test design](../TESTING.md#writing-a-test).
 
-Include these details only as needed to make the scenario unambiguous. A
-scenario defines coverage, not a mandatory implementation cycle or new
-requirement.
-Implementation may batch related scenarios around a cohesive change.
-Leave exact new test names, private mechanics and useful refactoring to
-implementation. Static or already-correct behavior needs appropriate proof,
-not manufactured tests.
-
-The planner fixes what must be observed independently of the implementation.
-Planning ends with testable scenarios. It does not require a test patch,
-baseline run, or approval of executable tests. The implementer writes or
-extends tests alongside the behavior. For a specific high-risk invariant
-such as tenant isolation or billing accuracy, the maintainer may assign an
-independent example or test with known expected results. Keep that assignment
-local to the invariant and review it with the completed task.
-
-Maintain one acceptance list through planning and implementation. Implementers
-add proof references and results to its existing entries, preserving required
-cases without repeating the contract in an obligations ledger or a second
-evidence table. Older packets may use their existing proof rows or bullets
-without a rewrite. Record shared proof and commands once and reference them
-from the entries they cover.
-
-The scenario's expected behavior, required observation boundary, and assertions
-remain fixed while evidence is added. Record the actual assertion or observation
-location, covering command, result, tested revision, observed pre-fix failures
-when available, and material limitations. A substitute must preserve the
-required boundary, dependencies, and assertions. Record why it is equivalent
-under [equivalent verification](implementation-execution.md#equivalent-verification).
-Leave a required case open and record the blocker when its proof cannot be run.
-If an existing requirement lacks a necessary scenario, add it with that
-requirement reference. Keep the original promise and ID.
-
-Proof exercises actual inputs and demonstrates the promised outputs. At
-connected boundaries it establishes that the downstream consumer uses the
-predecessor's output through the agreed path. Preserve the end-to-end
-acceptance journey; disconnected fixtures alone do not prove the delivered flow.
-
-A task is ready when it covers its approved obligations and an implementer can
-proceed without a new material decision as defined in Scope discipline. It may
-not weaken, reinterpret or enlarge the approved spec. Preserve required
-journeys and shipped language surfaces. Apply [verification scope](../TESTING.md#which-lane-do-i-run).
-
-Task status moves through `proposed`, `ready`, `in_progress`, `review` and
-`complete`. Use `superseded` when replaced. Review keeps the candidate,
-requirements and scenario expectations immutable. Record review outcomes
-outside the reviewed source. For final review use the returned verdict
-without modifying the reviewed target.
+Planning proposes tasks. At authorized delivery the coordinator marks a
+task `ready` when it satisfies this contract, its inputs are available and
+no material decision remains. Return gaps to planning. A separate readiness
+review is optional. The writer works on one `in_progress` task and hands
+its pinned candidate to `review`. The coordinator confirms integration
+before treating the task as `complete`. Use `superseded` for replaced tasks.
+Keep review results outside the frozen candidate.
 
 ## Reuse evidence and task conflicts
 
@@ -529,93 +395,66 @@ Follow [verification scope](../TESTING.md#which-lane-do-i-run) for the
 smallest complete set. Keep required journeys, negative paths, tenancy and
 language-boundary proof intact.
 
-Record actual execution results and available pre-fix failures against the
-existing acceptance entries. Setup and compilation errors are not behavioral
-RED. Already-correct behavior may use existing proof; static obligations need
-appropriate non-runtime proof. Never manufacture RED history or production churn.
-Per-scenario TDD compliance is not a required verdict, and production preceding
-its failing test is not itself a violation under this workflow. Preserve prior
-execution records honestly.
-
-This workflow supersedes older packet instructions requiring preapproved
-test patches, separate test-author handoffs or per-scenario RED/GREEN cycles.
-Keep existing tests and findings. Verify them against the approved contract
-and close applicable gaps during implementation. Preserve required behavior,
-proof tiers and any explicitly assigned independent checks.
+Record actual results and any observed pre-fix failure. Setup and
+compilation failures cannot establish a behavioral regression. Reuse valid
+proof for already-correct work. Keep any explicitly assigned independent
+checks. Do not reconstruct test-first history or require separate test
+approval.
 
 ## Review and remediation
 
-Follow the [authorized sequence](#delivery-sequence). The caller coordinates
-phases and receives the verdict. Implementation cannot provide its own review.
+Assign one reviewer independent of the writer. Add a specialist only for
+a concrete risk. Reviewers inspect the actual diff, applicable authority,
+affected consumers and evidence. They return their assessment to the caller
+without editing the candidate or delegating.
 
-Pre-implementation task readiness and post-implementation task correctness are
-different reviews.
+An optional readiness review checks the [task contract](#task-contract)
+before implementation. Return `READY` or `REVISE_TASKS` for the proposed
+scope, dependencies and proof. Flag missing inputs or material contract
+decisions separately. Readiness grants no implementation or merge authority.
 
-When requested, one independent reader checks one or more proposed tasks
-for coverage, dependency order, settled decisions and falsifiable scenarios.
-Return `READY`, `REVISE_TASKS`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
-A readiness review requires no executable candidate and grants no behavioral
-approval. Recheck only the corrected wording and affected dependencies.
+Block only on a concrete defect, material contract or authority violation,
+failed required check or missing proof of required behavior. Describe the
+trigger, expected and actual result, impact and evidence. Group findings
+by cause. Keep preferences and speculative improvements advisory. If only
+a run is missing, request that run. Ask for a new test only when existing
+coverage misses a specific failure or required boundary.
 
-Review the first immutable task diff against assigned spec obligations,
-architecture, actual callers and executable proof. Use one discovery reviewer
-and one independent validator. Use one independent validator for closure.
-Check the last fix, prior findings and affected seams, including sibling
-transitions. Retain valid evidence. Reopen settled behavior only for a
-documented impact, invalidated evidence or concrete new defect. Independently
-confirm new blockers with a focused source check. Reserve wider audits for
-integrated review.
+| Verdict | Decision |
+|---|---|
+| `PASS` | Required behavior has credible evidence and no blockers remain. |
+| `FIX_REQUIRED` | Return the confirmed defect or evidence gap to the writer. |
+| `SPEC_REVISION_REQUIRED` | Resolve a material contract ambiguity or boundary change with the maintainer. |
+| `BLOCKED` | Name the missing prerequisite or maintainer decision needed to continue. |
 
-Block only for a concrete supported-use regression, material violation of an
-approved promise or authority, mandatory gate failure, or missing credible
-proof of required behavior. Give the authority, trigger, actual and expected
-result, consequence and evidence. Distinguish an evidence gap from wrong code.
-Optional polish, hypothetical matcher hardening and redundant controls do
-not block. A recorder blind to forbidden traffic invalidates a required budget
-measurement. A speculative alternative matcher alone does not.
+### Record the verdict before handoff
 
-Consolidate validated findings by cause in the current review entry. This
-entry is the remediation assignment. Link the original task, identify the
-owner, affected consumers and smallest observable closure condition. Update
-evidence in the affected task. For integrated findings, link the affected
-tasks, keep the shared finding and round count in the integrated entry, and
-return to integrated review after the affected work is verified. Do not add
-requirements or repeat settled acceptance text. Resolve ambiguity through
-design and spec approval.
+The caller records the reviewed revision, verdict and open findings in
+`review.md`. Update the same entry as findings close. Link the PR to it.
+For direct work without a packet, use the existing handoff.
 
-**Stop after two unsuccessful remediation rounds.** Initial discovery is
-round zero. Each reviewed repair increments the count for that task or
-integrated review, even if a different symptom appears. After the second
-unsuccessful repair return `BLOCKED` with open findings. No automatic third
-attempt, scope reset or PASS. The independent validator traces the shared
-cause against the agreed architecture, distinguishing missed defects,
-regressions, missing proof and scope drift. Report what failed, why and the
-smallest viable options. Wait for the maintainer's decision before further
-repairs or redesign. Record the decision and any newly authorized scope
-with the disposition. A material contract change still requires
-`SPEC_REVISION_REQUIRED` and renewed approval.
+Fix confirmed defects at their cause. Rerun affected checks and have the
+independent reviewer verify the fix and affected consumers. Reuse valid
+evidence. Apply the same rule to defects found in CI or human review.
+Route infrastructure failures to their owner.
+
+If fixes repeatedly fail, the cause remains unclear or a design decision
+is needed, pause the affected work. Give the maintainer the evidence,
+options and recommendation before trying another approach.
 
 ## Final change verification
 
-For one task covering the complete change, when final review is authorized
-and the immutable integrated commit range is ready, run `$wyrd-change-review`
-with task review in the same pass. Apply both standards, including independent
-validation and required integrated checks. Return both decisions together.
-A task-only PASS never authorizes completion. If task review already passed,
-reuse it and verify remaining integrated obligations.
+Run [`$wyrd-change-review`](../.agents/skills/wyrd-change-review/SKILL.md)
+only after every slice has landed on `main`. Match the approved obligations
+to the merged results and existing proof. For a single unchanged slice,
+confirm the merge and reuse its independent verdict. For multiple slices,
+check how they work together and any intervening changes affecting the
+outcome. Run only missing or invalidated [checks](../TESTING.md#which-lane-do-i-run).
 
-For multiple tasks, verify accepted patches and integration seams against the
-complete base-to-target range. Reconcile every approved obligation to evidence
-once here. Reuse unaffected proof and apply [verification scope](../TESTING.md#which-lane-do-i-run).
-Use specialists for concrete cross-boundary risks. Both review levels return
-`PASS`, `FIX_REQUIRED`, `SPEC_REVISION_REQUIRED` or `BLOCKED` and follow the
-same remediation limit. Preserve the count across combined and separate
-reviews of the same repair.
-
-Final review never edits its subject. On failure, return the current assignment
-for the caller to record after review. A final PASS immediately hands the
-validated payload to `$wyrd-complete`. Completion grants no Git or deployment
-authority.
+If a defect remains, keep the packet open and follow the same
+[repair rules](#record-the-verdict-before-handoff). Deliver any correction
+through a focused PR from current `main`. Verify the affected result after
+merge. Final PASS leads to [completion](#completion).
 
 ## Primary grounding
 

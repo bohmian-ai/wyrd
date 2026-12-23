@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Change Review"
   short_description: "Verify an integrated Wyrd change and its evidence"
-  default_prompt: "Use $wyrd-change-review to check the integrated range, combine eligible single-task review and invoke $wyrd-complete on final PASS."
+  default_prompt: "Use $wyrd-change-review to verify the integrated result on main after all slices merge. Invoke $wyrd-complete on final PASS."

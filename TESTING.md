@@ -234,15 +234,21 @@ image build, which `scripts/build.sh` links with lld.
 
 ### Checks and codegen
 
-For scoped verification (`gate` already includes its checks):
+Select by affected owner, including any generated consumers. A file extension
+alone does not determine the lane. The TypeScript SDK check builds native
+addons and covers SDK sources, integration types, the support desk app and
+examples. For a local SPA change use the affected UI tests. Add `ui:check`
+when required or when type, component or boundary coverage is missing.
+It runs separately in CI and is outside `gate`. Credit only checks actually
+executed by an aggregate.
 
 ```bash
 mise run fmt lints                       # relevant Rust format and lint checks
 mise run check                           # format check + workspace Clippy together
-mise run py:format py:lints              # when Python changed
-mise run py:typecheck                    # when Python stubs, exports, or typing changed
-mise run ts:typecheck                    # when TypeScript changed
-mise run ui:check                        # when the SPA, brand tokens, or browser contracts changed
+mise run py:format py:lints              # affected Python SDK sources, tests or scripts
+mise run py:typecheck                    # affected Python SDK stubs, exports or typing
+mise run ts:typecheck                    # affected TypeScript SDK, support desk or example types
+mise run ui:check                        # SPA and browser test types, unit, component and boundary tests
 mise run codegen:check                   # TS wire types, browser contracts, error codes, theme tokens
 mise run codegen:regen                   # regenerate every consumed output from source
 ```

@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Design"
-  short_description: "Scope initiatives and design a deliverable change"
-  default_prompt: "Use $wyrd-design to classify my request, settle shared architecture and recommend the next independently useful change."
+  short_description: "Define the outcome and scope of a Wyrd change"
+  default_prompt: "Use $wyrd-design to find the owning packet, agree on the full outcome and identify the first useful slice."

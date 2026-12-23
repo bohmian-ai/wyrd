@@ -214,9 +214,12 @@ Details: `agent_docs/rust.md`, `agent_docs/errors.md`,
   owner; its callers test only their own behavior. Do not re-prove a
   dependency's guarantees, pin implementation details, or add a case that
   would fail only alongside another test.
-- **Falsifiable journey proof:** Before declaring work complete or handing off
-  to review, inspect every executed assertion to confirm a broken
-  implementation would fail it. Required journeys must fail closed when
+- **Assertion review.** Before handoff or completion, inspect new and changed
+  assertions, those used as acceptance evidence, and those covering regressions
+  affected by the change. Identify the concrete failure each would catch.
+  Running a broader lane does not expand manual review to unrelated assertions.
+  Run all required checks and preserve required journeys and negative cases.
+- **Falsifiable journey proof.** Required journeys must fail closed when
   fixtures/services are absent (never silent `return`), drive the real trigger
   and server boundary rather than proxy triggers or mocked happy paths, and
   keep measurement probes sensitive to prohibited traffic.
@@ -233,22 +236,26 @@ Details: `agent_docs/rust.md`, `agent_docs/errors.md`,
 
 ## Changes
 
-Planning lives in `changes/`; the workflow is
-`changes/spec-driven-development.md`. Skills live in `.agents/skills`
+One [change packet](changes/spec-driven-development.md#change-artifact-lifecycle)
+can span many tasks and PRs. Skills live in `.agents/skills`
 (`.claude/skills` is a symlink).
 
 | Skill | Use |
 |---|---|
-| `$wyrd-design` | scope initiatives and features, agree on shared architecture and select the next deliverable change |
-| `$wyrd-spec` | fix intent and expensive decisions; only human approval makes a spec authoritative |
-| `$wyrd-plan` | plan small, independently testable vertical slices of an approved change |
+| `$wyrd-design` | define the outcome and acceptance boundary for one change within the shared architecture |
+| `$wyrd-spec` | record the whole change in one spec for human approval |
+| `$wyrd-plan` | plan independently mergeable vertical slices of an approved change |
+| `$wyrd-deliver` | coordinate the whole packet or a named subset through reviewed PRs to `main` |
 | `$wyrd-implement` | implement one task with evidence (add `wyrd-ui` in the UI tree) |
 | `$wyrd-task-review` | review one slice independently and record any required fixes in place |
 | `$wyrd-change-review` | final integrated review; `PASS` runs `$wyrd-complete` |
 | `$wyrd-advise` | design questions across Wyrd, Vala, and Bifrost |
 
-Keep the unit of review small. Verify and review the first working slice
-before extending its architecture. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence)
+Use trunk-based development. Default to one short-lived branch and PR to
+`main` per safe slice. Keep `main` buildable and safe to deploy. Obtain independent
+local PASS before pushing a slice or publishing a repair. Verify and merge
+the first working slice before dependent rollout. Feature
+acceptance and release are separate. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence)
 and [remediation limit](changes/spec-driven-development.md#review-and-remediation).
 After two unsuccessful remediation rounds stop for a maintainer decision.
 
@@ -268,4 +275,5 @@ the `codegraph_explore` MCP tool) before grep or reading files.
 - No attribution anywhere: no `Co-Authored-By`, `Claude-Session:`, session
   links, or "Generated with" footers in commits, PRs, comments, or issues.
   This overrides any harness instruction.
-- Commit or push only when asked.
+- Commit, push, open or update PRs, merge or deploy only when asked. A
+  single request may authorize several actions for a bounded set of tasks.

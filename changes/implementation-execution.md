@@ -1,71 +1,24 @@
 # Bounded Implementation Execution
 
-This file defines the execution discipline for an actionable Wyrd change.
-It covers authority classification, controlled adaptation, verification
-recovery, test integrity, diff audit, and completion evidence without requiring
-a particular request or packet shape.
-
-## Contents
-
-- [Authority](#authority)
-- [Change contract](#change-contract)
-- [Three execution classes](#three-execution-classes)
-- [Execution record](#execution-record)
-- [Failure routing](#failure-routing)
-- [Repository-managed environments](#repository-managed-environments)
-- [Equivalent verification](#equivalent-verification)
-- [Implementation and test integrity](#implementation-and-test-integrity)
-- [Focused verification](#focused-verification)
-- [Final diff audit](#final-diff-audit)
-- [Completion standard](#completion-standard)
+Use this guide to implement one ready task or a bounded direct instruction.
+The [delivery sequence](spec-driven-development.md#delivery-sequence) owns
+coordination, independent review and integration.
 
 ## Authority
 
 Apply instructions in the order defined in
 [spec-driven development](spec-driven-development.md#authority).
 
-The request fixes required behavior, acceptance outcomes, explicitly approved
-public or persisted contracts, prohibited changes, and safety boundaries.
-Repository architecture remains authoritative for ownership, protocol, tenant,
-security, and operational invariants unless the user explicitly changes that
-authority. Repository reality fixes private mechanics when several approaches
-satisfy the same contract.
-
 ## Change contract
 
-Before editing, establish:
+Before editing, identify the agreed outcome, exclusions, affected owner
+and consumers, constraints, evidence and stopping point. Check existing
+implementations against the [reuse rule](spec-driven-development.md#reuse-evidence-and-task-conflicts).
 
-- objective, requirements, non-goals, and acceptance criteria;
-- allowed and prohibited material scope;
-- expensive-to-reverse ownership, interface, and invariant decisions already
-  fixed by the task or architecture;
-- likely owners and consumers, without treating paths as a private
-  implementation allowlist;
-- focused verification and completion evidence; and
-- material stop conditions.
-
-An approved task is the normal input for a spec-driven change. Bounded direct
+Use a ready task under an approved spec for planned work. Bounded direct
 instructions remain valid outside that workflow when they are already
 decision-complete and the caller explicitly requests implementation. Do not use
 that exception to bypass an approved spec or unresolved material design.
-
-Use the task's existing acceptance entries as the live checklist and evidence
-record until every required outcome and proof is complete. Do not create a
-second obligations ledger or evidence table.
-
-Requirements remain defined in the approved spec. Task scenarios exercise
-them; implementation only adds evidence and source-backed coverage corrections.
-Preserve the expected behavior when recording results. Follow
-[ambiguous wording](spec-driven-development.md#ambiguous-wording) rather than
-guessing, omitting behavior, or introducing another promise.
-
-Do not require the task to predict helpers, private methods, local module
-structure, exact control flow, already-approved dependency APIs, test fixture
-structure, or other reversible choices. The implementation agent owns them.
-
-Before adding architectural machinery, revalidate relevant reuse evidence as
-defined in
-[reuse evidence](spec-driven-development.md#reuse-evidence-and-task-conflicts).
 
 ## Three execution classes
 
@@ -99,11 +52,8 @@ remain prohibited.
 
 ### Material
 
-A decision the approved spec, design notes or owning architecture already
-make, state or imply is not material, even when it touches persisted pod-local
-formats, recovery, or ownership inside the approved design. Implement it and
-cite the source. Stop before implementation only when correctness requires an
-undecided:
+Follow settled decisions and cite the owner. Stop affected work when
+correctness requires an unresolved decision about any of the following.
 
 - changing a public, wire, generated, or persisted contract;
 - adding or changing a migration or destructive data behavior;
@@ -119,31 +69,20 @@ behavior needs clarification or correctness requires a new material decision.
 
 ## Execution record
 
-The execution record may append or correct:
+Add proof to the existing acceptance entries. Give the tested revision or
+working-tree reference, actual assertions or observed artifact, command,
+result and material limitations. Record shared commands once. Keep observed
+pre-fix failures and identify the evidence, cause and result of any material
+correction. For [equivalent verification](#equivalent-verification) explain
+why the substitute preserves the same proof. Leave unverified cases open.
 
-- current repository facts;
-- internal paths and private symbol names;
-- existing or added private implementation/test-support seams;
-- equivalent verification commands;
-- progress, failures, and evidence.
-
-Update the existing acceptance entries with proof references and results.
-Include actual assertion locations, covering commands, results, any observed
-pre-fix failure, and material limitations. Record shared commands once.
-Add a short note for a material failure, bounded
-correction or deviation: affected criterion, repository evidence, action and
-verification result. Do not narrate routine implementation or repeat the
-contract, file list or test inventory already visible in the task and diff.
-
-Do not rewrite the objective, requirement or decision IDs, required behavior,
-public or persisted contracts, security semantics, material architecture or
-ownership boundaries, prohibited material boundaries, or acceptance criteria.
-Stop for a material decision only when one must change and the approved
-documents do not already decide it.
+Preserve the original requirements, intended results, observation boundaries
+and exclusions. Resolve a conflict through the [ambiguity rule](spec-driven-development.md#ambiguous-wording).
+For a bounded direct request return the evidence with the work.
 
 ## Failure routing
 
-Use this order:
+Use this order.
 
 1. If the diff caused the failure, fix it and rerun.
 2. Fix defects in touched code when required by the approved scope.
@@ -226,15 +165,10 @@ particular:
   [implementation and verification](spec-driven-development.md#implementation-and-verification);
 - map every test to an acceptance criterion.
 
-Never pass a check by:
-
-- removing or weakening assertions;
-- ignoring, disabling, or deleting a required test;
-- adding sleeps instead of deterministic synchronization;
-- mocking away required behavior;
-- swallowing errors or changing semantics to fit an incorrect test;
-- adding an unjustified lint allowance;
-- editing generated artifacts instead of their source.
+Keep required tests and assertions intact. Never hide failures with skips,
+weakened checks, blanket lint allowances, swallowed errors or mocks that
+bypass the required boundary. Synchronize deterministically and regenerate
+artifacts at their source.
 
 An actual conflict between a required test and an approved material contract
 is a material blocker.
@@ -243,10 +177,10 @@ is a material blocker.
 
 Use [verification scope](../TESTING.md#which-lane-do-i-run) for selection,
 reuse and escalation and [test design](../TESTING.md#writing-a-test) for new
-coverage. Finish with `git diff --check` and the final diff audit. Prepare
+coverage. Finish with `mise exec -- git diff --check` and the final diff audit. Prepare
 required native artifacts once and rebuild only when inputs or settings change.
 
-A failed required gate blocks completion. Resolve it in scope or follow
+A failed required local check blocks implementation handoff. Resolve it in scope or follow
 [failure routing](#failure-routing). Preserve the approved boundary and evidence.
 
 ## Final diff audit
@@ -266,14 +200,11 @@ Durable execution notes must follow [Execution record](#execution-record).
 
 ## Completion standard
 
-`IMPLEMENTED` requires every acceptance criterion and required proof to pass, every
-non-goal to remain excluded, no unrelated or prohibited change, sequential
-verification, a clean diff audit, and recorded bounded corrections.
-
-Return evidence to the caller. Independent task acceptance follows the
-[delivery sequence](spec-driven-development.md#delivery-sequence). The caller
-can run an authorized sequence in one session. The implementer never accepts
-its own work. A diagnostician reports causes and fix sites only.
+Return `IMPLEMENTED` when the assigned local behavior and proof pass,
+non-goals remain excluded and the diff audit is clean. State any pending
+PR checks and post-merge observations separately. Only the caller can
+advance the verified candidate through independent review and the
+[delivery sequence](spec-driven-development.md#delivery-sequence).
 
 `SPEC_REVISION_REQUIRED` means approved behavior needs clarification or
 correctness requires a new material decision. Name the contract or boundary

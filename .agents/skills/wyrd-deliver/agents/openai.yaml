@@ -1,0 +1,4 @@
+interface:
+  display_name: "Wyrd Deliver"
+  short_description: "Deliver a Wyrd packet through reviewed PRs"
+  default_prompt: "Use $wyrd-deliver to resume all tasks in this packet unless I name a subset. Follow dependencies and stay within my authorization."

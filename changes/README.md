@@ -18,19 +18,17 @@ changes/
 `-- completed/<year>/<slug>.md
 ```
 
-Use `$wyrd-design` to [classify scope](spec-driven-development.md#change-artifact-lifecycle).
-A single change needs no initiative. Link shared decisions and defer future
-features. A roadmap does not authorize implementation. A paused packet does
-not establish completion.
+Use [scope classification](spec-driven-development.md#change-artifact-lifecycle)
+to find the packet that owns the outcome. `$wyrd-design` settles that outcome.
+`$wyrd-spec` records it for human approval. `$wyrd-plan` covers the approved
+spec with tasks, normally one PR per task.
 
-`$wyrd-spec` records one change for human approval. `$wyrd-plan` defines
-small independently testable tasks. `$wyrd-implement` adds evidence to each
-task's acceptance entries. `$wyrd-task-review` updates the current verdict
-and any required corrections in place. Follow the [delivery sequence](spec-driven-development.md#delivery-sequence)
-for independent review, the two-repair limit and authorized Git operations.
-`$wyrd-change-review` checks the immutable integration, combining review for
-a single task where eligible. Existing approved packets retain their explicit
-requirements and can use their existing review locations.
+[`$wyrd-deliver`](../.agents/skills/wyrd-deliver/SKILL.md) coordinates the
+[delivery sequence](spec-driven-development.md#delivery-sequence) for the
+whole packet unless you name a subset. Keep the packet on `main` between
+merges. Reuse its evidence and repair history. After all tasks land,
+`$wyrd-change-review` checks integrated acceptance once. An eligible
+single-task change can combine local and final review.
 
 A final `PASS` verdict automatically invokes `$wyrd-complete`. Completion writes
 the compact record, verifies that lasting behavior is already represented by

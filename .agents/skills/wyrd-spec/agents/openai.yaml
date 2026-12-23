@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Spec"
-  short_description: "Specify one selected Wyrd change for approval"
-  default_prompt: "Use $wyrd-spec to record the selected change and its observable acceptance conditions for my approval."
+  short_description: "Record one contract across Wyrd task PRs"
+  default_prompt: "Use $wyrd-spec to record the whole change and its integrated acceptance conditions for my approval."

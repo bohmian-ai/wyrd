@@ -24,7 +24,7 @@ use wyrd_spec::vala::api::{
 };
 use wyrd_spec::vala::ids::TableVersion;
 
-use crate::catalog::cut_cache::{CUT_CHANNEL, CutCache, ListenedCache};
+use crate::catalog::cut_cache::{CUT_CHANNEL, CutCache, ListenedCache, LiveFiles};
 use crate::catalog::error::BifrostCatalogError;
 use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
 use crate::catalog::iceberg_sql;
@@ -47,8 +47,11 @@ use crate::storage::BifrostStorage;
 use crate::tables::{BuiltinTableDefinition, builtin_table};
 use iceberg_datafusion::IcebergStaticTableProvider;
 
+mod priming;
 mod snapshot;
 
+use priming::{DocumentCharge, MetadataCache};
+pub use priming::{PrimingBudget, PrimingLease};
 pub use snapshot::{CachedPinnedSnapshot, CachedSnapshotDataFile};
 use snapshot::{SNAPSHOT_CACHE_MAX_BYTES, SnapshotCache, SnapshotCacheKey};
 
@@ -279,7 +282,7 @@ pub struct BifrostCatalog {
     /// needs no invalidation: a publication is seen because the active cut
     /// returns the new location. Concurrent misses on one location each read
     /// it once; nothing waits on another query's read.
-    metadata_cache: mini_moka::sync::Cache<String, TableMetadataRef>,
+    metadata_cache: MetadataCache,
     /// Node-wide validated snapshot file lists and digests, keyed by
     /// `(tenant, table_uid, metadata_location, snapshot_id)` and charged to
     /// the shared Oracle metadata-memory root.
@@ -303,6 +306,9 @@ pub struct BifrostCatalog {
     /// Node-local Oracle cut cache, served only while [`Self::watch_cuts`]
     /// is listening for invalidations.
     cut_cache: Arc<CutCache>,
+    /// Whether [`Self::watch_cuts`] is subscribed, for a caller that must wait
+    /// for it; see [`Self::cut_listener_ready`].
+    listener_live: Arc<tokio::sync::watch::Sender<bool>>,
     /// Deployment Forge file target a new table's version-1 definition stores
     /// when its registration declares none.
     default_target_file_size_bytes: u64,
@@ -605,6 +611,7 @@ impl BifrostCatalog {
                 |live| {
                     self.cut_cache.reset(live);
                     self.current.reset(live);
+                    self.listener_live.send_replace(live);
                 },
                 |payload| {
                     let Some(cut) = payload.strip_suffix(
@@ -699,12 +706,31 @@ impl BifrostCatalog {
                 "cut identity disagrees with the requested table".to_owned(),
             ));
         }
+        let document = self.cut_metadata(&acquired).await?;
+        let (iceberg_table, pinned) = self
+            .pinned_snapshot(&binding, &acquired, document, None)
+            .await?;
+        self.reconcile_cut(binding, &acquired, iceberg_table, pinned, None)
+    }
+
+    /// Reconciles `acquired`'s hot candidates against its `pinned` snapshot and
+    /// records the live files, under `lease` when priming holds one.
+    ///
+    /// # Errors
+    /// Returns [`BifrostCatalogError::AmbiguousPublication`] when a candidate
+    /// cannot be placed, and [`BifrostCatalogError::MetadataMismatch`] when a
+    /// hot row violates the binding.
+    fn reconcile_cut(
+        &self,
+        binding: TenantTableBinding,
+        acquired: &TableCut,
+        iceberg_table: Table,
+        pinned: Arc<CachedPinnedSnapshot>,
+        lease: Option<&PrimingLease>,
+    ) -> Result<PinnedSealedTable, BifrostCatalogError> {
+        let tenant = binding.tenant;
         let table_uid = TableUid::from_bytes(acquired.identity.table_uid);
         let publication_revisions = acquired.publication_revisions.clone();
-        let metadata = self.cut_metadata(&acquired).await?;
-        let (iceberg_table, pinned) = self
-            .pinned_snapshot(&binding, table_uid, &acquired.metadata_location, metadata)
-            .await?;
         let hot_candidates = if acquired.hot_files.is_empty() {
             Vec::new()
         } else {
@@ -724,17 +750,21 @@ impl BifrostCatalog {
         if pinned.reservation.is_some()
             && let Some(files) = self.storage().immutable_file_cache()
         {
-            self.cut_cache.retire_dropped_files(
-                tenant,
-                &CutTableRef {
-                    namespace_name: &binding.logical_namespace,
-                    table_name: &binding.table_name,
-                },
-                &pinned.file_paths,
-                hot_files.iter().map(|row| row.file_path.as_str()),
-                files,
-                self.snapshot_cache.resources.as_ref(),
-            );
+            let table = CutTableRef {
+                namespace_name: &binding.logical_namespace,
+                table_name: &binding.table_name,
+            };
+            let hot = hot_files.iter().map(|row| row.file_path.as_str());
+            let bytes = lease.map_or(0, |_| {
+                LiveFiles::estimate_bytes(&table, &pinned.file_paths, hot.clone())
+            });
+            PrimingLease::publish_through(lease, bytes, || {
+                let resources = self.snapshot_cache.resources.as_ref();
+                let paths = &pinned.file_paths;
+                self.cut_cache
+                    .retire_dropped_files(tenant, &table, paths, hot, files, resources)
+                    .then_some(())
+            });
         }
         let estimated_bytes = hot_cut_bytes(&binding, &hot_files, pinned.estimated_bytes)?;
         metrics::counter!(
@@ -769,7 +799,7 @@ impl BifrostCatalog {
     async fn cut_metadata(
         &self,
         acquired: &TableCut,
-    ) -> Result<TableMetadataRef, BifrostCatalogError> {
+    ) -> Result<(TableMetadataRef, DocumentCharge), BifrostCatalogError> {
         let location = &acquired.metadata_location;
         // A fault reads a document that does not exist, through the same
         // `FileIO`, so the reacquisition sees the production error shape.
@@ -785,13 +815,26 @@ impl BifrostCatalog {
             let missing = format!("{location}.removed");
             TableMetadata::read_from(&self.file_io, &missing).await?;
         }
-        if let Some(metadata) = self.metadata_cache.get(location) {
-            return Ok(metadata);
+        if let Some(document) = self.metadata_cache.get(location) {
+            return Ok(document);
         }
-        let metadata = Arc::new(TableMetadata::read_from(&self.file_io, location).await?);
+        let document = (self.read_metadata(location).await?, None);
         self.metadata_cache
-            .insert(location.clone(), Arc::clone(&metadata));
-        Ok(metadata)
+            .insert(location.clone(), document.clone());
+        Ok(document)
+    }
+
+    /// Reads and parses the metadata document at `location`, caching nothing.
+    ///
+    /// # Errors
+    /// Returns [`BifrostCatalogError::Iceberg`] when it cannot be read or
+    /// parsed.
+    async fn read_metadata(&self, location: &str) -> Result<TableMetadataRef, BifrostCatalogError> {
+        #[cfg(any(test, feature = "test-support"))]
+        TEST_METADATA_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Arc::new(
+            TableMetadata::read_from(&self.file_io, location).await?,
+        ))
     }
 
     /// Returns the read table and validated snapshot for one cut, served from
@@ -807,14 +850,15 @@ impl BifrostCatalog {
     async fn pinned_snapshot(
         &self,
         binding: &TenantTableBinding,
-        table_uid: TableUid,
-        metadata_location: &str,
-        metadata: TableMetadataRef,
+        acquired: &TableCut,
+        (metadata, document): (TableMetadataRef, DocumentCharge),
+        lease: Option<&PrimingLease>,
     ) -> Result<(Table, Arc<CachedPinnedSnapshot>), BifrostCatalogError> {
+        let metadata_location = &acquired.metadata_location;
         let snapshot_key: SnapshotCacheKey = (
             binding.tenant,
-            table_uid,
-            metadata_location.to_owned(),
+            TableUid::from_bytes(acquired.identity.table_uid),
+            metadata_location.clone(),
             metadata.current_snapshot_id(),
         );
         if let Some(cached) = self.snapshot_cache.get(&snapshot_key) {
@@ -822,15 +866,20 @@ impl BifrostCatalog {
                 table
             } else {
                 let identifier = binding.table_ident();
-                self.cached_table(&identifier, metadata, Some(metadata_location.to_owned()))?
+                self.cached_table(&identifier, metadata, Some(metadata_location.clone()))?
             };
             return Ok((table, cached));
         }
         let identifier = binding.table_ident();
         let iceberg_table =
-            self.cached_table(&identifier, metadata, Some(metadata_location.to_owned()))?;
-        let built = CachedPinnedSnapshot::pin(&iceberg_table, binding).await?;
-        let pinned = self.snapshot_cache.insert(snapshot_key, built);
+            self.cached_table(&identifier, metadata, Some(metadata_location.clone()))?;
+        let manifests = match lease {
+            Some(_) => self.uncached_manifests(&iceberg_table)?,
+            None => iceberg_table.object_cache(),
+        };
+        let built =
+            CachedPinnedSnapshot::pin(&iceberg_table, &manifests, binding, document).await?;
+        let pinned = self.snapshot_cache.insert(snapshot_key, built, lease);
         Ok((iceberg_table, pinned))
     }
 
@@ -954,10 +1003,11 @@ impl BifrostCatalog {
             objects: Arc::new(BifrostIcebergStorage::new(storage, &warehouse)),
             warehouse,
             manifest_cache: Arc::new(std::sync::OnceLock::new()),
-            metadata_cache: mini_moka::sync::Cache::new(METADATA_CACHE_ENTRIES),
+            metadata_cache: MetadataCache::new(METADATA_CACHE_ENTRIES),
             snapshot_cache,
             current: Arc::default(),
             cut_cache: Arc::default(),
+            listener_live: Arc::default(),
             default_target_file_size_bytes:
                 crate::catalog::compaction::DEFAULT_TARGET_FILE_SIZE_BYTES,
         })
@@ -977,10 +1027,12 @@ impl BifrostCatalog {
     /// Retires the Oracle-owned catalog caches at Oracle shutdown, before the
     /// metadata ledger settles: the snapshot cache drops every entry and
     /// charges nothing afterwards, and the cut cache stops serving and drops
-    /// its cuts and live file sets.
+    /// its cuts and live file sets. That ends every priming lease, so no
+    /// charged metadata document can be added once the resident ones drop.
     pub fn retire_oracle_caches(&self) {
         self.snapshot_cache.retire();
         self.cut_cache.retire();
+        self.drop_metadata_documents();
     }
 
     /// Borrows the node's one storage owner this catalog binds Iceberg to.
@@ -1761,12 +1813,12 @@ impl BifrostCatalog {
                     "{fqn} retains no table version {table_version}"
                 ))
             })?;
-        let metadata = if let Some(metadata) = self.metadata_cache.get(&location) {
+        let metadata = if let Some((metadata, _)) = self.metadata_cache.get(&location) {
             metadata
         } else {
             let metadata = Arc::new(TableMetadata::read_from(&self.file_io, &location).await?);
             self.metadata_cache
-                .insert(location.clone(), Arc::clone(&metadata));
+                .insert(location.clone(), (Arc::clone(&metadata), None));
             metadata
         };
         let definition = TableDefinition::of_metadata(&fqn, &metadata)?;

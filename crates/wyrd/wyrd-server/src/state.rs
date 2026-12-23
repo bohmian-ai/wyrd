@@ -71,6 +71,9 @@ pub struct TestHooks {
     /// Leave the queued verification runtime unstarted while direct
     /// verification still runs, so a journey can observe queued state.
     pub hold_verification_runner: bool,
+    /// Time and memory boot priming may use, so a journey on an unoptimized
+    /// build is not cut off by the production startup target.
+    pub boot_priming: bifrost_oracle::oracle::BootPrimingLimits,
 }
 
 /// Process-wide handle registry. One instance is shared by all HTTP handlers.

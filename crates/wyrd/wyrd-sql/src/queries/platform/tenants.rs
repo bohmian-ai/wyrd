@@ -47,6 +47,42 @@ pub async fn list_active_tenant_ids(
         .map_err(SqlError::InvalidDataTenantId)
 }
 
+/// One page of active tenant ids in id order: from `$1` on, at most `$2`.
+const ACTIVE_TENANT_PAGE_SQL: &str = "
+    SELECT data_tenant_id
+      FROM platform.tenants
+     WHERE status = 'active'
+       AND deleted_at IS NULL
+       AND data_tenant_id >= $1
+     ORDER BY data_tenant_id
+     LIMIT $2";
+
+/// List at most `limit` active tenant ids in id order, the first at or after
+/// `from`, by one range scan of the primary key.
+///
+/// For a caller that visits a bounded part of the directory and varies where
+/// it starts; a sweep that must reach every tenant uses
+/// [`list_active_tenant_ids`].
+///
+/// # Errors
+/// Same conditions as [`list_active_tenant_ids`].
+pub async fn list_active_tenant_page(
+    directory: &OperatorPool,
+    from: DataTenantId,
+    limit: i64,
+) -> Result<Vec<DataTenantId>, SqlError> {
+    sqlx::query_scalar::<_, Uuid>(ACTIVE_TENANT_PAGE_SQL)
+        .bind(from.as_uuid())
+        .bind(limit)
+        .fetch_all(directory.pool())
+        .await
+        .map_err(SqlError::from)?
+        .into_iter()
+        .map(DataTenantId::new)
+        .collect::<Result<_, _>>()
+        .map_err(SqlError::InvalidDataTenantId)
+}
+
 /// Read the directory row for one tenant, including non-active states.
 ///
 /// Callers that must decide whether a tenant may be acted on need to see
@@ -131,7 +167,9 @@ mod pg_tests {
     use sqlx::types::{Json, Uuid};
     use wyrd_dev_fixtures::pg::PgFixture;
 
-    use super::LIST_TENANTS_SQL;
+    use wyrd_spec::DataTenantId;
+
+    use super::{ACTIVE_TENANT_PAGE_SQL, LIST_TENANTS_SQL, list_active_tenant_page};
 
     /// The node types of `plan` and every relation it scans sequentially.
     fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
@@ -203,5 +241,102 @@ mod pg_tests {
             assert!(scans.is_empty(), "{plan}");
             assert!(!types.contains(&Value::from("Sort")), "{plan}");
         }
+    }
+
+    /// A page starts at its key, whether or not that tenant exists, holds at
+    /// most its limit, and resumed from the directory's start covers each
+    /// active tenant once; suspended and deleted ones are absent. With 20,000
+    /// tenants a page seeks into the primary key, without a scan or a sort.
+    ///
+    /// # Panics
+    /// Panics when the fixture, seeding, a page, or `EXPLAIN` fails, a page
+    /// misses or repeats a tenant, or the plan reads the directory otherwise.
+    #[tokio::test]
+    async fn active_tenant_pages_seek_into_the_directory_in_index_order() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips triggers");
+        // Version-7 ids, as the directory requires: a time prefix, then the
+        // version and variant bits over random ones.
+        sqlx::query(
+            "INSERT INTO platform.tenants
+                 (data_tenant_id, slug, display_name, status, created_at, deleted_at)
+             SELECT overlay(overlay(lpad(to_hex(1700000000000 + g), 12, '0')
+                        || substr(md5(g::text), 1, 20) placing '7' from 13)
+                        placing '8' from 17)::uuid,
+                    format('page-%s', g), 'Page',
+                    CASE WHEN g % 7 = 0 THEN 'suspended' ELSE 'active' END, now(),
+                    CASE WHEN g % 11 = 0 THEN now() END
+               FROM generate_series(1, 20000) AS g",
+        )
+        .execute(&mut *seed)
+        .await
+        .expect("tenants seed");
+        sqlx::query("ANALYZE platform.tenants")
+            .execute(&mut *seed)
+            .await
+            .expect("analyze");
+
+        let expected: Vec<DataTenantId> = sqlx::query_scalar::<_, Uuid>(
+            "SELECT data_tenant_id FROM platform.tenants
+              WHERE status = 'active' AND deleted_at IS NULL ORDER BY data_tenant_id",
+        )
+        .fetch_all(&mut *seed)
+        .await
+        .expect("active tenants")
+        .into_iter()
+        .map(|id| DataTenantId::new(id).expect("a tenant id"))
+        .collect();
+        // Read on the operator pool, the role the directory is read under.
+        let directory = &crate::OperatorPool::from(fixture.operator_pool().pool().clone());
+        let last = expected.len() - 10;
+        let page = |from, limit| list_active_tenant_page(directory, from, limit);
+        let tail = page(expected[last], 100).await.expect("the last page");
+        assert_eq!(tail, expected[last..]);
+        let head = page(DataTenantId::SYSTEM_OWNER, 256).await;
+        assert_eq!(head.expect("the first page"), expected[..256]);
+        // Every seventh seeded tenant is suspended, so no active one has its id.
+        let suspended: Uuid = sqlx::query_scalar(
+            "SELECT data_tenant_id FROM platform.tenants WHERE slug = 'page-7000'",
+        )
+        .fetch_one(&mut *seed)
+        .await
+        .expect("a suspended tenant");
+        let absent = DataTenantId::new(suspended).expect("a tenant id");
+        let next = expected.partition_point(|id| *id < absent);
+        let after = page(absent, 5).await.expect("a page from a gap");
+        assert_eq!(after, expected[next..next + 5]);
+
+        // Two-size StatementCapture: 1 row vs 50 rows must each execute 1 statement.
+        for limit in [1_i64, 50_i64] {
+            let (rows, stmts) =
+                crate::queries::cards::lookup::pg_tests::capture(page(absent, limit)).await;
+            let rows = rows.expect("bounded active tenant page");
+            assert_eq!(rows.len(), usize::try_from(limit).expect("positive"));
+            assert_eq!(
+                stmts.len(),
+                1,
+                "list_active_tenant_page(limit={limit}) must execute 1 SQL statement: {stmts:?}"
+            );
+        }
+
+        let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+            "EXPLAIN (FORMAT JSON) {ACTIVE_TENANT_PAGE_SQL}"
+        )))
+        .bind(absent.as_uuid())
+        .bind(256_i64)
+        .fetch_one(directory.pool())
+        .await
+        .expect("active page explains");
+        let (types, scans) = shape(&plan);
+        let seek = plan.to_string();
+        assert!(seek.contains("data_tenant_id >= "), "{plan}");
+        assert!(seek.contains("tenants_pkey"), "{plan}");
+        assert!(scans.is_empty(), "{plan}");
+        assert!(!types.contains(&Value::from("Sort")), "{plan}");
     }
 }

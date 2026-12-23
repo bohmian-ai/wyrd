@@ -98,9 +98,8 @@ impl Oracle {
             resources,
             peer,
             process_drain,
-            activated,
         } = inputs;
-        let advertise_ready = Arc::new(AtomicBool::new(activated));
+        let advertise_ready = Arc::new(AtomicBool::new(false));
         let lifecycle = RoleLifecycle::serving();
         let heartbeat = Arc::new(
             Arc::clone(&cluster)
@@ -212,10 +211,11 @@ impl Oracle {
         }
     }
 
-    /// Activates a peer-mode Oracle fence once its private listener serves.
+    /// Activates the Oracle fence once this process can answer for it.
     ///
-    /// Boot leaves a peer-mode Oracle reserved but unready so no replica routes
-    /// to an unreachable socket. This advertises readiness to the heartbeat,
+    /// Boot leaves every Oracle reserved but unready, so none is advertised
+    /// before its caches are primed and no replica routes to an unreachable
+    /// socket. This advertises readiness to the heartbeat,
     /// marks the exact fence ready, republishes membership into the local
     /// engine, and requires the engine to report ready. On any failure it
     /// withdraws the advertisement and marks the fence unready again.
@@ -228,7 +228,7 @@ impl Oracle {
     pub async fn activate(&self) -> Result<(), BifrostBootError> {
         if !self.lifecycle.is_serving() {
             return Err(BifrostBootError::OraclePeer(
-                "Oracle stopped serving before peer activation".to_owned(),
+                "Oracle stopped serving before activation".to_owned(),
             ));
         }
         self.advertise_ready.store(true, Ordering::Release);

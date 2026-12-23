@@ -18,6 +18,8 @@ mod trace_timeline;
 mod variant_tables;
 
 mod pg_tests {
+    mod boot_priming;
+
     use std::sync::Arc;
     use wyrd_client::bifrost::BifrostOptions;
 
@@ -27,7 +29,9 @@ mod pg_tests {
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use serde::{Deserialize, Serialize};
     use wyrd_client::WyrdClient;
-    use wyrd_client::bifrost::{Bifrost, BifrostClientError, Correlation, TableConfig};
+    use wyrd_client::bifrost::{
+        Bifrost, BifrostClientError, CollectedQueryLimits, Correlation, TableConfig,
+    };
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::{GrpcConfig, HttpConfig};
     use wyrd_spec::request_id::RequestId;
@@ -289,25 +293,37 @@ mod pg_tests {
     ///
     /// Panics when the query fails or ends without a successful terminal.
     async fn select_rows(bifrost: &Bifrost, sql: String) -> Vec<IdValueRow> {
-        let mut stream = bifrost
-            .query(&BifrostQueryRequest {
-                params: Vec::new(),
-                sql,
-                deadline_ms: None,
-                row_limit: None,
-                profile: false,
-            })
-            .await
-            .expect("the Oracle query starts");
-        let mut batches = Vec::new();
-        while let Some(batch) = stream.next_batch().await.expect("valid terminal stream") {
-            batches.push(batch);
-        }
-        assert_eq!(
-            stream.terminal().expect("validated terminal").outcome,
-            QueryTerminalOutcome::Success
-        );
-        id_value_rows(&batches)
+        id_value_rows(&collect(bifrost, sql).await.expect("the query succeeds"))
+    }
+
+    /// Collects the batches of one statement that ends successfully.
+    ///
+    /// # Errors
+    ///
+    /// Returns the request, stream, or failed-terminal error.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the result ends in any outcome but success, so a degraded
+    /// one never passes for complete.
+    async fn collect(
+        bifrost: &Bifrost,
+        sql: String,
+    ) -> Result<Vec<RecordBatch>, BifrostClientError> {
+        let request = BifrostQueryRequest {
+            params: Vec::new(),
+            sql,
+            deadline_ms: None,
+            row_limit: None,
+            profile: false,
+        };
+        let limits = CollectedQueryLimits {
+            max_rows: 1 << 20,
+            max_encoded_bytes: 64 << 20,
+        };
+        let result = bifrost.collect_bounded(&request, limits).await?;
+        assert_eq!(result.terminal.outcome, QueryTerminalOutcome::Success);
+        Ok(result.batches)
     }
 
     /// Commits `rows` as one bulk load, without involving the Scribe.
@@ -358,14 +374,21 @@ mod pg_tests {
     /// Runs `sql` as one request, returning its rows, the physical templates it
     /// restored, and every non-auth SQL statement the process issued meanwhile.
     ///
+    /// Audit staged by earlier requests is written first, so its background
+    /// commit is not counted against this one.
+    ///
     /// # Panics
     ///
-    /// Panics when the query fails or ends without a successful terminal.
+    /// Panics when the outbox does not settle or the query fails or ends without a successful terminal.
     async fn observed_select(
+        srv: &WyrdTestServer,
         bifrost: &Bifrost,
         logs: &wyrd_testing::logs::LogCapture,
         sql: &str,
     ) -> (Vec<IdValueRow>, u64, Vec<String>) {
+        srv.settle_bifrost_outbox()
+            .await
+            .expect("the outbox settles");
         bifrost_oracle::oracle::reset_physical_template_restores_for_test();
         let before = logs.text().len();
         let rows = select_rows(bifrost, sql.to_owned()).await;
@@ -403,7 +426,10 @@ mod pg_tests {
 
         let logs = wyrd_testing::logs::LogCapture::install_global()
             .expect("this test owns its process's subscriber");
-        let srv = WyrdTestServer::start_bound()
+        // Without Forge no queue poll is logged behind a measured request.
+        let srv = WyrdTestServer::builder()
+            .with_bifrost_target_for_test(wyrd_server_foundation::ServerTarget::Direct)
+            .start_bound()
             .await
             .expect("test server start");
         let client = service_client(&srv, "sdk-cold-template", &["admin"]).await;
@@ -432,7 +458,7 @@ mod pg_tests {
             let expected = rows(LOADED - 2..ids.end);
             bulk_load_rows(&bifrost, &fqn, &rows(ids)).await;
 
-            let (first, restored, statements) = observed_select(&bifrost, &logs, &sql).await;
+            let (first, restored, statements) = observed_select(&srv, &bifrost, &logs, &sql).await;
             assert_eq!(first, expected, "load {load}: the loaded rows are returned");
             assert_eq!(restored, 0, "load {load}: no template describes this cut");
             assert!(
@@ -440,7 +466,8 @@ mod pg_tests {
                 "load {load}: reading a new cut is observed as catalog statements"
             );
 
-            let (repeated, restored, statements) = observed_select(&bifrost, &logs, &sql).await;
+            let (repeated, restored, statements) =
+                observed_select(&srv, &bifrost, &logs, &sql).await;
             assert_eq!(
                 repeated, expected,
                 "load {load}: the repeat returns the same rows"
@@ -466,7 +493,7 @@ mod pg_tests {
             .expect("publish the server-owned Scribe");
         let mut expected = rows(LOADED - 2..2 * LOADED);
         expected.push(published);
-        let (after, restored, _) = observed_select(&bifrost, &logs, &sql).await;
+        let (after, restored, _) = observed_select(&srv, &bifrost, &logs, &sql).await;
         assert_eq!(after, expected);
         assert_eq!(
             restored, 0,

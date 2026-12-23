@@ -253,7 +253,7 @@ async fn opened_vortex_file_cache_charges_retained_memory_refuses_and_releases_o
     drop(reader);
 
     let expected_charge = estimate_opened_file_bytes(
-        &CachedVortexMetadata::new(entry.file()),
+        CachedVortexMetadata::new(entry.file()).memory_size(),
         entry.storage_schema(),
         entry.sizing_summary(),
         entry.dict_slice_coords(),
@@ -2140,7 +2140,7 @@ async fn stale_marking_reads_coalesce_and_adopt_remote_streams() {
     cache.clear();
 }
 
-/// Regression test: a `FileMetadataCache` hit inside `cache_footer` after
+/// Regression test: a `FileMetadataCache` hit inside `open_footer` after
 /// `OpenedVortexFileCache` invalidation must still load metadata segments so
 /// [`VortexSeal::read_schema`] validates `KEY_TENANT` instead of failing with
 /// `the tenant segment is missing`.
@@ -2185,7 +2185,7 @@ async fn cache_footer_hit_preserves_metadata_for_tenant_seal() {
     drop(first);
 
     // Clear data cache and OpenedVortexFileCache while keeping FileMetadataCache
-    // warm, forcing the next open through `cache_footer`'s cached-footer branch.
+    // warm, forcing the next open through `open_footer`'s cached-footer branch.
     storage.clear_data_cache_for_test();
 
     let second = open_cached_vortex_file(

@@ -25,8 +25,8 @@ use object_store::{
 /// Delegating store that counts ranged reads and can stall the next one.
 ///
 /// Every operation runs against the wrapped production store unchanged; only
-/// ranged gets, heads and listings are counted, each put's location is
-/// recorded, at most one armed stall holds the next ranged get or head until
+/// gets, heads and listings are counted, each put's location is
+/// recorded, at most one armed stall holds the next read it matches until
 /// the test releases it, and at most one armed [`PutFault`] fails or holds the
 /// next put under its prefix.
 #[derive(Debug)]
@@ -35,12 +35,15 @@ pub struct ObjectReadProbe {
     inner: Arc<dyn ObjectStore>,
     /// Ranged gets observed since construction.
     ranged_reads: AtomicUsize,
+    /// Whole-object gets observed since construction.
+    whole_reads: AtomicUsize,
     /// Heads observed since construction.
     heads: AtomicUsize,
     /// Listings of every form observed since construction.
     listings: AtomicUsize,
-    /// The stall the next ranged get takes, when one is armed.
-    armed: Mutex<Option<Arc<ReadStall>>>,
+    /// The armed stall and what the location of the read taking it contains;
+    /// with nothing named, the next ranged get or head takes it.
+    armed: Mutex<Option<(Vec<String>, Arc<ReadStall>)>>,
     /// The location of every put attempted since construction, failed ones
     /// included, in attempt order.
     puts: Mutex<Vec<String>>,
@@ -48,6 +51,17 @@ pub struct ObjectReadProbe {
     create_conflicts: AtomicUsize,
     /// The fault the next put under the prefix takes, when one is armed.
     put_fault: Mutex<Option<(String, PutFault)>>,
+}
+
+/// How a read asks for an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadKind {
+    /// Byte ranges of the object.
+    Ranged,
+    /// The whole object.
+    Whole,
+    /// The object's metadata only.
+    Head,
 }
 
 /// What the next put of an [`ObjectReadProbe`] does instead of a plain write.
@@ -67,6 +81,7 @@ impl ObjectReadProbe {
         Arc::new(Self {
             inner,
             ranged_reads: AtomicUsize::new(0),
+            whole_reads: AtomicUsize::new(0),
             heads: AtomicUsize::new(0),
             listings: AtomicUsize::new(0),
             armed: Mutex::new(None),
@@ -121,6 +136,12 @@ impl ObjectReadProbe {
         self.heads.load(Ordering::Acquire)
     }
 
+    /// Returns every ranged get, whole get, and head since construction.
+    #[must_use]
+    pub fn reads(&self) -> usize {
+        self.ranged_reads() + self.whole_reads.load(Ordering::Acquire) + self.heads()
+    }
+
     /// Returns the listings of every form observed since construction.
     #[must_use]
     pub fn listings(&self) -> usize {
@@ -137,30 +158,40 @@ impl ObjectReadProbe {
     #[must_use]
     pub fn arm_stall(&self) -> Arc<ReadStall> {
         let stall = Arc::new(ReadStall::default());
-        *self.armed.lock().expect("read-stall lock is not poisoned") = Some(Arc::clone(&stall));
+        self.arm_stall_on(Vec::new(), Arc::clone(&stall));
         stall
     }
 
-    /// Counts one ranged get and holds it at the armed stall, if any.
+    /// Arms `stall` for the next read of any kind whose location contains
+    /// every one of `parts`, replacing any unused one.
     ///
     /// # Panics
     /// Panics when the stall lock is poisoned.
-    async fn observe_ranged_read(&self) {
-        self.ranged_reads.fetch_add(1, Ordering::AcqRel);
-        self.hold_armed().await;
+    pub fn arm_stall_on(&self, parts: Vec<String>, stall: Arc<ReadStall>) {
+        *self.armed.lock().expect("read-stall lock is not poisoned") = Some((parts, stall));
     }
 
-    /// Holds the calling read at the armed stall, if any, consuming it.
+    /// Counts one read of `kind` and holds it at the armed stall when it
+    /// matches, consuming the stall.
     ///
     /// # Panics
     /// Panics when the stall lock is poisoned.
-    async fn hold_armed(&self) {
+    async fn observe_read(&self, kind: ReadKind, location: &Path) {
+        let counter = match kind {
+            ReadKind::Ranged => &self.ranged_reads,
+            ReadKind::Whole => &self.whole_reads,
+            ReadKind::Head => &self.heads,
+        };
+        counter.fetch_add(1, Ordering::AcqRel);
         let stall = self
             .armed
             .lock()
             .expect("read-stall lock is not poisoned")
-            .take();
-        if let Some(stall) = stall {
+            .take_if(|(parts, _)| {
+                (kind != ReadKind::Whole || !parts.is_empty())
+                    && parts.iter().all(|part| location.as_ref().contains(part))
+            });
+        if let Some((_, stall)) = stall {
             stall.hold().await;
         }
     }
@@ -229,18 +260,19 @@ impl ObjectStore for ObjectReadProbe {
         self.inner.put_multipart_opts(location, opts).await
     }
 
-    /// Delegates a get, counting and possibly stalling it when it is ranged,
-    /// and possibly stalling it when it is a head.
+    /// Delegates a get, counting it by kind and possibly stalling it.
     ///
     /// # Errors
     /// Returns the wrapped store's error.
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        if options.range.is_some() {
-            self.observe_ranged_read().await;
+        let kind = if options.range.is_some() {
+            ReadKind::Ranged
         } else if options.head {
-            self.heads.fetch_add(1, Ordering::AcqRel);
-            self.hold_armed().await;
-        }
+            ReadKind::Head
+        } else {
+            ReadKind::Whole
+        };
+        self.observe_read(kind, location).await;
         self.inner.get_opts(location, options).await
     }
 
@@ -249,7 +281,7 @@ impl ObjectStore for ObjectReadProbe {
     /// # Errors
     /// Returns the wrapped store's error.
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
-        self.observe_ranged_read().await;
+        self.observe_read(ReadKind::Ranged, location).await;
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -304,10 +336,10 @@ impl ObjectStore for ObjectReadProbe {
     }
 }
 
-/// One armed hold on a ranged read, reached once and released once.
+/// One armed hold on a read, reached once and released once.
 #[derive(Debug, Default)]
 pub struct ReadStall {
-    /// Set once a ranged read is held here.
+    /// Set once a read is held here.
     reached: AtomicBool,
     /// Wakes tests waiting for the hold.
     reached_ready: tokio::sync::Notify,
@@ -316,7 +348,7 @@ pub struct ReadStall {
 }
 
 impl ReadStall {
-    /// Waits until a ranged read is held at this stall.
+    /// Waits until a read is held at this stall.
     pub async fn wait_until_reached(&self) {
         loop {
             let notified = self.reached_ready.notified();

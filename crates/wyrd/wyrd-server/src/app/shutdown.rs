@@ -3,45 +3,59 @@
 //! - [`signal_watcher`] — parks until SIGINT or SIGTERM arrives (or the token
 //!   is already cancelled), then cancels a shared [`CancellationToken`].
 
+use std::future::Future;
+
 use tokio_util::sync::CancellationToken;
 
 /// Wait for SIGINT or SIGTERM and cancel the shared shutdown token.
 ///
-/// Parks until one of the two OS signals arrives **or** `shutdown` is already
+/// The handlers are installed by this call, before the returned future is
+/// first polled, so a signal arriving in between is not lost and does not kill
+/// the process. The future parks until one of the two OS signals arrives **or** `shutdown` is already
 /// cancelled (e.g. by a failing transport), then cancels the token and returns.
 /// The cancellation-aware arm lets the supervisor drain this task immediately
 /// on failure-triggered shutdown rather than waiting out the full drain budget.
-#[tracing::instrument(skip(shutdown))]
-pub async fn signal_watcher(shutdown: CancellationToken) {
-    tokio::select! {
-        () = wait_for_os_signal() => {
-            shutdown.cancel();
+///
+/// # Panics
+/// Panics outside a Tokio runtime, or when a handler cannot be installed.
+pub fn signal_watcher(shutdown: CancellationToken) -> impl Future<Output = ()> {
+    let signal = os_signal();
+    async move {
+        tokio::select! {
+            () = signal => shutdown.cancel(),
+            () = shutdown.cancelled() => {}
         }
-        () = shutdown.cancelled() => {}
     }
 }
 
-async fn wait_for_os_signal() {
-    let ctrl_c = tokio::signal::ctrl_c();
-
+/// Installs the signal handlers and returns a future of the first signal.
+///
+/// # Panics
+/// Panics outside a Tokio runtime, or when a handler cannot be installed.
+fn os_signal() -> impl Future<Output = ()> {
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler registration is a process invariant");
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigint =
+            signal(SignalKind::interrupt()).expect("SIGINT handler installation is an invariant");
+        let mut sigterm =
+            signal(SignalKind::terminate()).expect("SIGTERM handler installation is an invariant");
 
-        tokio::select! {
-            _ = ctrl_c => {
-                tracing::info!("SIGINT received; initiating shutdown");
-            }
-            _ = sigterm.recv() => {
-                tracing::info!("SIGTERM received; initiating shutdown");
+        async move {
+            tokio::select! {
+                _ = sigint.recv() => {
+                    tracing::info!("SIGINT received; initiating shutdown");
+                }
+                _ = sigterm.recv() => {
+                    tracing::info!("SIGTERM received; initiating shutdown");
+                }
             }
         }
     }
 
     #[cfg(not(unix))]
-    {
-        let _ = ctrl_c.await;
+    async {
+        let _ = tokio::signal::ctrl_c().await;
         tracing::info!("shutdown signal received; initiating shutdown");
     }
 }

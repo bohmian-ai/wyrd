@@ -7,12 +7,13 @@ pub mod node_identity;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wyrd_server_bifrost::config::ForgeRuntimeConfig;
 
 use bifrost_oracle::catalog::BifrostCatalog;
 use bifrost_oracle::cluster::{BifrostPeerTls, ClusterRegistry};
 use bifrost_oracle::forge::ForgeError;
+use bifrost_oracle::oracle::BootPrimingReport;
 use bifrost_oracle::resources::{BifrostRole, BifrostRoleResources, BifrostRuntimeResources};
 use bifrost_oracle::stream_identity::NodeId;
 use secrecy::{ExposeSecret, SecretString};
@@ -470,6 +471,9 @@ pub struct BootedServer {
     /// Engine-owned background work the caller's supervisor runs until the
     /// state's shutdown token is cancelled; see [`AppState::start`].
     pub workers: Vec<EngineWorker>,
+    /// What boot priming did, or `None` when this process serves no Oracle or
+    /// startup left it no time.
+    pub boot_priming: Option<BootPrimingReport>,
 }
 
 /// Emit pre-telemetry warnings for relaxed config that is still safe to run.
@@ -515,6 +519,9 @@ pub struct StartInputs {
     /// only the binary owning the global allocator can supply it, and an
     /// embedder that cannot returns zero.
     pub parent_committed: fn() -> u64,
+    /// When this process began booting, which the startup target is measured
+    /// from.
+    pub boot_started: Instant,
     /// Deterministic Bifrost controls of a test server.
     #[cfg(any(test, feature = "test-support"))]
     pub bifrost_test_controls: Option<wyrd_server_bifrost::BifrostTestControls>,
@@ -527,7 +534,8 @@ impl StartInputs {
     /// The production inputs for `config`: dependencies from the
     /// environment's DSNs and storage settings, the configured key material,
     /// default auth settings and RBAC, and this executable as the sandbox
-    /// worker, whose allocator commitment `parent_committed` reads.
+    /// worker, whose allocator commitment `parent_committed` reads. Boot began
+    /// at `boot_started`.
     ///
     /// # Errors
     /// Returns [`ServerBootError`] when the database URLs, storage, catalog,
@@ -537,6 +545,7 @@ impl StartInputs {
     pub async fn production(
         config: &WyrdServerConfig,
         parent_committed: fn() -> u64,
+        boot_started: Instant,
     ) -> Result<Self, ServerBootError> {
         let dsns = ResolvedDsns::from_env()?;
         let dependencies =
@@ -556,6 +565,7 @@ impl StartInputs {
                 ))
             })?,
             parent_committed,
+            boot_started,
             #[cfg(any(test, feature = "test-support"))]
             bifrost_test_controls: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -571,15 +581,21 @@ impl AppState {
     /// Builds auth, composes Bifrost (activating its roles), then the login,
     /// gateway, verification, MCP, and health owners; seeds configured
     /// federation, rewraps sealed secrets, validates the production posture,
-    /// and verifies Operator tenant keys. The returned
+    /// and verifies Operator tenant keys. Last, on a process serving Oracle, it
+    /// subscribes the catalog listener, primes Oracle's metadata caches for a
+    /// bounded time, and only then activates Oracle in the cluster, so priming
+    /// precedes both that readiness and every listener the caller binds. A
+    /// peer-mode Oracle stays unready until its private listener serves. A
+    /// shutdown signal during priming ends it, leaves Oracle unready, and
+    /// returns normally with the shutdown token cancelled. The returned
     /// [`BootedServer::workers`] are the engine-owned refresh listeners and
     /// verification runtime the caller's supervisor must run until shutdown.
     ///
     /// # Errors
     /// Returns [`ServerBootError`] when auth handles, Bifrost composition,
     /// the gateway, hosted Verifier blocks, Operator keys, federation
-    /// seeding, the sealed-secret check, production validation, or Operator
-    /// key verification fails. Every failure after Bifrost composition
+    /// seeding, the sealed-secret check, production validation, Operator key
+    /// verification, or Oracle activation fails. Every failure after Bifrost composition
     /// releases the roles it activated before returning.
     pub async fn start(
         config: &WyrdServerConfig,
@@ -595,12 +611,14 @@ impl AppState {
             peer_tls,
             worker,
             parent_committed,
+            boot_started,
             #[cfg(any(test, feature = "test-support"))]
             bifrost_test_controls,
             #[cfg(any(test, feature = "test-support"))]
             test_hooks,
         } = inputs;
         let shutdown = CancellationToken::new();
+        let peer_mode = peer_tls.is_some();
         let mut auth = install_auth(
             dependencies.postgres.as_ref(),
             config,
@@ -788,7 +806,32 @@ impl AppState {
             rollback_roles(&state.bifrost).await;
             return Err(error);
         }
-        let mut workers = state.engine_workers(config);
+        #[cfg(any(test, feature = "test-support"))]
+        let limits = state.test_hooks.boot_priming.clone();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let limits = bifrost_oracle::oracle::BootPrimingLimits::default();
+        // Detached: it must outlive this function without a gap, since once the
+        // handlers exist a signal no watcher hears is lost. It ends with the
+        // token, as the server's own watcher does.
+        tokio::spawn(crate::app::shutdown::signal_watcher(
+            state.shutdown_token.clone(),
+        ));
+        let (catalog_listener, boot_priming) = Box::pin(state.bifrost.primed_refresh_worker(
+            &limits,
+            boot_started,
+            &state.postgres,
+            &state.shutdown_token,
+        ))
+        .await;
+        if !peer_mode
+            && !state.shutdown_token.is_cancelled()
+            && let Some(oracle) = state.bifrost.oracle()
+            && let Err(error) = oracle.activate().await
+        {
+            rollback_roles(&state.bifrost).await;
+            return Err(error.into());
+        }
+        let mut workers = state.engine_workers(config, catalog_listener);
         let workloads = state.resources.workloads().clone();
         let stop = state.shutdown_token.clone();
         workers.push((
@@ -804,6 +847,7 @@ impl AppState {
             compaction_runtime,
             data_root,
             workers,
+            boot_priming,
         })
     }
 
@@ -831,14 +875,15 @@ impl AppState {
     /// the queued verification runtime of a target that runs queued work with
     /// verification enabled, its drain grace clipped inside the server's
     /// shutdown budget. A `direct` target never claims queued executions.
-    fn engine_workers(&self, config: &WyrdServerConfig) -> Vec<EngineWorker> {
+    /// `catalog_listener` is the one [`Self::start`] took from Bifrost.
+    fn engine_workers(
+        &self,
+        config: &WyrdServerConfig,
+        catalog_listener: Option<EngineWorker>,
+    ) -> Vec<EngineWorker> {
         let postgres = self.postgres.wyrd();
         let shutdown = &self.shutdown_token;
-        let mut workers: Vec<EngineWorker> = self
-            .bifrost
-            .refresh_worker(shutdown.clone())
-            .into_iter()
-            .collect();
+        let mut workers: Vec<EngineWorker> = catalog_listener.into_iter().collect();
         if !config.role.serves_api() {
             return workers;
         }
@@ -890,7 +935,8 @@ impl AppState {
 
 /// Tear down Bifrost roles after a startup stage past composition fails.
 ///
-/// Oracle and Scribe fences are activated during composition. This reuses
+/// Composition reserves the Oracle and Scribe fences and may activate
+/// Scribe's. This reuses
 /// their normal owner/registry shutdown phases with an already-expired
 /// deadline, ensuring cancellation and retained-task abort happen without
 /// granting a second cleanup budget.

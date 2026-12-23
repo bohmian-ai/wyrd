@@ -19,6 +19,17 @@ pub fn invalidate_opened_vortex_file_and_sync(path: &Path, tenant: DataTenantId)
     opened_vortex_file_cache().invalidate_and_sync(path, tenant);
 }
 
+/// Least bytes the footer-level facts of `footer`'s file retain, before they
+/// are built.
+fn estimate_file_facts_bytes(footer: &vortex::file::Footer) -> usize {
+    let columns = footer
+        .dtype()
+        .as_struct_fields_opt()
+        .map_or(1, vortex::array::dtype::StructFields::nfields);
+    std::mem::size_of::<PreparedFileIndex>()
+        .saturating_add(columns.saturating_mul(std::mem::size_of::<PreparedColumnStats>()))
+}
+
 /// Publishes the footer-level facts of the validated file `key` names, or
 /// returns the resident ones, without reading any segment.
 ///
@@ -35,12 +46,7 @@ async fn publish_file_facts(
     sealed_schema: Option<&arrow::datatypes::Schema>,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<Option<Arc<ChargedEntry<PreparedFileIndex>>>> {
-    let columns = footer
-        .dtype()
-        .as_struct_fields_opt()
-        .map_or(1, vortex::array::dtype::StructFields::nfields);
-    let estimated = std::mem::size_of::<PreparedFileIndex>()
-        .saturating_add(columns.saturating_mul(std::mem::size_of::<PreparedColumnStats>()));
+    let estimated = estimate_file_facts_bytes(footer);
     match file_cache
         .try_get_or_insert_prepared_index_async(key, estimated, cancel, || async {
             Ok::<_, std::convert::Infallible>(build_prepared_file_facts(footer, sealed_schema))
@@ -111,21 +117,30 @@ fn estimate_schema_bytes(schema: &SchemaRef) -> usize {
 static COLLECT_DICT_SLICE_COORDS_CALLS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// What [`CachedVortexMetadata`]'s `memory_size` reports for `file` (footer
+/// and seal metadata segments), before one is built.
+fn estimate_vortex_metadata_bytes(file: &VortexFile) -> usize {
+    let segments = file.loaded_metadata().into_iter().flat_map(|all| all.iter());
+    file.footer()
+        .approx_byte_size()
+        .unwrap_or(64 * 1024)
+        .saturating_add(segments.map(|(key, bytes)| key.len() + bytes.len()).sum())
+}
+
 /// Estimates actual retained metadata bytes for one [`CachedOpenedVortexFile`].
 ///
-/// Reuses [`CachedVortexMetadata::memory_size`] (footer + seal metadata
-/// segments), adds the retained sealed Arrow schema allocation, the entry's
-/// fixed inline struct size (which already includes `VortexFileSizingSummary`),
-/// `sizing_summary`'s heap allocations, and the cached dictionary-slice
-/// coordinate table.
+/// Starts from `metadata_bytes`, what its [`CachedVortexMetadata`] retains, and
+/// adds the sealed Arrow schema allocation, the entry's fixed inline struct
+/// size (which already includes `VortexFileSizingSummary`), `sizing_summary`'s
+/// heap allocations, and the cached dictionary-slice coordinate table.
 fn estimate_opened_file_bytes(
-    cached_metadata: &CachedVortexMetadata,
+    metadata_bytes: usize,
     storage_schema: &SchemaRef,
     sizing_summary: &crate::vortex::evidence::VortexFileSizingSummary,
     dict_slice_coords: &[DictSliceCoordEntry],
 ) -> usize {
     std::mem::size_of::<CachedOpenedVortexFile>()
-        .saturating_add(FileMetadata::memory_size(cached_metadata))
+        .saturating_add(metadata_bytes)
         .saturating_add(estimate_schema_bytes(storage_schema))
         .saturating_add(sizing_summary.estimated_heap_bytes())
         .saturating_add(
@@ -1197,7 +1212,7 @@ impl TenantVortexReaderFactory {
         let sizing_summary =
             crate::vortex::evidence::VortexFileSizingSummary::from_footer(vortex_file.footer());
         let charged_bytes = estimate_opened_file_bytes(
-            &cached_metadata,
+            FileMetadata::memory_size(cached_metadata.as_ref()),
             storage_schema,
             &sizing_summary,
             &dict_slice_coords,

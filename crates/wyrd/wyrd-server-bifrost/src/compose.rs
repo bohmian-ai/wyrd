@@ -864,19 +864,12 @@ impl OracleRoleBuilder<'_> {
     /// # Errors
     ///
     /// Returns a server boot error when the configured closed role set cannot
-    /// be constructed, fenced, reconciled, activated, and published.
+    /// be constructed, fenced, and reconciled.
     async fn build(self) -> Result<Option<Arc<Oracle>>, BifrostBootError> {
         if !BifrostRoles::for_target(self.target).contains(&BifrostRuntimeRole::Oracle) {
             return Ok(None);
         }
-        // A peer-mode Oracle stays reserved but unready until its private
-        // listener serves; the serving owner activates it then.
-        let activate = self.peer_tls.is_none();
-        let built = self.construct().await?;
-        built
-            .start_reconcile_activate_publish(activate)
-            .await
-            .map(Some)
+        self.construct().await?.start_reconcile().await.map(Some)
     }
 
     /// Constructs one Oracle role and retains its reserved fence.
@@ -1139,20 +1132,17 @@ struct BuiltOracleRole {
 }
 
 impl BuiltOracleRole {
-    /// Starts reconciliation, optionally activates the role, and publishes query access.
+    /// Waits for startup reconciliation and retains the role, its fence
+    /// reserved but unready.
     ///
-    /// With `activate` false the fence stays reserved but unready, so no peer
-    /// routes to this Oracle before its private listener serves; the serving
-    /// owner then calls [`Oracle::activate`]. One-process deployments with no
-    /// private listener activate here.
+    /// Boot primes this Oracle's caches before anything may route to it, then
+    /// calls [`Oracle::activate`]: at the end of startup in a one-process
+    /// deployment, and once the private listener serves in peer mode.
     ///
     /// # Errors
-    /// Returns [`BifrostBootError::OraclePeer`] when startup reconciliation,
-    /// activation, snapshot refresh, or readiness publication fails.
-    async fn start_reconcile_activate_publish(
-        self,
-        activate: bool,
-    ) -> Result<Arc<Oracle>, BifrostBootError> {
+    /// Returns [`BifrostBootError::OraclePeer`] when startup reconciliation or
+    /// lifecycle construction fails.
+    async fn start_reconcile(self) -> Result<Arc<Oracle>, BifrostBootError> {
         let Self {
             catalog,
             oracle,
@@ -1177,26 +1167,6 @@ impl BuiltOracleRole {
                 ));
             }
         }
-        if activate {
-            if let Err(error) = cluster.activate(&role).await {
-                oracle.shutdown(std::time::Instant::now()).await;
-                release_failed_oracle_role(&cluster, &role, "activation").await;
-                return Err(BifrostBootError::OraclePeer(error.to_string()));
-            }
-            if let Err(error) = cluster.refresh_snapshot().await {
-                oracle.shutdown(std::time::Instant::now()).await;
-                release_failed_oracle_role(&cluster, &role, "snapshot refresh").await;
-                return Err(BifrostBootError::OraclePeer(error.to_string()));
-            }
-            oracle.refresh_membership(&cluster.snapshot());
-            if !oracle.is_ready() {
-                oracle.shutdown(std::time::Instant::now()).await;
-                release_failed_oracle_role(&cluster, &role, "readiness publication").await;
-                return Err(BifrostBootError::OraclePeer(
-                    "Oracle role did not become ready after activation".to_owned(),
-                ));
-            }
-        }
         let lifecycle_transport = peer.lifecycle_transport();
         let query_runtime = match Oracle::new(OracleBuildInputs {
             engine: Arc::clone(&oracle),
@@ -1207,7 +1177,6 @@ impl BuiltOracleRole {
             resources,
             peer,
             process_drain: shutdown,
-            activated: activate,
         }) {
             Ok(runtime) => Arc::new(runtime),
             Err(error) => {

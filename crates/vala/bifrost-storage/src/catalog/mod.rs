@@ -28,7 +28,7 @@ mod wire;
 pub use alteration::TableAlteration;
 pub use bifrost_catalog::{
     BifrostCatalog, CreateTableRequest, MAX_PHYSICAL_LEAF_COLUMNS, PinnedIcebergFile,
-    PinnedSealedTable, TableDefinition, TableUid,
+    PinnedSealedTable, PrimingBudget, PrimingLease, TableDefinition, TableUid,
 };
 pub use bifrost_catalog::{CachedPinnedSnapshot, CachedSnapshotDataFile};
 #[cfg(any(test, feature = "test-support"))]

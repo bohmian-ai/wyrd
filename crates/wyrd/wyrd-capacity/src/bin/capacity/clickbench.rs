@@ -300,6 +300,42 @@ pub struct LoadMetrics {
     /// with OS page-cache flush), in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_time_secs: Option<f64>,
+    /// Where each cold-start sample behind `startup_time_secs` spent its time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup_breakdown: Vec<StartupBreakdown>,
+}
+
+/// Where one cold-start sample behind `startup_time` spent its time.
+///
+/// Diagnostic only: `startup_time` is computed from the same clock readings but
+/// never from these fields.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StartupBreakdown {
+    /// Measured: process spawn until the first successful probe was sent.
+    pub ready_ms: f64,
+    /// Measured: duration of that probe.
+    pub probe_ms: f64,
+    /// Measured: fastest of the three warm probes that followed it.
+    pub warm_probe_ms: f64,
+    /// Derived, not measured: `probe_ms` less `warm_probe_ms`.
+    ///
+    /// The official probe names the benchmark table, so its first run resolves
+    /// that table, and `startup_time` includes the cost. This is an upper
+    /// estimate of it: the difference also holds every other first-request
+    /// cost.
+    pub table_resolution_ms_estimate: f64,
+}
+
+/// One query's own cold restart and the measured run that followed it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ColdQueryStart {
+    /// Zero-based ClickBench query index.
+    pub query_id: usize,
+    /// Measured: process spawn until `/readyz` answered.
+    pub ready_ms: f64,
+    /// Measured: the query's official first run, the first request the
+    /// restarted server received; `None` when it failed.
+    pub first_query_ms: Option<f64>,
 }
 
 /// Standard ClickBench result JSON filename.
@@ -341,6 +377,10 @@ pub struct QueryTiming {
     pub rows: Option<usize>,
     /// First error encountered for this query, if any.
     pub error: Option<String>,
+    /// Milliseconds from spawn to `/readyz` of the restart before this query,
+    /// when it had one of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_ready_ms: Option<f64>,
     /// Server process resident memory and peak high-water mark observed for
     /// this query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +448,12 @@ impl QueryTiming {
 /// Wyrd-specific metadata stored beside ClickBench's standard JSON fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WyrdMetadata {
+    /// Where each cold-start sample behind `startup_time` spent its time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub startup_breakdown: Vec<StartupBreakdown>,
+    /// Each query's own cold restart and first run, in execution order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cold_queries: Vec<ColdQueryStart>,
     /// Git commit SHA of the workspace.
     pub commit: String,
     /// Whether the workspace had uncommitted changes.
@@ -977,10 +1023,11 @@ impl ClickBenchRunner {
         };
 
         if self.config.cold_isolation == ColdRunIsolation::PerQueryRestart {
-            load.startup_time_secs = Some(
+            let (median, breakdown) =
                 storage::measure_cold_startup_time(&mut server, &binary, &server_env, &self.root)
-                    .await?,
-            );
+                    .await?;
+            load.startup_time_secs = Some(median);
+            load.startup_breakdown = breakdown;
         }
 
         let profiles_dir = out_dir.join("profiles");
@@ -1659,6 +1706,7 @@ impl ClickBenchRunner {
                 total_vortex_objects: storage.total_vortex_objects,
                 storage_format: storage.format,
                 startup_time_secs: None,
+                startup_breakdown: Vec::new(),
             },
             LoadedTableContext {
                 target_schema,
@@ -1778,12 +1826,13 @@ impl ClickBenchRunner {
                 let sql = rewrite_hits_sql(&all_queries[query_id]);
                 let hw_cancel = Arc::clone(&hw_cancel);
                 Box::pin(async move {
+                    let mut restart_ready_ms = None;
                     if runner.config.cold_isolation == ColdRunIsolation::PerQueryRestart {
                         eprintln!(
                             "[clickbench] Q{query_id:02}: stop -> flush OS page cache -> start wyrd-server for official cold run..."
                         );
                         let repo_root = runner.root.clone();
-                        srv.restart_after(binary, server_env, move |storage_dir, workdir| {
+                        let ready = srv.restart_after(binary, server_env, move |storage_dir, workdir| {
                             storage::flush_os_page_cache_for_dirs(&[storage_dir, workdir], &repo_root)
                         })
                         .await
@@ -1792,6 +1841,7 @@ impl ClickBenchRunner {
                                 "cold restart + OS cache flush before Q{query_id:02}: {error}"
                             )
                         })?;
+                        restart_ready_ms = Some(ready.as_secs_f64() * 1e3);
                         let refreshed = bench_client(srv)?;
                         *bf = Bifrost::query_only(&refreshed);
                     }
@@ -1799,6 +1849,7 @@ impl ClickBenchRunner {
                     let mut timing = QueryTiming {
                         query_id,
                         sql: sql.clone(),
+                        restart_ready_ms,
                         ..QueryTiming::default()
                     };
                     let query_mem_sampler = srv.memory_peak();

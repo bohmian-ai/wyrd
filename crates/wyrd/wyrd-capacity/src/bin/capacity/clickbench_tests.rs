@@ -484,6 +484,7 @@ fn canary_families_expand_to_exact_v2_queries_and_reject_unknown_or_conflict() {
 #[test]
 fn best_run_idx_never_falls_back_to_cold_and_breaks_ties_to_rep2() {
     let make = |run_secs: Vec<Option<f64>>| QueryTiming {
+        restart_ready_ms: None,
         query_id: 0,
         sql: "SELECT 1".to_owned(),
         run_secs,
@@ -942,6 +943,7 @@ async fn bounded_verifier_spills_and_rejects_missing_or_mismatched_runs() {
 
     let ok_rows = vec![vec![n.to_string()]];
     let ok_timing = QueryTiming {
+        restart_ready_ms: None,
         query_id: 0,
         sql: "SELECT COUNT(*) FROM hits;".to_owned(),
         run_secs: vec![Some(0.01), Some(0.01), Some(0.01)],
@@ -1189,6 +1191,7 @@ async fn q31_q32_watch_id_verifier_validates_tied_groups_without_boundary_pool_o
     }
 
     let make_timing = |qid: usize, sql: &str, rows: Vec<Vec<String>>| QueryTiming {
+        restart_ready_ms: None,
         query_id: qid,
         sql: sql.to_owned(),
         run_secs: vec![Some(0.01)],

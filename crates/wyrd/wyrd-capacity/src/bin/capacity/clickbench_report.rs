@@ -24,9 +24,9 @@ use super::work_reports::{
     build_work_and_memory_report, render_work_and_memory_markdown,
 };
 use super::{
-    ClickBenchConfig, ClickBenchResultJson, ColdRunIsolation, HITS_TABLE, LoadMetrics,
-    QUERY_DEADLINE_MS, QueryRssMetrics, QueryTiming, RESULT_FILENAME, TOTAL_PARTITIONS,
-    TOTAL_QUERIES, WyrdMetadata,
+    ClickBenchConfig, ClickBenchResultJson, ColdQueryStart, ColdRunIsolation, HITS_TABLE,
+    LoadMetrics, QUERY_DEADLINE_MS, QueryRssMetrics, QueryTiming, RESULT_FILENAME,
+    TOTAL_PARTITIONS, TOTAL_QUERIES, WyrdMetadata,
 };
 
 /// All 43 official ClickBench SQL queries, one per line (single canonical source).
@@ -1325,6 +1325,18 @@ pub(crate) fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson
         data_size: ctx.load.total_disk_bytes,
         result: matrix,
         wyrd: WyrdMetadata {
+            startup_breakdown: ctx.load.startup_breakdown.clone(),
+            cold_queries: ctx
+                .timings
+                .iter()
+                .filter_map(|timing| {
+                    Some(ColdQueryStart {
+                        query_id: timing.query_id,
+                        ready_ms: timing.restart_ready_ms?,
+                        first_query_ms: timing.cold_secs().map(|secs| secs * 1e3),
+                    })
+                })
+                .collect(),
             commit: ctx.commit.to_owned(),
             dirty: ctx.dirty,
             files: ctx.config.files,
@@ -1840,6 +1852,7 @@ mod tests {
             total_vortex_objects: 235,
             storage_format: "vortex".to_owned(),
             startup_time_secs: None,
+            startup_breakdown: Vec::new(),
         };
         let config = ClickBenchConfig {
             files: 100,

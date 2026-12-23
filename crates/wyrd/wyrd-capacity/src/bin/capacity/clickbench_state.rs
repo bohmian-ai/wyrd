@@ -1243,6 +1243,7 @@ mod tests {
                 total_vortex_objects: 15,
                 storage_format: "vortex".to_owned(),
                 startup_time_secs: None,
+                startup_breakdown: Vec::new(),
             },
             api_key: "test-key".to_owned(),
         };
@@ -1286,6 +1287,7 @@ mod tests {
                 total_vortex_objects: 1,
                 storage_format: "vortex".to_owned(),
                 startup_time_secs: None,
+                startup_breakdown: Vec::new(),
             },
             api_key: "k".to_owned(),
         };

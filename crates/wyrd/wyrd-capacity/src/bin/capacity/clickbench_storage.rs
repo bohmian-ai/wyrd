@@ -31,8 +31,8 @@ use super::state::{
 use super::work_diagnostics::ORACLE_WORK_DIAGNOSTICS_ENV;
 use super::{
     HITS_TABLE, INGEST_BATCH_ROWS, LoadMetrics, LoadedTableContext, MAX_BULK_BATCH_BYTES,
-    QUERY_DEADLINE_MS, bulk_prefetch_concurrency, count_hits_rows, normalize_hits_batch,
-    query_limits, split_batch_by_bytes, to_gib,
+    QUERY_DEADLINE_MS, StartupBreakdown, bulk_prefetch_concurrency, count_hits_rows,
+    normalize_hits_batch, query_limits, split_batch_by_bytes, to_gib,
 };
 
 /// Returns the default persistent ClickBench download cache directory
@@ -247,6 +247,9 @@ where
 /// cycles, subtracts the fastest of three warm `SELECT 1` probes plus half the
 /// polling gap, and returns the median adjusted startup duration in seconds.
 ///
+/// Also returns each sample's [`StartupBreakdown`], in run order. It sends
+/// nothing beyond the official probes, so it cannot change them.
+///
 /// # Errors
 ///
 /// Returns an error if any restart, cache flush, server process, or `SELECT 1`
@@ -256,7 +259,7 @@ pub(super) async fn measure_cold_startup_time(
     binary: &Path,
     server_env: &[(&'static str, &'static str)],
     repo_root: &Path,
-) -> Result<f64, String> {
+) -> Result<(f64, Vec<StartupBreakdown>), String> {
     let probe_req = BifrostQueryRequest {
         sql: format!("SELECT 1 FROM {HITS_TABLE} LIMIT 0"),
         params: Vec::new(),
@@ -265,6 +268,7 @@ pub(super) async fn measure_cold_startup_time(
         profile: false,
     };
     let limits = query_limits();
+    let mut breakdown = Vec::with_capacity(3);
     let mut samples = [0.0_f64; 3];
     for slot in &mut samples {
         let root = repo_root.to_path_buf();
@@ -315,13 +319,36 @@ pub(super) async fn measure_cold_startup_time(
             .saturating_sub(warm)
             .saturating_sub(gap / 2);
         *slot = adjusted.as_secs_f64();
+        let sample = StartupBreakdown::new(
+            s.saturating_duration_since(t0),
+            e.saturating_duration_since(s),
+            warm,
+        );
+        eprintln!(
+            "[clickbench] startup sample: ready={:.0}ms probe={:.0}ms (estimated table resolution {:.0}ms)",
+            sample.ready_ms, sample.probe_ms, sample.table_resolution_ms_estimate
+        );
+        breakdown.push(sample);
     }
     samples.sort_by(f64::total_cmp);
     eprintln!(
         "[clickbench] startup_time median={:.3}s (adjusted samples: {:.3}s, {:.3}s, {:.3}s)",
         samples[1], samples[0], samples[1], samples[2]
     );
-    Ok(samples[1])
+    Ok((samples[1], breakdown))
+}
+
+impl StartupBreakdown {
+    /// Reports one sample's measured intervals and the estimate they imply.
+    fn new(ready: Duration, probe: Duration, warm_probe: Duration) -> Self {
+        let ms = |interval: Duration| interval.as_secs_f64() * 1e3;
+        Self {
+            ready_ms: ms(ready),
+            probe_ms: ms(probe),
+            warm_probe_ms: ms(warm_probe),
+            table_resolution_ms_estimate: ms(probe.saturating_sub(warm_probe)),
+        }
+    }
 }
 
 /// Checks whether `path` has a readable Parquet footer.
@@ -1680,6 +1707,22 @@ mod tests {
         assert!(tuned_env.contains(&("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced")));
         assert!(!tuned_env.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")));
+    }
+
+    /// Measured intervals pass through and the estimate is what a warm probe
+    /// does not repeat, never negative.
+    ///
+    /// # Panics
+    /// Panics when a field differs from the interval it reports.
+    #[test]
+    fn startup_breakdown_keeps_measurements_apart_from_the_estimate() {
+        let ms = Duration::from_millis;
+        let cold = StartupBreakdown::new(ms(500), ms(80), ms(5));
+        assert!((cold.ready_ms - 500.0).abs() < 1e-9);
+        assert!((cold.probe_ms - 80.0).abs() < 1e-9);
+        assert!((cold.table_resolution_ms_estimate - 75.0).abs() < 1e-9);
+        let primed = StartupBreakdown::new(ms(500), ms(4), ms(5));
+        assert!(primed.table_resolution_ms_estimate.abs() < 1e-9);
     }
 
     #[test]

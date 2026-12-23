@@ -63,6 +63,7 @@ pub mod analytical;
 pub mod analytical_supervisor;
 pub mod analytical_transport;
 pub(crate) mod bindings;
+mod boot_priming;
 pub mod codec;
 pub mod dispatcher;
 #[cfg(test)]
@@ -349,6 +350,7 @@ use admission::AdmittedQueryGuard;
 pub use admission::OracleAdmission;
 #[cfg(feature = "test-support")]
 pub use admission::{QueryResourceProbe, QueryResourceSnapshot};
+pub use boot_priming::{BootPrimingLimits, BootPrimingOutcome, BootPrimingReport};
 use exec::{HotFileSource, OracleQueryScanStats, OracleTableInputs, OracleTableProvider};
 pub use participant_cut::{
     OracleQueryAttemptCut, OracleQueryAttemptCutError, OracleQueryAttemptRoster,

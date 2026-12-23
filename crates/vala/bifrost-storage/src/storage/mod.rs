@@ -394,6 +394,18 @@ impl BifrostStorage {
             .map_or_else(Vec::new, |cache| cache.charged_footers())
     }
 
+    /// Returns the footer-cache bytes not yet charged by a resident footer;
+    /// zero when this owner has no footer cache.
+    #[must_use]
+    pub fn available_metadata_bytes(&self) -> usize {
+        self.footer_cache.as_ref().map_or(0, |cache| {
+            let charged: usize = cache.charged_footers().iter().map(|(bytes, _)| bytes).sum();
+            usize::try_from(self.policy.metadata_cache_bytes())
+                .unwrap_or(usize::MAX)
+                .saturating_sub(charged)
+        })
+    }
+
     /// Returns the validated policy this owner applies.
     #[must_use]
     pub const fn policy(&self) -> BifrostStoragePolicy {

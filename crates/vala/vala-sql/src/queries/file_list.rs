@@ -288,20 +288,33 @@ impl HotFileCatalog {
         committed_snapshot_id: i64,
         operation_id: Uuid,
     ) -> Result<u64, SqlError> {
-        sqlx::query(
+        let (affected, newly_settled): (i64, Option<bool>) = sqlx::query_as(
             r"
-            UPDATE vala.file_list
-               SET compacted = true,
-                   committed_snapshot_id = $4,
-                   forge_publication_operation_id = $5
-             WHERE data_tenant_id = wyrd.current_tenant()
-               AND namespace = $1
-               AND table_name = $2
-               AND id = ANY($3)
-               AND (
-                     (committed_snapshot_id IS NULL AND forge_publication_operation_id IS NULL)
-                  OR (committed_snapshot_id = $4 AND forge_publication_operation_id = $5)
-               )
+            WITH prior AS (
+                SELECT id, (committed_snapshot_id IS NULL) AS was_unsettled
+                  FROM vala.file_list
+                 WHERE data_tenant_id = wyrd.current_tenant()
+                   AND namespace = $1
+                   AND table_name = $2
+                   AND id = ANY($3)
+                   AND (
+                         (committed_snapshot_id IS NULL AND forge_publication_operation_id IS NULL)
+                      OR (committed_snapshot_id = $4 AND forge_publication_operation_id = $5)
+                   )
+                   FOR UPDATE
+            ),
+            updated AS (
+                UPDATE vala.file_list f
+                   SET compacted = true,
+                       committed_snapshot_id = $4,
+                       forge_publication_operation_id = $5
+                  FROM prior
+                 WHERE f.id = prior.id
+                   AND f.data_tenant_id = wyrd.current_tenant()
+                 RETURNING prior.was_unsettled
+            )
+            SELECT count(*)::bigint, bool_or(was_unsettled)
+              FROM updated
             ",
         )
         .bind(&self.namespace)
@@ -309,10 +322,23 @@ impl HotFileCatalog {
         .bind(file_ids)
         .bind(committed_snapshot_id)
         .bind(operation_id)
-        .execute(&mut **conn.transaction())
+        .fetch_one(&mut **conn.transaction())
         .await
-        .map(|done| done.rows_affected())
-        .map_err(SqlError::from)
+        .map_err(SqlError::from)?;
+        if newly_settled == Some(true) {
+            sqlx::query(
+                "UPDATE vala.bifrost_tables SET updated_at = statement_timestamp()
+                  WHERE data_tenant_id = wyrd.current_tenant() AND fqn = $1 || '.' || $2",
+            )
+            .bind(&self.namespace)
+            .bind(&self.table_name)
+            .execute(&mut **conn.transaction())
+            .await
+            .map_err(SqlError::from)?;
+        }
+        u64::try_from(affected).map_err(|_| SqlError::InvariantViolation {
+            detail: format!("negative settled row count: {affected}"),
+        })
     }
 }
 

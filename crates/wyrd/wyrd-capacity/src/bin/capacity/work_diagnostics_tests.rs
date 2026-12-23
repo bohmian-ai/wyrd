@@ -30,6 +30,7 @@ fn sample_load_metrics() -> LoadMetrics {
         total_vortex_objects: 2,
         storage_format: "vortex".to_owned(),
         startup_time_secs: None,
+        startup_breakdown: Vec::new(),
     }
 }
 
@@ -73,6 +74,7 @@ fn sample_host() -> Host {
 
 fn sample_timings() -> Vec<QueryTiming> {
     vec![QueryTiming {
+        restart_ready_ms: None,
         query_id: 0,
         sql: "SELECT COUNT(*) FROM bifrost.datasets.hits".to_owned(),
         run_secs: vec![Some(0.015), Some(0.004), Some(0.003)],
@@ -377,6 +379,7 @@ const fn substrate_counts(counts: &super::work_diagnostics::WorkCounts) -> [Opti
 /// `run_secs`.
 fn query_timing(query_id: usize, sql: &str, run_secs: Vec<Option<f64>>) -> QueryTiming {
     QueryTiming {
+        restart_ready_ms: None,
         query_id,
         sql: sql.to_owned(),
         run_rows: vec![None; run_secs.len()],

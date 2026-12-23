@@ -15,6 +15,7 @@ use datafusion::logical_expr::{Expr, col, lit};
 use super::*;
 use crate::test_fixtures::HotTable;
 use crate::vortex::evidence::VortexFileSizingSummary;
+use bifrost_storage::catalog::PrimingBudget;
 use bifrost_storage::scan_sizing::{FilePrunedBy, ScanScope, ScanSizer, VortexFileSizing};
 
 /// Zone granule length the Bifrost writer uses.
@@ -169,6 +170,44 @@ impl WideFile {
         .expect("the wide file opens")
     }
 
+    /// Primes the file under `lease`, reporting whether it is retained.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the file does not open.
+    async fn prime(&self, lease: &PrimingLease) -> bool {
+        let storage = self.table.warehouse().storage();
+        prime_vortex_file(storage, lease, HotTable::VORTEX_OBJECT, self.len)
+            .await
+            .expect("the wide file opens")
+    }
+
+    /// Bytes the fixture node's Oracle ledger holds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture storage has no ledger or it cannot be read.
+    fn charged(&self) -> usize {
+        let storage = self.table.warehouse().storage();
+        let ledger = storage.metadata_resources().expect("metadata resources");
+        ledger
+            .snapshot()
+            .expect("ledger snapshot")
+            .oracle_memory_used_bytes
+    }
+
+    /// Whether a query planning now would find `object` already opened.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture storage has no metadata cache.
+    fn is_warm(&self, object: &str, size: u64) -> bool {
+        let storage = self.table.warehouse().storage();
+        let cache = storage.metadata_cache().expect("metadata cache");
+        try_get_cached_vortex_file(cache, object, *FIXTURE_TENANT, size).is_some()
+            || cache.get(&Path::from(object)).is_some()
+    }
+
     /// Store and caches for acquiring this file's metadata.
     ///
     /// # Panics
@@ -302,6 +341,279 @@ async fn a_projection_reads_no_optional_metadata() {
     let cached = wide.cached().await;
     let facts = cached.prepared_index().expect("file facts").value();
     assert!(facts.columns.iter().all(|c| !c.granules.is_resident()));
+}
+
+/// A lease for a table of the fixture's tenant with `limit` bytes to spend.
+fn lease_of(limit: usize) -> (PrimingLease, Arc<PrimingBudget>) {
+    let budget = Arc::new(PrimingBudget::new(limit, None));
+    let table = bifrost_storage::catalog::TableRef::new(
+        bifrost_storage::namespaces::BifrostNamespace::Datasets,
+        "primed",
+    );
+    let lease = PrimingLease::for_test(*FIXTURE_TENANT, table, Arc::clone(&budget));
+    (lease, budget)
+}
+
+/// Priming reads a file's footer and seal and nothing before them: no payload,
+/// dictionary, or optional index is read or resident, and no raw bytes are
+/// kept. The budget counts exactly what the node's ledger gained, and planning
+/// then opens the file without a read.
+///
+/// # Panics
+///
+/// Panics if the open reads or retains anything else, the budget and ledger
+/// disagree, or planning reads again.
+#[tokio::test]
+async fn priming_reads_and_keeps_the_footer_alone() {
+    let wide = WideFile::new().await;
+    let (lease, budget) = lease_of(1 << 20);
+    let idle = wide.charged();
+    assert!(wide.prime(&lease).await);
+    assert!(budget.spent() > 0 && !budget.is_exhausted());
+    assert_eq!(wide.charged() - idle, budget.spent());
+    let reads = wide.table.reads().ranges(wide.len);
+    let opened = wide.cached().await;
+    assert_eq!(
+        wide.reads(),
+        reads.len(),
+        "planning reuses the primed footer"
+    );
+    assert_eq!(
+        estimate_vortex_metadata_bytes(opened.file()),
+        CachedVortexMetadata::new(opened.file()).memory_size(),
+        "the bytes charged before building are the bytes kept"
+    );
+    let last_segment = opened
+        .file()
+        .footer()
+        .segment_map()
+        .iter()
+        .map(|spec| spec.offset + u64::from(spec.length))
+        .max()
+        .expect("the file has segments");
+    assert!(!reads.is_empty());
+    assert!(
+        reads.iter().all(|read| read.start + 16 > last_segment),
+        "{reads:?} must stay behind the last segment at {last_segment}"
+    );
+    let ranges = wide.table.warehouse().storage().data_cache();
+    assert_eq!(ranges.expect("range cache").total_bytes(), 0);
+    let facts = opened.prepared_index().expect("file facts").value();
+    assert!(facts.columns.iter().all(|c| !c.granules.is_resident()));
+
+    let (again, unspent) = lease_of(1 << 20);
+    assert!(wide.prime(&again).await);
+    assert_eq!(wide.reads(), reads.len(), "a retained file is not read");
+    assert_eq!(unspent.spent(), 0, "a retained file costs nothing");
+}
+
+/// A footer whose lease ended or whose bytes exceed the budget is not kept,
+/// and leaves no charge on the node's memory.
+///
+/// # Panics
+///
+/// Panics if a refused file fails to open, stays cached, or stays charged.
+#[tokio::test]
+async fn a_refused_lease_keeps_no_footer() {
+    let wide = WideFile::new().await;
+    let (tight, spent) = lease_of(1);
+    let (ended, unspent) = lease_of(1 << 20);
+    ended.invalidate_for_test();
+    let idle = wide.charged();
+    for lease in [&tight, &ended] {
+        assert!(!wide.prime(lease).await);
+        assert!(!wide.is_warm(HotTable::VORTEX_OBJECT, wide.len));
+        assert_eq!(wide.charged(), idle, "a refused file leaves no charge");
+    }
+    assert!(spent.is_exhausted());
+    assert_eq!((spent.spent(), unspent.spent()), (0, 0));
+}
+
+/// Priming that waits for a query building the same file's facts holds no
+/// lock: a table change is applied meanwhile, and shutdown can drop the wait.
+/// The query then retains the file, so priming spends and charges nothing.
+///
+/// # Panics
+///
+/// Panics if priming finishes before the query it waits for, spends budget on
+/// what the query retained, or leaves a charge of its own.
+#[tokio::test]
+async fn priming_waits_without_a_lock_and_pays_nothing_for_a_shared_file() {
+    let alone = {
+        let wide = WideFile::new().await;
+        let idle = wide.charged();
+        wide.cached().await;
+        wide.charged() - idle
+    };
+    let wide = WideFile::new().await;
+    let idle = wide.charged();
+    let storage = wide.table.warehouse().storage();
+    let file_cache = storage.immutable_file_cache().expect("file cache");
+    let flight = TestFlightPause::new();
+    file_cache.set_prepared_index_pause(Some(Arc::clone(&flight)));
+    let (current, unspent) = lease_of(1 << 20);
+    let (changed, unspent_too) = lease_of(1 << 20);
+
+    let priming = async {
+        flight.wait_leader_entered().await;
+        tokio::select! {
+            _ = wide.prime(&current) => panic!("priming must wait for the query"),
+            () = flight.wait_for_waiters(1) => {}
+        }
+        let both = async { tokio::join!(wide.prime(&current), wide.prime(&changed)) };
+        tokio::pin!(both);
+        tokio::select! {
+            _ = &mut both => panic!("priming must wait for the query"),
+            () = flight.wait_for_waiters(3) => {}
+        }
+        changed.invalidate_for_test();
+        assert!(!changed.is_current());
+        flight.release();
+        both.await
+    };
+    let (_, retained) = tokio::join!(wide.cached(), priming);
+    file_cache.set_prepared_index_pause(None);
+    assert_eq!(retained, (true, true), "the query retained the file");
+    assert_eq!((unspent.spent(), unspent_too.spent()), (0, 0));
+    assert_eq!(wide.charged() - idle, alone, "only the query is charged");
+}
+
+/// Forces a concurrent demand admission to land while boot priming is already
+/// past its initial lookup and waiting on facts construction, proving atomic
+/// `insert_if_absent` preserves the demand entry untouched (`Arc::ptr_eq`) and
+/// charges the priming budget zero bytes.
+///
+/// # Panics
+///
+/// Panics if priming overwrites the demand entry, spends priming budget, or
+/// leaves an extra root charge.
+#[tokio::test]
+async fn priming_preserves_concurrent_demand_entry_atomically_and_spends_nothing() {
+    let alone = {
+        let wide = WideFile::new().await;
+        let idle = wide.charged();
+        let _ = wide.cached().await;
+        wide.charged() - idle
+    };
+    let wide = WideFile::new().await;
+    let idle = wide.charged();
+    let storage = wide.table.warehouse().storage();
+    let file_cache = storage.immutable_file_cache().expect("file cache");
+    let cache = storage.metadata_cache().expect("metadata cache");
+    let flight = TestFlightPause::new();
+    file_cache.set_prepared_index_pause(Some(Arc::clone(&flight)));
+    let (lease, budget) = lease_of(1 << 20);
+
+    let cached_fut = wide.cached();
+    let prime_fut = wide.prime(&lease);
+    tokio::pin!(cached_fut);
+    tokio::pin!(prime_fut);
+
+    // 1. Demand path enters prepared-index flight as leader and pauses.
+    tokio::select! {
+        _ = &mut cached_fut => panic!("demand open must pause as facts leader"),
+        () = flight.wait_leader_entered() => {}
+    }
+    // 2. Priming misses initial opened-file lookup, validates the footer,
+    //    reserves root memory, and parks as a waiter right before insertion.
+    tokio::select! {
+        _ = &mut prime_fut => panic!("priming must park on the paused facts flight"),
+        () = flight.wait_for_waiters(1) => {}
+    }
+
+    // 3. Release the flight and drive the demand open to completion first so
+    //    `demand_entry` is resident before priming reaches `insert_if_absent`.
+    flight.release();
+    let demand_entry = cached_fut.await;
+    file_cache.set_prepared_index_pause(None);
+    assert!(
+        wide.charged() - idle > alone,
+        "priming still holds its in-flight reservation before insert_if_absent"
+    );
+
+    // 4. Resume priming: atomic `insert_if_absent` must decline to overwrite
+    //    `demand_entry`, charge zero priming budget, and drop its reservation.
+    assert!(
+        prime_fut.await,
+        "file stays resident after priming finishes"
+    );
+
+    let resident = bifrost_storage::storage::dictionary::cache::opened_vortex_file_cache()
+        .get_for_owner(
+            cache,
+            &object_store::path::Path::from(HotTable::VORTEX_OBJECT),
+            *FIXTURE_TENANT,
+        )
+        .expect("resident opened file");
+    assert!(
+        Arc::ptr_eq(&resident, &demand_entry),
+        "priming must not overwrite a concurrent demand entry"
+    );
+    assert_eq!(
+        budget.spent(),
+        0,
+        "priming must charge zero budget when a concurrent demand entry won"
+    );
+    assert_eq!(
+        wide.charged() - idle,
+        alone,
+        "only the demand entry charge may remain on the shared root"
+    );
+}
+
+/// An object that is missing, is not the size its table records, or carries a
+/// malformed or foreign seal is refused without caching anything for it, and
+/// its neighbour still opens.
+///
+/// # Panics
+///
+/// Panics if a bad object opens or is cached, or the good one does not open.
+#[tokio::test]
+async fn a_bad_object_is_not_cached_and_spares_its_neighbours() {
+    let wide = WideFile::new().await;
+    let (lease, budget) = lease_of(1 << 20);
+    let schema = Arc::new(Schema::new(vec![field_with_id(
+        "id",
+        DataType::Int64,
+        false,
+        1,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int64Array::from_iter_values(0..1_024))],
+    )
+    .expect("batch");
+    let malformed = write_with_segments(
+        &batch,
+        vec![(
+            KEY_TENANT,
+            vortex::buffer::ByteBuffer::copy_from(b"not a tenant"),
+        )],
+    );
+    let foreign = write_sealed(&batch, &[], DataTenantId::new_v7());
+    let good = write_sealed(&batch, &[], *FIXTURE_TENANT);
+    let storage = wide.table.warehouse().storage();
+    let store = storage.objects();
+    let mut bad = vec![("t/missing.vortex", 4_096)];
+    for (path, bytes, recorded) in [
+        ("t/malformed.vortex", &malformed, malformed.len()),
+        ("t/foreign.vortex", &foreign, foreign.len()),
+        ("t/resized.vortex", &good, good.len() - 7),
+    ] {
+        store
+            .put(&Path::from(path), bytes.clone().into())
+            .await
+            .expect("store the object");
+        bad.push((path, recorded as u64));
+    }
+    for (path, size) in bad {
+        let primed = prime_vortex_file(storage, &lease, path, size).await;
+        assert!(primed.is_err(), "{path}");
+        assert!(!wide.is_warm(path, size), "{path} must not be cached");
+    }
+    assert_eq!(budget.spent(), 0);
+    assert!(wide.prime(&lease).await, "the good file is retained");
+    assert!(wide.is_warm(HotTable::VORTEX_OBJECT, wide.len));
 }
 
 /// Sizing acquires exactly the predicate's zones, then its Blooms only while

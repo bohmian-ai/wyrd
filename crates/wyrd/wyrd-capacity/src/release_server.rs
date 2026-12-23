@@ -413,7 +413,9 @@ impl LocalServer {
     /// outlives its grace, or the new one cannot spawn, exits, or never
     /// becomes ready.
     pub async fn restart(&mut self, binary: &Path, env: &[(&str, &str)]) -> Result<()> {
-        self.restart_after(binary, env, |_, _| Ok(())).await
+        self.restart_after(binary, env, |_, _| Ok(()))
+            .await
+            .map(|_| ())
     }
 
     /// Terminates the running server process, invokes `between` with the
@@ -423,7 +425,8 @@ impl LocalServer {
     ///
     /// Used by ClickBench's official true-cold query cycle (`stop -> flush OS
     /// page cache -> start`) so kernel page eviction runs after the server
-    /// process has exited.
+    /// process has exited. Returns how long the new process took from spawn to
+    /// ready, excluding the shutdown and `between`.
     ///
     /// # Errors
     ///
@@ -434,7 +437,7 @@ impl LocalServer {
         binary: &Path,
         env: &[(&str, &str)],
         between: F,
-    ) -> Result<()>
+    ) -> Result<Duration>
     where
         F: FnOnce(&Path, &Path) -> std::result::Result<(), String>,
     {
@@ -443,7 +446,9 @@ impl LocalServer {
         let workdir = self.root.path().to_path_buf();
         between(&storage_dir, &workdir)?;
         let storage_url = format!("file://{}", storage_dir.display());
-        self.launch(binary, &storage_url, env).await
+        let spawned_at = Instant::now();
+        self.launch(binary, &storage_url, env).await?;
+        Ok(spawned_at.elapsed())
     }
 
     /// Stops the server, invokes `between(&storage_dir, &workdir)` while zero

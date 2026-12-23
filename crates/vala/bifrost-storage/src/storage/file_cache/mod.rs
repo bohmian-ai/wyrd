@@ -45,6 +45,7 @@ use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
 use vortex::buffer::ByteBuffer;
 
+use crate::catalog::PrimingLease;
 use crate::profile_v2::{CacheOwner, CacheOwnerCounterSnapshot, CacheOwnerCounters};
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::single_flight::SingleFlightCancelled;
@@ -510,6 +511,10 @@ impl ImmutableFileCache {
     /// Reconciles `value`'s actual retained bytes against both the unified
     /// budget and the shared `MemoryPool`, admitting the entry on success or
     /// falling back to [`CacheOutcome::Uncached`] on refusal.
+    ///
+    /// Under boot priming's `lease` only the final insert runs inside it, and
+    /// charges it the bytes this entry retains. A follower of a refused primed
+    /// build leads one of its own, since the refusal may be the lease's alone.
     fn commit_entry<V: CacheEntryValue>(
         &self,
         key: UnifiedCacheKey,
@@ -517,7 +522,12 @@ impl ImmutableFileCache {
         mut reservation: Option<MetadataReservation>,
         value: V,
         mut guard: InFlightGuard<'_>,
+        lease: Option<&PrimingLease>,
     ) -> CacheOutcome<V> {
+        let refused = || match lease {
+            Some(_) => FlightEnd::Abandoned,
+            None => FlightEnd::Refused,
+        };
         let kind = V::KIND;
         let kind_idx = kind.index();
         let actual_bytes = value.retained_bytes().max(1);
@@ -534,7 +544,7 @@ impl ImmutableFileCache {
                 .refusals
                 .fetch_add(1, Ordering::Relaxed);
             self.owner_profile[kind_idx].record_refusal();
-            guard.settle(FlightEnd::Refused);
+            guard.settle(refused());
             return CacheOutcome::Uncached(value);
         }
 
@@ -547,7 +557,7 @@ impl ImmutableFileCache {
                         .refusals
                         .fetch_add(1, Ordering::Relaxed);
                     self.owner_profile[kind_idx].record_refusal();
-                    guard.settle(FlightEnd::Refused);
+                    guard.settle(refused());
                     return CacheOutcome::Uncached(value);
                 }
             }
@@ -562,14 +572,18 @@ impl ImmutableFileCache {
             Some(key),
         ));
         let unified_value = V::into_unified_value(Arc::clone(&entry));
-        let admitted = self.admit_entry_under_lock(
-            key,
-            kind,
-            entry.entry_id(),
-            actual_bytes,
-            &unified_value,
-            &mut guard,
-        );
+        let admitted = PrimingLease::publish_through(lease, actual_bytes, || {
+            self.admit_entry_under_lock(
+                key,
+                kind,
+                entry.entry_id(),
+                actual_bytes,
+                &unified_value,
+                &mut guard,
+            )
+            .then_some(())
+        })
+        .is_some();
 
         if admitted {
             self.owner_profile[kind_idx].record_admission();
@@ -590,7 +604,7 @@ impl ImmutableFileCache {
                 .refusals
                 .fetch_add(1, Ordering::Relaxed);
             self.owner_profile[kind_idx].record_refusal();
-            guard.settle(FlightEnd::Refused);
+            guard.settle(refused());
             Self::unwrap_refused_entry(entry)
         }
     }
@@ -694,7 +708,7 @@ impl ImmutableFileCache {
             hook.pause_leader_sync();
         }
         let value = build().map_err(CacheAdmissionError::Build)?;
-        match self.commit_entry(unified_key, charge, reservation, value, guard) {
+        match self.commit_entry(unified_key, charge, reservation, value, guard, None) {
             CacheOutcome::Cached(entry) => Ok(CacheAdmissionOutcome::Cached(entry)),
             CacheOutcome::Uncached(val) => Ok(CacheAdmissionOutcome::Uncached(val)),
         }
@@ -871,7 +885,7 @@ impl ImmutableFileCache {
             None => build().await,
         }
         .map_err(CacheAdmissionError::Build)?;
-        match self.commit_entry(unified_key, charge, reservation, value, guard) {
+        match self.commit_entry(unified_key, charge, reservation, value, guard, None) {
             CacheOutcome::Cached(entry) => Ok(CacheAdmissionOutcome::Cached(entry)),
             CacheOutcome::Uncached(val) => Ok(CacheAdmissionOutcome::Uncached(val)),
         }
@@ -1059,6 +1073,41 @@ impl ImmutableFileCache {
     {
         self.try_get_or_insert_async(key, estimated_bytes, cancel, build)
             .await
+    }
+
+    /// Returns the resident facts of one file, or builds and admits them while
+    /// boot priming's `lease` holds and can pay for them.
+    ///
+    /// Waiting for another builder and reserving memory both happen before the
+    /// lease is entered, and dropping the future abandons either. `build` runs
+    /// only for this call's own reserved miss, never on a hit or a refusal.
+    /// The lease is charged exactly what the inserted entry retains, and
+    /// nothing for a hit. `estimated_bytes` must not exceed that.
+    pub async fn prime_prepared_index(
+        &self,
+        key: PreparedIndexKey,
+        estimated_bytes: usize,
+        lease: &PrimingLease,
+        build: impl FnOnce() -> PreparedFileIndex,
+    ) -> Option<Arc<ChargedEntry<PreparedFileIndex>>> {
+        let mut guard = match self.hit_or_lead_async::<PreparedFileIndex>(key, None).await {
+            Ok(AsyncFlight::Hit(entry)) => return Some(entry),
+            Ok(AsyncFlight::Lead(guard)) => guard,
+            Ok(AsyncFlight::Refused) | Err(SingleFlightCancelled) => return None,
+        };
+        let charge = estimated_bytes.max(1);
+        if !lease.admits(charge) {
+            return None;
+        }
+        let ReserveOutcome::Admitted(reservation) = self.reserve_led_build(charge, &mut guard)
+        else {
+            return None;
+        };
+        let key = PreparedFileIndex::into_unified_key(key);
+        match self.commit_entry(key, charge, reservation, build(), guard, Some(lease)) {
+            CacheOutcome::Cached(entry) => Some(entry),
+            CacheOutcome::Uncached(_) => None,
+        }
     }
 
     /// Looks up or admits one field's granule statistics, coalescing concurrent
@@ -1254,7 +1303,7 @@ impl ImmutableFileCache {
         let value = fill().map_err(CacheAdmissionError::Build)?;
         let key = ColumnDict::into_unified_key(key);
         Ok(
-            match self.commit_entry(key, charge, reservation, value, guard) {
+            match self.commit_entry(key, charge, reservation, value, guard, None) {
                 CacheOutcome::Cached(entry) => CacheAdmissionOutcome::Cached(entry),
                 CacheOutcome::Uncached(value) => CacheAdmissionOutcome::Uncached(value),
             },

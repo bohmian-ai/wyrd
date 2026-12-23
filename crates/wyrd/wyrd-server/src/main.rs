@@ -390,6 +390,8 @@ fn run_process_entry(serve: impl FnOnce()) -> std::process::ExitCode {
 /// The worker check runs before any runtime, CLI, or telemetry exists, so a
 /// worker process holds only the interpreter thread and its own heap count.
 fn main() -> std::process::ExitCode {
+    // First, so the startup target covers the allocator, runtime, and CLI.
+    let boot_started = std::time::Instant::now();
     // SAFETY: `main` runs once on the single OS main thread before any worker
     // threads or Tokio runtime exist.
     #[expect(
@@ -399,7 +401,7 @@ fn main() -> std::process::ExitCode {
     unsafe {
         wyrd_server::app::allocator::configure_mimalloc_purging();
     }
-    run_process_entry(server_main)
+    run_process_entry(|| server_main(boot_started))
 }
 
 /// Dispatches the parsed CLI subcommand or installs serve-mode process hooks
@@ -435,18 +437,19 @@ where
 ///
 /// The CLI is parsed before any telemetry or serve initialization so the
 /// default serve path stays exactly what it was before the administrative
-/// subcommands existed; each subcommand owns its own exit code.
+/// subcommands existed; each subcommand owns its own exit code. `boot_started`
+/// is when the process was entered.
 ///
 /// # Panics
 /// Panics when argument parsing fails, which `clap` reports to the terminal
 /// before exiting.
 #[tokio::main]
-async fn server_main() {
+async fn server_main(boot_started: std::time::Instant) {
     // Parse the CLI before any telemetry/serve init so the serve path on the
     // `None` arm stays byte-for-byte today's `run()`.
     let cli = Cli::parse();
     let result = dispatch_command(cli.command, cli.mode, |mode, committed| {
-        Box::pin(run(mode, committed))
+        Box::pin(run(mode, committed, boot_started))
     })
     .await;
 

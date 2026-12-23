@@ -110,6 +110,11 @@ use wyrd_storage::{BackendConfig, StorageHandle, StorageSettings};
 use crate::time::ClockHandle;
 use crate::verification::{VerificationFixture, VerificationFixtureError};
 
+mod boot_priming;
+use boot_priming::BootPrimingSetup;
+pub use boot_priming::HeldBootRead;
+pub(crate) use boot_priming::test_catalog;
+
 /// Retained authorization history: the durable home of every decision.
 const AUDIT_LOG: &str = "bifrost.system.audit_log";
 
@@ -286,6 +291,8 @@ struct WyrdTestServerInner {
     forge_object_store: Option<Arc<ForgeObjectStoreControl>>,
     /// Ranged-read probe wrapping this server's Bifrost object store.
     object_reads: Arc<ObjectReadProbe>,
+    /// What boot priming did; `None` when this server has no Oracle.
+    boot_priming: Option<bifrost_oracle::oracle::BootPrimingReport>,
     /// Process composition selected for this test server.
     forge_process_role: ServerTarget,
     /// Stable identity assigned to this server process.
@@ -608,6 +615,8 @@ pub struct WyrdTestServerBuilder {
     /// journey that declares a cache mode configures the production owner
     /// rather than labelling evidence.
     bifrost_storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig,
+    /// What the journey asked of boot priming.
+    boot_priming: BootPrimingSetup,
     /// Test-only request to panic the bound serve task after its drain returns.
     serve_task_panic_for_test: bool,
     /// Register the test-support MCP context probe in the `/mcp` tool catalog.
@@ -756,6 +765,7 @@ impl Default for WyrdTestServerBuilder {
             postgres_proxy_for_test: None,
             verification_runtime: false,
             bifrost_storage_io: wyrd_server_bifrost::config::BifrostStorageIoConfig::default(),
+            boot_priming: BootPrimingSetup::default(),
             serve_task_panic_for_test: false,
             mcp_context_probe: false,
             kms: None,
@@ -5995,6 +6005,7 @@ impl WyrdTestServerBuilder {
         storage: Arc<StorageHandle>,
         storage_root: Option<Arc<TempDir>>,
     ) -> Result<WyrdTestServer, WyrdTestServerError> {
+        let boot_started = Instant::now();
         wyrd_tls::install_crypto_provider()
             .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
         // Keep one governor and one DataFusion pool in this graph. Forge and
@@ -6103,7 +6114,10 @@ impl WyrdTestServerBuilder {
                 .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
         }
         let bifrost_storage = Arc::new(bifrost_storage);
-        let bifrost = test_catalog(&fixture, Arc::clone(&bifrost_storage)).await?;
+        let storage_owner = Arc::clone(&bifrost_storage);
+        let bifrost = (self.boot_priming)
+            .catalog(&fixture, storage_owner, postgres.vala(), &object_reads)
+            .await?;
         let target = self.forge_process_role;
         // Mirrors production: a Scribe-bearing node reclaims the identity stored
         // beside its durable volume, so a restarted child is the same node
@@ -6278,12 +6292,14 @@ impl WyrdTestServerBuilder {
             compaction_runtime,
             data_root: bifrost_data_root,
             workers,
+            boot_priming,
         } = Box::pin(AppState::start(
             &config,
             StartInputs {
                 // The test process's allocator is not observed; the ledger
                 // is its only pressure reading.
                 parent_committed: || 0,
+                boot_started,
                 dependencies: BifrostExternalDependencies {
                     postgres,
                     storage,
@@ -6329,6 +6345,7 @@ impl WyrdTestServerBuilder {
                     mcp_context_probe: self.mcp_context_probe,
                     omit_token_verifier: self.omit_token_verifier,
                     hold_verification_runner: !self.verification_runtime,
+                    boot_priming: self.boot_priming.limits(),
                 },
             },
         ))
@@ -6370,6 +6387,7 @@ impl WyrdTestServerBuilder {
                 forge_scheduler_trigger,
                 forge_object_store,
                 object_reads,
+                boot_priming,
                 forge_process_role: self.forge_process_role,
                 node_id,
                 query_stream_stall: std::sync::Mutex::new(Vec::new()),
@@ -7084,29 +7102,6 @@ where
 
 fn sql(error: impl std::fmt::Display) -> WyrdTestServerError {
     WyrdTestServerError::Sql(error.to_string())
-}
-
-/// Constructs the sole Redux catalog over the fixture's Vala tenant connection owner.
-///
-/// The returned catalog shares the fixture's migrated Postgres lifetime and the
-/// caller-provided storage backend, matching the server's production ownership shape.
-///
-/// # Errors
-///
-/// Returns [`WyrdTestServerError::Start`] when the Redux catalog cannot connect
-/// to its SQL catalog or construct its storage-backed Iceberg catalog.
-pub(crate) async fn test_catalog(
-    fixture: &PgFixture,
-    storage: Arc<BifrostStorage>,
-) -> Result<Arc<BifrostCatalog>, WyrdTestServerError> {
-    let catalog = BifrostCatalog::new(
-        fixture.catalog_dsn().expose_secret(),
-        storage,
-        fixture.vala_postgres().clone(),
-    )
-    .await
-    .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
-    Ok(Arc::new(catalog))
 }
 
 fn is_unique_violation(error: &sqlx::Error) -> bool {

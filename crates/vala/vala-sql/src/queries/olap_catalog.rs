@@ -221,7 +221,8 @@ pub struct PublishSnapshotParams<'a> {
 /// fenced on optional `publication_deadline`, `table_version` (for
 /// `table_uuid`), and `expected_location`.
 ///
-/// Runs two SQL statements in `conn`'s transaction:
+/// Runs three SQL statements in `conn`'s transaction, the last only once the
+/// pointer moved:
 /// 1. `vala.bifrost_lock_table_snapshot_publication` acquires `FOR SHARE` on
 ///    `vala.bifrost_table_maintenance_authority` (conflicting with
 ///    maintenance's exclusive `FOR NO KEY UPDATE`) and then `FOR UPDATE` on
@@ -230,9 +231,11 @@ pub struct PublishSnapshotParams<'a> {
 ///    against fresh post-wait `statement_timestamp()`, verifies `table_version`,
 ///    and atomically swaps `metadata_location` from `expected_location` to
 ///    `published_location`.
+/// 3. The registration's `updated_at` advances, which is the only record of
+///    when a load that bypasses Scribe was published.
 ///
 /// # Errors
-/// Returns [`SqlError`] when either statement fails, including when the table
+/// Returns [`SqlError`] when a statement fails, including when the table
 /// is not registered for the tenant, the arguments are outside the publication
 /// contract, or the SQL function returns an unknown status token.
 pub async fn publish_snapshot(
@@ -261,7 +264,18 @@ pub async fn publish_snapshot(
     .map_err(SqlError::from)?;
 
     match status.as_str() {
-        "published" => Ok(PublishSnapshotOutcome::Published),
+        "published" => {
+            sqlx::query(
+                "UPDATE vala.bifrost_tables SET updated_at = statement_timestamp()
+                  WHERE data_tenant_id = wyrd.current_tenant() AND fqn = $1 || '.' || $2",
+            )
+            .bind(params.namespace_name)
+            .bind(params.table_name)
+            .execute(&mut **conn.transaction())
+            .await
+            .map_err(SqlError::from)?;
+            Ok(PublishSnapshotOutcome::Published)
+        }
         "conflict" => Ok(PublishSnapshotOutcome::Conflict),
         "expired" => Ok(PublishSnapshotOutcome::Expired),
         other => Err(SqlError::InvariantViolation {
@@ -332,6 +346,37 @@ pub async fn list_table_page(
     .fetch_all(&mut **conn.transaction())
     .await
     .map_err(SqlError::from)
+}
+
+/// The current tenant's active tables, newest first by `updated_at`
+/// (advanced atomically by snapshot publication and Forge promotion settlement),
+/// served directly from `bifrost_tables_active_updated_idx` with no sort or
+/// per-table probes.
+pub const RECENT_TABLES_SQL: &str = "
+    SELECT fqn
+      FROM vala.bifrost_tables
+     WHERE data_tenant_id = wyrd.current_tenant()
+       AND status = 'active'
+     ORDER BY updated_at DESC, fqn
+     LIMIT $1";
+
+/// List the FQNs of the current tenant's `limit` most recently published or
+/// updated active tables, newest first, in one indexed statement.
+///
+/// Reads directly from `bifrost_tables_active_updated_idx` without scanning
+/// registrations, sorting, or probing receipts per table.
+///
+/// # Errors
+/// Returns [`SqlError`] when the query fails.
+pub async fn list_recent_active_tables(
+    conn: &mut TenantConn<'_>,
+    limit: i64,
+) -> Result<Vec<String>, SqlError> {
+    sqlx::query_scalar(RECENT_TABLES_SQL)
+        .bind(limit)
+        .fetch_all(&mut **conn.transaction())
+        .await
+        .map_err(SqlError::from)
 }
 
 /// List all `vala.bifrost_tables` rows visible to the current tenant bind.

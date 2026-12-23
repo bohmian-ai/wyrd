@@ -18,7 +18,7 @@ Keep three measures separate.
 | How soon does work land? | Follow first commit → local PASS → draft PR → ready for review → approval → queue entry → verified merge. Measure queue wait and merge-group verification separately from PR feedback, repairs and human review. Use existing timestamps and leave unobserved intervals unknown. |
 | Is the complete suite faster and still credible? | Keep the [approved full-run and coverage requirements](requirements.md#scope-and-elapsed-time) and the 10–20% net test reduction goal. Speed never excuses missing coverage. |
 
-The ten-minute objective guides optimization, consistent with [DORA's guidance on continuous integration](https://dora.dev/capabilities/continuous-integration/). It imposes no timeout. Measure from creation to a conclusive result for the selected product checks, including retries. Infrastructure failures and missing results miss the target. Report superseded runs, record-only changes and full runs separately with counts and runner-minutes. Track first-pass rate, repair rounds, reversions and escaped defects with merge frequency.
+The ten-minute objective guides optimization, consistent with [DORA's guidance on continuous integration](https://dora.dev/capabilities/continuous-integration/). It imposes no timeout. Measure from creation to a conclusive result for the selected product checks, including retries. Infrastructure failures and missing results miss the target. Report superseded runs, record-only changes and full runs separately with counts and runner-minutes. Track first-pass rate, reversions and escaped defects with merge frequency.
 
 ## Recovery baseline
 
@@ -64,7 +64,7 @@ The exception ends when normal PR verification and a complete recommissioned nig
 The [selector](../../../.github/scripts/select-ci.py) owns **what** the change requires. [`mise`](../../../mise.toml) owns **how** to prepare and run it locally and in CI. GitHub Actions owns **when and where** it runs, including event, runner, permissions and credentials. Keep task evidence in the packet and execution detail in run summaries and logs. Reuse Cargo and nextest. No additional scheduler or status database is needed.
 
 ```text
-approved slice → focused local checks → independent PASS → draft PR
+planned slice → focused local checks → independent PASS → draft PR
   → identify merge candidate → select required work → run independent jobs
   → ci complete → human approval → GitHub Merge Queue
   → verify combined candidate → automatic merge → confirm on main
@@ -99,7 +99,7 @@ The lane owner must fail on an empty required selection, wrong target, missing f
 
 ### Human review and integration
 
-Outside the [temporary recovery policy](#temporary-ci-recovery-policy), keep the PR in draft until local evidence matches the source and all required checks pass for its current candidate. The contributor or authorized coordinator then marks it ready and requests human review. If the head changes while checks are running, discard the stale result. For a later source fix, return the same PR to draft. The original writer repairs it and one independent validator checks closure before the next push. Recheck impacted sibling paths. Preserve the [two-repair limit](../../spec-driven-development.md#review-and-remediation) across CI failures and sessions. A runner outage needs infrastructure recovery. Retrying unchanged work consumes no repair round.
+Outside the [temporary recovery policy](#temporary-ci-recovery-policy), keep the PR in draft until local evidence matches the source and all required checks pass for its current candidate. The contributor or authorized coordinator then marks it ready and requests human review. If the head changes while checks are running, discard the stale result. For a later source fix, return the same PR to draft. Follow the [review and remediation guidance](../../spec-driven-development.md#review-and-remediation) before updating the PR.
 
 ### GitHub Merge Queue
 
@@ -109,7 +109,7 @@ Outside the [temporary recovery policy](#temporary-ci-recovery-policy), keep the
 2. **Decide on that revision.** Report `ci complete` against the group head. An earlier PR result cannot prove the combination. For example, if a Bifrost edit and an unrelated Rust change enter one group, their combined diff requires the full gate even if each PR passed scoped checks. If GitHub rebuilds a group, verify the new candidate. A missing, failed or cancelled required result prevents that candidate from landing. Diagnose the failure before retrying. Route code fixes through the existing PR and local review.
 3. **Confirm integration.** GitHub merges automatically when the group passes and required approvals and protections hold. Confirm each landed patch and its evidence on `main` before starting dependent slices. Keep independent work moving while the queue runs.
 
-Finish the [integrated change review](../../spec-driven-development.md#final-change-verification) once when authorized. Reuse combined review for an eligible single-slice change. A post-merge defect gets a focused corrective PR from current `main` with its finding history intact.
+After all slices land, [verify the integrated change](../../spec-driven-development.md#final-change-verification) on `main` using the existing review evidence.
 
 ### Workflow ownership
 

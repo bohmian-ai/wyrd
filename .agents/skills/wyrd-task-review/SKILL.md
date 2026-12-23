@@ -1,6 +1,6 @@
 ---
 name: wyrd-task-review
-description: Check proposed Wyrd tasks for readiness or independently verify a completed task candidate and prepare remediation.
+description: Check proposed Wyrd tasks for readiness or independently verify a completed task candidate and report material findings.
 ---
 
 # Wyrd Task Review
@@ -8,7 +8,7 @@ description: Check proposed Wyrd tasks for readiness or independently verify a c
 Review one slice independently against the approved contract, actual callers
 and evidence. Apply [review and remediation](../../../changes/spec-driven-development.md#review-and-remediation).
 An assigned reviewer stays read-only and returns to the caller without
-delegating. The caller coordinates independent roles and records the verdict.
+delegating. The caller records the verdict.
 
 ## Choose the review
 
@@ -16,20 +16,18 @@ delegating. The caller coordinates independent roles and records the verdict.
   [task contract](../../../changes/spec-driven-development.md#task-contract).
   Check dependencies, safe PR boundaries, available proof and unnecessary
   work. Return the workflow’s readiness result and stop. No candidate needed.
-- **First candidate.** Use a discovery reviewer and independent validator.
-  For eligible combined review the same pair covers both scopes once.
-- **Repair.** One fresh validator checks the prior findings, changed inputs
-  and affected sibling paths. Preserve valid conclusions. Independently
-  confirm a new blocker with a focused source check.
+- **First candidate.** One independent reviewer checks the slice. Bring in
+  a specialist only for a specific risk.
+- **Fix.** Verify the finding, changed behavior and affected consumers.
+  Reuse earlier conclusions where their evidence still holds.
 
 ## Pin the candidate
 
 Read `AGENTS.md`, applicable authority, the approved scope, task, review
 history and verification results. For direct work use its explicit contract.
-Pin the base and committed candidate, or `HEAD` plus a reproducible checksum
-of the tracked diff and untracked content for a working tree. Freeze edits.
-For a repair also compare the previous candidate. Check changes on current
-`main` that affect the patch or assumptions. Block if the subject changes.
+Identify the base and commit or exact working diff, including untracked
+files. Review a stable candidate. Check relevant changes on `main` and
+compare fixes with the previous candidate.
 
 ## Check the slice
 

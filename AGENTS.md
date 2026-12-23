@@ -248,7 +248,7 @@ can span many tasks and PRs. Skills live in `.agents/skills`
 | `$wyrd-deliver` | coordinate the whole packet or a named subset through reviewed PRs to `main` |
 | `$wyrd-implement` | implement one task with evidence (add `wyrd-ui` in the UI tree) |
 | `$wyrd-task-review` | review one slice independently and record any required fixes in place |
-| `$wyrd-change-review` | final integrated review; `PASS` runs `$wyrd-complete` |
+| `$wyrd-change-review` | verify the merged change on `main` and run `$wyrd-complete` on PASS |
 | `$wyrd-advise` | design questions across Wyrd, Vala, and Bifrost |
 
 Use trunk-based development. Default to one short-lived branch and PR to
@@ -256,8 +256,7 @@ Use trunk-based development. Default to one short-lived branch and PR to
 local PASS before pushing a slice or publishing a repair. Verify and merge
 the first working slice before dependent rollout. Feature
 acceptance and release are separate. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence)
-and [remediation limit](changes/spec-driven-development.md#review-and-remediation).
-After two unsuccessful remediation rounds stop for a maintainer decision.
+and [review and remediation guidance](changes/spec-driven-development.md#review-and-remediation).
 
 A change is done when it matches the owner's local patterns, has tests at the
 right tier, regenerates contracts cleanly, and passes format, lints, and the

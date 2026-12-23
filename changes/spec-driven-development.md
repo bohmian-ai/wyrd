@@ -175,13 +175,10 @@ changes/active/<slug>/
 `-- review.md
 ```
 
-Use `review.md` for compact current verdicts by task and any integrated fixes.
-Update the relevant entry in place. Keep stable finding IDs, round count,
-candidate references, remaining gaps and short closure references. Preserve
-unrelated entries and uncommitted evidence. Use Git history for superseded
-detail once recorded. Do not require extra ledgers, copied diffs, per-file
-manifests or a new set of reports for each round. Existing packets can keep
-their current locations and explicit proof requirements.
+Keep the current task verdict and any integration findings in `review.md`.
+Update the relevant entry in place. Link the PR to the task and evidence.
+Use Git and PR history for earlier detail. Existing packets can keep their
+current locations and explicit proof requirements.
 
 ## Delivery sequence
 
@@ -198,9 +195,9 @@ first unfinished step for each task, respecting dependencies, explicit stops
 and action permissions. A task merge advances the plan. Only the complete
 change goes to integrated acceptance.
 
-The coordinator assigns one writer per slice and independent reviewers.
-Retain the writer for ordinary fixes. Workers return without delegating.
-Status requests are read-only.
+The coordinator assigns one writer per slice and an independent reviewer.
+Retain the writer for fixes. Workers return without delegating. Status
+requests are read-only.
 
 Staging, commits, pushes, PR creation or updates, merges and deployment
 each need authorization, which can be given together. Honor the stopping
@@ -211,38 +208,27 @@ at evidence handoff. Report pending actions when authority ends.
    predecessors actually landed and their outputs still work at the starting
    revision. Identify the owner, consumers and proof. Land the first working
    consumer of a shared design before dependent rollout.
-2. **Review locally before pushing.** Run the affected checks and commit the
-   verified slice when authorized. Run `$wyrd-task-review` on that immutable
-   candidate. Use [combined review](#final-change-verification) for an eligible
-   single-task change. Without a commit, use standalone working-tree review.
-   [Record the verdict](#record-the-verdict-before-handoff) before handoff.
-   Resolve blockers locally under the [repair limit](#review-and-remediation).
-3. **Publish only after PASS.** Commit the standalone review entry with the
-   reviewed source reference. For a working-tree PASS verify the committed
-   patch matches the reviewed source. Combined PASS uses the completion
-   payload instead. Inspect record-only edits and confirm the source still
-   matches before pushing. Open one PR to `main` linking the task and proof.
-   For a repair after publication, run affected checks and independent closure
-   review locally before updating that PR. Apply the same rule when a new
-   trunk revision changes the patch or invalidates its assumptions.
-4. **Merge the reviewed result.** Require independent PASS, repository
-   approvals and green checks on the final PR revision. The temporary
+2. **Review locally.** Run the affected checks. Have
+   [`$wyrd-task-review`](../.agents/skills/wyrd-task-review/SKILL.md) check the
+   exact candidate. [Record the verdict](#record-the-verdict-before-handoff)
+   and resolve blockers before pushing.
+3. **Publish after independent PASS.** Include the review entry with the slice.
+   Inspect record edits and confirm the committed patch matches the reviewed
+   work. Open one PR to `main` linking the task and proof. For fixes, repeat
+   affected checks and independent review before updating the same PR.
+4. **Merge the reviewed result.** Require human approval, repository protections
+   and passing required checks on the final candidate. The temporary
    [CI recovery policy](initiatives/test-gate-runtime/design.md#temporary-ci-recovery-policy)
-   governs only its named exceptions. Compare the proposed merge with the
-   reviewed patch and current `main`. If the source or its assumptions
-   changed, repeat affected checks and independent review of the delta
-   and its consumers. Reuse unaffected evidence. An
-   evidence-only update preserves source approval when the reviewed inputs
-   are unchanged. Never bypass required checks.
-5. **Confirm integration.** Verify the merged PR and resulting commit on
-   `main` contain the accepted change and evidence. Use the PR and Git
-   history for the mapping, including squash or rebase merges. A local
-   commit, open PR or task PASS alone cannot unblock a dependent task.
-   Continue with the next authorized ready slice.
-6. **Accept the change.** After all slices land, perform [final verification](#final-change-verification)
-   when authorized, unless already combined. Keep the packet active until
-   final PASS. Update any roadmap with the completed record and actual
-   delivery evidence. Release and deployment remain separate decisions.
+   applies only to its named exceptions. Never bypass required checks.
+   If the merge with current `main` changes the patch or its assumptions,
+   recheck and review the affected behavior. Recording evidence alone
+   preserves source approval.
+5. **Confirm integration.** Match the landed patch and evidence on `main`
+   to the reviewed PR, including squash or rebase merges. Only then start
+   dependent work. Continue with the next authorized slice.
+6. **Accept the change.** Keep the packet active until all slices have
+   merged and [final verification](#final-change-verification) passes.
+   Release and deployment remain separate decisions.
 
 Parallelize only independent slices with disjoint owners, contracts and
 write sets, independent fixtures and checks, and isolated worktrees. Each
@@ -250,34 +236,28 @@ gets its own PR. Serialize coupled changes, shared packet updates and Cargo
 commands sharing a target. Re-evaluate dependencies as other PRs land.
 
 Stop the affected slice and its dependents at missing authority, unresolved
-dependencies, required redesign or the remediation limit. Continue other
+dependencies or a required maintainer decision. Continue other
 independent work within the authorized scope. Explain the failed assumption,
 evidence and options before changing approach. A new design needs maintainer
 direction and any material spec change needs renewed approval. Never self-approve.
 
 To assess delivery, use existing PR, review, Git and CI timestamps to track
-first commit to PR, PR to merge, check duration, first-pass rate, repair
-counts and merge frequency alongside reversions and escaped defects. Keep
+first commit to PR, PR to merge, check duration, first-pass rate
+and merge frequency alongside reversions and escaped defects. Keep
 unmeasured time unknown. Use these signals to improve the workflow without
 creating quotas or new gates.
 
 ### Completion
 
-On final change PASS the caller immediately invokes
+After final PASS on `main`, the caller invokes
 [`$wyrd-complete`](../.agents/skills/wyrd-complete/SKILL.md).
-Retire only the accepted packet. Keep one historical record under
-`changes/completed/<year>/<slug>.md` with intent, approved revisions, decisions,
-rationale, lasting constraints, acceptance evidence, delivery references
-and links to the current authorities. Omit exploratory proposals and process
-history. Update initiative references to the completed record so no live
-link depends on a deleted file. Record pending merges honestly.
+Replace only the accepted packet with `changes/completed/<year>/<slug>.md`.
+Summarize intent, approved revisions, decisions, rationale, lasting constraints,
+acceptance evidence and landed PRs or commits. Link current authorities and
+update initiative references. Leave review history in Git and the PRs.
 
-For combined review, record the pending merge, reviewed commit and combined
-PASS round together before retiring the packet. The review entry in that
-commit may still show the previous round. Include reviewed closure edits
-in the slice PR.
-For an already merged change use a small documentation PR from the reviewed
-trunk revision when authorized. Check record-only edits without repeating
+When authorized, publish the record and retirement in a small documentation
+PR from the reviewed trunk revision. Check the record edits without repeating
 product review. Never push directly to `main` or rewrite history.
 
 ## Specification contract
@@ -423,133 +403,58 @@ approval.
 
 ## Review and remediation
 
-Follow the [authorized sequence](#delivery-sequence). The caller coordinates
-phases and receives the verdict. Implementation cannot provide its own review.
+Assign one reviewer independent of the writer. Add a specialist only for
+a concrete risk. Reviewers inspect the actual diff, applicable authority,
+affected consumers and evidence. They return their assessment to the caller
+without editing the candidate or delegating.
 
-When requested, one independent reader checks one or more proposed tasks
-against the [task contract](#task-contract). Check coverage, dependency
-order, settled decisions and falsifiable scenarios. Use `REVISE_TASKS` for
-missing or excessive work, including bundled outcomes, unjustified size
-exceptions, redundant tests, unnecessary lanes or unjustified prescriptions
-for private mechanics. Identify the smallest correction that preserves proof.
-Return `READY` when the task meets the contract, `SPEC_REVISION_REQUIRED`
-for material contract decisions or `BLOCKED` for unavailable review inputs.
-A readiness review requires no executable candidate and grants no behavioral
-approval. Recheck only the corrected wording and affected dependencies.
+An optional readiness review checks the [task contract](#task-contract)
+before implementation. Return `READY` or `REVISE_TASKS` for the proposed
+scope, dependencies and proof. Flag missing inputs or material contract
+decisions separately. Readiness grants no implementation or merge authority.
 
-Review the frozen candidate against its obligations, applicable authority,
-actual callers and proof. The caller assigns an independent discovery
-reviewer and a separate validator to check both coverage and
-findings, even when discovery reports none. Give each the pinned contract,
-candidate and evidence without an intended verdict. Assigned reviewers
-stay read-only and do not delegate. For repairs use one fresh independent
-validator for closure.
-Check the last fix, prior findings and affected seams, including sibling
-transitions. Retain valid evidence. Reopen settled behavior only for a
-documented impact, invalidated evidence or concrete new defect. Independently
-confirm new blockers with a focused source check. Reserve wider audits for
-integrated review.
-
-Compare the actual diff with the approved scope. Treat unauthorized product
-behavior and material violations of ownership rules as defects. Require
-additional proof only for a specific missed regression or mandatory boundary.
-
-Block only for a concrete supported-use regression, material violation of an
-approved promise or authority, mandatory gate failure, or missing credible
-proof of required behavior. Give the authority, trigger, actual and expected
-result, consequence and evidence. Distinguish an evidence gap from wrong code.
-Size alone, redundant verification, optional polish and hypothetical matcher
-hardening cannot block. A recorder blind to forbidden traffic invalidates
-a required budget measurement. A speculative alternative matcher alone does not.
-
-Group confirmed findings by cause in the current review entry. Keep stable
-finding IDs, locations, affected consumers and the smallest observable
-closure condition. That entry is the repair assignment. For integrated
-findings link the affected tasks and preserve the round in the integrated
-entry. Record execution evidence on the original tasks.
+Block only on a concrete defect, material contract or authority violation,
+failed required check or missing proof of required behavior. Describe the
+trigger, expected and actual result, impact and evidence. Group findings
+by cause. Keep preferences and speculative improvements advisory. If only
+a run is missing, request that run. Ask for a new test only when existing
+coverage misses a specific failure or required boundary.
 
 | Verdict | Decision |
 |---|---|
-| `PASS` | All assigned obligations have credible evidence and no confirmed blockers remain. |
-| `FIX_REQUIRED` | Correct a confirmed defect or supply missing proof within the approved scope and repair limit. |
+| `PASS` | Required behavior has credible evidence and no blockers remain. |
+| `FIX_REQUIRED` | Return the confirmed defect or evidence gap to the writer. |
 | `SPEC_REVISION_REQUIRED` | Resolve a material contract ambiguity or boundary change with the maintainer. |
-| `BLOCKED` | Name the missing authority, access, independent review, immutable subject, unresolved task conflict or exhausted repair limit. |
-
-Separate `EVIDENCE_GAP` from implementation defects (`MISSING`, `INCORRECT`,
-`DRIFT`, `VIOLATION`, `REGRESSION`). If valid execution alone is missing,
-request that run. Before requiring a new test, identify the specific failure
-or required boundary existing coverage misses.
+| `BLOCKED` | Name the missing prerequisite or maintainer decision needed to continue. |
 
 ### Record the verdict before handoff
 
-The caller owns the verdict record. In a standalone invocation the invoking
-agent is the caller. For bounded direct work without a packet, return the
-verdict and history in the existing handoff.
+The caller records the reviewed revision, verdict and open findings in
+`review.md`. Update the same entry as findings close. Link the PR to it.
+For direct work without a packet, use the existing handoff.
 
-For candidate review, update the same task or integrated entry in `review.md`
-before returning, delegating a repair or changing sessions. Include the
-reviewed revision, verdict, round, open findings and decision needed to
-resume. Keep one history across task and integrated handoffs. Stop and
-report any recording failure. Final PASS goes directly to completion
-without editing the reviewed packet.
+Fix confirmed defects at their cause. Rerun affected checks and have the
+independent reviewer verify the fix and affected consumers. Reuse valid
+evidence. Apply the same rule to defects found in CI or human review.
+Route infrastructure failures to their owner.
 
-On resume read the latest entry before acting. A stale committed verdict must
-not override a newer local decision. Reconcile conflicting or missing repair
-history before continuing. A blocked repair stays blocked until the maintainer
-decides how to proceed. Never start a new round for a status check or retry
-of the same handoff.
-
-**Stop after two unsuccessful remediation rounds.** Initial discovery is
-round zero. Each reviewed repair increments the count for that task or
-integrated review, even if a different symptom appears. Local PASS preserves
-the count. If required CI exposes a confirmed defect in that candidate,
-reopen the same entry at its recorded round. A failed check alone consumes
-no round. If the second repair fails review or its PASS is invalidated,
-return `BLOCKED` with open findings before assigning any further fix.
-No automatic third attempt or scope reset. The independent validator
-traces the shared cause against the agreed architecture, distinguishing missed defects,
-regressions, missing proof and scope drift. Report what failed, why and the
-smallest viable options. Wait for the maintainer's decision before further
-repairs or redesign. Record the decision and any newly authorized scope
-with the disposition. A material contract change still requires
-`SPEC_REVISION_REQUIRED` and renewed approval.
+If fixes repeatedly fail, the cause remains unclear or a design decision
+is needed, pause the affected work. Give the maintainer the evidence,
+options and recommendation before trying another approach.
 
 ## Final change verification
 
-For one task covering the complete change, combine task and change review
-on the pinned local candidate before publication when final review is authorized.
-Require a committed candidate, independent validation and applicable
-integrated checks. Return both decisions together. If task review already
-passed, reuse it and check the remaining obligations. A task-only PASS never
-authorizes completion. Without a committed candidate, use local task review
-and defer final acceptance.
+Run [`$wyrd-change-review`](../.agents/skills/wyrd-change-review/SKILL.md)
+only after every slice has landed on `main`. Match the approved obligations
+to the merged results and existing proof. For a single unchanged slice,
+confirm the merge and reuse its independent verdict. For multiple slices,
+check how they work together and any intervening changes affecting the
+outcome. Run only missing or invalidated [checks](../TESTING.md#which-lane-do-i-run).
 
-If changed source or a confirmed CI defect invalidates combined PASS before
-merge, read the pending completion record even if the PR head is unchanged.
-Match its reviewed commit and PASS round to the candidate and reconcile any
-newer local decisions. Stop if the history cannot be established. Restore
-the active packet locally from that commit and reopen the integrated entry
-with its findings and the reconciled round. An older verdict in the restored
-packet cannot lower the count. Record the outcome under the
-[repair limit](#record-the-verdict-before-handoff) before withdrawing only
-the matching completion edits. An invalidated round 2 PASS requires `BLOCKED`
-before any further assignment. Repeat affected review and completion before
-publishing a corrected candidate.
-
-For a change already integrated, pin a `main` commit containing all slices
-and the active packet. Trace each task from its reviewed revision through
-the actual PR diff to the result on `main`. Include later changes affecting
-the same behavior or proof. Exclude unrelated intervening work. A single
-diff across the entire time window cannot establish which patches belong
-to the change. Reconcile the approved obligations once against this
-integrated state. Reuse unaffected proof and apply [verification scope](../TESTING.md#which-lane-do-i-run).
-For a defect found during final review after merge, keep the packet open
-and route a focused fix through a new PR from current `main`. Preserve the
-existing finding and repair count. Resume on the corrected trunk revision.
-Apply the same [review rules](#review-and-remediation) across task and
-integrated review. Count each reviewed repair once. Reviewers return their
-assessment without editing the subject. The caller records non-passing
-outcomes or proceeds to [completion](#completion) on final PASS.
+If a defect remains, keep the packet open and follow the same
+[repair rules](#record-the-verdict-before-handoff). Deliver any correction
+through a focused PR from current `main`. Verify the affected result after
+merge. Final PASS leads to [completion](#completion).
 
 ## Primary grounding
 

@@ -14,8 +14,8 @@ ends with evidence for independent review.
 
 For planned work, read the approved revision, ready task and relevant
 design decisions. Verify the base, worktree and merged predecessor outputs.
-On repair, read the current finding and [recorded round](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff)
-before editing. Preserve existing work, evidence and unrelated edits.
+For fixes, read the finding and its evidence. Preserve existing work and
+unrelated edits.
 For a bounded direct instruction use the agreed scope and proof.
 
 Trace the affected input through the existing owner, callers and tests.
@@ -43,11 +43,8 @@ operations. For documentation, inspect the delivered instructions.
 
 Follow [failure routing](../../../changes/implementation-execution.md#failure-routing).
 Read the trace first. Record the symptom, evidence, cause and affected owner
-once for material failures. If tracing leaves the cause unclear, repeated
-fixes fail or concurrent behavior obscures the evidence, obtain a fresh
-read-only diagnosis with the command, trace and diff. In coordinated delivery
-request it from the coordinator. A diagnosis cannot approve the work.
-A required redesign needs a maintainer decision before changing approach.
+once for material failures. If the fix stalls, follow the
+[escalation guidance](../../../changes/spec-driven-development.md#record-the-verdict-before-handoff).
 
 Record results in the [existing acceptance entries](../../../changes/implementation-execution.md#execution-record).
 Preserve expected outcomes when correcting a command or fixture. Inspect

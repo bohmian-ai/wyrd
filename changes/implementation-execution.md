@@ -100,13 +100,10 @@ Use this order.
 8. If necessary access or external authority is unavailable, or contradictory
    task mechanics prevent an in-scope solution under settled approved behavior,
    finish unaffected work and return `BLOCKED` with the precise impediment.
-9. Otherwise continue localization and diagnosis.
 
-Compiler, test, formatter, Clippy, rustdoc, process, or tool failures are
-diagnostic results. They do not terminate execution by category.
-
-Do not return partial work, create a remediation plan, or wait for another
-prompt while an in-scope recovery path remains.
+Continue while the cause is understood and a fix is in scope. Follow the
+[escalation guidance](spec-driven-development.md#record-the-verdict-before-handoff)
+when a fix stalls.
 
 ## Repository-managed environments
 
@@ -210,13 +207,8 @@ advance the verified candidate through independent review and the
 correctness requires a new material decision. Name the contract or boundary
 affected and the exact decision needed.
 
-`BLOCKED` requires evidence that no in-scope solution remains because necessary
-access or external authority is unavailable, or contradictory task mechanics
-need correction under settled approved behavior. A required decision at
-the [repair limit](spec-driven-development.md#review-and-remediation) counts
-as unavailable authority. Difficulty, elapsed time, partial progress,
-context compaction, a recoverable command failure,
-missing repository-managed setup, or a convenient handoff point do not qualify.
+`BLOCKED` means a prerequisite, access or maintainer decision is needed
+to continue. Explain the evidence and what would unblock the work.
 
 Return the status, task path, implemented outcome, behavioral verification,
 material risk or blocker, and diff or commit reference. Link to the task's

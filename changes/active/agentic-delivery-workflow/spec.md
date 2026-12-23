@@ -1,13 +1,13 @@
 ---
 id: SPEC-agentic-delivery-workflow
-revision: 1
+revision: 2
 status: approved
 ---
 
 # Establish the agentic delivery workflow
 
 A contributor should be able to deliver one approved change across reviewed
-slices without repeating unaffected verification or losing repair history.
+slices while reusing valid evidence.
 [PR 1](design/notes.md) establishes this process using the existing
 repository guidance, skills and change records.
 
@@ -18,8 +18,10 @@ repository guidance, skills and change records.
   authorized delivery. Both must lead to the same [delivery sequence](../../spec-driven-development.md#delivery-sequence).
   One writer owns a slice. Independent local PASS precedes publication and
   each repair push. A dependent slice waits for the reviewed result on
-  `main`. Resuming must preserve the two-unsuccessful-repair limit and stop
-  for a maintainer decision at that limit. Coordination grants no Git authority.
+  `main`. Recheck fixes and affected behavior. Escalate to the maintainer
+  when fixes repeatedly fail, the cause remains unclear or a design decision
+  is needed. Keep the packet active until all slices merge and the integrated
+  result passes review. Coordination grants no Git authority.
 - **REQ-002 — Verification.** For a focused change and a required broad run,
   the guidance must select [affected checks](../../../TESTING.md#which-lane-do-i-run),
   reuse still-valid evidence and limit manual assertion review to new or

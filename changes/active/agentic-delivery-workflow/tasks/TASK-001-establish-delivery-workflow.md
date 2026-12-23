@@ -3,7 +3,7 @@ id: TASK-001
 kind: implementation
 status: review
 spec: SPEC-agentic-delivery-workflow
-spec_revision: 1
+spec_revision: 2
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004]
 depends_on: []
 ---
@@ -19,7 +19,7 @@ so contributors can follow the instructions from the merged checkout.
 ## Acceptance
 
 Checked the working tree on `change/test-gate-runtime` against `a02f50470`
-(`HEAD` and `origin/main`). Used `mise exec -- python3` with PyYAML and Git
+as the starting revision. Used `mise exec -- python3` with PyYAML and Git
 to check metadata, local links, file moves and untracked whitespace.
 
 1. **Follow a slice through delivery (REQ-001).** Start at
@@ -36,30 +36,21 @@ to check metadata, local links, file moves and untracked whitespace.
    With full delivery authority, continue after confirming startup on
    `main`. With startup-only scope, stop there and leave the packet open.
    Trace `wyrd-deliver` through writer assignment, independent review,
-   authorized publication, repair and integration. Resume after a
-   second unsuccessful repair. Reject any path that resets the count,
-   allows self-approval or an unreviewed push, assumes Git permission or
-   starts dependent work from an unmerged result.
+   authorized publication, repair and integration. A confirmed defect
+   requires a focused fix and independent review before updating the PR.
+   If the cause remains unclear, escalate to the maintainer. Reject
+   self-approval, unreviewed pushes, assumed Git permission, dependent work
+   before merge or retirement before integrated acceptance.
 
-   **Evidence.** Both contributor entry points lead to the same sequence.
-   All eight workflow skills and prompts matched through both paths. All
-   691 local links checked resolved, including fragments. Planning stops
-   at the exploring recovery design until finalization and human approval.
-   One plan then covers startup and coverage. After confirming startup on
-   `main`, full delivery continues and startup-only delivery leaves the packet
-   open. Each push requires authority and independent PASS on the writer’s
-   candidate. Resuming a failed second repair reads the recorded round and
-   blocks for the maintainer.
-
-   **F-001 repair against `9f7de7197`.** Traced a fresh-session scenario
-   where the reviewed packet shows round 1 and the second repair passes.
-   Previously the completion record could omit that combined PASS round.
-   Completion now checks the reviewed commit and round against the handoff.
-   On a confirmed CI defect, delivery recovers round 2 from that record,
-   restores the packet and records `BLOCKED` before withdrawing the pending
-   edits. A third assignment requires a maintainer decision. Rechecked
-   all eight skills, 695 local links including the review entry and diff
-   whitespace successfully.
+   **Evidence.** The contributor entry points share the same sequence.
+   Planning stops at the exploring recovery design until finalization and
+   human approval. One plan then covers startup and coverage. After
+   confirming startup on `main`, full delivery continues and startup-only
+   delivery leaves the packet open. The same PR receives a reviewed fix
+   for a confirmed defect. An unclear cause pauses affected work for a
+   maintainer decision. Only the merged result reaches final acceptance.
+   Verified all eight skills and prompts through both discovery paths
+   and checked local links and fragments.
 
 2. **Compare verification decisions (REQ-002).** Follow
    [TESTING.md](../../../../TESTING.md#which-lane-do-i-run) and the planning,
@@ -100,9 +91,9 @@ to check metadata, local links, file moves and untracked whitespace.
    apply. During authorized delivery, record actual CI results and base
    evidence in the PR. Never infer a failure from this walkthrough.
 
-   **Evidence.** Inspected `git diff HEAD` and `git ls-files --others
-   --exclude-standard`. Only guidance, skills and change records changed.
-   `mise exec -- git diff --check` and checks on all 57 untracked files passed.
+   **Evidence.** Inspected the diff from `a02f50470` and untracked files.
+   Only guidance, skills and change records changed.
+   `mise exec -- git diff --check a02f50470` passed.
    PR 1 needs matching base evidence for each red result. Missing review,
    unexplained failures and regressions block merge. Approvals and branch
    protection still apply. Installation blocks PR 2 if it fails. Later

@@ -38,7 +38,7 @@ At `a02f50470` the [Bifrost shortcut](../../../.github/scripts/select-ci.py#L371
 
 [DORA recommends short CI feedback](https://dora.dev/capabilities/continuous-integration/) and [small, frequent merges](https://dora.dev/capabilities/trunk-based-development/). The agreed Wyrd objective is for 90% of ordinary scoped product PR runs to deliver the required result within ten minutes of workflow creation, including queue time. Report by change class so record-only PRs cannot hide slow Rust or SDK work. This is a diagnostic target, separate from the approved full-run limit. Preserve required journeys even when they exceed it.
 
-Use existing timestamps to separate local implementation and review, PR opening to merge, queue and setup, first actionable failure and last required result. Include reruns and superseded runner-minutes when assessing cost. Track first-pass rate, repair rounds, merges, reversions and escaped defects together. A fast green check with a longer wait to land or more regressions does not establish improved delivery. No new gate, baseline run or agent quota.
+Use existing timestamps to separate local implementation and review, PR opening to merge, queue and setup, first actionable failure and last required result. Include reruns and superseded runner-minutes when assessing cost. Track first-pass rate, merges, reversions and escaped defects together. A fast green check with a longer wait to land or more regressions does not establish improved delivery. No new gate, baseline run or agent quota.
 
 ## One test file in a PR
 

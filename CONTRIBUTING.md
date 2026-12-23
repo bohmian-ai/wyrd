@@ -170,8 +170,9 @@ each restart; the harness waits and registers the repository again.
    in the existing task evidence or PR description.
 4. Follow the [delivery sequence](changes/spec-driven-development.md#delivery-sequence).
    Obtain independent local review and PASS before pushing and opening
-   a PR to `main`. Verify and review repairs locally before updating the PR.
-   Apply the linked merge rules to the final revision.
+   a PR to `main`. Recheck the fix and affected behavior with an independent
+   reviewer before updating the PR. Follow the [escalation guidance](changes/spec-driven-development.md#record-the-verdict-before-handoff)
+   if a fix stalls. Apply the linked merge rules to the final revision.
 5. Start dependent work from the merged result. Independent slices can
    proceed in separate branches. A feature may span several PRs before
    [integrated acceptance](changes/spec-driven-development.md#final-change-verification)

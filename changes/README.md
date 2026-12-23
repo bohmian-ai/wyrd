@@ -26,9 +26,8 @@ spec with tasks, normally one PR per task.
 [`$wyrd-deliver`](../.agents/skills/wyrd-deliver/SKILL.md) coordinates the
 [delivery sequence](spec-driven-development.md#delivery-sequence) for the
 whole packet unless you name a subset. Keep the packet on `main` between
-merges. Reuse its evidence and repair history. After all tasks land,
-`$wyrd-change-review` checks integrated acceptance once. An eligible
-single-task change can combine local and final review.
+merges. After all tasks land, `$wyrd-change-review` confirms the integrated
+outcome on `main`, reusing the independent reviews and valid evidence.
 
 A final `PASS` verdict automatically invokes `$wyrd-complete`. Completion writes
 the compact record, verifies that lasting behavior is already represented by

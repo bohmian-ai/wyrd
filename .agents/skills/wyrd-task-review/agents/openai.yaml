@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Task Review"
   short_description: "Review a Wyrd slice or validate a bounded repair"
-  default_prompt: "Use $wyrd-task-review to check readiness or independently review the candidate, preserving valid evidence and enforcing the two-repair limit."
+  default_prompt: "Use $wyrd-task-review to check readiness or independently review the candidate. For a fix, verify the affected behavior and reuse valid evidence."

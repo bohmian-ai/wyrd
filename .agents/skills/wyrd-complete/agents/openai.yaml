@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Complete"
   short_description: "Condense and retire a passed Wyrd change"
-  default_prompt: "Use $wyrd-complete with the PASS output from $wyrd-change-review to write the compact completed record and remove the active change packet."
+  default_prompt: "Use $wyrd-complete to record the accepted change after final PASS on main and retire only its active packet."

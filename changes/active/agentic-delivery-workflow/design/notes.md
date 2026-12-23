@@ -17,8 +17,10 @@ owns the sequence. Repository guidance and the [skills](../../../../.agents/skil
 explain the same decisions to humans and agents. After human spec approval,
 plan independently mergeable slices. For each authorized slice, the delivery
 coordinator assigns one writer, checks independent local review and verifies
-the merged result before releasing dependent work. Keep evidence with the
-task and findings with the review so a resumed repair preserves its history.
+the merged result before releasing dependent work. Review fixes against
+the finding and affected behavior. Escalate unresolved problems to the
+maintainer. Keep the packet active through merge and confirm the integrated
+outcome before retirement.
 
 Apply [verification scope](../../../../TESTING.md#which-lane-do-i-run) and
 [assertion review](../../../../AGENTS.md#testing) to reduce repeated work
